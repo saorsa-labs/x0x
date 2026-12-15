@@ -282,6 +282,7 @@ struct LinkState {
     generation: u64,
     ordinal: u64,
     closed: Arc<AtomicBool>,
+    traversal_method: TraversalMethod,
     /// Set when one endpoint's winner moved and the other end did not
     /// (ant-quic#332). Sends from the named endpoint are refused. The other
     /// endpoint still sends on [`Self::generation`].
@@ -416,6 +417,23 @@ impl SimFabric {
     /// Virtual time since the fabric started.
     pub(crate) fn now(&self) -> Duration {
         Instant::now().saturating_duration_since(self.start)
+    }
+
+    /// Override the simulated `TraversalMethod` (e.g. `Relay` for MASQUE
+    /// relay tests) on the active link between `a` and `b`.
+    pub(crate) fn set_link_traversal_method(
+        &self,
+        a: PeerId,
+        b: PeerId,
+        method: TraversalMethod,
+    ) -> bool {
+        let mut state = self.lock();
+        if let Some(link) = state.links.get_mut(&pair(a.0, b.0)) {
+            link.traversal_method = method;
+            true
+        } else {
+            false
+        }
     }
 
     /// The paused-time origin used by [`Self::now`]. The W3-H wall-clock
@@ -1147,8 +1165,13 @@ impl SimFabric {
             return Err(NodeError::Connection(format!("sim: {addr} unreachable")));
         }
         let key = pair(from, to);
-        if state.links.contains_key(&key) {
-            return Ok(Self::peer_connection(&state, to, Side::Client));
+        if let Some(link) = state.links.get(&key) {
+            return Ok(Self::peer_connection(
+                &state,
+                to,
+                Side::Client,
+                link.traversal_method,
+            ));
         }
         let generation = state.next_generation;
         state.next_generation = state.next_generation.saturating_add(1);
@@ -1164,6 +1187,7 @@ impl SimFabric {
                 generation,
                 ordinal,
                 closed: Arc::new(AtomicBool::new(false)),
+                traversal_method: TraversalMethod::Direct,
                 one_sided: None,
                 sent_at: [None, None],
                 recv_at: [None, None],
@@ -1184,14 +1208,25 @@ impl SimFabric {
                 ));
             }
         }
-        let inbound_side = Self::peer_connection(&state, from, Side::Server);
+        let inbound_side =
+            Self::peer_connection(&state, from, Side::Server, TraversalMethod::Direct);
         if let Some(slot) = state.nodes.get(&to) {
             let _ = slot.accept.send(inbound_side);
         }
-        Ok(Self::peer_connection(&state, to, Side::Client))
+        Ok(Self::peer_connection(
+            &state,
+            to,
+            Side::Client,
+            TraversalMethod::Direct,
+        ))
     }
 
-    fn peer_connection(state: &FabricState, peer: Key, side: Side) -> PeerConnection {
+    fn peer_connection(
+        state: &FabricState,
+        peer: Key,
+        side: Side,
+        traversal_method: TraversalMethod,
+    ) -> PeerConnection {
         let addr = state
             .nodes
             .get(&peer)
@@ -1200,7 +1235,7 @@ impl SimFabric {
         PeerConnection {
             peer_id: PeerId(peer),
             remote_addr: TransportAddr::Udp(addr),
-            traversal_method: TraversalMethod::Direct,
+            traversal_method,
             side,
             authenticated: true,
             connected_at: now,
@@ -2185,17 +2220,17 @@ impl SimLink {
         let state = self.fabric.lock();
         state
             .links
-            .keys()
-            .filter_map(|(a, b)| {
+            .iter()
+            .filter_map(|((a, b), link)| {
                 if *a == self.me.0 {
-                    Some(*b)
+                    Some((*b, link.traversal_method))
                 } else if *b == self.me.0 {
-                    Some(*a)
+                    Some((*a, link.traversal_method))
                 } else {
                     None
                 }
             })
-            .map(|other| SimFabric::peer_connection(&state, other, Side::Client))
+            .map(|(other, method)| SimFabric::peer_connection(&state, other, Side::Client, method))
             .collect()
     }
 

@@ -756,6 +756,7 @@ mod tests {
 
     #[test]
     fn capability_bits_26_and_27_are_route_gated_fail_closed_and_recognized_as_typed_prefixes() {
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
         use crate::dm::{CapabilityRegistry, DmError};
         use crate::dm_capability::CapabilityStore;
         use crate::dm_inbox::recognized_production_typed_prefix;
