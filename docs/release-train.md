@@ -23,9 +23,10 @@ of one per PR.
 - Local testing happens on David's Mac (macOS) and on the studio1 Lima VM
   `x0x-ci3` (Linux). NEVER on the shared Grok box: no Rust builds there,
   ever. `cargo build`, `test`, `check`, `clippy` and `doc` all count.
-- Not allowed as coders or reviewers: GLM, ZCode, Cursor models, cloud
-  agents, Codex. (Older train bodies name ZCode as a reviewer; that is
-  history, not permission.)
+- Not allowed as coders or reviewers: GLM, ZCode, Cursor (Cursor models,
+  Cursor cloud agents and Cursor Projects), Codex. Fable/Claude cloud
+  sessions may code and review x0x PRs. (Older train bodies name ZCode as a
+  reviewer; that is history, not permission.)
 - Nothing merges to `main`, and nothing is tagged or released, without
   David's explicit go. Agents never approve the `release` environment.
 
