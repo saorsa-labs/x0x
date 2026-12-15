@@ -45998,8 +45998,8 @@ mod tests {
         assert_eq!(gate.current_interval(), std::time::Duration::from_secs(60));
 
         // Continuous NewNeighbour events within the reset cooldown do not pin the
-        // gate at 30s; back-off continues doubling to 600s.
-        for expected_gap_secs in [60_u64, 120, 240, 480, 600] {
+        // gate at 30s; back-off continues doubling through 60, 120, 240, 480 -> 600s.
+        for expected_gap_secs in [60_u64, 120, 240, 480] {
             assert_eq!(
                 gate.current_interval(),
                 std::time::Duration::from_secs(expected_gap_secs)
@@ -46011,6 +46011,14 @@ mod tests {
             );
         }
         assert_eq!(gate.current_interval(), std::time::Duration::from_secs(600));
+
+        // Once the 1200s reset cooldown has elapsed, a genuinely new neighbour resets again.
+        let after_cooldown = last + std::time::Duration::from_secs(600);
+        assert_eq!(
+            gate.on_peer_trigger(after_cooldown, PeerReannounceTrigger::NewNeighbour),
+            PeerReannounceDecision::AnnounceNow
+        );
+        assert_eq!(gate.current_interval(), std::time::Duration::from_secs(60));
     }
 
     #[test]
@@ -58787,7 +58795,10 @@ mod announce_blob_consent_tests {
     }
 
     async fn assert_responder_does_not_serve(h: &BlobResponderHarness, msg: &str) {
-        let before = h
+        // Outlive any 1 s per-digest coalescing window from self-fetch while at the gate.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let count_before = response_count(&h.counts, &h.digest);
+        let decoded_before = h
             .agent
             .announce_blob_cache
             .snapshot()
@@ -58800,9 +58811,9 @@ mod announce_blob_consent_tests {
             )
             .await
             .expect("publish blob request");
-        wait_for_decoded(&h.agent, before + 1).await;
+        wait_for_decoded(&h.agent, decoded_before + 1).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(response_count(&h.counts, &h.digest), 0, "{msg}");
+        assert_eq!(response_count(&h.counts, &h.digest), count_before, "{msg}");
     }
 
     #[tokio::test]
@@ -59021,6 +59032,7 @@ mod announce_blob_consent_tests {
             "responder must not serve when consent withdrawn before arm",
         )
         .await;
+        assert_eq!(response_count(&h.counts, &h.digest), 0);
 
         let _ = resume_tx.send(());
         announce_task
