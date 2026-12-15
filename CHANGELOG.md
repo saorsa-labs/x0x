@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **fips204 0.5.1 and saorsa-pqc 0.5.3 (RUSTSEC-2026-0682):** the direct `fips204` pins in `x0x`, `x0x-identity` and `x0x-release` move from 0.4.6 to 0.5.1, and `saorsa-pqc` moves from 0.5.2 to 0.5.3, so the dependency tree holds only fips204 0.5.1. This clears RUSTSEC-2026-0682 (possible 32-bit overflow in ML-DSA verification). ML-DSA key and signature encodings and verification results are unchanged between fips204 0.4.6 and 0.5.1. No wire or API change.
+
 ### Fixed
 
 - **Reconnector redials sooner after a re-drop, and only user DMs make a peer reconnect-eligible (shakedown items 2 and 3):** after a successful dial the online reconnector stored the previous failure count plus one in its 600 s success cooldown, so a peer that dropped again inside that window waited up to 160–300 s for its first redial instead of the 5 s base backoff; a successful dial now stores a failure count of 0 and keeps the record of a failed Direct path. Reconnect eligibility for "recent DM" peers used the last outbound send time, which every protocol send stamps (Leaf filter pushes, KV deltas, share grants, group frames and internal machine replies), so non-contact peers that only exchanged protocol traffic were redialled; eligibility now uses a separate timestamp stamped only for user DM payloads, while per-peer send diagnostics are unchanged. The older `schedule_reconnect` path is unchanged and can still hold back the online reconnector while it runs. No wire or API change.
