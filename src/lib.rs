@@ -11506,17 +11506,22 @@ impl Agent {
         &self,
         agent_id: &identity::AgentId,
     ) -> error::Result<connectivity::ConnectOutcome> {
+        let call_start = std::time::Instant::now();
         let outcome = self
             .connect_to_agent_with(agent_id, ColdResolution::Off)
             .await?;
         if outcome != connectivity::ConnectOutcome::NotFound {
             return Ok(outcome);
         }
+        let remaining = CONNECT_TO_AGENT_OVERALL_BUDGET.saturating_sub(call_start.elapsed());
+        if remaining.is_zero() {
+            return Ok(connectivity::ConnectOutcome::NotFound);
+        }
         // A refused advert (revoked agent or machine, denied pairing,
         // blocked contact) also answers `None`, so it reads as `NotFound`
         // and the outcome does not reveal the refusal.
         Ok(self
-            .connect_from_capability_advert(agent_id)
+            .connect_from_capability_advert(agent_id, remaining)
             .await
             .unwrap_or(connectivity::ConnectOutcome::NotFound))
     }
@@ -11528,7 +11533,8 @@ impl Agent {
     /// announcement at the peer's next heartbeat, up to ten minutes later.
     /// The advert is signed by the agent and the agent sends it on request,
     /// so this asks for it once (the #1776 addressability refresh, with its
-    /// cooldown) and uses the machine in it. No discovery entry is written,
+    /// cooldown) and uses the machine in it. Refresh wait and dial stay within
+    /// `budget`; a zero budget skips the path. No discovery entry is written,
     /// and the machine is bound only when an authority store confirms it
     /// ([`Self::record_dialed_machine`], ADR 0115 §2).
     ///
@@ -11536,15 +11542,37 @@ impl Agent {
     async fn connect_from_capability_advert(
         &self,
         agent_id: &identity::AgentId,
+        budget: std::time::Duration,
     ) -> Option<connectivity::ConnectOutcome> {
-        if *agent_id == self.agent_id() {
+        if *agent_id == self.agent_id() || budget.is_zero() {
             return None;
         }
+        let deadline = std::time::Instant::now() + budget;
+        let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+        let agent_prefix = network::hex_prefix(&agent_id.0, 4);
         let mut binding = self.capability_store.lookup_binding(agent_id);
         if binding.is_none() {
-            self.refresh_strict_dm_capability(*agent_id, None, false)
-                .await;
+            let refresh_budget = remaining();
+            if refresh_budget.is_zero() {
+                return None;
+            }
+            let timed_out = tokio::time::timeout(
+                refresh_budget,
+                self.refresh_strict_dm_capability(*agent_id, None, false),
+            )
+            .await
+            .is_err();
             binding = self.capability_store.lookup_binding(agent_id);
+            if binding.is_none() {
+                tracing::debug!(
+                    target: "x0x::connect",
+                    stage = "connect_to_agent",
+                    %agent_prefix,
+                    timed_out,
+                    "capability advert refresh produced no binding"
+                );
+                return None;
+            }
         }
         let machine_id = binding?.machine_id;
         if machine_id.0 == [0u8; 32] || machine_id == self.machine_id() {
@@ -11559,25 +11587,25 @@ impl Agent {
         {
             return None;
         }
-        let blocked = {
+        {
             let contacts = self.contact_store.read().await;
-            contacts.is_revoked(agent_id)
-                || matches!(
-                    trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
-                        agent_id,
-                        machine_id: &machine_id,
-                    }),
-                    trust::TrustDecision::RejectBlocked
-                        | trust::TrustDecision::RejectMachineMismatch
-                )
-        };
-        if blocked {
-            return None;
+            if contacts.is_revoked(agent_id) {
+                return None;
+            }
+            match trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                agent_id,
+                machine_id: &machine_id,
+            }) {
+                trust::TrustDecision::Accept
+                | trust::TrustDecision::AcceptWithFlag
+                | trust::TrustDecision::Unknown => {}
+                trust::TrustDecision::RejectBlocked
+                | trust::TrustDecision::RejectMachineMismatch => return None,
+            }
         }
 
         let network = self.network.as_ref()?;
         let peer = ant_quic::PeerId(machine_id.0);
-        let agent_prefix = network::hex_prefix(&agent_id.0, 4);
         let machine_prefix = network::hex_prefix(&machine_id.0, 4);
         let outcome = if network.is_connected(&peer).await {
             connectivity::ConnectOutcome::AlreadyConnected
@@ -11592,16 +11620,21 @@ impl Agent {
             if addrs.is_empty() {
                 connectivity::ConnectOutcome::Unreachable
             } else {
-                match tokio::time::timeout(
-                    CAPABILITY_ADVERT_DIAL_CAP,
-                    network.connect_peer_with_addrs(peer, addrs),
-                )
-                .await
-                {
-                    Ok(Ok((addr, connected))) if connected == peer => {
-                        connectivity::ConnectOutcome::Direct(addr)
+                let dial_budget = remaining().min(CAPABILITY_ADVERT_DIAL_CAP);
+                if dial_budget.is_zero() {
+                    connectivity::ConnectOutcome::Unreachable
+                } else {
+                    match tokio::time::timeout(
+                        dial_budget,
+                        network.connect_peer_with_addrs(peer, addrs),
+                    )
+                    .await
+                    {
+                        Ok(Ok((addr, connected))) if connected == peer => {
+                            connectivity::ConnectOutcome::Direct(addr)
+                        }
+                        _ => connectivity::ConnectOutcome::Unreachable,
                     }
-                    _ => connectivity::ConnectOutcome::Unreachable,
                 }
             }
         };
@@ -53712,6 +53745,32 @@ mod tests {
             connectivity::ConnectOutcome::NotFound
         );
 
+        // Machine pinning refuses an advert for a non-pinned machine and
+        // accepts one for the pinned machine.
+        let pinned = identity::AgentId([0x68; 32]);
+        let pinned_machine = identity::MachineId([0x78; 32]);
+        let wrong_machine = identity::MachineId([0x79; 32]);
+        {
+            let mut contacts = alice.contact_store.write().await;
+            contacts.set_trust(&pinned, contacts::TrustLevel::Trusted);
+            contacts.add_machine(&pinned, contacts::MachineRecord::new(pinned_machine, None));
+            contacts.pin_machine(&pinned, &pinned_machine);
+        }
+        alice
+            .capability_store
+            .insert(pinned, wrong_machine, caps(), now);
+        assert_eq!(
+            connect(pinned).await,
+            connectivity::ConnectOutcome::NotFound
+        );
+        alice
+            .capability_store
+            .insert(pinned, pinned_machine, caps(), now + 1);
+        assert_eq!(
+            connect(pinned).await,
+            connectivity::ConnectOutcome::Unreachable
+        );
+
         let _ = alice.shutdown().await;
     }
 
@@ -53895,6 +53954,77 @@ mod tests {
             .get(&bob)
             .is_none());
 
+        let _ = alice.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connect_from_capability_advert_stays_within_remaining_budget() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let now = dm::now_unix_ms();
+        let bob = identity::AgentId([0x66; 32]);
+        let bob_machine = identity::MachineId([0x76; 32]);
+        let missing = identity::AgentId([0x67; 32]);
+
+        assert!(alice.capability_store.insert(
+            bob,
+            bob_machine,
+            dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]),
+            now,
+        ));
+
+        // Zero remaining budget skips the advert path immediately.
+        assert!(alice
+            .connect_from_capability_advert(&bob, std::time::Duration::ZERO)
+            .await
+            .is_none());
+        assert!(alice
+            .connect_from_capability_advert(&missing, std::time::Duration::ZERO)
+            .await
+            .is_none());
+
+        // Short budget caps the refresh wait below CAPABILITY_REFRESH_CONVERGENCE_WAIT (3 s).
+        let start = std::time::Instant::now();
+        assert!(alice
+            .connect_from_capability_advert(&missing, std::time::Duration::from_millis(150))
+            .await
+            .is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+
+        // Short budget caps the dial below CAPABILITY_ADVERT_DIAL_CAP (8 s).
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind blackhole");
+        let blackhole_addr = blackhole.local_addr().expect("blackhole addr");
+        upsert_discovered_machine(
+            &alice.machine_discovery_cache,
+            DiscoveredMachine {
+                machine_id: bob_machine,
+                addresses: vec![blackhole_addr],
+                announced_at: 0,
+                last_seen: 1,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                machine_kem_public_key: None,
+                placement_digests: Vec::new(),
+                agent_ids: Vec::new(),
+                user_ids: Vec::new(),
+            },
+        )
+        .await;
+        let start = std::time::Instant::now();
+        assert_eq!(
+            alice
+                .connect_from_capability_advert(&bob, std::time::Duration::from_millis(150))
+                .await,
+            Some(connectivity::ConnectOutcome::Unreachable)
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+
+        drop(blackhole);
         let _ = alice.shutdown().await;
     }
 
