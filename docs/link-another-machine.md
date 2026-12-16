@@ -135,7 +135,8 @@ Do this right after the yes, before step 1. The undo restores B from this
 backup instead of hunting down files one by one.
 
 The backup holds B's x0x state: the whole `~/.x0x`, x0x's data folder,
-x0x's config folder on Linux, the autostart file, and the assistant settings
+x0x's config folder on Linux, the autostart file, any config file the
+autostart file points to outside `~/.x0x`, and the assistant settings
 files that x0x setup edits. It also records which of these existed, so the
 undo can remove anything that was not there before.
 
@@ -146,6 +147,22 @@ default `~/.config/x0x`. The assistant files are the ones in x0x's hook
 table: `~/.claude/settings.json` (Claude), `~/.gemini/settings.json`
 (Gemini), `~/.gemini/config/hooks.json` (Antigravity) and
 `~/.grok/hooks/x0x-harness.json` (Grok).
+
+**Config files the autostart points to.** The autostart file (the launchd
+plist on macOS, the systemd unit on Linux) can point to a config file
+outside `~/.x0x`, for example `~/.config/x0x-connect/connect-acl.toml`.
+Back these up too, or the undo leaves them changed. To find them, read the
+file paths in the autostart file, if it exists:
+`grep -oE '/[^<>" ]+' <autostart file> | grep -v '/\.x0x/'`. Put each
+config file it names (not the x0x program, not log files) on its own line
+in `EXTRA` below. Leave `EXTRA` empty if there are none.
+
+**Check free space first.** The backup can be large: in one test it was
+403 MB compressed, from a 514 MB message history (`history.db`) and a
+438 MB log. The commands below stop with "backup FAILED" if B's home folder
+has less free space than the files being backed up. If that happens, tell
+the person their other computer needs more free space before you can link
+it safely.
 
 On B (over SSH: `ssh <B> sh -s <<'EOF'` … `EOF`):
 
@@ -160,11 +177,17 @@ else
   DATA="${XDG_DATA_HOME:-$HOME/.local/share}/x0x"; CONF="${XDG_CONFIG_HOME:-$HOME/.config}/x0x"
   AUTO="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/x0xd.service"
 fi
+# config files the autostart points to outside ~/.x0x, one per line; empty if none
+EXTRA=""
 {
   # backed-up paths: "existed" or "absent"
   for P in "$HOME/.x0x" "$DATA" "$CONF" "$AUTO" \
            "$HOME/.claude/settings.json" "$HOME/.gemini/settings.json" \
            "$HOME/.gemini/config/hooks.json" "$HOME/.grok/hooks/x0x-harness.json"; do
+    [ -n "$P" ] || continue
+    if [ -e "$P" ]; then echo "existed $P"; else echo "absent $P"; fi
+  done
+  printf '%s\n' "$EXTRA" | while IFS= read -r P; do
     [ -n "$P" ] || continue
     if [ -e "$P" ]; then echo "existed $P"; else echo "absent $P"; fi
   done
@@ -178,7 +201,18 @@ grep '^existed ' "$BK/manifest.txt" | cut -d' ' -f2- | while IFS= read -r P; do
   case "$P" in "$HOME"/?*) printf '%s\n' "${P#"$HOME"/}" ;; *) echo "outside home: $P" >&2 ;; esac
 done > "$BK/files.txt"
 if [ -s "$BK/files.txt" ]; then
-  tar -C "$HOME" -czf "$BK/state.tar.gz" -T "$BK/files.txt" && tar -tzf "$BK/state.tar.gz" >/dev/null
+  # free space check: need at least the size of the files (the backup is compressed)
+  NEED=0
+  while IFS= read -r P; do
+    K=$(du -sk "$HOME/$P" 2>/dev/null | awk '{print $1}')
+    NEED=$((NEED + ${K:-0}))
+  done < "$BK/files.txt"
+  FREE=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
+  if [ "${FREE:-0}" -lt "$NEED" ]; then
+    echo "backup FAILED: not enough free space (need about $((NEED / 1024)) MB, free $((${FREE:-0} / 1024)) MB)"; exit 1
+  fi
+  { tar -C "$HOME" -czf "$BK/state.tar.gz" -T "$BK/files.txt" && tar -tzf "$BK/state.tar.gz" >/dev/null; } \
+    || { echo "backup FAILED"; exit 1; }
 fi
 chmod 600 "$BK"/*
 echo "backup: $BK"; cat "$BK/manifest.txt"
@@ -188,14 +222,20 @@ If it prints "outside home" (a data or config folder moved outside the
 home folder with `XDG_DATA_HOME` or `XDG_CONFIG_HOME`), stop and tell the
 person you can't make a safe backup; do not link. If x0x is running on B,
 the backup is taken while it runs; that is fine,
-because the undo stops it before restoring. If `tar` fails, stop: do not
-link without a backup. Write down the backup folder (`BK`) for the undo
-and the report.
+because the undo stops it before restoring. If it prints "backup FAILED",
+or `tar` fails, stop: do not link without a backup. A `tar` warning that
+it "cannot archive sockets" or "socket ignored" is harmless: that is x0x's
+live connection point, which is not needed in a backup. If it prints
+"outside home" for a file in `EXTRA`, stop as well. Write down the backup
+folder (`BK`) for the undo and the report.
 
 The backup holds secrets: B's own keys and, if B already had it, the owner
 key. Keep it on B only, with mode 600 (folder 700). Never copy it off B,
 print it, or upload it. Delete it (`rm -rf "$BK"`) once the undo is done,
 or once the link is confirmed good (step 7).
+
+Undoing from this backup puts B's x0x message history and log back to how
+they were at backup time. Anything B received while it was linked is lost.
 
 ## Step 1: Pick the most hands-off transfer
 
@@ -457,13 +497,19 @@ Never put the key or its content in the report.
 
 The person does not need to run these. If they ask to undo, say in plain
 words what you will undo ("I'll unlink your other computer and put its x0x
-settings back as they were"), get a yes, then run the steps in this order.
+settings back as they were. Any messages your other computer received since
+it was linked will be lost."), get a yes, then run the steps in this order.
 The order matters: if you change x0x's files while x0x is still running, the
 x0x app on B can crash and restart in a loop ("user key is missing"), and
 B's other x0x work stops.
 
 The undo restores B from the backup made in step 0. Never chmod `~/.x0x`;
 the restore puts back its mode as it was.
+
+The restore rolls B's x0x message history and log back to backup time.
+Anything B received while it was linked (messages, and their log lines) is
+lost. Tell the person this before you ask for the yes. Config files listed
+in `EXTRA` (step 0) are restored too, because they are in the manifest.
 
 **1. On A: take B out of the device set.**
 
@@ -521,7 +567,9 @@ cat "$BK/manifest.txt"
 ```
 
 Check: each "existed" path is back, and each "absent" path is gone
-(including `~/.x0x` itself, and `~/.claude` if it was not there before).
+(including `~/.x0x` itself, `~/.claude` if it was not there before, and
+any autostart config file from `EXTRA`, such as
+`~/.config/x0x-connect/connect-acl.toml`).
 
 **No backup?** Only if the backup is missing (for example, B was linked
 with an older version of this page), remove these by hand instead, and only
