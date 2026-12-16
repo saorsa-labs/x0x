@@ -62515,6 +62515,9 @@ pub(in crate::server) mod tests {
             receive_hashers: RwLock::new(HashMap::new()),
             pending_file_chunks: RwLock::new(HashMap::new()),
             file_chunk_acks: RwLock::new(HashMap::new()),
+            file_ack_permits: Arc::new(tokio::sync::Semaphore::new(
+                crate::server::routes::FILE_ACK_MAX_IN_FLIGHT,
+            )),
             transfers_dir: data_dir.join("transfers"),
             shutdown_tx,
             shutdown_notify,

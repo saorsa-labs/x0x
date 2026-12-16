@@ -75,6 +75,18 @@ const FILE_CHUNK_WINDOW: u64 = 8;
 /// QUIC return path is the slow leg.
 const FILE_CHUNK_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Maximum number of concurrent detached outbound file chunk/control ACK sends.
+pub(in crate::server) const FILE_ACK_MAX_IN_FLIGHT: usize = 16;
+
+/// Maximum per-frame send attempts for file chunks and the final Complete frame.
+const FILE_CHUNK_SEND_MAX_ATTEMPTS: usize = 5;
+
+/// Base exponential backoff between chunk/complete send retries (1s, 2s, 4s, 8s).
+const FILE_CHUNK_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Overall per-frame retry wall-clock budget before failing the transfer.
+const FILE_CHUNK_RETRY_BUDGET: Duration = Duration::from_secs(120);
+
 /// Which frame may complete this waiter. A chunk ack and a control ack
 /// share `file_chunk_acks`, so the handler must match the kind before it
 /// records a sequence.
@@ -210,7 +222,7 @@ pub(in crate::server) async fn wait_for_chunk_window(
 const CONTROL_OP_OFFER: &str = "offer";
 const CONTROL_OP_ACCEPT: &str = "accept";
 const CONTROL_OP_REJECT: &str = "reject";
-const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(8);
+const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(20);
 
 static UNVERIFIED_FILE_FRAME_DROPS: AtomicU64 = AtomicU64::new(0);
 
@@ -251,6 +263,28 @@ struct FileRouteTestHook {
     pause_chunk_for: Option<String>,
     chunk_entered: Arc<std::sync::atomic::AtomicBool>,
     chunk_release: Arc<std::sync::atomic::AtomicBool>,
+    fail_first_egress_sends: Option<Arc<AtomicUsize>>,
+    egress_sent: Option<Arc<std::sync::Mutex<Vec<x0x::files::FileMessage>>>>,
+    chunk_retry_base_backoff: Option<Duration>,
+    chunk_retry_budget: Option<Duration>,
+}
+
+#[cfg(test)]
+impl Default for FileRouteTestHook {
+    fn default() -> Self {
+        Self {
+            stub_egress: false,
+            egress_gate: None,
+            egress_entered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pause_chunk_for: None,
+            chunk_entered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            chunk_release: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_first_egress_sends: None,
+            egress_sent: None,
+            chunk_retry_base_backoff: None,
+            chunk_retry_budget: None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -284,25 +318,71 @@ fn install_file_route_hook(hook: FileRouteTestHook) -> FileRouteHookGuard {
     FileRouteHookGuard
 }
 
+#[cfg(test)]
+async fn maybe_intercept_egress(
+    msg: &x0x::files::FileMessage,
+) -> Option<std::result::Result<x0x::dm::DmReceipt, String>> {
+    let hook = file_route_test_hook()?;
+    hook.egress_entered.store(true, Ordering::SeqCst);
+    if let Some(log) = hook.egress_sent {
+        log.lock().expect("egress sent log").push(msg.clone());
+    }
+    if let Some(gate) = hook.egress_gate {
+        gate.notified().await;
+    }
+    if let Some(remaining) = hook.fail_first_egress_sends {
+        let mut current = remaining.load(Ordering::SeqCst);
+        while let Some(next) = current.checked_sub(1) {
+            match remaining.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Some(Err("injected egress failure".to_string())),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+    if hook.stub_egress {
+        return Some(Ok(x0x::dm::DmReceipt {
+            request_id: [0; 16],
+            accepted_at: std::time::Instant::now(),
+            retries_used: 0,
+            path: x0x::dm::DmPath::Loopback,
+        }));
+    }
+    None
+}
+
+#[cfg(test)]
+fn chunk_retry_base_backoff() -> Duration {
+    file_route_test_hook()
+        .and_then(|hook| hook.chunk_retry_base_backoff)
+        .unwrap_or(FILE_CHUNK_RETRY_BASE_BACKOFF)
+}
+
+#[cfg(not(test))]
+fn chunk_retry_base_backoff() -> Duration {
+    FILE_CHUNK_RETRY_BASE_BACKOFF
+}
+
+#[cfg(test)]
+fn chunk_retry_budget() -> Duration {
+    file_route_test_hook()
+        .and_then(|hook| hook.chunk_retry_budget)
+        .unwrap_or(FILE_CHUNK_RETRY_BUDGET)
+}
+
+#[cfg(not(test))]
+fn chunk_retry_budget() -> Duration {
+    FILE_CHUNK_RETRY_BUDGET
+}
+
 async fn deliver_file_message(
     state: &Arc<AppState>,
     agent_id: &AgentId,
     msg: &x0x::files::FileMessage,
 ) -> std::result::Result<x0x::dm::DmReceipt, String> {
     #[cfg(test)]
-    if let Some(hook) = file_route_test_hook() {
-        hook.egress_entered.store(true, Ordering::SeqCst);
-        if let Some(gate) = hook.egress_gate {
-            gate.notified().await;
-        }
-        if hook.stub_egress {
-            return Ok(x0x::dm::DmReceipt {
-                request_id: [0; 16],
-                accepted_at: std::time::Instant::now(),
-                retries_used: 0,
-                path: x0x::dm::DmPath::Loopback,
-            });
-        }
+    if let Some(res) = maybe_intercept_egress(msg).await {
+        return res;
     }
     let payload = serde_json::to_vec(msg).map_err(|e| format!("serialization failed: {e}"))?;
     state
@@ -452,17 +532,130 @@ async fn send_file_control_ack(state: &Arc<AppState>, peer: &AgentId, transfer_i
     }
 }
 
+/// Spawn an outbound `FileMessage::ControlAck` on a detached task bounded by
+/// `state.file_ack_permits` so the file listener never blocks on reverse delivery.
+fn dispatch_file_control_ack(
+    state: &Arc<AppState>,
+    peer: &AgentId,
+    transfer_id: &str,
+    op: &'static str,
+) {
+    if peer_lacks_file_control_ack(state, peer) {
+        return;
+    }
+    let Ok(permit) = Arc::clone(&state.file_ack_permits).try_acquire_owned() else {
+        tracing::warn!(
+            transfer_id,
+            op,
+            max_in_flight = FILE_ACK_MAX_IN_FLIGHT,
+            "dropping file control ack: outbound ack concurrency limit reached"
+        );
+        return;
+    };
+    let task_state = Arc::clone(state);
+    let peer = *peer;
+    let transfer_id = transfer_id.to_string();
+    state.spawn_detached(async move {
+        let _permit = permit;
+        tokio::select! {
+            biased;
+            _ = task_state.shutdown_started.cancelled() => {}
+            _ = send_file_control_ack(&task_state, &peer, &transfer_id, op) => {}
+        }
+    });
+}
+
 async fn send_file_chunk_message(
     state: &Arc<AppState>,
     agent_id: &AgentId,
     msg: &x0x::files::FileMessage,
 ) -> std::result::Result<x0x::dm::DmReceipt, String> {
+    #[cfg(test)]
+    if let Some(res) = maybe_intercept_egress(msg).await {
+        return res;
+    }
     let payload = serde_json::to_vec(msg).map_err(|e| format!("serialization failed: {e}"))?;
     state
         .agent
         .send_direct_with_config(agent_id, payload, file_transfer_send_config())
         .await
         .map_err(|e| e.to_string())
+}
+
+async fn send_file_stream_frame_with_retry<F, Fut>(
+    state: &Arc<AppState>,
+    transfer_id: &str,
+    frame_label: &str,
+    mut send_once: F,
+) -> std::result::Result<x0x::dm::DmReceipt, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<x0x::dm::DmReceipt, String>>,
+{
+    let max_attempts = FILE_CHUNK_SEND_MAX_ATTEMPTS;
+    let base_backoff = chunk_retry_base_backoff();
+    let budget = chunk_retry_budget();
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut last_err: Option<String> = None;
+
+    for attempt in 1..=max_attempts {
+        if state.shutdown_started.is_cancelled() {
+            return Err(shutdown_error());
+        }
+        let res = tokio::select! {
+            biased;
+            _ = state.shutdown_started.cancelled() => return Err(shutdown_error()),
+            _ = tokio::time::sleep_until(deadline) => {
+                let detail = last_err.as_deref().unwrap_or("send timed out");
+                return Err(format!(
+                    "retry budget ({:.1}s) exhausted on {frame_label}: {detail}",
+                    budget.as_secs_f64()
+                ));
+            }
+            res = send_once() => res,
+        };
+        match res {
+            Ok(receipt) => return Ok(receipt),
+            Err(err) => {
+                last_err = Some(err.clone());
+                if attempt >= max_attempts {
+                    return Err(err);
+                }
+                let backoff = base_backoff.saturating_mul(1u32 << (attempt - 1));
+                let now = tokio::time::Instant::now();
+                if now >= deadline || deadline.saturating_duration_since(now) <= backoff {
+                    tracing::warn!(
+                        transfer_id,
+                        frame = frame_label,
+                        attempt,
+                        max_attempts,
+                        error = %err,
+                        "file transfer frame send failed and retry budget is exhausted"
+                    );
+                    return Err(format!(
+                        "retry budget ({:.1}s) exhausted after attempt {attempt}/{max_attempts}: {err}",
+                        budget.as_secs_f64()
+                    ));
+                }
+                tracing::warn!(
+                    transfer_id,
+                    frame = frame_label,
+                    attempt,
+                    max_attempts,
+                    backoff_ms = backoff.as_millis() as u64,
+                    error = %err,
+                    "file transfer frame send failed; retrying after backoff"
+                );
+                tokio::select! {
+                    biased;
+                    _ = state.shutdown_started.cancelled() => return Err(shutdown_error()),
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| "send failed".to_string()))
 }
 
 /// POST /files/send — initiate a file transfer to an agent.
@@ -936,7 +1129,7 @@ async fn handle_file_offer(state: &Arc<AppState>, sender: &AgentId, offer: x0x::
         .await
         .insert(offer.transfer_id.clone(), transfer);
 
-    send_file_control_ack(state, sender, &offer.transfer_id, CONTROL_OP_OFFER).await;
+    dispatch_file_control_ack(state, sender, &offer.transfer_id, CONTROL_OP_OFFER);
 
     // Emit SSE event so apps can be notified
     let _ = state.broadcast_tx.send(SseEvent {
@@ -1010,7 +1203,7 @@ async fn handle_file_accept(state: &Arc<AppState>, sender: &AgentId, transfer_id
         }
     }
     let Some((source_path, sha256, remote_agent_hex)) = started else {
-        send_file_control_ack(state, sender, transfer_id, CONTROL_OP_ACCEPT).await;
+        dispatch_file_control_ack(state, sender, transfer_id, CONTROL_OP_ACCEPT);
         return;
     };
 
@@ -1030,7 +1223,7 @@ async fn handle_file_accept(state: &Arc<AppState>, sender: &AgentId, transfer_id
         return;
     };
 
-    send_file_control_ack(state, sender, transfer_id, CONTROL_OP_ACCEPT).await;
+    dispatch_file_control_ack(state, sender, transfer_id, CONTROL_OP_ACCEPT);
 
     // Spawn async task to stream chunks.
     //
@@ -1137,7 +1330,12 @@ async fn stream_file_chunks(
             data: chunk_data,
         });
 
-        if let Err(e) = send_file_chunk_message(state, agent_id, &chunk_msg).await {
+        let frame_label = format!("chunk {sequence}");
+        if let Err(e) = send_file_stream_frame_with_retry(state, transfer_id, &frame_label, || {
+            send_file_chunk_message(state, agent_id, &chunk_msg)
+        })
+        .await
+        {
             tracing::error!("Send chunk {sequence} failed: {e}");
             mark_failed(
                 state,
@@ -1181,7 +1379,11 @@ async fn stream_file_chunks(
         sha256: sha256.to_string(),
     });
 
-    if let Err(e) = send_file_message(state, agent_id, &complete_msg).await {
+    if let Err(e) = send_file_stream_frame_with_retry(state, transfer_id, "complete", || {
+        send_file_message(state, agent_id, &complete_msg)
+    })
+    .await
+    {
         tracing::error!("Send complete message failed: {e}");
         mark_failed(state, transfer_id, format!("Send complete failed: {e}")).await;
         state.file_chunk_acks.write().await.remove(transfer_id);
@@ -1265,7 +1467,7 @@ async fn handle_file_reject(
         }
     };
     if applied {
-        send_file_control_ack(state, sender, transfer_id, CONTROL_OP_REJECT).await;
+        dispatch_file_control_ack(state, sender, transfer_id, CONTROL_OP_REJECT);
     }
 }
 
@@ -1300,18 +1502,32 @@ fn revert_unconfirmed_empty_receive(transfer: &mut x0x::files::TransferState) {
     }
 }
 
+enum ChunkAdmission {
+    Admitted(u64),
+    AlreadyComplete,
+    Rejected,
+}
+
 /// Promote a lost-ack receive and decide whether this chunk is admissible
 /// under one write lock. The admit flag stays set until the byte count moves.
 async fn begin_chunk_admission(
     state: &Arc<AppState>,
     sender_hex: &str,
     transfer_id: &str,
-) -> Option<u64> {
+    chunk_sequence: u64,
+) -> ChunkAdmission {
     let mut transfers = state.file_transfers.write().await;
     let Some(transfer) = transfers.get_mut(transfer_id) else {
         tracing::warn!("Ignoring chunk for unknown transfer {transfer_id}");
-        return None;
+        return ChunkAdmission::Rejected;
     };
+    if transfer.direction == x0x::files::TransferDirection::Receiving
+        && transfer.remote_agent_id == sender_hex
+        && transfer.status == x0x::files::TransferStatus::Complete
+        && chunk_sequence < transfer.total_chunks
+    {
+        return ChunkAdmission::AlreadyComplete;
+    }
     if transfer.accept_dispatched
         && transfer.status == x0x::files::TransferStatus::Pending
         && transfer.direction == x0x::files::TransferDirection::Receiving
@@ -1322,14 +1538,14 @@ async fn begin_chunk_admission(
     match x0x::files::receive_chunk_expected_sequence(transfer, sender_hex) {
         Ok(sequence) => {
             transfer.chunk_admit_held = true;
-            Some(sequence)
+            ChunkAdmission::Admitted(sequence)
         }
         Err(x0x::files::FileChunkValidationError::WrongSender) => {
             tracing::warn!(
                 "Chunk from wrong agent for {transfer_id}: expected {} got {sender_hex}",
                 transfer.remote_agent_id
             );
-            None
+            ChunkAdmission::Rejected
         }
         Err(_) => {
             tracing::warn!(
@@ -1337,7 +1553,7 @@ async fn begin_chunk_admission(
                 transfer.direction,
                 transfer.status
             );
-            None
+            ChunkAdmission::Rejected
         }
     }
 }
@@ -1365,11 +1581,20 @@ async fn pause_after_chunk_admission(transfer_id: &str) {
 
 async fn handle_file_chunk(state: &Arc<AppState>, sender: &AgentId, chunk: x0x::files::FileChunk) {
     let sender_hex = hex::encode(sender.as_bytes());
-    let Some(expected_sequence) =
-        begin_chunk_admission(state, &sender_hex, &chunk.transfer_id).await
-    else {
-        return;
-    };
+    let expected_sequence =
+        match begin_chunk_admission(state, &sender_hex, &chunk.transfer_id, chunk.sequence).await {
+            ChunkAdmission::Admitted(seq) => seq,
+            ChunkAdmission::AlreadyComplete => {
+                tracing::debug!(
+                    transfer_id = %chunk.transfer_id,
+                    sequence = chunk.sequence,
+                    "re-acking duplicate chunk for completed transfer"
+                );
+                dispatch_chunk_ack(state, sender, &chunk.transfer_id, chunk.sequence);
+                return;
+            }
+            ChunkAdmission::Rejected => return,
+        };
     #[cfg(test)]
     pause_after_chunk_admission(&chunk.transfer_id).await;
 
@@ -1395,9 +1620,10 @@ async fn handle_file_chunk(state: &Arc<AppState>, sender: &AgentId, chunk: x0x::
             transfer_id = %chunk.transfer_id,
             sequence = chunk.sequence,
             expected_sequence,
-            "ignoring duplicate/stale file chunk"
+            "re-acking duplicate/stale file chunk"
         );
         end_chunk_admission(state, &chunk.transfer_id).await;
+        dispatch_chunk_ack(state, sender, &chunk.transfer_id, chunk.sequence);
         return;
     }
 
@@ -1421,7 +1647,7 @@ async fn handle_file_chunk(state: &Arc<AppState>, sender: &AgentId, chunk: x0x::
         // Ack even for buffered chunks: it lets the sender's window advance.
         // The chunk is stored, so admission no longer blocks timeout recovery.
         end_chunk_admission(state, &chunk.transfer_id).await;
-        send_chunk_ack(state, sender, &chunk.transfer_id, chunk.sequence).await;
+        dispatch_chunk_ack(state, sender, &chunk.transfer_id, chunk.sequence);
         return;
     }
 
@@ -1444,7 +1670,32 @@ async fn handle_file_chunk(state: &Arc<AppState>, sender: &AgentId, chunk: x0x::
     // can advance. Ack carries this chunk's sequence; if `apply_ready_file_chunks`
     // drained additional buffered chunks above this one, those were already
     // acked when they arrived (out-of-order buffer path above).
-    send_chunk_ack(state, sender, &chunk.transfer_id, chunk_seq).await;
+    dispatch_chunk_ack(state, sender, &chunk.transfer_id, chunk_seq);
+}
+
+/// Spawn an outbound `FileMessage::ChunkAck` on a detached task bounded by
+/// `state.file_ack_permits` so the file listener never blocks on reverse delivery.
+fn dispatch_chunk_ack(state: &Arc<AppState>, sender: &AgentId, transfer_id: &str, sequence: u64) {
+    let Ok(permit) = Arc::clone(&state.file_ack_permits).try_acquire_owned() else {
+        tracing::warn!(
+            transfer_id,
+            sequence,
+            max_in_flight = FILE_ACK_MAX_IN_FLIGHT,
+            "dropping file chunk ack: outbound ack concurrency limit reached"
+        );
+        return;
+    };
+    let task_state = Arc::clone(state);
+    let sender = *sender;
+    let transfer_id = transfer_id.to_string();
+    state.spawn_detached(async move {
+        let _permit = permit;
+        tokio::select! {
+            biased;
+            _ = task_state.shutdown_started.cancelled() => {}
+            _ = send_chunk_ack(&task_state, &sender, &transfer_id, sequence) => {}
+        }
+    });
 }
 
 /// Send a `FileMessage::ChunkAck` back to the sender. Failures to send the
@@ -2140,11 +2391,10 @@ mod tests {
         let entered = Arc::clone(&chunk_entered);
         let _hook = install_file_route_hook(FileRouteTestHook {
             stub_egress: true,
-            egress_gate: None,
-            egress_entered: hook_flag(),
             pause_chunk_for: Some(transfer_id.clone()),
             chunk_entered,
             chunk_release: Arc::clone(&chunk_release),
+            ..FileRouteTestHook::default()
         });
         let state_for_chunk = Arc::clone(&state);
         let chunk_id = transfer_id.clone();
@@ -2204,11 +2454,7 @@ mod tests {
         advertise_registry(&state, peer, x0x::dm::CapabilityRegistry::current().bits);
         let _hook = install_file_route_hook(FileRouteTestHook {
             stub_egress: true,
-            egress_gate: None,
-            egress_entered: hook_flag(),
-            pause_chunk_for: None,
-            chunk_entered: hook_flag(),
-            chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         let state_for_send = Arc::clone(&state);
         let send_id = transfer_id.clone();
@@ -2259,9 +2505,7 @@ mod tests {
             stub_egress: false,
             egress_gate: Some(Arc::clone(&gate)),
             egress_entered: Arc::clone(&entered),
-            pause_chunk_for: None,
-            chunk_entered: hook_flag(),
-            chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         let state_for_send = Arc::clone(&state);
         let send_id = transfer_id.clone();
@@ -2311,11 +2555,7 @@ mod tests {
         );
         let _hook = install_file_route_hook(FileRouteTestHook {
             stub_egress: true,
-            egress_gate: None,
-            egress_entered: hook_flag(),
-            pause_chunk_for: None,
-            chunk_entered: hook_flag(),
-            chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         let response = tokio::time::timeout(
             Duration::from_secs(2),
@@ -2362,11 +2602,7 @@ mod tests {
         advertise_registry(&state, peer, x0x::dm::CapabilityRegistry::current().bits);
         let _hook = install_file_route_hook(FileRouteTestHook {
             stub_egress: true,
-            egress_gate: None,
-            egress_entered: hook_flag(),
-            pause_chunk_for: None,
-            chunk_entered: hook_flag(),
-            chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         let state_for_send = Arc::clone(&state);
         let send = tokio::spawn(async move {
@@ -2431,11 +2667,8 @@ mod tests {
         let entered = hook_flag();
         let _hook = install_file_route_hook(FileRouteTestHook {
             stub_egress: true,
-            egress_gate: None,
             egress_entered: Arc::clone(&entered),
-            pause_chunk_for: None,
-            chunk_entered: hook_flag(),
-            chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
 
         send_file_control_ack(&state, &unknown, "id", CONTROL_OP_OFFER).await;
@@ -2490,14 +2723,10 @@ mod tests {
         );
         let _hook = install_file_route_hook(FileRouteTestHook {
             stub_egress: true,
-            egress_gate: None,
-            egress_entered: hook_flag(),
-            pause_chunk_for: None,
-            chunk_entered: hook_flag(),
-            chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         let response = tokio::time::timeout(
-            Duration::from_secs(12),
+            CONTROL_ACK_TIMEOUT + Duration::from_secs(4),
             file_reject_handler(State(Arc::clone(&state)), Path(transfer_id.clone()), None),
         )
         .await
@@ -2521,5 +2750,518 @@ mod tests {
             x0x::files::TransferStatus::Rejected,
             "the local rejection stays"
         );
+    }
+
+    fn test_receiving_transfer(
+        transfer_id: &str,
+        sender: &AgentId,
+        filename: &str,
+        total_size: u64,
+        sha256: String,
+    ) -> x0x::files::TransferState {
+        let chunk_size = x0x::files::DEFAULT_CHUNK_SIZE;
+        x0x::files::TransferState {
+            transfer_id: transfer_id.to_string(),
+            direction: x0x::files::TransferDirection::Receiving,
+            remote_agent_id: hex::encode(sender.as_bytes()),
+            filename: filename.to_string(),
+            total_size,
+            bytes_transferred: 0,
+            status: x0x::files::TransferStatus::InProgress,
+            sha256,
+            error: None,
+            started_at: 0,
+            started_at_unix_ms: 0,
+            completed_at_unix_ms: None,
+            source_path: None,
+            output_path: None,
+            chunk_size,
+            total_chunks: x0x::files::total_chunks_for_size(total_size, chunk_size),
+            accept_dispatched: true,
+            chunk_admit_held: false,
+        }
+    }
+
+    async fn wait_for_egress_count(
+        log: &Arc<std::sync::Mutex<Vec<x0x::files::FileMessage>>>,
+        expected_len: usize,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if log.lock().expect("egress log").len() >= expected_len {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for {expected_len} egress frames (got {})",
+                    log.lock().expect("egress log").len()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_retry_succeeds_after_n_failures() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, dir) = route_state().await;
+        let peer = x0x::identity::AgentId([21; 32]);
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let payload = b"hello retry world";
+        let sha256 = hex::encode(Sha256::digest(payload));
+        let source_path = dir.path().join("retry-ok.bin");
+        tokio::fs::write(&source_path, payload)
+            .await
+            .expect("write source");
+        let source_path_str = source_path.to_string_lossy().into_owned();
+
+        state.file_transfers.write().await.insert(
+            transfer_id.clone(),
+            x0x::files::TransferState {
+                transfer_id: transfer_id.clone(),
+                direction: x0x::files::TransferDirection::Sending,
+                remote_agent_id: hex::encode(peer.as_bytes()),
+                filename: "retry-ok.bin".to_string(),
+                total_size: payload.len() as u64,
+                bytes_transferred: 0,
+                status: x0x::files::TransferStatus::InProgress,
+                sha256: sha256.clone(),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: Some(source_path_str.clone()),
+                output_path: None,
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+                accept_dispatched: false,
+                chunk_admit_held: false,
+            },
+        );
+
+        let fail_counter = Arc::new(AtomicUsize::new(3));
+        let sent_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            fail_first_egress_sends: Some(Arc::clone(&fail_counter)),
+            egress_sent: Some(Arc::clone(&sent_log)),
+            chunk_retry_base_backoff: Some(Duration::from_millis(5)),
+            chunk_retry_budget: Some(Duration::from_secs(5)),
+            ..FileRouteTestHook::default()
+        });
+
+        let task_state = Arc::clone(&state);
+        let task_tid = transfer_id.clone();
+        let task_sha = sha256.clone();
+        let stream_task = tokio::spawn(async move {
+            stream_file_chunks(&task_state, &task_tid, &source_path_str, &task_sha, &peer).await;
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let transferred = state
+                .file_transfers
+                .read()
+                .await
+                .get(&transfer_id)
+                .map(|t| t.bytes_transferred)
+                .unwrap_or(0);
+            if transferred == payload.len() as u64 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("chunk send did not succeed after retries");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(fail_counter.load(Ordering::SeqCst), 0);
+
+        // Also exercise retries on the trailing Complete frame.
+        fail_counter.store(2, Ordering::SeqCst);
+        handle_file_message(
+            &state,
+            &peer,
+            x0x::files::FileMessage::ChunkAck {
+                transfer_id: transfer_id.clone(),
+                sequence: 0,
+            },
+        )
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(2), stream_task)
+            .await
+            .expect("stream task must finish")
+            .expect("stream task join");
+
+        let transfer = state
+            .file_transfers
+            .read()
+            .await
+            .get(&transfer_id)
+            .cloned()
+            .expect("transfer state");
+        assert_eq!(transfer.status, x0x::files::TransferStatus::Complete);
+        assert!(transfer.error.is_none(), "{:?}", transfer.error);
+
+        let sent = sent_log.lock().expect("egress log");
+        let chunk_attempts = sent
+            .iter()
+            .filter(|m| matches!(m, x0x::files::FileMessage::Chunk(_)))
+            .count();
+        let complete_attempts = sent
+            .iter()
+            .filter(|m| matches!(m, x0x::files::FileMessage::Complete(_)))
+            .count();
+        assert_eq!(chunk_attempts, 4, "3 failures + 1 success");
+        assert_eq!(complete_attempts, 3, "2 failures + 1 success");
+    }
+
+    #[tokio::test]
+    async fn chunk_fails_after_retry_budget_exhausted() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, dir) = route_state().await;
+        let peer = x0x::identity::AgentId([22; 32]);
+        let payload = b"retry-exhaustion";
+        let sha256 = hex::encode(Sha256::digest(payload));
+        let source_path = dir.path().join("retry-fail.bin");
+        tokio::fs::write(&source_path, payload)
+            .await
+            .expect("write source");
+        let source_path_str = source_path.to_string_lossy().into_owned();
+
+        // Case 1: max attempts (5) exhausted while still within budget.
+        let tid_attempts = uuid::Uuid::new_v4().to_string();
+        state.file_transfers.write().await.insert(
+            tid_attempts.clone(),
+            x0x::files::TransferState {
+                transfer_id: tid_attempts.clone(),
+                direction: x0x::files::TransferDirection::Sending,
+                remote_agent_id: hex::encode(peer.as_bytes()),
+                filename: "retry-fail.bin".to_string(),
+                total_size: payload.len() as u64,
+                bytes_transferred: 0,
+                status: x0x::files::TransferStatus::InProgress,
+                sha256: sha256.clone(),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: Some(source_path_str.clone()),
+                output_path: None,
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+                accept_dispatched: false,
+                chunk_admit_held: false,
+            },
+        );
+        let sent_attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook_attempts = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            fail_first_egress_sends: Some(Arc::new(AtomicUsize::new(10))),
+            egress_sent: Some(Arc::clone(&sent_attempts)),
+            chunk_retry_base_backoff: Some(Duration::from_millis(5)),
+            chunk_retry_budget: Some(Duration::from_secs(5)),
+            ..FileRouteTestHook::default()
+        });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            stream_file_chunks(&state, &tid_attempts, &source_path_str, &sha256, &peer),
+        )
+        .await
+        .expect("max attempts exhaustion must finish quickly");
+        let failed_attempts = state
+            .file_transfers
+            .read()
+            .await
+            .get(&tid_attempts)
+            .cloned()
+            .expect("transfer");
+        assert_eq!(failed_attempts.status, x0x::files::TransferStatus::Failed);
+        assert!(
+            failed_attempts
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Send failed at chunk 0"),
+            "{:?}",
+            failed_attempts.error
+        );
+        assert_eq!(sent_attempts.lock().expect("log").len(), 5);
+        drop(_hook_attempts);
+
+        // Case 2: overall per-chunk wall-clock budget exhausted before 5 attempts.
+        let tid_budget = uuid::Uuid::new_v4().to_string();
+        state.file_transfers.write().await.insert(
+            tid_budget.clone(),
+            x0x::files::TransferState {
+                transfer_id: tid_budget.clone(),
+                direction: x0x::files::TransferDirection::Sending,
+                remote_agent_id: hex::encode(peer.as_bytes()),
+                filename: "retry-budget.bin".to_string(),
+                total_size: payload.len() as u64,
+                bytes_transferred: 0,
+                status: x0x::files::TransferStatus::InProgress,
+                sha256: sha256.clone(),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: Some(source_path_str.clone()),
+                output_path: None,
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+                accept_dispatched: false,
+                chunk_admit_held: false,
+            },
+        );
+        let sent_budget = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook_budget = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            fail_first_egress_sends: Some(Arc::new(AtomicUsize::new(10))),
+            egress_sent: Some(Arc::clone(&sent_budget)),
+            chunk_retry_base_backoff: Some(Duration::from_millis(80)),
+            chunk_retry_budget: Some(Duration::from_millis(120)),
+            ..FileRouteTestHook::default()
+        });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            stream_file_chunks(&state, &tid_budget, &source_path_str, &sha256, &peer),
+        )
+        .await
+        .expect("budget exhaustion must stop within budget");
+        let failed_budget = state
+            .file_transfers
+            .read()
+            .await
+            .get(&tid_budget)
+            .cloned()
+            .expect("transfer");
+        assert_eq!(failed_budget.status, x0x::files::TransferStatus::Failed);
+        assert!(
+            failed_budget
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("budget"),
+            "{:?}",
+            failed_budget.error
+        );
+        let budget_attempts = sent_budget.lock().expect("log").len();
+        assert!(
+            (1..5).contains(&budget_attempts),
+            "expected fewer than 5 attempts before budget expiry, got {budget_attempts}"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_chunk_is_reacked() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, _dir) = route_state().await;
+        tokio::fs::create_dir_all(&state.transfers_dir)
+            .await
+            .expect("transfers dir");
+        let sender = x0x::identity::AgentId([23; 32]);
+        let wrong_sender = x0x::identity::AgentId([24; 32]);
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+
+        let chunk0 = vec![b'a'; x0x::files::DEFAULT_CHUNK_SIZE];
+        let chunk1 = b"tail".to_vec();
+        let mut hasher = Sha256::new();
+        hasher.update(&chunk0);
+        hasher.update(&chunk1);
+        let sha256 = hex::encode(hasher.finalize());
+        let total_size = (chunk0.len() + chunk1.len()) as u64;
+
+        state.file_transfers.write().await.insert(
+            transfer_id.clone(),
+            test_receiving_transfer(&transfer_id, &sender, "dup.bin", total_size, sha256),
+        );
+
+        let sent_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            egress_sent: Some(Arc::clone(&sent_log)),
+            ..FileRouteTestHook::default()
+        });
+
+        let msg0 = x0x::files::FileChunk {
+            transfer_id: transfer_id.clone(),
+            sequence: 0,
+            data: BASE64.encode(&chunk0),
+        };
+        let msg1 = x0x::files::FileChunk {
+            transfer_id: transfer_id.clone(),
+            sequence: 1,
+            data: BASE64.encode(&chunk1),
+        };
+
+        handle_file_chunk(&state, &sender, msg0.clone()).await;
+        wait_for_egress_count(&sent_log, 1).await;
+
+        // Re-deliver chunk 0 (lost ack scenario) while transfer is still InProgress.
+        handle_file_chunk(&state, &sender, msg0.clone()).await;
+        wait_for_egress_count(&sent_log, 2).await;
+        assert_eq!(
+            state
+                .file_transfers
+                .read()
+                .await
+                .get(&transfer_id)
+                .map(|t| t.bytes_transferred),
+            Some(chunk0.len() as u64),
+            "duplicate chunk must not double-count bytes"
+        );
+
+        // Complete the transfer with chunk 1, then re-deliver chunk 1 as a duplicate.
+        handle_file_chunk(&state, &sender, msg1.clone()).await;
+        wait_for_egress_count(&sent_log, 3).await;
+        assert_eq!(
+            state
+                .file_transfers
+                .read()
+                .await
+                .get(&transfer_id)
+                .map(|t| t.status),
+            Some(x0x::files::TransferStatus::Complete)
+        );
+
+        handle_file_chunk(&state, &sender, msg1).await;
+        wait_for_egress_count(&sent_log, 4).await;
+
+        // Wrong sender duplicate must never emit an ack.
+        handle_file_chunk(&state, &wrong_sender, msg0).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let acks: Vec<u64> = sent_log
+            .lock()
+            .expect("egress log")
+            .iter()
+            .filter_map(|m| match m {
+                x0x::files::FileMessage::ChunkAck {
+                    transfer_id: tid,
+                    sequence,
+                } if tid == &transfer_id => Some(*sequence),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acks, vec![0, 0, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn listener_not_blocked_by_slow_ack() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, _dir) = route_state().await;
+        tokio::fs::create_dir_all(&state.transfers_dir)
+            .await
+            .expect("transfers dir");
+        let sender = x0x::identity::AgentId([25; 32]);
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+
+        let chunk0 = vec![b'x'; x0x::files::DEFAULT_CHUNK_SIZE];
+        let chunk1 = b"end".to_vec();
+        let mut hasher = Sha256::new();
+        hasher.update(&chunk0);
+        hasher.update(&chunk1);
+        let sha256 = hex::encode(hasher.finalize());
+        let total_size = (chunk0.len() + chunk1.len()) as u64;
+
+        state.file_transfers.write().await.insert(
+            transfer_id.clone(),
+            test_receiving_transfer(&transfer_id, &sender, "nonblock.bin", total_size, sha256),
+        );
+
+        let gate = empty_hook_notify();
+        let entered = hook_flag();
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            egress_gate: Some(Arc::clone(&gate)),
+            egress_entered: Arc::clone(&entered),
+            ..FileRouteTestHook::default()
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_file_message(
+                &state,
+                &sender,
+                x0x::files::FileMessage::Chunk(x0x::files::FileChunk {
+                    transfer_id: transfer_id.clone(),
+                    sequence: 0,
+                    data: BASE64.encode(&chunk0),
+                }),
+            ),
+        )
+        .await
+        .expect("chunk 0 must return immediately without waiting on slow ack");
+
+        wait_for_flag(&entered).await;
+        assert_eq!(
+            state.file_ack_permits.available_permits(),
+            FILE_ACK_MAX_IN_FLIGHT - 1,
+            "detached ack holds one permit while blocked on egress_gate"
+        );
+
+        // Subsequent chunk and another transfer's offer proceed while chunk 0's ack is stuck.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_file_message(
+                &state,
+                &sender,
+                x0x::files::FileMessage::Chunk(x0x::files::FileChunk {
+                    transfer_id: transfer_id.clone(),
+                    sequence: 1,
+                    data: BASE64.encode(&chunk1),
+                }),
+            ),
+        )
+        .await
+        .expect("chunk 1 must not be blocked by chunk 0's slow ack");
+
+        let offer_id = uuid::Uuid::new_v4().to_string();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_file_message(
+                &state,
+                &sender,
+                x0x::files::FileMessage::Offer(x0x::files::FileOffer {
+                    transfer_id: offer_id.clone(),
+                    filename: "second.bin".to_string(),
+                    size: 10,
+                    sha256: "abc".to_string(),
+                    chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                    total_chunks: 1,
+                }),
+            ),
+        )
+        .await
+        .expect("offer must not be blocked by slow chunk acks");
+
+        assert_eq!(
+            state
+                .file_transfers
+                .read()
+                .await
+                .get(&transfer_id)
+                .map(|t| t.status),
+            Some(x0x::files::TransferStatus::Complete)
+        );
+        assert!(state.file_transfers.read().await.contains_key(&offer_id));
+        assert_eq!(
+            state.file_ack_permits.available_permits(),
+            FILE_ACK_MAX_IN_FLIGHT - 3
+        );
+
+        // Release all gated ack tasks and verify semaphore permits return.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state.file_ack_permits.available_permits() < FILE_ACK_MAX_IN_FLIGHT {
+            gate.notify_waiters();
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "permits did not drain: available={}",
+                    state.file_ack_permits.available_permits()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }

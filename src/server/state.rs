@@ -1759,6 +1759,10 @@ pub(super) struct AppState {
     /// in-flight window. Removed when the transfer terminates. See
     /// `FILE_CHUNK_WINDOW` and `FileChunkAckSlot`.
     pub(super) file_chunk_acks: RwLock<HashMap<String, Arc<FileChunkAckSlot>>>,
+    /// Bounds concurrent detached outbound file chunk/control ACK sends so
+    /// `file_transfer_listener` never blocks on slow reverse delivery while
+    /// avoiding unbounded detached task growth.
+    pub(super) file_ack_permits: Arc<tokio::sync::Semaphore>,
     /// Directory for received file data.
     pub(super) transfers_dir: PathBuf,
     /// Channel to trigger graceful shutdown from the /shutdown endpoint.
