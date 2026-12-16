@@ -2305,6 +2305,14 @@ original error response still answers. The field needs durable delivery: with
 from the start. The CLI refuses `--queue-on-timeout` with `--no-durable-ack`
 and with `--deliver-until-ms`.
 
+Two edge cases follow the retryable-error rule directly under opt-in
+`queue_on_ack_timeout_ms`: an ADR-0043 pairing denial on the raw-QUIC path can
+still surface as `publish_failed`, so it is queued and retried on the bounded
+outbox schedule until `deliver_until_ms` (clamped to 24 h) rather than
+failing immediately; and durable sends carrying exec frames (`EXEC_DM_PREFIX`,
+durable owner token) or owner-to-rider envelopes (`target_sub_agent_id`) are
+likewise queued on the same retryable errors until the horizon expires.
+
 `--queue-on-timeout` takes plain seconds (`900`) or `90s`, `15m`, `2h`. A
 202 still exits 0, so a script must read `outcome`: `queued` is not
 delivered. Text output also prints `QUEUED, not delivered` and the
