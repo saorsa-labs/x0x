@@ -25521,7 +25521,6 @@ impl Agent {
                             &revocation_set,
                             &sender,
                             &machine_id,
-                            verified,
                         )
                         .await;
                 if !rate_exempt

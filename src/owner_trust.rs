@@ -850,16 +850,17 @@ impl OwnerTrust {
     /// Cheap in-memory check for whether `(agent_id, machine_id)` is a cached
     /// same-owner peer (no blocking evidence read, no grant scan). Used on the
     /// pre-decrypt DM rate-limit exemption path so same-owner traffic never
-    /// spends stranger tokens.
-    pub async fn is_cached_same_owner(
+    /// spends stranger tokens. Requires agent↔machine attestation (binding or
+    /// usable evidence) so a spoofed `agent_id` cannot bypass the limiter.
+    pub(crate) async fn is_cached_same_owner(
         &self,
         discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
         revocation_set: &RwLock<RevocationSet>,
         agent_id: &AgentId,
         machine_id: &MachineId,
-        origin_authenticated: bool,
     ) -> bool {
         let now_secs = self.now_unix_secs();
+        let now_ms = now_secs.saturating_mul(1000);
         let (owner, revoked) = {
             let revoked_guard = revocation_set.read().await;
             if revoked_guard.revocation_resync_required() {
@@ -883,17 +884,39 @@ impl OwnerTrust {
                 return false;
             }
         }
-        if !origin_authenticated {
-            match crate::dm_inbox::authenticated_machine_binding(&self.bindings, agent_id).await {
-                Some(bound) if bound == *machine_id => {}
+        let mut evidence_cert = None;
+        match crate::dm_inbox::authenticated_machine_binding(&self.bindings, agent_id).await {
+            Some(bound) if bound == *machine_id => {}
+            Some(_) => return false,
+            None => match self.evidence() {
+                Some(runtime) if runtime.ready_now() => {
+                    match runtime.try_usable(*agent_id, *machine_id, now_ms) {
+                        Ok(Some(view)) => {
+                            evidence_cert = view.certificate.clone();
+                        }
+                        Ok(None) | Err(()) => return false,
+                    }
+                }
                 _ => return false,
-            }
+            },
         }
         let cert = {
             let cache = discovery_cache.read().await;
             cache
                 .get(agent_id)
                 .and_then(|entry| entry.agent_certificate.clone())
+        }
+        .or(evidence_cert);
+        let cert = match cert {
+            Some(cert) => Some(cert),
+            None => self.evidence().and_then(|runtime| {
+                runtime
+                    .ready_now()
+                    .then(|| runtime.try_usable(*agent_id, *machine_id, now_ms).ok())
+                    .flatten()
+                    .flatten()
+                    .and_then(|view| view.certificate.clone())
+            }),
         };
         let Some(cert) = cert else {
             return false;

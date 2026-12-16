@@ -4452,7 +4452,6 @@ impl InboxPipeline {
         base_decision: TrustDecision,
         sender_agent_id: &AgentId,
         sender_machine_id: &MachineId,
-        origin_authenticated: bool,
     ) -> bool {
         if matches!(
             base_decision,
@@ -4472,7 +4471,6 @@ impl InboxPipeline {
                     &self.revocation_set,
                     sender_agent_id,
                     sender_machine_id,
-                    origin_authenticated,
                 )
                 .await;
         }
@@ -4810,12 +4808,7 @@ impl InboxPipeline {
 
         // Bound KEM decapsulation CPU from untrusted strangers.
         let rate_exempt = self
-            .is_pre_decrypt_rate_limit_exempt(
-                base_decision,
-                &sender_agent_id,
-                &sender_machine_id,
-                origin_authenticated,
-            )
+            .is_pre_decrypt_rate_limit_exempt(base_decision, &sender_agent_id, &sender_machine_id)
             .await;
         if !rate_exempt
             && !self
@@ -16571,5 +16564,66 @@ pub(crate) mod tests {
         assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
         assert!(harness.receiver.try_recv().is_some());
         assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_spoofed_agent_without_binding_spends_stranger_tokens() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let sender = test_keypair();
+        let spoofed_machine = MachineKeypair::generate().expect("spoofed machine");
+        let (mut harness, discovery_cache, _devices, _dm_requests, _hist) =
+            setup_2470_harness(&local_owner, &sender, &spoofed_machine, None, false).await;
+
+        harness
+            .pipeline
+            .authenticated_machine_bindings
+            .write()
+            .await
+            .clear_for_test();
+        let cert = crate::identity::AgentCertificate::issue(&local_owner, &sender).expect("cert");
+        discovery_cache.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, spoofed_machine.machine_id(), Some(cert)),
+        );
+
+        harness.pipeline.stranger_rate_limiter = Arc::new(
+            crate::dm_requests::DualTokenBucketLimiter::new(crate::dm_requests::RateLimitConfig {
+                per_sender_per_sec: 0.0,
+                per_sender_burst: 0.0,
+                global_per_sec: 0.0,
+                global_burst: 0.0,
+                max_senders: 4,
+            }),
+        );
+
+        send_payload(
+            &harness,
+            &sender,
+            &spoofed_machine,
+            0xEF,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"spoofed same-owner".to_vec(),
+        )
+        .await;
+
+        assert_eq!(
+            harness
+                .pipeline
+                .dm
+                .diagnostics_snapshot()
+                .stats
+                .incoming_stranger_rate_limited,
+            1,
+            "spoofed same-owner agent_id without binding or evidence must spend stranger tokens"
+        );
+        assert_eq!(
+            harness
+                .pipeline
+                .decrypt_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "rate-limited frame must be dropped pre-decrypt"
+        );
+        assert!(harness.receiver.try_recv().is_none());
     }
 }
