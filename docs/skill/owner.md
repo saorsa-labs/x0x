@@ -119,7 +119,7 @@ curl -X POST "http://$API/owner/riders" -H "Authorization: Bearer $TOKEN" -H "Co
 
 ### 3.3 What a rider CAN and CANNOT do
 
-Rider tokens are **deny-by-default**: unlisted routes return **403** before any handler runs. `/rider/*` routes also refuse owner and session tokens (**403**) and accept only a rider `Authorization: Bearer` header (never `?token=`; see [SKILL.md Start here](../../SKILL.md#start-here)).
+Rider tokens are **deny-by-default**: unlisted routes return **403** before any handler runs. `/rider/*` routes also refuse owner and session tokens (**403**, **401** on `/rider/refresh`) and accept only a rider `Authorization: Bearer` header (never `?token=`; see [SKILL.md Start here](../../SKILL.md#start-here)).
 
 | A rider token CAN | A rider token CANNOT (403) |
 |---|---|
