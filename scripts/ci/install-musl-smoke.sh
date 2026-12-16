@@ -30,8 +30,9 @@ X0X=x0x
 
 dump_logs() {
     for n in "$A" "$B"; do
-        f="$DATA_ROOT/x0x-$n/x0xd.log"
-        if [ -f "$f" ]; then echo "--- tail $f" >&2; tail -n 40 "$f" >&2; fi
+        for f in "$DATA_ROOT/x0x-$n/logs/x0xd.log" "$DATA_ROOT/x0x-$n/x0xd.log"; do
+            if [ -f "$f" ]; then echo "--- tail $f" >&2; tail -n 40 "$f" >&2; fi
+        done
     done
     return 0
 }
@@ -57,6 +58,9 @@ echo "== libc: $(getconf GNU_LIBC_VERSION 2>/dev/null || ldd --version 2>&1 | he
 if [ -n "${SMOKE_BIN_DIR:-}" ]; then
     BIN_DIR="$SMOKE_BIN_DIR"
 else
+    if ! printf '%s' "$SMOKE_TAG" | grep -Eqx 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'; then
+        fail "SMOKE_TAG must be a stable vX.Y.Z tag, got '$SMOKE_TAG'"
+    fi
     sed "s/@X0X_INSTALL_TAG@/$SMOKE_TAG/" "$REPO_DIR/scripts/install.sh" > "$WORK/install.sh"
     grep -q "PINNED_TAG=\"$SMOKE_TAG\"" "$WORK/install.sh" || fail "could not stamp the installer with $SMOKE_TAG"
     echo "== install.sh --no-start (pinned $SMOKE_TAG)"
@@ -83,6 +87,10 @@ bootstrap_peers = ["127.0.0.1:$4"]
 mdns_enabled = false
 port_mapping_enabled = false
 log_level = "info"
+
+# No GitHub release polling and no self-upgrade while the test runs.
+[update]
+enabled = false
 TOML
 }
 write_config "$A" "$PORT_A" "$API_A" "$PORT_B"
@@ -123,7 +131,7 @@ send_and_expect() { # from_api from_token to_id to_api to_token label
     curl -NsS -m 12 -H "Authorization: Bearer $5" "http://127.0.0.1:$4/direct/events" > "$EVT" 2>/dev/null &
     LPID=$!
     sleep 1
-    S=$(api_post "$1" "$2" /direct/send "{\"agent_id\":\"$3\",\"payload\":\"$PAY\"}" 2>&1) || { kill "$LPID" 2>/dev/null; fail "$6: send failed: $S"; }
+    S=$(api_post "$1" "$2" /direct/send "{\"agent_id\":\"$3\",\"payload\":\"$PAY\"}" 2>&1) || { kill "$LPID" 2>/dev/null || true; fail "$6: send failed: $S"; }
     n=0
     while [ $n -lt 10 ]; do
         if grep -q "$PAY" "$EVT"; then break; fi
@@ -146,9 +154,9 @@ echo "   PASS 16-message burst"
 # Isolation guard: each daemon may know only the other one.
 for p in "$API_A:$TOKEN_A" "$API_B:$TOKEN_B"; do
     H=$(api_get "${p%%:*}" "${p#*:}" /health)
-    PEERS=$(printf '%s' "$H" | sed -n 's/.*"peers":\([0-9]*\).*/\1/p')
+    PEERS=$(printf '%s' "$H" | sed -n 's/.*"peers":\([0-9][0-9]*\).*/\1/p')
     echo "   health peers=$PEERS"
-    if [ -z "$PEERS" ] || [ "$PEERS" -gt 1 ]; then fail "unexpected peer count $PEERS (only the other loopback daemon is allowed): $H"; fi
+    if [ -z "$PEERS" ] || [ "$PEERS" -ne 1 ]; then fail "unexpected peer count '$PEERS' (exactly the other loopback daemon is expected): $H"; fi
 done
 
 for n in "$A" "$B"; do

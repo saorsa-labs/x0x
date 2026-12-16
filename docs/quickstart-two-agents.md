@@ -138,7 +138,7 @@ agent's first DM to another owner's agent is refused with HTTP 403
 `recipient_rejected` (`reason: "reject_unverified_sender"`) until the
 recipient marks it trusted and you send again — even after `x0x setup`,
 because owner keys are not announced by default. A DM is held for approval
-(`reason: "queued_pending_approval"`) only if the sender has an owner key
+(`reason: "queued_pending_approval"`, still a 403 to the sender) only if the sender has an owner key
 and has announced it with `x0x announce --include-user --consent`. Mark each
 peer as `trusted` on the receiving side before sending:
 
