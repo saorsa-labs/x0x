@@ -3461,14 +3461,48 @@ mod tests {
     #[tokio::test]
     async fn rider_dm_send_remote_inbound_commits_before_waking_rider_wake_tx() {
         let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
-        let (state, dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let (pk, sk) = owner_kp.to_bytes();
+        let owner_clone = x0x::identity::UserKeypair::from_bytes(&pk, &sk).unwrap();
+        let net_cfg = x0x::network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bootstrap_nodes: Vec::new(),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..x0x::network::NetworkConfig::default()
+        };
+        let agent = Arc::new(
+            x0x::Agent::builder()
+                .with_machine_key(data_dir.join("machine.key"))
+                .with_agent_key(x0x::identity::AgentKeypair::generate().unwrap())
+                .with_user_key(owner_clone)
+                .with_agent_cert_path(data_dir.join("agent.cert"))
+                .with_peer_cache_disabled()
+                .with_contact_store_path(data_dir.join("contacts.json"))
+                .with_network_config(net_cfg)
+                .with_history(x0x::history::HistoryConfig {
+                    enabled: true,
+                    db_path: Some(data_dir.join("history.db")),
+                    ..x0x::history::HistoryConfig::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        agent.join_network().await.unwrap();
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            data_dir, agent,
+        )
+        .await
+        .unwrap();
         state
             .agent
             .history()
             .expect("history enabled")
             .set_rider_dm_wake_tx(state.rider_wake_tx.clone());
         let devices = Arc::new(
-            x0x::owner_sync::OwnerSyncStore::load(&dir.path().join("devices"))
+            x0x::owner_sync::OwnerSyncStore::load(&data_dir.join("devices"))
                 .await
                 .unwrap(),
         );
@@ -3511,12 +3545,20 @@ mod tests {
             .await
             .unwrap();
 
+        state
+            .agent
+            .start_dm_inbox(
+                Arc::clone(&state.agent_kem_keypair),
+                x0x::dm_inbox::DmInboxConfig::default(),
+            )
+            .await
+            .expect("start_dm_inbox");
+
         let (target_rec, target_actor) =
             issue_delegated_rider_for_test(&state, &owner_kp, &["inbox:read", "dm:read"]).await;
         let remote_sub = x0x::identity::AgentKeypair::generate().unwrap();
         let remote_sub_hex = hex::encode(remote_sub.agent_id().as_bytes());
         let remote_daemon_hex = hex::encode(remote_daemon.agent_id().as_bytes());
-        let remote_machine_hex = hex::encode(remote_machine.as_bytes());
         let now = unix_now_secs();
         let remote_cert_sub =
             x0x::identity::AgentCertificate::issue(&owner_kp, &remote_sub).unwrap();
@@ -3550,42 +3592,74 @@ mod tests {
         };
         let payload = serde_json::to_vec(&envelope).unwrap();
 
+        let created_at_ms = x0x::dm::now_unix_ms();
+        let expires_at_ms = created_at_ms + 60_000;
+        let request_id = [0x42u8; 16];
+        let body = x0x::dm::EnvelopeBuilder::build_payload_body_versioned_ref(
+            x0x::dm::DM_PROTOCOL_VERSION,
+            &request_id,
+            remote_daemon.agent_id().as_bytes(),
+            remote_machine.as_bytes(),
+            state.agent.agent_id().as_bytes(),
+            created_at_ms,
+            expires_at_ms,
+            &payload,
+            None,
+            &state.agent_kem_keypair.public_bytes,
+        )
+        .expect("build payload body");
+        let mut dm_envelope = x0x::dm::DmEnvelope {
+            protocol_version: x0x::dm::DM_PROTOCOL_VERSION,
+            request_id,
+            sender_agent_id: *remote_daemon.agent_id().as_bytes(),
+            sender_machine_id: *remote_machine.as_bytes(),
+            recipient_agent_id: *state.agent.agent_id().as_bytes(),
+            created_at_unix_ms: created_at_ms,
+            expires_at_unix_ms: expires_at_ms,
+            body,
+            signature: Vec::new(),
+            origin_attestation: None,
+        };
+        let signed = dm_envelope.signed_bytes().unwrap();
+        let sig = ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa(
+            remote_daemon.secret_key(),
+            &signed,
+        )
+        .unwrap();
+        dm_envelope.signature = sig.as_bytes().to_vec();
+        let mut attestation = x0x::dm::DmOriginAttestation::for_envelope(
+            &dm_envelope,
+            remote_machine_kp.public_key().as_bytes().to_vec(),
+        );
+        attestation.sign(&remote_machine_kp).unwrap();
+        dm_envelope.origin_attestation = Some(attestation);
+        let wire_bytes = bytes::Bytes::from(dm_envelope.to_wire_bytes().unwrap());
+
         let mut wake_rx = state.rider_wake_tx.subscribe();
-        // Direct-messaging ingress without a committed history row must NOT wake prematurely.
-        state
+        let delivery = state
             .agent
-            .direct_messaging()
-            .handle_incoming(
-                remote_machine,
+            .pubsub()
+            .expect("pubsub")
+            .deliver_terminal_local(
+                x0x::dm::dm_inbox_topic(&state.agent.agent_id()),
                 remote_daemon.agent_id(),
-                payload.clone(),
-                true,
-                Some(x0x::trust::TrustDecision::Accept),
-                None,
+                remote_daemon.public_key().as_bytes().to_vec(),
+                wire_bytes.clone(),
+                [0x42u8; 32],
             )
             .await;
         assert!(
-            wake_rx.try_recv().is_err(),
-            "wake must not fire before history commit"
+            matches!(
+                delivery,
+                x0x::gossip::pubsub::TerminalLocalDelivery::Delivered(_)
+            ),
+            "expected Delivered, got {delivery:?}"
         );
 
-        // Once the inbound row commits to SQLite history, the writer fires the wake.
-        insert_dm_history_row(
-            &state,
-            1,
-            &remote_daemon_hex,
-            Some(&remote_daemon_hex),
-            Some(&remote_machine_hex),
-            x0x::history::Direction::Inbound,
-            now,
-            payload,
-        )
-        .await;
-
-        let woken = tokio::time::timeout(Duration::from_millis(200), wake_rx.recv()).await;
+        let woken = tokio::time::timeout(Duration::from_secs(2), wake_rx.recv()).await;
         assert!(
             woken.is_ok(),
-            "committed inbound RiderDmEnvelope must signal rider_wake_tx"
+            "committed inbound RiderDmEnvelope via DmInboxService must signal rider_wake_tx"
         );
 
         let inbox_resp = rider_inbox(
@@ -3607,6 +3681,36 @@ mod tests {
             .decode(items[0]["body_b64"].as_str().unwrap())
             .unwrap();
         assert_eq!(decoded, b"hello from remote machine");
+        assert_eq!(items[0]["addressed_to_me"], true);
+
+        // Redelivering the same DM envelope must be deduplicated without waking again.
+        let redelivery = state
+            .agent
+            .pubsub()
+            .expect("pubsub")
+            .deliver_terminal_local(
+                x0x::dm::dm_inbox_topic(&state.agent.agent_id()),
+                remote_daemon.agent_id(),
+                remote_daemon.public_key().as_bytes().to_vec(),
+                wire_bytes,
+                [0x43u8; 32],
+            )
+            .await;
+        assert!(
+            matches!(
+                redelivery,
+                x0x::gossip::pubsub::TerminalLocalDelivery::Delivered(_)
+            ),
+            "expected Delivered, got {redelivery:?}"
+        );
+        let dup_wake = tokio::time::timeout(Duration::from_millis(150), wake_rx.recv()).await;
+        assert!(
+            dup_wake.is_err(),
+            "duplicate inbound RiderDmEnvelope must not wake rider_wake_tx again"
+        );
+
+        state.agent.stop_dm_inbox().await;
+        state.agent.shutdown().await;
     }
 
     #[tokio::test]

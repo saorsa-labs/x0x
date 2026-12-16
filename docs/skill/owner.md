@@ -89,15 +89,17 @@ Keep `user.key` on Machine 1 only, and run Machine 2 with an owner-issued `agent
    x0x sync enroll <M2_MACHINE_ID>
    ```
 
-6. **Manual step on Machine 2 — accept Machine 1's DMs:** Because Machine 2 holds no `user.key`, it has no owner device store and does not accept Machine 1 via same-owner trust today. DMs from Machine 1 wait in Machine 2's request queue (`GET /direct/requests`, reason `queued_pending_approval`). Trust Machine 1 explicitly on Machine 2:
+6. **Manual step on Machine 2 — accept Machine 1's DMs:** Because Machine 2 holds no `user.key`, it has no owner device store and does not accept Machine 1 automatically via same-owner rules today. DMs from Machine 1 wait in Machine 2's request queue (`GET /direct/requests`, reason `queued_pending_approval`). Allow Machine 1 explicitly on Machine 2:
 
    ```bash
-   x0x contacts trust <M1_AGENT_ID> trusted
+   x0x trust set <M1_AGENT_ID> trusted
+   # or:
+   x0x contacts update <M1_AGENT_ID> --trust trusted
    ```
 
    Or accept the queued request with `POST /direct/requests/<REQUEST_ID>/accept` (`{"trust_sender":true}`).
 
-Limits for Option 1: a certificate-only machine cannot run `x0x setup`, cannot enroll riders (`POST /owner/riders` requires `user.key`), and cannot run `x0x sync enroll`.
+Limits for Option 1: do not run `x0x setup` on a certificate-only machine; it creates a different owner. A certificate-only machine also cannot enroll riders (`POST /owner/riders` requires `user.key`) and cannot run `x0x sync enroll`.
 
 **Option 2 — Second owner machine (same `user.key` on both machines):**
 
@@ -119,8 +121,8 @@ Once both machines enroll each other and exchange consented announcements, both 
 **Manual steps that remain today:**
 
 - **No auto-enrollment:** x0xd never auto-enrolls discovered peer machines; run `x0x sync enroll <MACHINE_ID>` manually.
-- **No cert-only same-owner DM acceptance:** on a cert-only machine without `user.key`, trust Machine 1 manually with `x0x contacts trust <M1_AGENT_ID> trusted` or accept its queued request.
-- **Rider DM addressing and wake:** `POST /rider/dm/send` takes raw 64-hex `(daemon_agent_id, target_sub_agent_id)` pairs (read from `GET /rider/directory`). Committed rider DMs wake live `/rider/events` SSE streams immediately, both locally and from remote peers; sleeping headless harnesses still wake only on group messages, not DMs.
+- **No cert-only same-owner DM acceptance:** on a cert-only machine without `user.key`, allow Machine 1 manually with `x0x trust set <M1_AGENT_ID> trusted` (or `x0x contacts update <M1_AGENT_ID> --trust trusted`) or accept its queued request.
+- **Rider DM addressing and wake:** `POST /rider/dm/send` takes raw 64-hex `(daemon_agent_id, target_sub_agent_id)` targets (read from `GET /rider/directory`). Committed rider DMs wake live `/rider/events` SSE streams immediately, both locally and from remote peers; sleeping headless harnesses still wake only on group messages, not DMs.
 
 Then, on the seating device:
 

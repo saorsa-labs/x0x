@@ -180,3 +180,39 @@ fn cli_names_are_unique() {
         dupes.join("\n")
     );
 }
+
+#[test]
+fn manifest_covers_user_id_and_announce_consent_endpoints() {
+    let raw = std::fs::read_to_string(manifest_abs_path()).expect("read api-manifest.json");
+    let manifest: serde_json::Value = serde_json::from_str(&raw).expect("parse api-manifest.json");
+    let endpoints = manifest["endpoints"]
+        .as_array()
+        .expect("manifest endpoints array");
+
+    let user_id = endpoints
+        .iter()
+        .find(|ep| ep["method"] == "GET" && ep["path"] == "/agent/user-id")
+        .expect("GET /agent/user-id in manifest");
+    assert_eq!(user_id["cli_name"], "agent user-id");
+
+    let announce = endpoints
+        .iter()
+        .find(|ep| ep["method"] == "POST" && ep["path"] == "/announce")
+        .expect("POST /announce in manifest");
+    assert_eq!(announce["cli_name"], "announce");
+    let fields = announce["request"]["fields"]
+        .as_array()
+        .expect("POST /announce request fields");
+    for (name, cli) in [
+        ("include_user_identity", "--include-user"),
+        ("human_consent", "--consent"),
+        ("withdraw_consent", "--withdraw-consent"),
+    ] {
+        assert!(
+            fields
+                .iter()
+                .any(|f| f["name"] == name && f["cli"] == cli && f["in"] == "body"),
+            "POST /announce manifest missing field {name} ({cli}): {fields:?}"
+        );
+    }
+}

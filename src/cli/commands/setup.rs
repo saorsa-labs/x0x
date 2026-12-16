@@ -412,6 +412,8 @@ enum AnnounceState {
     /// A dry run: consented announce would be sent.
     Planned,
     Skipped,
+    /// Announce failed; consent was not recorded and setup continued.
+    Failed,
 }
 
 #[derive(Debug, Serialize)]
@@ -1153,7 +1155,9 @@ pub(crate) async fn run_with<D: DaemonControl>(
         started,
         restarted,
     });
-    report.announce_owner = Some(ensure_owner_announced(&client, &plan, options, out).await?);
+    report.announce_owner = Some(
+        ensure_owner_announced(host, &client, &plan, options, &mut report.warnings, out).await?,
+    );
 
     let registry = registered_agents(&client).await?;
     for (agent, hook) in selection.agents.iter().zip(looked.hooks) {
@@ -1299,9 +1303,11 @@ async fn ensure_owner_loaded<D: DaemonControl>(
 }
 
 async fn ensure_owner_announced(
+    host: &Host,
     client: &DaemonClient,
     plan: &Plan,
     options: &Options,
+    warnings: &mut Vec<String>,
     out: &mut dyn Write,
 ) -> Result<AnnounceState> {
     let (_, already_consented) = daemon_owner_and_consent(client).await?;
@@ -1311,7 +1317,7 @@ async fn ensure_owner_announced(
     if !plan.announce_owner || options.no_announce_owner {
         return Ok(AnnounceState::Skipped);
     }
-    client
+    match client
         .post(
             "/announce",
             &serde_json::json!({
@@ -1320,9 +1326,23 @@ async fn ensure_owner_announced(
             }),
         )
         .await
-        .context("could not announce your owner identity")?;
-    writeln!(out, "Owner identity announced (consent saved).")?;
-    Ok(AnnounceState::Consented)
+    {
+        Ok(_) => {
+            writeln!(out, "Owner identity announced (consent saved).")?;
+            Ok(AnnounceState::Consented)
+        }
+        Err(err) => {
+            let x0x = host.x0x_command();
+            writeln!(
+                out,
+                "Owner identity was not announced ({err}); consent was not saved. Continuing with setup."
+            )?;
+            warnings.push(format!(
+                "Owner identity was not announced ({err}); consent was not recorded. Run `{x0x} announce --include-user --consent` to retry."
+            ));
+            Ok(AnnounceState::Failed)
+        }
+    }
 }
 
 async fn connect_agent(
@@ -1615,6 +1635,12 @@ fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Repo
         .map(|command| path_advice(host, hook_program(command)));
 
     let mut steps: Vec<String> = Vec::new();
+    if report.announce_owner == Some(AnnounceState::Failed) {
+        steps.push(format!(
+            "Announce your owner identity once the daemon is connected:\n       \
+             {x0x} announce --include-user --consent"
+        ));
+    }
     if report.owner.as_ref().is_some_and(|owner| owner.created) {
         steps.push(format!(
             "Keep a backup of {} somewhere safe.",
@@ -2836,10 +2862,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn announce_failure_surfaces_error_without_reporting_consent() {
+    async fn announce_failure_warns_and_continues_setup() {
         let mut rig = rig(&["claude", "gemini", "x0x"]).await;
         rig.world.lock().unwrap().announce_status = Some(500);
-        let (res, _) = rig
+        let (res, out) = rig
             .run(
                 &Options {
                     yes: true,
@@ -2848,12 +2874,36 @@ mod tests {
                 &mut Script::default(),
             )
             .await;
-        let err = format!("{:#}", res.unwrap_err());
-        assert!(
-            err.contains("could not announce your owner identity"),
-            "{err}"
-        );
+        let report = res.expect("failed /announce must not abort setup");
+        assert_eq!(report.announce_owner, Some(AnnounceState::Failed));
         assert!(!rig.world.lock().unwrap().user_identity_consented);
+        assert!(report.ready);
+        assert_eq!(report.agents.len(), 2);
+        assert!(report
+            .agents
+            .iter()
+            .all(|agent| agent.enrolled == Enrolled::New && agent.hook.state == HookState::Added));
+        assert!(report.test_message.as_ref().is_some_and(|t| t.delivered));
+        assert!(
+            report.warnings.iter().any(|w| {
+                w.contains("not announced") && w.contains("announce --include-user --consent")
+            }),
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .next_steps
+                .iter()
+                .any(|s| s.contains("announce --include-user --consent")),
+            "next_steps: {:?}",
+            report.next_steps
+        );
+        assert!(out.contains("Warning:"), "{out}");
+        assert!(
+            !out.contains("Owner identity announced (consent saved)."),
+            "{out}"
+        );
     }
 
     #[test]

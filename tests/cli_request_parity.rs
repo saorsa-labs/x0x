@@ -1682,3 +1682,24 @@ fn request_kind(ep: &EndpointDef) -> &'static str {
         RequestSpec::Passthrough => "Passthrough",
     }
 }
+
+#[test]
+fn setup_cli_exposes_no_announce_owner_flag() {
+    let out = run_cli(&["setup".to_string(), "--help".to_string()])
+        .unwrap_or_else(|e| panic!("failed to spawn {}: {e}", bin_path()));
+    assert!(
+        out.status.success(),
+        "`x0x setup --help` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let surface = parse_help_surface(&String::from_utf8_lossy(&out.stdout));
+    assert!(
+        surface.flags.contains("--no-announce-owner"),
+        "expected `--no-announce-owner` in `x0x setup --help` flags: {:?}",
+        surface.flags
+    );
+    assert!(
+        !surface.value_flags.contains("--no-announce-owner"),
+        "`--no-announce-owner` must be a boolean switch, not a value flag"
+    );
+}
