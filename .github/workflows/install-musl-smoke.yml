@@ -1,0 +1,52 @@
+name: Install musl smoke
+
+# #2639: the signed v0.64.0 static musl build must install through scripts/install.sh
+# and run on hosts the glibc build cannot (Debian 12, Ubuntu 22.04) and on
+# Alpine. Two named x0xd instances run on loopback only (private plane id, no
+# mDNS, no UPnP, bootstrap_peers = the other instance), so nothing here talks to
+# the production mesh. Exercises jemalloc on musl (#1172).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Signed release tag to install (stable vX.Y.Z)"
+        default: v0.64.0
+        type: string
+  pull_request:
+    paths:
+      - scripts/install.sh
+      - scripts/ci/install-musl-smoke.sh
+      - .github/workflows/install-musl-smoke.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-musl-smoke-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  musl-smoke:
+    name: musl smoke (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "ubuntu:22.04", "alpine:latest"]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install and smoke-test in ${{ matrix.image }}
+        env:
+          SMOKE_TAG: ${{ inputs.tag || 'v0.64.0' }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          case "$SMOKE_TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "refusing tag '$SMOKE_TAG'"; exit 1 ;;
+          esac
+          docker run --rm \
+            -v "$PWD:/work:ro" -w /work \
+            -e SMOKE_TAG -e REPO_DIR=/work \
+            "$IMAGE" sh /work/scripts/ci/install-musl-smoke.sh
