@@ -1935,7 +1935,18 @@ async fn resync_hold_fails_closed_in_is_owner_trusted_and_try_verified_sender_ow
     );
     assert!(
         !fix.trust
-            .is_cached_same_owner(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id,)
+            .is_cached_same_owner(
+                &fix.cache,
+                &fix.revocations,
+                &fix.agent_id,
+                &fix.machine_id,
+                true,
+            )
+            .await
+    );
+    assert!(
+        !fix.trust
+            .is_cached_same_owner_dm(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
             .await
     );
     assert_eq!(
@@ -1965,8 +1976,20 @@ async fn same_owner_autolink_rule5_intact_unenrolled_not_owner_trusted() {
     );
     assert!(
         fix.trust
-            .is_cached_same_owner(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id,)
+            .is_cached_same_owner_dm(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
             .await
+    );
+    assert!(
+        !fix.trust
+            .is_cached_same_owner(
+                &fix.cache,
+                &fix.revocations,
+                &fix.agent_id,
+                &fix.machine_id,
+                true,
+            )
+            .await,
+        "public v0.64 is_cached_same_owner must retain enrolment-required semantics"
     );
 
     assert!(
@@ -2012,7 +2035,7 @@ async fn same_owner_autolink_cached_same_owner_requires_attestation() {
     // 1. Matching authenticated binding -> true.
     assert!(
         fix.trust
-            .is_cached_same_owner(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .is_cached_same_owner_dm(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
             .await
     );
 
@@ -2028,7 +2051,7 @@ async fn same_owner_autolink_cached_same_owner_requires_attestation() {
     fix.with_bindings(wrong_bindings);
     assert!(
         !fix.trust
-            .is_cached_same_owner(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .is_cached_same_owner_dm(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
             .await
     );
 
@@ -2036,7 +2059,7 @@ async fn same_owner_autolink_cached_same_owner_requires_attestation() {
     fix.with_bindings(AuthenticatedMachineBindings::default());
     assert!(
         !fix.trust
-            .is_cached_same_owner(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .is_cached_same_owner_dm(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
             .await
     );
 
@@ -2071,7 +2094,7 @@ async fn same_owner_autolink_cached_same_owner_requires_attestation() {
 
     assert!(
         fix.trust
-            .is_cached_same_owner(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .is_cached_same_owner_dm(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
             .await
     );
 }

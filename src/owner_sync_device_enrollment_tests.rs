@@ -2038,10 +2038,8 @@ async fn same_owner_autolink_auto_enroll_guards_foreign_tombstoned_revoked_block
     // attempt reaches the per-machine cooldown check.
     service
         .store()
-        .devices
-        .write()
-        .await
-        .remove(&rl_machine.machine_id().0);
+        .clear_device_without_tombstone_for_test(&rl_machine.machine_id())
+        .await;
     assert!(
         !service
             .try_auto_enroll_same_owner(rl_agent2.agent_id(), Some(rl_cert2.clone()), &mut limiter)
@@ -2234,5 +2232,587 @@ async fn same_owner_autolink_busy_evidence_retries_and_enrolls_when_ready() {
             "bounded Busy retry must auto-enroll once evidence becomes ready"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn same_owner_autolink_renews_near_expiry_and_respects_guards_and_manual_enrolment() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let owner = owner_kp(0x39);
+    let agent = offline_agent_with_optional_owner(dir.path(), "renew", Some(owner_kp(0x39))).await;
+    let service = OwnerSyncService::new(Arc::clone(&agent), &dir.path().join("sync"))
+        .await
+        .expect("service");
+    agent.install_owner_device_store(Arc::clone(service.store()));
+    let mut limiter = ReannounceLimiter::new(OWNER_AUTO_ENROLL_MIN_INTERVAL);
+
+    let day_ms = 24 * 60 * 60 * 1000u64;
+    let ttl_ms = u64::try_from(AUTO_ENROLL_TTL.as_millis()).expect("ttl fits u64");
+    let now = now_ms();
+
+    // 1. Near-expiry auto-enrolment (5d left, inside 7d window) -> renewed to ~now + 30d.
+    let near_agent = crate::identity::AgentKeypair::generate().expect("near agent");
+    let near_machine = crate::identity::MachineKeypair::generate().expect("near machine");
+    let near_cert = crate::identity::AgentCertificate::issue(&owner, &near_agent).expect("cert");
+    let old_enrolled_at = now.saturating_sub(25 * day_ms);
+    let old_expiry = now.saturating_add(5 * day_ms);
+    service
+        .store()
+        .enroll(
+            OwnerEnrollment::sign(
+                near_machine.machine_id(),
+                &owner,
+                old_enrolled_at,
+                Some(old_expiry),
+            )
+            .expect("sign near"),
+        )
+        .await
+        .expect("enroll near");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            near_agent.agent_id(),
+            near_machine.machine_id(),
+        )
+        .await;
+    assert!(
+        service
+            .try_auto_enroll_same_owner(near_agent.agent_id(), Some(near_cert), &mut limiter)
+            .await,
+        "near-expiry auto-enrolment must renew"
+    );
+    let renewed = service
+        .store()
+        .enrolled_devices()
+        .await
+        .into_iter()
+        .find(|e| e.machine_id == near_machine.machine_id().0)
+        .expect("renewed row");
+    assert!(renewed.enrolled_at_ms >= now);
+    assert_eq!(
+        renewed.expires_at_ms,
+        Some(renewed.enrolled_at_ms.saturating_add(ttl_ms))
+    );
+
+    // 2. Far-from-expiry auto-enrolment (20d left, outside 7d window) -> not renewed.
+    let far_agent = crate::identity::AgentKeypair::generate().expect("far agent");
+    let far_machine = crate::identity::MachineKeypair::generate().expect("far machine");
+    let far_cert = crate::identity::AgentCertificate::issue(&owner, &far_agent).expect("cert");
+    let far_enrolled_at = now.saturating_sub(10 * day_ms);
+    let far_expiry = now.saturating_add(20 * day_ms);
+    service
+        .store()
+        .enroll(
+            OwnerEnrollment::sign(
+                far_machine.machine_id(),
+                &owner,
+                far_enrolled_at,
+                Some(far_expiry),
+            )
+            .expect("sign far"),
+        )
+        .await
+        .expect("enroll far");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            far_agent.agent_id(),
+            far_machine.machine_id(),
+        )
+        .await;
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(far_agent.agent_id(), Some(far_cert), &mut limiter)
+            .await
+    );
+    let far_kept = service
+        .store()
+        .enrolled_devices()
+        .await
+        .into_iter()
+        .find(|e| e.machine_id == far_machine.machine_id().0)
+        .expect("far kept");
+    assert_eq!(far_kept.enrolled_at_ms, far_enrolled_at);
+    assert_eq!(far_kept.expires_at_ms, Some(far_expiry));
+
+    // 3. Manual indefinite enrolment (expires_at_ms = None) -> semantics preserved.
+    let manual_agent = crate::identity::AgentKeypair::generate().expect("manual agent");
+    let manual_machine = crate::identity::MachineKeypair::generate().expect("manual machine");
+    let manual_cert =
+        crate::identity::AgentCertificate::issue(&owner, &manual_agent).expect("cert");
+    let manual_ts = now.saturating_sub(40 * day_ms);
+    service
+        .store()
+        .enroll(
+            OwnerEnrollment::sign(manual_machine.machine_id(), &owner, manual_ts, None)
+                .expect("sign manual"),
+        )
+        .await
+        .expect("enroll manual");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            manual_agent.agent_id(),
+            manual_machine.machine_id(),
+        )
+        .await;
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(manual_agent.agent_id(), Some(manual_cert), &mut limiter)
+            .await
+    );
+    let manual_kept = service
+        .store()
+        .enrolled_devices()
+        .await
+        .into_iter()
+        .find(|e| e.machine_id == manual_machine.machine_id().0)
+        .expect("manual kept");
+    assert_eq!(manual_kept.enrolled_at_ms, manual_ts);
+    assert_eq!(manual_kept.expires_at_ms, None);
+
+    // 4. Already pinned to cert.not_after inside renew window -> must not extend or churn.
+    let short_agent = crate::identity::AgentKeypair::generate().expect("short agent");
+    let short_machine = crate::identity::MachineKeypair::generate().expect("short machine");
+    let short_not_after_secs = (now / 1000) + (2 * 24 * 60 * 60);
+    let short_cert = crate::identity::AgentCertificate::issue_with_expiry(
+        &owner,
+        &short_agent,
+        Some(short_not_after_secs),
+    )
+    .expect("short cert");
+    let short_enrolled_at = now.saturating_sub(5 * day_ms);
+    let short_expiry = short_not_after_secs.saturating_mul(1000);
+    service
+        .store()
+        .enroll(
+            OwnerEnrollment::sign(
+                short_machine.machine_id(),
+                &owner,
+                short_enrolled_at,
+                Some(short_expiry),
+            )
+            .expect("sign short"),
+        )
+        .await
+        .expect("enroll short");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            short_agent.agent_id(),
+            short_machine.machine_id(),
+        )
+        .await;
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(short_agent.agent_id(), Some(short_cert), &mut limiter)
+            .await
+    );
+    let short_kept = service
+        .store()
+        .enrolled_devices()
+        .await
+        .into_iter()
+        .find(|e| e.machine_id == short_machine.machine_id().0)
+        .expect("short kept");
+    assert_eq!(short_kept.enrolled_at_ms, short_enrolled_at);
+    assert_eq!(short_kept.expires_at_ms, Some(short_expiry));
+
+    // 5. Revoked machine with near-expiry enrolment -> must NOT renew.
+    let rev_agent = crate::identity::AgentKeypair::generate().expect("rev agent");
+    let rev_machine = crate::identity::MachineKeypair::generate().expect("rev machine");
+    let rev_cert = crate::identity::AgentCertificate::issue(&owner, &rev_agent).expect("cert");
+    let rev_enrolled_at = now.saturating_sub(28 * day_ms);
+    let rev_expiry = now.saturating_add(2 * day_ms);
+    service
+        .store()
+        .enroll(
+            OwnerEnrollment::sign(
+                rev_machine.machine_id(),
+                &owner,
+                rev_enrolled_at,
+                Some(rev_expiry),
+            )
+            .expect("sign rev"),
+        )
+        .await
+        .expect("enroll rev");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            rev_agent.agent_id(),
+            rev_machine.machine_id(),
+        )
+        .await;
+    let rev_rec = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::Machine(rev_machine.machine_id()),
+        rev_machine.public_key(),
+        rev_machine.secret_key(),
+        now / 1000,
+        None,
+    )
+    .expect("revocation");
+    agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(rev_rec, None)
+        .expect("insert rev");
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(rev_agent.agent_id(), Some(rev_cert), &mut limiter)
+            .await
+    );
+    let rev_kept = service
+        .store()
+        .enrolled_devices()
+        .await
+        .into_iter()
+        .find(|e| e.machine_id == rev_machine.machine_id().0)
+        .expect("rev kept");
+    assert_eq!(rev_kept.enrolled_at_ms, rev_enrolled_at);
+    assert_eq!(rev_kept.expires_at_ms, Some(rev_expiry));
+
+    // 6. Tombstoned machine -> must NOT renew even if manually re-enrolled near expiry.
+    let tomb_agent = crate::identity::AgentKeypair::generate().expect("tomb agent");
+    let tomb_machine = crate::identity::MachineKeypair::generate().expect("tomb machine");
+    let tomb_cert = crate::identity::AgentCertificate::issue(&owner, &tomb_agent).expect("cert");
+    service
+        .store()
+        .unenroll(&tomb_machine.machine_id())
+        .await
+        .expect("tombstone");
+    let tomb_enrolled_at = now.saturating_add(1_000);
+    let tomb_expiry = now.saturating_add(2 * day_ms);
+    service
+        .store()
+        .enroll(
+            OwnerEnrollment::sign(
+                tomb_machine.machine_id(),
+                &owner,
+                tomb_enrolled_at,
+                Some(tomb_expiry),
+            )
+            .expect("sign tomb manual"),
+        )
+        .await
+        .expect("manual enroll after tombstone");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            tomb_agent.agent_id(),
+            tomb_machine.machine_id(),
+        )
+        .await;
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(tomb_agent.agent_id(), Some(tomb_cert), &mut limiter)
+            .await
+    );
+    let tomb_kept = service
+        .store()
+        .enrolled_devices()
+        .await
+        .into_iter()
+        .find(|e| e.machine_id == tomb_machine.machine_id().0)
+        .expect("tomb kept");
+    assert_eq!(tomb_kept.enrolled_at_ms, tomb_enrolled_at);
+    assert_eq!(tomb_kept.expires_at_ms, Some(tomb_expiry));
+}
+
+#[tokio::test]
+async fn same_owner_autolink_periodic_sweep_renews_near_expiry_and_re_enrolls_expired_without_events(
+) {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let owner = owner_kp(0x3A);
+    let agent =
+        offline_agent_with_optional_owner(dir.path(), "periodic-sweep", Some(owner_kp(0x3A))).await;
+    let service = OwnerSyncService::new(Arc::clone(&agent), &dir.path().join("sync"))
+        .await
+        .expect("service");
+    agent.install_owner_device_store(Arc::clone(service.store()));
+
+    let day_ms = 24 * 60 * 60 * 1000u64;
+    let now = now_ms();
+
+    // Peer A: starts healthy (far from expiry), then ages into near-expiry without new events.
+    let peer_a = crate::identity::AgentKeypair::generate().expect("peer A");
+    let machine_a = crate::identity::MachineKeypair::generate().expect("machine A");
+    let cert_a = crate::identity::AgentCertificate::issue(&owner, &peer_a).expect("cert A");
+    let init_a_ts = now.saturating_sub(25 * day_ms);
+    let init_a_exp = now.saturating_add(20 * day_ms);
+    service
+        .store()
+        .enroll(
+            OwnerEnrollment::sign(machine_a.machine_id(), &owner, init_a_ts, Some(init_a_exp))
+                .expect("sign A init"),
+        )
+        .await
+        .expect("enroll A init");
+
+    // Peer B: starts healthy, then expires without new events.
+    let peer_b = crate::identity::AgentKeypair::generate().expect("peer B");
+    let machine_b = crate::identity::MachineKeypair::generate().expect("machine B");
+    let cert_b = crate::identity::AgentCertificate::issue(&owner, &peer_b).expect("cert B");
+    let init_b_ts = now.saturating_sub(31 * day_ms);
+    let init_b_exp = now.saturating_add(20 * day_ms);
+    service
+        .store()
+        .enroll(
+            OwnerEnrollment::sign(machine_b.machine_id(), &owner, init_b_ts, Some(init_b_exp))
+                .expect("sign B init"),
+        )
+        .await
+        .expect("enroll B init");
+
+    // Peer C: revoked machine, near-expiry enrolment -> periodic sweep must leave it untouched.
+    let peer_c = crate::identity::AgentKeypair::generate().expect("peer C");
+    let machine_c = crate::identity::MachineKeypair::generate().expect("machine C");
+    let cert_c = crate::identity::AgentCertificate::issue(&owner, &peer_c).expect("cert C");
+    let rev_c = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::Machine(machine_c.machine_id()),
+        machine_c.public_key(),
+        machine_c.secret_key(),
+        now / 1000,
+        None,
+    )
+    .expect("rev C");
+    agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(rev_c, None)
+        .expect("insert rev C");
+    let init_c_ts = now.saturating_sub(28 * day_ms);
+    let init_c_exp = now.saturating_add(2 * day_ms);
+    service
+        .store()
+        .enroll(
+            OwnerEnrollment::sign(machine_c.machine_id(), &owner, init_c_ts, Some(init_c_exp))
+                .expect("sign C init"),
+        )
+        .await
+        .expect("enroll C init");
+
+    // Seed discovery cache and bindings directly without emitting cert or binding events.
+    {
+        let cache_arc = agent.identity_discovery_cache();
+        let mut cache = cache_arc.write().await;
+        cache.insert(
+            peer_a.agent_id(),
+            discovered_with_cert(&peer_a, machine_a.machine_id(), Some(cert_a)),
+        );
+        cache.insert(
+            peer_b.agent_id(),
+            discovered_with_cert(&peer_b, machine_b.machine_id(), Some(cert_b)),
+        );
+        cache.insert(
+            peer_c.agent_id(),
+            discovered_with_cert(&peer_c, machine_c.machine_id(), Some(cert_c)),
+        );
+    }
+    let bindings = agent.owner_trust().authenticated_bindings();
+    crate::dm_inbox::record_authenticated_machine_binding(
+        bindings,
+        peer_a.agent_id(),
+        machine_a.machine_id(),
+        now / 1000,
+    )
+    .await;
+    crate::dm_inbox::record_authenticated_machine_binding(
+        bindings,
+        peer_b.agent_id(),
+        machine_b.machine_id(),
+        now / 1000,
+    )
+    .await;
+    crate::dm_inbox::record_authenticated_machine_binding(
+        bindings,
+        peer_c.agent_id(),
+        machine_c.machine_id(),
+        now / 1000,
+    )
+    .await;
+
+    // Respawn the auto-enrol task with a fast sweep interval and let the startup sweep settle.
+    service
+        .respawn_same_owner_auto_enroll_for_test(Duration::from_millis(60))
+        .await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Advance stored enrollments to near-expiry (A) and past-expiry (B) without any events.
+    let near_a_ts = now.saturating_sub(24 * day_ms);
+    let near_a_exp = now.saturating_add(2 * day_ms);
+    service
+        .store()
+        .enroll(
+            OwnerEnrollment::sign(machine_a.machine_id(), &owner, near_a_ts, Some(near_a_exp))
+                .expect("sign A near"),
+        )
+        .await
+        .expect("enroll A near");
+
+    let expired_b_ts = now.saturating_sub(30 * day_ms);
+    let expired_b_exp = now.saturating_sub(2 * 60 * 60 * 1000);
+    service
+        .store()
+        .enroll(
+            OwnerEnrollment::sign(
+                machine_b.machine_id(),
+                &owner,
+                expired_b_ts,
+                Some(expired_b_exp),
+            )
+            .expect("sign B expired"),
+        )
+        .await
+        .expect("enroll B expired");
+    assert!(
+        !service
+            .store()
+            .is_enrolled(&machine_b.machine_id(), &owner.user_id())
+            .await,
+        "peer B must be expired before periodic sweep ticks"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let devices = service.store().enrolled_devices().await;
+        let row_a = devices
+            .iter()
+            .find(|e| e.machine_id == machine_a.machine_id().0);
+        let row_b = devices
+            .iter()
+            .find(|e| e.machine_id == machine_b.machine_id().0);
+        let a_renewed = row_a
+            .and_then(|e| e.expires_at_ms)
+            .is_some_and(|exp| exp > now.saturating_add(20 * day_ms));
+        let b_enrolled = service
+            .store()
+            .is_enrolled(&machine_b.machine_id(), &owner.user_id())
+            .await
+            && row_b
+                .and_then(|e| e.expires_at_ms)
+                .is_some_and(|exp| exp > now.saturating_add(20 * day_ms));
+        if a_renewed && b_enrolled {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "periodic sweep must renew near-expiry and re-enroll expired machines without new events"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let row_c = service
+        .store()
+        .enrolled_devices()
+        .await
+        .into_iter()
+        .find(|e| e.machine_id == machine_c.machine_id().0)
+        .expect("row C");
+    assert_eq!(row_c.enrolled_at_ms, init_c_ts);
+    assert_eq!(row_c.expires_at_ms, Some(init_c_exp));
+}
+
+#[tokio::test]
+async fn same_owner_autolink_foreign_certs_do_not_starve_busy_retry_queue() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let owner = owner_kp(0x3B);
+    let foreign_owner = owner_kp(0x3C);
+    let agent =
+        offline_agent_with_optional_owner(dir.path(), "foreign-busy", Some(owner_kp(0x3B))).await;
+
+    let peer_agent = crate::identity::AgentKeypair::generate().expect("peer");
+    let peer_machine = crate::identity::MachineKeypair::generate().expect("peer machine");
+    let peer_cert = crate::identity::AgentCertificate::issue(&owner, &peer_agent).expect("cert");
+
+    let ts = now_ms();
+    let mut rec = crate::peer_evidence::record_for_test(&peer_agent, &peer_machine, ts, ts);
+    rec.certificate = Some(peer_cert.to_storage_bytes().expect("cert bytes"));
+    let policy = Arc::new(crate::peer_evidence::RuntimePolicy::new(
+        agent.agent_id(),
+        agent.owner_trust().clone(),
+        agent.revocation_set(),
+    ));
+    policy.set_groups(Arc::new(|_| Some(true)));
+    let evidence_store = Arc::new(
+        crate::peer_evidence::PeerEvidenceStore::open(
+            dir.path(),
+            crate::peer_evidence::EvidenceConfig::default(),
+            policy,
+            ts,
+        )
+        .expect("open evidence store"),
+    );
+    evidence_store
+        .ingest(rec, crate::peer_evidence::IngestSource::Hello, ts)
+        .expect("ingest evidence");
+    let (runtime, ready) =
+        crate::peer_evidence::EvidenceRuntime::loading_store_for_test(evidence_store);
+    agent.owner_trust().install_evidence(&runtime);
+
+    // Populate >64 foreign certs plus 1 genuine same-owner cert in the discovery cache.
+    let mut foreign_machines = Vec::with_capacity(80);
+    {
+        let cache_arc = agent.identity_discovery_cache();
+        let mut cache = cache_arc.write().await;
+        for _ in 0..80 {
+            let f_agent = crate::identity::AgentKeypair::generate().expect("foreign agent");
+            let f_machine = crate::identity::MachineKeypair::generate().expect("foreign machine");
+            let f_cert =
+                crate::identity::AgentCertificate::issue(&foreign_owner, &f_agent).expect("f cert");
+            foreign_machines.push(f_machine.machine_id());
+            cache.insert(
+                f_agent.agent_id(),
+                discovered_with_cert(&f_agent, f_machine.machine_id(), Some(f_cert)),
+            );
+        }
+        cache.insert(
+            peer_agent.agent_id(),
+            discovered_with_cert(&peer_agent, peer_machine.machine_id(), Some(peer_cert)),
+        );
+    }
+
+    let service = OwnerSyncService::new(Arc::clone(&agent), &dir.path().join("sync"))
+        .await
+        .expect("service");
+    agent.install_owner_device_store(Arc::clone(service.store()));
+
+    let mut limiter = ReannounceLimiter::new(OWNER_AUTO_ENROLL_MIN_INTERVAL);
+    let busy = service
+        .sweep_same_owner_auto_enroll_for_test(&mut limiter)
+        .await;
+    assert_eq!(
+        busy,
+        vec![peer_agent.agent_id()],
+        "foreign certs must skip early and never enter the Busy retry queue"
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !service
+            .store()
+            .is_enrolled(&peer_machine.machine_id(), &owner.user_id())
+            .await
+    );
+
+    // Finish startup load: the queued same-owner peer must still retry and enrol.
+    ready.cancel();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !service
+        .store()
+        .is_enrolled(&peer_machine.machine_id(), &owner.user_id())
+        .await
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "same-owner peer must not be starved from pending_busy by foreign certs"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    for f_machine in &foreign_machines {
+        assert!(
+            !service
+                .store()
+                .is_enrolled(f_machine, &owner.user_id())
+                .await
+        );
     }
 }

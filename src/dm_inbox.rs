@@ -4466,7 +4466,7 @@ impl InboxPipeline {
             (&self.owner_trust, &self.discovery_cache)
         {
             return owner_trust
-                .is_cached_same_owner(
+                .is_cached_same_owner_dm(
                     discovery_cache,
                     &self.revocation_set,
                     sender_agent_id,
@@ -16625,5 +16625,91 @@ pub(crate) mod tests {
             "rate-limited frame must be dropped pre-decrypt"
         );
         assert!(harness.receiver.try_recv().is_none());
+
+        // Exercise `origin_authenticated == true` with no binding.
+        let mut auth_env = craft_unsigned_payload_envelope_versioned(
+            &harness,
+            &sender,
+            spoofed_machine.machine_id(),
+            0xF0,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"spoofed auth origin no binding".to_vec(),
+        );
+        sign_envelope_with_agent(&mut auth_env, &sender);
+        harness
+            .pipeline
+            .handle_payload_with_wire_len(
+                auth_env,
+                spoofed_machine.machine_id(),
+                PayloadOrigin::FreshAttestation,
+                sender.public_key().0.to_vec(),
+                false,
+                128,
+            )
+            .await;
+        assert_eq!(
+            harness
+                .pipeline
+                .dm
+                .diagnostics_snapshot()
+                .stats
+                .incoming_stranger_rate_limited,
+            2,
+            "origin_authenticated without binding must still spend stranger tokens"
+        );
+        assert_eq!(
+            harness
+                .pipeline
+                .decrypt_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Exercise mismatched retained binding: agent bound to real_machine, frame claims spoofed_machine.
+        let real_machine = MachineKeypair::generate().expect("real machine");
+        record_authenticated_machine_binding(
+            &harness.pipeline.authenticated_machine_bindings,
+            sender.agent_id(),
+            real_machine.machine_id(),
+            now_unix_ms() / 1000,
+        )
+        .await;
+        let mut mismatch_env = craft_unsigned_payload_envelope_versioned(
+            &harness,
+            &sender,
+            spoofed_machine.machine_id(),
+            0xF1,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"spoofed auth origin mismatched binding".to_vec(),
+        );
+        sign_envelope_with_agent(&mut mismatch_env, &sender);
+        harness
+            .pipeline
+            .handle_payload_with_wire_len(
+                mismatch_env,
+                spoofed_machine.machine_id(),
+                PayloadOrigin::FreshAttestation,
+                sender.public_key().0.to_vec(),
+                false,
+                128,
+            )
+            .await;
+        assert_eq!(
+            harness
+                .pipeline
+                .dm
+                .diagnostics_snapshot()
+                .stats
+                .incoming_stranger_rate_limited,
+            3,
+            "mismatched retained binding must spend stranger tokens"
+        );
+        assert_eq!(
+            harness
+                .pipeline
+                .decrypt_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 }

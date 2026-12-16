@@ -848,11 +848,53 @@ impl OwnerTrust {
     }
 
     /// Cheap in-memory check for whether `(agent_id, machine_id)` is a cached
-    /// same-owner peer (no blocking evidence read, no grant scan). Used on the
-    /// pre-decrypt DM rate-limit exemption path so same-owner traffic never
-    /// spends stranger tokens. Requires agent↔machine attestation (binding or
-    /// usable evidence) so a spoofed `agent_id` cannot bypass the limiter.
-    pub(crate) async fn is_cached_same_owner(
+    /// same-owner peer (no blocking evidence read, no grant scan).
+    pub async fn is_cached_same_owner(
+        &self,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+        origin_authenticated: bool,
+    ) -> bool {
+        let Some(owner) = self.local_owner else {
+            return false;
+        };
+        let Some(devices) = self.device_store() else {
+            return false;
+        };
+        if !origin_authenticated {
+            match crate::dm_inbox::authenticated_machine_binding(&self.bindings, agent_id).await {
+                Some(bound) if bound == *machine_id => {}
+                _ => return false,
+            }
+        }
+        let cert = {
+            let cache = discovery_cache.read().await;
+            cache
+                .get(agent_id)
+                .and_then(|entry| entry.agent_certificate.clone())
+        };
+        let Some(cert) = cert else {
+            return false;
+        };
+        let revoked = {
+            let revoked = revocation_set.read().await;
+            revoked.revocation_resync_required()
+                || revoked.is_agent_revoked(agent_id)
+                || revoked.is_machine_revoked(machine_id)
+                || revoked.is_binding_revoked(agent_id, machine_id)
+        };
+        if !certificate_chains_to_owner(&owner, agent_id, &cert, revoked, self.now_unix_secs()) {
+            return false;
+        }
+        devices.is_enrolled(machine_id, &owner).await
+    }
+
+    /// Enrolment-free pre-decrypt DM rate-limit exemption check for
+    /// `(agent_id, machine_id)`. Requires agent↔machine attestation (binding
+    /// or usable evidence) so a spoofed `agent_id` cannot bypass the limiter.
+    pub(crate) async fn is_cached_same_owner_dm(
         &self,
         discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
         revocation_set: &RwLock<RevocationSet>,
@@ -885,20 +927,24 @@ impl OwnerTrust {
             }
         }
         let mut evidence_cert = None;
+        let mut evidence_checked = false;
         match crate::dm_inbox::authenticated_machine_binding(&self.bindings, agent_id).await {
             Some(bound) if bound == *machine_id => {}
             Some(_) => return false,
-            None => match self.evidence() {
-                Some(runtime) if runtime.ready_now() => {
-                    match runtime.try_usable(*agent_id, *machine_id, now_ms) {
-                        Ok(Some(view)) => {
-                            evidence_cert = view.certificate.clone();
+            None => {
+                evidence_checked = true;
+                match self.evidence() {
+                    Some(runtime) if runtime.ready_now() => {
+                        match runtime.try_usable(*agent_id, *machine_id, now_ms) {
+                            Ok(Some(view)) => {
+                                evidence_cert = view.certificate.clone();
+                            }
+                            Ok(None) | Err(()) => return false,
                         }
-                        Ok(None) | Err(()) => return false,
                     }
+                    _ => return false,
                 }
-                _ => return false,
-            },
+            }
         }
         let cert = {
             let cache = discovery_cache.read().await;
@@ -909,6 +955,7 @@ impl OwnerTrust {
         .or(evidence_cert);
         let cert = match cert {
             Some(cert) => Some(cert),
+            None if evidence_checked => None,
             None => self.evidence().and_then(|runtime| {
                 runtime
                     .ready_now()

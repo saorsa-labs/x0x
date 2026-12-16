@@ -25516,7 +25516,7 @@ impl Agent {
                 )
                 .await
                     || owner_trust
-                        .is_cached_same_owner(
+                        .is_cached_same_owner_dm(
                             &discovery_cache,
                             &revocation_set,
                             &sender,
