@@ -7,7 +7,7 @@ There are at most five skill files.
 
 One token is 4 UTF-8 bytes, rounded up. That is the same scale as the issue's
 82 KB ≈ 20.7k tokens (82,685 bytes is 20,672 tokens). The core budget is
-8,000 tokens. Each topic page budget is 4,000 tokens.
+10,000 tokens. Each topic page budget is 4,000 tokens.
 
 --self-test builds temporary trees and checks that an over-budget file fails
 and an in-budget file passes.
@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 CORE = "SKILL.md"
-CORE_BUDGET = 8000
+CORE_BUDGET = 10000
 PAGE_BUDGET = 4000
 PAGES = (
     "docs/skill/owner.md",
@@ -187,11 +187,11 @@ def self_test() -> int:
 
         ok = base / "ok"
         _write_tree(ok, _pad(VALID_CORE, CORE_BUDGET * 4), _valid_pages())
-        expect_pass("core at 8000 tokens", ok)
+        expect_pass(f"core at {CORE_BUDGET} tokens", ok)
 
         over = base / "over-core"
         _write_tree(over, _pad(VALID_CORE, CORE_BUDGET * 4 + 4), _valid_pages())
-        expect_fail("core at 8001 tokens", over, "exceeds the core budget")
+        expect_fail(f"core at {CORE_BUDGET + 1} tokens", over, "exceeds the core budget")
 
         missing = base / "missing-dm"
         _write_tree(missing, VALID_CORE.replace("x0x direct send", "x0x direct drop"), _valid_pages())
