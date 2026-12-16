@@ -10052,35 +10052,47 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("history.db");
-        let store = Store::open(&db_path).unwrap();
-        drop(store);
+        {
+            let store = Store::open(&db_path).unwrap();
+            let guard = lock_conn(&store.conn).unwrap();
+            guard
+                .set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    true,
+                )
+                .unwrap();
+            guard
+                .execute_batch("UPDATE schema_version SET version = version;")
+                .unwrap();
+        }
 
-        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let before = std::fs::symlink_metadata(&db_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(before, 0o644);
+        let wal_path = sidecar(&db_path, "-wal");
+        let shm_path = sidecar(&db_path, "-shm");
+        assert!(wal_path.exists(), "NO_CKPT_ON_CLOSE must leave -wal");
+        if !shm_path.exists() {
+            std::fs::write(&shm_path, b"").unwrap();
+        }
+
+        for path in [&db_path, &wal_path, &shm_path] {
+            assert!(path.exists(), "expected {} before reopen", path.display());
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let before = std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(before, 0o644, "{}", path.display());
+        }
 
         let _reopened = Store::open(&db_path).unwrap();
-        let after = std::fs::symlink_metadata(&db_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(after, 0o600);
-
-        for suffix in ["-wal", "-shm"] {
-            let sidecar_path = sidecar(&db_path, suffix);
-            if sidecar_path.exists() {
-                let sidecar_mode = std::fs::symlink_metadata(&sidecar_path)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777;
-                assert_eq!(sidecar_mode, 0o600);
-            }
+        for path in [&db_path, &wal_path, &shm_path] {
+            assert!(path.exists(), "expected {} after reopen", path.display());
+            let after = std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(after, 0o600, "{}", path.display());
         }
     }
 }

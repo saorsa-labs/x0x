@@ -2533,80 +2533,182 @@ mod tests {
     #[tokio::test]
     async fn transfer_dir_spool_part_and_final_files_have_private_modes() {
         use std::os::unix::fs::PermissionsExt;
-        use tokio::io::AsyncWriteExt;
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let transfers_dir = dir.path().join("transfers");
-        crate::fs_private::ensure_private_dir(&transfers_dir).expect("create transfers dir");
-        assert_eq!(
-            std::fs::symlink_metadata(&transfers_dir)
-                .expect("dir meta")
+        let mode = |path: &FsPath| {
+            std::fs::symlink_metadata(path)
+                .expect("path metadata")
                 .permissions()
                 .mode()
-                & 0o777,
-            0o700
+                & 0o777
+        };
+
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, _dir) = route_state().await;
+        let peer = x0x::identity::AgentId([21; 32]);
+        advertise_registry(&state, peer, v047_registry_bits());
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            egress_gate: None,
+            egress_entered: hook_flag(),
+            pause_chunk_for: None,
+            chunk_entered: hook_flag(),
+            chunk_release: hook_flag(),
+        });
+
+        let spool_payload = b"spool-payload";
+        let spool_sha = hex::encode(Sha256::digest(spool_payload));
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            file_send_handler(
+                State(Arc::clone(&state)),
+                Json(serde_json::json!({
+                    "agent_id": hex::encode(peer.as_bytes()),
+                    "filename": "upload.bin",
+                    "size": spool_payload.len(),
+                    "sha256": spool_sha,
+                    "data_b64": BASE64.encode(spool_payload),
+                })),
+            ),
+        )
+        .await
+        .expect("file_send_handler completes")
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let send_transfer = state
+            .file_transfers
+            .read()
+            .await
+            .values()
+            .find(|t| t.filename == "upload.bin")
+            .cloned()
+            .expect("send transfer");
+        let spool_path = state
+            .transfers_dir
+            .join(format!("{}.send", send_transfer.transfer_id));
+        assert_eq!(
+            send_transfer.source_path.as_deref(),
+            Some(spool_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(mode(&state.transfers_dir), 0o700);
+        assert_eq!(mode(&spool_path), 0o600);
+        assert_eq!(
+            std::fs::read(&spool_path).expect("read spool"),
+            spool_payload
         );
 
-        let spool_path = transfers_dir.join("tx1.send");
-        write_transfer_spool_file(&spool_path, b"payload")
-            .await
-            .expect("write spool");
-        assert_eq!(
-            std::fs::symlink_metadata(&spool_path)
-                .expect("spool meta")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
+        let recv_id = uuid::Uuid::new_v4().to_string();
+        let chunk0 = b"hello";
+        let chunk1 = b"world";
+        let full_payload = b"helloworld";
+        let recv_sha = hex::encode(Sha256::digest(full_payload));
+        state.file_transfers.write().await.insert(
+            recv_id.clone(),
+            x0x::files::TransferState {
+                transfer_id: recv_id.clone(),
+                direction: x0x::files::TransferDirection::Receiving,
+                remote_agent_id: hex::encode(peer.as_bytes()),
+                filename: "received.bin".to_string(),
+                total_size: full_payload.len() as u64,
+                bytes_transferred: 0,
+                status: x0x::files::TransferStatus::InProgress,
+                sha256: recv_sha,
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: None,
+                output_path: None,
+                chunk_size: chunk0.len(),
+                total_chunks: 2,
+                accept_dispatched: true,
+                chunk_admit_held: false,
+            },
         );
 
-        let part_path = transfers_dir.join("tx2.part");
-        let mut part_file = open_transfer_part_file(&part_path)
+        apply_ready_file_chunks(&state, &recv_id, 0, chunk0.to_vec())
             .await
-            .expect("open part");
-        part_file.write_all(b"chunk").await.expect("write part");
-        part_file.flush().await.expect("flush part");
-        drop(part_file);
-        assert_eq!(
-            std::fs::symlink_metadata(&part_path)
-                .expect("part meta")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+            .expect("apply chunk 0");
+        let part_path = state.transfers_dir.join(format!("{recv_id}.part"));
+        assert_eq!(mode(&part_path), 0o600);
 
-        let final_path = transfers_dir.join("tx2-received.bin");
-        tokio::fs::rename(&part_path, &final_path)
+        apply_ready_file_chunks(&state, &recv_id, 1, chunk1.to_vec())
             .await
-            .expect("rename part to final");
-        crate::fs_private::ensure_private_file(&final_path);
+            .expect("apply chunk 1");
+        let recv_transfer = state
+            .file_transfers
+            .read()
+            .await
+            .get(&recv_id)
+            .cloned()
+            .expect("completed receive transfer");
+        assert_eq!(recv_transfer.status, x0x::files::TransferStatus::Complete);
+        let final_path = PathBuf::from(recv_transfer.output_path.expect("output_path"));
+        assert!(!part_path.exists());
+        assert_eq!(mode(&final_path), 0o600);
         assert_eq!(
-            std::fs::symlink_metadata(&final_path)
-                .expect("final meta")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
+            std::fs::read(&final_path).expect("read final"),
+            full_payload
         );
 
         // Pre-existing 0644 .part file is also tightened on finalize.
-        let legacy_part = transfers_dir.join("tx3.part");
-        std::fs::write(&legacy_part, b"legacy").expect("write legacy part");
+        let legacy_id = uuid::Uuid::new_v4().to_string();
+        let legacy_payload = b"legacy-part-payload";
+        let legacy_sha = hex::encode(Sha256::digest(legacy_payload));
+        let legacy_part = state.transfers_dir.join(format!("{legacy_id}.part"));
+        std::fs::write(&legacy_part, legacy_payload).expect("write legacy part");
         std::fs::set_permissions(&legacy_part, std::fs::Permissions::from_mode(0o644))
             .expect("set 0644");
-        let legacy_final = transfers_dir.join("tx3-received.bin");
-        tokio::fs::rename(&legacy_part, &legacy_final)
+        assert_eq!(mode(&legacy_part), 0o644);
+
+        state.file_transfers.write().await.insert(
+            legacy_id.clone(),
+            x0x::files::TransferState {
+                transfer_id: legacy_id.clone(),
+                direction: x0x::files::TransferDirection::Receiving,
+                remote_agent_id: hex::encode(peer.as_bytes()),
+                filename: "legacy.bin".to_string(),
+                total_size: legacy_payload.len() as u64,
+                bytes_transferred: legacy_payload.len() as u64,
+                status: x0x::files::TransferStatus::InProgress,
+                sha256: legacy_sha.clone(),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: None,
+                output_path: None,
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+                accept_dispatched: true,
+                chunk_admit_held: false,
+            },
+        );
+        {
+            let mut hasher = Sha256::new();
+            hasher.update(legacy_payload);
+            state
+                .receive_hashers
+                .write()
+                .await
+                .insert(legacy_id.clone(), hasher);
+        }
+
+        finalize_received_transfer(&state, &legacy_id, &legacy_sha).await;
+        let legacy_transfer = state
+            .file_transfers
+            .read()
             .await
-            .expect("rename legacy part");
-        crate::fs_private::ensure_private_file(&legacy_final);
+            .get(&legacy_id)
+            .cloned()
+            .expect("legacy transfer");
+        assert_eq!(legacy_transfer.status, x0x::files::TransferStatus::Complete);
+        let legacy_final = PathBuf::from(legacy_transfer.output_path.expect("legacy output_path"));
+        assert!(!legacy_part.exists());
+        assert_eq!(mode(&legacy_final), 0o600);
         assert_eq!(
-            std::fs::symlink_metadata(&legacy_final)
-                .expect("legacy final meta")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
+            std::fs::read(&legacy_final).expect("read legacy final"),
+            legacy_payload
         );
     }
 }

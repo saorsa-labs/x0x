@@ -81,15 +81,21 @@ pub(crate) async fn write_private_file_async(path: &Path, data: &[u8]) -> std::i
     #[cfg(unix)]
     options.mode(0o600);
     let mut file = options.open(path).await?;
+    ensure_private_file(path);
     file.write_all(data).await?;
     file.flush().await?;
-    ensure_private_file(path);
     Ok(())
 }
 
 #[cfg(unix)]
 fn tighten_path(path: &Path, expect_dir: bool, target_mode: u32) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
+
+    // Strip trailing separators so symlink_metadata inspects a symlink itself
+    // rather than following it to its target directory.
+    let normalized: PathBuf = path.components().collect();
+    let path = normalized.as_path();
 
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -106,7 +112,7 @@ fn tighten_path(path: &Path, expect_dir: bool, target_mode: u32) {
 
     let ft = meta.file_type();
     if ft.is_symlink() {
-        tracing::debug!(path = %path.display(), "leaving symlink permissions unchanged");
+        tracing::warn!(path = %path.display(), "leaving symlink permissions unchanged");
         return;
     }
     if (expect_dir && !ft.is_dir()) || (!expect_dir && !ft.is_file()) {
@@ -215,5 +221,41 @@ mod tests {
 
         ensure_private_file(&link);
         assert_eq!(mode(&target), 0o644);
+    }
+
+    #[test]
+    fn ensure_private_dir_leaves_symlink_with_trailing_slash_alone() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let real_dir = root.path().join("real");
+        std::fs::create_dir(&real_dir).expect("create real dir");
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("set 0755");
+
+        let link = root.path().join("link");
+        symlink(&real_dir, &link).expect("create symlink");
+        let link_with_slash = link.join("");
+        assert!(link_with_slash.to_string_lossy().ends_with('/'));
+
+        ensure_private_dir(&link_with_slash).expect("symlink dir with trailing slash");
+        assert!(std::fs::symlink_metadata(&link)
+            .expect("link meta")
+            .file_type()
+            .is_symlink());
+        assert_eq!(mode(&real_dir), 0o755);
+    }
+
+    #[tokio::test]
+    async fn write_private_file_async_tightens_existing_0644_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let file = root.path().join("secret.txt");
+        std::fs::write(&file, b"old").expect("write existing file");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("set 0644");
+        assert_eq!(mode(&file), 0o644);
+
+        write_private_file_async(&file, b"new secret")
+            .await
+            .expect("write private file");
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(std::fs::read(&file).expect("read file"), b"new secret");
     }
 }

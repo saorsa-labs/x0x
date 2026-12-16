@@ -26,12 +26,15 @@ impl ExecAudit {
     #[must_use]
     pub fn new(policy: &ExecPolicy, diagnostics: Arc<ExecDiagnostics>) -> Self {
         match policy {
-            ExecPolicy::Enabled(acl) => Self {
-                path: Some(acl.audit_log_path.clone()),
-                diagnostics,
-                tasklist_id: acl.audit_tasklist_id.clone(),
-                mode_tightened: Arc::new(AtomicBool::new(false)),
-            },
+            ExecPolicy::Enabled(acl) => {
+                crate::fs_private::ensure_private_file(&acl.audit_log_path);
+                Self {
+                    path: Some(acl.audit_log_path.clone()),
+                    diagnostics,
+                    tasklist_id: acl.audit_tasklist_id.clone(),
+                    mode_tightened: Arc::new(AtomicBool::new(false)),
+                }
+            }
             ExecPolicy::Disabled { .. } => Self {
                 path: None,
                 diagnostics,
@@ -170,8 +173,9 @@ impl ExecAudit {
                 return;
             }
         };
-        if !self.mode_tightened.swap(true, Ordering::Relaxed) {
+        if !self.mode_tightened.load(Ordering::Acquire) {
             crate::fs_private::ensure_private_file(path);
+            self.mode_tightened.store(true, Ordering::Release);
         }
         if let Err(e) = file.write_all(&line).await {
             tracing::warn!(path = %path.display(), error = %e, "failed to write exec audit log");
@@ -523,6 +527,41 @@ mod tests {
                 & 0o777,
             0o755
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_tightens_existing_0644_audit_file_without_writing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let existing = b"{\"event\":\"prior\"}\n";
+        std::fs::write(&audit_path, existing).unwrap();
+        std::fs::set_permissions(&audit_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let policy = enabled_policy(dir.path().to_path_buf());
+        let diagnostics = Arc::new(ExecDiagnostics::new(policy.summary()));
+        let _audit = ExecAudit::new(&policy, diagnostics);
+
+        assert_eq!(
+            std::fs::symlink_metadata(&audit_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(dir.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(std::fs::read(&audit_path).unwrap(), existing);
     }
 
     #[test]
