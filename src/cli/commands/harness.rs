@@ -16,7 +16,9 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{DaemonClient, OutputFormat};
-use x0x_api::harness::{harness_bin_name_matches, is_executable_file, ForeignWakeProfile};
+use x0x_api::harness::{
+    harness_bin_name_matches, is_executable_file, ForeignWakeProfile, RIDER_INBOX_MAX_LIMIT,
+};
 pub use x0x_client::rider::{
     harness_dir, load_local_state, load_rider_token, resolve_daemon_base_url, resolve_data_dir,
     HarnessLocalState, RiderClient,
@@ -1470,7 +1472,10 @@ async fn inbox_with_client<W: std::io::Write>(
     }
 
     let resp = rc
-        .get_json(&format!("/rider/inbox?limit={}", limit.clamp(1, 200)))
+        .get_json(&format!(
+            "/rider/inbox?limit={}",
+            limit.clamp(1, RIDER_INBOX_MAX_LIMIT)
+        ))
         .await?;
     let items = resp["items"].as_array().cloned().unwrap_or_default();
     let max_id = items.iter().filter_map(|it| it["id"].as_u64()).max();
@@ -3009,6 +3014,99 @@ mod tests {
         assert_eq!(
             resolve_x0x_exe_path(Some(unrelated.as_os_str()), real_bin.clone(), None),
             real_bin
+        );
+    }
+
+    #[tokio::test]
+    async fn inbox_clamps_limit_to_server_cap() {
+        use axum::extract::OriginalUri;
+        use std::sync::{Arc, Mutex};
+        use x0x_client::rider::{save_local_state, save_rider_token, HarnessLocalState};
+
+        let recorded_uris: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded_uris);
+        let app = axum::Router::new().fallback(move |OriginalUri(uri): OriginalUri| {
+            let recorded = Arc::clone(&recorded_clone);
+            async move {
+                recorded.lock().unwrap().push(uri.to_string());
+                axum::Json(serde_json::json!({
+                    "ok": true,
+                    "cursor": 0,
+                    "count": 0,
+                    "items": []
+                }))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: "aa".repeat(32),
+            daemon_agent_id: "bb".repeat(32),
+            group_id: "cc".repeat(32),
+            token_id: 1,
+            family_id: 1,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["cc".repeat(32)],
+            scopes: vec!["inbox:read".to_string()],
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(dir.path(), &state).unwrap();
+        save_rider_token(dir.path(), "claude", "tok").unwrap();
+
+        let mut rc =
+            RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "claude")
+                .unwrap();
+        let mut out = Vec::new();
+        inbox_with_client(
+            &mut rc,
+            "claude",
+            true,
+            false,
+            200,
+            "plain",
+            None,
+            OutputFormat::Json,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        inbox_with_client(
+            &mut rc,
+            "claude",
+            true,
+            false,
+            0,
+            "plain",
+            None,
+            OutputFormat::Json,
+            &mut out,
+        )
+        .await
+        .unwrap();
+
+        let _ = tx.send(());
+        let uris = recorded_uris.lock().unwrap().clone();
+        assert_eq!(
+            uris,
+            vec![
+                format!("/rider/inbox?limit={RIDER_INBOX_MAX_LIMIT}"),
+                "/rider/inbox?limit=1".to_string()
+            ]
         );
     }
 }

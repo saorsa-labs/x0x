@@ -23040,7 +23040,21 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             // does not create an obligation. The repair path services
             // "request present, obligation absent" on re-delivery.
             match persist_named_group_info(state, &resolved_group_key, next.clone()).await {
-                Ok(AtomicWriteOutcome::Durable) => {}
+                Ok(AtomicWriteOutcome::Durable) => {
+                    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+                    if next
+                        .caller_role(&local_agent_hex)
+                        .is_some_and(|role| role.at_least(x0x::groups::GroupRole::Admin))
+                    {
+                        if let Some(req) = next.join_requests.get(&request_id) {
+                            let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
+                                event_type: crate::server::sse::GROUP_JOIN_REQUEST_EVENT
+                                    .to_string(),
+                                data: crate::server::sse::group_join_request_event_data(&next, req),
+                            });
+                        }
+                    }
+                }
                 Ok(AtomicWriteOutcome::ReplacedNotDurable) => {
                     tracing::error!(
                         group_id = %resolved_group_key,

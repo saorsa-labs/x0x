@@ -43,18 +43,67 @@ pub async fn unsubscribe(client: &DaemonClient, id: &str) -> Result<()> {
     client.run_delete(&format!("/subscribe/{id}")).await
 }
 
+/// Format one `/events` SSE frame for stdout (`None` falls back to default printing).
+pub(crate) fn format_events_sse_frame(
+    event_name: Option<&str>,
+    data: &str,
+    format: OutputFormat,
+) -> Option<String> {
+    if matches!(format, OutputFormat::Json) {
+        return Some(data.to_string());
+    }
+    let val = serde_json::from_str::<serde_json::Value>(data).ok()?;
+    let ev = event_name.or_else(|| val.get("type").and_then(|v| v.as_str()));
+    let payload = val.get("data").filter(|v| v.is_object()).unwrap_or(&val);
+    match ev {
+        Some("direct.request") => {
+            let id = payload["id"].as_str().unwrap_or("unknown");
+            let sender = payload["sender_agent_id"].as_str().unwrap_or("unknown");
+            let detail = match payload["preview"].as_str() {
+                Some(p) if !p.is_empty() => format!("{p:?}"),
+                _ => format!("{} bytes", payload["payload_bytes"].as_u64().unwrap_or(0)),
+            };
+            Some(format!(
+                "[direct.request] id={id} from={sender} ({detail}): run 'x0x direct requests accept {id}' to grant DM access"
+            ))
+        }
+        Some("group.join_request") => {
+            let group_id = payload["group_id"].as_str().unwrap_or("unknown");
+            let group_label = match payload["group_name"].as_str() {
+                Some(name) if !name.is_empty() => format!("{name} ({group_id})"),
+                _ => group_id.to_string(),
+            };
+            let req_id = payload["request_id"].as_str().unwrap_or("unknown");
+            let requester = payload["requester_agent_id"].as_str().unwrap_or("unknown");
+            let msg_suffix = match payload["message"].as_str() {
+                Some(msg) if !msg.is_empty() => format!(": {msg:?}"),
+                _ => String::new(),
+            };
+            Some(format!(
+                "[group.join_request] group={group_label} request={req_id} from={requester}{msg_suffix}: run 'x0x group approve-request {group_id} {req_id}'"
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// `x0x events` — stream GET /events
-pub async fn events(client: &DaemonClient) -> Result<()> {
+pub async fn events(client: &DaemonClient, backfill: Option<usize>) -> Result<()> {
     client.ensure_running().await?;
     eprintln!("Streaming events... (Ctrl+C to stop)");
-    stream_sse(client, "/events").await
+    let resp = client.events_stream(backfill).await?;
+    consume_sse_response(client, resp).await
 }
 
 /// Stream SSE events from a path, printing each data line to stdout.
 async fn stream_sse(client: &DaemonClient, path: &str) -> Result<()> {
+    let resp = client.get_stream(path).await?;
+    consume_sse_response(client, resp).await
+}
+
+async fn consume_sse_response(client: &DaemonClient, resp: reqwest::Response) -> Result<()> {
     use futures::StreamExt;
 
-    let resp = client.get_stream(path).await?;
     let mut stream = resp.bytes_stream();
     let mut buffer = String::new();
 
@@ -67,17 +116,19 @@ async fn stream_sse(client: &DaemonClient, path: &str) -> Result<()> {
             let frame = buffer[..pos].to_string();
             buffer = buffer[pos + 2..].to_string();
 
+            let mut event_name: Option<&str> = None;
             for line in frame.lines() {
-                if let Some(data) = line.strip_prefix("data: ") {
-                    match client.format() {
-                        OutputFormat::Json => println!("{data}"),
-                        OutputFormat::Text => {
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
-                                print_value(OutputFormat::Text, &val);
-                            } else {
-                                println!("{data}");
-                            }
-                        }
+                if let Some(ev) = line.strip_prefix("event: ") {
+                    event_name = Some(ev.trim());
+                } else if let Some(data) = line.strip_prefix("data: ") {
+                    if let Some(rendered) =
+                        format_events_sse_frame(event_name, data, client.format())
+                    {
+                        println!("{rendered}");
+                    } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                        print_value(OutputFormat::Text, &val);
+                    } else {
+                        println!("{data}");
                     }
                 }
             }
@@ -140,7 +191,7 @@ mod tests {
         let (url, _shutdown) =
             start_sse_server("data: {\"topic\":\"test\",\"payload\":\"aGVsbG8=\"}\n\n").await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
-        let result = events(&client).await;
+        let result = events(&client, None).await;
         assert!(result.is_ok(), "events should succeed: {:?}", result);
     }
 
@@ -148,8 +199,97 @@ mod tests {
     async fn events_streams_text_sse_frame() {
         let (url, _shutdown) = start_sse_server("data: plain event\n\n").await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Text).unwrap();
-        let result = events(&client).await;
+        let result = events(&client, None).await;
         assert!(result.is_ok(), "events should succeed: {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn events_with_backfill_hits_backfill_query_param() {
+        use axum::extract::OriginalUri;
+        use std::sync::{Arc, Mutex};
+
+        let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let app = axum::Router::new().fallback(move |OriginalUri(uri): OriginalUri| {
+            let recorded = Arc::clone(&recorded_srv);
+            async move {
+                recorded.lock().unwrap().push(uri.to_string());
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(
+                        "event: live\ndata: {\"type\":\"live\",\"data\":{}}\n\n",
+                    ))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        events(&client, Some(10)).await.unwrap();
+        let _ = tx.send(());
+        let uris = recorded.lock().unwrap().clone();
+        assert!(
+            uris.iter().any(|u| u == "/events?backfill=10"),
+            "expected /events?backfill=10, got {uris:?}"
+        );
+    }
+
+    #[test]
+    fn format_events_sse_frame_formats_direct_and_join_requests() {
+        let dm_req = serde_json::json!({
+            "type": "direct.request",
+            "data": {
+                "id": "dm-req-1",
+                "sender_agent_id": "aa".repeat(32),
+                "payload_bytes": 4,
+                "preview": "ping",
+            }
+        })
+        .to_string();
+        let dm_text = format_events_sse_frame(Some("direct.request"), &dm_req, OutputFormat::Text)
+            .expect("dm request line");
+        assert!(dm_text.contains("grant DM access"), "{dm_text}");
+        assert!(
+            dm_text.contains("x0x direct requests accept dm-req-1"),
+            "{dm_text}"
+        );
+        let lower = dm_text.to_ascii_lowercase();
+        assert!(!lower.contains("pair"), "{dm_text}");
+        assert!(!lower.contains("trust"), "{dm_text}");
+
+        let join_req = serde_json::json!({
+            "type": "group.join_request",
+            "data": {
+                "request_id": "join-req-1",
+                "group_id": "gg".repeat(32),
+                "group_name": "builders",
+                "requester_agent_id": "bb".repeat(32),
+                "message": "let me in",
+            }
+        })
+        .to_string();
+        let join_text =
+            format_events_sse_frame(Some("group.join_request"), &join_req, OutputFormat::Text)
+                .expect("join request line");
+        assert!(join_text.contains("builders"), "{join_text}");
+        assert!(
+            join_text.contains(&format!(
+                "x0x group approve-request {} join-req-1",
+                "gg".repeat(32)
+            )),
+            "{join_text}"
+        );
     }
 
     #[tokio::test]

@@ -1068,7 +1068,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "events",
         description: "SSE event stream",
         category: "messaging",
-        request: RequestSpec::None,
+        request: RequestSpec::Fields(&[RequestField::query("backfill", false)]),
     },
     // ── Discovery ───────────────────────────────────────────────────────
     EndpointDef {

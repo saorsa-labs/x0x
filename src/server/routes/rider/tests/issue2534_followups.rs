@@ -1015,11 +1015,112 @@ async fn sse_high_water_advances_past_unverified_rows() {
         "{first_text}"
     );
 
+    // While `unannounced` is still unverified, a later verified message from `own`
+    // is delivered immediately without head-of-line blocking on the unverified row.
+    let (while_unverified, _) =
+        rider_dm_from(&own, &local.owner, &rider.sub_hex, "while-unverified");
+    local.deliver(&own, while_unverified).await;
+    let _ = local.state.rider_wake_tx.send(());
+
+    let chunk_unblocked = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text_unblocked = String::from_utf8_lossy(&chunk_unblocked);
+    assert!(
+        text_unblocked.contains(&BASE64.encode(b"while-unverified")),
+        "live SSE must not head-of-line block verified rows behind Unverified row: {text_unblocked}"
+    );
+
     // Now announce the certificate and wake SSE + send a later verified message.
+    // Both the previously-unverified row and the later verified row must arrive on
+    // the already-open stream in row-id order without duplicates.
     local.announce(&unannounced, Some(&user_b)).await;
     let (later, _) = rider_dm_from(&unannounced, &user_b, &rider.sub_hex, "after-cert");
     local.deliver(&unannounced, later).await;
     let _ = local.state.rider_wake_tx.send(());
+
+    let mut combined = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !(combined.contains(&BASE64.encode(b"arrived-before-cert"))
+        && combined.contains(&BASE64.encode(b"after-cert")))
+    {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let chunk = tokio::time::timeout(remaining, stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        combined.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    let idx_before = combined
+        .find(&BASE64.encode(b"arrived-before-cert"))
+        .expect("previously-unverified row delivered on open SSE");
+    let idx_after = combined
+        .find(&BASE64.encode(b"after-cert"))
+        .expect("later verified row delivered on open SSE");
+    assert!(
+        idx_before < idx_after,
+        "previously-unverified row should precede later row: {combined}"
+    );
+
+    // `GET /rider/inbox` (cursor-based) still surfaces all four rows!
+    assert_eq!(
+        bodies(&local.inbox(&rider).await),
+        vec![
+            "seed-row".to_string(),
+            "arrived-before-cert".to_string(),
+            "while-unverified".to_string(),
+            "after-cert".to_string(),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sse_delivers_unverified_row_on_open_stream_when_verified_cert_lands() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let user_b = UserKeypair::generate().unwrap();
+    let unannounced = local.trusted_daemon(None).await;
+
+    // Deliver a rider DM while the sender has no certificate yet, then open SSE.
+    let (payload, _) = rider_dm_from(&unannounced, &user_b, &rider.sub_hex, "arrived-before-cert");
+    local.deliver(&unannounced, payload).await;
+
+    let resp = rider_events_sse(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Query(RiderEventsParams { after_id: None }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+
+    use futures::StreamExt as _;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), stream.next())
+            .await
+            .is_err(),
+        "unverified row must not be emitted before certificate verification"
+    );
+
+    // Landing the verified certificate via discovery upsert emits `VerifiedCertificate`
+    // and wakes the open SSE stream to deliver the deferred row immediately without
+    // any new DM arriving.
+    let cert = AgentCertificate::issue(&user_b, &unannounced.daemon).unwrap();
+    let mut seen = crate::discovered_agent_fixture(0, unix_now_secs(), &[], Some(user_b.user_id()));
+    seen.agent_id = unannounced.id();
+    seen.machine_id = unannounced.machine;
+    seen.agent_public_key = unannounced.daemon.public_key().as_bytes().to_vec();
+    seen.agent_certificate = Some(cert);
+    assert!(
+        local
+            .state
+            .agent
+            .upsert_discovered_agent_for_test(seen)
+            .await
+    );
 
     let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
         .await
@@ -1028,22 +1129,17 @@ async fn sse_high_water_advances_past_unverified_rows() {
         .unwrap();
     let text = String::from_utf8_lossy(&chunk);
     assert!(
-        text.contains(&BASE64.encode(b"after-cert")),
-        "live SSE delivers later verified row: {text}"
-    );
-    assert!(
-        !text.contains(&BASE64.encode(b"arrived-before-cert")),
-        "live SSE high_water advanced past Unverified row: {text}"
+        text.contains(&BASE64.encode(b"arrived-before-cert")),
+        "verified certificate landing must push deferred row on open SSE: {text}"
     );
 
-    // `GET /rider/inbox` (cursor-based) still surfaces all three rows!
-    assert_eq!(
-        bodies(&local.inbox(&rider).await),
-        vec![
-            "seed-row".to_string(),
-            "arrived-before-cert".to_string(),
-            "after-cert".to_string()
-        ]
+    // Subsequent wakeups must not re-deliver the already-emitted row.
+    let _ = local.state.rider_wake_tx.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), stream.next())
+            .await
+            .is_err(),
+        "deferred row must not be duplicated after delivery"
     );
 }
 

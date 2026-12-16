@@ -259,6 +259,32 @@ pub async fn cancel(client: &DaemonClient, logical_id: &str, agent_id: &str) -> 
     Ok(())
 }
 
+/// Format one `/direct/events` SSE frame for stdout (`None` skips non-printable frames).
+pub(crate) fn format_direct_sse_frame(
+    event_name: Option<&str>,
+    data: &str,
+    format: OutputFormat,
+) -> Option<String> {
+    if matches!(format, OutputFormat::Json) {
+        return Some(data.to_string());
+    }
+    if event_name == Some("direct.request") {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+            let payload = val.get("data").filter(|v| v.is_object()).unwrap_or(&val);
+            let id = payload["id"].as_str().unwrap_or("unknown");
+            let sender = payload["sender_agent_id"].as_str().unwrap_or("unknown");
+            let detail = match payload["preview"].as_str() {
+                Some(p) if !p.is_empty() => format!("{p:?}"),
+                _ => format!("{} bytes", payload["payload_bytes"].as_u64().unwrap_or(0)),
+            };
+            return Some(format!(
+                "[direct.request] id={id} from={sender} ({detail}): run 'x0x direct requests accept {id}' to grant DM access"
+            ));
+        }
+    }
+    None
+}
+
 /// `x0x direct events` — stream GET /direct/events
 pub async fn events(
     client: &DaemonClient,
@@ -266,23 +292,13 @@ pub async fn events(
     include_protocol: bool,
 ) -> Result<()> {
     client.ensure_running().await?;
-    eprintln!("Streaming direct messages... (Ctrl+C to stop)");
+    eprintln!("Streaming direct messages and DM requests... (Ctrl+C to stop)");
 
     use futures::StreamExt;
 
-    let mut query = Vec::new();
-    if let Some(n) = backfill {
-        query.push(format!("backfill={n}"));
-    }
-    if include_protocol {
-        query.push("include_protocol=true".to_string());
-    }
-    let path = if query.is_empty() {
-        "/direct/events".to_string()
-    } else {
-        format!("/direct/events?{}", query.join("&"))
-    };
-    let resp = client.get_stream(&path).await?;
+    let resp = client
+        .direct_events_stream(backfill, include_protocol)
+        .await?;
     let mut stream = resp.bytes_stream();
     let mut buffer = String::new();
 
@@ -294,17 +310,19 @@ pub async fn events(
             let frame = buffer[..pos].to_string();
             buffer = buffer[pos + 2..].to_string();
 
+            let mut event_name: Option<&str> = None;
             for line in frame.lines() {
-                if let Some(data) = line.strip_prefix("data: ") {
-                    match client.format() {
-                        OutputFormat::Json => println!("{data}"),
-                        OutputFormat::Text => {
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
-                                print_value(OutputFormat::Text, &val);
-                            } else {
-                                println!("{data}");
-                            }
-                        }
+                if let Some(ev) = line.strip_prefix("event: ") {
+                    event_name = Some(ev.trim());
+                } else if let Some(data) = line.strip_prefix("data: ") {
+                    if let Some(rendered) =
+                        format_direct_sse_frame(event_name, data, client.format())
+                    {
+                        println!("{rendered}");
+                    } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                        print_value(OutputFormat::Text, &val);
+                    } else {
+                        println!("{data}");
                     }
                 }
             }
@@ -1063,5 +1081,40 @@ mod tests {
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
         let result = events(&client, None, false).await;
         assert!(result.is_ok(), "events should succeed: {:?}", result);
+    }
+
+    #[test]
+    fn format_direct_sse_frame_formats_direct_request_with_grant_wording() {
+        let payload = serde_json::json!({
+            "id": "req-abc",
+            "request_id": "11".repeat(16),
+            "sender_agent_id": "aa".repeat(32),
+            "sender_machine_id": "bb".repeat(32),
+            "sender_user_id": "cc".repeat(32),
+            "origin_authenticated": true,
+            "content_type": "text/plain",
+            "payload_bytes": 5,
+            "preview": "hello",
+            "received_at_ms": 1_700_000_000_000_u64,
+            "expires_at_ms": 1_700_604_800_000_u64,
+            "protocol_version": 1,
+        })
+        .to_string();
+
+        let text = format_direct_sse_frame(Some("direct.request"), &payload, OutputFormat::Text)
+            .expect("formatted text line");
+        assert!(text.contains("grant DM access"), "{text}");
+        assert!(
+            text.contains("x0x direct requests accept req-abc"),
+            "{text}"
+        );
+        let lower = text.to_ascii_lowercase();
+        assert!(!lower.contains("pair"), "{text}");
+        assert!(!lower.contains("trust"), "{text}");
+
+        let json_out =
+            format_direct_sse_frame(Some("direct.request"), &payload, OutputFormat::Json)
+                .expect("json line");
+        assert_eq!(json_out, payload);
     }
 }

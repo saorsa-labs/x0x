@@ -19,6 +19,9 @@ use super::api_error;
 use super::routes::{discovered_agent_entry, DiscoveredAgentEntry};
 use super::state::AppState;
 
+pub(in crate::server) const DIRECT_REQUEST_EVENT: &str = "direct.request";
+pub(in crate::server) const GROUP_JOIN_REQUEST_EVENT: &str = "group.join_request";
+
 /// SSE event broadcast to connected clients.
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct SseEvent {
@@ -29,14 +32,170 @@ pub(super) struct SseEvent {
     pub(super) data: serde_json::Value,
 }
 
+/// Query parameters for `GET /events`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub(super) struct EventsParams {
+    /// Replay up to N pending DM requests and pending group join requests
+    /// before emitting a `live` marker and switching to the live stream.
+    #[serde(default)]
+    backfill: Option<usize>,
+}
+
+pub(in crate::server) fn group_join_request_event_data(
+    group: &crate::groups::GroupInfo,
+    req: &crate::groups::JoinRequest,
+) -> serde_json::Value {
+    serde_json::json!({
+        "request_id": req.request_id,
+        "group_id": group.stable_group_id(),
+        "group_name": group.name,
+        "requester_agent_id": req.requester_agent_id,
+        "requester_user_id": req.requester_user_id,
+        "requested_role": req.requested_role,
+        "message": req.message,
+        "created_at": req.created_at,
+        "status": req.status,
+    })
+}
+
+pub(in crate::server) async fn group_join_request_visible_to_actor(
+    state: &AppState,
+    group_id: &str,
+    durable_owner: bool,
+) -> bool {
+    if durable_owner {
+        return true;
+    }
+    let groups = state.named_groups.read().await;
+    let Some((_, info)) = super::resolve_group_entry_locked(&groups, group_id) else {
+        return false;
+    };
+    !super::group_access::is_home_or_owner_certified(info)
+}
+
+pub(in crate::server) async fn pending_group_join_requests_for_actor(
+    state: &AppState,
+    durable_owner: bool,
+    group_filter: Option<&str>,
+    limit: usize,
+) -> Vec<(String, String, serde_json::Value)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let groups = state.named_groups.read().await;
+    let mut items: Vec<(u64, String, String, serde_json::Value)> = Vec::new();
+    for (key, info) in groups.iter() {
+        let stable_gid = info.stable_group_id().to_string();
+        if let Some(filter) = group_filter {
+            if stable_gid != filter && key != filter {
+                continue;
+            }
+        }
+        if !info
+            .caller_role(&local_agent_hex)
+            .is_some_and(|role| role.at_least(crate::groups::GroupRole::Admin))
+        {
+            continue;
+        }
+        if !durable_owner && super::group_access::is_home_or_owner_certified(info) {
+            continue;
+        }
+        for req in info.join_requests.values() {
+            if !req.is_pending() {
+                continue;
+            }
+            items.push((
+                req.created_at,
+                req.request_id.clone(),
+                stable_gid.clone(),
+                group_join_request_event_data(info, req),
+            ));
+        }
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if items.len() > limit {
+        items.drain(0..(items.len() - limit));
+    }
+    items
+        .into_iter()
+        .map(|(_, rid, gid, data)| (gid, rid, data))
+        .collect()
+}
+
 /// GET /events — Server-Sent Events stream.
 pub(super) async fn events_sse(
     State(state): State<Arc<AppState>>,
+    actor: Option<axum::extract::Extension<super::rider_auth::ActorContext>>,
+    axum::extract::Query(params): axum::extract::Query<EventsParams>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
     tracing::info!("[6/6 x0xd] SSE client connected to /events");
+    let durable_owner = actor.is_some_and(|axum::extract::Extension(a)| a.is_durable_owner());
+    // Live taps FIRST (ADR-0023 seam rule) so events racing the backfill query
+    // land in the receiver and are deduplicated below.
     let mut rx = state.broadcast_tx.subscribe();
+    let mut dm_req_rx = state.dm_requests.subscribe();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
+
+    let emit_marker = params.backfill.is_some();
+    let mut backfill_dm_requests = Vec::new();
+    let mut backfill_join_requests = Vec::new();
+    if let Some(limit) = params.backfill {
+        if limit > 0 {
+            let store = Arc::clone(&state.dm_requests);
+            let now_ms = crate::dm::now_unix_ms();
+            let capped = limit.clamp(1, crate::dm_requests::MAX_TOTAL_REQUESTS);
+            match crate::history::run_blocking(move || store.list(None, None, capped, now_ms)).await
+            {
+                Ok(Ok(mut entries)) => {
+                    entries.reverse(); // oldest-first replay
+                    backfill_dm_requests = entries
+                        .into_iter()
+                        .map(|e| e.to_summary())
+                        .collect::<Vec<_>>();
+                }
+                Ok(Err(e)) => tracing::warn!("events SSE dm_requests backfill failed: {e}"),
+                Err(e) => tracing::warn!("events SSE dm_requests backfill join failed: {e}"),
+            }
+            backfill_join_requests =
+                pending_group_join_requests_for_actor(&state, durable_owner, None, limit).await;
+        }
+    }
+
     let stream = async_stream::stream! {
+        let mut seen_dm_request_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut seen_join_requests: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let mut dm_req_open = true;
+
+        for summary in backfill_dm_requests {
+            seen_dm_request_ids.insert(summary.id.clone());
+            let event = SseEvent {
+                event_type: DIRECT_REQUEST_EVENT.to_string(),
+                data: serde_json::to_value(&summary).unwrap_or_default(),
+            };
+            let data = serde_json::to_string(&event).unwrap_or_default();
+            yield Ok(Event::default().event(DIRECT_REQUEST_EVENT).data(data));
+        }
+        for (gid, rid, payload) in backfill_join_requests {
+            seen_join_requests.insert((gid, rid));
+            let event = SseEvent {
+                event_type: GROUP_JOIN_REQUEST_EVENT.to_string(),
+                data: payload,
+            };
+            let data = serde_json::to_string(&event).unwrap_or_default();
+            yield Ok(Event::default().event(GROUP_JOIN_REQUEST_EVENT).data(data));
+        }
+        if emit_marker {
+            let live_event = SseEvent {
+                event_type: "live".to_string(),
+                data: serde_json::json!({}),
+            };
+            let data = serde_json::to_string(&live_event).unwrap_or_default();
+            yield Ok(Event::default().event("live").data(data));
+        }
+
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -46,6 +205,19 @@ pub(super) async fn events_sse(
                 result = rx.recv() => {
                     match result {
                         Ok(event) => {
+                            if event.event_type == GROUP_JOIN_REQUEST_EVENT {
+                                let gid = event.data.get("group_id").and_then(|v| v.as_str()).unwrap_or("");
+                                let rid = event.data.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
+                                if !group_join_request_visible_to_actor(&state, gid, durable_owner).await {
+                                    continue;
+                                }
+                                if !gid.is_empty()
+                                    && !rid.is_empty()
+                                    && seen_join_requests.remove(&(gid.to_string(), rid.to_string()))
+                                {
+                                    continue;
+                                }
+                            }
                             tracing::info!(
                                 event_type = %event.event_type,
                                 "[6/6 x0xd] SSE delivering event to client"
@@ -57,6 +229,27 @@ pub(super) async fn events_sse(
                             tracing::warn!(skipped, "[6/6 x0xd] SSE client lagged behind broadcast stream");
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                result = dm_req_rx.recv(), if dm_req_open => {
+                    match result {
+                        Ok(summary) => {
+                            if seen_dm_request_ids.remove(&summary.id) {
+                                continue;
+                            }
+                            let event = SseEvent {
+                                event_type: DIRECT_REQUEST_EVENT.to_string(),
+                                data: serde_json::to_value(&summary).unwrap_or_default(),
+                            };
+                            let data = serde_json::to_string(&event).unwrap_or_default();
+                            yield Ok(Event::default().event(DIRECT_REQUEST_EVENT).data(data));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "[6/6 x0xd] SSE client lagged behind dm_requests stream");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            dm_req_open = false;
+                        }
                     }
                 }
             }
@@ -208,14 +401,15 @@ pub(super) struct DirectEventsParams {
     include_protocol: bool,
 }
 
-/// GET /direct/events — SSE stream of incoming direct messages.
+/// GET /direct/events — SSE stream of incoming direct messages and pending DM requests.
 pub(super) async fn direct_events_sse(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(params): axum::extract::Query<DirectEventsParams>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
     tracing::info!("[6/6 x0xd] SSE client connected to /direct/events");
-    // Live tap FIRST (ADR-0023 seam rule), then the stored backfill.
+    // Live taps FIRST (ADR-0023 seam rule), then the stored backfill.
     let mut rx = state.agent.subscribe_direct();
+    let mut dm_req_rx = state.dm_requests.subscribe();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
 
     // Stored rows are fetched up-front so the live tap above is already
@@ -223,6 +417,7 @@ pub(super) async fn direct_events_sse(
     // decided here: a slow client can pause between events, and the check
     // must see the revocation state at the moment each event is emitted.
     let mut backfill_records: Option<Vec<crate::history::HistoryRecord>> = None;
+    let mut backfill_dm_requests: Vec<crate::dm_requests::DmRequestSummary> = Vec::new();
     if let Some(limit) = params.backfill {
         if let Some(history) = state.agent.history() {
             let store = std::sync::Arc::clone(history.store());
@@ -244,6 +439,21 @@ pub(super) async fn direct_events_sse(
                 }
             }
         }
+        if limit > 0 {
+            let dm_store = Arc::clone(&state.dm_requests);
+            let now_ms = crate::dm::now_unix_ms();
+            let capped = limit.clamp(1, crate::dm_requests::MAX_TOTAL_REQUESTS);
+            match crate::history::run_blocking(move || dm_store.list(None, None, capped, now_ms))
+                .await
+            {
+                Ok(Ok(mut entries)) => {
+                    entries.reverse(); // oldest-first replay
+                    backfill_dm_requests = entries.into_iter().map(|e| e.to_summary()).collect();
+                }
+                Ok(Err(e)) => tracing::warn!("direct SSE dm_requests backfill failed: {e}"),
+                Err(e) => tracing::warn!("direct SSE dm_requests backfill join failed: {e}"),
+            }
+        }
     }
     let emit_marker = params.backfill.is_some();
     let include_protocol = params.include_protocol;
@@ -258,6 +468,10 @@ pub(super) async fn direct_events_sse(
         } else {
             None
         };
+        let mut seen_dm_request_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut dm_req_open = true;
+
         if let Some(records) = backfill_records {
             for record in records {
                 let class = crate::history::classify::classify_dm_content(&record.payload);
@@ -291,6 +505,11 @@ pub(super) async fn direct_events_sse(
                     .event("history_direct_message")
                     .data(data.to_string()));
             }
+        }
+        for summary in backfill_dm_requests {
+            seen_dm_request_ids.insert(summary.id.clone());
+            let data = serde_json::to_string(&summary).unwrap_or_default();
+            yield Ok(Event::default().event(DIRECT_REQUEST_EVENT).data(data));
         }
         if emit_marker {
             yield Ok(Event::default().event("live").data("{}"));
@@ -331,6 +550,23 @@ pub(super) async fn direct_events_sse(
                         .event("direct_message")
                         .data(data.to_string());
                     yield Ok(event);
+                }
+                result = dm_req_rx.recv(), if dm_req_open => {
+                    match result {
+                        Ok(summary) => {
+                            if seen_dm_request_ids.remove(&summary.id) {
+                                continue;
+                            }
+                            let data = serde_json::to_string(&summary).unwrap_or_default();
+                            yield Ok(Event::default().event(DIRECT_REQUEST_EVENT).data(data));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "[6/6 x0xd] direct SSE client lagged behind dm_requests stream");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            dm_req_open = false;
+                        }
+                    }
                 }
             }
         }
@@ -572,5 +808,414 @@ mod tests {
             accept_live_direct_message(&fresh_chat, true, &mut dedupe),
             Some("chat")
         );
+    }
+
+    async fn read_sse_until(stream: &mut axum::body::BodyDataStream, needle: &str) -> String {
+        use futures::StreamExt as _;
+        let mut buf = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !buf.contains(needle) {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let chunk = tokio::time::timeout(rem, stream.next())
+                .await
+                .expect("timed out waiting for SSE frame")
+                .expect("SSE stream ended")
+                .expect("SSE chunk");
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        buf
+    }
+
+    fn sample_dm_request(seed: u8, seq: u8, now_ms: u64) -> crate::dm_requests::NewDmRequest {
+        let mut req_id = [0u8; 16];
+        req_id[0] = seed;
+        req_id[1] = seq;
+        crate::dm_requests::NewDmRequest {
+            request_id: req_id,
+            sender_agent_id: hex::encode([seed; 32]),
+            sender_machine_id: hex::encode([seed.wrapping_add(1); 32]),
+            sender_user_id: hex::encode([seed.wrapping_add(2); 32]),
+            origin_authenticated: true,
+            sender_pubkey: vec![seed; 16],
+            payload: format!("hello-req-{seed}-{seq}").into_bytes(),
+            content_type: "text/plain".to_string(),
+            received_at_ms: now_ms,
+            protocol_version: 1,
+        }
+    }
+
+    async fn install_request_access_group(
+        state: &Arc<AppState>,
+        tag: &[u8],
+        name: &str,
+        home: bool,
+    ) -> String {
+        let group_id = hex::encode(blake3::hash(tag).as_bytes());
+        let mut info = crate::groups::GroupInfo::with_policy(
+            name.to_string(),
+            String::new(),
+            state.agent.agent_id(),
+            group_id.clone(),
+            crate::groups::GroupPolicyPreset::PublicRequestSecure.to_policy(),
+        );
+        if home {
+            info.home = Some(crate::groups::HomeMetadata {
+                primary_agent: hex::encode(state.agent.agent_id().as_bytes()),
+                placements: std::collections::BTreeMap::new(),
+                provisioned_at_ms: 1,
+            });
+        }
+        let now_ms = crate::dm::now_unix_ms();
+        info.seal_commit(state.agent.identity().agent_keypair(), now_ms)
+            .expect("seal group");
+        let stable_gid = info.stable_group_id().to_string();
+        state
+            .named_groups
+            .write()
+            .await
+            .insert(stable_gid.clone(), info);
+        assert_eq!(
+            crate::server::routes::named_groups::save_named_groups_checked(state)
+                .await
+                .expect("save groups"),
+            crate::server::routes::named_groups::AtomicWriteOutcome::Durable
+        );
+        stable_gid
+    }
+
+    async fn apply_join_request(
+        state: &Arc<AppState>,
+        group_id: &str,
+        message: Option<&str>,
+    ) -> String {
+        let requester_kp = crate::identity::AgentKeypair::generate().expect("requester key");
+        let requester_hex = hex::encode(requester_kp.agent_id().as_bytes());
+        let now_ms = crate::dm::now_unix_ms();
+        let req = crate::groups::JoinRequest::new(
+            group_id.to_string(),
+            requester_hex.clone(),
+            message.map(str::to_string),
+            now_ms,
+        );
+        let req_id = req.request_id.clone();
+        let commit = {
+            let groups = state.named_groups.read().await;
+            let mut copy = groups.get(group_id).expect("group installed").clone();
+            copy.join_requests.insert(req_id.clone(), req.clone());
+            copy.seal_commit(&requester_kp, now_ms).expect("seal req")
+        };
+        let event =
+            crate::server::routes::named_groups::NamedGroupMetadataEvent::JoinRequestCreated {
+                group_id: group_id.to_string(),
+                request_id: req_id.clone(),
+                requester_agent_id: requester_hex,
+                message: message.map(str::to_string),
+                ts: now_ms,
+                requester_kem_public_key_b64: None,
+                treekem_key_package_b64: None,
+                commit: Some(commit),
+            };
+        let applied = Box::pin(
+            crate::server::routes::named_groups::apply_named_group_metadata_event(
+                state,
+                event,
+                requester_kp.agent_id(),
+                true,
+                None,
+            ),
+        )
+        .await;
+        assert!(applied.accepted, "JoinRequestCreated must apply cleanly");
+        req_id
+    }
+
+    async fn isolated_test_state() -> (Arc<AppState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path();
+        let agent = Arc::new(
+            crate::Agent::builder()
+                .with_identity_dir(data_dir)
+                .with_machine_key(data_dir.join("machine.key"))
+                .with_agent_key(crate::identity::AgentKeypair::generate().expect("agent key"))
+                .with_agent_cert_path(data_dir.join("agent.cert"))
+                .with_user_key_path(data_dir.join("user.key"))
+                .with_peer_cache_disabled()
+                .with_contact_store_path(data_dir.join("contacts.json"))
+                .with_history(crate::history::HistoryConfig {
+                    enabled: true,
+                    db_path: Some(data_dir.join("history.db")),
+                    ..crate::history::HistoryConfig::default()
+                })
+                .build()
+                .await
+                .expect("agent"),
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            data_dir, agent,
+        )
+        .await
+        .expect("test state");
+        (state, dir)
+    }
+
+    fn run_with_large_stack<F>(fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(16 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .expect("build tokio runtime");
+                rt.block_on(fut);
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
+    }
+
+    #[test]
+    fn events_sse_pushes_live_direct_request_and_group_join_request() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let gid =
+                install_request_access_group(&state, b"sse-live-join", "builders", false).await;
+
+            let sse = events_sse(
+                State(Arc::clone(&state)),
+                Some(axum::extract::Extension(
+                    crate::server::rider_auth::ActorContext::Owner { durable: true },
+                )),
+                axum::extract::Query(EventsParams::default()),
+            )
+            .await;
+            let resp = axum::response::IntoResponse::into_response(sse);
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut stream = resp.into_body().into_data_stream();
+
+            let now_ms = crate::dm::now_unix_ms();
+            let dm_req = sample_dm_request(0x31, 1, now_ms);
+            let crate::dm_requests::EnqueueOutcome::Inserted(dm_id) = state
+                .dm_requests
+                .enqueue_async(dm_req.clone(), now_ms)
+                .await
+                .expect("enqueue")
+            else {
+                panic!("expected Inserted");
+            };
+
+            let first = read_sse_until(&mut stream, &dm_id).await;
+            assert!(first.contains("event: direct.request"), "{first}");
+            assert!(first.contains("\"preview\":\"hello-req-49-1\""), "{first}");
+
+            // Duplicate enqueue must not re-emit on the stream.
+            let dup = state
+                .dm_requests
+                .enqueue_async(dm_req, now_ms + 1)
+                .await
+                .expect("dup");
+            assert_eq!(
+                dup,
+                crate::dm_requests::EnqueueOutcome::Duplicate(dm_id.clone())
+            );
+
+            let join_id = apply_join_request(&state, &gid, Some("please add me")).await;
+            let second = read_sse_until(&mut stream, &join_id).await;
+            assert!(second.contains("event: group.join_request"), "{second}");
+            assert!(second.contains(&gid), "{second}");
+            assert!(second.contains("\"group_name\":\"builders\""), "{second}");
+            assert!(
+                !second.contains(&dm_id),
+                "duplicate DM request must not re-emit: {second}"
+            );
+        });
+    }
+
+    #[test]
+    fn events_sse_session_token_hides_owner_certified_join_requests() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let home_gid =
+                install_request_access_group(&state, b"sse-home", "home-group", true).await;
+            let pub_gid =
+                install_request_access_group(&state, b"sse-pub", "public-group", false).await;
+
+            let sse = events_sse(
+                State(Arc::clone(&state)),
+                Some(axum::extract::Extension(
+                    crate::server::rider_auth::ActorContext::Owner { durable: false },
+                )),
+                axum::extract::Query(EventsParams::default()),
+            )
+            .await;
+            let mut stream = axum::response::IntoResponse::into_response(sse)
+                .into_body()
+                .into_data_stream();
+
+            let home_req_id = apply_join_request(&state, &home_gid, Some("secret-home")).await;
+            let pub_req_id = apply_join_request(&state, &pub_gid, Some("public-req")).await;
+
+            let text = read_sse_until(&mut stream, &pub_req_id).await;
+            assert!(text.contains(&pub_req_id), "{text}");
+            assert!(
+                !text.contains(&home_req_id),
+                "session token must not receive Home/OwnerCertified join_request: {text}"
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn direct_events_sse_pushes_live_direct_request() {
+        let (state, _dir) = isolated_test_state().await;
+
+        let sse = direct_events_sse(
+            State(Arc::clone(&state)),
+            axum::extract::Query(DirectEventsParams {
+                backfill: None,
+                include_protocol: false,
+            }),
+        )
+        .await;
+        let mut stream = axum::response::IntoResponse::into_response(sse)
+            .into_body()
+            .into_data_stream();
+
+        let now_ms = crate::dm::now_unix_ms();
+        let crate::dm_requests::EnqueueOutcome::Inserted(dm_id) = state
+            .dm_requests
+            .enqueue_async(sample_dm_request(0x42, 1, now_ms), now_ms)
+            .await
+            .expect("enqueue")
+        else {
+            panic!("expected Inserted");
+        };
+
+        let text = read_sse_until(&mut stream, &dm_id).await;
+        assert!(text.contains("event: direct.request"), "{text}");
+        assert!(text.contains("\"preview\":\"hello-req-66-1\""), "{text}");
+    }
+
+    #[test]
+    fn direct_events_and_events_reconnect_backfill_recovers_missed_requests() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let gid =
+                install_request_access_group(&state, b"sse-reconnect", "reconnect-group", false)
+                    .await;
+
+            // Initial connection reaches `live`, then drops (simulated network failure).
+            {
+                let sse = direct_events_sse(
+                    State(Arc::clone(&state)),
+                    axum::extract::Query(DirectEventsParams {
+                        backfill: Some(50),
+                        include_protocol: false,
+                    }),
+                )
+                .await;
+                let mut stream = axum::response::IntoResponse::into_response(sse)
+                    .into_body()
+                    .into_data_stream();
+                let initial = read_sse_until(&mut stream, "event: live").await;
+                assert!(initial.contains("event: live"), "{initial}");
+            }
+
+            // While disconnected, a DM request and a group join request arrive.
+            let now_ms = crate::dm::now_unix_ms();
+            let crate::dm_requests::EnqueueOutcome::Inserted(dm_id) = state
+                .dm_requests
+                .enqueue_async(sample_dm_request(0x55, 1, now_ms), now_ms)
+                .await
+                .expect("enqueue while disconnected")
+            else {
+                panic!("expected Inserted");
+            };
+            let join_id = apply_join_request(&state, &gid, Some("missed-while-offline")).await;
+
+            // Reconnect `/direct/events?backfill=50` -> recovers missed DM request before `live`.
+            {
+                let sse = direct_events_sse(
+                    State(Arc::clone(&state)),
+                    axum::extract::Query(DirectEventsParams {
+                        backfill: Some(50),
+                        include_protocol: false,
+                    }),
+                )
+                .await;
+                let mut stream = axum::response::IntoResponse::into_response(sse)
+                    .into_body()
+                    .into_data_stream();
+                let replayed = read_sse_until(&mut stream, "event: live").await;
+                let idx_req = replayed.find(&dm_id).expect("missed dm request replayed");
+                let idx_live = replayed.find("event: live").expect("live marker");
+                assert!(
+                    idx_req < idx_live,
+                    "missed request must precede live marker: {replayed}"
+                );
+
+                // Live request after reconnect arrives cleanly without replaying `dm_id`.
+                let crate::dm_requests::EnqueueOutcome::Inserted(dm_id_2) = state
+                    .dm_requests
+                    .enqueue_async(sample_dm_request(0x55, 2, now_ms + 5), now_ms + 5)
+                    .await
+                    .expect("enqueue live")
+                else {
+                    panic!("expected Inserted");
+                };
+                let live_text = read_sse_until(&mut stream, &dm_id_2).await;
+                assert!(!live_text.contains(&dm_id), "{live_text}");
+            }
+
+            // Reconnect `/events?backfill=50` -> recovers both DM request and join request before `live`.
+            {
+                let sse = events_sse(
+                    State(Arc::clone(&state)),
+                    Some(axum::extract::Extension(
+                        crate::server::rider_auth::ActorContext::Owner { durable: true },
+                    )),
+                    axum::extract::Query(EventsParams { backfill: Some(50) }),
+                )
+                .await;
+                let mut stream = axum::response::IntoResponse::into_response(sse)
+                    .into_body()
+                    .into_data_stream();
+                let replayed = read_sse_until(&mut stream, "event: live").await;
+                let idx_dm = replayed
+                    .find(&dm_id)
+                    .expect("dm request replayed on /events");
+                let idx_join = replayed
+                    .find(&join_id)
+                    .expect("join request replayed on /events");
+                let idx_live = replayed.find("event: live").expect("live marker");
+                assert!(idx_dm < idx_live && idx_join < idx_live, "{replayed}");
+            }
+
+            // Once DM request is resolved (`take_by_id`), reconnect backfill must not replay it.
+            assert!(state
+                .dm_requests
+                .take_by_id(&dm_id, now_ms + 10)
+                .unwrap()
+                .is_some());
+            let sse = direct_events_sse(
+                State(Arc::clone(&state)),
+                axum::extract::Query(DirectEventsParams {
+                    backfill: Some(50),
+                    include_protocol: false,
+                }),
+            )
+            .await;
+            let mut stream = axum::response::IntoResponse::into_response(sse)
+                .into_body()
+                .into_data_stream();
+            let after_resolve = read_sse_until(&mut stream, "event: live").await;
+            assert!(
+                !after_resolve.contains(&dm_id),
+                "resolved request must not replay on reconnect: {after_resolve}"
+            );
+        });
     }
 }

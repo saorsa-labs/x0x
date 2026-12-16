@@ -14,6 +14,7 @@ use std::time::Instant;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use tokio::sync::broadcast;
 
 use crate::identity::AgentId;
 
@@ -407,6 +408,7 @@ pub enum EnqueueOutcome {
 /// Persistent SQLite store for pending inbound DM requests.
 pub struct DmRequestsStore {
     conn: Mutex<Connection>,
+    inserted_tx: broadcast::Sender<DmRequestSummary>,
     #[cfg(test)]
     fail_writes: AtomicBool,
 }
@@ -446,8 +448,10 @@ impl DmRequestsStore {
         }
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| format!("init dm_requests.db schema: {e}"))?;
+        let (inserted_tx, _) = broadcast::channel(256);
         Ok(Self {
             conn: Mutex::new(conn),
+            inserted_tx,
             #[cfg(test)]
             fail_writes: AtomicBool::new(false),
         })
@@ -462,11 +466,22 @@ impl DmRequestsStore {
             .map_err(|e| format!("open in-memory dm_requests.db: {e}"))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| format!("init in-memory dm_requests schema: {e}"))?;
+        let (inserted_tx, _) = broadcast::channel(256);
         Ok(Self {
             conn: Mutex::new(conn),
+            inserted_tx,
             #[cfg(test)]
             fail_writes: AtomicBool::new(false),
         })
+    }
+
+    /// Subscribe to live notifications of newly inserted DM requests.
+    ///
+    /// Events are sent only after the SQLite transaction commits. Duplicate,
+    /// oversized, or cap-dropped requests never emit.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<DmRequestSummary> {
+        self.inserted_tx.subscribe()
     }
 
     /// Test seam: force subsequent `enqueue` writes to return an error before
@@ -607,15 +622,15 @@ impl DmRequestsStore {
                 received_at_ms, expires_at_ms, protocol_version
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
-                id,
+                &id,
                 req.request_id.as_slice(),
-                req.sender_agent_id,
-                req.sender_machine_id,
-                req.sender_user_id,
+                &req.sender_agent_id,
+                &req.sender_machine_id,
+                &req.sender_user_id,
                 i64::from(req.origin_authenticated),
-                req.sender_pubkey,
-                req.payload,
-                req.content_type,
+                &req.sender_pubkey,
+                &req.payload,
+                &req.content_type,
                 u64_to_i64(received_at_ms),
                 u64_to_i64(expires_at_ms),
                 i64::from(req.protocol_version),
@@ -625,6 +640,21 @@ impl DmRequestsStore {
 
         tx.commit()
             .map_err(|e| format!("commit dm_request tx: {e}"))?;
+        let summary = DmRequestSummary {
+            id: id.clone(),
+            request_id: hex::encode(req.request_id),
+            sender_agent_id: req.sender_agent_id,
+            sender_machine_id: req.sender_machine_id,
+            sender_user_id: req.sender_user_id,
+            origin_authenticated: req.origin_authenticated,
+            content_type: req.content_type,
+            payload_bytes: req.payload.len(),
+            preview: utf8_preview(&req.payload, PREVIEW_MAX_BYTES),
+            received_at_ms,
+            expires_at_ms,
+            protocol_version: req.protocol_version,
+        };
+        let _ = self.inserted_tx.send(summary);
         Ok(EnqueueOutcome::Inserted(id))
     }
 
@@ -1428,5 +1458,46 @@ mod tests {
             .expect("list b");
         assert_eq!(remaining_b.len(), 1);
         assert_eq!(remaining_b[0].payload, b"hello-2-4");
+    }
+
+    #[test]
+    fn subscribe_emits_only_on_committed_insert() {
+        let store = DmRequestsStore::open_in_memory().expect("open");
+        let mut rx = store.subscribe();
+        let now = 1_700_000_000_000;
+
+        let req = sample_req(7, 7, 1, now);
+        let id = match store.enqueue(req.clone(), now).expect("enqueue") {
+            EnqueueOutcome::Inserted(id) => id,
+            other => panic!("expected Inserted, got {other:?}"),
+        };
+        let summary = rx.try_recv().expect("inserted event");
+        assert_eq!(summary.id, id);
+        assert_eq!(summary.sender_agent_id, hex::encode([7u8; 32]));
+        assert_eq!(summary.preview.as_deref(), Some("hello-7-1"));
+
+        // Duplicate does not re-emit.
+        assert_eq!(
+            store.enqueue(req, now + 1).expect("dup"),
+            EnqueueOutcome::Duplicate(id)
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Oversized payload does not emit.
+        let mut big = sample_req(7, 7, 2, now + 2);
+        big.payload = vec![b'x'; MAX_REQUEST_PAYLOAD_BYTES + 1];
+        assert_eq!(
+            store.enqueue(big, now + 2).expect("oversize"),
+            EnqueueOutcome::PayloadTooLarge
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Failed SQLite write does not emit.
+        store.set_fail_writes_for_test(true);
+        assert!(store
+            .enqueue(sample_req(7, 7, 3, now + 3), now + 3)
+            .is_err());
+        store.set_fail_writes_for_test(false);
+        assert!(rx.try_recv().is_err());
     }
 }

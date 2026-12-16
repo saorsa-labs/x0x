@@ -413,6 +413,12 @@ enum WsOutbound {
         rider: bool,
         request_id: String,
     },
+    /// New pending DM request from a non-granted sender (`dm_requests.db`).
+    #[serde(rename = "direct.request")]
+    DirectRequest { data: serde_json::Value },
+    /// New pending group join request for a group this daemon administers.
+    #[serde(rename = "group.join_request")]
+    GroupJoinRequest { data: serde_json::Value },
 }
 
 /// Client → Server WebSocket command.
@@ -1227,95 +1233,170 @@ fn subscribe_navigation(state: &AppState) -> broadcast::Receiver<super::sse::Sse
     state.broadcast_tx.subscribe()
 }
 
-/// ADR-0073: forward `call.*`, `gui.show` and (#1351) `system.*` onto one
-/// session queue.
+/// Deduplication set for `(group_id, request_id)` join requests across WS backfill and live broadcast.
+type SeenJoinRequests = Arc<std::sync::Mutex<HashSet<(String, String)>>>;
+
+async fn recv_optional_dm_req(
+    rx: &mut Option<broadcast::Receiver<crate::dm_requests::DmRequestSummary>>,
+) -> Result<crate::dm_requests::DmRequestSummary, broadcast::error::RecvError> {
+    match rx {
+        Some(inner) => inner.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// ADR-0073: forward `call.*`, `gui.show`, (#1351) `system.*`, and pending
+/// request notifications (`group.join_request`, and `direct.request` on `/ws`)
+/// onto one session queue.
 ///
 /// A hidden tab skips `gui.show`. Call events still forward. `None` means
 /// shutdown has closed admission and the task was not started.
+#[allow(clippy::too_many_arguments)]
 fn spawn_navigation_forwarder(
-    state: &AppState,
+    state: &Arc<AppState>,
     mut call_rx: broadcast::Receiver<super::sse::SseEvent>,
+    mut dm_req_rx: Option<broadcast::Receiver<crate::dm_requests::DmRequestSummary>>,
     call_tx: mpsc::Sender<WsOutbound>,
     call_stats: Arc<WsOutboundStats>,
     call_slow_close: tokio_util::sync::CancellationToken,
     call_counted: Arc<AtomicBool>,
     show_visible: Arc<AtomicBool>,
+    durable_owner: bool,
+    seen_join_requests: SeenJoinRequests,
 ) -> Option<tokio::task::AbortHandle> {
+    let fwd_state = Arc::clone(state);
     spawn_ws_task(state, async move {
+        let mut dm_req_open = dm_req_rx.is_some();
         loop {
-            let event = match call_rx.recv().await {
-                Ok(event) => event,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
-            };
-            let out = match event.event_type.as_str() {
-                "call.incoming" => WsOutbound::CallIncoming { call: event.data },
-                "call.state" => WsOutbound::CallState { call: event.data },
-                super::system_events::HEALTH_VERDICT_EVENT => {
-                    WsOutbound::SystemHealthVerdict { data: event.data }
-                }
-                super::system_events::UPGRADE_STATE_EVENT => {
-                    WsOutbound::SystemUpgradeState { data: event.data }
-                }
-                super::report::REPORT_RECEIVED_EVENT => {
-                    WsOutbound::SystemReportReceived { data: event.data }
-                }
-                "gui.show" => {
-                    // `POST /gui/show` does not use this broadcast. It
-                    // confirms a slot on the session queue first. A full
-                    // queue here still drops the frame and closes the
-                    // socket, and reconnect does not replay the broadcast.
-                    if !show_visible.load(Ordering::Acquire) {
-                        continue;
+            tokio::select! {
+                res = call_rx.recv() => {
+                    let event = match res {
+                        Ok(event) => event,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
+                    let out = match event.event_type.as_str() {
+                        "call.incoming" => WsOutbound::CallIncoming { call: event.data },
+                        "call.state" => WsOutbound::CallState { call: event.data },
+                        super::system_events::HEALTH_VERDICT_EVENT => {
+                            WsOutbound::SystemHealthVerdict { data: event.data }
+                        }
+                        super::system_events::UPGRADE_STATE_EVENT => {
+                            WsOutbound::SystemUpgradeState { data: event.data }
+                        }
+                        super::report::REPORT_RECEIVED_EVENT => {
+                            WsOutbound::SystemReportReceived { data: event.data }
+                        }
+                        super::sse::GROUP_JOIN_REQUEST_EVENT => {
+                            let gid = event
+                                .data
+                                .get("group_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let rid = event
+                                .data
+                                .get("request_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if !super::sse::group_join_request_visible_to_actor(
+                                &fwd_state,
+                                gid,
+                                durable_owner,
+                            )
+                            .await
+                            {
+                                continue;
+                            }
+                            if !gid.is_empty() && !rid.is_empty() {
+                                if let Ok(mut guard) = seen_join_requests.lock() {
+                                    if guard.remove(&(gid.to_string(), rid.to_string())) {
+                                        continue;
+                                    }
+                                }
+                            }
+                            WsOutbound::GroupJoinRequest { data: event.data }
+                        }
+                        "gui.show" => {
+                            // `POST /gui/show` does not use this broadcast. It
+                            // confirms a slot on the session queue first. A full
+                            // queue here still drops the frame and closes the
+                            // socket, and reconnect does not replay the broadcast.
+                            if !show_visible.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            let view = event
+                                .data
+                                .get("view")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let banner = event
+                                .data
+                                .get("banner")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let agent_id = event
+                                .data
+                                .get("agent_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let machine_id = event
+                                .data
+                                .get("machine_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let rider = event
+                                .data
+                                .get("rider")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let request_id = event
+                                .data
+                                .get("request_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            WsOutbound::GuiShow {
+                                view,
+                                banner,
+                                agent_id,
+                                machine_id,
+                                rider,
+                                request_id,
+                            }
+                        }
+                        _ => continue,
+                    };
+                    if !feed_critical(&call_tx, out, &call_stats, &call_slow_close, &call_counted)
+                    {
+                        break;
                     }
-                    let view = event
-                        .data
-                        .get("view")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let banner = event
-                        .data
-                        .get("banner")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let agent_id = event
-                        .data
-                        .get("agent_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let machine_id = event
-                        .data
-                        .get("machine_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let rider = event
-                        .data
-                        .get("rider")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let request_id = event
-                        .data
-                        .get("request_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    WsOutbound::GuiShow {
-                        view,
-                        banner,
-                        agent_id,
-                        machine_id,
-                        rider,
-                        request_id,
+                }
+                res = recv_optional_dm_req(&mut dm_req_rx), if dm_req_open => {
+                    match res {
+                        Ok(summary) => {
+                            let out = WsOutbound::DirectRequest {
+                                data: serde_json::to_value(&summary).unwrap_or_default(),
+                            };
+                            if !feed_critical(
+                                &call_tx,
+                                out,
+                                &call_stats,
+                                &call_slow_close,
+                                &call_counted,
+                            ) {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            dm_req_open = false;
+                        }
                     }
                 }
-                _ => continue,
-            };
-            if !feed_critical(&call_tx, out, &call_stats, &call_slow_close, &call_counted) {
-                break;
             }
         }
     })
@@ -1416,24 +1497,56 @@ fn adopt_refreshed_gui_token(session: &mut WsSession, state: &AppState) {
     }
 }
 
+#[cfg(test)]
 async fn arm_navigation_and_advertise_session(
-    state: &AppState,
-    mut session: WsSession,
+    state: &Arc<AppState>,
+    session: WsSession,
     outbound_tx: &mpsc::Sender<WsOutbound>,
     stats: &Arc<WsOutboundStats>,
     slow_close: &tokio_util::sync::CancellationToken,
     slow_close_counted: &Arc<AtomicBool>,
 ) -> Option<ArmedNavigation> {
+    let seen_join_requests = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    arm_navigation_and_advertise_session_with_auth(
+        state,
+        session,
+        outbound_tx,
+        stats,
+        slow_close,
+        slow_close_counted,
+        true,
+        seen_join_requests,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn arm_navigation_and_advertise_session_with_auth(
+    state: &Arc<AppState>,
+    mut session: WsSession,
+    outbound_tx: &mpsc::Sender<WsOutbound>,
+    stats: &Arc<WsOutboundStats>,
+    slow_close: &tokio_util::sync::CancellationToken,
+    slow_close_counted: &Arc<AtomicBool>,
+    durable_owner: bool,
+    seen_join_requests: SeenJoinRequests,
+) -> Option<ArmedNavigation> {
     let call_rx = subscribe_navigation(state);
+    // `/ws/direct` receives `direct.request` via `direct_handle` (with backfill
+    // dedupe), so only non-direct `/ws` connections subscribe here.
+    let dm_req_rx = (!session.receives_direct).then(|| state.dm_requests.subscribe());
     let show_visible = Arc::clone(&session.visible_gui);
     let forwarder = spawn_navigation_forwarder(
         state,
         call_rx,
+        dm_req_rx,
         outbound_tx.clone(),
         Arc::clone(stats),
         slow_close.clone(),
         Arc::clone(slow_close_counted),
         show_visible,
+        durable_owner,
+        seen_join_requests,
     )?;
     // The route confirms this queue before it reports `navigated`. The
     // sender has to be on the session before insert: that insert is what
@@ -1518,13 +1631,16 @@ async fn handle_ws_connection(
         topic_forwarders: HashMap::new(),
         show_outbound: None,
     };
-    let Some(armed) = arm_navigation_and_advertise_session(
+    let seen_join_requests = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let Some(armed) = arm_navigation_and_advertise_session_with_auth(
         &state,
         session,
         &outbound_tx,
         &stats,
         &slow_close,
         &slow_close_counted,
+        durable_owner,
+        Arc::clone(&seen_join_requests),
     )
     .await
     else {
@@ -1588,12 +1704,14 @@ async fn handle_ws_connection(
         return;
     };
 
-    // If direct mode, spawn a forwarder for direct messages
+    // If direct mode, spawn a forwarder for direct messages and DM requests
     let direct_handle = if direct_mode {
-        // Live tap FIRST (ADR-0023 seam rule), then the optional stored
+        // Live taps FIRST (ADR-0023 seam rule), then the optional stored
         // backfill, then the `live` marker, then the live forwarder.
         let mut direct_rx = state.agent.subscribe_direct();
+        let mut dm_req_rx = state.dm_requests.subscribe();
         let mut dm_backfill_hashes: Option<std::collections::HashSet<[u8; 32]>> = None;
+        let mut seen_dm_request_ids: HashSet<String> = HashSet::new();
         if let Some(limit) = direct_backfill {
             if let Some(history) = state.agent.history() {
                 let store = Arc::clone(history.store());
@@ -1639,6 +1757,37 @@ async fn handle_ws_connection(
                     }
                 }
             }
+            if limit > 0 {
+                let dm_store = Arc::clone(&state.dm_requests);
+                let now_ms = crate::dm::now_unix_ms();
+                let capped = limit.clamp(1, crate::dm_requests::MAX_TOTAL_REQUESTS);
+                match ws_history_query(&state, move || dm_store.list(None, None, capped, now_ms))
+                    .await
+                {
+                    Some(Ok(Ok(mut entries))) => {
+                        entries.reverse(); // oldest-first replay
+                        for entry in entries {
+                            let summary = entry.to_summary();
+                            seen_dm_request_ids.insert(summary.id.clone());
+                            let out = WsOutbound::DirectRequest {
+                                data: serde_json::to_value(&summary).unwrap_or_default(),
+                            };
+                            if !feed_droppable(&outbound_tx, out, &stats) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Err(e))) => {
+                        tracing::warn!(session_id = %session_id, "direct WS dm_requests backfill failed: {e}");
+                    }
+                    Some(Err(e)) => {
+                        tracing::warn!(session_id = %session_id, "direct WS dm_requests backfill join failed: {e}");
+                    }
+                    None => {
+                        tracing::debug!(session_id = %session_id, "direct WS dm_requests backfill skipped during shutdown");
+                    }
+                }
+            }
             // Marker is unconditional once backfill was requested.
             feed_droppable(
                 &outbound_tx,
@@ -1661,35 +1810,63 @@ async fn handle_ws_connection(
         let dm_counted = Arc::clone(&slow_close_counted);
         let admitted = spawn_ws_task(&state, async move {
             let mut dedupe = dm_backfill_hashes;
-            while let Some(msg) = direct_rx.recv().await {
-                if msg
-                    .trust_decision
-                    .is_some_and(|d| d != crate::trust::TrustDecision::Accept)
-                {
-                    continue;
-                }
-                let Some(content_type) = super::sse::accept_live_direct_message(
-                    &msg,
-                    direct_include_protocol,
-                    &mut dedupe,
-                ) else {
-                    continue;
-                };
-                let out = WsOutbound::DirectMessage {
-                    sender: hex::encode(msg.sender.as_bytes()),
-                    machine_id: hex::encode(msg.machine_id.as_bytes()),
-                    payload: BASE64.encode(&msg.payload),
-                    content_type: content_type.to_string(),
-                    received_at: msg.received_at,
-                    verified: msg.verified,
-                    trust_decision: msg.trust_decision.map(|d| d.to_string()),
-                    observed_origin: msg.observed_origin,
-                };
-                // DMs are fire-and-forget (DirectSubscriberQueue, drop-oldest,
-                // 8192 deep — no retaining inbox behind subscribe_direct), so a
-                // full outbound queue means the reader is stalled: close 1013.
-                if !feed_critical(&tx, out, &dm_stats, &dm_slow_close, &dm_counted) {
-                    break;
+            let mut seen_req_ids = seen_dm_request_ids;
+            let mut dm_req_open = true;
+            loop {
+                tokio::select! {
+                    maybe_msg = direct_rx.recv() => {
+                        let Some(msg) = maybe_msg else {
+                            break;
+                        };
+                        if msg
+                            .trust_decision
+                            .is_some_and(|d| d != crate::trust::TrustDecision::Accept)
+                        {
+                            continue;
+                        }
+                        let Some(content_type) = super::sse::accept_live_direct_message(
+                            &msg,
+                            direct_include_protocol,
+                            &mut dedupe,
+                        ) else {
+                            continue;
+                        };
+                        let out = WsOutbound::DirectMessage {
+                            sender: hex::encode(msg.sender.as_bytes()),
+                            machine_id: hex::encode(msg.machine_id.as_bytes()),
+                            payload: BASE64.encode(&msg.payload),
+                            content_type: content_type.to_string(),
+                            received_at: msg.received_at,
+                            verified: msg.verified,
+                            trust_decision: msg.trust_decision.map(|d| d.to_string()),
+                            observed_origin: msg.observed_origin,
+                        };
+                        // DMs are fire-and-forget (DirectSubscriberQueue, drop-oldest,
+                        // 8192 deep — no retaining inbox behind subscribe_direct), so a
+                        // full outbound queue means the reader is stalled: close 1013.
+                        if !feed_critical(&tx, out, &dm_stats, &dm_slow_close, &dm_counted) {
+                            break;
+                        }
+                    }
+                    res = dm_req_rx.recv(), if dm_req_open => {
+                        match res {
+                            Ok(summary) => {
+                                if seen_req_ids.remove(&summary.id) {
+                                    continue;
+                                }
+                                let out = WsOutbound::DirectRequest {
+                                    data: serde_json::to_value(&summary).unwrap_or_default(),
+                                };
+                                if !feed_critical(&tx, out, &dm_stats, &dm_slow_close, &dm_counted) {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => {
+                                dm_req_open = false;
+                            }
+                        }
+                    }
                 }
             }
             tracing::debug!(session_id = %sid, "Direct message forwarder stopped");
@@ -1769,7 +1946,16 @@ async fn handle_ws_connection(
                 };
                 match msg {
                     Message::Text(text) => {
-                        handle_ws_command(&state, &session_id, &text, &outbound_tx, &stats, durable_owner).await;
+                        handle_ws_command_with_dedupe(
+                            &state,
+                            &session_id,
+                            &text,
+                            &outbound_tx,
+                            &stats,
+                            durable_owner,
+                            Some(&seen_join_requests),
+                        )
+                        .await;
                     }
                     Message::Close(_) => break,
                     _ => {}
@@ -1928,7 +2114,19 @@ fn outbound_gui_show(pending: crate::gui::PendingGuiShow) -> WsOutbound {
     }
 }
 
+async fn resolve_group_id_for_join_backfill(state: &AppState, topic: &str) -> Option<String> {
+    if let Some(gid) = group_id_for_topic(topic) {
+        return Some(gid.to_string());
+    }
+    let groups = state.named_groups.read().await;
+    groups
+        .values()
+        .find(|info| info.metadata_topic == topic)
+        .map(|info| info.stable_group_id().to_string())
+}
+
 /// Dispatch an inbound WebSocket JSON command.
+#[cfg(test)]
 async fn handle_ws_command(
     state: &Arc<AppState>,
     session_id: &str,
@@ -1936,6 +2134,18 @@ async fn handle_ws_command(
     tx: &mpsc::Sender<WsOutbound>,
     stats: &WsOutboundStats,
     durable_owner: bool,
+) {
+    handle_ws_command_with_dedupe(state, session_id, text, tx, stats, durable_owner, None).await;
+}
+
+async fn handle_ws_command_with_dedupe(
+    state: &Arc<AppState>,
+    session_id: &str,
+    text: &str,
+    tx: &mpsc::Sender<WsOutbound>,
+    stats: &WsOutboundStats,
+    durable_owner: bool,
+    seen_join_requests: Option<&SeenJoinRequests>,
 ) {
     let cmd: WsInbound = match serde_json::from_str(text) {
         Ok(c) => c,
@@ -2115,6 +2325,30 @@ async fn handle_ws_command(
                             }
                             None => {
                                 tracing::debug!(topic = %topic, "WS backfill skipped during shutdown");
+                            }
+                        }
+                    }
+                    if spec.limit > 0 {
+                        if let Some(group_id) =
+                            resolve_group_id_for_join_backfill(state, topic).await
+                        {
+                            let pending = super::sse::pending_group_join_requests_for_actor(
+                                state,
+                                durable_owner,
+                                Some(&group_id),
+                                spec.limit,
+                            )
+                            .await;
+                            for (gid, rid, data) in pending {
+                                if let Some(seen) = seen_join_requests {
+                                    if let Ok(mut guard) = seen.lock() {
+                                        guard.insert((gid, rid));
+                                    }
+                                }
+                                if !feed_droppable(tx, WsOutbound::GroupJoinRequest { data }, stats)
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -6153,6 +6387,223 @@ mod tests {
             vec!["chat", "file_transfer", "binary", "protocol/control_blob"]
         );
         assert!(opt_in_hashes.contains(blake3::hash(&protocol_payload).as_bytes()));
+        Ok(())
+    }
+
+    async fn spawn_test_ws_server(
+        state: Arc<AppState>,
+        durable_owner: bool,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        use axum::routing::get;
+
+        let app = axum::Router::new()
+            .route("/ws", get(ws_handler))
+            .route("/ws/direct", get(ws_direct_handler))
+            .layer(axum::Extension(
+                crate::server::rider_auth::ActorContext::Owner {
+                    durable: durable_owner,
+                },
+            ))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        (addr, tx)
+    }
+
+    async fn next_ws_json<S>(ws: &mut S) -> serde_json::Value
+    where
+        S: futures_util::Stream<
+                Item = Result<
+                    tokio_tungstenite::tungstenite::Message,
+                    tokio_tungstenite::tungstenite::Error,
+                >,
+            > + Unpin,
+    {
+        use futures_util::StreamExt as _;
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                .await
+                .expect("timed out waiting for WS frame")
+                .expect("WS stream ended")
+                .expect("WS message");
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
+                let val: serde_json::Value =
+                    serde_json::from_str(&text).expect("valid JSON WS frame");
+                if val["type"] == "pong" {
+                    continue;
+                }
+                return val;
+            }
+        }
+    }
+
+    fn ws_sample_dm_request(seed: u8, seq: u8, now_ms: u64) -> crate::dm_requests::NewDmRequest {
+        let mut req_id = [0u8; 16];
+        req_id[0] = seed;
+        req_id[1] = seq;
+        crate::dm_requests::NewDmRequest {
+            request_id: req_id,
+            sender_agent_id: hex::encode([seed; 32]),
+            sender_machine_id: hex::encode([seed.wrapping_add(1); 32]),
+            sender_user_id: hex::encode([seed.wrapping_add(2); 32]),
+            origin_authenticated: true,
+            sender_pubkey: vec![seed; 16],
+            payload: format!("ws-req-{seed}-{seq}").into_bytes(),
+            content_type: "text/plain".to_string(),
+            received_at_ms: now_ms,
+            protocol_version: 1,
+        }
+    }
+
+    async fn isolated_ws_test_state() -> (Arc<AppState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path();
+        let agent = Arc::new(
+            crate::Agent::builder()
+                .with_identity_dir(data_dir)
+                .with_machine_key(data_dir.join("machine.key"))
+                .with_agent_key(crate::identity::AgentKeypair::generate().expect("agent key"))
+                .with_agent_cert_path(data_dir.join("agent.cert"))
+                .with_user_key_path(data_dir.join("user.key"))
+                .with_peer_cache_disabled()
+                .with_contact_store_path(data_dir.join("contacts.json"))
+                .with_history(crate::history::HistoryConfig {
+                    enabled: true,
+                    db_path: Some(data_dir.join("history.db")),
+                    ..crate::history::HistoryConfig::default()
+                })
+                .build()
+                .await
+                .expect("agent"),
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            data_dir, agent,
+        )
+        .await
+        .expect("test state");
+        (state, dir)
+    }
+
+    #[tokio::test]
+    async fn ws_direct_pushes_live_direct_request_and_group_join_request() -> anyhow::Result<()> {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), true).await;
+
+        let (mut ws_direct, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws/direct")).await?;
+        assert_eq!(next_ws_json(&mut ws_direct).await["type"], "connected");
+        let (mut ws_general, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+        assert_eq!(next_ws_json(&mut ws_general).await["type"], "connected");
+
+        let now_ms = crate::dm::now_unix_ms();
+        let crate::dm_requests::EnqueueOutcome::Inserted(dm_id) = state
+            .dm_requests
+            .enqueue_async(ws_sample_dm_request(0x71, 1, now_ms), now_ms)
+            .await
+            .map_err(anyhow::Error::msg)?
+        else {
+            anyhow::bail!("expected Inserted");
+        };
+
+        let frame_direct = next_ws_json(&mut ws_direct).await;
+        assert_eq!(frame_direct["type"], "direct.request");
+        assert_eq!(frame_direct["data"]["id"], dm_id);
+
+        let frame_general = next_ws_json(&mut ws_general).await;
+        assert_eq!(frame_general["type"], "direct.request");
+        assert_eq!(frame_general["data"]["id"], dm_id);
+
+        // Ensure no duplicate direct.request frame arrives on /ws/direct.
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout(
+            Duration::from_millis(150),
+            futures_util::StreamExt::next(&mut ws_direct),
+        )
+        .await
+        {
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
+                let val: serde_json::Value = serde_json::from_str(&text)?;
+                if val["type"] == "pong" {
+                    continue;
+                }
+                anyhow::bail!("unexpected duplicate frame on /ws/direct: {val}");
+            }
+        }
+
+        // Group join request event reaches both /ws and /ws/direct.
+        state
+            .broadcast_tx
+            .send(super::super::sse::SseEvent {
+                event_type: super::super::sse::GROUP_JOIN_REQUEST_EVENT.to_string(),
+                data: serde_json::json!({
+                    "request_id": "jr-ws-1",
+                    "group_id": "gg".repeat(32),
+                    "requester_agent_id": "aa".repeat(32),
+                }),
+            })
+            .expect("broadcast");
+
+        let join_direct = next_ws_json(&mut ws_direct).await;
+        assert_eq!(join_direct["type"], "group.join_request");
+        assert_eq!(join_direct["data"]["request_id"], "jr-ws-1");
+
+        let join_general = next_ws_json(&mut ws_general).await;
+        assert_eq!(join_general["type"], "group.join_request");
+        assert_eq!(join_general["data"]["request_id"], "jr-ws-1");
+
+        let _ = shutdown.send(());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_direct_reconnect_backfill_recovers_missed_direct_request() -> anyhow::Result<()> {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), true).await;
+
+        // First socket connects, sees `connected` + `live`, and drops (simulated network failure).
+        {
+            let (mut ws, _) =
+                tokio_tungstenite::connect_async(format!("ws://{addr}/ws/direct?backfill=50"))
+                    .await?;
+            assert_eq!(next_ws_json(&mut ws).await["type"], "connected");
+            let live = next_ws_json(&mut ws).await;
+            assert_eq!(live["type"], "live");
+            assert_eq!(live["topic"], "direct");
+        }
+
+        // Enqueue a DM request while disconnected.
+        let now_ms = crate::dm::now_unix_ms();
+        let crate::dm_requests::EnqueueOutcome::Inserted(dm_id) = state
+            .dm_requests
+            .enqueue_async(ws_sample_dm_request(0x88, 1, now_ms), now_ms)
+            .await
+            .map_err(anyhow::Error::msg)?
+        else {
+            anyhow::bail!("expected Inserted");
+        };
+
+        // Reconnect with `?backfill=50` -> recovers missed request before `live`.
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws/direct?backfill=50")).await?;
+        assert_eq!(next_ws_json(&mut ws).await["type"], "connected");
+        let replayed = next_ws_json(&mut ws).await;
+        assert_eq!(replayed["type"], "direct.request");
+        assert_eq!(replayed["data"]["id"], dm_id);
+        let live = next_ws_json(&mut ws).await;
+        assert_eq!(live["type"], "live");
+        assert_eq!(live["topic"], "direct");
+
+        let _ = shutdown.send(());
         Ok(())
     }
 }

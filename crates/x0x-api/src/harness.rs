@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 /// Closed allowlist of bare harness executable names.
 pub const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
 
+/// Maximum rows returned per `GET /rider/inbox` (and rider `GET /history`) request.
+pub const RIDER_INBOX_MAX_LIMIT: usize = 100;
+/// Default rows requested by CLI/MCP/SDK rider inbox reads when `--limit` is omitted.
+pub const RIDER_INBOX_DEFAULT_LIMIT: usize = 50;
+
 /// Per-harness security profile governing cross-user headless wakes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -224,5 +229,14 @@ mod tests {
             Some(ForeignWakeProfile::TextOnly)
         );
         assert_eq!(ForeignWakeProfile::parse_cli("invalid"), None);
+    }
+
+    #[test]
+    fn rider_inbox_limit_constants_are_consistent() {
+        assert_eq!(RIDER_INBOX_MAX_LIMIT, 100);
+        const {
+            assert!(RIDER_INBOX_DEFAULT_LIMIT >= 1);
+            assert!(RIDER_INBOX_DEFAULT_LIMIT <= RIDER_INBOX_MAX_LIMIT);
+        }
     }
 }
