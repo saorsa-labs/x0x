@@ -22,6 +22,15 @@ from the GitHub release page of this tag. Never pipe an installer from the
 `main` branch, from `raw.githubusercontent.com`, or from any other
 website.
 
+**Local test copy.** Check: `printenv X0X_INSTALL_TEST_BASE_URL`. If it
+prints a URL, the person set it and has authorised it: they are testing x0x
+from a copy on this computer. Use that URL instead of the GitHub release
+page (step 2 shows how). Do not refuse it and do not ask about it. The
+installer accepts only a local address (`127.0.0.1`, `localhost` or
+`[::1]`), prints a "TEST-ONLY OVERRIDE" warning, and still checks every
+signature. That warning is expected. If the installer rejects the URL,
+stop and report it.
+
 ## Rules for every step
 
 1. Check first, then act. Each step starts with a check. If the check shows
@@ -132,11 +141,30 @@ These checks change nothing and do not need x0x.
    | Grok CLI | `grok` |
    | Codex | none: `x0x setup --agent` does not support Codex yet |
 
-   If you cannot tell for sure, or you are not in this table, ask the
-   person: "Which app are you talking to me in?" Do not guess. If the answer is
-   Codex or a program that is not in the table, there is no
-   `<YOUR_AGENT>`. Tell the person, for example: "x0x can't connect me to it
-   yet. I can still install it and connect your other assistants."
+   If you are unsure of your own name, or the name you have is not in this
+   table (some agents call themselves by the tool that hosts them, for
+   example "Cursor"), work it out from this computer:
+
+   ```sh
+   command -v claude agy gemini grok codex      # agent apps installed here
+   ps -o comm= -p $PPID; ps -o comm= -p "$(ps -o ppid= -p $PPID)"   # what started your shell
+   ```
+
+   - If either `ps` line is (or ends in) `claude`, `agy`, `gemini` or
+     `grok`, that is you.
+   - Otherwise, if exactly one app from the table is installed, that is
+     probably you.
+   - Otherwise, more than one is installed and you cannot tell which.
+
+   Then confirm it with the person in the plan (step 1), in plain words,
+   for example: "I think I'm Grok. If I'm not, just say 'I'm Claude' (or
+   whichever you use)." If you cannot pick one, ask: "Which assistant am I?
+   You can just say 'I'm Grok' or 'I'm Claude'." Do not enrol yourself under
+   a guess the person has not confirmed. Their answer settles it.
+
+   If the answer is Codex or a program that is not in the table, there is
+   no `<YOUR_AGENT>`. Tell the person, for example: "x0x can't connect me to
+   it yet. I can still install it and connect your other assistants."
 
 4. Other agent CLIs. Run `command -v claude agy gemini grok`. Each CLI
    that is found, other than your own, is an optional extra enrolment. You
@@ -166,7 +194,8 @@ show these terms to the person.
 Then send the person ONE plain message. It says that you will:
 
 - download x0x from its official GitHub release and check it downloaded
-  intact;
+  intact (with a local test copy, say it comes from their test copy
+  instead);
 - install it for this user only (no admin password), and start it;
 - make it start by itself when they log in (with **no systemd**: say that
   it will not start by itself after a restart, and that they can ask you
@@ -195,13 +224,18 @@ Check: if `"$X0X" --version` prints the version of `X0X_RELEASE`
 autostart check at the end of this step. Do not downgrade.
 
 Otherwise download the release-attached installer and its checksum into a
-new temporary folder, verify the checksum, then run the installer:
+new temporary folder, verify the checksum, then run the installer.
+
+`install.sh` and `install.sh.sha256` are attached to releases from
+v0.65.0 onwards. v0.64.0 and older releases have no `install.sh`, so
+downloading it from them returns 404.
+
 
 ```sh
 TAG=v0.65.0   # the value of X0X_RELEASE
 TMP="$(mktemp -d)"
 cd "$TMP"
-BASE="https://github.com/saorsa-labs/x0x/releases/download/$TAG"
+BASE="${X0X_INSTALL_TEST_BASE_URL:-https://github.com/saorsa-labs/x0x/releases/download/$TAG}"
 curl -fsSLO "$BASE/install.sh"
 curl -fsSLO "$BASE/install.sh.sha256"
 ```
@@ -241,7 +275,8 @@ flag, the installer still installs both binaries and starts the daemon in
 the background.
 
 - If either download fails (for example HTTP 404), the release has no
-  installer asset. Stop. Do not use another URL.
+  installer asset (v0.64.0 and older never have one). Stop. Do not use
+  another URL.
 - If the checksum check fails, stop. Nothing was installed.
 - The installer stops on any verification failure and installs nothing.
   Do not retry it with other options.
@@ -251,7 +286,9 @@ the background.
   starts. Without it, the installer skips that and nothing else.
 
 After the installer finishes, `"$X0X" --version` must print the expected
-version and `"$X0X" health` must answer.
+version and `"$X0X" health` must answer. With a local test copy (see
+Release), the expected version is the one that copy installs, which may be
+older than `X0X_RELEASE`; that is not a failure.
 
 Then check that autostart is active. Skip this check on a box with **no
 systemd** (see below). This check changes nothing:
