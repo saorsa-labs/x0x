@@ -54261,19 +54261,26 @@ mod tests {
             start.elapsed()
         );
 
-        let refreshed = alice.capability_refreshes.state.lock().is_ok_and(|state| {
+        let refreshed = {
+            let state = alice
+                .capability_refreshes
+                .state
+                .lock()
+                .expect("capability refresh state lock");
             state
                 .inflight
                 .keys()
                 .chain(state.last_finished.keys())
                 .any(|(recipient, _)| *recipient == *bob.as_bytes())
-        });
+        };
         assert!(!refreshed, "the send started a capability refresh for bob");
         assert!(alice
             .connect_advert_refreshes
             .recent
             .lock()
-            .is_ok_and(|recent| recent.iter().all(|(id, _)| *id != bob.0)));
+            .expect("connect advert refreshes lock")
+            .iter()
+            .all(|(id, _)| *id != bob.0));
 
         let _ = alice.shutdown().await;
     }
