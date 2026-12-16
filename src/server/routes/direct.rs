@@ -4628,7 +4628,10 @@ mod tests {
                 assert!(body.get("strict_gate_ms").is_none(), "{lid}");
             }
         }
-        assert_eq!(state.direct_send_outbox.snapshot().await.len(), expected_len);
+        assert_eq!(
+            state.direct_send_outbox.snapshot().await.len(),
+            expected_len
+        );
     }
 
     #[tokio::test]
@@ -4666,9 +4669,11 @@ mod tests {
             .is_some());
         let msg_timeout =
             x0x::history::HistoryRecord::compute_local_send_msg_id(&rid_timeout, b"hello");
-        state
-            .agent
-            .mirror_dm_delivery_for_row(rid_timeout, msg_timeout, DmDeliveryState::AckUnknown);
+        state.agent.mirror_dm_delivery_for_row(
+            rid_timeout,
+            msg_timeout,
+            DmDeliveryState::AckUnknown,
+        );
         // Wait for writer to apply AckUnknown.
         let (status, _) = queue_after_ack_timeout(
             &state,
@@ -4771,9 +4776,11 @@ mod tests {
             .is_some());
         let msg_full =
             x0x::history::HistoryRecord::compute_local_send_msg_id(&rid_full_existing, b"hello");
-        state
-            .agent
-            .mirror_dm_delivery_for_row(rid_full_existing, msg_full, DmDeliveryState::AckUnknown);
+        state.agent.mirror_dm_delivery_for_row(
+            rid_full_existing,
+            msg_full,
+            DmDeliveryState::AckUnknown,
+        );
         let refused = queue_after_ack_timeout(
             &state,
             &published_timeout(24_000),

@@ -963,10 +963,9 @@ impl DirectSendTransport for AgentDirectSendTransport<'_> {
                 let discovery = self.0.agent.identity_discovery_cache();
                 let cache = discovery.read().await;
                 for agent in unresolved {
-                    if cache
-                        .get(&agent)
-                        .is_some_and(|d| d.machine_id != MachineId([0; 32]) && d.machine_id == machine)
-                    {
+                    if cache.get(&agent).is_some_and(|d| {
+                        d.machine_id != MachineId([0; 32]) && d.machine_id == machine
+                    }) {
                         matched.push(agent);
                     }
                 }

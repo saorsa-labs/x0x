@@ -4296,14 +4296,20 @@ async fn throttled_early_wakes_coalesce_and_fire_after_nudge_window() {
     let transport = ScriptedTransport::with(vec![Err(timeout()), Err(timeout()), Ok(())]);
 
     let mono = 10_000u64;
-    outbox.step(at(NOW + mono, mono), &unknown, &transport).await;
+    outbox
+        .step(at(NOW + mono, mono), &unknown, &transport)
+        .await;
     assert_eq!(transport.calls(), 1);
     let scheduled_due = outbox.snapshot().await[0].next_retry_at_ms;
     assert!(scheduled_due > mono);
 
     // First wake fires immediately at `wake_t`, fails fast, and schedules ~5s retry.
     let wake_t = mono + 100;
-    assert!(outbox.nudge_recipient(&peer, at(NOW + wake_t, wake_t)).await);
+    assert!(
+        outbox
+            .nudge_recipient(&peer, at(NOW + wake_t, wake_t))
+            .await
+    );
     outbox
         .step(at(NOW + wake_t, wake_t), &unknown, &transport)
         .await;
@@ -4328,7 +4334,11 @@ async fn throttled_early_wakes_coalesce_and_fire_after_nudge_window() {
     );
     {
         let pending = outbox.inner.pending_nudges();
-        assert_eq!(pending.len(), 1, "only one coalesced pending nudge for peer");
+        assert_eq!(
+            pending.len(),
+            1,
+            "only one coalesced pending nudge for peer"
+        );
         assert_eq!(
             pending.get(&hex::encode(peer.as_bytes())).copied(),
             Some(wake_t + DIRECT_SEND_NUDGE_MIN_MS)
@@ -4384,7 +4394,11 @@ async fn first_post_wake_failure_bounds_retry_delay_and_resumes_schedule_if_foll
     // Wake arrives before the scheduled step-5 retry; first post-wake failure
     // keeps retry_count (advancing to 6) but bounds the gap to <= 15s.
     let wake_t = mono.saturating_sub(50_000);
-    assert!(outbox.nudge_recipient(&peer, at(NOW + wake_t, wake_t)).await);
+    assert!(
+        outbox
+            .nudge_recipient(&peer, at(NOW + wake_t, wake_t))
+            .await
+    );
     outbox
         .step(at(NOW + wake_t, wake_t), &unknown, &transport)
         .await;
