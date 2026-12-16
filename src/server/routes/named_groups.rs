@@ -11872,9 +11872,6 @@ fn treekem_state_frontier_gap_reason(
         if commit.revision > info.state_revision.saturating_add(1) {
             return Some("revision_gap".to_string());
         }
-        if commit.prev_state_hash.as_deref() != Some(info.state_hash.as_str()) {
-            return Some("state_hash_gap".to_string());
-        }
         return None;
     };
     let is_local_welcome = treekem_event_is_local_welcome(event, local_agent_hex);
@@ -11932,6 +11929,11 @@ async fn should_queue_treekem_membership_event(
         && is_pre_welcome_page_link(state, group_id, info, event, local_agent_hex).await
     {
         return None;
+    }
+    if let NamedGroupMetadataEvent::MemberRoleUpdated { agent_id, .. } = event {
+        if !info.members_v2.contains_key(agent_id) || info.join_seat_key_marker_only(agent_id) {
+            return None;
+        }
     }
     let local_epoch = current_treekem_epoch(state, group_id).await;
     treekem_state_frontier_gap_reason(info, event, local_agent_hex, local_epoch)

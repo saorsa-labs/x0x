@@ -858,3 +858,263 @@ async fn out_of_order_policy_updated_is_not_queued_or_caught_up() -> anyhow::Res
     assert!(queue.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn state_only_r_plus_1_prev_hash_mismatch_is_not_queued_and_records_fork_evidence(
+) -> anyhow::Result<()> {
+    let (authority, _auth_dir) = secure_endpoint_test_state().await?;
+    let (member, _mem_dir) = secure_endpoint_test_state().await?;
+    authority
+        .named_group_test_recorders
+        .metadata_publish_force_ok
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let authority_id = authority.agent.agent_id();
+    let authority_hex = hex::encode(authority_id.as_bytes());
+    let member_hex = hex::encode(member.agent.agent_id().as_bytes());
+
+    let base = make_base_treekem_group(&authority, &[(&member_hex, GroupRole::Member)]).await?;
+    let base_rev = base.state_revision;
+    let key = install_treekem_group_with_tree(&authority, base.clone()).await?;
+    install_treekem_group_with_tree(&member, base.clone()).await?;
+
+    let branch_a = apply_rename_on_authority(&authority, &key, "branch-a").await?;
+    let applied_a =
+        apply_named_group_metadata_event(&member, branch_a, authority_id, true, None).await;
+    assert!(applied_a.accepted, "canonical branch-a at r must apply");
+
+    let owner = authority.agent.identity().agent_keypair();
+    let mut fork_b = base.clone();
+    fork_b.roster_revision = fork_b.roster_revision.saturating_add(1);
+    fork_b.name = "branch-b".to_string();
+    let fork_b_rev2 = fork_b.seal_commit(owner, 2_001)?;
+
+    fork_b.roster_revision = fork_b.roster_revision.saturating_add(1);
+    fork_b.name = "branch-b-next".to_string();
+    let fork_b_rev3 = fork_b.seal_commit(owner, 3_001)?;
+    assert_eq!(fork_b_rev3.revision, base_rev + 2);
+    assert_eq!(
+        fork_b_rev3.prev_state_hash.as_deref(),
+        Some(fork_b_rev2.state_hash.as_str())
+    );
+
+    let conflict_event = NamedGroupMetadataEvent::GroupMetadataUpdated {
+        group_id: base.stable_group_id().to_string(),
+        revision: fork_b.roster_revision,
+        actor: authority_hex.clone(),
+        name: Some("branch-b-next".to_string()),
+        description: None,
+        commit: Some(fork_b_rev3.clone()),
+    };
+
+    let applied_conflict =
+        apply_named_group_metadata_event(&member, conflict_event, authority_id, true, None).await;
+    assert!(!applied_conflict.accepted);
+    assert!(
+        member
+            .treekem_pending_events
+            .read()
+            .await
+            .get(&key)
+            .is_none_or(VecDeque::is_empty),
+        "r+1 state-only commit with PrevHashMismatch must not queue in treekem_pending_events"
+    );
+    assert!(
+        member.treekem_catchup_throttle.read().await.is_empty(),
+        "r+1 state-only commit with PrevHashMismatch must not request catch-up"
+    );
+
+    let member_head = member
+        .named_groups
+        .read()
+        .await
+        .get(&key)
+        .cloned()
+        .expect("member group");
+    assert_eq!(member_head.state_revision, base_rev + 1);
+    let marker = member_head
+        .fork_quarantine
+        .as_ref()
+        .expect("r+1 state-only PrevHashMismatch must record fork evidence");
+    assert_eq!(marker.revision, base_rev + 2);
+    assert_eq!(marker.state_hash, fork_b_rev3.state_hash);
+    assert_eq!(marker.committed_by, authority_hex);
+    assert_eq!(
+        marker
+            .snapshot
+            .conflicting_commit
+            .prev_state_hash
+            .as_deref(),
+        Some(fork_b_rev2.state_hash.as_str())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn member_role_updated_before_member_added_parks_and_applies_via_gossip_without_catchup(
+) -> anyhow::Result<()> {
+    use base64::Engine as _;
+
+    let (authority, _auth_dir) = secure_endpoint_test_state().await?;
+    let (member, _mem_dir) = secure_endpoint_test_state().await?;
+    let late_kp = AgentKeypair::generate()?;
+
+    let authority_id = authority.agent.agent_id();
+    let authority_hex = hex::encode(authority_id.as_bytes());
+    let member_id = member.agent.agent_id();
+    let member_hex = hex::encode(member_id.as_bytes());
+    let late_id = late_kp.agent_id();
+    let late_hex = hex::encode(late_id.as_bytes());
+
+    let base = make_base_treekem_group(&authority, &[(&member_hex, GroupRole::Member)]).await?;
+    let key = base.mls_group_id.clone();
+    let group_bytes = hex::decode(&key)?;
+
+    let auth_seed = agent_treekem_seed(&authority.agent, &group_bytes);
+    let mut auth_tree =
+        x0x::mls::TreeKemMlsGroup::create(group_bytes.clone(), authority_id, &auth_seed)?;
+    let member_seed = agent_treekem_seed(&member.agent, &group_bytes);
+    let member_prepared = x0x::mls::TreeKemMlsGroup::prepare_member(member_id, &member_seed)?;
+    let member_add_out = auth_tree.add_member(member_id, member_prepared.key_package_bytes())?;
+    let member_tree =
+        x0x::mls::TreeKemMlsGroup::join_from_welcome(member_prepared, &member_add_out.welcome)?;
+    assert_eq!(auth_tree.epoch(), 1);
+    assert_eq!(member_tree.epoch(), 1);
+
+    member
+        .named_groups
+        .write()
+        .await
+        .insert(key.clone(), base.clone());
+    anyhow::ensure!(
+        matches!(
+            save_named_groups_checked(&member).await?,
+            AtomicWriteOutcome::Durable
+        ),
+        "member group persisted durably"
+    );
+    member
+        .treekem_groups
+        .write()
+        .await
+        .insert(key.clone(), Arc::new(tokio::sync::Mutex::new(member_tree)));
+
+    let owner = authority.agent.identity().agent_keypair();
+    let late_prepared = x0x::mls::TreeKemMlsGroup::prepare_member(late_id, &[0x76; 32])?;
+    let late_kp_b64 = BASE64.encode(late_prepared.key_package_bytes());
+    let late_add_out = auth_tree.add_member(late_id, late_prepared.key_package_bytes())?;
+    let epoch = auth_tree.epoch();
+
+    let mut after_add = base.clone();
+    after_add.roster_revision = after_add.roster_revision.saturating_add(1);
+    let add_rev = after_add.roster_revision;
+    after_add.add_member(
+        late_hex.clone(),
+        GroupRole::Member,
+        Some(authority_hex.clone()),
+        None,
+    );
+    after_add.set_member_treekem_key_package(&late_hex, late_kp_b64);
+    after_add.secret_epoch = epoch;
+    after_add.security_binding = Some(format!("treekem:epoch={epoch}"));
+    let add_commit = after_add.seal_commit(owner, 2_000)?;
+    let member_added = NamedGroupMetadataEvent::MemberAdded {
+        roster_certificates_b64: Vec::new(),
+        group_id: base.stable_group_id().to_string(),
+        revision: add_rev,
+        actor: authority_hex.clone(),
+        agent_id: late_hex.clone(),
+        display_name: None,
+        treekem_commit_b64: Some(BASE64.encode(&late_add_out.commit)),
+        treekem_welcome_b64: Some(BASE64.encode(&late_add_out.welcome)),
+        welcome_ref: None,
+        treekem_epoch: Some(epoch),
+        treekem_key_package_hash: after_add
+            .members_v2
+            .get(&late_hex)
+            .and_then(|m| m.treekem_key_package_hash.clone()),
+        member_joined_recovery: None,
+        member_recovery_history: Vec::new(),
+        certificate_b64: None,
+        owner_mandate: None,
+        commit: Some(add_commit),
+        reseat_mandate: None,
+    };
+
+    let mut after_role = after_add.clone();
+    after_role.roster_revision = after_role.roster_revision.saturating_add(1);
+    let role_rev = after_role.roster_revision;
+    after_role.set_member_role(&late_hex, GroupRole::Admin);
+    let role_commit = after_role.seal_commit(owner, 3_000)?;
+    let role_update = NamedGroupMetadataEvent::MemberRoleUpdated {
+        group_id: base.stable_group_id().to_string(),
+        revision: role_rev,
+        actor: authority_hex,
+        agent_id: late_hex.clone(),
+        role: GroupRole::Admin,
+        commit: Some(role_commit),
+        card_delegation: None,
+    };
+
+    let applied_role =
+        apply_named_group_metadata_event(&member, role_update, authority_id, true, None).await;
+    assert!(!applied_role.accepted);
+    assert!(
+        member
+            .treekem_pending_events
+            .read()
+            .await
+            .get(&key)
+            .is_none_or(VecDeque::is_empty),
+        "MemberRoleUpdated for unseated target must not queue in treekem_pending_events"
+    );
+    assert!(
+        member.treekem_catchup_throttle.read().await.is_empty(),
+        "MemberRoleUpdated for unseated target must not trigger catch-up"
+    );
+    {
+        let parked = member
+            .parked_role_updates
+            .lock()
+            .expect("parked_role_updates");
+        assert_eq!(
+            parked.get(&key).map(Vec::len),
+            Some(1),
+            "MemberRoleUpdated for unseated target must park under #876"
+        );
+    }
+
+    let applied_add =
+        apply_named_group_metadata_event(&member, member_added, authority_id, true, None).await;
+    assert!(applied_add.accepted, "gossip MemberAdded must apply");
+
+    let member_head = member
+        .named_groups
+        .read()
+        .await
+        .get(&key)
+        .cloned()
+        .expect("member group");
+    assert_eq!(member_head.state_revision, after_role.state_revision);
+    assert_eq!(member_head.state_hash, after_role.state_hash);
+    assert_eq!(member_head.caller_role(&late_hex), Some(GroupRole::Admin));
+    assert!(
+        member
+            .parked_role_updates
+            .lock()
+            .expect("parked_role_updates")
+            .get(&key)
+            .is_none_or(Vec::is_empty),
+        "parked role updates must drain after MemberAdded applies"
+    );
+    assert!(
+        member
+            .treekem_pending_events
+            .read()
+            .await
+            .get(&key)
+            .is_none_or(VecDeque::is_empty),
+        "treekem_pending_events must remain empty"
+    );
+    Ok(())
+}
