@@ -631,3 +631,230 @@ async fn mixed_state_only_and_membership_pending_queue_sorts_by_commit_revision_
     );
     Ok(())
 }
+
+fn sign_future_commit(
+    base: &GroupInfo,
+    signer: &AgentKeypair,
+    rev: u64,
+    prev: &str,
+) -> anyhow::Result<GroupStateCommit> {
+    let commit = GroupStateCommit::sign(
+        base.stable_group_id().to_string(),
+        rev,
+        Some(prev.to_string()),
+        "future-roster".to_string(),
+        "future-policy".to_string(),
+        "future-meta".to_string(),
+        base.security_binding.clone(),
+        false,
+        2_000 + rev,
+        signer,
+    )?;
+    commit.verify_structure()?;
+    Ok(commit)
+}
+
+#[tokio::test]
+async fn out_of_order_member_role_updated_to_owner_is_not_queued_or_caught_up() -> anyhow::Result<()>
+{
+    let (authority, _auth_dir) = secure_endpoint_test_state().await?;
+    let (member, _mem_dir) = secure_endpoint_test_state().await?;
+    let authority_id = authority.agent.agent_id();
+    let authority_hex = hex::encode(authority_id.as_bytes());
+    let member_hex = hex::encode(member.agent.agent_id().as_bytes());
+
+    let base = make_base_treekem_group(&authority, &[(&member_hex, GroupRole::Member)]).await?;
+    let key = install_treekem_group_with_tree(&member, base.clone()).await?;
+
+    let commit = sign_future_commit(
+        &base,
+        authority.agent.identity().agent_keypair(),
+        base.state_revision + 2,
+        "missing-predecessor",
+    )?;
+    let event = NamedGroupMetadataEvent::MemberRoleUpdated {
+        group_id: base.stable_group_id().to_string(),
+        revision: base.roster_revision + 2,
+        actor: authority_hex,
+        agent_id: member_hex.clone(),
+        role: GroupRole::Owner,
+        commit: Some(commit),
+        card_delegation: None,
+    };
+
+    let applied =
+        apply_named_group_metadata_event(&member, event.clone(), authority_id, true, None).await;
+    assert!(!applied.accepted);
+    assert!(
+        member.treekem_pending_events.read().await.is_empty(),
+        "out-of-order MemberRoleUpdated to Owner must not queue in treekem_pending_events"
+    );
+    assert!(
+        member.treekem_catchup_throttle.read().await.is_empty(),
+        "out-of-order MemberRoleUpdated to Owner must not trigger catch-up"
+    );
+
+    let mut queue = VecDeque::new();
+    assert!(admit_treekem_pending_event(
+        &key,
+        &base,
+        &mut queue,
+        &event,
+        authority_id,
+        &member_hex,
+    )
+    .is_none());
+    assert!(queue.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn out_of_order_join_request_rejected_with_mismatched_binding_is_not_queued_or_caught_up(
+) -> anyhow::Result<()> {
+    let (authority, _auth_dir) = secure_endpoint_test_state().await?;
+    let (member, _mem_dir) = secure_endpoint_test_state().await?;
+    let requester = AgentKeypair::generate()?;
+    let authority_id = authority.agent.agent_id();
+    let authority_hex = hex::encode(authority_id.as_bytes());
+    let member_hex = hex::encode(member.agent.agent_id().as_bytes());
+    let requester_hex = hex::encode(requester.agent_id().as_bytes());
+
+    let base = make_base_treekem_group(&authority, &[(&member_hex, GroupRole::Member)]).await?;
+    let key = install_treekem_group_with_tree(&member, base.clone()).await?;
+
+    let authority_keypair = authority.agent.identity().agent_keypair();
+    let commit = sign_future_commit(
+        &base,
+        authority_keypair,
+        base.state_revision + 2,
+        "missing-predecessor",
+    )?;
+    let binding = x0x::groups::state_commit::sign_join_request_reject(
+        &commit,
+        "req-original",
+        &requester_hex,
+        authority_keypair,
+    )?;
+
+    let wrong_request_id = NamedGroupMetadataEvent::JoinRequestRejected {
+        group_id: base.stable_group_id().to_string(),
+        request_id: "req-other".to_string(),
+        actor: authority_hex.clone(),
+        requester_agent_id: requester_hex,
+        commit: Some(commit.clone()),
+        request_binding: Some(binding.clone()),
+    };
+    let wrong_requester = NamedGroupMetadataEvent::JoinRequestRejected {
+        group_id: base.stable_group_id().to_string(),
+        request_id: "req-original".to_string(),
+        actor: authority_hex,
+        requester_agent_id: member_hex.clone(),
+        commit: Some(commit),
+        request_binding: Some(binding),
+    };
+
+    let applied_req = apply_named_group_metadata_event(
+        &member,
+        wrong_request_id.clone(),
+        authority_id,
+        true,
+        None,
+    )
+    .await;
+    assert!(!applied_req.accepted);
+    let applied_requester = apply_named_group_metadata_event(
+        &member,
+        wrong_requester.clone(),
+        authority_id,
+        true,
+        None,
+    )
+    .await;
+    assert!(!applied_requester.accepted);
+
+    {
+        let pending = member.treekem_pending_events.read().await;
+        assert!(
+            pending.get(&key).is_none_or(VecDeque::is_empty)
+                && pending.values().all(VecDeque::is_empty),
+            "mismatched JoinRequestRejected binding must not queue in treekem_pending_events"
+        );
+    }
+    assert!(
+        member.treekem_catchup_throttle.read().await.is_empty(),
+        "mismatched JoinRequestRejected binding must not trigger catch-up"
+    );
+
+    let mut queue = VecDeque::new();
+    assert!(admit_treekem_pending_event(
+        &key,
+        &base,
+        &mut queue,
+        &wrong_request_id,
+        authority_id,
+        &member_hex,
+    )
+    .is_none());
+    assert!(admit_treekem_pending_event(
+        &key,
+        &base,
+        &mut queue,
+        &wrong_requester,
+        authority_id,
+        &member_hex,
+    )
+    .is_none());
+    assert!(queue.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn out_of_order_policy_updated_is_not_queued_or_caught_up() -> anyhow::Result<()> {
+    let (authority, _auth_dir) = secure_endpoint_test_state().await?;
+    let (member, _mem_dir) = secure_endpoint_test_state().await?;
+    let authority_id = authority.agent.agent_id();
+    let authority_hex = hex::encode(authority_id.as_bytes());
+    let member_hex = hex::encode(member.agent.agent_id().as_bytes());
+
+    let base = make_base_treekem_group(&authority, &[(&member_hex, GroupRole::Member)]).await?;
+    let key = install_treekem_group_with_tree(&member, base.clone()).await?;
+
+    let commit = sign_future_commit(
+        &base,
+        authority.agent.identity().agent_keypair(),
+        base.state_revision + 2,
+        "missing-predecessor",
+    )?;
+    let event = NamedGroupMetadataEvent::PolicyUpdated {
+        group_id: base.stable_group_id().to_string(),
+        revision: base.roster_revision + 2,
+        actor: authority_hex,
+        policy: GroupPolicy::default(),
+        commit: Some(commit),
+    };
+
+    let applied =
+        apply_named_group_metadata_event(&member, event.clone(), authority_id, true, None).await;
+    assert!(!applied.accepted);
+    assert!(
+        member.treekem_pending_events.read().await.is_empty(),
+        "out-of-order PolicyUpdated must never queue in treekem_pending_events"
+    );
+    assert!(
+        member.treekem_catchup_throttle.read().await.is_empty(),
+        "out-of-order PolicyUpdated must never trigger catch-up"
+    );
+
+    let mut queue = VecDeque::new();
+    assert!(admit_treekem_pending_event(
+        &key,
+        &base,
+        &mut queue,
+        &event,
+        authority_id,
+        &member_hex,
+    )
+    .is_none());
+    assert!(queue.is_empty());
+    Ok(())
+}
