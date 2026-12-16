@@ -119,6 +119,9 @@ grep -m1 '^version = ' Cargo.toml | sed 's/^/  Cargo.toml  /'
 grep -m1 '^version:'   SKILL.md   | sed 's/^/  SKILL.md    /'
 python3 -c 'import json; print("  agent.json  version:", json.load(open(".well-known/agent.json"))["version"])'
 
+python3 scripts/ci/sync-mcp-listing.py --write
+python3 -c 'import json; print("  server.json version:", json.load(open("server.json"))["version"])'
+
 # Prove all three are now in sync (and consistent with a vX.Y.Z tag) using the
 # same validator the release workflow runs — fail loudly if anything drifted.
 if [[ -f .github/scripts/validate_release_metadata.py ]]; then

@@ -306,6 +306,11 @@ jobs:
           python3 scripts/ci/sync-install-manifests.py --check
           python3 scripts/ci/sync-install-manifests.py --self-test
 
+      - name: MCP listing parity
+        run: |
+          python3 -B scripts/ci/sync-mcp-listing.py --check
+          python3 -B scripts/ci/sync-mcp-listing.py --self-test
+
       - name: Install Rust 1.95.0
         uses: dtolnay/rust-toolchain@master
         with:
