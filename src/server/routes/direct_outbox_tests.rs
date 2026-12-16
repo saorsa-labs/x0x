@@ -4219,17 +4219,18 @@ async fn peer_connected_wake_falls_back_to_discovery_cache_when_bindings_cold() 
     let a_auth_override = AgentId([0x04; 32]);
     let a_auth_match = AgentId([0x05; 32]);
 
-    for (id, machine) in [
-        (a_cold_match, machine_a),
-        (a_cold_other, machine_b),
-        (a_cold_zero, MachineId([0; 32])),
-        // Discovery says machine_a, but authoritative binding says machine_b.
-        (a_auth_override, machine_a),
-    ] {
-        state
-            .agent
-            .insert_discovered_agent_for_testing(test_discovered_agent(id, machine))
-            .await;
+    {
+        let discovery = state.agent.identity_discovery_cache();
+        let mut cache = discovery.write().await;
+        for (id, machine) in [
+            (a_cold_match, machine_a),
+            (a_cold_other, machine_b),
+            (a_cold_zero, MachineId([0; 32])),
+            // Discovery says machine_a, but authoritative binding says machine_b.
+            (a_auth_override, machine_a),
+        ] {
+            cache.insert(id, test_discovered_agent(id, machine));
+        }
     }
 
     let now_secs = now_unix_ms() / 1_000;
@@ -4261,14 +4262,14 @@ async fn peer_connected_wake_falls_back_to_discovery_cache_when_bindings_cold() 
 
     assert_eq!(
         transport.agents_on_machine(machine_a, &held, 10).await,
-        vec![a_cold_match, a_auth_match],
-        "cold discovery match and warm binding match both wake; warm binding overrides stale discovery; zero machine ignored"
+        vec![a_auth_match, a_cold_match],
+        "warm binding match precedes cold discovery fallback; warm binding overrides stale discovery; zero machine ignored"
     );
 
     assert_eq!(
         transport.agents_on_machine(machine_a, &held, 1).await,
-        vec![a_cold_match],
-        "limit is enforced in deterministic AgentId order across mixed auth and discovery matches"
+        vec![a_auth_match],
+        "authenticated binding is kept ahead of lower-AgentId discovery fallback when truncated"
     );
 
     assert_eq!(
@@ -4278,6 +4279,82 @@ async fn peer_connected_wake_falls_back_to_discovery_cache_when_bindings_cold() 
         Vec::<AgentId>::new(),
         "zero machine_id never matches discovery fallback"
     );
+}
+
+#[tokio::test]
+async fn agents_on_machine_prioritizes_authenticated_bindings_over_discovery_above_limit() {
+    let (state, _dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+        .await
+        .expect("test state");
+    let machine_a = MachineId([0x33; 32]);
+    let now_secs = now_unix_ms() / 1_000;
+
+    // Lower AgentIds only in discovery cache; higher AgentIds in authenticated bindings.
+    let discovery_only: Vec<AgentId> = (1u8..=20).map(|b| AgentId([b; 32])).collect();
+    {
+        let discovery = state.agent.identity_discovery_cache();
+        let mut cache = discovery.write().await;
+        for &id in &discovery_only {
+            cache.insert(id, test_discovered_agent(id, machine_a));
+        }
+    }
+
+    let auth_first_25: Vec<AgentId> = (0x80u8..0x99).map(|b| AgentId([b; 32])).collect();
+    for &id in &auth_first_25 {
+        crate::dm_inbox::record_authenticated_machine_binding(
+            &state.agent.authenticated_machine_bindings(),
+            id,
+            machine_a,
+            now_secs,
+        )
+        .await;
+    }
+
+    let transport = AgentDirectSendTransport(&state);
+
+    // Case A: 20 discovery + 25 authenticated (45 > limit 32) -> all 25 auth first, then lowest 7 discovery.
+    let held_a: HashSet<AgentId> = discovery_only
+        .iter()
+        .chain(auth_first_25.iter())
+        .copied()
+        .collect();
+    let res_a = transport
+        .agents_on_machine(machine_a, &held_a, DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT)
+        .await;
+    let mut expected_a = auth_first_25.clone();
+    expected_a.extend_from_slice(&discovery_only[..DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT - 25]);
+    assert_eq!(res_a.len(), DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT);
+    assert_eq!(res_a, expected_a);
+
+    // Case B: add 15 more authenticated (40 auth + 20 discovery = 60 > 32) -> all 32 are authenticated.
+    let auth_extra_15: Vec<AgentId> = (0x99u8..0xa8).map(|b| AgentId([b; 32])).collect();
+    for &id in &auth_extra_15 {
+        crate::dm_inbox::record_authenticated_machine_binding(
+            &state.agent.authenticated_machine_bindings(),
+            id,
+            machine_a,
+            now_secs,
+        )
+        .await;
+    }
+    let mut all_auth = auth_first_25;
+    all_auth.extend_from_slice(&auth_extra_15);
+    let held_b: HashSet<AgentId> = discovery_only
+        .iter()
+        .chain(all_auth.iter())
+        .copied()
+        .collect();
+    let res_b = transport
+        .agents_on_machine(machine_a, &held_b, DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT)
+        .await;
+    assert_eq!(res_b.len(), DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT);
+    assert_eq!(res_b, all_auth[..DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT]);
+
+    // Case C: limit == 0 returns empty.
+    assert!(transport
+        .agents_on_machine(machine_a, &held_b, 0)
+        .await
+        .is_empty());
 }
 
 #[tokio::test]
