@@ -823,6 +823,11 @@ enum HarnessSub {
     /// List locally enrolled harnesses and known peers.
     Who,
     /// Send a message as an enrolled harness rider to a peer label, `all`, or 64-hex id.
+    ///
+    /// Best-effort group message: no delivery ACK, a member offline longer than
+    /// about 60 s misses it, and the sender still gets HTTP 200. For
+    /// offline-tolerant delivery, the owner should use `x0x direct send
+    /// --queue-on-timeout <dur>` (or `deliver_until_ms` with a `logical_id`).
     Send {
         /// Sender harness label.
         #[arg(long = "as", value_name = "LABEL")]
@@ -840,6 +845,10 @@ enum HarnessSub {
         message: Vec<String>,
     },
     /// Send an attributed rider direct message to a target harness on a daemon.
+    ///
+    /// Synchronous send answering HTTP 502 on failure (not queued). For
+    /// offline-tolerant delivery, the owner should use `x0x direct send
+    /// --queue-on-timeout <dur>` (or `deliver_until_ms` with a `logical_id`).
     Dm {
         /// Sender harness label.
         #[arg(long = "as", value_name = "LABEL")]

@@ -1373,6 +1373,7 @@ All `/rider/*` routes require a rider bearer token in the `Authorization` header
   - `403` `"reason": "target_machine_mismatch"` — target daemon is pinned to a machine that no authority store names for it
   - `403` `"reason": "target_not_allowed"` — target daemon is not this daemon, a `Trusted` contact, a same-owner agent, or a current `Dm` ShareGrant holder
   - `503` `"reason": "trust_evidence_busy"` — owner trust evidence is contended or revocation state requires resync (`revocation_resync_required`); retry the send
+- **Offline delivery note (`x0x harness send` vs `x0x harness dm`):** `x0x harness send` (`POST /groups/:id/send`, falling back to `POST /groups/:id/secure/send`) is a best-effort group message: there is no delivery ACK, a member offline longer than about 60 s misses it, and the sender still gets `200`. `x0x harness dm` (`POST /rider/dm/send`) is a synchronous send answering `502` on failure (not queued). For offline-tolerant delivery, the owner should use `x0x direct send --queue-on-timeout <dur>` (or `POST /direct/send` with `deliver_until_ms` and a `logical_id`).
 
 #### Local harness wake supervisor (`/owner/harnesses`)
 
