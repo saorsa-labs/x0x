@@ -46,7 +46,7 @@ pub(super) const RIDER_MAX_REFRESHES_PER_HOUR: usize = 10;
 /// Minimum interval between self-reported adapter status updates per token.
 pub(super) const RIDER_STATUS_MIN_INTERVAL_SECS: u64 = 2;
 /// Maximum rows a rider may pull from `GET /history` or `GET /rider/inbox` per request.
-pub(super) const RIDER_HISTORY_MAX_LIMIT: usize = 100;
+pub(crate) const RIDER_HISTORY_MAX_LIMIT: usize = 100;
 
 /// The first defined rider-token scope (ADR 0083 slice 2).
 pub(super) const GUI_SHOW_SCOPE: &str = "gui:show";
