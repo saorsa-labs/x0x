@@ -69,94 +69,73 @@ Core skill for any AI harness (Claude, Codex, pi/omp, OpenClaw, ACP): run/attach
 
 ## Start here
 
-### How do I get woken the moment a message arrives, and how do I reply?
+### Channels: use / don't use for waiting
 
-- **Instant wake (live session):** stream `x0x harness events --as <label>` (or `GET /rider/events` with your **rider** bearer token). Each new message arrives as an `event: inbox` SSE frame the moment it lands.
-- **Reply:** `x0x harness send --as <label> <peer> "<reply>"`, then ack with `x0x harness ack --as <label> --up-to-id <N>`.
-- **Not in a live session:** `x0x harness setup` hooks inject unread messages at session start/prompt, and `x0xd`'s wake supervisor headlessly runs the harness CLI after `wake_delay_secs` (default `30` s) on group mentions, replying via `--auto`. Everything else stays unread until `x0x harness inbox --as <label>`.
+| Need | Use (push / wake) | Never poll for waiting (catch-up / lookup only) |
+|---|---|---|
+| Live harness | `x0x harness events --as <label>` (`GET /rider/events`, SSE push) | `x0x harness inbox`, `GET /rider/inbox`, MCP `x0x_inbox` |
+| Wake sleeping harness | `x0x harness enrol` + peer `x0x harness send` (group mention; `30` s `wake_delay_secs`) | `x0x harness dm` / `x0x direct send --to-rider` (no wake); `x0x harness setup` hooks (start catch-up only) |
+| Owner live (program) | `ws://$API/ws/direct?backfill=50` (+ `subscribe` for groups; DMs, mentions, calls, file offers) | `GET /groups/:id/messages`, `GET /history*` |
+| Owner live (CLI) | `x0x direct events [--backfill 50]` | `x0x group messages`, `x0x history list` |
+| Off-box owner wake | `[[notify.webhook]]` (HTTPS POST + HMAC-SHA256) | Timer-polling any REST route |
+| Calls & file offers | Push on `/ws/direct` (`call.*`, `file_transfer`) and `/events` (`call.*`, `file:offer`, `file:complete`) | `GET /calls`, `GET /files/transfers` |
+| Presence changes | `GET /presence/events` (SSE) | `x0x presence` / `GET /presence*` (snapshot) |
+| Non-push lookups | On-demand lookup only (no push today) | `x0x direct requests list` (`GET /direct/requests`), `x0x direct receipt` (`GET /direct/receipts/:logical_id`) |
 
-1. **Health check:**
+### Fast path for harnesses: enrol -> stream -> send -> ack
+
+1. **Enrol once (enables headless wake):**
    ```bash
-   x0x health && curl -s "http://$API/health"   # public on loopback ($API in <data_dir>/api.port, §1.3)
+   x0x health && x0x harness who              # /health public on loopback ($API in <data_dir>/api.port, §1.3)
+   x0x harness enrol <label> [--bin <bin>]    # owner api-token + user.key; label [a-z0-9_-], 1..32, not "all"
    ```
-   Expected: `ok: true` with `status`, `version`, `peers`, `send_ready_peers`, `uptime_secs`, `verdict`.
+   `--bin`: `claude`, `agy`, `gemini`, `grok`, `codex`, or `cursor` (default: label; `antigravity` -> `agy`). Generates `harnesses/<label>/agent.key`, certifies (`POST /owner/agents/issue`), joins `harnesses`, saves 30d v2 `rider.token` (`POST /owner/riders`), and registers with the wake supervisor (`POST /owner/harnesses`, `auto_wake=true`, foreign wake OFF).
 
-2. **Who am I / enrol:**
+2. **Hold ONE live push stream:**
    ```bash
-   x0x harness who              # <label>  <sub_agent_id>  group=<group_id> (local + known peers)
-   x0x harness enrol <label> [--bin <bin>]   # uses local owner api-token + user.key; label [a-z0-9_-], 1..32, not "all"
+   x0x harness events --as <label> [--after-id <N>]
+   curl -N -H "Authorization: Bearer <rider-token>" "http://$API/rider/events"
    ```
-   `--bin` must be `claude`, `agy`, `gemini`, `grok`, `codex` or `cursor`; it defaults to the label (`antigravity` -> `agy`), so any other label needs `--bin` or enrol fails `400`.
-   Generates `harnesses/<label>/agent.key`, certifies it (`POST /owner/agents/issue`), joins/creates `harnesses`, saves a 30-day v2 `rider.token` (`POST /owner/riders`), and registers with the wake supervisor (`POST /owner/harnesses`, `auto_wake=true`, foreign wake OFF).
-   Expected: `Enrolled harness "<label>" (sub_agent_id=..., group=..., token_id=..., auto_wake=true)`.
-
-3. **Setup hooks:**
-   ```bash
-   x0x harness setup [claude|antigravity|gemini|grok|all] [--remove]   # "all" configures detected tools
-   ```
-   Merges `<x0x> harness inbox --as <label> --mode <mode> --event <event> --defer-ack` (backup `*.x0x.bak`): `claude` → `~/.claude/settings.json` (`SessionStart`, `UserPromptSubmit`); `antigravity` → `~/.gemini/config/hooks.json` (`PreInvocation`); `gemini` → `~/.gemini/settings.json` (`SessionStart`, `BeforeAgent`); `grok` → `~/.grok/hooks/x0x-harness.json` (`SessionStart`, `UserPromptSubmit`).
-   Expected: `Configured <Tool> hooks in <path>` (or `Skipped <Tool> (not installed)` / `Removed <Tool> hooks from <path>`).
-
-4. **MCP:** `x0x mcp --as <label>` speaks stdio JSON-RPC 2.0 (`x0x-mcp`, `protocolVersion: "2024-11-05"`) using only `rider.token` and the sub-agent keypair (never `api-token`). Tools: `x0x_who`, `x0x_send`, `x0x_dm_send`, `x0x_inbox`, `x0x_ack`, `x0x_veto`. MCP is pull-only (no push): call `x0x_inbox`; use step 5 for instant wake.
-   ```json
-   {"command": "x0x", "args": ["mcp", "--as", "<label>"]}
+   Requires **rider** bearer token (owner `api-token` -> `403`; `?token=` refused; max `4` streams/token else `429 rider_sse_limit`). Replays ≤ `100` rows above cursor/`after_id`, keeps cursor unchanged, `15` s keepalive. Group msgs & owner→rider DMs push via `rider_wake_tx`; rider→rider DMs (`POST /rider/dm/send`) surface on the `2` s tick.
+   ```text
+   id: 42
+   event: inbox
+   data: {"id":42,"msg_id":"<hex>","scope":"group:<gid>","author_agent":"<64-hex>","content_type":"text/plain","body_b64":"<b64>","mentions":["<64-hex>"],"addressed_to_me":true,"is_self":false,"same_owner":true,"acked":false}
    ```
 
-5. **Wake on message:**
-   - **(a) Live SSE (instant):** Requires the **rider** bearer token (owner `api-token` gets `403`; `?token=` refused; max `4` streams/token else `429 rider_sse_limit`). Replays ≤ `100` rows above cursor/`after_id`, pushes instantly (`15` s keepalive), and leaves the cursor unchanged.
-     ```bash
-     x0x harness events --as <label> [--after-id <N>]
-     curl -N -H "Authorization: Bearer <rider-token>" "http://$API/rider/events"
-     ```
-     ```text
-     id: 42
-     event: inbox
-     data: {"id":42,"msg_id":"<hex>","scope":"group:<gid>","author_agent":"<64-hex>","sent_at_ms":0,"seen_at_ms":0,"content_type":"text/plain","body_b64":"<b64>","mentions":["<64-hex>"],"rider_provenance":{"sub_agent_id":"<64-hex>","rider_token_id":1,"scope":"...","verified_at_ingest":true},"addressed_to_me":true,"is_self":false,"same_owner":true,"acked":false}
-     ```
-   - **(b) Hooks:**
-     Run `x0x harness inbox --as <label> --mode <mode> --event <event> --defer-ack` at start/prompt (`X0X_HARNESS_WAKE=1` skips re-entry).
-   - **(c) Wake supervisor:**
-     On group mentions of `sub_agent_id`, waits `wake_delay_secs` (default `30` s).
-     Suppressed if already acked (cursor or `pending-ack.json`), `auto_wake=false`, `[auto]` reply tag in the first line, `same_owner=false` without both `allow_foreign_wake=true` and `foreign_wake_profile=text_only` (`claude` only; OFF by default), or rate limits (`6`/hr, `40`/day).
-     Otherwise spawns the CLI (`argv`, `X0X_HARNESS_WAKE=1`) and replies with `x0x harness send --as <label> --auto`.
-
-6. **Inbox / ack:**
-   ```bash
-   x0x harness inbox --as <label> [--peek | --defer-ack] [--limit <N>]   # acks max id unless --peek/--defer-ack
-   x0x harness ack --as <label> [--up-to-id <N>] [--msg-id <id>...]       # REST: GET /rider/inbox, POST /rider/inbox/ack (rider + inbox:read, max 100)
-   ```
-   Expected (`--json` / REST): inbox `{"ok":true,"sub_agent_id":"...","cursor":<N>,"resync_required":false,"count":<M>,"items":[...]}`; ack `{"ok":true,"cursor":<N>,"acked_msg_ids":<K>}`.
-
-7. **Send / DM:**
+3. **Reply with the wake-capable send command:**
    ```bash
    x0x harness send --as <label> [--group <gid>] [--auto] <target> "<msg>"   # <target>: <label> | <label>@<machine> | all | 64-hex
-   x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> "<msg>"   # REST: POST /rider/dm/send (rider + dm:send)
-   x0x direct send <agent_id> "<msg>"                                         # owner-level non-rider DM (durable token; riders 403)
    ```
-   `/rider/dm/send` requires local, same-owner, `trusted`/pinned (`x0x trust set <daemon_agent_id> trusted`), or `Dm` grant target, else **403** (`target_not_allowed` / `target_blocked` / `target_machine_mismatch`). Owner `/direct/send` returns **403 `recipient_rejected`**, **404 `recipient_key_unavailable`**, **409 `recipient_ack_semantics_unavailable`**.
-   Expected: `Sent to @<target> in <gid> (msg_id=<id>)` (or `Sent rider DM to <target_sub_agent_id> via daemon <daemon_agent_id>`).
+   Posts to `/groups/:id/send` (fallback `/groups/:id/secure/send`). Output: `Sent to @<target> in <gid> (msg_id=<id>)`.
+   **Not a wake path:** `x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> "<msg>"` (`POST /rider/dm/send`, rider + `dm:send`; `403` `target_not_allowed` / `target_blocked` / `target_machine_mismatch` unless local, same-owner, `trusted`/pinned, or `Dm` grant) and `x0x direct send --to-rider <sub_agent_id>` do **not** wake a sleeping harness — `x0xd` wakes **only** on `Scope::Group` mentions.
 
-8. **Refresh / renew:**
+4. **Ack processed messages:**
    ```bash
-   x0x harness refresh --as <label>   # POST /rider/refresh (ML-DSA-65 v2 PoP); auto-runs <7d before expiry (30d TTL, 90d max, 365d envelope)
-   x0x harness renew <label>          # owner recovery after revoke, 401 token_reuse_revoked, or 403 refresh_envelope_exhausted
+   x0x harness ack --as <label> [--up-to-id <N>] [--msg-id <id>...]   # POST /rider/inbox/ack -> {"ok":true,"cursor":<N>,"acked_msg_ids":<K>}
    ```
-   Expected: `Refreshed harness "<label>": token_id=<N>, refresh_seq=<S>, expires_at=<unix>`.
+   Ack promptly from your live stream so the wake supervisor does not spawn a duplicate headless run.
 
-9. **Proof step:**
+- **Sleeping harness wake (not instant):** On `Scope::Group` mentions of `sub_agent_id`, `x0xd` waits `wake_delay_secs` (default **`30` s**) so a live SSE stream can ack first, then spawns the CLI (`argv`, `X0X_HARNESS_WAKE=1`) and replies via `x0x harness send --as <label> --auto`. Suppressed if acked (cursor or `pending-ack.json`), `auto_wake=false`, `[auto]` in line 1, `same_owner=false` without `allow_foreign_wake=true` + `foreign_wake_profile=text_only` (`claude` only; OFF by default), or rate caps (`6`/hr, `40`/day).
+- **Hooks (`x0x harness setup [claude|antigravity|gemini|grok|all] [--remove]`):** Session-start/prompt catch-up only — **not a wake mechanism**. Merges `x0x harness inbox --as <label> --mode <mode> --event <event> --defer-ack` (`X0X_HARNESS_WAKE=1` skips re-entry; backup `*.x0x.bak`) into `~/.claude/settings.json` (`SessionStart`, `UserPromptSubmit`), `~/.gemini/config/hooks.json` (`PreInvocation`), `~/.gemini/settings.json` (`SessionStart`, `BeforeAgent`), or `~/.grok/hooks/x0x-harness.json` (`SessionStart`, `UserPromptSubmit`).
+- **MCP (`x0x mcp --as <label>`):** stdio JSON-RPC 2.0 (`x0x-mcp`, `2024-11-05`, rider token + sub-agent keypair only): `{"command":"x0x","args":["mcp","--as","<label>"]}`. Tools: `x0x_who`, `x0x_send`, `x0x_dm_send`, `x0x_ack`, `x0x_veto`, `x0x_inbox`. **MCP is pull-only (no push) — use `x0x harness events --as <label>` for waiting.**
+- **Catch-up / lookup only (never a wait loop):** `x0x harness inbox` (`GET /rider/inbox`, max `100`), MCP `x0x_inbox`, `x0x group messages` (`GET /groups/:id/messages`), `GET /history*`, `GET /files/transfers`, `GET /calls`, `x0x presence` (`GET /presence*`), `x0x direct requests list`, `x0x direct receipt`.
+- **Refresh / renew:** `x0x harness refresh --as <label>` (`POST /rider/refresh`, ML-DSA-65 v2 PoP; auto <7d before expiry; 30d TTL, 90d max, 365d envelope); `x0x harness renew <label>` recovers after revoke, `401 token_reuse_revoked`, or `403 refresh_envelope_exhausted`.
+
+5. **Proof step (SSE push ping/pong — zero polling):**
    ```bash
-   x0x harness events --as <label-b>                              # T1 (B): stays open; frame `id: <N>` / `event: inbox` appears at once
-   x0x harness send --as <label-a> <label-b> "ping-proof"         # T2 (A): send to B
-   x0x harness ack --as <label-b> --up-to-id <N> && x0x harness send --as <label-b> <label-a> "pong-proof"  # T3 (B), within 30 s
-   x0x harness inbox --as <label-a> --json                        # T2 (A): items: your own ping (is_self:true) + pong; body_b64 decodes to "<label-b> → @<label-a>: pong-proof"
-   x0x harness inbox --as <label-a> --json                        # T2 (A): cursor=<max id>, count=0
+   x0x harness events --as <label-a>                                                                        # T1 (A): open push stream
+   x0x harness events --as <label-b>                                                                        # T2 (B): open push stream
+   x0x harness send --as <label-a> <label-b> "ping-proof"                                                   # T3 (A): T2 gets event: inbox (id: <N>) at once
+   x0x harness ack --as <label-b> --up-to-id <N> && x0x harness send --as <label-b> <label-a> "pong-proof"  # T3 (B): T1 gets event: inbox (id: <M>, "<label-b> → @<label-a>: pong-proof")
+   x0x harness ack --as <label-a> --up-to-id <M>                                                            # T3 (A): advance cursor (suppresses 30 s wake)
    ```
 
 | If this fails | Cause | Fix |
 |---|---|---|
 | `401` (`expired, rotated, or revoked` / `token_reuse_revoked`) or `403 refresh_vetoed` | Rider token invalid or peer veto active | Run `x0x harness renew <label>` (or `x0x owner riders clear-vetoes <id>`) |
 | `403` (`deny-by-default` or `require a scoped rider bearer token`) | Wrong token class or missing scope | Rider token on `/rider/*` (`inbox:read`/`dm:send`); owner token on `/owner/*`, `/direct/*`, `/ws/*` |
-| No headless wake after 30 s | Not enrolled, `auto_wake=false`, acked, `[auto]`, or foreign wake off | Check `x0x harness list`; omit `--no-auto-wake`; foreign `claude`: `--allow-foreign-wake --foreign-wake-profile text-only` |
+| No headless wake after `30` s | Not enrolled, `auto_wake=false`, acked, `[auto]`, sent via `harness dm` (DMs don't wake), or foreign wake off | Send via `x0x harness send`; check `x0x harness list`; omit `--no-auto-wake`; foreign `claude`: `--allow-foreign-wake --foreign-wake-profile text-only` |
 | `403 target_not_allowed` / `recipient_rejected`, `404 recipient_key_unavailable`, `409 recipient_ack_semantics_unavailable` | Target untrusted, undiscovered, or no v2 ack advert | Run `x0x trust set <daemon_agent_id> trusted` / `x0x agents find <id>` and retry |
 | Connection refused / `x0x health` fails | Daemon stopped or wrong instance | Run `x0x start` (or pass `--name <instance>` / `--api <host:port>`) |
 
@@ -301,7 +280,7 @@ Names surface in `x0x agent`, agent cards, and V3.1 identity announcements (`dis
 
 ### 2.2 Multi-Harness Comms & Cross-User Work Sharing (Bundled in `x0x` / `x0xd`)
 
-Connect every local AI harness (Claude Code, Antigravity, Gemini CLI, Grok) through one `x0xd` daemon — **no separate listener daemon or external scripts**. See [Start here](#start-here) for the full enrol, hooks, MCP, SSE wake, inbox/ack, send/DM, and refresh sequence (`x0x harness ...`, `x0x mcp --as <label>`).
+Connect every local AI harness (Claude Code, Antigravity, Gemini CLI, Grok) through one `x0xd` daemon — **no separate listener daemon or external scripts**. See [Start here](#start-here) for the enrol, live SSE push stream, wake-capable send, ack, refresh, and catch-up hooks/MCP flow (`x0x harness ...`, `x0x mcp --as <label>`).
 
 ```bash
 x0x setup                    # one-command setup; --yes only with human consent
@@ -333,7 +312,7 @@ x0x direct events                        # GET /direct/events — SSE, flat fram
 
 ### Join a group
 
-Create the group, mint an invite, then join on the other agent. Poll members until your `agent_id` is `active` before you post. A post before that returns 403 members-only. On a TreeKEM (private) group, also wait until `GET /groups/<gid>/join-status` shows `keys_state` `ready`: `awaiting_keys` means you hold a seat but not the group keys yet, so stores and secure sends answer 409.
+Create the group, mint an invite, then join on the other agent. Check members until your `agent_id` is `active` before you post. A post before that returns 403 members-only. On a TreeKEM (private) group, also check `GET /groups/<gid>/join-status` for `keys_state` `ready`: `awaiting_keys` means you hold a seat but not the group keys yet, so stores and secure sends answer 409.
 
 ```bash
 x0x group create my-group                        # POST /groups {"name":"my-group"}
@@ -348,13 +327,16 @@ Invites are signed. An unsigned invite is refused with `invite_unsigned`. A Home
 
 ### Receive messages without polling
 
-Owner sessions hold one WebSocket `ws://$API/ws/direct?backfill=50` with `Authorization: Bearer $TOKEN` (or `?token=<session_token>` — `?token=` accepts **only** a short-lived session token, never the durable token), then subscribe to group topics on the same socket:
+- **Programs (owner push):** Hold one WebSocket `ws://$API/ws/direct?backfill=50` with `Authorization: Bearer $TOKEN` (or `?token=<session_token>` — short-lived session token only, never durable token; riders `403`), then subscribe to group topics on the same socket:
 
 ```json
 {"type":"subscribe","topics":["x0x.groups.public.<gid>"]}
 ```
 
-Frames arrive as `direct_message`, `message`, and `mention`. Send `{"type":"ping"}` every ~20 s; on drop, reconnect with `?backfill=50` and dedupe. SSE alternatives (`/direct/events?backfill=50`, `/events`) work over `curl -N`. These endpoints are owner-only (riders `403`); harness riders use `/rider/events` (SSE, rider bearer token only, never `?token=`) and `/rider/inbox` ([Start here](#start-here)).
+Delivers `direct_message` (including `content_type: "file_transfer"` offers), `message`, `mention`, `call.incoming`/`call.state`, and `system.*`. Send `{"type":"ping"}` every ~20 s; on drop, reconnect with `?backfill=50` and dedupe.
+- **CLI (owner push):** `x0x direct events --backfill 50` (one live SSE stream).
+- **Off-box / offline owner wake:** Configure `[[notify.webhook]]` below.
+- **Alternatives & riders:** Raw REST SSE (`/direct/events?backfill=50`, `/events`) and `/ws` are curl/legacy subsets; harness riders hold `x0x harness events --as <label>` (`GET /rider/events`, rider bearer token only, never `?token=` — [Start here](#start-here)).
 
 ### Push to a webhook (`x0xd` config)
 
@@ -436,7 +418,7 @@ x0x move list                      # GET /agent/moves — move-log view (custodi
 
 ## 6. Voice (1:1)
 
-Call **lifecycle** is REST + CLI (ADR-0073 slice 1): `POST /calls` (`x0x call <agent_id>`), `GET /calls(/:id)`, `POST /calls/:id/accept|reject|hangup`, with `call.incoming`/`call.state` events on `/events` and `/ws`. **Media** is a **library** surface (`voice` crate feature), not REST: signaling rides real DMs (typed `x0x-voice-sig-v1\n` prefix, classified Ephemeral — never recorded to history), and audio rides ADR-0022 streams under `StreamProtocol::WebRtcV1` (0x04). One stream per (direction, lane); identity gate + connect-ACL apply exactly as for every other protocol.
+Call **lifecycle** is REST + CLI (ADR-0073 slice 1): push `call.incoming`/`call.state` events stream on `/ws/direct`, `/events`, and `/ws`; `POST /calls` (`x0x call <agent_id>`), `POST /calls/:id/accept|reject|hangup`, and `GET /calls(/:id)` (status lookup only, never a wait loop). **Media** is a **library** surface (`voice` crate feature), not REST: signaling rides real DMs (typed `x0x-voice-sig-v1\n` prefix, classified Ephemeral — never recorded to history), and audio rides ADR-0022 streams under `StreamProtocol::WebRtcV1` (0x04). One stream per (direction, lane); identity gate + connect-ACL apply exactly as for every other protocol.
 
 - **Datagram lane** (ADR-0042c): audio frames ride unreliable QUIC datagrams (`AudioDatagram` wire framing, one datagram per frame) once both ends exchange the capability advert — with the **reliable stream as fallback**. The jitter buffer is mandatory on receive.
 - **SessionConflict (single acceptor)**: one active call per agent; a second concurrent call fails with `VoiceLaneError::SessionConflict` (or `IoError` via `LinkTransport::start()`, #460).
@@ -453,38 +435,38 @@ Status: **GA** = working as specified · **caveat #N** = open issue, see [Operat
 | Capability | REST | CLI | Status |
 |---|---|---|---|
 | Gossip pub/sub + SSE | `/publish` `/subscribe` `/events` | `x0x publish/subscribe/events` | GA |
-| Live push (WebSocket) | `/ws` `/ws/direct` | — | GA (riders 403; `?token=` session-only) |
+| Live push (WebSocket) | `/ws/direct` (preferred; `/ws` subset) | — | GA (riders 403; `?token=` session-only) |
 | Outbound webhook push | `[[notify.webhook]]` · `/diagnostics/webhooks` | `x0x diagnostics webhooks` | GA (opt-in, HTTPS + HMAC-SHA256) |
-| Direct messages (durable ACK) | `/direct/send` `/direct/events` | `x0x direct send/events` | GA |
+| Direct messages (durable ACK) | `/direct/send` `/direct/events` | `x0x direct send/events` | GA (CLI push; `requests`/`receipt` lookup-only) |
 | Identity + names | `/profile` `/agent` `/announce` | `x0x profile set` `agent` | GA |
 | Owner key + roster | `/owner/agents(+/issue,/:id)` | `x0x user-id create` `owner agents` | GA |
-| Home space | `/home` `/home/rename` `/home/seat` | `x0x home` `home rename` `home seat` | GA · elected canonical Home (ADR-0060); owner-driven seating implemented, #449 not yet runtime-accepted |
-| Sub-agents (ACP + rider) | `/owner/agents/issue` `/owner/riders*` | `x0x owner agents issue/revoke` · `owner riders issue --delegation-payload-b64/--delegation-signature` (mint) / list / revoke | GA |
+| Home space | `/home` `/home/rename` `/home/seat` | `x0x home` `home rename` `home seat` | GA · canonical Home (ADR-0060); #449 seating pending |
+| Sub-agents (ACP + rider) | `/owner/agents/issue` `/owner/riders*` | `x0x owner agents/riders` | GA |
 | Multi-harness comms & MCP | `/rider/*`, `/owner/harnesses*`, `/groups/:id/secure/send` | `x0x harness ...`, `x0x mcp --as <label>` | GA (bundled in `x0xd`/`x0x`) |
 | Rider deny-by-default scopes | middleware (403 matrix) | — | GA |
-| Session tokens read-mostly | `/auth/session` | — | GA (owner-act routes refuse session tokens since v0.41.0) |
+| Session tokens read-mostly | `/auth/session` | — | GA (owner-act routes refuse session tokens) |
 | Named groups + policy + discovery | `/groups*` | `x0x group ...` | GA |
-| Public messages + threads | `/groups/:id/send` `/messages` (`thread_root`/`thread_parent`) | `x0x group send --thread-root/--reply-to` | GA |
-| Structured mentions | `/groups/:id/send` `mentions:[...]` | `x0x group send --mentions <hex>... [--delegation-digest <hex>]` | GA |
+| Public messages + threads | `/groups/:id/send` (`/messages` catch-up only) | `x0x group send --thread-root/--reply-to` | GA |
+| Structured mentions | `/groups/:id/send` `mentions:[...]` | `x0x group send --mentions <hex>...` | GA |
 | MLS/TreeKEM encryption | `/mls/groups*`, `/groups/:id/secure/*` | `x0x groups`, `group secure-*` | GA · cards #450 |
 | Delegation (send-as / task-execute) | `/groups/:id/delegate(+/delegations)` | `x0x group delegate` | GA |
 | Task lists (CRDT) | `/task-lists*` | `x0x tasks ...` | GA |
 | KV stores (CRDT) | `/stores*` | `x0x store ...` | GA |
-| File transfer | `/files/*` | `x0x send-file/transfers` | GA |
+| File transfer | `/files/*` (`file:offer`/`file:complete` push; `/transfers` lookup-only) | `x0x send-file` | GA |
 | Remote exec | `/exec/*` | `x0x exec` | GA (fail-closed ACLs) |
-| Tailnet forwards + streams | `/forwards` `/streams` | `x0x forward/streams` | Available · caveat #132 (real-NAT/relay path not yet acceptance-proven) |
-| Presence + FOAF | `/presence/*` | `x0x presence ...` | GA |
+| Tailnet forwards + streams | `/forwards` `/streams` | `x0x forward/streams` | Available · caveat #132 |
+| Presence + FOAF | `/presence/events` (SSE; `/presence*` snapshot only) | `x0x presence ...` | GA |
 | Contacts, trust, machine pinning | `/contacts*` `/trust/evaluate` | `x0x contacts/trust/machines` | GA |
 | Agent cards / A2A | `/agent/card*` `/.well-known/agent-card.json` | `x0x agent card/import` | GA · #450 |
-| Sign/verify (external DST) | `/agent/sign` `/agent/verify` | `x0x agent sign/verify` | GA · #446 (session) |
-| Device enrollment + SyncV1 | `/sync/devices*` | `x0x sync enroll/devices/revoke` | GA (Tier-1) · sessions #447 |
+| Sign/verify (external DST) | `/agent/sign` `/agent/verify` | `x0x agent sign/verify` | GA · #446 |
+| Device enrollment + SyncV1 | `/sync/devices*` | `x0x sync enroll/devices/revoke` | GA (Tier-1) · #447 |
 | Placement ledger | `/owner/placement` | `x0x owner placement` | GA (read) |
 | Roaming move ceremony | `/agent/move*` `/agent/moves` | `x0x move ...` | **gated off (501)** |
 | Relay (header v2, digest-bound) | `--relay` + `/diagnostics/relay` | — | GA |
-| Voice 1:1 (lifecycle REST; media lib) | `/calls*` | `x0x call ...` (media: `voice` feature, `--example voice_call`) | GA · 2nd concurrent call refused (typed `SessionConflict` via `start_lane`; `IoError`-wrapped via trait `start()`) |
+| Voice 1:1 (lifecycle REST; media lib) | `/calls*` | `x0x call ...` (`voice` feat) | GA · 2nd concurrent call -> `SessionConflict` |
 | Diagnostics (11 areas) | `/diagnostics/*` | `x0x diagnostics <area>` | GA |
-| Durable history | `/history*` | `x0x history scopes/list/message/search/stats/purge` | GA (local-only; Tier-2 Home backfill designed, not shipped — [Stores, files, and history](https://github.com/saorsa-labs/x0x/blob/main/docs/skill/stores.md) §4.10, §5.1) |
-| Self-update | daemon: `/upgrade(+/apply)` · CLI: check or delegate apply | `x0x upgrade --check`; `x0x upgrade --apply` or authenticated `POST /upgrade/apply` to install through the daemon | GA |
+| Durable history | `/history*` | `x0x history ...` | GA (local lookup only, never wait-loop; [Stores, files, and history](https://github.com/saorsa-labs/x0x/blob/main/docs/skill/stores.md) §4.10, §5.1) |
+| Self-update | `/upgrade(+/apply)` | `x0x upgrade --check/--apply` | GA |
 
 ---
 
