@@ -2013,13 +2013,14 @@ Optional transport tuning under `[network]` in the daemon TOML (`max_upload_mbps
 `site_max_upload_mbps`, `site_min_peers`, `site_observed_ip`, `relay_forward_mode`, `auto_migrate`,
 `standby_relay_failover`, `nat64_synthesis`, `keep_alive_policy`,
 `auto_promote_public`, `force_advertise_public`, `resume_detect_jump_secs`,
-and `interface_poll_secs`) is documented in
+`interface_poll_secs`, and `resume_sweep_cooldown_secs`) is documented in
 [docs/nat-traversal-strategy.md](nat-traversal-strategy.md) and
 [docs/skill/operations.md](skill/operations.md). `resume_detect_jump_secs`
 (default `15`, `0` disables) sets the wall-vs-monotonic clock jump threshold in
-seconds for host sleep/wake detection, and `interface_poll_secs` (default `5`,
+seconds for host sleep/wake detection, `interface_poll_secs` (default `5`,
 `0` disables) sets the poll interval in seconds for local interface, external
-IP, and sleep/wake checks.
+IP, and sleep/wake checks, and `resume_sweep_cooldown_secs` (default `60`, `0`
+disables) sets the minimum cooldown in seconds between non-sleep resume sweeps.
 
 ## Gossip messaging
 
