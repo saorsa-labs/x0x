@@ -2115,8 +2115,8 @@ async fn d20_g1_peer_connected_and_agent_online_wakes_and_rate_limit() {
     );
     let step6_delta = after_nudge[0].next_retry_at_ms - wake_t;
     assert!(
-        (240_000..=360_000).contains(&step6_delta),
-        "expected step-6 backoff ~300s, got {step6_delta}"
+        step6_delta > 0 && step6_delta <= DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS,
+        "expected first post-wake failure bounded to <={DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS}ms, got {step6_delta}"
     );
 
     clock_mono.store(wake_t + 500, Ordering::SeqCst);
@@ -2132,7 +2132,8 @@ async fn d20_g1_peer_connected_and_agent_online_wakes_and_rate_limit() {
         "second wake within 2s must not cause a second pass"
     );
 
-    clock_mono.store(wake_t + DIRECT_SEND_NUDGE_MIN_MS, Ordering::SeqCst);
+    let step7_t = wake_t + DIRECT_SEND_NUDGE_MIN_MS;
+    clock_mono.store(step7_t, Ordering::SeqCst);
     wake_tx
         .send(DirectSendWake::AgentOnline(peer))
         .await
@@ -2140,7 +2141,13 @@ async fn d20_g1_peer_connected_and_agent_online_wakes_and_rate_limit() {
     tokio::task::yield_now().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(transport.calls(), 7, "AgentOnline wakes after 2s window");
-    assert_eq!(outbox.snapshot().await[0].retry_count, 7);
+    let after_second_wake = outbox.snapshot().await;
+    assert_eq!(after_second_wake[0].retry_count, 7);
+    let step7_delta = after_second_wake[0].next_retry_at_ms - step7_t;
+    assert!(
+        (720_000..=1_080_000).contains(&step7_delta),
+        "expected step-7 backoff ~900s on second consecutive wake failure, got {step7_delta}"
+    );
 
     clock_mono.store(wake_t + 2 * DIRECT_SEND_NUDGE_MIN_MS, Ordering::SeqCst);
     wake_tx
@@ -4270,5 +4277,137 @@ async fn peer_connected_wake_falls_back_to_discovery_cache_when_bindings_cold() 
             .await,
         Vec::<AgentId>::new(),
         "zero machine_id never matches discovery fallback"
+    );
+}
+
+#[tokio::test]
+async fn throttled_early_wakes_coalesce_and_fire_after_nudge_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let stranger = agent(9);
+    outbox
+        .enqueue(
+            obligation("coalesce-1", peer, NOW + 20_000_000),
+            no_record(),
+        )
+        .await;
+
+    let transport = ScriptedTransport::with(vec![Err(timeout()), Err(timeout()), Ok(())]);
+
+    let mono = 10_000u64;
+    outbox.step(at(NOW + mono, mono), &unknown, &transport).await;
+    assert_eq!(transport.calls(), 1);
+    let scheduled_due = outbox.snapshot().await[0].next_retry_at_ms;
+    assert!(scheduled_due > mono);
+
+    // First wake fires immediately at `wake_t`, fails fast, and schedules ~5s retry.
+    let wake_t = mono + 100;
+    assert!(outbox.nudge_recipient(&peer, at(NOW + wake_t, wake_t)).await);
+    outbox
+        .step(at(NOW + wake_t, wake_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 2);
+
+    // Multiple wakes inside the 2s throttle window coalesce to one pending nudge.
+    assert!(
+        !outbox
+            .nudge_recipient(&peer, at(NOW + wake_t + 300, wake_t + 300))
+            .await
+    );
+    assert!(
+        !outbox
+            .nudge_recipient(&peer, at(NOW + wake_t + 900, wake_t + 900))
+            .await
+    );
+    // Throttled wake for an agent with no held sends stores no pending nudge.
+    assert!(
+        !outbox
+            .nudge_recipient(&stranger, at(NOW + wake_t + 900, wake_t + 900))
+            .await
+    );
+    {
+        let pending = outbox.inner.pending_nudges();
+        assert_eq!(pending.len(), 1, "only one coalesced pending nudge for peer");
+        assert_eq!(
+            pending.get(&hex::encode(peer.as_bytes())).copied(),
+            Some(wake_t + DIRECT_SEND_NUDGE_MIN_MS)
+        );
+    }
+
+    // Before the 2s window expires, step() does not fire the coalesced nudge.
+    outbox
+        .step(
+            at(
+                NOW + wake_t + DIRECT_SEND_NUDGE_MIN_MS - 1,
+                wake_t + DIRECT_SEND_NUDGE_MIN_MS - 1,
+            ),
+            &unknown,
+            &transport,
+        )
+        .await;
+    assert_eq!(transport.calls(), 2);
+
+    // Once the 2s window expires, step() flushes the coalesced nudge without any further wake.
+    let flush_t = wake_t + DIRECT_SEND_NUDGE_MIN_MS;
+    outbox
+        .step(at(NOW + flush_t, flush_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 3);
+    assert!(outbox.snapshot().await.is_empty());
+    assert!(outbox.inner.pending_nudges().is_empty());
+}
+
+#[tokio::test]
+async fn first_post_wake_failure_bounds_retry_delay_and_resumes_schedule_if_followup_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    outbox
+        .enqueue(
+            obligation("wake-cap-1", peer, NOW + 20_000_000),
+            no_record(),
+        )
+        .await;
+
+    let transport = ScriptedTransport::with((0..8).map(|_| Err(timeout())).collect());
+    let mut mono = 0u64;
+    for _ in 0..5 {
+        outbox
+            .step(at(NOW + mono, mono), &unknown, &transport)
+            .await;
+        mono = outbox.snapshot().await[0].next_retry_at_ms;
+    }
+    assert_eq!(transport.calls(), 5);
+    assert_eq!(outbox.snapshot().await[0].retry_count, 5);
+
+    // Wake arrives before the scheduled step-5 retry; first post-wake failure
+    // keeps retry_count (advancing to 6) but bounds the gap to <= 15s.
+    let wake_t = mono.saturating_sub(50_000);
+    assert!(outbox.nudge_recipient(&peer, at(NOW + wake_t, wake_t)).await);
+    outbox
+        .step(at(NOW + wake_t, wake_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 6);
+    let after_wake = outbox.snapshot().await;
+    assert_eq!(after_wake[0].retry_count, 6);
+    let capped_delta = after_wake[0].next_retry_at_ms - wake_t;
+    assert!(
+        capped_delta > 0 && capped_delta <= DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS,
+        "expected capped follow-up <= {DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS}ms, got {capped_delta}"
+    );
+
+    // When that bounded scheduled follow-up also fails, full step-7 backoff resumes.
+    let followup_t = after_wake[0].next_retry_at_ms;
+    outbox
+        .step(at(NOW + followup_t, followup_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 7);
+    let after_followup = outbox.snapshot().await;
+    assert_eq!(after_followup[0].retry_count, 7);
+    let step7_delta = after_followup[0].next_retry_at_ms - followup_t;
+    assert!(
+        (720_000..=1_080_000).contains(&step7_delta),
+        "expected step-7 backoff ~900s after scheduled follow-up fails, got {step7_delta}"
     );
 }

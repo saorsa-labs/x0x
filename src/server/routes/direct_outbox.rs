@@ -132,6 +132,14 @@ const DIRECT_SEND_PASS_BUDGET: usize = 16;
 /// recipient in this time, and never resends faster than the first retry.
 pub(in crate::server) const DIRECT_SEND_NUDGE_MIN_MS: u64 = 2_000;
 
+/// Maximum backoff delay after the first post-wake failure in a cycle.
+/// A returning peer's transport link often opens before its gossip inbox
+/// and capability adverts converge, so the first post-wake attempt can fail
+/// fast while an existing `retry_count` would otherwise wait 120–1800 s;
+/// capping one follow-up per non-woken backoff cycle bounds convergence lag
+/// without letting wake churn pin `retry_count` at step 1.
+pub(in crate::server) const DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS: u64 = 15_000;
+
 /// Unix time in ms (0 if the clock is before the epoch).
 pub(in crate::server) fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -1086,6 +1094,7 @@ type UnwrittenOutcomes = HashMap<[u8; 16], (DirectSendTerminal, [u8; 32])>;
 struct UnresponsiveState {
     gate_ms: u64,
     probe_retries: u32,
+    wake_followup_spent: bool,
 }
 
 struct DirectSendOutboxInner {
@@ -1107,6 +1116,8 @@ struct DirectSendOutboxInner {
     unwritten: std::sync::Mutex<UnwrittenOutcomes>,
     /// Recipient (64 hex) to the monotonic ms of its latest wake nudge.
     nudged: std::sync::Mutex<HashMap<String, u64>>,
+    /// Coalesced throttled wake (64 hex recipient -> earliest monotonic ms when eligible).
+    pending_nudges: std::sync::Mutex<HashMap<String, u64>>,
     unresponsive: std::sync::Mutex<HashMap<String, UnresponsiveState>>,
     offline_probe_after: std::sync::Mutex<HashMap<String, u64>>,
     woken: std::sync::Mutex<HashSet<String>>,
@@ -1134,6 +1145,12 @@ impl DirectSendOutboxInner {
 
     fn nudged(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
         self.nudged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn pending_nudges(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.pending_nudges
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1210,6 +1227,7 @@ impl DirectSendOutboxInner {
     async fn mark_recipient_responsive(&self, recipient_hex: &str, due_mono_ms: u64) {
         self.unresponsive().remove(recipient_hex);
         self.woken().remove(recipient_hex);
+        self.pending_nudges().remove(recipient_hex);
         if let Some(list) = self.entries.write().await.get_mut(recipient_hex) {
             for obligation in list.iter_mut() {
                 obligation.retry_count = 0;
@@ -1239,6 +1257,8 @@ impl DirectSendOutboxInner {
             .retain(|recipient, _| held.get(recipient).is_some_and(|list| !list.is_empty()));
         self.woken()
             .retain(|recipient| held.get(recipient).is_some_and(|list| !list.is_empty()));
+        self.pending_nudges()
+            .retain(|recipient, _| held.get(recipient).is_some_and(|list| !list.is_empty()));
     }
 
     fn clear_in_flight(&self, request_ids: &[[u8; 16]]) {
@@ -1598,6 +1618,7 @@ impl DirectSendOutbox {
                 in_flight: std::sync::Mutex::new(HashMap::new()),
                 unwritten: std::sync::Mutex::new(HashMap::new()),
                 nudged: std::sync::Mutex::new(HashMap::new()),
+                pending_nudges: std::sync::Mutex::new(HashMap::new()),
                 unresponsive: std::sync::Mutex::new(HashMap::new()),
                 offline_probe_after: std::sync::Mutex::new(HashMap::new()),
                 woken: std::sync::Mutex::new(HashSet::new()),
@@ -1763,6 +1784,7 @@ impl DirectSendOutbox {
                         UnresponsiveState {
                             gate_ms: 0,
                             probe_retries: max_retries,
+                            wake_followup_spent: false,
                         },
                     );
                 }
@@ -1785,6 +1807,7 @@ impl DirectSendOutbox {
             }
         }
         self.inner.woken().clear();
+        self.inner.pending_nudges().clear();
         *self.inner.entries.write().await = loaded.entries;
         *self.inner.terminal() = loaded.terminal;
         self.inner.unwritten().clear();
@@ -1854,24 +1877,45 @@ impl DirectSendOutbox {
     /// memory; `retry_count` is unchanged), its unresponsive head-of-line
     /// gate is lowered to `now`, and its next pass bypasses the offline gate
     /// once. Returns whether any matched. A recipient nudged less than
-    /// [`DIRECT_SEND_NUDGE_MIN_MS`] ago is not nudged again.
+    /// [`DIRECT_SEND_NUDGE_MIN_MS`] ago is deferred into `pending_nudges`
+    /// (coalesced, one entry per recipient) so the early wake is retried
+    /// once the throttle window expires rather than lost.
     pub(in crate::server) async fn nudge_recipient(
         &self,
         recipient: &AgentId,
         now: DirectSendNow,
     ) -> bool {
         let recipient_hex = hex::encode(recipient.as_bytes());
-        {
+        let throttled_until = {
             let mut nudged = self.inner.nudged();
             let nudged_recently =
                 |at: u64| at.saturating_add(DIRECT_SEND_NUDGE_MIN_MS) > now.mono_ms;
-            if nudged
+            let recent_at = nudged
                 .get(&recipient_hex)
-                .is_some_and(|&at| nudged_recently(at))
-            {
-                return false;
+                .copied()
+                .filter(|&at| nudged_recently(at));
+            if recent_at.is_none() {
+                nudged.retain(|_, at| nudged_recently(*at));
             }
-            nudged.retain(|_, at| nudged_recently(*at));
+            recent_at
+        };
+        if let Some(last_at) = throttled_until {
+            let has_held = self
+                .inner
+                .entries
+                .read()
+                .await
+                .get(&recipient_hex)
+                .is_some_and(|list| !list.is_empty());
+            if has_held {
+                let due_at = last_at.saturating_add(DIRECT_SEND_NUDGE_MIN_MS);
+                self.inner
+                    .pending_nudges()
+                    .entry(recipient_hex)
+                    .and_modify(|existing| *existing = (*existing).min(due_at))
+                    .or_insert(due_at);
+            }
+            return false;
         }
         // Keep `retry_count` on wakes: connection/presence churn while a peer
         // keeps failing would otherwise pin backoff at step 1.
@@ -1887,9 +1931,50 @@ impl DirectSendOutbox {
                 state.gate_ms = state.gate_ms.min(now.mono_ms);
             }
             self.inner.woken().insert(recipient_hex.clone());
+            self.inner.pending_nudges().remove(&recipient_hex);
             self.inner.nudged().insert(recipient_hex, now.mono_ms);
         }
         matched
+    }
+
+    async fn flush_pending_nudges(&self, now: DirectSendNow) {
+        let ready: Vec<String> = {
+            let mut pending = self.inner.pending_nudges();
+            let ready: Vec<String> = pending
+                .iter()
+                .filter(|(_, &due_ms)| due_ms <= now.mono_ms)
+                .map(|(recipient, _)| recipient.clone())
+                .collect();
+            for recipient in &ready {
+                pending.remove(recipient);
+            }
+            ready
+        };
+        if ready.is_empty() {
+            return;
+        }
+        let mut matched = Vec::new();
+        {
+            let mut entries = self.inner.entries.write().await;
+            for recipient_hex in ready {
+                if let Some(list) = entries.get_mut(&recipient_hex) {
+                    if !list.is_empty() {
+                        for obligation in list.iter_mut() {
+                            obligation.next_retry_at_ms =
+                                obligation.next_retry_at_ms.min(now.mono_ms);
+                        }
+                        matched.push(recipient_hex);
+                    }
+                }
+            }
+        }
+        for recipient_hex in matched {
+            if let Some(state) = self.inner.unresponsive().get_mut(&recipient_hex) {
+                state.gate_ms = state.gate_ms.min(now.mono_ms);
+            }
+            self.inner.woken().insert(recipient_hex.clone());
+            self.inner.nudged().insert(recipient_hex, now.mono_ms);
+        }
     }
 
     #[cfg(test)]
@@ -2037,6 +2122,7 @@ impl DirectSendOutbox {
     ) {
         let admission = self.inner.admission.lock().await;
         self.forget_unwritten_not_held().await;
+        self.flush_pending_nudges(now).await;
         let mut due = self.due(now).await;
         if due.is_empty() {
             return;
@@ -2180,7 +2266,7 @@ impl DirectSendOutbox {
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
-            let consumed_woken = consumed_woken;
+            let consumed_woken = consumed_woken.clone();
             let recorded = tokio::spawn(async move {
                 let _persist = inner.persist_lock.lock().await;
                 let wall_now_ms = now_unix_ms();
@@ -2254,6 +2340,7 @@ impl DirectSendOutbox {
         }
         let sent_ids: Vec<[u8; 16]> = to_send.iter().map(|(_, id, _)| *id).collect();
         let sent_id_set: HashSet<[u8; 16]> = sent_ids.iter().copied().collect();
+        let woken_recipients_in_pass = consumed_woken;
         drop(admission);
 
         let sends = to_send
@@ -2391,7 +2478,7 @@ impl DirectSendOutbox {
                         .get(&live.recipient)
                         .map_or(0, |s| s.probe_retries);
                     let backoff_step = prev_retries.saturating_add(1).max(retry_count);
-                    let delay_ms = live
+                    let mut delay_ms = live
                         .request_id_bytes()
                         .map(|id| retry_delay_ms(&id, backoff_step))
                         .unwrap_or_else(|| {
@@ -2401,6 +2488,21 @@ impl DirectSendOutbox {
                             )
                             .saturating_mul(1000)
                         });
+                    let prev_spent = unresponsive_snapshot
+                        .get(&live.recipient)
+                        .is_some_and(|s| s.wake_followup_spent);
+                    let was_woken =
+                        probe_cap_ms.is_none() && woken_recipients_in_pass.contains(&live.recipient);
+                    let next_wake_followup_spent = if probe_cap_ms.is_some() {
+                        prev_spent
+                    } else if was_woken {
+                        if !prev_spent {
+                            delay_ms = delay_ms.min(DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS);
+                        }
+                        true
+                    } else {
+                        false
+                    };
                     let mut next_at =
                         schedule_next_retry_at_ms(now, live.deliver_until_ms, delay_ms);
                     let mut gate_ms = now.mono_ms.saturating_add(delay_ms);
@@ -2415,10 +2517,12 @@ impl DirectSendOutbox {
                         .and_modify(|state| {
                             state.gate_ms = state.gate_ms.min(gate_ms);
                             state.probe_retries = state.probe_retries.max(backoff_step);
+                            state.wake_followup_spent |= next_wake_followup_spent;
                         })
                         .or_insert(UnresponsiveState {
                             gate_ms,
                             probe_retries: backoff_step,
+                            wake_followup_spent: next_wake_followup_spent,
                         });
                     rescheduled_rows.push(RescheduleRow {
                         recipient: live.recipient.clone(),
