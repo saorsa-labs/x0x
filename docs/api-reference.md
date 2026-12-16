@@ -1391,7 +1391,7 @@ Each harness entry on `POST /owner/harnesses` (and in `GET /owner/harnesses`) ac
 
 Cross-user headless auto-wake runs only when `auto_wake`, `allow_foreign_wake`, and `foreign_wake_profile == "text_only"` are all set. Setting `text-only` while `allow_foreign_wake` is `false` prints a CLI warning because foreign wakes remain disabled.
 
-Only CLIs with verified tools-off flags can run foreign text-only wakes (`claude`); other CLIs fail closed without spawning and record `foreign_wake_unsupported` in `last_wake_error`. For `claude`, the supervisor runs the child in an empty `0700` temporary working directory with a scrubbed environment and passes `--safe-mode --setting-sources "" --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode plan` before `-p`. Untrusted message bodies are fenced in `<untrusted_message>...</untrusted_message>` with `<` and `>` escaped. Every foreign wake attempt or refusal emits one `x0x::harness::audit` tracing event with the harness label, sender id, profile, flags, and outcome, and never logs message bodies or replies.
+Only CLIs with verified tools-off flags can run foreign text-only wakes (`claude`); other CLIs fail closed without spawning and record `foreign_wake_unsupported` in `last_wake_error`. `GET /owner/harnesses` includes a read-only `foreign_wake_supported` boolean on each harness (`true` for verified tools-off CLIs such as `claude`, `false` otherwise; `POST /owner/harnesses` ignores it if echoed back), and `x0x harness list` / `x0x harness enrol` / `x0x harness foreign-wake` surface that capability and warn when `foreign_wake_profile = "text_only"` is configured on an unsupported CLI. For `claude`, the supervisor runs the child in an empty `0700` temporary working directory with a scrubbed environment and passes `--safe-mode --setting-sources "" --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode plan` before `-p`. Untrusted message bodies are fenced in `<untrusted_message>...</untrusted_message>` with `<` and `>` escaped. Every foreign wake attempt or refusal emits one `x0x::harness::audit` tracing event with the harness label, sender id, profile, flags, and outcome, and never logs message bodies or replies.
 
 ### Owner recovery of a group (ADR 0110 §4b(1))
 
@@ -1940,9 +1940,14 @@ or an illegal placement; `501` ceremony disabled.
 Optional transport tuning under `[network]` in the daemon TOML (`max_upload_mbps`,
 `site_max_upload_mbps`, `site_min_peers`, `site_observed_ip`, `relay_forward_mode`, `auto_migrate`,
 `standby_relay_failover`, `nat64_synthesis`, `keep_alive_policy`,
-`auto_promote_public`, and `force_advertise_public`) is documented in
+`auto_promote_public`, `force_advertise_public`, `resume_detect_jump_secs`,
+and `interface_poll_secs`) is documented in
 [docs/nat-traversal-strategy.md](nat-traversal-strategy.md) and
-[docs/skill/operations.md](skill/operations.md).
+[docs/skill/operations.md](skill/operations.md). `resume_detect_jump_secs`
+(default `15`, `0` disables) sets the wall-vs-monotonic clock jump threshold in
+seconds for host sleep/wake detection, and `interface_poll_secs` (default `5`,
+`0` disables) sets the poll interval in seconds for local interface, external
+IP, and sleep/wake checks.
 
 ## Gossip messaging
 
@@ -2447,7 +2452,7 @@ Rules:
 - A receipt answer for a queued or finished send includes `payload_digest` (hex BLAKE3 of the bytes the status is about). Compare it with the bytes you sent: the same `logical_id` can have been used for other bytes.
 - Payloads are stored unsealed in `direct_send_outbox.db` (SQLite WAL, `synchronous=FULL`, `fullfsync=ON`, `checkpoint_fullfsync=ON`), with owner-only permissions (0600).
 - Caps: 64 sends or 4 MiB per recipient, 1,024 sends or 32 MiB per daemon. A full outbox answers 429 `outbox_full`. The daemon also remembers at most 4,096 attempted `logical_id`s for 24 hours (see the attempt record below). When held sends and attempt records together reach that number, a new queued send answers 429 `outbox_full`, so an attempt record is never dropped before its 24 hours.
-- Read the outcome with [`GET /direct/receipts/:logical_id`](#durable-send-receipts-1109). `queued` is read from the outbox and survives a restart. `delivered`, `expired`, `failed` (with `error`) and `cancelled`, each with its `payload_digest`, are stored in `direct_send_outbox.db` alongside the outbox, kept 24 hours, at most 4,096, oldest dropped first, and loaded at start, so a receipt answers the same after a restart. On first startup after upgrading, any legacy `direct_send_outbox.json` and `direct_send_outcomes.json` sidecars are migrated once into `direct_send_outbox.db` and renamed to `.migrated-<ms>`.
+- Read the outcome with [`GET /direct/receipts/:logical_id`](#durable-send-receipts-1109). `queued` is read from the outbox and survives a restart. `delivered`, `expired`, `failed` (with `error`) and `cancelled`, each with its `payload_digest`, are stored in `direct_send_outbox.db` alongside the outbox, kept 24 hours, at most 4,096, oldest dropped first, and loaded at start, so a receipt answers the same after a restart. On first startup after upgrading, any legacy `direct_send_outbox.json` and `direct_send_outcomes.json` sidecars are migrated once into `direct_send_outbox.db` and renamed to `.migrated-<ms>`. When an obligation expires and is durably committed as `expired`, the daemon emits a push `direct_send.expired` event on `GET /events` and `/ws` (carrying identifiers, retry count, last error, and expiry timestamp, with no payload bytes).
 - Before each attempt the daemon writes the digest of the bytes it is about to send under that `logical_id`. At the end of each pass it also writes the recipient machine each attempt was sent to (at most 4 machines per `logical_id`). A late durable ACK after a restart (when the send's own record is gone) settles a held send as `delivered` without another send only when all of these are true:
   - It comes from the send's recipient agent.
   - It comes from a machine written for that `logical_id`. An ACK from the same agent on another machine changes nothing.
@@ -4965,6 +4970,8 @@ Server → client (complete outbound frame set):
 | `pong` | — | Reply to `ping`; also the 30 s keepalive |
 | `error` | `message` | Malformed command, invalid base64, publish/send failure |
 | `system.health_verdict` / `system.upgrade_state` | `data` (same object as on `GET /events`) | (#1351) The M1 health verdict or its upgrade input changed; every `/ws` and `/ws/direct` session. See the SSE table |
+| `system.network_resume` | `data` (same object as on `GET /events`) | Host sleep/wake, local interface change, or confirmed external IP change triggered resume recovery; every `/ws` and `/ws/direct` session (`x0x_client::daemon::SystemNetworkResumeEvent` decodes `data`) |
+| `direct_send.expired` | `data` (same object as on `GET /events`) | (#2359) A queued durable direct send expired past `deliver_until_ms` and was committed to the outbox store; every `/ws` and `/ws/direct` session (`x0x_client::daemon::DirectSendExpiredEvent` decodes `data`) |
 
 **Live `message` delivery is best-effort.** After a subscriber restart,
 subscribe-time anti-entropy can re-serve messages from the sender's roughly
@@ -5112,6 +5119,8 @@ structured push.
 | `GET /events` | `task:changed` | (#1094) `{"type":"task:changed","data":{"list_id":"<topic>","origins":["local"\|"remote"]}}` — a task list this daemon has open changed: a local add, claim, complete, reorder or board migration, or a merged peer delta. Merged per 200 ms window like `kv:changed`; no task content: read the list through `/task-lists/:id/*`. `{"list_id":null,"lagged":true}` means notices were lost |
 | `GET /events` | `system.health_verdict` | (#1351) `{"type":"system.health_verdict","data":{"verdict":"ok"\|"degraded"\|"error","previous":"<verdict>","reasons":["..."],"at_unix":<secs>}}` — the M1 `/health` verdict changed. Checked every 5 s by the health refresher; the first check after start is the baseline and emits nothing, so read `GET /health` for the current value. `reasons` use the redacted wording (no measured values) |
 | `GET /events` | `system.upgrade_state` | (#1351) `{"type":"system.upgrade_state","data":{"state":"ok"\|"degraded"\|"error","previous_state":"<state>","update_available":<bool\|null>,"latest_version":"<v>"\|null,"handoff_pending":<bool>,"failed_artifact":<bool>,"at_unix":<secs>}}` — the M1 upgrade input of `/health` changed (its state, `update_available`, `latest_version`, `handoff_pending` or `failed_artifact`; the check age alone is not a change). Same cadence and baseline rule as `system.health_verdict` |
+| `GET /events` | `system.network_resume` | `{"type":"system.network_resume","data":{"reason":"sleep_wake"\|"interface_change"\|"external_addr_change","jump_secs"?:<secs>,"at_unix":<secs>}}` — emitted when the sleep/wake and interface/NAT watcher triggers recovery (`jump_secs` is present only for `"sleep_wake"`). `x0x-client` exports `SystemNetworkResumeEvent` to decode `data` from push streams (`DaemonClient` does not subscribe to SSE/WS streams directly) |
+| `GET /events` | `direct_send.expired` | (#2359) `{"type":"direct_send.expired","data":{"logical_id":"<id>","request_id":"<32-hex>","agent_id":"<64-hex>","retry_count":<n>,"last_error":<string\|null>,"expired_at_ms":<ms>}}` — emitted after a queued durable direct send passes `deliver_until_ms` and the `expired` outcome is durably committed (no payload bytes). `x0x-client` exports `DirectSendExpiredEvent` to decode `data` from push streams |
 | `GET /presence/events` | `presence` | `{"event":"online","agent_id","reachable"}` / `{"event":"offline","agent_id"}` |
 | `GET /direct/events` | `direct_message` | flat DM row (`sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?`); omits protocol frames by default (`?include_protocol=true` opts in); `?backfill=N` attempts to replay `history_direct_message` rows then emits `live` `{}` even when history is unavailable or its query fails; 15 s keepalive is a `ping` comment |
 | `GET /peers/events` | `peer-lifecycle` | `{"peer_id","event","at_ms"}` — `event` is the Debug text of the transition (`Established`, `Replaced`, `Closing`, `Closed`, `ReaderExited`); treat as open string |

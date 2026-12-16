@@ -4288,3 +4288,82 @@ async fn direct_outbox_system_resume_bypasses_offline_probe_and_delivers() {
     let _ = worker.await;
     let _ = rid;
 }
+
+#[tokio::test]
+async fn direct_outbox_nudge_all_on_resume_paces_large_outbox_by_pass_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+
+    let total_recipients = DIRECT_SEND_PASS_BUDGET * 2 + 8;
+    assert_eq!(total_recipients, 40);
+
+    for idx in 0..total_recipients {
+        let mut id = [0u8; 32];
+        id[0] = 0x50;
+        id[31] = idx as u8;
+        let peer = AgentId(id);
+        let lid = format!("large-outbox-{idx}");
+        assert_eq!(
+            outbox
+                .enqueue(obligation(&lid, peer, NOW + 7_200_000), no_record())
+                .await,
+            EnqueueOutcome::Queued
+        );
+    }
+
+    let transport = ScriptedTransport::default();
+    transport.offline.store(true, Ordering::SeqCst);
+    {
+        let mut results = transport.results.lock().expect("results lock");
+        for _ in 0..total_recipients {
+            results.push_back(Err(timeout()));
+        }
+    }
+
+    // Drain initial due sends in pass-budget chunks (16 + 16 + 8 = 40) so every
+    // recipient fails once and becomes offline-gated (`offline_probe_after`).
+    outbox.step(at(NOW, 0), &unknown, &transport).await;
+    assert_eq!(transport.calls(), DIRECT_SEND_PASS_BUDGET);
+    outbox.step(at(NOW, 0), &unknown, &transport).await;
+    assert_eq!(transport.calls(), DIRECT_SEND_PASS_BUDGET * 2);
+    outbox.step(at(NOW, 0), &unknown, &transport).await;
+    assert_eq!(transport.calls(), total_recipients);
+
+    // Regular step 1s later is offline-gated across all 40 recipients.
+    outbox
+        .step(at(NOW + 1_000, 1_000), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), total_recipients);
+
+    // Resume clears offline gates and nudges all 40 recipients past DIRECT_SEND_NUDGE_MIN_MS.
+    // Remaining `transport` calls return Ok(()), paced at DIRECT_SEND_PASS_BUDGET per pass.
+    assert!(outbox.nudge_all_on_resume(at(NOW + 5_000, 5_000)).await);
+
+    outbox
+        .step(at(NOW + 5_000, 5_000), &unknown, &transport)
+        .await;
+    assert_eq!(
+        transport.calls(),
+        total_recipients + DIRECT_SEND_PASS_BUDGET,
+        "first resume pass must send at most DIRECT_SEND_PASS_BUDGET (16)"
+    );
+
+    outbox
+        .step(at(NOW + 5_000, 5_000), &unknown, &transport)
+        .await;
+    assert_eq!(
+        transport.calls(),
+        total_recipients + DIRECT_SEND_PASS_BUDGET * 2,
+        "second resume pass must send next DIRECT_SEND_PASS_BUDGET (16)"
+    );
+
+    outbox
+        .step(at(NOW + 5_000, 5_000), &unknown, &transport)
+        .await;
+    assert_eq!(
+        transport.calls(),
+        total_recipients * 2,
+        "third resume pass must finish the remaining 8 held sends"
+    );
+    assert!(outbox.snapshot().await.is_empty());
+}

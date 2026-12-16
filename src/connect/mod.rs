@@ -43,5 +43,6 @@ pub use reconnector::{
 };
 pub use resume::{
     NetworkResumeConfig, NetworkResumeDetector, NetworkResumeEvent, NetworkResumeReason,
-    NetworkResumeReport, NetworkResumeTrigger, ResumeClock, ResumeClockReading, SystemResumeClock,
+    NetworkResumeReport, NetworkResumeTrigger, ResumeClock, ResumeClockReading, ResumePeerVerdict,
+    ResumeProbeOutcome, ResumeReannounceGate, SystemResumeClock,
 };
