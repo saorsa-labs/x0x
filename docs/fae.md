@@ -18,7 +18,7 @@ Aliases `x0x-fae` and `personal-helper` are also accepted. Installation is fail-
 3. Extracts the verified archive safely (rejecting path traversal, symlinks, hardlinks, and special files).
 4. Verifies the detached ML-DSA-65 signature on `weights.manifest.json`, validates its schema/semver/paths/non-empty `files`/SHA-256 hex format, verifies `artifact_sha256` binds the manifest to the signed archive (for external manifests), enforces an anti-rollback semver floor against `plugins.lock`, pins `model` to `manifest.model_id`, and validates any `--adapter` relative path against the manifest.
 5. Streams SHA-256 + exact byte size verification for every weight file (rejecting missing files, bit-flips, and symlink escapes); when `--weights-dir` is supplied, stages verified weights into `~/.x0x/plugins/fae` and re-verifies in place.
-6. Atomically moves the verified bundle into `~/.x0x/plugins/fae`, creates an isolated `uv` Python environment under `~/.x0x/plugins/fae/.venv` (unless `--skip-venv`), writes `~/.x0x/plugins/fae.toml`, and records `verified_signature`, `plugin_version`, `manifest_sha256`, and `artifact_sha256` in `~/.x0x/plugins/plugins.lock`.
+6. Atomically moves the verified bundle into `~/.x0x/plugins/fae`, creates an isolated `uv` Python environment under `~/.x0x/plugins/fae/.venv` (unless `--skip-venv`), writes `~/.x0x/plugins/fae.toml` (preserving existing user settings on reinstall, including a verified `adapter_path` when `--adapter` is omitted; remove `adapter_path` from `fae.toml` to clear it), and records `verified_signature`, `plugin_version`, `manifest_sha256`, and `artifact_sha256` in `~/.x0x/plugins/plugins.lock`.
 
 Local or custom signed bundles can be installed with:
 

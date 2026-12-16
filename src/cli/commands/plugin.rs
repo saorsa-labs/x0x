@@ -770,6 +770,74 @@ fn resolve_verified_adapter_path(
     Ok(install_dir.join(trimmed))
 }
 
+fn resolve_existing_adapter_path(
+    existing: &Path,
+    manifest: &PluginWeightManifest,
+    install_dir: &Path,
+    cfg_path: &Path,
+) -> Result<PathBuf> {
+    let rel_posix = match existing.strip_prefix(install_dir) {
+        Ok(rel) => {
+            let mut parts = Vec::new();
+            for comp in rel.components() {
+                match comp {
+                    Component::Normal(seg) => {
+                        let s = seg.to_str().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "existing adapter_path `{}` in {} is not valid UTF-8",
+                                existing.display(),
+                                cfg_path.display()
+                            )
+                        })?;
+                        parts.push(s);
+                    }
+                    _ => {
+                        anyhow::bail!(
+                            "existing adapter_path `{}` in {} contains non-normal path components; pass --adapter <relative-path> or remove adapter_path from {}",
+                            existing.display(),
+                            cfg_path.display(),
+                            cfg_path.display()
+                        );
+                    }
+                }
+            }
+            parts.join("/")
+        }
+        Err(_) => {
+            if existing.is_absolute() {
+                anyhow::bail!(
+                    "existing adapter_path `{}` in {} is outside {}; pass --adapter <relative-path> or remove adapter_path from {}",
+                    existing.display(),
+                    cfg_path.display(),
+                    install_dir.display(),
+                    cfg_path.display()
+                );
+            }
+            existing
+                .to_str()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "existing adapter_path `{}` in {} is not valid UTF-8",
+                        existing.display(),
+                        cfg_path.display()
+                    )
+                })?
+                .to_string()
+        }
+    };
+
+    resolve_verified_adapter_path(Path::new(&rel_posix), manifest, install_dir).with_context(
+        || {
+            format!(
+                "existing adapter_path `{}` in {} is not covered by the signed weights.manifest.json; pass --adapter <relative-path> or remove adapter_path from {}",
+                existing.display(),
+                cfg_path.display(),
+                cfg_path.display()
+            )
+        },
+    )
+}
+
 /// Stream-copy verified weight files from `weights_root` into `extract_dir` so the
 /// installed bundle contains the exact verified files (never referencing mutable external paths).
 fn stage_verified_weights_into_install_tree(
@@ -1026,16 +1094,6 @@ pub async fn install_with_key(
         }
     }
 
-    // Validate `--adapter` is a relative path covered by the signed manifest under `install_dir`.
-    let verified_adapter_path = match opts.adapter {
-        Some(adapter) => Some(resolve_verified_adapter_path(
-            adapter,
-            &manifest,
-            &install_dir,
-        )?),
-        None => None,
-    };
-
     let cfg_path = fae_config_path(x0x_home);
     let prior_cfg_bytes = match fs::read(&cfg_path) {
         Ok(bytes) => Some(bytes),
@@ -1054,6 +1112,24 @@ pub async fn install_with_key(
         }
         None => FaePluginConfig::default(),
     };
+
+    let verified_adapter_path = match opts.adapter {
+        Some(adapter) => Some(resolve_verified_adapter_path(
+            adapter,
+            &manifest,
+            &install_dir,
+        )?),
+        None => match cfg.adapter_path.as_deref() {
+            Some(existing_adapter) => Some(resolve_existing_adapter_path(
+                existing_adapter,
+                &manifest,
+                &install_dir,
+                &cfg_path,
+            )?),
+            None => None,
+        },
+    };
+
     cfg.enabled = true;
     cfg.model = manifest.model_id.clone();
     cfg.model_revision = manifest.model_revision.clone();

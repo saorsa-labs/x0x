@@ -72,12 +72,16 @@ impl SignedBundleFixture {
     }
 
     fn create_with_version(sk: &[u8], version: &str) -> Self {
+        Self::create_with_version_and_weight(sk, version, "weights/adapter_model.safetensors")
+    }
+
+    fn create_with_version_and_weight(sk: &[u8], version: &str, weight_rel_path: &str) -> Self {
         let dir = tempfile::tempdir().expect("fixture dir");
         let weight_bytes = b"fae-lora-weights-binary-payload-v1".to_vec();
         let archive_bytes = build_tar_gz(&[
             ("README.md", b"# x0x-Fae signed release\n"),
             ("pyproject.toml", b"[project]\nname = \"x0x-fae\"\n"),
-            ("weights/adapter_model.safetensors", &weight_bytes),
+            (weight_rel_path, &weight_bytes),
         ]);
         let archive_sig = sign_with_context(sk, &archive_bytes).expect("sign archive");
 
@@ -89,7 +93,7 @@ impl SignedBundleFixture {
             model_revision: Some("a".repeat(40)),
             artifact_sha256: Some(sha256_hex_bytes(&archive_bytes)),
             files: vec![WeightFileEntry {
-                path: "weights/adapter_model.safetensors".to_string(),
+                path: weight_rel_path.to_string(),
                 sha256: sha256_hex_bytes(&weight_bytes),
                 size_bytes: weight_bytes.len() as u64,
             }],
@@ -882,7 +886,7 @@ async fn reinstall_preserves_custom_fae_toml_fields() {
 }
 
 #[tokio::test]
-async fn corrupt_plugins_lock_leaves_previous_install_and_fae_toml_intact() {
+async fn corrupt_plugins_lock_rejected_before_swap_leaves_previous_install_intact() {
     let (pk, sk) = generate_keypair();
     let v020 = SignedBundleFixture::create_with_version(&sk, "0.2.0");
     let v030 = SignedBundleFixture::create_with_version(&sk, "0.3.0");
@@ -976,4 +980,170 @@ async fn post_swap_lock_write_failure_restores_previous_install_and_fae_toml() {
         fs::read(plugins_lock_path(home.path())).expect("plugins.lock intact"),
         lock_before
     );
+}
+
+#[tokio::test]
+async fn post_swap_lock_write_failure_on_fresh_install_removes_install_dir_and_fae_toml() {
+    let (pk, sk) = generate_keypair();
+    let v020 = SignedBundleFixture::create_with_version(&sk, "0.2.0");
+    let home = tempfile::tempdir().expect("home");
+
+    fs::create_dir_all(plugins_dir(home.path())).expect("create plugins dir");
+    let blocking_lock_tmp =
+        plugins_dir(home.path()).join(format!(".plugins.lock.{}.tmp", std::process::id()));
+    fs::create_dir_all(&blocking_lock_tmp).expect("create blocking lock tmp dir");
+
+    let err = install_with_key(
+        home.path(),
+        &make_opts(&v020.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert!(!fae_dir(home.path()).exists());
+    assert!(!fae_config_path(home.path()).exists());
+    assert!(!plugins_lock_path(home.path()).exists());
+}
+
+#[tokio::test]
+async fn reinstall_without_adapter_preserves_verified_adapter_and_rejects_unverified_or_missing() {
+    let (pk, sk) = generate_keypair();
+    let v020 = SignedBundleFixture::create_with_version(&sk, "0.2.0");
+    let v030 = SignedBundleFixture::create_with_version(&sk, "0.3.0");
+    let v040 = SignedBundleFixture::create_with_version_and_weight(
+        &sk,
+        "0.4.0",
+        "weights/v040_adapter.safetensors",
+    );
+    let home = tempfile::tempdir().expect("home");
+    let cfg_path = fae_config_path(home.path());
+    let expected_v020_adapter = fae_dir(home.path()).join("weights/adapter_model.safetensors");
+
+    let mut initial_opts = make_opts(&v020.archive_path, None, None, None, None);
+    initial_opts.adapter = Some(Path::new("weights/adapter_model.safetensors"));
+    install_with_key(home.path(), &initial_opts, OutputFormat::Text, &pk)
+        .await
+        .expect("initial adapter install succeeds");
+
+    let cfg_v020: FaePluginConfig =
+        toml::from_str(&fs::read_to_string(&cfg_path).expect("read v020 fae.toml"))
+            .expect("parse v020 fae.toml");
+    assert_eq!(cfg_v020.adapter_path.as_ref(), Some(&expected_v020_adapter));
+    let lock_v020 = read_plugins_lock(&plugins_lock_path(home.path())).expect("read v020 lock");
+    assert_eq!(
+        lock_v020.plugins["fae"].adapter_path.as_ref(),
+        Some(&expected_v020_adapter)
+    );
+
+    install_with_key(
+        home.path(),
+        &make_opts(&v030.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .expect("reinstall without --adapter preserves existing verified adapter");
+
+    let cfg_v030: FaePluginConfig =
+        toml::from_str(&fs::read_to_string(&cfg_path).expect("read v030 fae.toml"))
+            .expect("parse v030 fae.toml");
+    assert_eq!(cfg_v030.adapter_path.as_ref(), Some(&expected_v020_adapter));
+    let lock_v030 = read_plugins_lock(&plugins_lock_path(home.path())).expect("read v030 lock");
+    assert_eq!(
+        lock_v030.plugins["fae"].plugin_version.as_deref(),
+        Some("0.3.0")
+    );
+    assert_eq!(
+        lock_v030.plugins["fae"].adapter_path.as_ref(),
+        Some(&expected_v020_adapter)
+    );
+
+    let err = install_with_key(
+        home.path(),
+        &make_opts(&v040.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("not covered"),
+        "unexpected error: {err}"
+    );
+    let lock_after_reject =
+        read_plugins_lock(&plugins_lock_path(home.path())).expect("read lock after reject");
+    assert_eq!(
+        lock_after_reject.plugins["fae"].plugin_version.as_deref(),
+        Some("0.3.0")
+    );
+    let cfg_after_reject: FaePluginConfig =
+        toml::from_str(&fs::read_to_string(&cfg_path).expect("read fae.toml after reject"))
+            .expect("parse fae.toml after reject");
+    assert_eq!(
+        cfg_after_reject.adapter_path.as_ref(),
+        Some(&expected_v020_adapter)
+    );
+
+    let mut v040_opts = make_opts(&v040.archive_path, None, None, None, None);
+    v040_opts.adapter = Some(Path::new("weights/v040_adapter.safetensors"));
+    install_with_key(home.path(), &v040_opts, OutputFormat::Text, &pk)
+        .await
+        .expect("explicit --adapter switches to v040 adapter");
+
+    let expected_v040_adapter = fae_dir(home.path()).join("weights/v040_adapter.safetensors");
+    let cfg_v040: FaePluginConfig =
+        toml::from_str(&fs::read_to_string(&cfg_path).expect("read v040 fae.toml"))
+            .expect("parse v040 fae.toml");
+    assert_eq!(cfg_v040.adapter_path.as_ref(), Some(&expected_v040_adapter));
+    let lock_v040 = read_plugins_lock(&plugins_lock_path(home.path())).expect("read v040 lock");
+    assert_eq!(
+        lock_v040.plugins["fae"].adapter_path.as_ref(),
+        Some(&expected_v040_adapter)
+    );
+
+    let mut outside_cfg = cfg_v040.clone();
+    outside_cfg.adapter_path = Some(PathBuf::from("/tmp/outside-adapter.safetensors"));
+    fs::write(&cfg_path, render_fae_toml(&outside_cfg, home.path()))
+        .expect("write outside adapter fae.toml");
+    let err = install_with_key(
+        home.path(),
+        &make_opts(&v040.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("outside"),
+        "unexpected error: {err}"
+    );
+    let lock_after_outside =
+        read_plugins_lock(&plugins_lock_path(home.path())).expect("read lock after outside");
+    assert_eq!(
+        lock_after_outside.plugins["fae"].adapter_path.as_ref(),
+        Some(&expected_v040_adapter)
+    );
+
+    let mut cleared_cfg = cfg_v040;
+    cleared_cfg.adapter_path = None;
+    fs::write(&cfg_path, render_fae_toml(&cleared_cfg, home.path()))
+        .expect("write cleared adapter fae.toml");
+    install_with_key(
+        home.path(),
+        &make_opts(&v040.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .expect("reinstall succeeds after clearing adapter_path from fae.toml");
+
+    let cfg_cleared: FaePluginConfig =
+        toml::from_str(&fs::read_to_string(&cfg_path).expect("read cleared fae.toml"))
+            .expect("parse cleared fae.toml");
+    assert_eq!(cfg_cleared.adapter_path, None);
+    let lock_cleared =
+        read_plugins_lock(&plugins_lock_path(home.path())).expect("read cleared lock");
+    assert_eq!(lock_cleared.plugins["fae"].adapter_path, None);
 }

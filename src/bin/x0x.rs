@@ -776,7 +776,7 @@ enum PluginSub {
         /// Base model override.
         #[arg(long)]
         model: Option<String>,
-        /// Fine-tuned LoRA adapter path override.
+        /// Fine-tuned LoRA adapter path relative to the plugin dir (preserved on reinstall when omitted).
         #[arg(long)]
         adapter: Option<PathBuf>,
     },
