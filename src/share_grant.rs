@@ -1415,6 +1415,7 @@ pub struct GrantAccess {
 pub(crate) struct GrantAccessEval {
     pub access: GrantAccess,
     pub connect_grant_ids: BTreeSet<[u8; 32]>,
+    pub dm_grant_ids: BTreeSet<[u8; 32]>,
 }
 
 impl std::ops::Deref for GrantAccessEval {
@@ -1479,9 +1480,13 @@ impl GrantAccessEval {
         let conferred_connect = caps
             .iter()
             .any(|cap| matches!(cap, ShareCap::Connect { .. }));
+        let conferred_dm = caps.contains(&ShareCap::Dm);
         self.access.absorb(caps);
         if conferred_connect {
             self.connect_grant_ids.insert(grant_id);
+        }
+        if conferred_dm {
+            self.dm_grant_ids.insert(grant_id);
         }
     }
 }

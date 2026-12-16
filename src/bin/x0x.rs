@@ -860,6 +860,9 @@ enum HarnessSub {
         /// Sender harness label.
         #[arg(long = "as", value_name = "LABEL")]
         from: String,
+        /// Mark as an automated wake reply (`<label> [auto]: ` prefix loop guard).
+        #[arg(long)]
+        auto: bool,
         /// Destination `<label>`, `<label>@<machine>`, or 64-hex daemon agent id.
         daemon_agent_id: String,
         /// Message text when using `<label>` / `<label>@<machine>`, or 64-hex target rider sub_agent_id.
@@ -1056,7 +1059,7 @@ enum GrantSub {
         #[arg(long = "deliver-to", value_name = "AGENT_ID")]
         deliver_to: Vec<String>,
         /// Local harness label to include in the grant so the grantee's @mentions
-        /// can wake it (resolved via `GET /owner/harnesses`); repeatable.
+        /// and DMs can wake it (resolved via `GET /owner/harnesses`); repeatable.
         #[arg(long = "harness", value_name = "LABEL")]
         harness: Vec<String>,
         /// Announce user identity with explicit consent on this daemon before
@@ -3363,6 +3366,7 @@ async fn run(
             }
             HarnessSub::Dm {
                 from,
+                auto,
                 daemon_agent_id,
                 target_sub_agent_id,
                 message,
@@ -3371,6 +3375,7 @@ async fn run(
                     name,
                     api,
                     from,
+                    *auto,
                     daemon_agent_id,
                     target_sub_agent_id,
                     message,
@@ -5881,6 +5886,57 @@ mod tests {
             parse_enrol_wake_budgets(&[format!("{sender1}:10/{}", ceiling + 1)], None, None)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn harness_dm_auto_flag_parses() -> anyhow::Result<()> {
+        let daemon = "11".repeat(32);
+        let sub = "22".repeat(32);
+        let cli = Cli::try_parse_from([
+            "x0x", "harness", "dm", "--as", "claude", "--auto", "--", &daemon, &sub, "hello",
+        ])?;
+        match cli.command {
+            Commands::Harness {
+                sub:
+                    HarnessSub::Dm {
+                        from,
+                        auto,
+                        daemon_agent_id,
+                        target_sub_agent_id,
+                        message,
+                    },
+            } => {
+                assert_eq!(from, "claude");
+                assert!(auto);
+                assert_eq!(daemon_agent_id, daemon);
+                assert_eq!(target_sub_agent_id, sub);
+                assert_eq!(message, vec!["hello"]);
+            }
+            _ => anyhow::bail!("expected HarnessSub::Dm"),
+        }
+
+        let cli_no_auto =
+            Cli::try_parse_from(["x0x", "harness", "dm", "--as", "claude", "peer", "hi"])?;
+        match cli_no_auto.command {
+            Commands::Harness {
+                sub:
+                    HarnessSub::Dm {
+                        from,
+                        auto,
+                        daemon_agent_id,
+                        target_sub_agent_id,
+                        message,
+                    },
+            } => {
+                assert_eq!(from, "claude");
+                assert!(!auto);
+                assert_eq!(daemon_agent_id, "peer");
+                assert_eq!(target_sub_agent_id, "hi");
+                assert!(message.is_empty());
+            }
+            _ => anyhow::bail!("expected HarnessSub::Dm without --auto"),
+        }
         Ok(())
     }
 

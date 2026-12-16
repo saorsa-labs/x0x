@@ -2283,34 +2283,35 @@ mod tests {
         let (report, _) = rig.run_yes().await;
         assert_eq!(report.agents.len(), 4);
 
-        let world = rig.world.lock().unwrap();
-        assert_eq!(world.harnesses.len(), 4);
-        for (agent_report, entry) in report.agents.iter().zip(world.harnesses.iter()) {
-            let expected = crate::harness_workdir::harness_workdir_path(
-                &rig.host.data_dir,
-                agent_report.label,
-                agent_report.label,
-            );
-            let expected_str = expected.display().to_string();
-            assert_eq!(agent_report.workdir, expected_str);
-            assert_eq!(entry["cwd"].as_str(), Some(expected_str.as_str()));
-            assert!(expected.is_dir());
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&expected).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o700);
-            }
-            match agent_report.label {
-                "grok" => assert!(expected.join(".grok/config.toml").is_file()),
-                "claude" => assert!(expected.join(".claude/settings.json").is_file()),
-                "gemini" | "antigravity" => {
-                    assert_eq!(std::fs::read_dir(&expected).unwrap().count(), 0)
+        {
+            let world = rig.world.lock().unwrap();
+            assert_eq!(world.harnesses.len(), 4);
+            for (agent_report, entry) in report.agents.iter().zip(world.harnesses.iter()) {
+                let expected = crate::harness_workdir::harness_workdir_path(
+                    &rig.host.data_dir,
+                    agent_report.label,
+                    agent_report.label,
+                );
+                let expected_str = expected.display().to_string();
+                assert_eq!(agent_report.workdir, expected_str);
+                assert_eq!(entry["cwd"].as_str(), Some(expected_str.as_str()));
+                assert!(expected.is_dir());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&expected).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o700);
                 }
-                other => panic!("unexpected agent {other}"),
+                match agent_report.label {
+                    "grok" => assert!(expected.join(".grok/config.toml").is_file()),
+                    "claude" => assert!(expected.join(".claude/settings.json").is_file()),
+                    "gemini" | "antigravity" => {
+                        assert_eq!(std::fs::read_dir(&expected).unwrap().count(), 0)
+                    }
+                    other => panic!("unexpected agent {other}"),
+                }
             }
         }
-        drop(world);
 
         let custom_cwd = rig.dir.path().join("custom-claude-cwd");
         std::fs::create_dir_all(&custom_cwd).unwrap();

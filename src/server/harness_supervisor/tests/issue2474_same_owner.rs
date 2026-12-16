@@ -319,6 +319,7 @@ async fn restart_recovery_keeps_the_same_owner_verdict_and_the_senders_daemon() 
             same_owner: true,
             sender_daemon_id: Some(rig.own_remote.clone()),
             sender_user_id: None,
+            reply_channel: ReplyChannel::Group,
             attempts: 1,
             started_unix: unix_now_secs().saturating_sub(10),
         },
@@ -358,6 +359,7 @@ fn in_flight_sender_uses_the_recorded_daemon_and_old_records_mean_this_daemon() 
             same_owner,
             sender_daemon_id: sender_daemon_id.map(str::to_string),
             sender_user_id: None,
+            reply_channel: ReplyChannel::Group,
             attempts: 1,
             started_unix: 1,
         };

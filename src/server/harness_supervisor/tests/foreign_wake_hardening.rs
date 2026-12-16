@@ -281,7 +281,8 @@ async fn untrusted_and_known_foreign_senders_do_not_wake_while_trusted_wakes() {
     assert_eq!(
         rig.authorize(&entry, &trusted, None).await,
         ForeignWakeDecision::Allow {
-            sender_user_id: Some(trusted.user_hex.clone())
+            sender_user_id: Some(trusted.user_hex.clone()),
+            auth_source: ForeignWakeAuthSource::Trusted,
         }
     );
 
@@ -468,7 +469,10 @@ async fn share_grant_dm_scopes_per_harness_and_does_not_fan_out_from_daemon_gran
     assert_eq!(
         rig.authorize(&entry, &agent_grantee, None).await,
         ForeignWakeDecision::Allow {
-            sender_user_id: Some(agent_grantee.user_hex.clone())
+            sender_user_id: Some(agent_grantee.user_hex.clone()),
+            auth_source: ForeignWakeAuthSource::Grant {
+                grant_ids: vec![hex::encode([0x14; 32])],
+            },
         }
     );
 
@@ -487,7 +491,10 @@ async fn share_grant_dm_scopes_per_harness_and_does_not_fan_out_from_daemon_gran
     assert_eq!(
         rig.authorize(&entry, &user_grantee, None).await,
         ForeignWakeDecision::Allow {
-            sender_user_id: Some(user_grantee.user_hex.clone())
+            sender_user_id: Some(user_grantee.user_hex.clone()),
+            auth_source: ForeignWakeAuthSource::Grant {
+                grant_ids: vec![hex::encode([0x15; 32])],
+            },
         }
     );
 }
@@ -1583,6 +1590,7 @@ async fn restart_recovery_drops_revoked_foreign_sender_without_wake() {
             same_owner: false,
             sender_daemon_id: Some(peer.daemon_hex.clone()),
             sender_user_id: None,
+            reply_channel: ReplyChannel::Group,
             attempts: 1,
             started_unix: unix_now_secs(),
         },
@@ -2608,7 +2616,10 @@ async fn grant_dm_with_harness_flag_wakes_only_named_harness_and_errors_on_unkno
     assert_eq!(
         rig.authorize(&claude_entry, &grantee, None).await,
         ForeignWakeDecision::Allow {
-            sender_user_id: Some(grantee.user_hex.clone())
+            sender_user_id: Some(grantee.user_hex.clone()),
+            auth_source: ForeignWakeAuthSource::Grant {
+                grant_ids: vec![hex::encode(issued[0].grant_id)],
+            },
         }
     );
     assert_eq!(
@@ -2777,7 +2788,10 @@ fn grant_dm_with_harness_flag_refuses_revoked_local_harness_with_audit_and_no_wa
         assert_eq!(
             rig.authorize(&claude_entry, &grantee, None).await,
             ForeignWakeDecision::Allow {
-                sender_user_id: Some(grantee.user_hex.clone())
+                sender_user_id: Some(grantee.user_hex.clone()),
+                auth_source: ForeignWakeAuthSource::Grant {
+                    grant_ids: vec![hex::encode(issued[0].grant_id)],
+                },
             }
         );
 

@@ -1967,11 +1967,25 @@ pub fn resolve_dm_target_with_directory(
     }
 }
 
-/// `x0x harness dm --as <label> (<target> | <daemon_agent_id> <target_sub_agent_id>) <text...>`
+fn format_dm_body(from_label: &str, message: &str, auto_reply: bool) -> String {
+    if auto_reply {
+        if from_label.is_empty() {
+            format!("[auto]: {message}")
+        } else {
+            format!("{from_label} [auto]: {message}")
+        }
+    } else {
+        message.to_string()
+    }
+}
+
+/// `x0x harness dm --as <label> [--auto] (<target> | <daemon_agent_id> <target_sub_agent_id>) <text...>`
+#[allow(clippy::too_many_arguments)]
 pub async fn dm(
     instance: Option<&str>,
     api_override: Option<&str>,
     from_label: &str,
+    auto_reply: bool,
     daemon_agent_id: &str,
     target_sub_agent_id: &str,
     message: &[String],
@@ -1993,13 +2007,14 @@ pub async fn dm(
     if let Some(warning) = &resolved.warning {
         eprintln!("{warning}");
     }
+    let body = format_dm_body(rc.label(), &resolved.message, auto_reply);
     let mut resp = rc
         .post_json(
             "/rider/dm/send",
             &serde_json::json!({
                 "daemon_agent_id": resolved.daemon_agent_id,
                 "target_sub_agent_id": resolved.target_sub_agent_id,
-                "body": resolved.message,
+                "body": body,
             }),
         )
         .await?;
@@ -3925,5 +3940,15 @@ mod tests {
 
         // Unknown label fails cleanly.
         assert!(resolve_dm_target_with_directory(&directory, "ghost", "hi", &[]).is_err());
+    }
+
+    #[test]
+    fn format_dm_body_handles_auto_reply_and_empty_label() {
+        assert_eq!(
+            format_dm_body("claude", "hello", true),
+            "claude [auto]: hello"
+        );
+        assert_eq!(format_dm_body("", "hello", true), "[auto]: hello");
+        assert_eq!(format_dm_body("claude", "hello", false), "hello");
     }
 }

@@ -351,8 +351,15 @@ async fn collect_candidate_rows_for_rider(
 const RIDER_DM_HIDE_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const RIDER_DM_HIDE_LOG_MAX_ENTRIES: usize = 256;
 
+pub(in crate::server) fn is_rider_dm_payload(payload: &[u8]) -> bool {
+    let Ok(env) = serde_json::from_slice::<RiderDmEnvelope>(payload) else {
+        return false;
+    };
+    env.version == RIDER_DM_ENVELOPE_VERSION && env.content_type == RIDER_DM_CONTENT_TYPE
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum RiderDmHideReason {
+pub(in crate::server) enum RiderDmHideReason {
     SenderOwnerUnverified,
     SenderOwnerMismatch,
     UnknownTargetSubAgent,
@@ -632,7 +639,7 @@ async fn visible_rows_for_rider(
 }
 
 /// The user that owns the daemon which sent a stored rider DM.
-enum SenderOwner {
+pub(in crate::server) enum SenderOwner {
     Verified(x0x::identity::UserId),
     /// No certificate for the sender verifies, or the row does not name it.
     Unverified,
@@ -645,7 +652,7 @@ enum SenderOwner {
 /// A row this daemon authored is a rider DM between two of its own riders,
 /// and its owner is the local user. Every other author needs a certificate
 /// in the discovery cache or the evidence store that binds exactly that agent.
-async fn sending_daemon_owner(
+pub(in crate::server) async fn sending_daemon_owner(
     state: &AppState,
     record: &x0x::history::HistoryRecord,
 ) -> SenderOwner {
@@ -803,12 +810,12 @@ pub(in crate::server) async fn verified_group_daemon_owner(
 }
 
 #[derive(Debug, Clone)]
-enum VerifiedRiderInboxDm {
+pub(in crate::server) enum VerifiedRiderInboxDm {
     Rider(RiderDmEnvelope, x0x::identity::UserId),
     Owner(x0x::dm::VerifiedOwnerRiderDm),
 }
 
-fn local_owner_identity_hex(state: &AppState) -> (String, Option<String>) {
+pub(in crate::server) fn local_owner_identity_hex(state: &AppState) -> (String, Option<String>) {
     (
         hex::encode(state.agent.agent_id().as_bytes()),
         state
@@ -819,7 +826,7 @@ fn local_owner_identity_hex(state: &AppState) -> (String, Option<String>) {
     )
 }
 
-fn parse_and_verify_inbox_dm_envelope_classified(
+pub(in crate::server) fn parse_and_verify_inbox_dm_envelope_classified(
     row: &StoredRecord,
     target_sub_agent_id: &str,
     local_daemon_hex: &str,
@@ -876,7 +883,7 @@ fn parse_and_verify_inbox_dm_envelope_classified(
     }
 }
 
-fn parse_and_verify_inbox_dm_envelope(
+pub(in crate::server) fn parse_and_verify_inbox_dm_envelope(
     row: &StoredRecord,
     target_sub_agent_id: &str,
     local_daemon_hex: &str,
@@ -900,14 +907,14 @@ fn parse_and_verify_rider_dm_envelope(
     verified_rider_dm(row, target_sub_agent_id).map(|(env, _rider_owner)| env)
 }
 
-enum RiderDmEnvelopeReject {
+pub(in crate::server) enum RiderDmEnvelopeReject {
     NotRiderDmEnvelope,
     TargetSubAgentMismatch(String),
     ScopeMismatch,
     InvalidProvenance,
 }
 
-fn verify_rider_dm_classified(
+pub(in crate::server) fn verify_rider_dm_classified(
     row: &StoredRecord,
     target_sub_agent_id: &str,
 ) -> Result<(RiderDmEnvelope, x0x::identity::UserId), RiderDmEnvelopeReject> {
@@ -956,8 +963,8 @@ fn verify_rider_dm_classified(
 ///
 /// That user is not yet bound to the sending daemon. `visible_rows_for_rider`
 /// shows the row only when it is the daemon's verified owner.
-#[cfg(test)]
-fn verified_rider_dm(
+#[allow(dead_code)]
+pub(in crate::server) fn verified_rider_dm(
     row: &StoredRecord,
     target_sub_agent_id: &str,
 ) -> Option<(RiderDmEnvelope, x0x::identity::UserId)> {
@@ -2526,16 +2533,21 @@ pub(in crate::server) async fn rider_dm_send(
         }
     };
     match send_res {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "from_sub_agent_id": sub_agent_id,
-                "daemon_agent_id": daemon_agent_id,
-                "target_sub_agent_id": target_sub_agent_id,
-            })),
-        )
-            .into_response(),
+        Ok(receipt) => {
+            if receipt.path == x0x::dm::DmPath::Loopback {
+                let _ = state.rider_wake_tx.send(());
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "from_sub_agent_id": sub_agent_id,
+                    "daemon_agent_id": daemon_agent_id,
+                    "target_sub_agent_id": target_sub_agent_id,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => api_error(
             StatusCode::BAD_GATEWAY,
             format!("rider DM delivery failed: {e}"),
