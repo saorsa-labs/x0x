@@ -357,75 +357,169 @@ jobs:
   # ============================================================
   # Publish to crates.io
   # ============================================================
+  # This single job merges before the 0.65 tag and serves both the first
+  # token-authenticated publish (CRATES_OIDC off) and subsequent OIDC
+  # trusted-publishing releases (CRATES_OIDC == 'true').
+  # OIDC trusted publishing cannot create new crates on crates.io, so any
+  # future new x0x-* crate requires setting CRATES_OIDC off with a short-lived
+  # publish-new CARGO_REGISTRY_TOKEN for its first publish.
+  # A 429 on new-crate bursts or any mid-run failure is recovered by clicking
+  # "Re-run failed jobs": crates already present at the target version are skipped.
   publish-crates:
     name: Publish to crates.io
     needs: validate-promoted-release
-    # Off for 0.63.x: the exact-pinned split crates are not published to crates.io yet. Enable on the 0.64 post-split publish checklist.
     if: vars.PUBLISH_CRATES_IO == 'true'
+    # Must match the trusted-publisher config on crates.io.
     environment: release
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event.release.tag_name }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - name: Resolve crate version
-        id: crate
+      - name: Verify tag matches all workspace crate versions
+        env:
+          TAG: ${{ github.event.release.tag_name }}
         run: |
-          version=$(grep -m1 '^version =' Cargo.toml | sed -E 's/^version *= *"([^"]+)".*/\1/')
-          if [ -z "$version" ]; then
-            echo "::error::could not parse [package].version from Cargo.toml"
+          set -euo pipefail
+          expected="${TAG#v}"
+          if [ -z "$expected" ] || [ "v$expected" != "$TAG" ]; then
+            echo "::error::unexpected release tag '$TAG' (expected vX.Y.Z)"
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "x0x crate version: $version"
+          cargo metadata --no-deps --format-version 1 | EXPECTED="$expected" python3 -c '
+          import json, os, sys
+          expected = os.environ["EXPECTED"]
+          want = ["x0x-api", "x0x-identity", "x0x-release", "x0x-client", "x0x-gui", "x0x"]
+          pkgs = {p["name"]: p["version"] for p in json.load(sys.stdin)["packages"]}
+          bad = [f"{name}={pkgs.get(name)!r}" for name in want if pkgs.get(name) != expected]
+          if bad:
+              print(f"::error::workspace crate version mismatch against {expected}: " + ", ".join(bad))
+              sys.exit(1)
+          print(f"Verified all {len(want)} publishable crates match version {expected}")
+          '
 
-      - name: Publish x0x crate
+      - name: Get short-lived crates.io token (OIDC)
+        id: auth
+        # Off for the first 0.65 publish and any future new crate (crates must exist first).
+        if: vars.CRATES_OIDC == 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+
+      - name: Publish workspace in dependency order
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CRATES_OIDC: ${{ vars.CRATES_OIDC }}
+          OIDC_TOKEN: ${{ steps.auth.outputs.token }}
+          # OIDC token when enabled; otherwise the short-lived token secret.
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
         run: |
-          set +e
-          output=$(cargo publish -p x0x --locked 2>&1)
-          status=$?
-          echo "$output"
-          if [ $status -eq 0 ]; then
-            echo "::notice::x0x ${{ steps.crate.outputs.version }} uploaded to crates.io"
-            exit 0
+          set -euo pipefail
+          if [ "${CRATES_OIDC:-}" = "true" ] && [ -z "${OIDC_TOKEN:-}" ]; then
+            echo "::error::CRATES_OIDC is enabled but OIDC auth produced an empty token (refusing silent fallback)"
+            exit 1
           fi
-          if echo "$output" | grep -qiE "already (uploaded|exists)"; then
-            echo "::notice::x0x ${{ steps.crate.outputs.version }} already on crates.io — treating as success"
-            exit 0
+          unset OIDC_TOKEN
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "::error::no crates.io token available (CRATES_OIDC is off and CARGO_REGISTRY_TOKEN is unset)"
+            exit 1
           fi
-          echo "::error::cargo publish failed (exit $status); see log above"
-          exit $status
 
-      - name: Verify version is indexed on crates.io
+          v="${TAG#v}"
+          ua="x0x-release-ci/${v} (release@saorsalabs.com)"
+          # Dependency order: client needs api+identity, gui needs api, x0x needs all five.
+          # cargo publish waits for sparse-index visibility itself; final step verifies all six.
+          for c in x0x-api x0x-identity x0x-release x0x-client x0x-gui x0x; do
+            set +e
+            code=$(curl -sS --connect-timeout 10 --max-time 30 --retry 3 \
+              -o /dev/null -w '%{http_code}' -A "$ua" \
+              "https://crates.io/api/v1/crates/$c/$v")
+            curl_status=$?
+            set -e
+            if [ "$curl_status" -ne 0 ]; then
+              echo "::error::curl failed (exit $curl_status, HTTP $code) checking crates.io for $c $v"
+              exit 1
+            fi
+            case "$code" in
+              200)
+                echo "::notice::$c $v already on crates.io, skipping"
+                continue
+                ;;
+              404)
+                ;;
+              *)
+                echo "::error::unexpected HTTP $code checking crates.io for $c $v"
+                exit 1
+                ;;
+            esac
+
+            set +e
+            output=$(cargo publish -p "$c" --locked 2>&1)
+            status=$?
+            set -e
+            echo "$output"
+            if [ "$status" -eq 0 ]; then
+              echo "::notice::$c $v uploaded to crates.io"
+            elif echo "$output" | grep -qiE "already (uploaded|exists)"; then
+              echo "::notice::$c $v already on crates.io — treating as success"
+            else
+              echo "::error::cargo publish -p $c failed (exit $status); see log above"
+              exit "$status"
+            fi
+          done
+
+      - name: Verify all crates published on crates.io
+        env:
+          TAG: ${{ github.event.release.tag_name }}
         run: |
+          set -euo pipefail
           # crates.io API rejects requests without a User-Agent (HTTP 403),
           # per https://crates.io/policies#api. v0.19.4 and v0.19.5 both
           # had this verify-step false-fail while the actual cargo publish
           # had already succeeded.
-          version="${{ steps.crate.outputs.version }}"
+          version="${TAG#v}"
           ua="x0x-release-ci/${version} (release@saorsalabs.com)"
+          remaining=(x0x-api x0x-identity x0x-release x0x-client x0x-gui x0x)
+          body_file=$(mktemp)
+          trap 'rm -f "$body_file"' EXIT
+
           for attempt in 1 2 3 4 5 6 7 8 9 10; do
-            body=$(curl -fsSL --retry 2 -A "$ua" \
-              "https://crates.io/api/v1/crates/x0x" 2>/dev/null || echo "")
-            if [ -n "$body" ]; then
-              indexed=$(echo "$body" \
-                | python3 -c 'import sys,json; print(json.load(sys.stdin).get("crate",{}).get("max_version",""))' \
-                2>/dev/null || echo "")
-            else
-              indexed=""
-            fi
-            if [ "$indexed" = "$version" ]; then
-              echo "::notice::x0x $version is the indexed max_version on crates.io"
+            next_remaining=()
+            for c in "${remaining[@]}"; do
+              set +e
+              code=$(curl -sS --connect-timeout 10 --max-time 30 --retry 2 \
+                -o "$body_file" -w '%{http_code}' -A "$ua" \
+                "https://crates.io/api/v1/crates/$c/$version")
+              curl_status=$?
+              set -e
+              ok="false"
+              if [ "$curl_status" -eq 0 ] && [ "$code" = "200" ]; then
+                ok=$(python3 -c 'import json, sys; v = json.load(sys.stdin).get("version") or {}; print("true" if v.get("num") == sys.argv[1] and v.get("yanked") is False else "false")' "$version" < "$body_file" 2>/dev/null || echo "false")
+              fi
+              if [ "$ok" = "true" ]; then
+                echo "verified $c $version (HTTP 200, yanked=false)"
+              else
+                echo "attempt $attempt: $c $version not ready (curl=$curl_status, HTTP $code)"
+                next_remaining+=("$c")
+              fi
+            done
+            if [ "${#next_remaining[@]}" -eq 0 ]; then
+              echo "::notice::all 6 crates at version $version are published and unyanked on crates.io"
               exit 0
             fi
-            echo "attempt $attempt: indexed max_version='$indexed', want='$version'; retrying in 30s"
-            sleep 30
+            remaining=("${next_remaining[@]}")
+            if [ "$attempt" -lt 10 ]; then
+              echo "attempt $attempt: waiting on ${remaining[*]}; retrying in 30s"
+              sleep 30
+            fi
           done
-          echo "::error::crates.io did not index x0x $version within ~5 min (last seen max_version='$indexed')"
+
+          echo "::error::crates.io did not verify version $version within ~5 min; missing or yanked: ${remaining[*]}"
           exit 1
