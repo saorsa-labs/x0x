@@ -150,7 +150,7 @@ def wait_token(daemon: Daemon) -> str:
     raise X0xError(f"daemon {daemon.name} wrote no api-token within {HEALTH_DEADLINE_SECS}s")
 
 
-def send_with_retry(client: X0xClient, recipient: str, payload: bytes) -> str:
+def send_with_retry(client: X0xClient, recipient: str, payload: bytes) -> SendReceipt:
     """Send a durable DM, retrying the documented transient conditions.
 
     Right after a card import the sender's view of the recipient's KEM key
@@ -164,8 +164,7 @@ def send_with_retry(client: X0xClient, recipient: str, payload: bytes) -> str:
     while True:
         attempt += 1
         try:
-            receipt = client.send_dm(recipient, payload, logical_id="python-client-demo:1")
-            return "queued" if receipt.queued else receipt.path
+            return client.send_dm(recipient, payload, logical_id="python-client-demo:1")
         except TRANSIENT_SEND_ERRORS as exc:
             if time.monotonic() >= deadline:
                 raise X0xError(f"send did not converge within {SEND_DEADLINE_SECS}s: {exc}") from exc
@@ -256,8 +255,14 @@ def main() -> int:
             first = subscription.recv(timeout=10.0)
             print(f"B subscribed: {first!r}")
 
-            path = send_with_retry(client_a, identity_b.agent_id, payload)
-            print(f"A sent the DM (durable receipt, path: {path})")
+            receipt = send_with_retry(client_a, identity_b.agent_id, payload)
+            if receipt.queued:
+                print(
+                    f"A queued the DM (not yet delivered; queued_after={receipt.queued_after}, "
+                    f"logical_id={receipt.logical_id})"
+                )
+            else:
+                print(f"A sent the DM (durable receipt, path: {receipt.path})")
 
             deadline = time.monotonic() + RECEIVE_DEADLINE_SECS
             while time.monotonic() < deadline:

@@ -74,11 +74,12 @@ fn queued_after_timeout_notice(resp: &serde_json::Value) -> Option<String> {
 /// default is durable; sending the field means an older CLI paired with a
 /// newer daemon — or the reverse — never silently swaps receipt semantics.
 ///
-/// `queue_on_ack_timeout_ms` (#2378, opt-in) turns an ACK timeout into a
-/// 202 `outcome: "queued"`. That still exits 0, so a script must read
-/// `outcome` (`queued` is not delivered); short text output prints
-/// `pending: queued` with the receipt command, and `--verbose` text output
-/// also prints the notice on stderr.
+/// `queue_on_ack_timeout_ms` (#2378) defaults to 24 h on durable user sends,
+/// turning a retryable failure into a 202 `outcome: "queued"`; pass `Some(0)`
+/// (`--no-queue`) to opt out or `Some(ms)` (`--queue-on-timeout`) to override
+/// the horizon. A 202 still exits 0, so a script must read `outcome` (`queued`
+/// is not delivered); short text output prints `pending: queued` with the
+/// receipt command, and `--verbose` text output also prints the notice on stderr.
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
     client: &DaemonClient,

@@ -138,12 +138,7 @@ async fn sync_send_to_stopped_peer_settles_delivered_late() {
         "a warm-up durable send is delivered",
         Duration::from_secs(60),
         || async {
-            let (status, body) = post(
-                &alice,
-                "/direct/send",
-                &send_body(&bob_id, b"warm-up", None),
-            )
-            .await;
+            let (status, body) = post(&alice, "/direct/send", &warm_up_send_body(&bob_id)).await;
             if status == StatusCode::OK {
                 Ok(())
             } else {
@@ -215,12 +210,7 @@ async fn lost_ack_then_sender_restart_settles_delivered_without_second_copy() {
         "a warm-up durable send is delivered",
         Duration::from_secs(60),
         || async {
-            let (status, body) = post(
-                &alice,
-                "/direct/send",
-                &send_body(&bob_id, b"warm-up", None),
-            )
-            .await;
+            let (status, body) = post(&alice, "/direct/send", &warm_up_send_body(&bob_id)).await;
             if status == StatusCode::OK {
                 Ok(())
             } else {
@@ -322,12 +312,7 @@ async fn queue_on_ack_timeout_delivers_once_after_five_minute_outage() {
         "a warm-up durable send is delivered",
         Duration::from_secs(60),
         || async {
-            let (status, body) = post(
-                &alice,
-                "/direct/send",
-                &send_body(&bob_id, b"warm-up", None),
-            )
-            .await;
+            let (status, body) = post(&alice, "/direct/send", &warm_up_send_body(&bob_id)).await;
             if status == StatusCode::OK {
                 Ok(())
             } else {
@@ -410,12 +395,7 @@ async fn default_send_queues_and_delivers_once_after_outage() {
         "a warm-up durable send is delivered",
         Duration::from_secs(60),
         || async {
-            let (status, body) = post(
-                &alice,
-                "/direct/send",
-                &send_body(&bob_id, b"warm-up", None),
-            )
-            .await;
+            let (status, body) = post(&alice, "/direct/send", &warm_up_send_body(&bob_id)).await;
             if status == StatusCode::OK {
                 Ok(())
             } else {
@@ -585,6 +565,12 @@ fn send_body(recipient: &str, payload: &[u8], logical_id: Option<&str>) -> Value
     if let Some(logical_id) = logical_id {
         body["logical_id"] = json!(logical_id);
     }
+    body
+}
+
+fn warm_up_send_body(recipient: &str) -> Value {
+    let mut body = send_body(recipient, b"warm-up", None);
+    body["queue_on_ack_timeout_ms"] = json!(0);
     body
 }
 

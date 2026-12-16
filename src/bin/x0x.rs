@@ -5507,7 +5507,7 @@ mod tests {
     // `x0x direct send` queues for 24 h by default; `--queue-on-timeout` overrides
     // the duration, and `--no-queue` opts out (conflicting with override/deadline).
     #[test]
-    fn direct_send_queue_on_timeout_is_opt_in_and_parses_a_duration() -> anyhow::Result<()> {
+    fn direct_send_queue_on_timeout_defaults_on_and_parses_duration() -> anyhow::Result<()> {
         let agent = "aa".repeat(32);
         let parse = |extra: &[&str]| {
             let mut args = vec!["x0x", "direct", "send", agent.as_str(), "hi"];

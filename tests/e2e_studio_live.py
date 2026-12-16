@@ -678,7 +678,11 @@ def direct_messages(local_token: str, studio_token: str, mac_id: str, studio_id:
         local_token,
         "POST",
         "/direct/send",
-        {"agent_id": studio_id, "payload": b64(mac_to_studio)},
+        {
+            "agent_id": studio_id,
+            "payload": b64(mac_to_studio),
+            "queue_on_ack_timeout_ms": 0,
+        },
         timeout=30,
     )
     if not studio_stream.wait_for(
@@ -697,7 +701,11 @@ def direct_messages(local_token: str, studio_token: str, mac_id: str, studio_id:
         studio_token,
         "POST",
         "/direct/send",
-        {"agent_id": mac_id, "payload": b64(studio_to_mac)},
+        {
+            "agent_id": mac_id,
+            "payload": b64(studio_to_mac),
+            "queue_on_ack_timeout_ms": 0,
+        },
         timeout=30,
     )
     if not mac_stream.wait_for(

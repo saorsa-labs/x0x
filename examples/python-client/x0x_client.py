@@ -719,7 +719,11 @@ class X0xClient:
             raw=body,
             outcome=_opt_str(body, "outcome"),
             logical_id=_opt_str(body, "logical_id"),
-            deliver_until_ms=deliver_until if isinstance(deliver_until, int) else None,
+            deliver_until_ms=(
+                deliver_until
+                if isinstance(deliver_until, int) and not isinstance(deliver_until, bool)
+                else None
+            ),
             queued_after=_opt_str(body, "queued_after"),
         )
 

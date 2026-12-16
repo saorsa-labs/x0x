@@ -2126,7 +2126,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 |---|---|---|---|
 | POST | `/agents/connect` | `x0x direct connect <agent_id>` | Establish a direct connection |
 | POST | `/machines/connect` | `x0x machines connect <machine_id>` | Establish a machine-id transport connection |
-| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--no-queue] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send immediately and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). By default, a durable send that fails with a retryable error (timeout, offline/disconnected peer, undiscovered recipient, or transient sender network/publish fault) is queued for up to 24 h (`202 outcome: "queued"`); pass `queue_on_ack_timeout_ms: 0` (`--no-queue`) to opt out or a positive duration (`--queue-on-timeout`) to override; see [Queue on ACK timeout](#queue-on-ack-timeout-2378) |
+| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--no-queue] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send immediately and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). By default, a durable send that fails with a retryable error (timeout, offline/disconnected peer, undiscovered recipient, or transient sender network/publish fault) is queued for up to 24 h (`202 outcome: "queued"`); pass `queue_on_ack_timeout_ms: 0` (`--no-queue`) to opt out or a positive duration (`--queue-on-timeout`) to override; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-24-h-default) |
 | GET | `/direct/connections` | `x0x direct connections` | List active direct connections |
 | DELETE | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct cancel <logical_id> <agent_id>` | Cancel a [queued send](#queued-durable-send-1109) that is still held. 200 with `status: "cancelled"`; 404 `not_queued` when none is held; 503 `outbox_not_durable` when the cancel cannot be recorded (the send stays held); 409 `send_in_flight` while an attempt is in flight (it cannot be recalled; retry after it ends) |
 | GET | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct receipt <logical_id> <agent_id>` | Outcome of a durable send made under `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or `unknown`, and for a queued send also `queued`, `expired` or `failed` (#1109). See [Durable send receipts](#durable-send-receipts-1109) |
@@ -2291,9 +2291,12 @@ any present stage timers copied from the 504); for other retryable errors
 `queued` is not delivered: callers checking only `ok: true` must inspect
 `outcome` (`"queued"` means held in the sender outbox, not committed by the
 recipient yet; the worker retries for up to 24 h and the recipient deduplicates
-the same `request_id`). Read the outcome with `GET /direct/receipts/:logical_id`;
-it reads `queued`, then `delivered` (or `expired`, `failed`, `cancelled`), as for
-any queued send.
+the same `request_id`). A queued `202` response does **not** carry a
+`require_ack` block (even when `require_ack_ms` was passed), and a `202` with
+`queued_after: "recipient_key_unavailable"` does **not** record a DM contact
+entry (so a mistyped `agent_id` is not added as a contact). Read the outcome
+with `GET /direct/receipts/:logical_id`; it reads `queued`, then `delivered`
+(or `expired`, `failed`, `cancelled`), as for any queued send.
 
 Opt-outs and exclusions:
 - Pass `"queue_on_ack_timeout_ms": 0` (CLI `--no-queue`) to disable queueing and
@@ -2321,13 +2324,15 @@ the start. The CLI refuses `--queue-on-timeout` with `--no-durable-ack` and
 with `--deliver-until-ms`, and refuses `--no-queue` with `--queue-on-timeout`
 and `--deliver-until-ms`.
 
-Two edge cases follow the retryable-error rule directly under opt-in
-`queue_on_ack_timeout_ms`: an ADR-0043 pairing denial on the raw-QUIC path can
-still surface as `publish_failed`, so it is queued and retried on the bounded
-outbox schedule until `deliver_until_ms` (clamped to 24 h) rather than
-failing immediately; and durable sends carrying exec frames (`EXEC_DM_PREFIX`,
-durable owner token) or owner-to-rider envelopes (`target_sub_agent_id`) are
-likewise queued on the same retryable errors until the horizon expires.
+Two edge cases follow the retryable-error rule directly: an ADR-0043 pairing
+denial on the raw-QUIC path can still surface as `publish_failed`, so under
+default queueing (or an explicit positive `queue_on_ack_timeout_ms`) it is
+queued and retried on the bounded outbox schedule until `deliver_until_ms`
+(clamped to 24 h) rather than failing immediately; and owner-to-rider DMs
+(`target_sub_agent_id`) are user-facing and inherit the 24 h default queue.
+By contrast, exec frames (`EXEC_DM_PREFIX`, durable owner token) stay unqueued
+by default and are queued only when explicitly opted in with a positive
+`queue_on_ack_timeout_ms`.
 
 `--queue-on-timeout` takes plain seconds (`900`) or `90s`, `15m`, `2h`. A
 202 still exits 0, so a script must read `outcome`: `queued` is not

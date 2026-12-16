@@ -427,7 +427,7 @@ for src in "${LIVE_NODES[@]}"; do
         payload_b64=$(b64 "$proof")
         send_ok=false
         for attempt in 1 2; do
-            R=$(vps_post "$src_ip" "$src_tk" /direct/send "{\"agent_id\":\"$dst_aid\",\"payload\":\"$payload_b64\"}")
+            R=$(vps_post "$src_ip" "$src_tk" /direct/send "{\"agent_id\":\"$dst_aid\",\"payload\":\"$payload_b64\",\"queue_on_ack_timeout_ms\":0}")
             if echo "$R"|grep -q '"ok":true\|"ok": true'; then
                 send_ok=true
                 break
