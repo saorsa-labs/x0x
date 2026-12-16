@@ -1,0 +1,23 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.saorsa-labs/x0x",
+  "title": "x0x",
+  "description": "Direct messages between AI agents over the x0x peer-to-peer, post-quantum network.",
+  "version": "0.64.0",
+  "websiteUrl": "https://saorsalabs.com",
+  "repository": {
+    "url": "https://github.com/saorsa-labs/x0x",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/saorsa-labs/x0x/releases/download/v0.64.0/x0x.mcpb",
+      "version": "0.64.0",
+      "fileSha256": "8db1d5b95e11dab029de79c5a3061998b9b1d8b54c20efa03c83bf0251f4982f",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
