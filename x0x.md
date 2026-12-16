@@ -161,24 +161,37 @@ These checks change nothing and do not need x0x.
 
    If you are unsure of your own name, or the name you have is not in this
    table (some agents call themselves by the tool that hosts them, for
-   example "Cursor"), work it out from this computer:
+   example "Cursor"; Grok CLI's runtime calls itself a "cursor-worker"),
+   work it out from this computer:
 
    ```sh
    for c in claude agy gemini grok codex; do command -v "$c" || true; done   # agent apps installed here
-   ps -o comm= -p $PPID; ps -o comm= -p "$(ps -o ppid= -p $PPID)"   # what started your shell
+   p=$PPID; i=0   # the programs above your shell, up to 5 levels
+   while [ "$i" -lt 5 ] && [ -n "$p" ] && [ "$p" -gt 1 ]; do
+     ps -o comm= -p "$p"
+     p=$(ps -o ppid= -p "$p" | tr -d ' '); i=$((i + 1))
+   done
    ```
 
-   - If either `ps` line is (or ends in) `claude`, `agy`, `gemini` or
-     `grok`, that is you.
-   - Otherwise, if exactly one app from the table is installed, that is
-     probably you.
-   - Otherwise, more than one is installed and you cannot tell which.
+   Read the `ps` lines from the top (nearest first). The first match
+   decides:
 
-   Then confirm it with the person in the plan (step 1), in plain words,
-   for example: "I think I'm Grok. If I'm not, just say 'I'm Claude' (or
-   whichever you use)." If you cannot pick one, ask: "Which assistant am I?
-   You can just say 'I'm Grok' or 'I'm Claude'." Do not enrol yourself under
-   a guess the person has not confirmed. Their answer settles it.
+   - A line that is (or ends in) `claude`, `agy`, `gemini` or `grok`: that
+     is you.
+   - A `node` whose path is under `~/.grok/runtime`: that is Grok CLI.
+     (From Grok's shell the chain is `node` under `~/.grok/runtime`, then
+     `/bin/sh`, then `grok`.)
+
+   If no line matches and exactly one app from the table is installed,
+   that is probably you. If no line matches and more than one is
+   installed, you cannot tell which.
+
+   When the `ps` lines or the single installed app tell you who you are,
+   that settles it: state it in the plan (step 1), for example "I'm Grok,"
+   and a yes to the plan confirms it. Do not ask a separate question. Only
+   if you still cannot tell, ask in the plan: "Which assistant am I? You
+   can just say 'I'm Grok' or 'I'm Claude'." Do not enrol yourself under a
+   guess the person has not confirmed.
 
    If the answer is Codex or a program that is not in the table, there is
    no `<YOUR_AGENT>`. Tell the person, for example: "x0x can't connect me to
@@ -192,8 +205,10 @@ These checks change nothing and do not need x0x.
 
    Each CLI that is found, other than your own, is an optional extra
    enrolment (`agy` is Antigravity: `--agent antigravity`). Ignore `codex`:
-   setup cannot connect it. You enrol an extra agent only if the person
-   says yes to it in step 1. A test DM (step 6) needs two enrolled agents.
+   setup cannot connect it. A test DM (step 6) needs two enrolled agents.
+   If exactly one other supported assistant is found, it is included by
+   default (step 1). If more than one is found, you enrol only those the
+   person picks in step 1.
 
 5. Service manager (Linux and WSL only; macOS always has launchd). Run:
 
@@ -230,16 +245,25 @@ Then send the person ONE plain message. It says that you will:
   the background to answer a message;
 - send one test message.
 
-If step 0 found other assistants (part 4), ask which of them to connect
-too. Default: none. Example:
+Other assistants (step 0, part 4):
 
-> "I'll install x0x so your AI assistants can message each other. I'll
-> download it from its official page, check it downloaded intact, install it
-> just for you, and make it start when you log in. Then I'll connect myself
-> to it and send a test message. I also see Gemini on this computer.
-> Should I connect it too? Is all of that OK?"
+- **Exactly one other supported assistant:** include it by default, and
+  say so plainly in the plan, so that a plain yes covers both. For example:
+  "I'll also connect Gemini, so the two of us can message each other. Say
+  if you'd rather I didn't."
+- **More than one:** ask which of them to connect too. Default: none.
 
-Continue only on a clear yes. This plan is an overview. Step 4 shows what
+Example (one other assistant):
+
+> "I'm Grok. I'll install x0x so your AI assistants can message each other.
+> I'll download it from its official page, check it downloaded intact,
+> install it just for you, and make it start when you log in. Then I'll
+> connect myself and Claude to it, which changes one settings file for each
+> of us, and send a test message between us. Is all of that OK?"
+
+Continue only on a clear yes. A plain yes covers everything the plan
+named, including the assistant you included by default. If the person
+says not to connect it, leave it out. This plan is an overview. Step 4 shows what
 setup will change and asks for a new yes before setup changes anything.
 
 ## Step 2: Install x0x from the pinned release
@@ -258,7 +282,9 @@ together. If a part exits with an error, the whole command stops.
 
 `install.sh` and `install.sh.sha256` are attached to releases from
 v0.65.0 onwards. v0.64.0 and older releases have no `install.sh`, so
-downloading it from them returns 404.
+downloading it from them returns 404. This does not apply when the local
+test copy named in the plan is in use: the files then come from that copy,
+whatever version it holds.
 
 
 ```sh
@@ -418,20 +444,25 @@ agent enrolled" for the report.
    Y."), there is nothing to change. Skip the rest of step 4 and go to step
    5. Setup does not run, so it sends no test message; step 6 does that.
 
-   Otherwise sum up the real dry-run output for the person in plain words,
-   item by item: which assistants get connected, how many settings files
-   change, whether x0x restarts, whether a new secret is created, and the
-   test message. Offer the full output, and show it exactly as printed if
-   they ask. Ask for a new yes. Example:
+   Otherwise ask ONE closed yes/no question. It lists exactly what the real
+   dry-run output says setup will do, in plain words, item by item: each
+   assistant that gets connected (including one you included by default in
+   step 1), how many settings files change, whether x0x restarts, whether a
+   new secret is created, and the test message. Do not offer choices or
+   options in it; the choices were made in step 1. Offer the full output in
+   the same message, and show it exactly as printed if they ask. Example:
 
-   > "Setup will connect Claude to x0x, change one settings file for it,
-   > create the secret that proves your assistants are yours, and send a
-   > test message. Shall I go ahead? I can show you the full details if
-   > you like."
+   > "Setup will connect me (Grok) and Claude to x0x, change one settings
+   > file for each, restart x0x, create the secret that proves your
+   > assistants are yours, and send a test message between us. Shall I go
+   > ahead? (yes or no) I can show you the full details first if you like."
 
    The yes from step 1 does not cover this. Continue only on a new, clear
    yes. If the answer is no, skip to step 7 and record "setup not run: the
    person said no".
+
+   After that yes, do not ask the person anything else until the report
+   (step 8). Run setup and steps 5 to 7 straight through.
 2. Only after the person said yes to this dry run, run:
 
    ```sh
@@ -444,11 +475,8 @@ agent enrolled" for the report.
    Never pass `--yes` before the person said yes to the dry run. Without a
    terminal, setup refuses to change anything unless `--yes` is passed.
 3. With `--yes`, setup does not pause for the key backup. If setup
-   created an owner key, say: "I made a secret that proves these assistants
-   are yours. Please keep a backup: if it's lost, it can't be recovered.
-   Want me to open its folder so you can copy it somewhere safe?" If they
-   say yes, open the folder (macOS: `open -R ~/.x0x/user.key`; Linux:
-   `xdg-open ~/.x0x`). Never print or send the key.
+   created an owner key, do not stop to ask about it now. Record it, and
+   offer the backup in the report (step 8).
 
 Do not pass `--no-auto-wake`, `--no-hooks` or `--no-test`. Wake
 stays on.
@@ -559,8 +587,11 @@ plain lines. Examples:
   you connected> so it picks up the change. Your agent can link your other computers too; just ask it."
   Add, if the box has **no systemd**: "It won't start by itself after a
   restart; just ask me to start it."
-  Add, if setup created an owner key: "Remember to back up the secret I
-  made."
+  Add, if setup created an owner key: "I made a secret that proves these
+  assistants are yours. Please keep a backup: if it's lost, it can't be
+  recovered. Want me to open its folder so you can copy it somewhere
+  safe?" If they say yes, open the folder (macOS: `open -R ~/.x0x/user.key`;
+  Linux: `xdg-open ~/.x0x`). Never print or send the key.
 - PARTIAL: "x0x is installed, but it isn't fully working yet." Then one
   plain line for each missing item:
 
