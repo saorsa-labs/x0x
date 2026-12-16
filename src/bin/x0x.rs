@@ -855,17 +855,16 @@ enum HarnessSub {
         #[arg(required = true, num_args = 1..)]
         message: Vec<String>,
     },
-    /// Send an attributed rider direct message to a target harness on a daemon.
+    /// Send an attributed rider direct message to a target harness (`<label>`, `<label>@<machine>`, or `<daemon_agent_id> <target_sub_agent_id>`).
     Dm {
         /// Sender harness label.
         #[arg(long = "as", value_name = "LABEL")]
         from: String,
-        /// Destination daemon agent id (64-hex).
+        /// Destination `<label>`, `<label>@<machine>`, or 64-hex daemon agent id.
         daemon_agent_id: String,
-        /// Destination rider sub_agent_id (64-hex).
+        /// Message text when using `<label>` / `<label>@<machine>`, or 64-hex target rider sub_agent_id.
         target_sub_agent_id: String,
-        /// Message text.
-        #[arg(required = true, num_args = 1..)]
+        /// Message text (required when passing `<daemon_agent_id> <target_sub_agent_id>`).
         message: Vec<String>,
     },
     /// Read (and by default acknowledge) unread messages in a harness's scoped rider inbox.
@@ -3368,14 +3367,13 @@ async fn run(
                 target_sub_agent_id,
                 message,
             } => {
-                let text = message.join(" ");
                 return commands::harness::dm(
                     name,
                     api,
                     from,
                     daemon_agent_id,
                     target_sub_agent_id,
-                    &text,
+                    message,
                     format,
                 )
                 .await;
