@@ -768,6 +768,132 @@ mod enrol_owner_tests {
                 .unwrap();
         assert!(warn_on.is_none());
     }
+
+    #[tokio::test]
+    async fn enrol_omits_wake_delay_so_daemon_uses_default_and_surfaces_network_failure() {
+        let captured_enrol: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let cap_clone = Arc::clone(&captured_enrol);
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap_clone = Arc::clone(&cap_clone);
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                let body_bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+                    .await
+                    .unwrap_or_default();
+                if key == "POST /owner/harnesses" {
+                    *cap_clone.lock().unwrap() = serde_json::from_slice(&body_bytes).ok();
+                }
+                let (status, body) = match key.as_str() {
+                    "GET /owner/riders" => (200, r#"{"ok":true,"riders":[]}"#.to_string()),
+                    "GET /agent" => (
+                        200,
+                        format!(r#"{{"ok":true,"agent_id":"{DAEMON_AGENT_ID}"}}"#),
+                    ),
+                    "GET /groups" => (
+                        200,
+                        r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.to_string(),
+                    ),
+                    "POST /groups/g1/members" | "POST /owner/agents/issue" => {
+                        (200, r#"{"ok":true}"#.to_string())
+                    }
+                    "POST /owner/riders" => (
+                        200,
+                        r#"{"ok":true,"token":"rider-token","token_id":7,"family_id":7,"expires_at_unix":4102444800}"#
+                            .to_string(),
+                    ),
+                    "POST /owner/harnesses" => (
+                        200,
+                        r#"{"ok":true,"harness":{"label":"claude","wake_delay_secs":5}}"#
+                            .to_string(),
+                    ),
+                    _ => (500, r#"{"ok":false,"error":"unexpected"}"#.to_string()),
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+        let mut warnings = Vec::new();
+        let state = enrol_rider(
+            &client,
+            dir.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .expect("enrol succeeds against mock daemon");
+        assert_eq!(state.label, "claude");
+        let posted = captured_enrol
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("POST /owner/harnesses body captured");
+        assert_eq!(posted["auto_wake"], true);
+        assert!(
+            posted.get("wake_delay_secs").is_none(),
+            "CLI enrol must omit wake_delay_secs so daemon applies DEFAULT_WAKE_DELAY_SECS: {posted}"
+        );
+        let _ = tx.send(());
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_url = format!("http://{dead_addr}");
+        let dead_client = DaemonClient::new(None, Some(&dead_url), OutputFormat::Json).unwrap();
+        let err = enrol_rider(
+            &dead_client,
+            dir.path(),
+            "gemini",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            true,
+            &mut |_| {},
+        )
+        .await
+        .expect_err("closed daemon port must return a network error");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("request failed")
+                || msg.contains("Connection refused")
+                || msg.contains("connect"),
+            "unexpected network error: {msg}"
+        );
+    }
 }
 
 /// `x0x harness renew <label>` — owner-signed renewal when revoked or envelope exhausted.

@@ -131,7 +131,7 @@ Setup does these steps. It skips a step that is already done, so you can run it 
 
 Then setup prints the next steps, for example the command that sends a first message.
 
-By default the daemon can start an enrolled agent in the background to answer a message. It does so when no session of that agent has read the message after about 30 seconds. `--no-auto-wake` turns this off, for new agents and for agents that are already enrolled.
+By default the daemon can start an enrolled agent in the background to answer a message. It does so when no session of that agent has read the message after about 5 seconds. `--no-auto-wake` turns this off, for new agents and for agents that are already enrolled.
 
 | Flag | Effect |
 |---|---|

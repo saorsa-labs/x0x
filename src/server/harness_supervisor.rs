@@ -39,7 +39,7 @@ use crate::server::state::AppState;
 
 pub(super) const HARNESSES_FILE: &str = "harnesses.json";
 pub(super) const WAKE_STATE_FILE: &str = "wake-state.json";
-const DEFAULT_WAKE_DELAY_SECS: u64 = 30;
+const DEFAULT_WAKE_DELAY_SECS: u64 = 5;
 const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
 const DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
 const WAKE_TIMEOUT_SECS: u64 = 600;
@@ -3130,6 +3130,7 @@ where
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn execute_headless_wake_with<'a, P, PFut, N, NFut, R, RFut>(
     registry: &Arc<Mutex<HarnessRegistry>>,
@@ -3149,6 +3150,52 @@ async fn execute_headless_wake_with<'a, P, PFut, N, NFut, R, RFut>(
 where
     P: FnOnce(&'a str) -> PFut,
     PFut: std::future::Future<Output = Option<PathBuf>>,
+    N: FnOnce(WakeFailureNotice) -> NFut,
+    NFut: std::future::Future<Output = ()>,
+    R: FnOnce(String, String, String) -> RFut,
+    RFut: std::future::Future<Output = bool>,
+{
+    execute_headless_wake_checked(
+        registry,
+        entry,
+        sender,
+        row_id,
+        attempt,
+        body,
+        path_env,
+        fallback_dirs,
+        now_unix,
+        shutdown_rx,
+        probe,
+        || async { false },
+        send_failure_notice,
+        send_reply,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_headless_wake_checked<'a, P, PFut, I, IFut, N, NFut, R, RFut>(
+    registry: &Arc<Mutex<HarnessRegistry>>,
+    entry: &'a LocalHarnessEntry,
+    sender: &WakeSender,
+    row_id: u64,
+    attempt: u32,
+    body: &str,
+    path_env: Option<&OsStr>,
+    fallback_dirs: &[PathBuf],
+    now_unix: u64,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    probe: P,
+    is_already_read: I,
+    send_failure_notice: N,
+    send_reply: R,
+) -> bool
+where
+    P: FnOnce(&'a str) -> PFut,
+    PFut: std::future::Future<Output = Option<PathBuf>>,
+    I: Fn() -> IFut,
+    IFut: std::future::Future<Output = bool>,
     N: FnOnce(WakeFailureNotice) -> NFut,
     NFut: std::future::Future<Output = ()>,
     R: FnOnce(String, String, String) -> RFut,
@@ -3304,6 +3351,25 @@ where
         None
     };
 
+    if row_id > 0 && is_already_read().await {
+        if let Some(spec) = foreign_spec {
+            emit_foreign_wake_audit(
+                &entry.label,
+                sender.full_id(),
+                entry.foreign_wake_profile,
+                spec.tools_off_flags,
+                "suppressed_already_read",
+            );
+        }
+        tracing::info!(
+            harness = %entry.label,
+            row_id,
+            "suppressing headless wake before spawn: message already read by live session"
+        );
+        let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
+        return false;
+    }
+
     let prompt = build_wake_prompt(&entry.label, &sender.label, body, sender.same_owner);
     let child_path = build_child_path_with(&resolved_bin, path_env, fallback_dirs);
     let launch_mode = match (foreign_spec, foreign_temp_dir.as_ref()) {
@@ -3420,6 +3486,25 @@ where
         reply = truncated;
     }
 
+    if row_id > 0 && is_already_read().await {
+        if let Some(spec) = foreign_spec {
+            emit_foreign_wake_audit(
+                &entry.label,
+                sender.full_id(),
+                entry.foreign_wake_profile,
+                spec.tools_off_flags,
+                "suppressed_already_read",
+            );
+        }
+        tracing::info!(
+            harness = %entry.label,
+            row_id,
+            "suppressing headless wake auto-reply: message already read by live session"
+        );
+        let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
+        return false;
+    }
+
     let sent = send_reply(entry.label.clone(), sender.reply_target.clone(), reply).await;
     if sent {
         if let Some(spec) = foreign_spec {
@@ -3509,9 +3594,13 @@ async fn execute_headless_wake(
     let path_env = std::env::var_os("PATH");
     let home = dirs::home_dir();
     let fallback_dirs = fallback_bin_dirs(home.as_deref());
+    let data_dir = registry.lock().await.data_dir();
     let inbox = Arc::clone(&state.rider_inbox);
+    let inbox_check = Arc::clone(&state.rider_inbox);
+    let label_check = entry.label.clone();
     let sub = entry.sub_agent_id.clone();
-    let _ = execute_headless_wake_with(
+    let sub_check = sub.clone();
+    let _ = execute_headless_wake_checked(
         registry,
         entry,
         sender,
@@ -3523,6 +3612,15 @@ async fn execute_headless_wake(
         unix_now_secs(),
         &mut shutdown_rx,
         probe_login_shell_bin,
+        || {
+            let inbox = Arc::clone(&inbox_check);
+            let data_dir = data_dir.clone();
+            let label = label_check.clone();
+            let sub = sub_check.clone();
+            async move {
+                effective_read_cursor(&inbox, data_dir.as_deref(), &label, &sub).await >= row_id
+            }
+        },
         dispatch_wake_failure_notice,
         |label, reply_target, reply| async move {
             send_reply_and_ack(&inbox, &sub, row_id, || async move {
@@ -4578,7 +4676,7 @@ mod tests {
             } else {
                 ForeignWakeProfile::Off
             },
-            wake_delay_secs: 30,
+            wake_delay_secs: DEFAULT_WAKE_DELAY_SECS,
             max_wakes_per_hour: 6,
             max_wakes_per_day: 40,
         }
@@ -7775,12 +7873,16 @@ mod tests {
             job: &WakeJob,
             mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
         ) {
+            let data_dir = registry.lock().await.data_dir();
             let inbox = Arc::clone(&self.rider_inbox);
+            let inbox_check = Arc::clone(&self.rider_inbox);
+            let label_check = job.entry.label.clone();
             let sub = job.entry.sub_agent_id.clone();
+            let sub_check = sub.clone();
             let row_id = job.row_id;
             let replies = Arc::clone(&self.replies);
             let notices = Arc::clone(&self.notices);
-            let _ = execute_headless_wake_with(
+            let _ = execute_headless_wake_checked(
                 registry,
                 &job.entry,
                 &job.sender,
@@ -7792,6 +7894,16 @@ mod tests {
                 unix_now_secs(),
                 &mut shutdown_rx,
                 |_| async { None },
+                || {
+                    let inbox = Arc::clone(&inbox_check);
+                    let data_dir = data_dir.clone();
+                    let label = label_check.clone();
+                    let sub = sub_check.clone();
+                    async move {
+                        effective_read_cursor(&inbox, data_dir.as_deref(), &label, &sub).await
+                            >= row_id
+                    }
+                },
                 |notice| async move {
                     notices.lock().unwrap().push(notice);
                 },
@@ -9537,5 +9649,548 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = worker.await;
+    }
+
+    #[test]
+    fn default_wake_delay_is_five_seconds() {
+        assert_eq!(DEFAULT_WAKE_DELAY_SECS, 5);
+        assert_eq!(default_wake_delay(), 5);
+
+        let minimal = serde_json::json!({
+            "label": "claude",
+            "sub_agent_id": "aa".repeat(32),
+            "group_id": "g1",
+            "bin": "claude"
+        });
+        let entry: LocalHarnessEntry = serde_json::from_value(minimal).unwrap();
+        assert_eq!(entry.wake_delay_secs, 5);
+        assert_eq!(entry.max_wakes_per_hour, 6);
+        assert_eq!(entry.max_wakes_per_day, 40);
+        assert!(entry.auto_wake);
+        assert!(!entry.allow_foreign_wake);
+        assert_eq!(entry.foreign_wake_profile, ForeignWakeProfile::Off);
+
+        let explicit_30 = serde_json::json!({
+            "label": "claude",
+            "sub_agent_id": "aa".repeat(32),
+            "group_id": "g1",
+            "bin": "claude",
+            "wake_delay_secs": 30
+        });
+        assert_eq!(
+            serde_json::from_value::<LocalHarnessEntry>(explicit_30)
+                .unwrap()
+                .wake_delay_secs,
+            30
+        );
+
+        let explicit_0 = serde_json::json!({
+            "label": "claude",
+            "sub_agent_id": "aa".repeat(32),
+            "group_id": "g1",
+            "bin": "claude",
+            "wake_delay_secs": 0
+        });
+        assert_eq!(
+            serde_json::from_value::<LocalHarnessEntry>(explicit_0)
+                .unwrap()
+                .wake_delay_secs,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_harnesses_register_and_list_default_wake_delay_rest_contract() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+
+        let default_entry: LocalHarnessEntry = serde_json::from_value(serde_json::json!({
+            "label": "claude",
+            "sub_agent_id": "42".repeat(32),
+            "group_id": "g1",
+            "bin": "claude"
+        }))
+        .unwrap();
+        assert_eq!(default_entry.wake_delay_secs, 5);
+
+        let (status, Json(reg_body)) = owner_harnesses_register(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            Json(default_entry),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reg_body["ok"], true);
+        assert_eq!(reg_body["harness"]["wake_delay_secs"], 5);
+        assert_eq!(reg_body["harness"]["max_wakes_per_hour"], 6);
+        assert_eq!(reg_body["harness"]["max_wakes_per_day"], 40);
+
+        let (list_status, Json(list_body)) = owner_harnesses_list(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+        )
+        .await;
+        assert_eq!(list_status, StatusCode::OK);
+        assert_eq!(list_body["ok"], true);
+        let harnesses = list_body["harnesses"].as_array().unwrap();
+        assert_eq!(harnesses.len(), 1);
+        assert_eq!(harnesses[0]["wake_delay_secs"], 5);
+
+        let override_entry: LocalHarnessEntry = serde_json::from_value(serde_json::json!({
+            "label": "claude",
+            "sub_agent_id": "42".repeat(32),
+            "group_id": "g1",
+            "bin": "claude",
+            "wake_delay_secs": 12
+        }))
+        .unwrap();
+        let (override_status, Json(override_body)) = owner_harnesses_register(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            Json(override_entry.clone()),
+        )
+        .await;
+        assert_eq!(override_status, StatusCode::OK);
+        assert_eq!(override_body["harness"]["wake_delay_secs"], 12);
+
+        let (session_list_status, _) = owner_harnesses_list(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: false }),
+        )
+        .await;
+        assert_eq!(session_list_status, StatusCode::FORBIDDEN);
+
+        let (session_reg_status, _) = owner_harnesses_register(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: false }),
+            Json(override_entry),
+        )
+        .await;
+        assert_eq!(session_reg_status, StatusCode::FORBIDDEN);
+
+        let (del_status, Json(del_body)) = owner_harnesses_remove(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            AxumPath("claude".to_string()),
+        )
+        .await;
+        assert_eq!(del_status, StatusCode::OK);
+        assert_eq!(del_body["removed"], true);
+
+        let (_, Json(after_del)) = owner_harnesses_list(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+        )
+        .await;
+        assert!(after_del["harnesses"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_read_inside_wake_delay_window_suppresses_wake_and_preserves_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = Arc::new(x0x::history::Store::open(&dir.path().join("history.db")).unwrap());
+        let inbox = Arc::new(
+            crate::server::rider_inbox::RiderInboxStore::open(&dir.path().join("rider_inbox.db"))
+                .unwrap(),
+        );
+        let local_hex = "11".repeat(32);
+        let target_sub = "44".repeat(32);
+        let sender_sub = "55".repeat(32);
+
+        let mut entry = test_entry("claude", &target_sub, "g-window-read", false);
+        entry.wake_delay_secs = 2;
+        entry.max_wakes_per_hour = 6;
+        entry.max_wakes_per_day = 40;
+
+        let harnesses_path = dir.path().join(HARNESSES_FILE);
+        let mut reg = HarnessRegistry::load(harnesses_path).await;
+        reg.upsert(entry.clone()).await.unwrap();
+        let registry = Arc::new(Mutex::new(reg));
+
+        let executor = Arc::new(RecordedExecutor::default());
+        let (wake_tx, _) = tokio::sync::broadcast::channel(32);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+            history_store: Arc::clone(&history),
+            rider_inbox: Arc::clone(&inbox),
+            local_agent_hex: local_hex.clone(),
+            registry: Arc::clone(&registry),
+            wake_tx: wake_tx.clone(),
+            shutdown_rx,
+            executor: executor.clone(),
+            queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+            busy_retry_deadline: Duration::from_secs(5),
+            busy_retry_poll: Duration::from_millis(25),
+        }));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+        let row1 = insert_encrypted_mention_row(
+            &history,
+            "g-window-read",
+            "win-1",
+            &local_hex,
+            Some(&sender_sub),
+            &target_sub,
+            "read via inbox cursor",
+            now_ms,
+            now_ms,
+            Direction::Outbound,
+        );
+        let _ = wake_tx.send(());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while registry.lock().await.persisted_cursor() != Some(row1) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        inbox
+            .ack_up_to(
+                &target_sub,
+                u64::try_from(row1).unwrap(),
+                x0x::dm::now_unix_ms(),
+            )
+            .unwrap();
+
+        let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !registry.lock().await.in_flight_snapshot().is_empty() {
+            assert!(tokio::time::Instant::now() < clear_deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(executor.wakes.lock().unwrap().is_empty());
+        assert!(executor.notices.lock().unwrap().is_empty());
+
+        let row2 = insert_encrypted_mention_row(
+            &history,
+            "g-window-read",
+            "win-2",
+            &local_hex,
+            Some(&sender_sub),
+            &target_sub,
+            "read via pending hook ack",
+            now_ms + 1,
+            now_ms + 1,
+            Direction::Outbound,
+        );
+        let _ = wake_tx.send(());
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while registry.lock().await.persisted_cursor() != Some(row2) {
+            assert!(tokio::time::Instant::now() < deadline2);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let pending_dir = dir.path().join("harnesses").join("claude");
+        std::fs::create_dir_all(&pending_dir).unwrap();
+        std::fs::write(
+            pending_dir.join("pending-ack.json"),
+            format!(r#"{{"pending_up_to_id":{row2}}}"#),
+        )
+        .unwrap();
+
+        let clear_deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !registry.lock().await.in_flight_snapshot().is_empty() {
+            assert!(tokio::time::Instant::now() < clear_deadline2);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(executor.wakes.lock().unwrap().is_empty());
+        assert!(executor.notices.lock().unwrap().is_empty());
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+
+        let mut reg = registry.lock().await;
+        for step in 0..6 {
+            assert_eq!(
+                reg.try_acquire_wake(&entry, 10_000 + step),
+                WakeAcquireOutcome::Acquired,
+                "suppressed reads must not consume wake budget (step {step})"
+            );
+            reg.release_wake(&entry.label);
+        }
+        assert_eq!(
+            reg.try_acquire_wake(&entry, 10_006),
+            WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+                kind: RateLimitKind::Hourly,
+                limit: 6,
+                retry_after_secs: 3_594,
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_read_during_pre_spawn_probe_suppresses_spawn() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin_path = bin_dir.join("claude");
+        let spawned_marker = dir.path().join("spawned.marker");
+        let script = format!(
+            "#!/bin/sh\ntouch '{}'\nprintf 'should-not-spawn\\n'\n",
+            spawned_marker.display()
+        );
+        std::fs::write(&bin_path, script).unwrap();
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let empty_path_dir = dir.path().join("empty-path");
+        std::fs::create_dir_all(&empty_path_dir).unwrap();
+
+        let inbox = Arc::new(
+            crate::server::rider_inbox::RiderInboxStore::open(&dir.path().join("rider_inbox.db"))
+                .unwrap(),
+        );
+        let sub = "aa".repeat(32);
+        let entry = test_entry("claude", &sub, "g-pre-spawn", false);
+        let harnesses_path = dir.path().join(HARNESSES_FILE);
+        let mut reg = HarnessRegistry::load(harnesses_path).await;
+        reg.upsert(entry.clone()).await.unwrap();
+        reg.record_in_flight(
+            InFlightWakeRecord {
+                row_id: 17,
+                harness_label: "claude".to_string(),
+                sender_id: "55".repeat(32),
+                same_owner: true,
+                sender_daemon_id: Some("11".repeat(32)),
+                attempts: 1,
+                started_unix: unix_now_secs(),
+            },
+            unix_now_secs(),
+        )
+        .await
+        .unwrap();
+        let registry = Arc::new(Mutex::new(reg));
+
+        let sender = WakeSender {
+            label: "gemini".to_string(),
+            reply_target: "gemini".to_string(),
+            same_owner: true,
+            daemon_agent_id: "11".repeat(32),
+            sub_agent_id: Some("55".repeat(32)),
+        };
+
+        let notices = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let replies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let inbox_during_probe = Arc::clone(&inbox);
+        let sub_during_probe = sub.clone();
+        let probe_bin = bin_path.clone();
+
+        let inbox_check = Arc::clone(&inbox);
+        let data_dir = Some(dir.path().to_path_buf());
+        let sub_check = sub.clone();
+
+        let sent = execute_headless_wake_checked(
+            &registry,
+            &entry,
+            &sender,
+            17,
+            1,
+            "ping",
+            Some(empty_path_dir.as_os_str()),
+            &[],
+            unix_now_secs(),
+            &mut shutdown_rx,
+            |_| async move {
+                inbox_during_probe
+                    .ack_up_to(&sub_during_probe, 17, x0x::dm::now_unix_ms())
+                    .unwrap();
+                Some(probe_bin)
+            },
+            || {
+                let inbox = Arc::clone(&inbox_check);
+                let data_dir = data_dir.clone();
+                let sub = sub_check.clone();
+                async move {
+                    effective_read_cursor(&inbox, data_dir.as_deref(), "claude", &sub).await >= 17
+                }
+            },
+            |notice| {
+                let notices = Arc::clone(&notices);
+                async move {
+                    notices.lock().unwrap().push(notice);
+                }
+            },
+            |label, reply_target, body| {
+                let replies = Arc::clone(&replies);
+                async move {
+                    replies.lock().unwrap().push((label, reply_target, body));
+                    true
+                }
+            },
+        )
+        .await;
+
+        assert!(!sent);
+        assert!(!spawned_marker.exists(), "child must not be spawned");
+        assert!(replies.lock().unwrap().is_empty());
+        assert!(notices.lock().unwrap().is_empty());
+        assert!(registry.lock().await.in_flight_snapshot().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_read_just_after_delay_while_child_runs_suppresses_duplicate_reply() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let harnesses_path = data_dir.join(HARNESSES_FILE);
+        let wake_state_path = data_dir.join(WAKE_STATE_FILE);
+        let bin_dir = data_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("claude");
+        let started_flag = data_dir.join("child.started");
+
+        let script = format!(
+            "#!/bin/sh\ntouch '{}'\nsleep 0.4\nprintf 'headless reply\\n'\n",
+            started_flag.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let local_hex = "11".repeat(32);
+        let target_sub = "44".repeat(32);
+        let sender_sub = "55".repeat(32);
+        let mut entry = test_entry("claude", &target_sub, "g-late-read", false);
+        entry.bin_path = Some(bin.to_string_lossy().into_owned());
+        entry.wake_delay_secs = 1;
+
+        {
+            let init_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            init_rt.block_on(async {
+                let mut reg = HarnessRegistry::load(harnesses_path.clone()).await;
+                reg.upsert(entry).await.unwrap();
+            });
+        }
+
+        let sup = RunningRealSupervisor::start(data_dir, &local_hex, &bin_dir);
+        wait_until(Duration::from_secs(5), "initial wake-state cursor", || {
+            read_wake_state_file(&wake_state_path).and_then(|s| s.cursor) == Some(0)
+        });
+
+        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+        let row_id = insert_encrypted_mention_row(
+            &sup.history,
+            "g-late-read",
+            "late-read-1",
+            &local_hex,
+            Some(&sender_sub),
+            &target_sub,
+            "slow live session read",
+            now_ms,
+            now_ms,
+            Direction::Outbound,
+        );
+        let _ = sup.wake_tx.send(());
+
+        wait_until(
+            Duration::from_secs(5),
+            "child to start after wake delay",
+            || started_flag.exists(),
+        );
+        sup.inbox
+            .ack_up_to(
+                &target_sub,
+                u64::try_from(row_id).unwrap(),
+                x0x::dm::now_unix_ms(),
+            )
+            .unwrap();
+
+        wait_until(
+            Duration::from_secs(5),
+            "in-flight record cleared after pre-reply suppression",
+            || read_wake_state_file(&wake_state_path).is_some_and(|s| s.in_flight.is_empty()),
+        );
+        let replies = sup.executor.replies.lock().unwrap().clone();
+        let notices = sup.executor.notices.lock().unwrap().clone();
+        sup.shutdown_gracefully();
+
+        assert!(started_flag.exists());
+        assert!(
+            replies.is_empty(),
+            "expected no duplicate reply, got {replies:?}"
+        );
+        assert!(
+            notices.is_empty(),
+            "expected no error notice, got {notices:?}"
+        );
+    }
+
+    #[test]
+    fn default_hourly_and_daily_wake_caps_still_hold() {
+        let minimal = serde_json::json!({
+            "label": "claude",
+            "sub_agent_id": "aa".repeat(32),
+            "group_id": "g-caps",
+            "bin": "claude"
+        });
+        let entry: LocalHarnessEntry = serde_json::from_value(minimal).unwrap();
+        assert_eq!(entry.wake_delay_secs, 5);
+        assert_eq!(entry.max_wakes_per_hour, 6);
+        assert_eq!(entry.max_wakes_per_day, 40);
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut reg = rt.block_on(HarnessRegistry::load(dir.path().join(HARNESSES_FILE)));
+
+        let base = 1_000_000u64;
+        for i in 0..6u64 {
+            assert_eq!(
+                reg.try_acquire_wake(&entry, base + i * 10),
+                WakeAcquireOutcome::Acquired
+            );
+            reg.release_wake("claude");
+        }
+        assert_eq!(
+            reg.try_acquire_wake(&entry, base + 60),
+            WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+                kind: RateLimitKind::Hourly,
+                limit: 6,
+                retry_after_secs: 3_540,
+            })
+        );
+
+        let mut total = 6usize;
+        for hour in 1..7u64 {
+            let hour_base = base + hour * 3_601;
+            for j in 0..6u64 {
+                if total == 40 {
+                    break;
+                }
+                assert_eq!(
+                    reg.try_acquire_wake(&entry, hour_base + j * 10),
+                    WakeAcquireOutcome::Acquired
+                );
+                reg.release_wake("claude");
+                total += 1;
+            }
+        }
+        assert_eq!(total, 40);
+        assert_eq!(
+            reg.try_acquire_wake(&entry, base + 7 * 3_601),
+            WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+                kind: RateLimitKind::Daily,
+                limit: 40,
+                retry_after_secs: 86_400 - 7 * 3_601,
+            })
+        );
+
+        assert_eq!(
+            reg.try_acquire_wake(&entry, base + 86_401),
+            WakeAcquireOutcome::Acquired
+        );
     }
 }

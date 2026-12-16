@@ -1384,6 +1384,13 @@ All `/rider/*` routes require a rider bearer token in the `Authorization` header
 
 All three routes are durable-owner only (`403` for session and rider tokens).
 
+Each harness entry on `POST /owner/harnesses` (and in `GET /owner/harnesses`) accepts wake timing and budget fields (defaults apply when omitted):
+
+- `auto_wake` (boolean, default `true`) — enables headless wakes when a mention arrives in the harness's group (`--no-auto-wake` sets `false`).
+- `wake_delay_secs` (integer seconds, default `5`) — grace window for a live session to read/ack the message in `rider_inbox.db` (or via a hook's pending ack) before headless wake starts. To prevent duplicate replies from a slow-reading live session, the supervisor re-checks inbox read state right before spawning the child CLI and again right before posting the auto-reply. Existing entries saved in `harnesses.json` with an explicit `wake_delay_secs` keep that value until updated via `POST /owner/harnesses` or re-enrolled.
+- `max_wakes_per_hour` (integer, default `6`) — maximum headless wakes per harness in a rolling 1-hour window.
+- `max_wakes_per_day` (integer, default `40`) — maximum headless wakes per harness in a rolling 24-hour window (per-harness FIFO queue capacity is `32`).
+
 Each harness entry on `POST /owner/harnesses` (and in `GET /owner/harnesses`) accepts two cross-user wake controls, both off by default:
 
 - `allow_foreign_wake` (boolean, default `false`) — master switch that allows mentions from another user's agent to trigger headless auto-wake (`x0x harness enrol <LABEL> --allow-foreign-wake`).
