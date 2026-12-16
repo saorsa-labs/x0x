@@ -2173,6 +2173,9 @@ async fn serve_with_options_inner(
     if let Some(history) = state.agent.history() {
         state.direct_send_outbox.mirror_outcomes_to(history.clone());
     }
+    state
+        .direct_send_outbox
+        .emit_events_to(state.broadcast_tx.clone());
     if let Err(error) = state
         .direct_send_outbox
         .load_at(routes::direct_outbox::DirectSendNow::current())
@@ -3637,6 +3640,47 @@ async fn serve_with_options_inner(
                     "direct-send worker: presence subscription unavailable, AgentOnline wakes disabled"
                 );
             }
+        }
+        {
+            let mut resume_events = state.agent.subscribe_network_resume();
+            state
+                .agent
+                .spawn_network_resume_watcher(x0x::connect::resume::NetworkResumeConfig {
+                    resume_detect_jump_secs: config.network.resume_detect_jump_secs,
+                    interface_poll_secs: config.network.interface_poll_secs,
+                    debounce: x0x::connect::resume::DEFAULT_RESUME_DEBOUNCE,
+                    resume_sweep_cooldown_secs: config.network.resume_sweep_cooldown_secs,
+                });
+            let resume_wake_tx = wake_tx.clone();
+            let resume_broadcast_tx = state.broadcast_tx.clone();
+            let resume_shutdown = state.shutdown_started.clone();
+            bg_tasks.push((
+                "network_resume_events",
+                spawn_built(move || async move {
+                    loop {
+                        let recv = tokio::select! {
+                            biased;
+                            () = resume_shutdown.cancelled() => break,
+                            recv = resume_events.recv() => recv,
+                        };
+                        match recv {
+                            Ok(event) => {
+                                let _ = resume_broadcast_tx
+                                    .send(system_events::network_resume_event(event));
+                                if resume_wake_tx
+                                    .send(DirectSendWake::SystemResume)
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }),
+            ));
         }
         drop(wake_tx);
         let send_state = Arc::clone(&state);
@@ -9098,5 +9142,173 @@ mod drain_server_tasks_tests {
             state.treekem_epoch_ahead_targets.lock().await.is_empty(),
             "clean cancellation must clear the in-memory epoch-ahead target"
         );
+    }
+}
+
+#[cfg(test)]
+mod network_resume_and_expiry_sse_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::{serve_with_options, DaemonConfig, ServeOptions};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn events_sse_delivers_network_resume_and_direct_send_expired_through_serve_with_options()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            identity_dir: Some(dir.path().join("identity")),
+            api_address: "127.0.0.1:0".parse().expect("loopback api address"),
+            bind_address: "127.0.0.1:0".parse().expect("loopback quic address"),
+            bootstrap_peers: Some(Vec::new()),
+            network_id: Some(format!("x0x.test.events.{}", std::process::id())),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..DaemonConfig::default()
+        };
+        config.history.enabled = false;
+        let options = ServeOptions {
+            skip_update_check: true,
+            cli_no_port_mapping: true,
+            cli_disable_peer_cache: true,
+            self_update_enabled: false,
+            ..ServeOptions::default()
+        };
+        let handle =
+            tokio::time::timeout(Duration::from_secs(30), serve_with_options(config, options))
+                .await
+                .expect("serve within 30 s")
+                .expect("hermetic serve");
+
+        let token = std::fs::read_to_string(dir.path().join("api-token")).expect("api token");
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .expect("http client");
+        let addr = handle.local_addr();
+
+        let mut sse_resp = client
+            .get(format!("http://{addr}/events"))
+            .bearer_auth(token.trim())
+            .send()
+            .await
+            .expect("GET /events");
+        assert_eq!(sse_resp.status(), axum::http::StatusCode::OK);
+
+        let state = handle.test_state.upgrade().expect("live daemon state");
+        let _ = state
+            .agent
+            .handle_network_resume(
+                crate::connect::resume::NetworkResumeEvent {
+                    reason: crate::connect::resume::NetworkResumeReason::SleepWake {
+                        jump_secs: 25,
+                    },
+                    at_unix: 1_800_000_025,
+                },
+                false,
+            )
+            .await;
+
+        let peer = crate::identity::AgentId([0xab; 32]);
+        let logical_id = "sse-expire-rest-1";
+        let request_id = crate::dm::DmLogicalId::parse(logical_id)
+            .expect("valid logical id")
+            .request_id(state.agent.agent_id(), peer);
+        let request_id_hex = hex::encode(request_id);
+        let secret_marker = b"secret-rest-sse-body";
+        let obligation = crate::server::routes::direct_outbox::DirectSendObligation {
+            recipient: hex::encode(peer.as_bytes()),
+            logical_id: logical_id.to_string(),
+            request_id: request_id_hex.clone(),
+            payload: secret_marker.to_vec(),
+            deliver_until_ms: 1_000_000_000_000,
+            first_seen_ms: 999_999_999_000,
+            retry_count: 0,
+            next_retry_at_ms: 0,
+            last_error: None,
+            options: crate::server::routes::direct_outbox::DirectSendOptions::default(),
+        };
+        let enqueue_res = state
+            .direct_send_outbox
+            .enqueue(
+                obligation,
+                crate::server::routes::direct_outbox::LedgerReceipt {
+                    status: crate::dm::DmReceiptStatus::Unknown,
+                    digest: None,
+                    machine: None,
+                },
+            )
+            .await;
+        assert_eq!(
+            enqueue_res,
+            crate::server::routes::direct_outbox::EnqueueOutcome::Queued
+        );
+        drop(state);
+
+        let mut buffer = String::new();
+        let mut saw_resume: Option<serde_json::Value> = None;
+        let mut saw_expired: Option<serde_json::Value> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while saw_resume.is_none() || saw_expired.is_none() {
+            let remaining = deadline
+                .checked_duration_since(tokio::time::Instant::now())
+                .expect("timed out waiting for SSE events on GET /events");
+            let chunk = tokio::time::timeout(remaining, sse_resp.chunk())
+                .await
+                .expect("SSE chunk timeout")
+                .expect("SSE stream read")
+                .expect("SSE stream closed prematurely");
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(sep) = buffer.find("\n\n") {
+                let frame = buffer[..sep].to_string();
+                buffer.drain(..sep + 2);
+                let mut event_name: Option<String> = None;
+                let mut data_lines: Vec<&str> = Vec::new();
+                for line in frame.lines() {
+                    if let Some(rest) = line.strip_prefix("event:") {
+                        event_name = Some(rest.trim().to_string());
+                    } else if let Some(rest) = line.strip_prefix("data:") {
+                        data_lines.push(rest.trim());
+                    }
+                }
+                if data_lines.is_empty() {
+                    continue;
+                }
+                let raw_data = data_lines.join("\n");
+                assert!(
+                    !raw_data.contains("secret-rest-sse-body"),
+                    "SSE frame leaked payload bytes: {raw_data}"
+                );
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&raw_data).expect("valid SSE json");
+                match event_name.as_deref() {
+                    Some("system.network_resume") => saw_resume = Some(parsed),
+                    Some("direct_send.expired") => saw_expired = Some(parsed),
+                    _ => {}
+                }
+            }
+        }
+
+        let resume_ev = saw_resume.expect("system.network_resume");
+        assert_eq!(resume_ev["type"], "system.network_resume");
+        assert_eq!(resume_ev["data"]["reason"], "sleep_wake");
+        assert_eq!(resume_ev["data"]["jump_secs"], 25);
+        assert_eq!(resume_ev["data"]["at_unix"], 1_800_000_025u64);
+
+        let expired_ev = saw_expired.expect("direct_send.expired");
+        assert_eq!(expired_ev["type"], "direct_send.expired");
+        assert_eq!(expired_ev["data"]["logical_id"], logical_id);
+        assert_eq!(expired_ev["data"]["request_id"], request_id_hex);
+        assert_eq!(expired_ev["data"]["agent_id"], hex::encode(peer.as_bytes()));
+        assert_eq!(expired_ev["data"]["retry_count"], 0);
+        assert!(expired_ev["data"]["expired_at_ms"].is_u64());
+        assert!(expired_ev["data"].get("payload").is_none());
+
+        drop(sse_resp);
+        tokio::time::timeout(Duration::from_secs(30), handle.shutdown_and_wait())
+            .await
+            .expect("shutdown within 30 s")
+            .expect("clean shutdown");
     }
 }

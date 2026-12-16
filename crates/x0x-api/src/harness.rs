@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 /// Closed allowlist of bare harness executable names.
 pub const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
 
+/// Bare harness executable names that currently support text-only foreign wake (#2382).
+pub const FOREIGN_WAKE_SUPPORTED_BINS: [&str; 1] = ["claude"];
+
+/// Returns whether `bin` currently supports text-only cross-user foreign wake (#2382).
+pub fn foreign_wake_supported_for_bin(bin: &str) -> bool {
+    FOREIGN_WAKE_SUPPORTED_BINS.contains(&bin)
+}
+
 /// Per-harness security profile governing cross-user headless wakes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,6 +109,17 @@ mod tests {
         assert!(!validate_harness_bin("sh"));
         assert!(!validate_harness_bin("claude.exe"));
         assert!(!validate_harness_bin(""));
+    }
+
+    #[test]
+    fn foreign_wake_supported_for_bin_matches_allowlist() {
+        assert!(foreign_wake_supported_for_bin("claude"));
+        for unsupported in ["agy", "gemini", "grok", "codex", "cursor", "", "sh"] {
+            assert!(
+                !foreign_wake_supported_for_bin(unsupported),
+                "{unsupported} should not report foreign wake support"
+            );
+        }
     }
 
     #[test]

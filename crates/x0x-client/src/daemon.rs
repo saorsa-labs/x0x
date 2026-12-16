@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Output format for CLI responses.
@@ -762,6 +762,76 @@ impl DaemonClient {
     pub fn api_token(&self) -> Option<&str> {
         self.api_token.as_deref()
     }
+
+    /// List local harnesses registered with the daemon supervisor (`GET /owner/harnesses`).
+    pub async fn owner_harnesses(&self) -> Result<Vec<OwnerHarnessView>> {
+        let value = self.get("/owner/harnesses").await?;
+        let resp: OwnerHarnessesResponse =
+            serde_json::from_value(value).context("invalid GET /owner/harnesses response")?;
+        Ok(resp.harnesses)
+    }
+}
+
+/// One registered local harness entry returned by `GET /owner/harnesses`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerHarnessView {
+    pub label: String,
+    pub sub_agent_id: String,
+    pub group_id: String,
+    pub bin: String,
+    #[serde(default)]
+    pub bin_path: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub auto_wake: bool,
+    #[serde(default)]
+    pub allow_foreign_wake: bool,
+    #[serde(default)]
+    pub foreign_wake_profile: x0x_api::harness::ForeignWakeProfile,
+    #[serde(default)]
+    pub wake_delay_secs: u64,
+    #[serde(default)]
+    pub max_wakes_per_hour: usize,
+    #[serde(default)]
+    pub max_wakes_per_day: usize,
+    #[serde(default)]
+    pub foreign_wake_supported: bool,
+    #[serde(default)]
+    pub last_wake_error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OwnerHarnessesResponse {
+    #[serde(default)]
+    harnesses: Vec<OwnerHarnessView>,
+}
+
+/// Payload carried by `direct_send.expired` SSE/WS events (#2359).
+///
+/// Decodes push frames received from `GET /events` or `/ws`; `DaemonClient`
+/// exposes REST request/response helpers and does not open SSE/WS streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectSendExpiredEvent {
+    pub logical_id: String,
+    pub request_id: String,
+    pub agent_id: String,
+    pub retry_count: u32,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    pub expired_at_ms: u64,
+}
+
+/// Payload carried by `system.network_resume` SSE/WS events.
+///
+/// Decodes push frames received from `GET /events` or `/ws`; `DaemonClient`
+/// exposes REST request/response helpers and does not open SSE/WS streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemNetworkResumeEvent {
+    pub reason: String,
+    #[serde(default)]
+    pub jump_secs: Option<u64>,
+    pub at_unix: u64,
 }
 
 /// `serde_json::Value::String` helper for the dump-mode query map.
@@ -1814,5 +1884,135 @@ mod tests {
                 "msg: {msg}"
             );
         });
+    }
+
+    #[tokio::test]
+    async fn owner_harnesses_sdk_contract_parses_foreign_wake_supported_and_legacy_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(status_line: &'static str, body: String) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let payload = serde_json::json!({
+            "ok": true,
+            "harnesses": [
+                {
+                    "label": "claude",
+                    "sub_agent_id": "aa".repeat(32),
+                    "group_id": "g1",
+                    "bin": "claude",
+                    "auto_wake": true,
+                    "allow_foreign_wake": true,
+                    "foreign_wake_profile": "text_only",
+                    "wake_delay_secs": 30,
+                    "max_wakes_per_hour": 30,
+                    "max_wakes_per_day": 100,
+                    "foreign_wake_supported": true
+                },
+                {
+                    "label": "agy",
+                    "sub_agent_id": "bb".repeat(32),
+                    "group_id": "g1",
+                    "bin": "agy",
+                    "auto_wake": true,
+                    "allow_foreign_wake": false,
+                    "foreign_wake_profile": "off",
+                    "foreign_wake_supported": false,
+                    "last_wake_error": "foreign_wake_unsupported"
+                },
+                {
+                    "label": "legacy",
+                    "sub_agent_id": "cc".repeat(32),
+                    "group_id": "g1",
+                    "bin": "gemini",
+                    "auto_wake": true
+                }
+            ]
+        });
+        let url = serve_once("200 OK", payload.to_string()).await;
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+        let views = client.owner_harnesses().await.unwrap();
+        assert_eq!(views.len(), 3);
+        assert!(views[0].foreign_wake_supported);
+        assert_eq!(
+            views[0].foreign_wake_profile,
+            x0x_api::harness::ForeignWakeProfile::TextOnly
+        );
+        assert!(!views[1].foreign_wake_supported);
+        assert_eq!(
+            views[1].last_wake_error.as_deref(),
+            Some("foreign_wake_unsupported")
+        );
+        assert!(!views[2].foreign_wake_supported);
+
+        let err_url = serve_once(
+            "403 Forbidden",
+            r#"{"ok":false,"error":"owner-admin endpoints require the durable API token"}"#.into(),
+        )
+        .await;
+        let err_client = DaemonClient::new(None, Some(&err_url), OutputFormat::Json).unwrap();
+        let err = err_client.owner_harnesses().await.unwrap_err();
+        assert!(
+            err.to_string().contains("HTTP 403"),
+            "expected HTTP 403 error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn direct_send_expired_and_network_resume_event_deserialization_contract() {
+        let expired: DirectSendExpiredEvent = serde_json::from_value(serde_json::json!({
+            "logical_id": "order-42",
+            "request_id": "0123456789abcdef0123456789abcdef",
+            "agent_id": "aa".repeat(32),
+            "retry_count": 4,
+            "last_error": "peer_likely_offline",
+            "expired_at_ms": 1_800_000_000_000u64,
+        }))
+        .unwrap();
+        assert_eq!(expired.logical_id, "order-42");
+        assert_eq!(expired.retry_count, 4);
+        assert_eq!(expired.last_error.as_deref(), Some("peer_likely_offline"));
+
+        let sleep: SystemNetworkResumeEvent = serde_json::from_value(serde_json::json!({
+            "reason": "sleep_wake",
+            "jump_secs": 42,
+            "at_unix": 1_800_000_042u64,
+        }))
+        .unwrap();
+        assert_eq!(sleep.reason, "sleep_wake");
+        assert_eq!(sleep.jump_secs, Some(42));
+        assert_eq!(sleep.at_unix, 1_800_000_042);
+
+        let iface: SystemNetworkResumeEvent = serde_json::from_value(serde_json::json!({
+            "reason": "interface_change",
+            "at_unix": 1_800_000_050u64,
+        }))
+        .unwrap();
+        assert_eq!(iface.reason, "interface_change");
+        assert_eq!(iface.jump_secs, None);
+
+        let ext: SystemNetworkResumeEvent = serde_json::from_value(serde_json::json!({
+            "reason": "external_addr_change",
+            "at_unix": 1_800_000_060u64,
+        }))
+        .unwrap();
+        assert_eq!(ext.reason, "external_addr_change");
+        assert_eq!(ext.jump_secs, None);
     }
 }

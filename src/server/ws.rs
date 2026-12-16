@@ -403,6 +403,12 @@ enum WsOutbound {
     /// #2157: a verified problem-report bundle arrived over direct messaging.
     #[serde(rename = "system.report_received")]
     SystemReportReceived { data: serde_json::Value },
+    /// #2359: a queued durable direct send expired past `deliver_until_ms`.
+    #[serde(rename = "direct_send.expired")]
+    DirectSendExpired { data: serde_json::Value },
+    /// Host sleep/wake or local/external address change triggered resume recovery.
+    #[serde(rename = "system.network_resume")]
+    SystemNetworkResume { data: serde_json::Value },
     /// ADR 0083: navigate an open GUI tab to a validated view.
     #[serde(rename = "gui.show")]
     GuiShow {
@@ -1259,6 +1265,12 @@ fn spawn_navigation_forwarder(
                 }
                 super::report::REPORT_RECEIVED_EVENT => {
                     WsOutbound::SystemReportReceived { data: event.data }
+                }
+                super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT => {
+                    WsOutbound::DirectSendExpired { data: event.data }
+                }
+                super::system_events::NETWORK_RESUME_EVENT => {
+                    WsOutbound::SystemNetworkResume { data: event.data }
                 }
                 "gui.show" => {
                     // `POST /gui/show` does not use this broadcast. It
@@ -5959,6 +5971,90 @@ mod tests {
         );
         assert_eq!(frames[1]["type"], "system.upgrade_state");
         assert_eq!(frames[1]["data"]["state"], "degraded");
+        armed.forwarder.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_send_expired_and_network_resume_reach_ws_sessions() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<WsOutbound>(8);
+        let stats = Arc::new(WsOutboundStats::default());
+        let slow_close = tokio_util::sync::CancellationToken::new();
+        let slow_close_counted = Arc::new(AtomicBool::new(false));
+        let armed = arm_navigation_and_advertise_session(
+            &state,
+            test_gui_ws_session("resume-and-expiry"),
+            &outbound_tx,
+            &stats,
+            &slow_close,
+            &slow_close_counted,
+        )
+        .await
+        .expect("navigation forwarder admitted");
+
+        let expired_data = serde_json::json!({
+            "logical_id": "order-42",
+            "request_id": "0123456789abcdef0123456789abcdef",
+            "agent_id": "aa".repeat(32),
+            "retry_count": 3,
+            "last_error": "timeout",
+            "expired_at_ms": 1_800_000_000_000u64,
+        });
+        let resume_data = serde_json::json!({
+            "reason": "sleep_wake",
+            "jump_secs": 25,
+            "at_unix": 1_800_000_025u64,
+        });
+
+        state
+            .broadcast_tx
+            .send(crate::server::sse::SseEvent {
+                event_type: super::super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT
+                    .to_string(),
+                data: expired_data.clone(),
+            })
+            .expect("receiver subscribed");
+        state
+            .broadcast_tx
+            .send(crate::server::sse::SseEvent {
+                event_type: super::super::system_events::NETWORK_RESUME_EVENT.to_string(),
+                data: resume_data.clone(),
+            })
+            .expect("receiver subscribed");
+
+        let mut frames = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while frames.len() < 2 {
+                match outbound_rx.recv().await {
+                    Some(frame @ WsOutbound::DirectSendExpired { .. })
+                    | Some(frame @ WsOutbound::SystemNetworkResume { .. }) => {
+                        frames.push(serde_json::to_value(&frame).expect("frame json"))
+                    }
+                    Some(_) => continue,
+                    None => panic!("outbound queue closed before events arrived"),
+                }
+            }
+        })
+        .await
+        .expect("events missed on /ws");
+
+        assert_eq!(
+            frames[0],
+            serde_json::json!({
+                "type": "direct_send.expired",
+                "data": expired_data,
+            })
+        );
+        assert_eq!(
+            frames[1],
+            serde_json::json!({
+                "type": "system.network_resume",
+                "data": resume_data,
+            })
+        );
         armed.forwarder.abort();
     }
 
