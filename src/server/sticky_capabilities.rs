@@ -163,26 +163,8 @@ pub(super) async fn write(
     data_dir: &Path,
     entries: &[(AgentId, StickySeen)],
 ) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
     let bytes = encode(entries).map_err(std::io::Error::other)?;
-    let path = path_in(data_dir);
-    let temp = path.with_file_name(format!("{FILE_NAME}.tmp"));
-    match tokio::fs::remove_file(&temp).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&temp).await?;
-    file.write_all(&bytes).await?;
-    file.sync_all().await?;
-    drop(file);
-    tokio::fs::rename(&temp, &path).await?;
-    let _ = crate::durable_fs::sync_parent_dir_async(&path).await;
-    Ok(())
+    crate::secret_file::write_secret_file(&path_in(data_dir), &bytes).await
 }
 
 /// Each `interval`: refresh the scope from this node's groups, then persist

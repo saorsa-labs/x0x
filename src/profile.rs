@@ -57,12 +57,9 @@ impl OwnerProfile {
     /// # Errors
     /// Returns the underlying IO error if the record cannot be written.
     pub async fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            crate::w3h_inline::fs::create_dir_all(dir).await?;
-        }
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::other(format!("serialize owner profile: {e}")))?;
-        write_atomically(path, &bytes).await
+        crate::secret_file::write_secret_file(path, &bytes).await
     }
 
     /// Load the owner record, if one exists.
@@ -114,7 +111,7 @@ impl SelfProfile {
     pub async fn save_to(&self, path: &Path) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::other(format!("serialize self profile: {e}")))?;
-        write_atomically(path, &bytes).await
+        crate::secret_file::write_secret_file(path, &bytes).await
     }
 
     /// Load the self-profile, if one exists. A missing file is an empty
@@ -531,8 +528,8 @@ impl IssuedCertRecord {
     ) -> std::io::Result<()> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        if let Some(dir) = path.parent() {
-            crate::w3h_inline::fs::create_dir_all(dir).await?;
+        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::secret_file::ensure_secret_dir(dir)?;
         }
         let tmp = path.with_file_name(format!(
             ".{}.{}.journal.tmp",
@@ -591,13 +588,9 @@ impl IssuedCertRecord {
         }
     }
 
-    /// Write `bytes` to a new file at `path` and fsync it.
+    /// Write `bytes` to a new owner-only file at `path` and fsync it.
     async fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        #[cfg(not(test))]
-        use tokio::io::AsyncWriteExt as _;
-        let mut file = crate::w3h_inline::fs::File::create(path).await?;
-        file.write_all(bytes).await?;
-        file.sync_all().await
+        crate::secret_file::write_staged_secret_file(path, bytes).await
     }
 
     /// Append the record `decide` returns for the journal's current lines,

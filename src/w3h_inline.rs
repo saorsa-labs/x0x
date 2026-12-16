@@ -21,8 +21,8 @@ pub(crate) fn shim_active() -> bool {
 #[cfg(not(test))]
 pub(crate) mod fs {
     pub use tokio::fs::{
-        create_dir_all, metadata, read, read_dir, read_to_string, remove_file, rename,
-        set_permissions, try_exists, write, File, OpenOptions,
+        create_dir_all, read, read_dir, read_to_string, remove_file, rename, try_exists, write,
+        File,
     };
 }
 
@@ -228,65 +228,6 @@ pub(crate) mod fs {
                 FileInner::Std(file) => file.sync_all(),
                 FileInner::Tokio(file) => file.sync_all().await,
             }
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    pub struct OpenOptions {
-        write: bool,
-        create_new: bool,
-        #[cfg(unix)]
-        mode: Option<u32>,
-    }
-
-    impl OpenOptions {
-        pub fn new() -> Self {
-            Self {
-                write: false,
-                create_new: false,
-                #[cfg(unix)]
-                mode: None,
-            }
-        }
-
-        pub fn write(&mut self, write: bool) -> &mut Self {
-            self.write = write;
-            self
-        }
-
-        pub fn create_new(&mut self, create_new: bool) -> &mut Self {
-            self.create_new = create_new;
-            self
-        }
-
-        #[cfg(unix)]
-        pub fn mode(&mut self, mode: u32) -> &mut Self {
-            self.mode = Some(mode);
-            self
-        }
-
-        pub async fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
-            if shim_active() {
-                let mut options = std::fs::OpenOptions::new();
-                options.write(self.write).create_new(self.create_new);
-                #[cfg(unix)]
-                if let Some(mode) = self.mode {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(mode);
-                }
-                return Ok(File {
-                    inner: FileInner::Std(options.open(path)?),
-                });
-            }
-            let mut options = tokio::fs::OpenOptions::new();
-            options.write(self.write).create_new(self.create_new);
-            #[cfg(unix)]
-            if let Some(mode) = self.mode {
-                options.mode(mode);
-            }
-            Ok(File {
-                inner: FileInner::Tokio(options.open(path).await?),
-            })
         }
     }
 }
