@@ -141,10 +141,8 @@ These checks change nothing and do not need x0x.
    already installed another way. Do not install a second copy and do not
    continue to step 2. Tell the person: "x0x is already installed on this
    computer in another place, so I left it alone." The result is PARTIAL.
-   If that path contains `/Cellar/` (a Homebrew install), also put this in
-   the report details: Homebrew owns that install's upgrades (`brew
-   upgrade`), and `x0x autostart` refuses a daemon inside a versioned
-   Homebrew folder.
+   This holds however that copy was installed. Put its path in the report
+   details.
 
    If x0x is installed, also run these. They change nothing:
 
