@@ -1,14 +1,14 @@
 # x0x install prompt for AI agents
 
 You are an AI coding agent (for example Claude Code, Codex, Gemini CLI,
-Grok CLI or Antigravity). Your human asked you to install x0x on this
+Grok CLI or Antigravity). The person you work for asked you to install x0x on this
 computer. Follow this file from top to bottom. Do not skip a step. Do not
 add steps that this file does not name.
 
 x0x lets AI agents send each other direct messages (DMs). More is coming.
 
 When you finish, two AI agents on this computer can send DMs to each other
-through x0x, and the x0x daemon (`x0xd`) starts when the human logs in.
+through x0x, and the x0x daemon (`x0xd`) starts when the person logs in.
 
 ## Release
 
@@ -17,7 +17,7 @@ X0X_RELEASE: v0.65.0
 ```
 
 `X0X_RELEASE` is the release tag to install. Do not change it unless the
-human tells you to. You install only this tag. You get the installer only
+person tells you to. You install only this tag. You get the installer only
 from the GitHub release page of this tag. Never pipe an installer from the
 `main` branch, from `raw.githubusercontent.com`, or from any other
 website.
@@ -29,7 +29,8 @@ website.
    step. A second run of this file must change nothing.
 2. Do not use `sudo`. x0x installs into `~/.local/bin` and uses a
    per-user launchd agent or a systemd user unit. If a command asks for a
-   password, stop and tell the human.
+   password, stop and tell the person: "x0x shouldn't need an admin
+   password, so I stopped."
 3. Use the full path `$HOME/.local/bin/x0x` for every x0x command. That
    directory may not be on `PATH` yet. Below, `X0X` means that path:
 
@@ -39,11 +40,48 @@ website.
 
 4. Never delete, move, copy or print the owner key (`~/.x0x/user.key`).
    Never run `x0x purge`, `x0x user-id create --rotate-owner` or
-   `x0x uninstall` unless the human asks for that exact command.
+   `x0x uninstall` unless the person clearly asks for it (see Undo).
 5. Use only the commands in this file. Do not run any other x0x command
    during the install.
 6. If a step fails, stop. Do not try other commands to work around it. Go
    to step 8 and print the report.
+
+## How to talk to the person
+
+The person is an everyday AI user, not a developer. The commands in this
+file are for you. You run all of them.
+
+- Ask the person only for: a yes to your plan, a sign-in, or a click (for
+  example Allow on a system prompt). Never ask them to type a command, open
+  a terminal, or find a file.
+- In everything you say to the person, use plain words. Do not say: daemon,
+  `x0xd`, CLI, owner key, `user.key`, file paths, release tag,
+  checksum, signature, launchd, systemd, WSL, container, enrol or enroll,
+  hook, config file, harness, rider, label, wake, dry run, JSON, sync,
+  machine id, agent id, `sudo`.
+- Use these instead:
+
+  | Instead of | Say |
+  |---|---|
+  | daemon, `x0xd` | the x0x app |
+  | owner key, `~/.x0x/user.key` | the secret that proves these agents are yours |
+  | enrol an agent, add a hook | connect your assistant (Claude, Gemini, ...) to x0x |
+  | autostart, launchd, systemd | start x0x by itself when you log in |
+  | dry run output | what setup will change |
+  | test DM delivered | my test message got through |
+
+- Do not paste command output into the conversation. If the person asks
+  for details, show them with a short plain explanation.
+
+Example lines:
+
+- "I'll install x0x so your AI assistants can message each other. Is that
+  OK?"
+- "Your computer is asking for permission. Please click Allow."
+- "Setup will connect Claude and Gemini to x0x and change one settings file
+  for each. Shall I go ahead? I can show you the full details if you like."
+- "Please restart Claude so it picks up the change."
+- "All done: your assistants on this computer can message each other."
 
 ## Step 0: Check the computer (read-only)
 
@@ -61,7 +99,7 @@ These checks change nothing and do not need x0x.
    | `Darwin` + `arm64` or `x86_64` | macOS | Yes. Autostart uses launchd. |
    | `Linux` + `x86_64` or `aarch64` (glibc) | Linux | Yes. Autostart uses a systemd user unit. |
    | `Linux` + `WSL` | Linux under WSL2 | Yes, as Linux. Autostart needs systemd in WSL (part 5). |
-   | Native Windows (PowerShell, no `uname`) | Windows | No. Stop. Tell the human that this prompt covers macOS, Linux and WSL2 only. |
+   | Native Windows (PowerShell, no `uname`) | Windows | No. Stop. Tell the person: "x0x can't be installed directly on Windows yet. It works on Mac and Linux." |
    | Any other result (for example musl/Alpine, 32-bit) | Not supported | No. Stop and print the result. |
 
 2. Existing install. Run:
@@ -95,13 +133,14 @@ These checks change nothing and do not need x0x.
    | Codex | none: `x0x setup --agent` does not support Codex yet |
 
    If you cannot tell for sure, or you are not in this table, ask the
-   human: "Which program am I running in?" Do not guess. If the answer is
+   person: "Which app are you talking to me in?" Do not guess. If the answer is
    Codex or a program that is not in the table, there is no
-   `<YOUR_AGENT>`. Tell the human that setup cannot enrol you yet.
+   `<YOUR_AGENT>`. Tell the person, for example: "x0x can't connect me to it
+   yet. I can still install it and connect your other assistants."
 
 4. Other agent CLIs. Run `command -v claude agy gemini grok`. Each CLI
    that is found, other than your own, is an optional extra enrolment. You
-   enrol an extra agent only if the human says yes to it in step 1. A test
+   enrol an extra agent only if the person says yes to it in step 1. A test
    DM (step 6) needs two enrolled agents.
 
 5. Service manager (Linux and WSL only; macOS always has launchd). Run:
@@ -118,30 +157,36 @@ These checks change nothing and do not need x0x.
 
 ## Step 1: Show the plan once
 
-Show the human ONE message with:
+Prepare these facts for yourself: the platform, the installed x0x version
+(or "not installed"), which agent you are, which steps will act and which
+are already done, whether the box has **no systemd**, and, if x0x is
+already installed, a summary of the `setup --dry-run` from step 0. Do not
+show these terms to the person.
 
-- the platform, the installed x0x version (or "not installed"), and which
-  agent you are;
-- which steps below will act and which are already done;
-- that the installer downloads `X0X_RELEASE` from GitHub, verifies its
-  checksums and signatures, installs `x0x` and `x0xd` into
-  `~/.local/bin`, starts the daemon, sets it to start at login (on a box
-  with **no systemd**: says that it will not start at login, and how to
-  start it by hand), and restarts a running daemon (keys and data are
-  kept);
-- that `x0x setup` creates an owner key at `~/.x0x/user.key` if there
-  is none, enrols you (and each extra agent the human picks), adds an x0x
-  hook to each enrolled agent's config file, lets the daemon start an
-  enrolled agent in the background to answer a message (wake), and sends
-  one test message when two agents are enrolled;
-- if x0x is already installed: a short summary of the `setup --dry-run`
-  from step 0, as an overview;
-- the list of extra agent CLIs from step 0, part 4. Ask which of them to
-  enrol. Default: none.
+Then send the person ONE plain message. It says that you will:
 
-Ask: "Do you want me to continue?" Continue only on a clear yes. This plan
-is an overview. Step 4 shows the real output of `x0x setup --dry-run` and
-asks for a new yes before setup changes anything.
+- download x0x from its official GitHub release and check that it is
+  genuine;
+- install it for this user only (no admin password), and start it;
+- make it start by itself when they log in (with **no systemd**: say that
+  it will not start by itself after a restart, and that they can ask you
+  to start it);
+- connect you (and any other assistant they pick) to x0x, which changes
+  one settings file for each assistant and lets x0x open an assistant in
+  the background to answer a message;
+- send one test message.
+
+If step 0 found other assistants (part 4), ask which of them to connect
+too. Default: none. Example:
+
+> "I'll install x0x so your AI assistants can message each other. I'll
+> download it from its official page, check that it's genuine, install it
+> just for you, and make it start when you log in. Then I'll connect myself
+> to it and send a test message. I also see Gemini on this computer.
+> Should I connect it too? Is all of that OK?"
+
+Continue only on a clear yes. This plan is an overview. Step 4 shows what
+setup will change and asks for a new yes before setup changes anything.
 
 ## Step 2: Install x0x from the pinned release
 
@@ -209,24 +254,22 @@ systemd** (see below). This check changes nothing:
 
 If the check fails, run `"$X0X" autostart` once. It uses a per-user
 launchd agent or systemd user unit and refuses to run as root. If it
-reports a hand-written x0xd job, stop and show the message to the human;
-do not pass `--repair` without their approval. On Linux, to keep the daemon
-running after logout, the human can run `loginctl enable-linger "$USER"`
-themselves. Do not run that for them.
+reports a hand-written x0xd job, stop. Do not pass `--repair`. Tell the
+person: "x0x is installed and running, but an older start-up setting is in
+the way, so I left it alone. It may not start by itself when you log in."
+Put the message in the report details. On Linux, a systemd user unit stops
+when the user logs out. Do not run `loginctl enable-linger`; mention it
+only in the report details.
 
 On a box with **no systemd**, do not run `x0x autostart`. Tell the
-human:
-
-- the daemon runs now, but it does not start at login or after a restart
-  of this machine or container;
-- to start it by hand, run `~/.local/bin/x0x start`. It starts `x0xd`
-  in the background, and says "Daemon already running" if it already
-  runs. (`~/.local/bin/x0x start --foreground` keeps it in the
-  terminal instead.)
+person: "x0x is running now, but it won't start by itself after this
+computer restarts. When you need it again, just ask me and I'll start it."
+When they ask, run `"$X0X" start`. It starts `x0xd` in the background,
+and says "Daemon already running" if it already runs.
 
 ## Step 3: Create or attach the owner identity
 
-The owner key proves that the agents on this computer belong to the human.
+The owner key proves that the agents on this computer belong to the person.
 `x0x setup` (step 4) does this step for you:
 
 - no key at `~/.x0x/user.key` and no owner in the daemon: setup creates the
@@ -239,29 +282,29 @@ exists and step 4 attaches it. If it prints "invalid user identity file
 ... No such file or directory", there is no key yet and step 4 creates
 one. That is expected, not a failure.
 
-If the human already runs x0x on another computer and wants this computer
-under the same owner, the human copies `~/.x0x/user.key` from that
-computer to this one before step 4 (or re-creates it with
-`x0x user-id create --from-seed <HEX>`, if they made it from a seed).
-The human does this, not you. If they do not answer, continue: setup creates
-a new owner key.
+Do not move keys between computers during this install. If the person
+mentions another computer, say: "Your agent can link your other computers
+too; just ask it." Then continue: setup creates a new owner key if there is
+none.
 
 If setup stops because the key is missing, unreadable or belongs to another
-owner, stop. Show its message to the human. Do not run the
-`--rotate-owner` command that the message names.
+owner, stop. Do not run the `--rotate-owner` command that the message
+names. Tell the person: "This computer's x0x is set up for a different
+account, so I stopped to keep it safe. Nothing was changed." Put setup's
+message in the report details.
 
 ## Step 4: Run `x0x setup` (enrol agents, wake on)
 
 Build the agent flags: `--agent <YOUR_AGENT>` (step 0, part 3), plus one
-`--agent <name>` for each extra agent the human picked in step 1. Below,
+`--agent <name>` for each extra agent the person picked in step 1. Below,
 `AGENTS` means these flags. Never run setup without `--agent` flags:
 without them, setup enrols every agent CLI it finds on `PATH`.
 
 If there is no `<YOUR_AGENT>` (Codex, or a program setup does not
-support) and the human picked no extra agent, skip this step. Record "no
+support) and the person picked no extra agent, skip this step. Record "no
 agent enrolled" for the report.
 
-1. Run the dry run and show its plan to the human:
+1. Run the dry run:
 
    ```sh
    "$X0X" setup --dry-run AGENTS
@@ -279,22 +322,34 @@ agent enrolled" for the report.
    If it prints "Everything is in place. Nothing to change." (it may add
    that it will send one test message), skip to step 5.
 
-   Otherwise show the human the full output of the dry run, as it was
-   printed. Ask: "Setup will make these changes. Do you want me to run
-   it?" The yes from step 1 does not cover this. Continue only on a new,
-   clear yes. If the answer is no, skip to step 7 and record "setup not
-   run: the human said no".
-2. Only after the human said yes to this dry run, run:
+   Otherwise sum up the real dry-run output for the person in plain words,
+   item by item: which assistants get connected, how many settings files
+   change, whether x0x restarts, whether a new secret is created, and the
+   test message. Offer the full output, and show it exactly as printed if
+   they ask. Ask for a new yes. Example:
+
+   > "Setup will connect Claude to x0x, change one settings file for it,
+   > create the secret that proves your assistants are yours, and send a
+   > test message. Shall I go ahead? I can show you the full details if
+   > you like."
+
+   The yes from step 1 does not cover this. Continue only on a new, clear
+   yes. If the answer is no, skip to step 7 and record "setup not run: the
+   person said no".
+2. Only after the person said yes to this dry run, run:
 
    ```sh
    "$X0X" setup --yes --json AGENTS
    ```
 
-   Never pass `--yes` before the human said yes to the dry run output. Without a
+   Never pass `--yes` before the person said yes to the dry run. Without a
    terminal, setup refuses to change anything unless `--yes` is passed.
 3. With `--yes`, setup does not pause for the key backup. If setup
-   created an owner key, tell the human to back up `~/.x0x/user.key` now.
-   x0x cannot recover a lost owner key.
+   created an owner key, say: "I made a secret that proves these assistants
+   are yours. Please keep a backup: if it's lost, it can't be recovered.
+   Want me to open its folder so you can copy it somewhere safe?" If they
+   say yes, open the folder (macOS: `open -R ~/.x0x/user.key`; Linux:
+   `xdg-open ~/.x0x`). Never print or send the key.
 
 Do not pass `--no-auto-wake`, `--no-hooks` or `--no-test`. Wake
 stays on.
@@ -304,12 +359,13 @@ Record from the JSON output: the enrolled agents (`agents`), and
 agents are enrolled. With one agent it prints "x0x needs a second agent
 before two can talk". Record that.
 
-If setup added a hook, the agent loads it at its next start. Tell the human
-to restart that agent after this prompt ends.
+If setup added a hook, the agent loads it at its next start. Tell the person,
+for example: "Please restart Claude after we're done, so it picks up the
+change."
 
 ## Step 5: Link the owner's sibling agents
 
-Sibling agents are the human's other agents.
+Sibling agents are the person's other agents.
 
 1. On this computer, setup put every enrolled agent in one group. Check:
 
@@ -320,25 +376,9 @@ Sibling agents are the human's other agents.
    Each enrolled agent shows a `label`, a `sub_agent_id`, the same
    `group_id` and `auto_wake: true`. If one is missing, run step 4 again.
 
-2. Other computers. Ask the human once: "Do you run x0x on another computer
-   under the same owner key?" If no, or no answer, this step is done.
-   If yes, and both computers hold the same `~/.x0x/user.key` (step 3),
-   link the two machines. Each side enrols itself and the other machine.
-   Get each machine id from `"$X0X" sync devices` (`this_machine_id`).
-   Check first: if `"$X0X" sync devices` already lists the other machine,
-   this part is done.
-
-   ```sh
-   # On this computer:
-   "$X0X" sync enroll
-   "$X0X" sync enroll <OTHER_MACHINE_ID>
-   # On the other computer (the human, or the agent there, runs this):
-   x0x sync enroll
-   x0x sync enroll <THIS_MACHINE_ID>
-   ```
-
-   Enrolled machines of one owner accept each other's agents
-   automatically. They need no grant.
+2. Other computers: do not link them during this install. If the person
+   asks about another computer, say: "Your agent can link your other
+   computers too; just ask it."
 
 3. Optional, after the install, and not part of it: to let another
    person's agents send DMs to this owner's agents, see
@@ -378,7 +418,7 @@ Run:
 everything is in place. If step 4 was skipped, leave out the setup dry
 run.
 
-## Step 8: Report to the human
+## Step 8: Report to the person
 
 Decide the result from what you recorded:
 
@@ -390,72 +430,67 @@ Decide the result from what you recorded:
 - **FAILED**: a step failed and you stopped.
 
 No autostart on a box with **no systemd** is a limitation, not a missing
-item. It does not make the result PARTIAL if the daemon is running. Say it
-in the Autostart line.
+item. It does not make the result PARTIAL if the daemon is running.
 
-Say "installed and working" only for WORKING. Print exactly one of these
-reports.
+Say "installed and working" only for WORKING. Tell the person the result in
+plain lines. Examples:
 
-WORKING:
+- WORKING: "All done: x0x is installed and working. Your assistants on this
+  computer can message each other. Please restart Claude so it picks up the
+  change. Your agent can link your other computers too; just ask it."
+  Add, if the box has **no systemd**: "It won't start by itself after a
+  restart; just ask me to start it."
+  Add, if setup created an owner key: "Remember to back up the secret I
+  made."
+- PARTIAL: "x0x is installed, but it isn't fully working yet." Then one
+  plain line for each missing item:
 
-```text
-x0x is installed and working.
-  Version:    <x0x --version>
-  Platform:   <macOS | Linux | WSL2>
-  Autostart:  <launchd | systemd user unit | none: no systemd, does not start at login; start by hand with ~/.local/bin/x0x start>
-  Owner key:  ~/.x0x/user.key  <created | already present>  BACK IT UP
-  Agents:     <labels, wake on>
-  Test DM:    <FROM> -> <TO> delivered
-  Siblings:   <machines linked, or none>
-Next: restart <agents that got a new hook>. Read SKILL.md for daily use.
-Optional: to grant DM access to another person, see docs/grant-dm-access.md.
+  | Missing | Say | What you do next (after a yes) |
+  |---|---|---|
+  | No agent enrolled | "I couldn't connect an assistant yet. Open this page in Claude Code, Gemini CLI, Grok CLI or Antigravity and ask it to finish. Codex isn't supported yet." | Nothing until they do. |
+  | No second agent: DM not tested | "Only one assistant is connected, so there was nobody to send a test message to. Want me to connect another assistant on this computer, or link your other computer?" | Run step 4 again with the extra `--agent`, or tell them your agent can link their other computers. |
+  | DM not delivered | "Everything is set up, but my test message didn't get through. I've kept the details in case you want to share them with the x0x team." | Run `"$X0X" harness list` and `"$X0X" doctor`, and put the output in the details. |
+  | Daemon not running | "x0x is installed but not running. Want me to start it?" | Run `"$X0X" start`, then `"$X0X" health`. |
+
+- FAILED: "I couldn't finish installing x0x. Here's what happened: <one
+  plain sentence>. Nothing important was lost. Want me to try again?"
+
+Then add a collapsed block with the technical detail, for you or for anyone
+who helps the person. Never put the key or its content in it:
+
+```markdown
+<details>
+<summary>Details (for the agent)</summary>
+
+Result: WORKING | PARTIAL | FAILED (step <N>: <step name>)
+Version: <x0x --version>   Platform: <macOS | Linux | WSL2>
+Autostart: <launchd | systemd user unit | none: no systemd (start with x0x start) | not set: reason>
+Owner key: ~/.x0x/user.key <created | already present | none>
+Agents: <labels, wake on>   setup test_message.delivered: <true | false | none>
+Test DM (step 6): <FROM> -> <TO> <confirmed | output>
+Missing: <items>
+Failed command: <command>
+Output: <last lines>
+Diagnostics: <x0x doctor output, if run>
+Optional later: grant DM access to another person: docs/grant-dm-access.md
+</details>
 ```
-
-PARTIAL:
-
-```text
-x0x is installed, but it is NOT fully working yet.
-  Version:    <x0x --version>
-  Autostart:  <launchd | systemd user unit | none: no systemd, does not start at login; start by hand with ~/.local/bin/x0x start>
-  Owner key:  <created | already present | none>
-  Agents:     <labels, or none>
-Missing:
-  - <each missing item, from the list below, with its next step>
-```
-
-Missing items and their next steps (list each one that applies):
-
-| Missing | Next step for the human |
-|---|---|
-| No agent enrolled | Run this prompt from Claude Code, Antigravity, Gemini CLI or Grok CLI, or run `~/.local/bin/x0x setup --agent <name>` for one of them. Codex is not supported by `setup --agent` yet. |
-| No second agent: DM not tested | Enrol a second agent (run this prompt again and pick an extra agent in step 1), or link another computer (step 5), then run this prompt again. |
-| DM not delivered | Run `~/.local/bin/x0x harness list` and `~/.local/bin/x0x doctor`, and send the output to the x0x maintainers. |
-| Daemon not running | Run `~/.local/bin/x0x start`, then `~/.local/bin/x0x health`. On a box with no systemd, run `x0x start` again after each restart. |
-
-FAILED:
-
-```text
-x0x install FAILED at step <N>: <step name>.
-  Command:  <the command>
-  Output:   <the last lines of output>
-  Changed so far: <steps that completed>
-Next: <one concrete action for the human>. For a diagnostic report, run
-  ~/.local/bin/x0x doctor
-```
-
-Then always print the undo commands below. Do not run them.
 
 ## Undo
 
-Each command below undoes one part. The human chooses what to run.
+The person never runs these. If they ask to undo something, explain in
+plain words what you will undo, for example "I'll stop x0x from starting
+when you log in. OK?", and run the command only after a clear yes.
 
-| Undo | Command |
-|---|---|
-| Remove one enrolled agent and revoke its token | `~/.local/bin/x0x harness remove <label>` |
-| Remove the x0x hooks from agent config files | `~/.local/bin/x0x harness setup --remove` |
-| Stop starting the daemon at login | `~/.local/bin/x0x autostart --remove` (not needed on a box with no systemd: nothing was set up) |
-| Stop the daemon now | `~/.local/bin/x0x stop` (on a box with no systemd, it stays stopped until someone runs `x0x start`) |
-| Remove a linked machine | `~/.local/bin/x0x sync revoke <machine_id>` |
-| Withdraw DM access you granted (optional step, not part of the install) | See [docs/grant-dm-access.md](docs/grant-dm-access.md) |
-| Remove the binaries, autostart and hooks; keep keys and data | `~/.local/bin/x0x uninstall` (asks to confirm) |
-| Delete ALL x0x keys and data. Cannot be undone. | `~/.local/bin/x0x purge` (asks to confirm) |
+| Undo | Say | Command (you run it) |
+|---|---|---|
+| Remove one enrolled agent and revoke its token | "disconnect <assistant> from x0x" | `"$X0X" harness remove <label>` |
+| Remove the x0x hooks from agent config files | "remove x0x from your assistants' settings" | `"$X0X" harness setup --remove` |
+| Stop starting the daemon at login | "stop x0x from starting when you log in" | `"$X0X" autostart --remove` (nothing to do on a box with no systemd) |
+| Stop the daemon now | "stop x0x for now" | `"$X0X" stop` |
+| Withdraw DM access granted to another person | "stop someone else's assistants messaging yours" | See [docs/grant-dm-access.md](docs/grant-dm-access.md) |
+| Remove the binaries, autostart and hooks; keep keys and data | "remove x0x from this computer, but keep your secret and history" | `printf 'y\n' \| "$X0X" uninstall` (it asks `Proceed? [y/N]`; answer only with the person's yes) |
+
+Do not run `x0x purge`. It deletes all x0x keys and data for good and asks
+for several typed confirmations. If the person asks to delete everything,
+explain that it cannot be undone, and leave it to them with a helper.
