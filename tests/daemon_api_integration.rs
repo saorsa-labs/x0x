@@ -2927,6 +2927,7 @@ async fn daemon_api_diagnostics_connect() {
     assert!(r["reconnect"]["bounded_redial"].is_object());
     assert!(r["reconnect"]["bounded_redial"]["attempts"].is_number());
     assert!(r["reconnect"]["bounded_redial"]["successes"].is_number());
+    assert!(r["reconnect"]["bounded_redial"]["superseded"].is_number());
 }
 
 #[tokio::test]

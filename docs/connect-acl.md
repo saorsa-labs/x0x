@@ -217,7 +217,8 @@ Returns the [`ConnectDiagnosticsSnapshot`](../src/connect/diagnostics.rs):
     "in_flight": 0,
     "bounded_redial": {
       "attempts": 0,
-      "successes": 0
+      "successes": 0,
+      "superseded": 0
     }
   }
 }
@@ -237,7 +238,8 @@ The `reconnect` block tracks bounded background redials for transport-dropped co
 | `peers_tracked` | Disconnected peers currently tracked in the backoff table |
 | `in_flight` | Redial attempts currently executing |
 | `bounded_redial.attempts` | Outbound dials started by the immediate post-disconnect bounded redial (`schedule_reconnect`); does not add to `reconnect.attempts` |
-| `bounded_redial.successes` | Bounded-redial dials that re-established a connection, including a dial still in progress when the peer connected; does not add to `reconnect.successes` |
+| `bounded_redial.successes` | Bounded-redial dials that returned a connection to the target peer (a bootstrap-cache dial also returns one when the peer is already connected); does not add to `reconnect.successes` |
+| `bounded_redial.superseded` | Bounded-redial dials stopped before they returned: a one-sided repair claimed the peer, the peer connected (by this dial or by another path) and the redial task was aborted, or the daemon shut down; counted as neither a success nor a failure |
 
 The `denial_breakdown` map is keyed by `ConnectDenialReason` in `snake_case`:
 

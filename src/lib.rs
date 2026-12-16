@@ -28249,11 +28249,10 @@ impl BoundedRedialDial {
 
 impl Drop for BoundedRedialDial {
     fn drop(&mut self) {
-        // The PeerConnected handler aborts the redial task when the peer
-        // connects, which usually happens while this dial's future is still
-        // pending, so an unfinished dial means the connection came back.
+        // A dial dropped before it returned (repair claim, PeerConnected
+        // abort, shutdown) has no outcome of its own to report.
         if self.pending {
-            self.diagnostics.record_bounded_redial_success();
+            self.diagnostics.record_bounded_redial_superseded();
         }
     }
 }
@@ -28556,7 +28555,7 @@ fn schedule_reconnect(
                     ) => Some(result),
                 };
                 let Some(dial_result) = dial_result else {
-                    dial.finish(false);
+                    drop(dial);
                     repair_claimed = true;
                     break;
                 };
@@ -28662,7 +28661,7 @@ fn schedule_reconnect(
                     result = network.connect_cached_peer(peer_id) => Some(result),
                 };
                 let Some(phase2_result) = phase2_result else {
-                    dial.finish(false);
+                    drop(dial);
                     drop(permit);
                     continue;
                 };
@@ -42195,6 +42194,22 @@ mod tests {
             .is_none());
     }
 
+    #[test]
+    fn bounded_redial_dial_counts_outcome_once() {
+        let diagnostics = std::sync::Arc::new(connect::ReconnectDiagnostics::new());
+        BoundedRedialDial::start(&diagnostics).finish(false);
+        BoundedRedialDial::start(&diagnostics).finish(true);
+        drop(BoundedRedialDial::start(&diagnostics));
+        assert_eq!(
+            diagnostics.snapshot().bounded_redial,
+            connect::BoundedRedialCounts {
+                attempts: 3,
+                successes: 1,
+                superseded: 1,
+            }
+        );
+    }
+
     /// Proactive reconnect: after a known peer's connection is dropped
     /// (simulating a daemon restart / transport idle timeout), x0x must
     /// schedule bounded backoff reconnect attempts and recover a direct
@@ -42314,8 +42329,15 @@ mod tests {
         // under full-suite CPU contention.)
         let reconnect_deadline = tokio::time::Instant::now()
             + std::time::Duration::from_secs(90) * test_time_multiplier();
+        // The PeerConnected abort can cut the winning dial off before it
+        // returns, so the dial is counted as a success or as superseded.
+        let redial_settled = |c: &connect::ReconnectDiagnosticsSnapshot| {
+            c.bounded_redial.successes + c.bounded_redial.superseded >= 1
+        };
         while tokio::time::Instant::now() < reconnect_deadline {
-            if alice_network.is_connected(&bob_peer).await {
+            if alice_network.is_connected(&bob_peer).await
+                && redial_settled(&redial_diagnostics.snapshot())
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -42326,8 +42348,13 @@ mod tests {
              within the backoff window"
         );
         let counters = redial_diagnostics.snapshot();
-        assert_eq!(counters.bounded_redial.successes, 1, "{counters:?}");
-        assert!(counters.bounded_redial.attempts >= 1, "{counters:?}");
+        assert!(redial_settled(&counters), "{counters:?}");
+        assert!(counters.bounded_redial.successes <= 1, "{counters:?}");
+        assert!(
+            counters.bounded_redial.attempts
+                >= counters.bounded_redial.successes + counters.bounded_redial.superseded,
+            "{counters:?}"
+        );
         assert_eq!(counters.attempts, 0, "{counters:?}");
         assert_eq!(counters.successes, 0, "{counters:?}");
 

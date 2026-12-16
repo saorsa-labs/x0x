@@ -132,6 +132,7 @@ pub struct ReconnectPathCounts {
 pub struct BoundedRedialCounts {
     pub attempts: u64,
     pub successes: u64,
+    pub superseded: u64,
 }
 
 /// Serializable diagnostics snapshot for the background online reconnector.
@@ -162,6 +163,7 @@ pub struct ReconnectDiagnostics {
     in_flight: AtomicUsize,
     bounded_redial_attempts: AtomicU64,
     bounded_redial_successes: AtomicU64,
+    bounded_redial_superseded: AtomicU64,
 }
 
 impl ReconnectDiagnostics {
@@ -221,6 +223,11 @@ impl ReconnectDiagnostics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_bounded_redial_superseded(&self) {
+        self.bounded_redial_superseded
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> ReconnectDiagnosticsSnapshot {
         ReconnectDiagnosticsSnapshot {
@@ -244,6 +251,7 @@ impl ReconnectDiagnostics {
             bounded_redial: BoundedRedialCounts {
                 attempts: self.bounded_redial_attempts.load(Ordering::Relaxed),
                 successes: self.bounded_redial_successes.load(Ordering::Relaxed),
+                superseded: self.bounded_redial_superseded.load(Ordering::Relaxed),
             },
         }
     }
