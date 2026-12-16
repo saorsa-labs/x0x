@@ -557,7 +557,7 @@ async fn queue_after_ack_timeout(
         if let Some((msg_id, created)) = history_row {
             if created {
                 state.agent.remove_queued_dm(msg_id);
-            } else {
+            } else if status != StatusCode::CONFLICT {
                 let fallback_state = if matches!(e, x0x::dm::DmError::Timeout { .. }) {
                     x0x::history::DmDeliveryState::AckUnknown
                 } else {
@@ -4906,6 +4906,145 @@ mod tests {
             state_of(rid_full_existing),
             Some(DmDeliveryState::AckUnknown)
         );
+    }
+
+    #[tokio::test]
+    async fn opt_in_queue_in_flight_refusal_preserves_pending_history_row() {
+        use super::super::direct_outbox::{DirectSendNow, DirectSendTransport, TransportFuture};
+        use x0x::history::DmDeliveryState;
+
+        struct BlockingTransport {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        impl DirectSendTransport for BlockingTransport {
+            fn recipient_blocked(
+                &self,
+                _recipient: x0x::identity::AgentId,
+            ) -> TransportFuture<'_, bool> {
+                Box::pin(async { false })
+            }
+
+            fn send(
+                &self,
+                _recipient: x0x::identity::AgentId,
+                _payload: Vec<u8>,
+                _config: x0x::dm::DmSendConfig,
+                _budget: Duration,
+            ) -> TransportFuture<'_, Result<(), x0x::dm::DmError>> {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(())
+                })
+            }
+        }
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let history = state.agent.history().expect("history").clone();
+        state.direct_send_outbox.mirror_outcomes_to(history.clone());
+        let me = state.agent.agent_id();
+        let peer = test_agent_id(13);
+
+        let state_of = |rid: [u8; 16]| {
+            let msg_id = x0x::history::HistoryRecord::compute_local_send_msg_id(&rid, b"hello");
+            history
+                .store()
+                .dm_delivery_states(&[msg_id])
+                .expect("states")
+                .get(&msg_id)
+                .copied()
+        };
+
+        let lid = "hist-inflight";
+        let rid = x0x::dm::DmLogicalId::parse(lid)
+            .expect("valid")
+            .request_id(me, peer);
+        assert!(state
+            .agent
+            .record_requeued_dm(&peer, b"hello", rid)
+            .await
+            .is_some());
+        assert_eq!(state_of(rid), Some(DmDeliveryState::Pending));
+
+        let obligation = queued_obligation(
+            lid,
+            DirectSendOptions::default(),
+            peer,
+            b"other".to_vec(),
+            (now_unix_ms() + 60_000, rid),
+            now_unix_ms(),
+        );
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(obligation, no_ledger_record())
+                .await,
+            super::super::direct_outbox::EnqueueOutcome::Queued
+        );
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let transport = BlockingTransport {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        };
+        let state_for_step = Arc::clone(&state);
+        let step_task = tokio::spawn(async move {
+            state_for_step
+                .direct_send_outbox
+                .step(
+                    DirectSendNow::current(),
+                    &|_| no_ledger_record(),
+                    &transport,
+                )
+                .await;
+        });
+        started.notified().await;
+
+        let refused_publish = queue_after_ack_timeout(
+            &state,
+            &x0x::dm::DmError::PublishFailed(
+                "in-flight ACK registry replaced our waiter".to_string(),
+            ),
+            queue_for(60_000),
+            Some(lid),
+            Some(rid),
+            peer,
+        )
+        .await;
+        assert!(refused_publish.is_none());
+
+        let refused_timeout = queue_after_ack_timeout(
+            &state,
+            &published_timeout(24_000),
+            queue_for(60_000),
+            Some(lid),
+            Some(rid),
+            peer,
+        )
+        .await;
+        assert!(refused_timeout.is_none());
+
+        let _ = state
+            .agent
+            .record_requeued_dm(&peer, b"barrier", [0xef; 16])
+            .await;
+        assert_eq!(state_of(rid), Some(DmDeliveryState::Pending));
+
+        release.notify_one();
+        step_task.await.expect("step task");
+        let _ = state
+            .agent
+            .record_requeued_dm(&peer, b"barrier-after", [0xed; 16])
+            .await;
+        assert_eq!(state_of(rid), Some(DmDeliveryState::Delivered));
     }
 
     #[tokio::test]
