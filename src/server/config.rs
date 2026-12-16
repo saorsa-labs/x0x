@@ -22,7 +22,7 @@
 //! scalar without registering it here degrades gracefully: that key simply
 //! would not be diagnosed if misplaced — it never causes a spurious warning.
 
-use super::DaemonConfig;
+use super::{DaemonConfig, InstanceName};
 
 /// The TOML section a root-owned key belongs to (always the file root).
 const ROOT_SECTION: &str = "top level";
@@ -372,9 +372,9 @@ pub fn read_show_parked_from_toml(path: &std::path::Path) -> Option<bool> {
 
 /// Default `config.toml` path for an unnamed or named instance.
 #[must_use]
-pub fn default_config_path_for(instance_name: Option<&str>) -> std::path::PathBuf {
+pub fn default_config_path_for(instance_name: Option<&InstanceName>) -> std::path::PathBuf {
     let dir_name = match instance_name {
-        Some(name) => format!("x0x-{name}"),
+        Some(name) => format!("x0x-{}", name.as_str()),
         None => "x0x".to_string(),
     };
     dirs::config_dir()
@@ -745,5 +745,22 @@ enabled = false
             Some(OsStr::new("garbage")),
             Some(&cfg_false)
         ));
+    }
+
+    #[test]
+    fn default_config_path_for_handles_default_and_named_instances() {
+        let default_path = default_config_path_for(None);
+        assert!(
+            default_path.ends_with("x0x/config.toml") || default_path.ends_with("x0x\\config.toml"),
+            "unexpected default path: {default_path:?}"
+        );
+
+        let alice = InstanceName::try_from("alice".to_owned()).expect("valid instance name");
+        let named_path = default_config_path_for(Some(&alice));
+        assert!(
+            named_path.ends_with("x0x-alice/config.toml")
+                || named_path.ends_with("x0x-alice\\config.toml"),
+            "unexpected named path: {named_path:?}"
+        );
     }
 }

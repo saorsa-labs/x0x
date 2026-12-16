@@ -324,13 +324,8 @@ async fn run_daemon() -> anyhow::Result<()> {
     // plane (David, 2026-09-29); one with no file keeps unset = prod.
     // `[gui_show]` reload follows this same path, including the default file
     // when startup loaded it without `--config`.
-    let config_dir_name = match &cli_instance_name {
-        Some(name) => format!("x0x-{}", name.as_str()),
-        None => "x0x".to_string(),
-    };
-    let default_config_path = dirs::config_dir()
-        .map(|d| d.join(&config_dir_name).join("config.toml"))
-        .unwrap_or_else(|| PathBuf::from("/etc/x0x/config.toml"));
+    let default_config_path =
+        x0x::server::config::default_config_path_for(cli_instance_name.as_ref());
     let loaded_config_path =
         x0x::gui::startup_config_path(config_path.as_deref().map(Path::new), &default_config_path);
     let config_file_loaded = loaded_config_path.is_some();

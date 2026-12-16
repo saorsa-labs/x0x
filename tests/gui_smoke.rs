@@ -2069,11 +2069,13 @@ function makeEl(id=''){
 
   const netHtml=ctx.renderNetwork();
   assert(!netHtml.includes('refreshDiagExec'),'launch network hides Exec card');
+  assert(!netHtml.includes('Discovered Machines'),'launch network hides Discovered Machines');
 
   const setHtml=ctx.renderSettings();
   assert(setHtml.includes('id="set-show-parked"'),'settings includes toggle');
   assert(!setHtml.includes('id="set-show-parked" checked'),'toggle unchecked by default');
   assert(!setHtml.includes('Symphony Daemon'),'launch settings hides Symphony Daemon');
+  assert(!setHtml.includes('Cross-Machine Sync'),'launch settings hides Cross-Machine Sync');
 
   const aboutHtml=ctx.renderAbout();
   assert(!aboutHtml.includes('AI Swarms'),'launch about hides AI Swarms');
@@ -2086,38 +2088,64 @@ function makeEl(id=''){
   assert.equal(ctx.isShowParked(),false);
   store.delete('x0x_v2_show_parked');
 
-  // 3. /status network failure & HTTP 500 fail closed without throwing.
+  // 3. /status network failure & HTTP 500 fail closed without throwing, and matching show_parked=false avoids re-render.
+  let sidebarCalls=0,viewCalls=0;
+  const origRenderSidebar=ctx.renderSidebar,origRenderView=ctx.renderView;
+  ctx.renderSidebar=()=>{sidebarCalls++;return origRenderSidebar();};
+  ctx.renderView=()=>{viewCalls++;return origRenderView();};
+
   nextStatus=null;
   await ctx.fetchDaemonStatus();
   assert.equal(ctx.isShowParked(),false);
   nextStatus={ok:false,_http_status:500,error:'boom'};
   await ctx.fetchDaemonStatus();
   assert.equal(ctx.isShowParked(),false);
+  for(const v of ['network','settings','space']){
+    S.set('view',v);
+    sidebarCalls=0;viewCalls=0;
+    nextStatus={ok:true,show_parked:false};
+    await ctx.fetchDaemonStatus();
+    assert.equal(sidebarCalls,0,'no sidebar re-render when show_parked stays false on '+v);
+    assert.equal(viewCalls,0,'no view re-render when show_parked stays false on '+v);
+  }
 
-  // 4. Daemon /status with show_parked: true enables parked surface when localStorage is unset.
+  // 4. Daemon /status with show_parked: true transitions false -> true and re-renders once when localStorage is unset.
+  S.set('view','space');
+  sidebarCalls=0;viewCalls=0;
   nextStatus={ok:true,show_parked:true};
   await ctx.fetchDaemonStatus();
   assert.equal(ctx.isShowParked(),true);
   assert.equal(bodyEl.classList.contains('show-parked'),true);
-  ctx.renderSidebar();
+  assert.equal(sidebarCalls,1,'sidebar re-renders once on false -> true');
+  assert.equal(viewCalls,1,'view re-renders once on false -> true');
   assert(getEl('sb-spaces').innerHTML.includes('Board'),'daemon show_parked=true reveals sidebar Board');
   const fullSpaceHtml=ctx.renderSpace();
   for(const tab of ['Chat','Board','Files','Swarm','Feed','Wiki','Web','Scratch']){
     assert(fullSpaceHtml.includes('>'+tab+'</button>'),'daemon show_parked=true shows '+tab);
   }
-  assert(ctx.renderNetwork().includes('refreshDiagExec'),'daemon show_parked=true shows Exec');
+  const fullNet=ctx.renderNetwork();
+  assert(fullNet.includes('refreshDiagExec'),'daemon show_parked=true shows Exec');
+  assert(fullNet.includes('Discovered Machines'),'daemon show_parked=true shows Discovered Machines');
   const fullSet=ctx.renderSettings();
   assert(fullSet.includes('id="set-show-parked" checked'));
   assert(fullSet.includes('Symphony Daemon'));
+  assert(fullSet.includes('Cross-Machine Sync'));
   const fullAbout=ctx.renderAbout();
   assert(fullAbout.includes('AI Swarms'));
   assert(fullAbout.includes('voice and video calling'));
 
-  // 5. Explicit user toggle overrides daemon status and persists.
+  // 5. Explicit user toggle overrides daemon status and persists without re-rendering on mismatched /status.
   ctx.setShowParked(false);
   assert.equal(ctx.isShowParked(),false);
   assert.equal(store.get('x0x_v2_show_parked'),'false');
   assert.equal(bodyEl.classList.contains('show-parked'),false);
+  S.set('view','settings');
+  sidebarCalls=0;viewCalls=0;
+  nextStatus={ok:true,show_parked:true};
+  await ctx.fetchDaemonStatus();
+  assert.equal(ctx.isShowParked(),false);
+  assert.equal(sidebarCalls,0,'localStorage override prevents sidebar re-render on /status');
+  assert.equal(viewCalls,0,'localStorage override prevents view re-render on /status');
 
   // 6. Deep links still render even with toggle off.
   ctx.navigate('mls');
@@ -2133,6 +2161,16 @@ function makeEl(id=''){
   ctx.setShowParked(true);
   assert.equal(ctx.isShowParked(),true);
   assert.equal(store.get('x0x_v2_show_parked'),'true');
+
+  // 7. In-memory fallback works if localStorage throws.
+  ctx.renderSidebar=origRenderSidebar;
+  ctx.renderView=origRenderView;
+  storage.getItem=()=>{throw new Error('storage disabled');};
+  storage.setItem=()=>{throw new Error('storage disabled');};
+  ctx.setShowParked(false);
+  assert.equal(ctx.isShowParked(),false);
+  ctx.setShowParked(true);
+  assert.equal(ctx.isShowParked(),true);
   console.log('PASS gui_parked_visibility_defaults_toggle_deep_links_and_status_failure');
 })();
 "#,

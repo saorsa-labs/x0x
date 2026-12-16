@@ -146,7 +146,7 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
             (
                 "grant",
                 "Share a subset of agents with another user or agent",
-                CommandSurface::Parked,
+                CommandSurface::Launch,
             ),
             (
                 "names",
@@ -422,7 +422,14 @@ fn build_cli_command(show_parked: bool) -> clap::Command {
 }
 
 fn resolve_cli_show_parked(instance_name: Option<&str>) -> bool {
-    let cfg = x0x::server::config::default_config_path_for(instance_name);
+    let validated = match instance_name {
+        Some(raw) => match x0x::server::InstanceName::try_from(raw.to_owned()) {
+            Ok(valid) => Some(valid),
+            Err(_) => return false,
+        },
+        None => None,
+    };
+    let cfg = x0x::server::config::default_config_path_for(validated.as_ref());
     x0x::server::config::resolve_show_parked(
         std::env::var_os("X0X_SHOW_PARKED").as_deref(),
         Some(&cfg),
@@ -493,15 +500,52 @@ fn preprocess_cli_args(
                 continue;
             }
         }
-        rewritten.push(arg.clone());
-        if arg == "help"
-            && args
-                .get(i + 1..)
-                .is_some_and(|rest| rest.len() == 1 && rest[0] == "--all")
-        {
-            force_all_help = true;
+        if arg == "help" {
+            let help_idx = rewritten.len();
+            rewritten.push(arg.clone());
+            let mut hoisted_flags = Vec::new();
+            let mut after_help = Vec::new();
+            let mut j = i + 1;
+            while j < args.len() {
+                let rest_arg = &args[j];
+                if rest_arg == "--" {
+                    after_help.extend(args[j..].iter().cloned());
+                    break;
+                }
+                if rest_arg == "--name" {
+                    if let Some(val) = args.get(j + 1) {
+                        if let Some(s) = val.to_str() {
+                            instance_name = Some(s.to_string());
+                        }
+                        hoisted_flags.push(rest_arg.clone());
+                        hoisted_flags.push(val.clone());
+                        j += 2;
+                        continue;
+                    }
+                    after_help.push(rest_arg.clone());
+                    j += 1;
+                    continue;
+                }
+                if let Some(val) = rest_arg.to_str().and_then(|s| s.strip_prefix("--name=")) {
+                    instance_name = Some(val.to_string());
+                    hoisted_flags.push(rest_arg.clone());
+                    j += 1;
+                    continue;
+                }
+                after_help.push(rest_arg.clone());
+                j += 1;
+            }
+            if !hoisted_flags.is_empty() {
+                rewritten.splice(help_idx..help_idx, hoisted_flags);
+            }
+            if after_help.len() == 1 && after_help[0] == "--all" {
+                force_all_help = true;
+            } else {
+                rewritten.extend(after_help);
+            }
             break;
         }
+        rewritten.push(arg.clone());
         rewritten.extend(args[i + 1..].iter().cloned());
         break;
     }
@@ -5253,7 +5297,7 @@ const TREE_SECTIONS: &[TreeSection] = &[
                 lines: &["acl                Manage connect/exec ACL entries"],
             },
             TreeNode {
-                surface: CommandSurface::Parked,
+                surface: CommandSurface::Launch,
                 lines: &["grant              Share a subset of agents with another user or agent"],
             },
             TreeNode {
@@ -6606,6 +6650,7 @@ mod tests {
                 "onboard",
                 "owner",
                 "home",
+                "grant",
                 "group",
                 "direct",
                 "history",
@@ -6721,7 +6766,51 @@ mod tests {
                 .try_get_matches_from(["x0x", "direct", "send", "--help"])
                 .expect_err("--help displays and exits via DisplayHelp");
             assert_eq!(err_nested.to_string(), err_flag.to_string());
+
+            let (rewritten_trail, inst_trail, all_trail) =
+                preprocess_cli_args(to_os(&["x0x", "help", "--name", "alice"]));
+            assert_eq!(rewritten_trail, to_os(&["x0x", "--name", "alice", "help"]));
+            assert_eq!(inst_trail.as_deref(), Some("alice"));
+            assert!(!all_trail);
+            let err_trail = build_cli_command(false)
+                .try_get_matches_from(rewritten_trail)
+                .expect_err("help --name alice displays and exits via DisplayHelp");
+            assert_eq!(err_trail.kind(), clap::error::ErrorKind::DisplayHelp);
+
+            let (rewritten_all_trail, inst_all_trail, all_all_trail) =
+                preprocess_cli_args(to_os(&["x0x", "help", "--all", "--name", "alice"]));
+            assert_eq!(
+                rewritten_all_trail,
+                to_os(&["x0x", "--name", "alice", "help"])
+            );
+            assert_eq!(inst_all_trail.as_deref(), Some("alice"));
+            assert!(all_all_trail);
+            let err_all_trail = build_cli_command(true)
+                .try_get_matches_from(rewritten_all_trail)
+                .expect_err("help --all --name alice displays and exits via DisplayHelp");
+            assert_eq!(err_all_trail.kind(), clap::error::ErrorKind::DisplayHelp);
+
+            let (rewritten_name_all, inst_name_all, all_name_all) =
+                preprocess_cli_args(to_os(&["x0x", "help", "--name", "alice", "--all"]));
+            assert_eq!(
+                rewritten_name_all,
+                to_os(&["x0x", "--name", "alice", "help"])
+            );
+            assert_eq!(inst_name_all.as_deref(), Some("alice"));
+            assert!(all_name_all);
+
+            let (rewritten_eq, inst_eq, all_eq) =
+                preprocess_cli_args(to_os(&["x0x", "help", "--name=alice", "--all"]));
+            assert_eq!(rewritten_eq, to_os(&["x0x", "--name=alice", "help"]));
+            assert_eq!(inst_eq.as_deref(), Some("alice"));
+            assert!(all_eq);
         });
+    }
+
+    #[test]
+    fn resolve_cli_show_parked_rejects_invalid_instance_name() {
+        assert!(!resolve_cli_show_parked(Some("../evil")));
+        assert!(!resolve_cli_show_parked(Some("a/b")));
     }
 
     #[test]

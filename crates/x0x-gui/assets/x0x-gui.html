@@ -729,9 +729,11 @@ const LS={
   set(k,v){try{localStorage.setItem('x0x_v2_'+k,JSON.stringify(v))}catch(e){}},
   del(k){try{localStorage.removeItem('x0x_v2_'+k)}catch(e){}}
 };
+let showParkedOverride=null;
 function isShowParked(){
   const local=LS.get('show_parked',null);
   if(typeof local==='boolean')return local;
+  if(typeof showParkedOverride==='boolean')return showParkedOverride;
   return S.get('showParked')===true;
 }
 function applyParkedVisibility(){
@@ -740,7 +742,9 @@ function applyParkedVisibility(){
   }
 }
 function setShowParked(enabled){
-  LS.set('show_parked',!!enabled);
+  const val=!!enabled;
+  showParkedOverride=val;
+  LS.set('show_parked',val);
   applyParkedVisibility();
   renderSidebar();
   renderView();
@@ -748,10 +752,13 @@ function setShowParked(enabled){
 async function fetchDaemonStatus(){
   const r=await api('/status');
   if(r&&r.ok&&typeof r.show_parked==='boolean'){
+    const prev=isShowParked();
     S.set('showParked',r.show_parked);
-    applyParkedVisibility();
-    renderSidebar();
-    if(['space','network','settings','about'].includes(S.get('view')))renderView();
+    if(isShowParked()!==prev){
+      applyParkedVisibility();
+      renderSidebar();
+      if(['space','network','settings','about'].includes(S.get('view')))renderView();
+    }
   }
 }
 
@@ -5319,7 +5326,7 @@ function renderNetwork(){
     <table><thead><tr><th>Peer ID</th><th>Health</th><th>Probe RTT</th><th>State</th></tr></thead><tbody id="n-peers"></tbody></table>
     <div id="n-peer-events" style="margin-top:var(--sp2);font-size:11px;color:var(--tx3);max-height:96px;overflow:auto"></div>
   </div>
-  <h3>Discovered Machines</h3>
+  ${isShowParked()?`<h3>Discovered Machines</h3>
   <div class="card mb2">
     <div class="row mb" style="gap:var(--sp2)">
       <input id="n-machine-id" placeholder="Machine ID" style="flex:1;font-size:11px">
@@ -5333,7 +5340,7 @@ function renderNetwork(){
     </div>
     <div id="n-machines" style="font-size:12px;color:var(--tx2)">—</div>
     <pre id="n-machine-out" style="margin-top:var(--sp3);font-size:11px;color:var(--tx3);white-space:pre-wrap;max-height:180px;overflow:auto"></pre>
-  </div>
+  </div>`:''}
   <h3>Bootstrap Cache</h3>
   <div class="card" id="n-cache" style="font-size:12px">—</div>`;
 }
@@ -5523,7 +5530,7 @@ async function pollNetworkView(){
       tb.innerHTML=rows.join('');
     }
   }
-  await pollMachineDiscovery(false);
+  if(isShowParked())await pollMachineDiscovery(false);
   const c=await api('/network/bootstrap-cache');
   if(c&&c.ok){
     const el=document.getElementById('n-cache');
@@ -6327,7 +6334,7 @@ function renderSettings(){
     <div class="row"><input id="set-name" value="${esc(LS.get('display_name',''))}" placeholder="Your name"><button class="pri" onclick="saveName()">Save</button></div>
     <div style="font-size:11px;color:var(--tx3);margin-top:4px">Shown in chat messages and your identity card.</div>
   </div>
-  <div class="card mb2" id="sync-panel">
+  ${isShowParked()?`<div class="card mb2" id="sync-panel">
     <h3 style="margin-top:0">Cross-Machine Sync (Tier 1)</h3>
     <p style="font-size:11px;color:var(--tx3);margin:0 0 var(--sp2)">Owner-enrolled devices replicate names, the Home roster, and the agent issuance journal between your machines (ADR-0041).</p>
     <div id="sync-devices" style="font-size:12px;color:var(--tx2)">Loading devices…</div>
@@ -6335,7 +6342,7 @@ function renderSettings(){
       <button class="pri" onclick="enrollThisMachine()">&#128279; Enroll This Machine</button>
       <button onclick="loadSyncDevices()">Refresh</button>
     </div>
-  </div>
+  </div>`:''}
   ${isShowParked()?`<div class="card mb2">
     <h3 style="margin-top:0">Symphony Daemon</h3>
     <div class="row" style="gap:var(--sp2);flex-wrap:wrap">
@@ -6373,7 +6380,7 @@ function renderSettings(){
   </div>`;
 }
 
-function mountSettings(){loadSyncDevices();}
+function mountSettings(){if(isShowParked())loadSyncDevices();}
 
 async function loadSyncDevices(){
   const el=document.getElementById('sync-devices');

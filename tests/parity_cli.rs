@@ -756,19 +756,23 @@ fn run_cli_with_scratch_env(
         .unwrap_or_else(|e| panic!("failed to spawn {}: {e}", bin_path()))
 }
 
-fn scratch_config_path(scratch: &std::path::Path) -> std::path::PathBuf {
+fn scratch_named_config_path(scratch: &std::path::Path, dir_name: &str) -> std::path::PathBuf {
     #[cfg(target_os = "macos")]
     {
         scratch
             .join("Library")
             .join("Application Support")
-            .join("x0x")
+            .join(dir_name)
             .join("config.toml")
     }
     #[cfg(not(target_os = "macos"))]
     {
-        scratch.join(".config").join("x0x").join("config.toml")
+        scratch.join(".config").join(dir_name).join("config.toml")
     }
+}
+
+fn scratch_config_path(scratch: &std::path::Path) -> std::path::PathBuf {
+    scratch_named_config_path(scratch, "x0x")
 }
 
 #[test]
@@ -784,6 +788,14 @@ fn root_help_all_and_env_and_config_reveal_parked_commands() {
     );
     assert!(default_text.contains("direct"), "missing launch command");
     assert!(default_text.contains("store"), "missing launch command");
+    assert!(
+        default_text.contains("\n  grant "),
+        "grant must be on default launch help:\n{default_text}"
+    );
+    assert!(
+        default_text.contains("\n  trust "),
+        "trust must be on default launch help:\n{default_text}"
+    );
     for parked in ["\n  call ", "\n  exec ", "\n  mls ", "\n  ai "] {
         assert!(
             !default_text.contains(parked),
@@ -847,6 +859,44 @@ fn root_help_all_and_env_and_config_reveal_parked_commands() {
         !override_text.contains("\n  call "),
         "X0X_SHOW_PARKED=0 must override config.toml:\n{override_text}"
     );
+
+    let alice_cfg = scratch_named_config_path(scratch.path(), "x0x-alice");
+    std::fs::create_dir_all(alice_cfg.parent().expect("parent")).expect("create alice config dir");
+    std::fs::write(&alice_cfg, "show_parked = true\n").expect("write alice config.toml");
+
+    let alice_help = run_cli_with_scratch_env(scratch.path(), &["help", "--name", "alice"], &[]);
+    assert!(
+        alice_help.status.success(),
+        "x0x help --name alice failed: {}",
+        String::from_utf8_lossy(&alice_help.stderr)
+    );
+    let alice_text = String::from_utf8_lossy(&alice_help.stdout);
+    assert!(
+        alice_text.contains("\n  call "),
+        "x0x help --name alice must read x0x-alice/config.toml:\n{alice_text}"
+    );
+
+    let bob_all_help =
+        run_cli_with_scratch_env(scratch.path(), &["help", "--all", "--name", "bob"], &[]);
+    assert!(
+        bob_all_help.status.success(),
+        "x0x help --all --name bob failed: {}",
+        String::from_utf8_lossy(&bob_all_help.stderr)
+    );
+    let bob_text = String::from_utf8_lossy(&bob_all_help.stdout);
+    assert!(
+        bob_text.contains("\n  call "),
+        "x0x help --all --name bob must reveal parked commands:\n{bob_text}"
+    );
+
+    let bad_name_help =
+        run_cli_with_scratch_env(scratch.path(), &["--name", "../evil", "--help"], &[]);
+    assert!(bad_name_help.status.success());
+    let bad_name_text = String::from_utf8_lossy(&bad_name_help.stdout);
+    assert!(
+        !bad_name_text.contains("\n  call "),
+        "invalid --name must fail closed to launch surface:\n{bad_name_text}"
+    );
 }
 
 #[test]
@@ -859,6 +909,8 @@ fn tree_default_hides_parked_and_tree_all_shows_full_tree() {
     assert!(default_text.contains("direct send"));
     assert!(default_text.contains("group list"));
     assert!(default_text.contains("store list"));
+    assert!(default_text.contains("+-- grant "));
+    assert!(default_text.contains("trust set"));
     assert!(default_text.contains("Parked features hidden — run 'x0x tree --all'"));
     assert!(!default_text.contains("harness inbox"));
     for parked in ["mls list", "ai models list", "+-- exec ", "+-- call "] {
