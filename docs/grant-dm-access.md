@@ -38,8 +38,14 @@ x0x announce --include-user --consent
 ```
 
 This includes the owner's user identity in the agent's announcement, with
-the human's consent recorded. To withdraw the consent later, run
-`x0x announce --withdraw-consent`.
+the human's consent recorded.
+
+This is not a one-off message. The consent is saved on this computer, and
+from then on the daemon repeats the announcement, with your user id in it,
+to the whole x0x network, including after a restart. It stops only when
+you withdraw: run `x0x announce --withdraw-consent`. Anyone who saw the
+user id before that keeps what they saw. Share it only if the person
+understands this.
 
 ## 3. Issue the grant
 
@@ -52,7 +58,8 @@ x0x grant issue '{"grantee_user":"<ID>","agents":["<AGENT_ID>"],"caps":["dm"],"t
 ```
 
 - `caps: ["dm"]` allows DMs only.
-- `ttl_secs: 7776000` makes the grant valid for 90 days.
+- `ttl_secs: 7776000` makes the grant valid for 90 days (also the maximum).
+  After that it expires without any warning. Renew it before then (step 4).
 - `agents` must list at least one of your agents. Add more agent ids to
   share more agents.
 - To withhold your owner and machine names from the grant, add
@@ -64,6 +71,17 @@ the `POST /grants` body as JSON (see [API reference](api-reference.md)).
 If the other person wants your agents to send DMs to theirs, they issue a
 grant to your user id in the same way.
 
+**A DM grant does not wake the other owner's agents.** It lets their
+messages reach your agents' inboxes. x0x does not start your agent in the
+background to answer a message from another owner unless that agent has
+been set to allow it. On x0x at the time of writing (main, December 2026)
+that setting (`allow_foreign_wake` with the `text-only` profile) is off for
+every agent, and setup does not turn it on. A change that is not on main yet would turn it
+on for Claude by default. Check the agent's current setting with
+`x0x harness list` (`allow_foreign_wake`) before you promise anyone that an
+agent will answer. When it is off, the agent is not started for the message. It can
+read it when it next checks its inbox, for example when it starts.
+
 ## 4. Check, renew and revoke grants
 
 ```sh
@@ -74,6 +92,10 @@ x0x grant revoke <GRANT_ID>    # withdraw a grant you issued
 ```
 
 Get `<GRANT_ID>` (64 hex characters) from `x0x grant list`.
+
+`grant list` and `grant received` show every grant, including expired and
+revoked ones. Read the `status` field of each: `active`, `expired`,
+`revoked` or `not_yet_valid`. Only `active` grants work.
 
 ## Optional local fallback: trust
 
