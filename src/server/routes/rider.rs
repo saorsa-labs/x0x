@@ -2004,22 +2004,21 @@ fn verify_refresh_v2_pop(
     ))
 }
 
-/// Policy switch for decision D3 — decided by David on 16 Dec 2026 21:03 GMT
-/// ("Yes, one grant covers both ways"): whether an active, unrevoked received
+/// Policy switch for decision D3 (16 Dec 2026): one grant covers both ways —
+/// whether an active, unrevoked, accepted (non-stranger) received
 /// `ShareCap::Dm` grant authorizes outbound rider DMs (`POST /rider/dm/send`)
-/// to the grantor's covered target. Setting this to `false` restores
+/// to the grantor's covered target daemon. Setting this to `false` restores
 /// issued-only grant behaviour.
 pub(crate) const RECEIVED_DM_GRANT_ALLOWS_OUTBOUND: bool = true;
 
+/// Matches the grantor's inbound `ShareGrantStore::candidates_in` check:
+/// listing `target_daemon` covers that daemon and its riders, while a grant
+/// naming only a sub-agent without `target_daemon` does not cover the target.
 fn grant_covers_target(
     grant: &x0x::share_grant::ShareGrant,
     target_daemon: &x0x::identity::AgentId,
-    target_sub_agent: Option<&x0x::identity::AgentId>,
 ) -> bool {
-    if !grant.agents.contains(target_daemon) {
-        return false;
-    }
-    target_sub_agent.is_none_or(|sub| grant.agents.contains(sub))
+    grant.agents.contains(target_daemon)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2052,7 +2051,7 @@ pub(crate) fn received_dm_grant_admits_target(
             && grant.is_active_at(now_unix)
             && grant.caps.contains(&x0x::share_grant::ShareCap::Dm)
             && !revoked.is_share_grant_revoked(&grant.grant_id, &grant.owner)
-            && grant_covers_target(grant, target_daemon, target_sub_agent)
+            && grant_covers_target(grant, target_daemon)
     })
 }
 
@@ -2075,11 +2074,7 @@ async fn received_dm_grant_allows_outbound(
     target: &x0x::identity::AgentId,
     machine: &x0x::identity::MachineId,
     target_sub_agent: Option<&x0x::identity::AgentId>,
-    allow_received_grant: bool,
 ) -> Result<crate::owner_trust::NonblockingEval<bool>, Response> {
-    if !allow_received_grant {
-        return Ok(crate::owner_trust::NonblockingEval::Done(false));
-    }
     let owner_trust = state.agent.owner_trust();
     let Some(store) = owner_trust.share_grant_store() else {
         return Ok(crate::owner_trust::NonblockingEval::Done(false));
@@ -2090,13 +2085,25 @@ async fn received_dm_grant_allows_outbound(
     }
     let evaluated_at = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + x0x::share_grant::EVIDENCE_READ_BUDGET;
-    let candidates = match store
+    let mut candidates = match store
         .received_dm_candidates_before(now_unix, deadline)
         .await
     {
         Ok(candidates) => candidates,
         Err(()) => return Ok(crate::owner_trust::NonblockingEval::Busy),
     };
+    let local_owner = store.local_owner();
+    let local_agent = store.local_agent();
+    candidates.retain(|grant| {
+        let grantee_is_us = match grant.grantee {
+            x0x::share_grant::Grantee::Agent(agent) => agent == local_agent,
+            x0x::share_grant::Grantee::User(user) => local_owner == Some(user),
+        };
+        grantee_is_us
+            && grant.is_active_at(now_unix)
+            && grant.caps.contains(&x0x::share_grant::ShareCap::Dm)
+            && grant_covers_target(grant, target)
+    });
     if candidates.is_empty() {
         return Ok(crate::owner_trust::NonblockingEval::Done(false));
     }
@@ -2152,13 +2159,15 @@ async fn received_dm_grant_allows_outbound(
                 revoked.is_agent_revoked(sub) || revoked.is_binding_revoked(sub, machine)
             })
         {
-            return Err(target_blocked_error("the target daemon is revoked"));
+            return Err(target_blocked_error(
+                "the target daemon or sub-agent is revoked",
+            ));
         }
         if !received_dm_grant_admits_target(
-            allow_received_grant,
+            true,
             &candidates,
-            store.local_owner(),
-            store.local_agent(),
+            local_owner,
+            local_agent,
             target_owner,
             target,
             target_sub_agent,
@@ -2207,9 +2216,10 @@ async fn received_dm_grant_allows_outbound(
 /// It is the ladder the DM gate runs on inbound DMs (this daemon, a same-owner
 /// agent via owner trust, a `Trusted` or pinned contact, or a holder of a
 /// current issued `Dm` ShareGrant), plus — when
-/// [`RECEIVED_DM_GRANT_ALLOWS_OUTBOUND`] is enabled — an active, unrevoked
-/// received `Dm` ShareGrant whose verified grantor owns `target` and whose
-/// scope covers `target` (and `target_sub_agent` when present). Every other
+/// [`RECEIVED_DM_GRANT_ALLOWS_OUTBOUND`] is enabled — an active, unrevoked,
+/// accepted (non-stranger) received `Dm` ShareGrant whose verified grantor
+/// owns `target` and whose scope covers `target` (covering its riders too,
+/// while blocked or revoked `target_sub_agent` still denies). Every other
 /// target is refused with `403` and a reason. Returns the admitted target
 /// machine when an authority store names one, so `rider_dm_send` binds
 /// delivery to that machine.
@@ -2282,14 +2292,8 @@ async fn require_owner_allows_dm_with_policy(
                     x0x::trust::TrustDecision::Unknown | x0x::trust::TrustDecision::AcceptWithFlag
                 )
             {
-                match received_dm_grant_allows_outbound(
-                    state,
-                    target,
-                    &machine,
-                    target_sub_agent,
-                    allow_received_grant,
-                )
-                .await?
+                match received_dm_grant_allows_outbound(state, target, &machine, target_sub_agent)
+                    .await?
                 {
                     crate::owner_trust::NonblockingEval::Done(true) => {
                         decision = x0x::trust::TrustDecision::Accept;

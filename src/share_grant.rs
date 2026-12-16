@@ -1058,8 +1058,9 @@ impl ShareGrantStore {
         Ok(candidates)
     }
 
-    /// Bounded nonblocking snapshot of active received `ShareCap::Dm` grants
-    /// naming this install's agent or owner as grantee (#1239 pattern).
+    /// Bounded nonblocking snapshot of active, accepted (non-stranger) received
+    /// `ShareCap::Dm` grants naming this install's agent or owner as grantee
+    /// (#1239 pattern).
     pub(crate) async fn received_dm_candidates_before(
         &self,
         now_unix: u64,
@@ -1381,7 +1382,8 @@ fn candidates_in(
         .collect()
 }
 
-/// [`ShareGrantStore::received_dm_candidates_before`]'s filter over `state.received`.
+/// [`ShareGrantStore::received_dm_candidates_before`]'s filter over `state.received`,
+/// excluding unaccepted stranger-held grants in `stranger_received_ids`.
 fn received_dm_candidates_in(
     state: &std::sync::RwLock<StoreState>,
     local_owner: Option<UserId>,
@@ -1399,7 +1401,10 @@ fn received_dm_candidates_in(
                 Grantee::Agent(agent) => agent == local_agent,
                 Grantee::User(user) => local_owner == Some(user),
             };
-            grantee_is_us && g.is_active_at(now_unix) && g.caps.contains(&ShareCap::Dm)
+            grantee_is_us
+                && !state.stranger_received_ids.contains(&g.grant_id)
+                && g.is_active_at(now_unix)
+                && g.caps.contains(&ShareCap::Dm)
         })
         .cloned()
         .collect()

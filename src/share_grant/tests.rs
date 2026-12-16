@@ -1332,3 +1332,90 @@ async fn issue2470_stranger_grant_naming_trusted_agent_stays_capped_across_resta
         "revoked Trusted contact certificate must not exempt grant from stranger class"
     );
 }
+
+#[tokio::test]
+async fn received_dm_candidates_skips_stranger_until_accepted_and_fails_busy_under_contention() {
+    let local_agent = agent(1);
+    let local_owner = UserKeypair::generate().expect("local owner");
+    let grantor = UserKeypair::generate().expect("grantor");
+    let target_daemon = agent(2);
+    let now = unix_now_secs();
+    let store = Arc::new(ShareGrantStore::in_memory(
+        local_agent,
+        Some(local_owner.user_id()),
+    ));
+
+    let grant = ShareGrant::sign(
+        &grantor,
+        [0xE1; 32],
+        Grantee::User(local_owner.user_id()),
+        vec![target_daemon],
+        vec![ShareCap::Dm],
+        now - 10,
+        now + 3_600,
+    )
+    .expect("sign grant");
+
+    store
+        .accept_reporting_with_class(grant.clone(), now, true)
+        .await
+        .expect("store stranger-held received grant");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    assert!(
+        store
+            .received_dm_candidates_before(now, deadline)
+            .await
+            .expect("snapshot succeeds")
+            .is_empty(),
+        "stranger-held received grant must not be returned as an outbound candidate"
+    );
+
+    store
+        .accept(grant.clone(), now)
+        .await
+        .expect("accept received grant");
+    assert_eq!(
+        store
+            .received_dm_candidates_before(now, deadline)
+            .await
+            .expect("snapshot succeeds"),
+        vec![grant.clone()],
+        "accepted received grant must be returned once cleared from stranger_received_ids"
+    );
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&entered);
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let store_for_thread = Arc::clone(&store);
+    let writer = std::thread::spawn(move || {
+        let held = store_for_thread.hold_state_for_testing();
+        signal.notify_one();
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+    });
+    entered.notified().await;
+
+    let contended = store
+        .received_dm_candidates_before(
+            now,
+            tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+        )
+        .await;
+    let _ = release.send(());
+    writer.join().expect("join holder thread");
+    assert!(
+        contended.is_err(),
+        "held store lock past deadline must return Err(())"
+    );
+
+    assert_eq!(
+        store
+            .received_dm_candidates_before(
+                now,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(2)
+            )
+            .await
+            .expect("snapshot succeeds after contention clears"),
+        vec![grant]
+    );
+}
