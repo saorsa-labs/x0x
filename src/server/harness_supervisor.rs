@@ -26,7 +26,9 @@ use tokio::sync::Mutex;
 use x0x::history::{Direction, HistoryQuery, HistoryRecord, Provenance, Scope};
 use x0x_api::harness::{
     harness_bin_name_matches, is_executable_file, validate_harness_bin, ForeignSenderWakeOverride,
-    ForeignWakeProfile, ALLOWED_HARNESS_BINS,
+    ForeignWakeProfile, ALLOWED_HARNESS_BINS, DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
+    DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR, DEFAULT_MAX_WAKES_PER_DAY,
+    DEFAULT_MAX_WAKES_PER_HOUR, MAX_WAKE_BUDGET_CEILING,
 };
 
 use crate as x0x;
@@ -40,10 +42,6 @@ use crate::server::state::AppState;
 pub(super) const HARNESSES_FILE: &str = "harnesses.json";
 pub(super) const WAKE_STATE_FILE: &str = "wake-state.json";
 const DEFAULT_WAKE_DELAY_SECS: u64 = 30;
-const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
-const DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
-const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR: usize = 2;
-const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY: usize = 10;
 const WAKE_TIMEOUT_SECS: u64 = 600;
 const AUTO_REPLY_SEND_TIMEOUT_SECS: u64 = 300;
 const IN_FLIGHT_RECORD_MAX_AGE_SECS: u64 = WAKE_TIMEOUT_SECS + AUTO_REPLY_SEND_TIMEOUT_SECS;
@@ -1217,7 +1215,7 @@ pub(super) struct HarnessRegistry {
     foreign_sender_user_wake_timestamps: HashMap<String, HashMap<String, Vec<u64>>>,
     persisted_cursor: Option<i64>,
     in_flight: Vec<InFlightWakeRecord>,
-    active: HashSet<String>,
+    active: HashMap<String, Option<u64>>,
     last_wake_errors: HashMap<String, String>,
     last_failure_notices: HashMap<(String, WakeFailureKind), u64>,
     last_retry_notices: HashMap<String, u64>,
@@ -1241,7 +1239,7 @@ impl HarnessRegistry {
             foreign_sender_user_wake_timestamps: loaded.foreign_sender_user_wake_timestamps,
             persisted_cursor: loaded.cursor,
             in_flight: loaded.in_flight,
-            active: HashSet::new(),
+            active: HashMap::new(),
             last_wake_errors: HashMap::new(),
             last_failure_notices: HashMap::new(),
             last_retry_notices: HashMap::new(),
@@ -1459,16 +1457,27 @@ impl HarnessRegistry {
 
     #[cfg(test)]
     fn try_acquire_wake(&mut self, entry: &LocalHarnessEntry, now_unix: u64) -> WakeAcquireOutcome {
-        self.try_acquire_wake_for_sender(entry, None, now_unix)
+        self.try_acquire_wake_for_sender_row(entry, None, 0, now_unix)
     }
 
+    #[cfg(test)]
     fn try_acquire_wake_for_sender(
         &mut self,
         entry: &LocalHarnessEntry,
         foreign_sender: Option<ForeignSenderBudgetKey<'_>>,
         now_unix: u64,
     ) -> WakeAcquireOutcome {
-        if self.active.contains(&entry.label) {
+        self.try_acquire_wake_for_sender_row(entry, foreign_sender, 0, now_unix)
+    }
+
+    fn try_acquire_wake_for_sender_row(
+        &mut self,
+        entry: &LocalHarnessEntry,
+        foreign_sender: Option<ForeignSenderBudgetKey<'_>>,
+        row_id: u64,
+        now_unix: u64,
+    ) -> WakeAcquireOutcome {
+        if self.active.contains_key(&entry.label) {
             return WakeAcquireOutcome::Active;
         }
         let cutoff_day = now_unix.saturating_sub(WAKE_HISTORY_RETENTION_SECS);
@@ -1557,7 +1566,8 @@ impl HarnessRegistry {
                     .push(now_unix);
             }
         }
-        self.active.insert(entry.label.clone());
+        self.active
+            .insert(entry.label.clone(), (row_id > 0).then_some(row_id));
         WakeAcquireOutcome::Acquired
     }
 
@@ -1590,10 +1600,11 @@ impl HarnessRegistry {
         sender_agent_lower: &str,
         sender_user_lower: Option<&str>,
     ) -> (usize, usize) {
+        let active_row_id = self.active.get(label).copied().flatten();
         let mut agent_pending = 0usize;
         let mut user_pending = 0usize;
         for rec in &self.in_flight {
-            if rec.same_owner || rec.harness_label != label {
+            if rec.same_owner || rec.harness_label != label || active_row_id == Some(rec.row_id) {
                 continue;
             }
             let rec_agent = rec.sender_daemon_id.as_deref().unwrap_or(&rec.sender_id);
@@ -2631,13 +2642,20 @@ async fn authorize_foreign_wake_in_state(
                 }
                 {
                     let contacts = contacts_lock.read().await;
-                    if let Err(reason) = check_foreign_contacts_with_machine(
+                    match check_foreign_contacts_with_machine(
                         &contacts,
                         &sender_daemon,
                         sender_sub.as_ref(),
                         &machine,
                     ) {
-                        return ForeignWakeDecision::Deny { reason };
+                        Ok(true) => {}
+                        Ok(false) if trusted => {
+                            return ForeignWakeDecision::Deny {
+                                reason: "refused_untrusted_sender",
+                            };
+                        }
+                        Ok(false) => {}
+                        Err(reason) => return ForeignWakeDecision::Deny { reason },
                     }
                 }
                 return ForeignWakeDecision::Allow { sender_user_id };
@@ -3205,7 +3223,7 @@ async fn run_harness_worker(
                         sender_sub_agent_id: job.sender.sub_agent_id.as_deref(),
                         sender_user_id: user_id.as_deref(),
                     });
-                reg.try_acquire_wake_for_sender(&active_entry, budget_key, now_unix)
+                reg.try_acquire_wake_for_sender_row(&active_entry, budget_key, job.row_id, now_unix)
             };
             if outcome == WakeAcquireOutcome::Acquired {
                 if let Err(e) = persist_wake_state_unlocked(&registry, now_unix).await {
@@ -5012,6 +5030,26 @@ pub(super) async fn owner_harnesses_list(
     )
 }
 
+fn validate_wake_budget_pair(
+    hour: usize,
+    day: usize,
+    limits_label: &str,
+    day_ge_hour_msg: &str,
+) -> Result<(), String> {
+    if hour == 0 || day == 0 {
+        return Err(format!("{limits_label} must be positive"));
+    }
+    if day < hour {
+        return Err(day_ge_hour_msg.to_string());
+    }
+    if hour > MAX_WAKE_BUDGET_CEILING || day > MAX_WAKE_BUDGET_CEILING {
+        return Err(format!(
+            "{limits_label} must be <= {MAX_WAKE_BUDGET_CEILING}"
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /owner/harnesses` — register or update a local harness in the bundled supervisor.
 pub(super) async fn owner_harnesses_register(
     State(state): State<Arc<AppState>>,
@@ -5051,6 +5089,22 @@ pub(super) async fn owner_harnesses_register(
             );
         }
     }
+    if let Err(msg) = validate_wake_budget_pair(
+        entry.max_wakes_per_hour,
+        entry.max_wakes_per_day,
+        "max_wakes_per_hour and max_wakes_per_day",
+        "max_wakes_per_day must be >= max_wakes_per_hour",
+    ) {
+        return api_error(StatusCode::BAD_REQUEST, msg);
+    }
+    if let Err(msg) = validate_wake_budget_pair(
+        entry.max_foreign_wakes_per_sender_hour,
+        entry.max_foreign_wakes_per_sender_day,
+        "max_foreign_wakes_per_sender_hour and max_foreign_wakes_per_sender_day",
+        "max_foreign_wakes_per_sender_day must be >= max_foreign_wakes_per_sender_hour",
+    ) {
+        return api_error(StatusCode::BAD_REQUEST, msg);
+    }
     let mut seen_override_senders = HashSet::new();
     for ov in &entry.foreign_sender_overrides {
         if crate::server::parse_agent_id_hex(&ov.sender_agent_id).is_err() {
@@ -5059,17 +5113,13 @@ pub(super) async fn owner_harnesses_register(
                 "invalid foreign_sender_overrides sender_agent_id",
             );
         }
-        if ov.max_wakes_per_hour == 0 || ov.max_wakes_per_day == 0 {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "foreign_sender_overrides limits must be positive",
-            );
-        }
-        if ov.max_wakes_per_day < ov.max_wakes_per_hour {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "foreign_sender_overrides max_wakes_per_day must be >= max_wakes_per_hour",
-            );
+        if let Err(msg) = validate_wake_budget_pair(
+            ov.max_wakes_per_hour,
+            ov.max_wakes_per_day,
+            "foreign_sender_overrides limits",
+            "foreign_sender_overrides max_wakes_per_day must be >= max_wakes_per_hour",
+        ) {
+            return api_error(StatusCode::BAD_REQUEST, msg);
         }
         if !seen_override_senders.insert(ov.sender_agent_id.clone()) {
             return api_error(
@@ -7500,7 +7550,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(executor.wakes.lock().unwrap().is_empty());
 
-        registry.lock().await.active.insert("claude".to_string());
+        registry
+            .lock()
+            .await
+            .active
+            .insert("claude".to_string(), None);
         insert_encrypted_mention_row(
             &history,
             "g-busy",

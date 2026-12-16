@@ -3023,6 +3023,18 @@ fn parse_enrol_wake_budgets(
     if max_wakes_per_day == Some(0) {
         anyhow::bail!("--max-wakes-per-day must be >= 1");
     }
+    if max_wakes_per_hour.is_some_and(|h| h > x0x_api::harness::MAX_WAKE_BUDGET_CEILING) {
+        anyhow::bail!(
+            "--max-wakes-per-hour must be <= {}",
+            x0x_api::harness::MAX_WAKE_BUDGET_CEILING
+        );
+    }
+    if max_wakes_per_day.is_some_and(|d| d > x0x_api::harness::MAX_WAKE_BUDGET_CEILING) {
+        anyhow::bail!(
+            "--max-wakes-per-day must be <= {}",
+            x0x_api::harness::MAX_WAKE_BUDGET_CEILING
+        );
+    }
     if let (Some(h), Some(d)) = (max_wakes_per_hour, max_wakes_per_day) {
         if d < h {
             anyhow::bail!("--max-wakes-per-day ({d}) must be >= --max-wakes-per-hour ({h})");
@@ -5803,6 +5815,16 @@ mod tests {
         assert!(parse_enrol_wake_budgets(&[], Some(0), None).is_err());
         assert!(parse_enrol_wake_budgets(&[], None, Some(0)).is_err());
         assert!(parse_enrol_wake_budgets(&[], Some(10), Some(5)).is_err());
+        let ceiling = x0x_api::harness::MAX_WAKE_BUDGET_CEILING;
+        let at_ceiling = parse_enrol_wake_budgets(&[], Some(ceiling), Some(ceiling))?;
+        assert_eq!(at_ceiling.max_wakes_per_hour, Some(ceiling));
+        assert_eq!(at_ceiling.max_wakes_per_day, Some(ceiling));
+        assert!(parse_enrol_wake_budgets(&[], Some(ceiling + 1), None).is_err());
+        assert!(parse_enrol_wake_budgets(&[], None, Some(ceiling + 1)).is_err());
+        assert!(
+            parse_enrol_wake_budgets(&[format!("{sender1}:10/{}", ceiling + 1)], None, None)
+                .is_err()
+        );
         Ok(())
     }
 

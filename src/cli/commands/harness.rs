@@ -525,6 +525,11 @@ pub(crate) async fn enrol_rider(
     {
         warn(warning);
     }
+    for ov in &wake_budgets.foreign_sender_overrides {
+        if let Some(warning) = foreign_sender_override_noop_warning(label, ov) {
+            warn(warning);
+        }
+    }
     if final_bin_path != state.bin_path {
         state.bin_path = final_bin_path;
         save_local_state(data_dir, &state)?;
@@ -733,6 +738,103 @@ mod enrol_owner_tests {
         assert!(
             foreign_wake_master_switch_warning("claude", true, ForeignWakeProfile::Off).is_none()
         );
+    }
+
+    #[test]
+    fn foreign_sender_override_noop_warning_triggers_only_at_or_below_default() {
+        let sender = "aa".repeat(32);
+        for (h, d) in [(2, 10), (1, 5), (2, 5)] {
+            let ov = ForeignSenderWakeOverride {
+                sender_agent_id: sender.clone(),
+                max_wakes_per_hour: h,
+                max_wakes_per_day: d,
+            };
+            let warn = foreign_sender_override_noop_warning("claude", &ov)
+                .expect("override at or below 2/10 must warn");
+            assert!(warn.contains(&sender), "{warn}");
+            assert!(warn.contains("no effect"), "{warn}");
+        }
+        for (h, d) in [(3, 10), (2, 11), (20, 100)] {
+            let ov = ForeignSenderWakeOverride {
+                sender_agent_id: sender.clone(),
+                max_wakes_per_hour: h,
+                max_wakes_per_day: d,
+            };
+            assert!(
+                foreign_sender_override_noop_warning("claude", &ov).is_none(),
+                "override {h}/{d} raises default and must not warn"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn enrol_rider_warns_only_for_noop_sender_override() {
+        let mock = routed_server(healthy_routes()).await;
+        let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Text).unwrap();
+        let sender = "aa".repeat(32);
+
+        let dir_noop = tempfile::tempdir().unwrap();
+        let mut noop_warnings = Vec::new();
+        let noop_budgets = EnrolWakeBudgets {
+            foreign_sender_overrides: vec![ForeignSenderWakeOverride {
+                sender_agent_id: sender.clone(),
+                max_wakes_per_hour: 2,
+                max_wakes_per_day: 10,
+            }],
+            ..Default::default()
+        };
+        enrol_rider(
+            &client,
+            dir_noop.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &noop_budgets,
+            true,
+            &mut |w| noop_warnings.push(w),
+        )
+        .await
+        .unwrap();
+        assert_eq!(noop_warnings.len(), 1, "{noop_warnings:?}");
+        assert!(noop_warnings[0].contains("no effect"), "{noop_warnings:?}");
+
+        let dir_raised = tempfile::tempdir().unwrap();
+        let mut raised_warnings = Vec::new();
+        let raised_budgets = EnrolWakeBudgets {
+            foreign_sender_overrides: vec![ForeignSenderWakeOverride {
+                sender_agent_id: sender,
+                max_wakes_per_hour: 20,
+                max_wakes_per_day: 100,
+            }],
+            ..Default::default()
+        };
+        enrol_rider(
+            &client,
+            dir_raised.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &raised_budgets,
+            true,
+            &mut |w| raised_warnings.push(w),
+        )
+        .await
+        .unwrap();
+        assert!(raised_warnings.is_empty(), "{raised_warnings:?}");
     }
 
     #[tokio::test]
@@ -1076,6 +1178,26 @@ fn foreign_wake_master_switch_warning(
     if profile == ForeignWakeProfile::TextOnly && !allow_foreign_wake {
         Some(format!(
             "warning: harness {label:?} has foreign_wake_profile=text_only while allow_foreign_wake is off; foreign wakes remain disabled until re-enrolled with --allow-foreign-wake"
+        ))
+    } else {
+        None
+    }
+}
+
+fn foreign_sender_override_noop_warning(
+    label: &str,
+    ov: &ForeignSenderWakeOverride,
+) -> Option<String> {
+    if ov.max_wakes_per_hour <= x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR
+        && ov.max_wakes_per_day <= x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY
+    {
+        Some(format!(
+            "warning: --sender-wake-budget {}: {}/{} on harness {label:?} is at or below the default ({}/{}) and has no effect (overrides can only raise limits)",
+            ov.sender_agent_id,
+            ov.max_wakes_per_hour,
+            ov.max_wakes_per_day,
+            x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+            x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
         ))
     } else {
         None

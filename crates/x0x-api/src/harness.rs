@@ -5,6 +5,21 @@ use serde::{Deserialize, Serialize};
 /// Closed allowlist of bare harness executable names.
 pub const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
 
+/// Default per-harness hourly wake cap.
+pub const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
+
+/// Default per-harness daily wake cap.
+pub const DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
+
+/// Default per-sender, per-harness hourly foreign wake cap.
+pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR: usize = 2;
+
+/// Default per-sender, per-harness daily foreign wake cap.
+pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY: usize = 10;
+
+/// Maximum configurable hourly or daily wake cap accepted by CLI and REST.
+pub const MAX_WAKE_BUDGET_CEILING: usize = 10_000;
+
 /// Per-harness security profile governing cross-user headless wakes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +102,13 @@ impl ForeignSenderWakeOverride {
         if max_wakes_per_day < max_wakes_per_hour {
             return Err(format!(
                 "invalid --sender-wake-budget {raw:?}: daily cap ({max_wakes_per_day}) must be >= hourly cap ({max_wakes_per_hour})"
+            ));
+        }
+        if max_wakes_per_hour > MAX_WAKE_BUDGET_CEILING
+            || max_wakes_per_day > MAX_WAKE_BUDGET_CEILING
+        {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: hourly and daily caps must be <= MAX_WAKE_BUDGET_CEILING ({MAX_WAKE_BUDGET_CEILING})"
             ));
         }
         Ok(Self {
@@ -341,7 +363,16 @@ mod tests {
         assert_eq!(equal_caps.max_wakes_per_hour, 5);
         assert_eq!(equal_caps.max_wakes_per_day, 5);
 
+        let ceiling_caps = ForeignSenderWakeOverride::parse_cli(&format!(
+            "{}:{MAX_WAKE_BUDGET_CEILING}/{MAX_WAKE_BUDGET_CEILING}",
+            "11".repeat(32)
+        ))
+        .unwrap();
+        assert_eq!(ceiling_caps.max_wakes_per_hour, MAX_WAKE_BUDGET_CEILING);
+        assert_eq!(ceiling_caps.max_wakes_per_day, MAX_WAKE_BUDGET_CEILING);
+
         let valid_hex = "aa".repeat(32);
+        let over_ceiling = MAX_WAKE_BUDGET_CEILING + 1;
         for bad in [
             "no-colon".to_string(),
             format!("{valid_hex}:10:20/30"),
@@ -352,6 +383,8 @@ mod tests {
             format!("{valid_hex}:0/10"),
             format!("{valid_hex}:10/0"),
             format!("{valid_hex}:10/5"),
+            format!("{valid_hex}:{over_ceiling}/{over_ceiling}"),
+            format!("{valid_hex}:10/{over_ceiling}"),
             format!("{valid_hex}:abc/10"),
             format!("{valid_hex}:10/def"),
         ] {
