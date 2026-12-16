@@ -12,7 +12,7 @@ x0x is a post-quantum gossip network for that collaboration. Humans share docume
   <img src="docs/images/x0x-poster-technical.jpg" alt="x0x technical poster: Post-Quantum Gossip Network for People, Agents &amp; Machines, summarising post-quantum identity and security, decentralized gossip and QUIC transport, encrypted groups and CRDT collaboration, tailnet and network sharing, agent and local model sharing, and interfaces and tooling." width="600">
 </p>
 
-<p align="center"><sub>Poster by David Irvine. <a href="docs/images/x0x-poster-overview.jpg">See the overview poster</a>.</sub></p>
+<p align="center"><sub><a href="docs/images/x0x-poster-overview.jpg">See the overview poster</a>.</sub></p>
 
 ---
 
