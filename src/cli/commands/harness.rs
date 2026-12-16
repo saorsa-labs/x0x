@@ -500,6 +500,11 @@ pub(crate) async fn enrol_rider(
     {
         warn(warning);
     }
+    if allow_foreign_wake || foreign_wake_profile == ForeignWakeProfile::TextOnly {
+        if let Some(warning) = foreign_wake_unsupported_bin_warning(label, &resolved_bin) {
+            warn(warning);
+        }
+    }
     if final_bin_path != state.bin_path {
         state.bin_path = final_bin_path;
         save_local_state(data_dir, &state)?;
@@ -730,19 +735,19 @@ mod enrol_owner_tests {
         ])
         .await;
         let client_off = DaemonClient::new(None, Some(&mock_off.url), OutputFormat::Json).unwrap();
-        let (_, warn_off) =
+        let (_, warns_off) =
             foreign_wake_with_warning(&client_off, "claude", ForeignWakeProfile::TextOnly)
                 .await
                 .unwrap();
-        assert!(warn_off
-            .as_deref()
-            .is_some_and(|w| w.contains("allow_foreign_wake is off")));
+        assert!(warns_off
+            .iter()
+            .any(|w| w.contains("allow_foreign_wake is off")));
 
         let (_, no_warn_when_off) =
             foreign_wake_with_warning(&client_off, "claude", ForeignWakeProfile::Off)
                 .await
                 .unwrap();
-        assert!(no_warn_when_off.is_none());
+        assert!(no_warn_when_off.is_empty());
 
         let on_entry = serde_json::json!({
             "ok": true,
@@ -762,11 +767,224 @@ mod enrol_owner_tests {
         ])
         .await;
         let client_on = DaemonClient::new(None, Some(&mock_on.url), OutputFormat::Json).unwrap();
-        let (_, warn_on) =
+        let (_, warns_on) =
             foreign_wake_with_warning(&client_on, "claude", ForeignWakeProfile::TextOnly)
                 .await
                 .unwrap();
-        assert!(warn_on.is_none());
+        assert!(warns_on.is_empty());
+    }
+
+    #[tokio::test]
+    async fn harness_foreign_wake_warns_on_unsupported_cli_bin() {
+        let agy_entry = serde_json::json!({
+            "ok": true,
+            "harnesses": [{
+                "label": "agy",
+                "sub_agent_id": DAEMON_AGENT_ID,
+                "group_id": "g1",
+                "bin": "agy",
+                "auto_wake": true,
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "off",
+                "foreign_wake_supported": false,
+                "last_wake_error": "old"
+            }]
+        });
+        let posted_body: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let posted_cap = Arc::clone(&posted_body);
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let posted_cap = Arc::clone(&posted_cap);
+            let agy_entry = agy_entry.clone();
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                match (method.as_str(), path.as_str()) {
+                    ("GET", "/owner/harnesses") => axum::response::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(agy_entry.to_string()))
+                        .unwrap(),
+                    ("POST", "/owner/harnesses") => {
+                        let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+                            .await
+                            .unwrap();
+                        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        *posted_cap.lock().unwrap() = Some(val);
+                        axum::response::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(r#"{"ok":true}"#))
+                            .unwrap()
+                    }
+                    _ => axum::response::Response::builder()
+                        .status(500)
+                        .body(axum::body::Body::from("{}"))
+                        .unwrap(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+        let url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+
+        let (_, warns) = foreign_wake_with_warning(&client, "agy", ForeignWakeProfile::TextOnly)
+            .await
+            .unwrap();
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.contains("agy")
+                    && w.contains("does not yet support text-only foreign wake")),
+            "{warns:?}"
+        );
+        let posted = posted_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("POST body captured");
+        assert!(posted.get("foreign_wake_supported").is_none());
+        assert!(posted.get("last_wake_error").is_none());
+
+        let (_, warns_off) = foreign_wake_with_warning(&client, "agy", ForeignWakeProfile::Off)
+            .await
+            .unwrap();
+        assert!(warns_off.is_empty(), "{warns_off:?}");
+
+        // Legacy daemon response omitting `foreign_wake_supported` falls back to `bin`.
+        let legacy_entry = serde_json::json!({
+            "ok": true,
+            "harnesses": [{
+                "label": "gemini",
+                "sub_agent_id": DAEMON_AGENT_ID,
+                "group_id": "g1",
+                "bin": "gemini",
+                "auto_wake": true,
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "off"
+            }]
+        });
+        let mock_legacy = routed_server(vec![
+            ("GET /owner/harnesses", 200, legacy_entry.to_string()),
+            ("POST /owner/harnesses", 200, r#"{"ok":true}"#.into()),
+        ])
+        .await;
+        let client_legacy =
+            DaemonClient::new(None, Some(&mock_legacy.url), OutputFormat::Json).unwrap();
+        let (_, warns_legacy) =
+            foreign_wake_with_warning(&client_legacy, "gemini", ForeignWakeProfile::TextOnly)
+                .await
+                .unwrap();
+        assert!(
+            warns_legacy
+                .iter()
+                .any(|w| w.contains("gemini") && w.contains("fail closed")),
+            "{warns_legacy:?}"
+        );
+
+        // `enrol_rider` with `allow_foreign_wake: true` on unsupported bin warns, while
+        // `allow_foreign_wake: false` and `claude` with `allow_foreign_wake: true` do not.
+        let mock_enrol = routed_server(healthy_routes()).await;
+        let client_enrol =
+            DaemonClient::new(None, Some(&mock_enrol.url), OutputFormat::Text).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bins");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let agy_bin = bin_dir.join("agy");
+        let claude_bin = bin_dir.join("claude");
+        std::fs::write(&agy_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&agy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut agy_warns = Vec::new();
+        enrol_rider(
+            &client_enrol,
+            dir.path(),
+            "agy",
+            Some("g1"),
+            Some("agy"),
+            agy_bin.to_str(),
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            false,
+            &mut |w| agy_warns.push(w),
+        )
+        .await
+        .unwrap();
+        assert!(
+            agy_warns
+                .iter()
+                .any(|w| w.contains("agy") && w.contains("fail closed")),
+            "{agy_warns:?}"
+        );
+
+        let mut agy_off_warns = Vec::new();
+        enrol_rider(
+            &client_enrol,
+            dir.path(),
+            "agy-off",
+            Some("g1"),
+            Some("agy"),
+            agy_bin.to_str(),
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            false,
+            &mut |w| agy_off_warns.push(w),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !agy_off_warns.iter().any(|w| w.contains("fail closed")),
+            "{agy_off_warns:?}"
+        );
+
+        let mut claude_warns = Vec::new();
+        enrol_rider(
+            &client_enrol,
+            dir.path(),
+            "claude",
+            Some("g1"),
+            Some("claude"),
+            claude_bin.to_str(),
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            false,
+            &mut |w| claude_warns.push(w),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !claude_warns.iter().any(|w| w.contains("fail closed")),
+            "{claude_warns:?}"
+        );
+
+        let _ = tx.send(());
     }
 }
 
@@ -848,11 +1066,22 @@ fn foreign_wake_master_switch_warning(
     }
 }
 
+fn foreign_wake_unsupported_bin_warning(label: &str, bin: &str) -> Option<String> {
+    if x0x_api::harness::foreign_wake_supported_for_bin(bin) {
+        None
+    } else {
+        Some(format!(
+            "warning: harness {label:?} uses CLI binary {bin:?}, which does not yet support text-only foreign wake (supported: {}); foreign wakes will fail closed",
+            x0x_api::harness::FOREIGN_WAKE_SUPPORTED_BINS.join(", ")
+        ))
+    }
+}
+
 async fn foreign_wake_with_warning(
     client: &DaemonClient,
     label: &str,
     profile: ForeignWakeProfile,
-) -> Result<(serde_json::Value, Option<String>)> {
+) -> Result<(serde_json::Value, Vec<String>)> {
     validate_label(label)?;
     let listed = client.get("/owner/harnesses").await?;
     let mut entry = listed["harnesses"]
@@ -861,9 +1090,30 @@ async fn foreign_wake_with_warning(
         .cloned()
         .with_context(|| format!("unknown harness label {label:?}"))?;
     let allow_foreign_wake = entry["allow_foreign_wake"].as_bool().unwrap_or(false);
-    let warning = foreign_wake_master_switch_warning(label, allow_foreign_wake, profile);
+    let mut warnings = Vec::new();
+    if let Some(warning) = foreign_wake_master_switch_warning(label, allow_foreign_wake, profile) {
+        warnings.push(warning);
+    }
+    if profile == ForeignWakeProfile::TextOnly {
+        let bin = entry["bin"].as_str().unwrap_or(label);
+        let supported = entry
+            .get("foreign_wake_supported")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or_else(|| x0x_api::harness::foreign_wake_supported_for_bin(bin));
+        if !supported {
+            if let Some(warning) = foreign_wake_unsupported_bin_warning(label, bin) {
+                warnings.push(warning);
+            } else {
+                warnings.push(format!(
+                    "warning: harness {label:?} uses CLI binary {bin:?}, which does not yet support text-only foreign wake (supported: {}); foreign wakes will fail closed",
+                    x0x_api::harness::FOREIGN_WAKE_SUPPORTED_BINS.join(", ")
+                ));
+            }
+        }
+    }
     if let Some(obj) = entry.as_object_mut() {
         obj.remove("last_wake_error");
+        obj.remove("foreign_wake_supported");
         obj.insert(
             "foreign_wake_profile".to_string(),
             serde_json::to_value(profile)?,
@@ -873,7 +1123,7 @@ async fn foreign_wake_with_warning(
         .post("/owner/harnesses", &entry)
         .await
         .context("POST /owner/harnesses failed")?;
-    Ok((resp, warning))
+    Ok((resp, warnings))
 }
 
 /// `x0x harness foreign-wake <label> <text-only|off>` — update a harness's foreign wake profile.
@@ -882,8 +1132,8 @@ pub async fn foreign_wake(
     label: &str,
     profile: ForeignWakeProfile,
 ) -> Result<()> {
-    let (resp, warning) = foreign_wake_with_warning(client, label, profile).await?;
-    if let Some(warning) = warning {
+    let (resp, warnings) = foreign_wake_with_warning(client, label, profile).await?;
+    for warning in warnings {
         eprintln!("{warning}");
     }
     crate::cli::print_value(client.format(), &resp);

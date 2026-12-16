@@ -2173,6 +2173,9 @@ async fn serve_with_options_inner(
     if let Some(history) = state.agent.history() {
         state.direct_send_outbox.mirror_outcomes_to(history.clone());
     }
+    state
+        .direct_send_outbox
+        .emit_events_to(state.broadcast_tx.clone());
     if let Err(error) = state
         .direct_send_outbox
         .load_at(routes::direct_outbox::DirectSendNow::current())
@@ -3637,6 +3640,46 @@ async fn serve_with_options_inner(
                     "direct-send worker: presence subscription unavailable, AgentOnline wakes disabled"
                 );
             }
+        }
+        {
+            let mut resume_events = state.agent.subscribe_network_resume();
+            state
+                .agent
+                .spawn_network_resume_watcher(x0x::connect::resume::NetworkResumeConfig {
+                    resume_detect_jump_secs: config.network.resume_detect_jump_secs,
+                    interface_poll_secs: config.network.interface_poll_secs,
+                    debounce: x0x::connect::resume::DEFAULT_RESUME_DEBOUNCE,
+                });
+            let resume_wake_tx = wake_tx.clone();
+            let resume_broadcast_tx = state.broadcast_tx.clone();
+            let resume_shutdown = state.shutdown_started.clone();
+            bg_tasks.push((
+                "network_resume_events",
+                spawn_built(move || async move {
+                    loop {
+                        let recv = tokio::select! {
+                            biased;
+                            () = resume_shutdown.cancelled() => break,
+                            recv = resume_events.recv() => recv,
+                        };
+                        match recv {
+                            Ok(event) => {
+                                let _ = resume_broadcast_tx
+                                    .send(system_events::network_resume_event(event));
+                                if resume_wake_tx
+                                    .send(DirectSendWake::SystemResume)
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }),
+            ));
         }
         drop(wake_tx);
         let send_state = Arc::clone(&state);
