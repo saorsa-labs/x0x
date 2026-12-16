@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use x0x_identity::identity::UserKeypair;
 use x0x_identity::profile::OwnerProfile;
 use x0x_identity::storage::{load_user_keypair_from, save_user_keypair_to};
+use x0x_identity::KeyError;
 
 /// Default user identity key path (`<x0x home>/user.key`; the x0x home is
 /// `$X0X_HOME` when set, else `~/.x0x` — issue #456).
@@ -320,9 +321,23 @@ pub async fn inspect(input: Option<PathBuf>) -> Result<InspectReport> {
         None => default_user_key_path()?,
     };
 
-    let keypair = load_user_keypair_from(&path)
-        .await
-        .with_context(|| format!("invalid user identity file {}", path.display()))?;
+    let keypair = match load_user_keypair_from(&path).await {
+        Ok(keypair) => keypair,
+        Err(KeyError::Storage(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!(
+                "no user identity file at {}; create one with `x0x user-id create` (or run `x0x setup`)",
+                path.display()
+            );
+        }
+        Err(KeyError::Storage(err)) => {
+            return Err(anyhow::Error::new(err)
+                .context(format!("cannot read user identity file {}", path.display())));
+        }
+        Err(err) => {
+            return Err(anyhow::Error::new(err)
+                .context(format!("invalid user identity file {}", path.display())));
+        }
+    };
     let user_id = hex::encode(keypair.user_id().as_bytes());
     let user_words = four_word_networking::IdentityEncoder::new()
         .encode_hex(&user_id)
@@ -450,9 +465,18 @@ mod tests {
         let err = inspect(Some(path.clone()))
             .await
             .expect_err("missing file must fail");
+        let msg = format!("{err:#}");
         assert!(
-            format!("{err:#}").contains(&path.display().to_string()),
-            "error must identify the offending file: {err:#}"
+            msg.contains(&format!("no user identity file at {}", path.display())),
+            "missing file error must report absence clearly: {msg}"
+        );
+        assert!(
+            msg.contains("x0x user-id create"),
+            "missing file error must mention create command: {msg}"
+        );
+        assert!(
+            !msg.contains("invalid user identity file"),
+            "missing file must not be reported as invalid: {msg}"
         );
     }
 
@@ -462,9 +486,17 @@ mod tests {
         let path = temp_dir.path().join("garbage.key");
         std::fs::write(&path, b"not-a-bincode-user-keypair").expect("write");
 
+        let err = inspect(Some(path.clone()))
+            .await
+            .expect_err("malformed file must fail validation");
+        let msg = format!("{err:#}");
         assert!(
-            inspect(Some(path)).await.is_err(),
-            "malformed file must fail validation"
+            msg.contains(&format!("invalid user identity file {}", path.display())),
+            "malformed file error must report invalid identity file: {msg}"
+        );
+        assert!(
+            !msg.contains("no user identity file"),
+            "malformed file must not be reported as missing: {msg}"
         );
     }
 

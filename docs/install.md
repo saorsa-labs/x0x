@@ -50,7 +50,7 @@ curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh
 
 The current installer:
 
-1. Detects platform (`linux-x64-gnu`, `linux-arm64-gnu`, `macos-x64`, `macos-arm64`)
+1. Detects platform (`linux-x64-gnu`, `linux-x64-musl`, `linux-arm64-gnu`, `macos-x64`, `macos-arm64`); Linux x64 hosts older than glibc 2.39 (Debian 12, Ubuntu 22.04, RHEL 9, Alpine) get the static `linux-x64-musl` build, and Linux aarch64 requires glibc 2.18+
 2. Uses the tag baked into a release-attached `install.sh` (or, for an unstamped checkout, resolves the latest release tag through the GitHub API). Every file is
    then downloaded from that one tag. If the API is unreachable or
    rate-limited on an unstamped run, the install stops.
@@ -191,6 +191,8 @@ For the full verification flow, see [verify.md](verify.md).
 - Linux: systemd user service
 - macOS: launchd user agent
 
+On Linux hosts without a running systemd user session (such as containers or WSL without systemd), `install.sh --autostart` warns, prints the manual start command, and finishes cleanly while leaving `x0xd` running.
+
 You can also configure this later with:
 
 ```bash
@@ -249,7 +251,7 @@ and removes the `x0x` and `x0xd` binaries.
 
 ## Next step
 
-A new contact's first DM is held for approval only if the sender presents a verified owner certificate; otherwise it is refused. Either way it is not delivered until the recipient trusts the sender (for example, the recipient runs `x0x trust set <agent-id> trusted`).
+Note: a fresh agent's first DM to another owner's agent is refused with `403 recipient_rejected` (`reject_unverified_sender`) until the recipient trusts it (`x0x trust set <agent-id> trusted`) and you send again — even after `x0x setup`, because owner keys are not announced by default. A DM is held for approval (`queued_pending_approval`) only if the sender has an owner key and has explicitly announced it with consent (`x0x announce --include-user --consent`).
 
 After installation, run:
 

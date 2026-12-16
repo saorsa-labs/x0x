@@ -191,7 +191,7 @@ All IDs are 32-byte SHA-256 hashes of ML-DSA-65 public keys:
 
 ```bash
 x0x user-id create                 # create the owner key (local, no daemon) — requires explicit human consent
-x0x user-id inspect                # user_id + four-word form
+x0x user-id inspect                # user_id + four-word form (default ~/.x0x/user.key)
 ```
 
 ### 2.1 Initial Human Identity & Name Setup (`/profile`, ADR-0036)
@@ -242,7 +242,7 @@ x0x direct send <agent_id> "hello"       # POST /direct/send {"agent_id","payloa
 x0x direct events                        # GET /direct/events — SSE, flat frames
 ```
 
-`ok: true` means the recipient daemon durably committed the message. Untrusted senders get **403 `recipient_rejected`**. An unknown recipient returns **404 `recipient_key_unavailable`**. A known recipient with no usable v2 advert returns **409 `recipient_ack_semantics_unavailable`**. There is no automatic fallback. Retry later, or resend with `"require_durable_app_ack": false`. `POST /direct/send` enforces a **49,152**-byte (48 KiB) payload limit (`MAX_PAYLOAD_BYTES = 49,152`). Path labels and backfill are in [Other agents](https://github.com/saorsa-labs/x0x/blob/main/docs/skill/messaging.md).
+`ok: true` means the recipient daemon durably committed the message. A fresh agent's first DM to another owner's agent is refused **403 `recipient_rejected`** (`reject_unverified_sender`) until the recipient runs `x0x trust set <id> trusted` and you resend; it is held (`queued_pending_approval`) only if the sender has an owner key and ran `x0x announce --include-user --consent`. Unknown recipients return **404 `recipient_key_unavailable`**; known recipients without a usable v2 advert return **409 `recipient_ack_semantics_unavailable`** (no automatic fallback: retry or set `"require_durable_app_ack": false`). `POST /direct/send` enforces a **49,152**-byte (48 KiB) payload limit (`MAX_PAYLOAD_BYTES = 49,152`). Path labels and backfill are in [Other agents](https://github.com/saorsa-labs/x0x/blob/main/docs/skill/messaging.md).
 
 ### Join a group
 
