@@ -1067,6 +1067,9 @@ struct OwnerHarnessesResponse {
 }
 
 /// Payload carried by `direct_send.expired` SSE/WS events (#2359).
+///
+/// Decodes push frames received from `GET /events` or `/ws`; `DaemonClient`
+/// exposes REST request/response helpers and does not open SSE/WS streams.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectSendExpiredEvent {
     pub logical_id: String,
@@ -1079,6 +1082,9 @@ pub struct DirectSendExpiredEvent {
 }
 
 /// Payload carried by `system.network_resume` SSE/WS events.
+///
+/// Decodes push frames received from `GET /events` or `/ws`; `DaemonClient`
+/// exposes REST request/response helpers and does not open SSE/WS streams.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemNetworkResumeEvent {
     pub reason: String,
