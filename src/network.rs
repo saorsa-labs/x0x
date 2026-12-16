@@ -14473,6 +14473,7 @@ mod tests {
                                 peer_id,
                                 Arc::clone(&listener_tracker),
                                 crate::DialClaims::default(),
+                                crate::ReconnectClassifyContext::default(),
                             );
                         }
                         Ok(_) => {}
@@ -14664,6 +14665,7 @@ mod tests {
             peer,
             tracker,
             crate::DialClaims::default(),
+            crate::ReconnectClassifyContext::default(),
         );
         if claim_during_wait {
             let mut reached_cache = false;
