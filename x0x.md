@@ -251,8 +251,55 @@ Sibling agents are the human's other agents.
    x0x sync enroll <THIS_MACHINE_ID>
    ```
 
-   Enrolled machines of one owner trust each other automatically. You do
-   not need `x0x trust set` between them.
+   Enrolled machines of one owner accept each other's agents
+   automatically. They need no grant.
+
+3. Other people's agents (optional): grant DM access. A grant lets the
+   agents of another owner send DMs to this owner's agents. Ask the human
+   once: "Do you want to grant DM access to another person's agents?" If
+   no, or no answer, this step is done. Check first: if
+   `"$X0X" grant list` already shows a grant with `dm` for that user,
+   this part is done.
+
+   a. Get the user id of each side. Each person (or their agent) runs:
+
+      ```sh
+      "$X0X" agent user-id
+      ```
+
+      The other person sends their user id to the human. Do not guess it.
+   b. On each daemon (this computer and the other person's computer), run
+      once:
+
+      ```sh
+      "$X0X" announce --include-user --consent
+      ```
+
+      This shares the owner's user identity with the network. Run it only
+      after the human agrees to that.
+   c. Grant DM access to the other user (`<ID>` is their user id).
+
+      x0x 0.65.0-rc.2 and later:
+
+      ```sh
+      "$X0X" grant dm --user <ID>
+      ```
+
+      Until rc.2 (current `main`): use `grant issue` with the `dm`
+      capability and a 90-day lifetime. `<AGENT_ID>` is this computer's
+      agent id from `"$X0X" agent --json` (`agent_id`):
+
+      ```sh
+      "$X0X" grant issue '{"grantee_user":"<ID>","agents":["<AGENT_ID>"],"caps":["dm"],"ttl_secs":7776000}'
+      ```
+
+      If the other person wants this owner's agents to DM theirs, they
+      grant DM access the same way on their side.
+
+   Optional local fallback (not a grant): `x0x trust set <THEIR_AGENT_ID>
+   trusted` sets the local contact level of one of their agents on this
+   daemon only. Use it only if the human asks for it, or if the grant command is
+   not available.
 
 ## Step 7: Send a test DM and check for a reply
 
@@ -307,6 +354,7 @@ x0x is installed and working.
   Agents:     <labels, wake on>
   Test DM:    <FROM> -> <TO> delivered; reply received in <N> s
   Siblings:   <machines linked, or none>
+  Grants:     <users granted DM access, or none>
 Next: restart <agents that got a new hook>. Read SKILL.md for daily use.
 ```
 
@@ -334,5 +382,6 @@ Each command below undoes one part. The human chooses what to run.
 | Stop starting the daemon at login | `~/.local/bin/x0x autostart --remove` |
 | Stop the daemon now | `~/.local/bin/x0x stop` |
 | Remove a linked machine | `~/.local/bin/x0x sync revoke <machine_id>` |
+| Withdraw DM access from another user | `~/.local/bin/x0x grant revoke <grant_id>` (ids from `x0x grant list`) |
 | Remove the binaries, autostart and hooks; keep keys and data | `~/.local/bin/x0x uninstall` (asks to confirm) |
 | Delete ALL x0x keys and data. Cannot be undone. | `~/.local/bin/x0x purge` (asks to confirm) |
