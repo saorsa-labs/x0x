@@ -10,7 +10,6 @@
 //! x0x-keygen embed-rust --key public.key
 //! ```
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -237,17 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn write_secret_key(path: &Path, key_bytes: &[u8]) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let mut file = options.open(path)?;
-    file.write_all(key_bytes)?;
-    file.sync_all()
+    x0x_identity::secret_file::write_new_secret_file(path, key_bytes)
 }
 
 fn derive_public_key_bytes(
