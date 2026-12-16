@@ -18,7 +18,8 @@ use tempfile::TempDir;
 use x0x::cli::commands::plugin::{install_with_key, remove, PluginInstallOpts};
 use x0x::cli::OutputFormat;
 use x0x_api::plugins::{
-    fae_dir, plugins_lock_path, read_plugins_lock, sha256_hex_bytes, verify_weight_manifest_files,
+    fae_config_path, fae_dir, plugins_dir, plugins_lock_path, read_plugins_lock, render_fae_toml,
+    sha256_hex_bytes, verify_weight_manifest_files, FaePluginConfig, FaeTriggerMode,
     PluginWeightManifest, WeightFileEntry, WeightManifestError, DEFAULT_FAE_MODEL,
     PLUGIN_WEIGHT_MANIFEST_SCHEMA,
 };
@@ -823,4 +824,156 @@ async fn external_weights_dir_staged_into_install_dir_and_isolated_from_later_mu
     fs::write(&ext_file, b"post-install-tamper").unwrap();
     let installed_weight = fae_dir(home.path()).join("weights/shard-0001.safetensors");
     assert_eq!(fs::read(&installed_weight).unwrap(), weight_bytes);
+}
+
+#[tokio::test]
+async fn reinstall_preserves_custom_fae_toml_fields() {
+    let (pk, sk) = generate_keypair();
+    let v020 = SignedBundleFixture::create_with_version(&sk, "0.2.0");
+    let v030 = SignedBundleFixture::create_with_version(&sk, "0.3.0");
+    let home = tempfile::tempdir().expect("home");
+
+    install_with_key(
+        home.path(),
+        &make_opts(&v020.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .expect("initial install succeeds");
+
+    let custom_cfg = FaePluginConfig {
+        enabled: false,
+        trigger_mode: FaeTriggerMode::WakeWord,
+        wake_word: "hey cosmos".to_string(),
+        backend: "mlx".to_string(),
+        speaker: "Ethan".to_string(),
+        diary_store_name: "custom.diary".to_string(),
+        input_device: Some("Studio Mic".to_string()),
+        output_device: Some("Studio Out".to_string()),
+        circle_group_id: Some("circle-123".to_string()),
+        ..FaePluginConfig::default()
+    };
+    let cfg_path = fae_config_path(home.path());
+    fs::write(&cfg_path, render_fae_toml(&custom_cfg, home.path())).expect("write custom fae.toml");
+
+    install_with_key(
+        home.path(),
+        &make_opts(&v030.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .expect("reinstall succeeds");
+
+    let raw = fs::read_to_string(&cfg_path).expect("read fae.toml");
+    let parsed: FaePluginConfig = toml::from_str(&raw).expect("parse fae.toml");
+    assert!(parsed.enabled);
+    assert_eq!(parsed.model, DEFAULT_FAE_MODEL);
+    assert_eq!(parsed.model_revision, Some("a".repeat(40)));
+    assert_eq!(parsed.trigger_mode, FaeTriggerMode::WakeWord);
+    assert_eq!(parsed.wake_word, "hey cosmos");
+    assert_eq!(parsed.backend, "mlx");
+    assert_eq!(parsed.speaker, "Ethan");
+    assert_eq!(parsed.diary_store_name, "custom.diary");
+    assert_eq!(parsed.input_device.as_deref(), Some("Studio Mic"));
+    assert_eq!(parsed.output_device.as_deref(), Some("Studio Out"));
+    assert_eq!(parsed.circle_group_id.as_deref(), Some("circle-123"));
+}
+
+#[tokio::test]
+async fn corrupt_plugins_lock_leaves_previous_install_and_fae_toml_intact() {
+    let (pk, sk) = generate_keypair();
+    let v020 = SignedBundleFixture::create_with_version(&sk, "0.2.0");
+    let v030 = SignedBundleFixture::create_with_version(&sk, "0.3.0");
+    let home = tempfile::tempdir().expect("home");
+
+    install_with_key(
+        home.path(),
+        &make_opts(&v020.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .expect("initial install succeeds");
+
+    let marker = fae_dir(home.path()).join("prior.marker");
+    fs::write(&marker, b"v020-prior").expect("write marker");
+
+    let custom_cfg = FaePluginConfig {
+        enabled: false,
+        trigger_mode: FaeTriggerMode::WakeWord,
+        wake_word: "hey prior".to_string(),
+        backend: "mlx".to_string(),
+        ..FaePluginConfig::default()
+    };
+    let cfg_path = fae_config_path(home.path());
+    fs::write(&cfg_path, render_fae_toml(&custom_cfg, home.path())).expect("write custom fae.toml");
+    let cfg_before = fs::read(&cfg_path).expect("read fae.toml before");
+
+    fs::write(plugins_lock_path(home.path()), b"{corrupt").expect("corrupt plugins.lock");
+
+    let err = install_with_key(
+        home.path(),
+        &make_opts(&v030.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert_eq!(fs::read(&marker).expect("marker intact"), b"v020-prior");
+    assert_eq!(fs::read(&cfg_path).expect("fae.toml intact"), cfg_before);
+}
+
+#[tokio::test]
+async fn post_swap_lock_write_failure_restores_previous_install_and_fae_toml() {
+    let (pk, sk) = generate_keypair();
+    let v020 = SignedBundleFixture::create_with_version(&sk, "0.2.0");
+    let v030 = SignedBundleFixture::create_with_version(&sk, "0.3.0");
+    let home = tempfile::tempdir().expect("home");
+
+    install_with_key(
+        home.path(),
+        &make_opts(&v020.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .expect("initial install succeeds");
+
+    let marker = fae_dir(home.path()).join("prior.marker");
+    fs::write(&marker, b"v020-prior").expect("write marker");
+
+    let custom_cfg = FaePluginConfig {
+        enabled: false,
+        trigger_mode: FaeTriggerMode::WakeWord,
+        wake_word: "hey prior".to_string(),
+        backend: "mlx".to_string(),
+        ..FaePluginConfig::default()
+    };
+    let cfg_path = fae_config_path(home.path());
+    fs::write(&cfg_path, render_fae_toml(&custom_cfg, home.path())).expect("write custom fae.toml");
+    let cfg_before = fs::read(&cfg_path).expect("read fae.toml before");
+    let lock_before = fs::read(plugins_lock_path(home.path())).expect("read plugins.lock before");
+
+    let blocking_lock_tmp =
+        plugins_dir(home.path()).join(format!(".plugins.lock.{}.tmp", std::process::id()));
+    fs::create_dir_all(&blocking_lock_tmp).expect("create blocking lock tmp dir");
+
+    let err = install_with_key(
+        home.path(),
+        &make_opts(&v030.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert_eq!(fs::read(&marker).expect("marker restored"), b"v020-prior");
+    assert_eq!(fs::read(&cfg_path).expect("fae.toml restored"), cfg_before);
+    assert_eq!(
+        fs::read(plugins_lock_path(home.path())).expect("plugins.lock intact"),
+        lock_before
+    );
 }

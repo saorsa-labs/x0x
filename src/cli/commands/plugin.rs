@@ -145,12 +145,99 @@ impl TempDirGuard {
     fn path(&self) -> &Path {
         &self.path
     }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         if self.armed {
             let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+struct InstallRollback<'a> {
+    staging: &'a mut TempDirGuard,
+    install_dir: &'a Path,
+    backup_dir: &'a Path,
+    had_existing: bool,
+    cfg_path: &'a Path,
+    prior_cfg_bytes: Option<&'a [u8]>,
+    cfg_modified: bool,
+}
+
+impl InstallRollback<'_> {
+    fn execute(self, cause: anyhow::Error) -> anyhow::Error {
+        let mut rollback_errors = Vec::new();
+        let mut backup_preserved = false;
+
+        let removed_new = match fs::remove_dir_all(self.install_dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                rollback_errors.push(format!(
+                    "failed to remove {}: {e}",
+                    self.install_dir.display()
+                ));
+                false
+            }
+        };
+
+        if self.had_existing {
+            if removed_new {
+                if let Err(e) = fs::rename(self.backup_dir, self.install_dir) {
+                    self.staging.disarm();
+                    backup_preserved = true;
+                    rollback_errors.push(format!(
+                        "failed to restore backup {} -> {}: {e}",
+                        self.backup_dir.display(),
+                        self.install_dir.display()
+                    ));
+                }
+            } else {
+                self.staging.disarm();
+                backup_preserved = true;
+            }
+        }
+
+        if self.cfg_modified {
+            match self.prior_cfg_bytes {
+                Some(old_bytes) => {
+                    if let Err(e) = write_atomic_file(self.cfg_path, old_bytes) {
+                        rollback_errors.push(format!(
+                            "failed to restore {}: {e}",
+                            self.cfg_path.display()
+                        ));
+                    }
+                }
+                None => match fs::remove_file(self.cfg_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        rollback_errors
+                            .push(format!("failed to remove {}: {e}", self.cfg_path.display()));
+                    }
+                },
+            }
+        }
+
+        if rollback_errors.is_empty() {
+            return cause;
+        }
+        if backup_preserved {
+            anyhow::anyhow!(
+                "{cause:#}; rollback failed ({}); previous install backup preserved at {}",
+                rollback_errors.join("; "),
+                self.backup_dir.display()
+            )
+        } else {
+            anyhow::anyhow!(
+                "{cause:#}; rollback failed ({})",
+                rollback_errors.join("; ")
+            )
         }
     }
 }
@@ -797,7 +884,7 @@ pub async fn install_with_key(
                 .and_then(|r| r.plugin_version.as_deref())
         });
 
-    let staging = create_staging_dir(&plugins_root)?;
+    let mut staging = create_staging_dir(&plugins_root)?;
     let downloads_dir = staging.path().join("downloads");
     let extract_dir = staging.path().join("extracted");
     fs::create_dir_all(&downloads_dir)
@@ -949,14 +1036,30 @@ pub async fn install_with_key(
         None => None,
     };
 
-    let cfg = FaePluginConfig {
-        enabled: true,
-        model: manifest.model_id.clone(),
-        model_revision: manifest.model_revision.clone(),
-        adapter_path: verified_adapter_path,
-        ..FaePluginConfig::default()
+    let cfg_path = fae_config_path(x0x_home);
+    let prior_cfg_bytes = match fs::read(&cfg_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(e).with_context(|| format!("read existing config {}", cfg_path.display()));
+        }
     };
+    let mut cfg = match &prior_cfg_bytes {
+        Some(bytes) => {
+            let raw = std::str::from_utf8(bytes).with_context(|| {
+                format!("existing config {} is not valid UTF-8", cfg_path.display())
+            })?;
+            toml::from_str::<FaePluginConfig>(raw)
+                .with_context(|| format!("parse existing config {}", cfg_path.display()))?
+        }
+        None => FaePluginConfig::default(),
+    };
+    cfg.enabled = true;
+    cfg.model = manifest.model_id.clone();
+    cfg.model_revision = manifest.model_revision.clone();
+    cfg.adapter_path = verified_adapter_path;
     cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
+    let rendered_cfg = render_fae_toml(&cfg, x0x_home);
 
     // Verify SHA-256 and byte sizes of all declared weight files, staging external weights into
     // `extract_dir` and verifying the final tree so only verified weights inside `install_dir` are used.
@@ -967,6 +1070,26 @@ pub async fn install_with_key(
     }
     verify_weight_manifest_files(&extract_dir, &manifest)
         .map_err(|e| anyhow::anyhow!("weight verification failed: {e}"))?;
+
+    let mut lock = read_plugins_lock(&lock_path).map_err(|e| anyhow::anyhow!(e))?;
+    let floor_ver = lock.min_versions.get(id).map(String::as_str).or_else(|| {
+        lock.plugins
+            .get(id)
+            .and_then(|r| r.plugin_version.as_deref())
+    });
+    if let Some(prev) = floor_ver {
+        if compare_semver(&manifest.plugin_version, prev)
+            .map_err(|e| anyhow::anyhow!("version comparison failed: {e}"))?
+            == std::cmp::Ordering::Less
+        {
+            anyhow::bail!(
+                "refusing plugin downgrade from installed version {prev} to {}",
+                manifest.plugin_version
+            );
+        }
+    }
+    lock.min_versions
+        .insert(id.to_string(), manifest.plugin_version.clone());
 
     // Atomically swap verified staging tree into install_dir, preserving any prior install on failure.
     let backup_dir = staging.path().join("backup");
@@ -980,17 +1103,22 @@ pub async fn install_with_key(
             )
         })?;
     }
+    let mut rollback = InstallRollback {
+        staging: &mut staging,
+        install_dir: &install_dir,
+        backup_dir: &backup_dir,
+        had_existing,
+        cfg_path: &cfg_path,
+        prior_cfg_bytes: prior_cfg_bytes.as_deref(),
+        cfg_modified: false,
+    };
     if let Err(e) = fs::rename(&extract_dir, &install_dir) {
-        if had_existing {
-            let _ = fs::rename(&backup_dir, &install_dir);
-        }
-        return Err(e).with_context(|| {
-            format!(
-                "move verified plugin {} into {}",
-                extract_dir.display(),
-                install_dir.display()
-            )
-        });
+        let err = anyhow::Error::new(e).context(format!(
+            "move verified plugin {} into {}",
+            extract_dir.display(),
+            install_dir.display()
+        ));
+        return Err(rollback.execute(err));
     }
 
     let venv_result: Result<Option<PathBuf>> = if opts.skip_venv {
@@ -1024,26 +1152,15 @@ pub async fn install_with_key(
 
     let venv_dir = match venv_result {
         Ok(v) => v,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&install_dir);
-            if had_existing {
-                let _ = fs::rename(&backup_dir, &install_dir);
-            }
-            return Err(e);
-        }
+        Err(e) => return Err(rollback.execute(e)),
     };
 
-    let cfg_path = fae_config_path(x0x_home);
-    if let Err(e) = write_atomic_file(&cfg_path, render_fae_toml(&cfg, x0x_home).as_bytes()) {
-        let _ = fs::remove_dir_all(&install_dir);
-        if had_existing {
-            let _ = fs::rename(&backup_dir, &install_dir);
-        }
-        return Err(e);
+    if let Err(e) = write_atomic_file(&cfg_path, rendered_cfg.as_bytes()) {
+        return Err(rollback.execute(e));
     }
+    rollback.cfg_modified = true;
 
     let sock_path = fae_socket_path(x0x_home);
-    let mut lock = read_plugins_lock(&lock_path).map_err(|e| anyhow::anyhow!(e))?;
     let source_label = archive_source.to_string();
     let record = PluginInstallRecord {
         id: id.to_string(),
@@ -1060,24 +1177,8 @@ pub async fn install_with_key(
         artifact_sha256: Some(artifact_sha256.clone()),
     };
     lock.plugins.insert(id.to_string(), record);
-    let update_floor = match lock.min_versions.get(id) {
-        Some(prev) => {
-            compare_semver(&manifest.plugin_version, prev)
-                .map_err(|e| anyhow::anyhow!("version comparison failed: {e}"))?
-                != std::cmp::Ordering::Less
-        }
-        None => true,
-    };
-    if update_floor {
-        lock.min_versions
-            .insert(id.to_string(), manifest.plugin_version.clone());
-    }
     if let Err(e) = write_plugins_lock(&lock_path, &lock) {
-        let _ = fs::remove_dir_all(&install_dir);
-        if had_existing {
-            let _ = fs::rename(&backup_dir, &install_dir);
-        }
-        return Err(anyhow::anyhow!(e));
+        return Err(rollback.execute(anyhow::anyhow!(e)));
     }
 
     let outcome = PluginInstallOutcome {
@@ -1388,5 +1489,47 @@ mod tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn rollback_disarms_staging_and_preserves_backup_when_restore_fails() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let staging_dir = scratch.path().join("staging");
+        fs::create_dir_all(&staging_dir).expect("staging dir");
+        let backup_dir = staging_dir.join("backup");
+        fs::create_dir_all(&backup_dir).expect("backup dir");
+        fs::write(backup_dir.join("prior.txt"), b"prior-install").expect("write prior marker");
+
+        let install_dir = scratch.path().join("missing_parent").join("fae");
+        let cfg_path = scratch.path().join("fae.toml");
+
+        let err = {
+            let mut staging = TempDirGuard::new(staging_dir);
+            let rollback = InstallRollback {
+                staging: &mut staging,
+                install_dir: &install_dir,
+                backup_dir: &backup_dir,
+                had_existing: true,
+                cfg_path: &cfg_path,
+                prior_cfg_bytes: None,
+                cfg_modified: false,
+            };
+            rollback.execute(anyhow::anyhow!("post-swap write failed"))
+        };
+
+        let msg = err.to_string();
+        assert!(msg.contains("post-swap write failed"), "unexpected: {msg}");
+        assert!(
+            msg.contains("failed to restore backup"),
+            "unexpected: {msg}"
+        );
+        assert!(
+            msg.contains(&backup_dir.display().to_string()),
+            "unexpected: {msg}"
+        );
+        assert_eq!(
+            fs::read(backup_dir.join("prior.txt")).expect("backup must survive guard drop"),
+            b"prior-install"
+        );
     }
 }
