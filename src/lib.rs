@@ -11536,8 +11536,13 @@ impl Agent {
     /// 2. **Coordinated** — if direct fails or the agent reports a symmetric
     ///    NAT, the outcome is `Coordinated` if any address was reachable via
     ///    the network layer's NAT traversal.
-    /// 3. **Unreachable** — no address succeeded.
-    /// 4. **NotFound** — the agent is not in the discovery cache, and no
+    /// 3. **AlreadyConnected** — a live connection to the agent's machine
+    ///    already exists, so no dial is needed.
+    /// 4. **Unreachable** — no address succeeded. This includes an agent
+    ///    that discovery does not hold but whose signed capability advert
+    ///    names a machine that cannot be reached: the agent is known, so the
+    ///    answer is `Unreachable` rather than `NotFound`.
+    /// 5. **NotFound** — the agent is not in the discovery cache, and no
     ///    signed capability advert names its machine. A refused advert
     ///    (revoked agent or machine, denied pairing, blocked contact or
     ///    machine mismatch) and an advert request over the distinct-agent
@@ -54221,6 +54226,55 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
 
         drop(blackhole);
+        let _ = alice.shutdown().await;
+    }
+
+    /// A send to an agent that neither discovery nor an advert knows keeps
+    /// failing fast: its last-resort connect skips the advert path, so it
+    /// asks for no capability advert and takes no slot of the advert limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn send_to_unknown_agent_does_not_ask_for_a_capability_advert() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let bob = identity::AgentId([0x69; 32]);
+        assert!(alice.capability_store.lookup_binding(&bob).is_none());
+
+        let start = std::time::Instant::now();
+        let result = alice
+            .send_direct_raw_quic(
+                &bob,
+                b"cold",
+                None,
+                std::time::Duration::ZERO,
+                None,
+                network::upload_cap::UploadClass::BriefWait,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(error::NetworkError::AgentNotFound(id)) if id == bob.0),
+            "expected AgentNotFound, got {result:?}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "a cold send must fail fast, took {:?}",
+            start.elapsed()
+        );
+
+        let refreshed = alice.capability_refreshes.state.lock().is_ok_and(|state| {
+            state
+                .inflight
+                .keys()
+                .chain(state.last_finished.keys())
+                .any(|(recipient, _)| *recipient == *bob.as_bytes())
+        });
+        assert!(!refreshed, "the send started a capability refresh for bob");
+        assert!(alice
+            .connect_advert_refreshes
+            .recent
+            .lock()
+            .is_ok_and(|recent| recent.iter().all(|(id, _)| *id != bob.0)));
+
         let _ = alice.shutdown().await;
     }
 
