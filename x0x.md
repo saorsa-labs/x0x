@@ -134,14 +134,14 @@ Show the human ONE message with:
   hook to each enrolled agent's config file, lets the daemon start an
   enrolled agent in the background to answer a message (wake), and sends
   one test message when two agents are enrolled;
-- if x0x is already installed: the output of the `setup --dry-run` from
-  step 0. It is the detail of this plan;
+- if x0x is already installed: a short summary of the `setup --dry-run`
+  from step 0, as an overview;
 - the list of extra agent CLIs from step 0, part 4. Ask which of them to
   enrol. Default: none.
 
-Ask: "Do you want me to continue?" Continue only on a clear yes. This one
-yes covers every step. Step 4 asks again only if the setup dry run shows a
-change that this plan did not name.
+Ask: "Do you want me to continue?" Continue only on a clear yes. This plan
+is an overview. Step 4 shows the real output of `x0x setup --dry-run` and
+asks for a new yes before setup changes anything.
 
 ## Step 2: Install x0x from the pinned release
 
@@ -159,8 +159,25 @@ cd "$TMP"
 BASE="https://github.com/saorsa-labs/x0x/releases/download/$TAG"
 curl -fsSLO "$BASE/install.sh"
 curl -fsSLO "$BASE/install.sh.sha256"
-# Linux: sha256sum -c install.sh.sha256
-# macOS: shasum -a 256 -c install.sh.sha256
+```
+
+Verify the checksum. Run the line for this platform. It must print
+`install.sh: OK`:
+
+```sh
+sha256sum -c install.sh.sha256          # Linux
+shasum -a 256 -c install.sh.sha256      # macOS
+```
+
+`install.sh.sha256` holds one line, `<sha256>  install.sh` (the output
+of `sha256sum install.sh` in the release workflow), so both commands
+check it directly. If the command does not print `install.sh: OK`, or
+exits with a non-zero status, stop. Do not run the installer.
+
+Then run the installer, in the same folder, with exactly one of these
+lines:
+
+```sh
 sh install.sh --autostart   # macOS, or Linux with systemd
 sh install.sh               # no systemd (step 0, part 5): no autostart
 ```
@@ -262,18 +279,18 @@ agent enrolled" for the report.
    If it prints "Everything is in place. Nothing to change." (it may add
    that it will send one test message), skip to step 5.
 
-   This output is the detail of the plan from step 1. If it names a change
-   that the step-1 plan did not name (for example another file to change, a
-   daemon restart, or a new owner key when the plan said there was one),
-   show that difference and ask again. Otherwise the yes from step 1 covers
-   it.
-2. Only after the human agreed, run:
+   Otherwise show the human the full output of the dry run, as it was
+   printed. Ask: "Setup will make these changes. Do you want me to run
+   it?" The yes from step 1 does not cover this. Continue only on a new,
+   clear yes. If the answer is no, skip to step 7 and record "setup not
+   run: the human said no".
+2. Only after the human said yes to this dry run, run:
 
    ```sh
    "$X0X" setup --yes --json AGENTS
    ```
 
-   Never pass `--yes` before the human agreed to the plan. Without a
+   Never pass `--yes` before the human said yes to the dry run output. Without a
    terminal, setup refuses to change anything unless `--yes` is passed.
 3. With `--yes`, setup does not pause for the key backup. If setup
    created an owner key, tell the human to back up `~/.x0x/user.key` now.
@@ -323,81 +340,29 @@ Sibling agents are the human's other agents.
    Enrolled machines of one owner accept each other's agents
    automatically. They need no grant.
 
-3. Other people's agents (optional): grant DM access. A grant lets the
-   agents of another owner send DMs to this owner's agents. Ask the human
-   once: "Do you want to grant DM access to another person's agents?" If
-   no, or no answer, this step is done. Check first: if
-   `"$X0X" grant list` already shows a grant with `dm` for that user,
-   this part is done.
+3. Optional, after the install, and not part of it: to let another
+   person's agents send DMs to this owner's agents, see
+   [docs/grant-dm-access.md](docs/grant-dm-access.md).
 
-   a. Get the user id of each side. Each person (or their agent) runs:
+## Step 6: Send a test DM
 
-      ```sh
-      "$X0X" agent user-id
-      ```
+If setup reported `"test_message": {"delivered": true, ...}` in step 4,
+the test DM was delivered. Record it and skip this step.
 
-      The other person sends their user id to the human. Do not guess it.
-   b. On each daemon (this computer and the other person's computer), run
-      once:
+Otherwise, pick the sender `FROM`: your own label (step 0, part 3) if
+setup enrolled it, else the first label in `"$X0X" harness list`. Pick
+the recipient `TO`: another enrolled label. If there is no second
+agent, skip this step and record "no second agent: DM not tested".
 
-      ```sh
-      "$X0X" announce --include-user --consent
-      ```
-
-      This shares the owner's user identity with the network. Run it only
-      after the human agrees to that.
-   c. Grant DM access to the other user (`<ID>` is their user id).
-
-      x0x 0.65.0-rc.2 and later:
-
-      ```sh
-      "$X0X" grant dm --user <ID>
-      ```
-
-      Until rc.2 (current `main`): use `grant issue` with the `dm`
-      capability and a 90-day lifetime. `<AGENT_ID>` is this computer's
-      agent id from `"$X0X" agent --json` (`agent_id`):
-
-      ```sh
-      "$X0X" grant issue '{"grantee_user":"<ID>","agents":["<AGENT_ID>"],"caps":["dm"],"ttl_secs":7776000}'
-      ```
-
-      If the other person wants this owner's agents to DM theirs, they
-      grant DM access the same way on their side.
-
-   Optional local fallback (not a grant): `x0x trust set <THEIR_AGENT_ID>
-   trusted` sets the local contact level of one of their agents on this
-   daemon only. Use it only if the human asks for it, or if the grant command is
-   not available.
-
-## Step 6: Send a test DM and check for a reply
-
-Pick the sender `FROM`: your own label (step 0, part 3) if setup enrolled it,
-else the first label in `"$X0X" harness list`. Pick the recipient `TO`:
-another enrolled label with `auto_wake: true`. If there is no second agent,
-skip this step and record "no second agent: DM not tested".
-
-Make a short random code (for example `date +%s`). Then:
+Then run:
 
 ```sh
-"$X0X" harness send --as FROM TO "x0x install check <CODE>: please reply to FROM with this code."
+"$X0X" harness send --as FROM TO "x0x install check from FROM."
 ```
 
 The send is confirmed only if the command exits with status 0 and reports
-the message as sent. Otherwise record "DM not delivered" with its output,
-and skip the reply check.
-
-If no session of `TO` reads the message, the daemon starts `TO` in the
-background to answer. Check for the reply a few times, with a pause between
-checks, without marking anything read:
-
-```sh
-"$X0X" harness inbox --as FROM --peek
-```
-
-The check passes when a message from `TO` contains `<CODE>`. If no reply
-comes and the human does not want to wait longer, the check fails. Record "delivered, no reply" and the output of
-`"$X0X" harness list`.
+the message as sent to `TO`. Otherwise record "DM not delivered" with
+its output. Do not check inboxes and do not wait for a reply.
 
 ## Step 7: Final check
 
@@ -417,16 +382,16 @@ run.
 
 Decide the result from what you recorded:
 
-- **WORKING**: at least one agent is enrolled, the test DM was delivered
-  (a confirmed send in step 6, or `test_message.delivered: true` from
-  setup), and the reply with the code arrived in step 6.
+- **WORKING**: the daemon is running, at least one agent is enrolled, and
+  the test DM was delivered: `test_message.delivered: true` in setup's JSON
+  output (step 4), or a confirmed send in step 6.
 - **PARTIAL**: every step that ran succeeded, but one or more of the WORKING
-  conditions is missing, or the daemon is not running.
+  conditions is missing.
+- **FAILED**: a step failed and you stopped.
 
 No autostart on a box with **no systemd** is a limitation, not a missing
 item. It does not make the result PARTIAL if the daemon is running. Say it
 in the Autostart line.
-- **FAILED**: a step failed and you stopped.
 
 Say "installed and working" only for WORKING. Print exactly one of these
 reports.
@@ -440,10 +405,10 @@ x0x is installed and working.
   Autostart:  <launchd | systemd user unit | none: no systemd, does not start at login; start by hand with ~/.local/bin/x0x start>
   Owner key:  ~/.x0x/user.key  <created | already present>  BACK IT UP
   Agents:     <labels, wake on>
-  Test DM:    <FROM> -> <TO> delivered; reply received
+  Test DM:    <FROM> -> <TO> delivered
   Siblings:   <machines linked, or none>
-  Grants:     <users granted DM access, or none>
 Next: restart <agents that got a new hook>. Read SKILL.md for daily use.
+Optional: to grant DM access to another person, see docs/grant-dm-access.md.
 ```
 
 PARTIAL:
@@ -466,7 +431,6 @@ Missing items and their next steps (list each one that applies):
 | No second agent: DM not tested | Enrol a second agent (run this prompt again and pick an extra agent in step 1), or link another computer (step 5), then run this prompt again. |
 | DM not delivered | Run `~/.local/bin/x0x harness list` and `~/.local/bin/x0x doctor`, and send the output to the x0x maintainers. |
 | Daemon not running | Run `~/.local/bin/x0x start`, then `~/.local/bin/x0x health`. On a box with no systemd, run `x0x start` again after each restart. |
-| No reply | Check that `TO` shows `auto_wake: true` in `~/.local/bin/x0x harness list`. Restart `TO` so that it loads its hook, then run this prompt again. |
 
 FAILED:
 
@@ -492,6 +456,6 @@ Each command below undoes one part. The human chooses what to run.
 | Stop starting the daemon at login | `~/.local/bin/x0x autostart --remove` (not needed on a box with no systemd: nothing was set up) |
 | Stop the daemon now | `~/.local/bin/x0x stop` (on a box with no systemd, it stays stopped until someone runs `x0x start`) |
 | Remove a linked machine | `~/.local/bin/x0x sync revoke <machine_id>` |
-| Withdraw DM access from another user | `~/.local/bin/x0x grant revoke <grant_id>` (ids from `x0x grant list`) |
+| Withdraw DM access you granted (optional step, not part of the install) | See [docs/grant-dm-access.md](docs/grant-dm-access.md) |
 | Remove the binaries, autostart and hooks; keep keys and data | `~/.local/bin/x0x uninstall` (asks to confirm) |
 | Delete ALL x0x keys and data. Cannot be undone. | `~/.local/bin/x0x purge` (asks to confirm) |
