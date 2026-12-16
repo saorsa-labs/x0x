@@ -14231,6 +14231,48 @@ impl Agent {
         }
     }
 
+    /// Ensure an outbound DM row exists and returns to `pending` (unless
+    /// already `delivered`) before `queue_after_ack_timeout` stores the
+    /// obligation in the outbox. Returns `(msg_id, created_new_row)`.
+    /// Awaits the FIFO history writer so this runs after any preceding
+    /// `OutboundDmMirror::drop` update from the failed synchronous send.
+    pub(crate) async fn record_requeued_dm(
+        &self,
+        to: &identity::AgentId,
+        payload: &[u8],
+        request_id: [u8; 16],
+    ) -> Option<([u8; 32], bool)> {
+        let history_handle = self.history_handle.as_ref()?;
+        let (record, request_id) = self.outbound_dm_record(to, payload, || request_id)?;
+        let msg_id = record.msg_id;
+        match history_handle
+            .record_outbound_dm_committed(record, request_id, history::OutboundDmWrite::Attempt)
+            .await
+        {
+            Ok(Some(history::OutboundDmInsert::Created)) => Some((msg_id, true)),
+            Ok(Some(history::OutboundDmInsert::Existing)) => Some((msg_id, false)),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, "[history] requeued DM row not written");
+                None
+            }
+        }
+    }
+
+    /// Mirror a delivery state onto one outbound DM row (`msg_id`), used
+    /// when a `queue_on_ack_timeout_ms` enqueue is refused and an existing
+    /// row must return from `pending` to `ack_unknown` or `failed`.
+    pub(crate) fn mirror_dm_delivery_for_row(
+        &self,
+        request_id: [u8; 16],
+        msg_id: [u8; 32],
+        state: history::DmDeliveryState,
+    ) {
+        if let Some(history_handle) = self.history_handle.as_ref() {
+            history_handle.mirror_dm_delivery(request_id, Some(msg_id), state);
+        }
+    }
+
     async fn send_direct_with_config_inner_with_provenance(
         &self,
         to: &identity::AgentId,
