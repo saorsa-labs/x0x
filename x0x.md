@@ -397,8 +397,13 @@ agent, skip this step and record "no second agent: DM not tested".
 Make a short random code (for example `date +%s`). Then run:
 
 ```sh
-"$X0X" harness send --as FROM TO "x0x install check <CODE>"
+"$X0X" harness send --as FROM TO "x0x install check <CODE>. Reply with only '<CODE>'."
 ```
+
+Use this message text exactly. x0x may wake `TO` to read it, and it posts
+the woken agent's printed answer back by itself. So the text must never ask
+the woken agent to run a command, use x0x, or send anything. It only asks it
+to reply with the code.
 
 "Sent" is not "delivered". The command exiting with status 0 and printing
 "Sent to TO" only means x0x accepted the message. The test counts as
