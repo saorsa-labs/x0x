@@ -1723,11 +1723,8 @@ impl OwnerSyncStore {
     /// fsync the renamed file `path` and its parent directory, so the new
     /// name survives a crash. (Directory fds support fsync on Unix.)
     async fn sync_renamed(path: &Path) -> std::io::Result<()> {
-        tokio::fs::File::open(path).await?.sync_all().await?;
-        #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            tokio::fs::File::open(parent).await?.sync_all().await?;
-        }
+        crate::durable_fs::sync_existing_file_async(path).await?;
+        crate::durable_fs::sync_parent_dir_async(path).await?;
         #[cfg(test)]
         crate::profile::crash_sim::note_durable(path);
         Ok(())
@@ -10831,6 +10828,98 @@ mod cancellation_tests {
             Some(profile("New")),
             "a host crash must not take back the register that a restart loaded"
         );
+    }
+
+    /// Regression for Windows `x0xd` second start: fsyncing an existing file
+    /// opened read-only returns `ERROR_ACCESS_DENIED` (os error 5) on Windows,
+    /// and opening a directory for `sync_all` fails without Unix gating.
+    /// Runs in the Windows CI job (`cargo test --lib windows_durable_storage`)
+    /// and on every other platform.
+    mod windows_durable_storage {
+        use super::*;
+
+        #[tokio::test]
+        async fn windows_durable_storage_make_durable_and_sync_renamed_existing_file() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sync_dir = dir.path().join(SYNC_DIR);
+            std::fs::create_dir_all(&sync_dir).expect("create sync dir");
+            let path = sync_dir.join(RECORDS_FILE);
+
+            // Missing file is a no-op for make_durable (first start).
+            crate::profile::make_durable(&path)
+                .await
+                .expect("make_durable on missing sync state file");
+            assert!(!path.exists(), "make_durable must not create missing files");
+
+            let payload = br#"{"records":[]}"#;
+            crate::profile::write_atomically(&path, payload)
+                .await
+                .expect("write sync state file");
+
+            crate::profile::make_durable(&path)
+                .await
+                .expect("first make_durable on existing file");
+            crate::profile::make_durable(&path)
+                .await
+                .expect("second make_durable on existing file");
+            OwnerSyncStore::sync_renamed(&path)
+                .await
+                .expect("sync_renamed on existing file");
+            crate::durable_fs::sync_existing_file(&path)
+                .expect("sync_existing_file on existing file");
+            crate::durable_fs::sync_parent_dir(&path).expect("sync_parent_dir on existing file");
+
+            assert_eq!(
+                std::fs::read(&path).expect("read back sync state file"),
+                payload,
+                "fsync reopen must not truncate or alter file contents"
+            );
+        }
+
+        #[tokio::test]
+        async fn windows_durable_storage_owner_sync_load_reopens_existing_state() {
+            let dir = tempfile::tempdir().expect("tempdir");
+
+            // First start: sync dir has no state files yet; write one record.
+            {
+                let first = OwnerSyncStore::load(dir.path())
+                    .await
+                    .expect("first OwnerSyncStore::load");
+                first
+                    .mint(
+                        SyncKind::OwnerProfile,
+                        "owner",
+                        &profile("Alice"),
+                        &owner_kp(42),
+                        machine(1),
+                    )
+                    .await
+                    .expect("mint owner profile");
+            }
+            assert!(
+                dir.path().join(SYNC_DIR).join(RECORDS_FILE).exists(),
+                "records.json must exist before second start"
+            );
+
+            // Second and third starts on the same data dir exercise
+            // make_durable on existing sync state files.
+            let second = OwnerSyncStore::load(dir.path())
+                .await
+                .expect("second OwnerSyncStore::load");
+            assert_eq!(
+                second.stored_value(SyncKind::OwnerProfile, "owner").await,
+                Some(profile("Alice"))
+            );
+            drop(second);
+
+            let third = OwnerSyncStore::load(dir.path())
+                .await
+                .expect("third OwnerSyncStore::load");
+            assert_eq!(
+                third.stored_value(SyncKind::OwnerProfile, "owner").await,
+                Some(profile("Alice"))
+            );
+        }
     }
 }
 

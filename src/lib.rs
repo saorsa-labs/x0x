@@ -68,6 +68,7 @@ pub use x0x_identity::identity;
 /// persistent storage of MachineKeypair and AgentKeypair.
 pub mod storage;
 
+pub(crate) mod durable_fs;
 mod w3h_inline;
 
 /// Cross-process advisory file locks (instance lock, revocations-v3 writer).

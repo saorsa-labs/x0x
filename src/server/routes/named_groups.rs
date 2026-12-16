@@ -49960,10 +49960,7 @@ async fn preserve_unsupported_saved_bytes(path: &FsPath) -> Result<()> {
         // earlier 0644 copy is tightened when it is reused.
         tighten_secret_file_mode(&backup).await;
         // Reused: make sure the earlier copy itself is on stable storage.
-        let file = tokio::fs::File::open(&backup)
-            .await
-            .with_context(|| format!("failed to open {}", backup.display()))?;
-        file.sync_all()
+        crate::durable_fs::sync_existing_file_async(&backup)
             .await
             .with_context(|| format!("failed to sync {}", backup.display()))?;
         return sync_parent_dir(&backup).await;
@@ -49973,15 +49970,9 @@ async fn preserve_unsupported_saved_bytes(path: &FsPath) -> Result<()> {
 
 /// Sync the directory that holds `path`, so a rename into it is durable.
 async fn sync_parent_dir(path: &FsPath) -> Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    let dir = tokio::fs::File::open(parent)
+    crate::durable_fs::sync_parent_dir_async(path)
         .await
-        .with_context(|| format!("failed to open directory {}", parent.display()))?;
-    dir.sync_all()
-        .await
-        .with_context(|| format!("failed to sync directory {}", parent.display()))
+        .with_context(|| format!("failed to sync parent directory of {}", path.display()))
 }
 
 /// Write `bytes` to `path` through a synced temporary file and a rename.
