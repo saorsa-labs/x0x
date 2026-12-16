@@ -3854,11 +3854,21 @@ mod tests {
             }
         }
 
-        // Consistent with typed_prefix_collision_is_durable_user_communication:
-        // printable newline-delimited collisions count, while NUL-delimited
-        // prefixes fail closed.
+        // Printable newline-delimited collisions count as user DMs. For
+        // NUL-delimited prefixes, the reconnect gate is deliberately stricter
+        // than history classification: history counts
+        // `x0x-exec-v1\0ordinary message` as Durable text, whereas the gate
+        // fails closed on a NUL byte.
         assert!(is_user_dm_payload(b"X0X-KV-DELTA-V1\nordinary message"));
         assert!(is_user_dm_payload(b"X0X-GROUP-PUBLIC-V1\nordinary message"));
+        assert!(is_user_dm_payload(
+            b"X0X-PUBLIC-GROUP-BOOTSTRAP-V2\nordinary message"
+        ));
+        let mut public_group_bootstrap =
+            crate::history::classify::PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX.to_vec();
+        public_group_bootstrap
+            .extend_from_slice(br#"{"message_type":"public_group_bootstrap","group":{}}"#);
+        assert!(!is_user_dm_payload(&public_group_bootstrap));
         assert!(!is_user_dm_payload(b"x0x-exec-v1\0ordinary message"));
         assert!(!is_user_dm_payload(b"x0x-sharegrant-v1\0body"));
 
