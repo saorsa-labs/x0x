@@ -487,8 +487,14 @@ mod tests {
 
         let agent_id = "bb".repeat(32);
         let extra = "cc".repeat(32);
-        let custom = dm_body(None, Some(&agent_id), Some(1200), &[extra.clone()], true)
-            .expect("custom dm body");
+        let custom = dm_body(
+            None,
+            Some(&agent_id),
+            Some(1200),
+            std::slice::from_ref(&extra),
+            true,
+        )
+        .expect("custom dm body");
         assert_eq!(
             custom,
             serde_json::json!({
