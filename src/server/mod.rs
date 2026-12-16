@@ -3987,6 +3987,14 @@ async fn serve_with_options_inner(
                     let participation = pubsub.participation();
                     let connected = maint_agent.connected_agents().await;
                     let subscribed_topics = pubsub.subscribed_topic_ids_snapshot();
+                    let eligible_relays = if participation == x0x::gossip::ParticipationMode::Leaf
+                        && !subscribed_topics.is_empty()
+                        && !connected.is_empty()
+                    {
+                        collect_eligible_leaf_relays(&maint_agent, &connected).await
+                    } else {
+                        std::collections::HashSet::new()
+                    };
                     let cap_store = maint_agent.capability_store();
                     let planned = plan_leaf_maintenance_ops(
                         participation,
@@ -3999,6 +4007,7 @@ async fn serve_with_options_inner(
                                     .supports(x0x::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1)
                             })
                         },
+                        |id| eligible_relays.contains(id),
                         &maint_handle,
                         &maint_cooldown,
                         &maint_request_counter,
@@ -5546,12 +5555,151 @@ async fn handle_leaf_protocol_inbound(
     None
 }
 
+/// Machine IDs of currently direct-connected peers whose observed remote
+/// socket address matches a configured bootstrap/seed node and passes
+/// bootstrap/seed peer-ID pinning.
+///
+/// Relayed connections (`direct == false`) are excluded because their observed
+/// `remote_addr` names the intermediate relay rather than the peer itself.
+fn connected_seed_machines(
+    bootstrap_nodes: &[std::net::SocketAddr],
+    pinned_bootstrap_peers: &std::collections::HashSet<[u8; 32]>,
+    origins: &[x0x::network::PeerOrigin],
+) -> std::collections::HashSet<x0x::identity::MachineId> {
+    let configured_seeds: std::collections::HashSet<std::net::SocketAddr> = bootstrap_nodes
+        .iter()
+        .copied()
+        .map(x0x::network::normalize_v4_mapped_addr)
+        .collect();
+    if configured_seeds.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    origins
+        .iter()
+        .filter_map(|origin| {
+            if !origin.direct {
+                return None;
+            }
+            let addr = origin
+                .remote_addr
+                .map(x0x::network::normalize_v4_mapped_addr)?;
+            if !configured_seeds.contains(&addr) {
+                return None;
+            }
+            if !pinned_bootstrap_peers.is_empty()
+                && !pinned_bootstrap_peers.contains(&origin.peer_id.0)
+            {
+                return None;
+            }
+            if matches!(
+                x0x::network::seed_pin_gate(addr, origin.peer_id.0),
+                x0x::network::SeedPinVerdict::Mismatch { .. }
+            ) {
+                return None;
+            }
+            Some(x0x::identity::MachineId(origin.peer_id.0))
+        })
+        .collect()
+}
+
+/// Whether a peer's trust evaluation allows sending a leaf `Subscribe` frame.
+///
+/// `Accept` covers `Trusted` contacts, pinned contacts on a pinned machine,
+/// and same-owner peers (`OwnerTrust::evaluate_pair`). Explicit denials
+/// (`RejectBlocked` / `RejectMachineMismatch`) are never eligible, even for
+/// same-owner peers or configured seeds. `Known` (`AcceptWithFlag`) and
+/// `Unknown` peers are eligible only when connected directly as a configured
+/// seed/bootstrap peer.
+fn leaf_relay_decision_eligible(
+    decision: x0x::trust::TrustDecision,
+    is_configured_seed: bool,
+) -> bool {
+    match decision {
+        x0x::trust::TrustDecision::Accept => true,
+        x0x::trust::TrustDecision::RejectBlocked
+        | x0x::trust::TrustDecision::RejectMachineMismatch => false,
+        x0x::trust::TrustDecision::AcceptWithFlag | x0x::trust::TrustDecision::Unknown => {
+            is_configured_seed
+        }
+    }
+}
+
+async fn evaluate_leaf_relay_eligibility(
+    owner_trust: &x0x::owner_trust::OwnerTrust,
+    contacts: &tokio::sync::RwLock<x0x::contacts::ContactStore>,
+    discovery_cache: &tokio::sync::RwLock<std::collections::HashMap<AgentId, x0x::DiscoveredAgent>>,
+    revocations: &tokio::sync::RwLock<x0x::revocation::RevocationSet>,
+    seed_machines: &std::collections::HashSet<x0x::identity::MachineId>,
+    connected: &[AgentId],
+) -> std::collections::HashSet<AgentId> {
+    let machines: Vec<(AgentId, x0x::identity::MachineId)> = {
+        let cache = discovery_cache.read().await;
+        connected
+            .iter()
+            .filter_map(|id| cache.get(id).map(|entry| (*id, entry.machine_id)))
+            .collect()
+    };
+    let mut eligible = std::collections::HashSet::new();
+    for (agent_id, machine_id) in machines {
+        let pair = owner_trust
+            .evaluate_pair(
+                contacts,
+                discovery_cache,
+                revocations,
+                &agent_id,
+                &machine_id,
+            )
+            .await;
+        if leaf_relay_decision_eligible(pair.decision, seed_machines.contains(&machine_id)) {
+            eligible.insert(agent_id);
+        }
+    }
+    eligible
+}
+
+async fn collect_eligible_leaf_relays(
+    agent: &x0x::Agent,
+    connected: &[AgentId],
+) -> std::collections::HashSet<AgentId> {
+    if connected.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let seed_machines = match agent.network() {
+        Some(network) => {
+            let cfg = network.config();
+            let origins = network.connected_peer_origins().await;
+            connected_seed_machines(&cfg.bootstrap_nodes, &cfg.pinned_bootstrap_peers, &origins)
+        }
+        None => std::collections::HashSet::new(),
+    };
+    let discovery_cache = agent.identity_discovery_cache();
+    let revocations = agent.revocation_set();
+    evaluate_leaf_relay_eligibility(
+        agent.owner_trust(),
+        agent.contacts().as_ref(),
+        discovery_cache.as_ref(),
+        revocations.as_ref(),
+        &seed_machines,
+        connected,
+    )
+    .await
+}
+
+/// Plan `X0XFLT` lease maintenance frames for the leaf protocol task.
+///
+/// New relay candidates must satisfy `is_eligible_relay` in addition to
+/// advertising capability bit 27 and clearing `NotFullRelay` cooldown, so a
+/// leaf does not disclose its subscribed topic IDs in `Subscribe` frames to
+/// arbitrary connected strangers or blocked peers (only `Trusted` contacts,
+/// same-owner peers, or configured bootstrap/seed peers are eligible).
+/// Already-active relays keep their lease sync unchanged.
 #[allow(clippy::too_many_arguments)]
-fn plan_leaf_maintenance_ops<F>(
+fn plan_leaf_maintenance_ops<F, E>(
     participation: x0x::gossip::ParticipationMode,
     subscribed_topics: &[[u8; 32]],
     connected: &[AgentId],
     supports_bit27: F,
+    is_eligible_relay: E,
     handle: &x0x::leaf_protocol::LeafProtocolHandle,
     cooldown: &std::sync::Mutex<x0x::leaf_protocol::NotFullRelayCooldown>,
     request_counter: &std::sync::atomic::AtomicU64,
@@ -5559,6 +5707,7 @@ fn plan_leaf_maintenance_ops<F>(
 ) -> Vec<(AgentId, Option<u64>, Vec<u8>)>
 where
     F: Fn(&AgentId) -> bool,
+    E: Fn(&AgentId) -> bool,
 {
     handle
         .registry
@@ -5680,6 +5829,7 @@ where
                 .is_cooled_down(id, now)
         })
         .filter(|id| supports_bit27(id))
+        .filter(|id| is_eligible_relay(id))
         .take(needed)
         .collect();
 
@@ -8670,6 +8820,7 @@ mod revocation_group_seen_tests {
             &[tid_a],
             &[other_leaf_kp.agent_id(), relay_kp.agent_id()],
             |id| *id == relay_kp.agent_id() || *id == other_leaf_kp.agent_id(),
+            |_| true,
             &leaf_handle,
             &leaf_cooldown,
             &req_counter,
@@ -8750,6 +8901,7 @@ mod revocation_group_seen_tests {
             ParticipationMode::Leaf,
             &[tid_b],
             &[other_leaf_kp.agent_id(), relay_kp.agent_id()],
+            |_| true,
             |_| true,
             &leaf_handle,
             &leaf_cooldown,
@@ -8938,6 +9090,7 @@ mod revocation_group_seen_tests {
             &[tid_a],
             &[relay_kp.agent_id()],
             |_| true,
+            |_| true,
             &leaf_handle,
             &leaf_cooldown,
             &req_counter,
@@ -8950,6 +9103,394 @@ mod revocation_group_seen_tests {
                 op: LeafFilterOp::UnsubscribeAll,
                 ..
             }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod leaf_relay_eligibility_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use crate as x0x;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    struct LeafRelayHarness {
+        _dir: tempfile::TempDir,
+        owner: x0x::identity::UserKeypair,
+        owner_trust: x0x::owner_trust::OwnerTrust,
+        devices: Arc<x0x::owner_sync::OwnerSyncStore>,
+        bindings: x0x::dm_inbox::AuthenticatedMachineBindings,
+        contacts: tokio::sync::RwLock<x0x::contacts::ContactStore>,
+        cache: tokio::sync::RwLock<HashMap<x0x::identity::AgentId, x0x::DiscoveredAgent>>,
+        revocations: tokio::sync::RwLock<x0x::revocation::RevocationSet>,
+    }
+
+    impl LeafRelayHarness {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tmpdir");
+            let owner = x0x::identity::UserKeypair::generate().expect("owner kp");
+            let devices = Arc::new(
+                x0x::owner_sync::OwnerSyncStore::load(dir.path())
+                    .await
+                    .expect("load device store"),
+            );
+            let bindings = x0x::dm_inbox::AuthenticatedMachineBindings::default();
+            let owner_trust =
+                x0x::owner_trust::OwnerTrust::new(Some(owner.user_id()), bindings.clone());
+            owner_trust.install_device_store(Arc::clone(&devices));
+            let contacts = tokio::sync::RwLock::new(x0x::contacts::ContactStore::new(
+                dir.path().join("contacts.json"),
+            ));
+            Self {
+                _dir: dir,
+                owner,
+                owner_trust,
+                devices,
+                bindings,
+                contacts,
+                cache: tokio::sync::RwLock::new(HashMap::new()),
+                revocations: tokio::sync::RwLock::new(x0x::revocation::RevocationSet::new()),
+            }
+        }
+
+        async fn register_peer(
+            &self,
+            same_owner_cert: bool,
+            enroll_machine: bool,
+            record_binding: bool,
+        ) -> (x0x::identity::AgentId, x0x::identity::MachineId) {
+            let agent_kp = x0x::identity::AgentKeypair::generate().expect("agent kp");
+            let machine_kp = x0x::identity::MachineKeypair::generate().expect("machine kp");
+            let agent_id = agent_kp.agent_id();
+            let machine_id = machine_kp.machine_id();
+            let cert = same_owner_cert.then(|| {
+                x0x::identity::AgentCertificate::issue(&self.owner, &agent_kp).expect("cert")
+            });
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if enroll_machine {
+                let record = x0x::owner_sync::OwnerEnrollment::sign(
+                    machine_id,
+                    &self.owner,
+                    now_secs.saturating_mul(1000),
+                    None,
+                )
+                .expect("enroll sign");
+                self.devices.enroll(record).await.expect("enroll");
+            }
+            if record_binding {
+                x0x::dm_inbox::record_authenticated_machine_binding(
+                    &self.bindings,
+                    agent_id,
+                    machine_id,
+                    now_secs,
+                )
+                .await;
+            }
+            let user_id = cert.as_ref().and_then(|c| c.user_id().ok());
+            let cert_not_after = cert
+                .as_ref()
+                .and_then(x0x::identity::AgentCertificate::not_after);
+            self.cache.write().await.insert(
+                agent_id,
+                x0x::DiscoveredAgent {
+                    agent_id,
+                    machine_id,
+                    user_id,
+                    addresses: Vec::new(),
+                    announced_at: now_secs,
+                    last_seen: now_secs,
+                    machine_public_key: Vec::new(),
+                    nat_type: None,
+                    can_receive_direct: None,
+                    is_relay: None,
+                    is_coordinator: None,
+                    reachable_via: Vec::new(),
+                    relay_candidates: Vec::new(),
+                    cert_not_after,
+                    agent_certificate: cert,
+                    cert_digest: None,
+                    agent_public_key: agent_kp.public_key().as_bytes().to_vec(),
+                    self_name: None,
+                },
+            );
+            (agent_id, machine_id)
+        }
+
+        async fn add_contact(
+            &self,
+            agent_id: x0x::identity::AgentId,
+            trust_level: x0x::contacts::TrustLevel,
+            identity_type: x0x::contacts::IdentityType,
+        ) {
+            self.contacts.write().await.add(x0x::contacts::Contact {
+                agent_id,
+                trust_level,
+                label: None,
+                added_at: 0,
+                last_seen: None,
+                identity_type,
+                machines: Vec::new(),
+                dm_capabilities: None,
+            });
+        }
+
+        async fn eligible_relays(
+            &self,
+            seed_machines: &HashSet<x0x::identity::MachineId>,
+            connected: &[x0x::identity::AgentId],
+        ) -> HashSet<x0x::identity::AgentId> {
+            super::evaluate_leaf_relay_eligibility(
+                &self.owner_trust,
+                &self.contacts,
+                &self.cache,
+                &self.revocations,
+                seed_machines,
+                connected,
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn leaf_maintenance_relay_eligibility_trusted_peer_gets_subscribe() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use x0x::contacts::{IdentityType, TrustLevel};
+        use x0x::gossip::ParticipationMode;
+        use x0x::leaf_protocol::{
+            leaf_topic_id, LeafFilterMessage, LeafFilterOp, LeafFilterStatus, LeafProtocolHandle,
+            NotFullRelayCooldown,
+        };
+
+        let harness = LeafRelayHarness::new().await;
+        let (trusted_id, _) = harness.register_peer(false, false, false).await;
+        harness
+            .add_contact(trusted_id, TrustLevel::Trusted, IdentityType::Trusted)
+            .await;
+
+        let tid = leaf_topic_id("leaf.eligibility.trusted");
+        let connected = [trusted_id];
+        let eligible = harness.eligible_relays(&HashSet::new(), &connected).await;
+        assert!(eligible.contains(&trusted_id));
+
+        let handle = LeafProtocolHandle::new();
+        let cooldown = std::sync::Mutex::new(NotFullRelayCooldown::new());
+        let req_counter = AtomicU64::new(1);
+        let now = std::time::Instant::now();
+
+        let planned = super::plan_leaf_maintenance_ops(
+            ParticipationMode::Leaf,
+            &[tid],
+            &connected,
+            |_| true,
+            |id| eligible.contains(id),
+            &handle,
+            &cooldown,
+            &req_counter,
+            now,
+        );
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].0, trusted_id);
+        let req_id = planned[0].1.expect("pending request id");
+        assert!(matches!(
+            LeafFilterMessage::decode(&planned[0].2).expect("decode subscribe"),
+            LeafFilterMessage::Request {
+                op: LeafFilterOp::Subscribe { ref topics, .. },
+                ..
+            } if topics == &vec![tid]
+        ));
+        assert_eq!(req_counter.load(Ordering::Relaxed), 2);
+        assert!(handle.client.lock().expect("client").handle_response(
+            trusted_id,
+            req_id,
+            LeafFilterStatus::Accepted,
+            1,
+            300,
+            now
+        ));
+    }
+
+    #[tokio::test]
+    async fn leaf_maintenance_relay_eligibility_stranger_gets_no_subscribe_or_pending() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use x0x::contacts::{IdentityType, TrustLevel};
+        use x0x::gossip::ParticipationMode;
+        use x0x::leaf_protocol::{
+            leaf_topic_id, LeafFilterStatus, LeafProtocolHandle, NotFullRelayCooldown,
+        };
+
+        let harness = LeafRelayHarness::new().await;
+        let (stranger_id, _) = harness.register_peer(false, false, false).await;
+        let (known_id, _) = harness.register_peer(false, false, false).await;
+        harness
+            .add_contact(known_id, TrustLevel::Known, IdentityType::Known)
+            .await;
+
+        let tid = leaf_topic_id("leaf.eligibility.stranger");
+        let connected = [stranger_id, known_id];
+        let eligible = harness.eligible_relays(&HashSet::new(), &connected).await;
+        assert!(eligible.is_empty());
+
+        let handle = LeafProtocolHandle::new();
+        let cooldown = std::sync::Mutex::new(NotFullRelayCooldown::new());
+        let req_counter = AtomicU64::new(1);
+        let now = std::time::Instant::now();
+
+        let planned = super::plan_leaf_maintenance_ops(
+            ParticipationMode::Leaf,
+            &[tid],
+            &connected,
+            |_| true,
+            |id| eligible.contains(id),
+            &handle,
+            &cooldown,
+            &req_counter,
+            now,
+        );
+        assert!(planned.is_empty());
+        assert_eq!(req_counter.load(Ordering::Relaxed), 1);
+        let mut client = handle.client.lock().expect("client");
+        assert!(!client.handle_response(stranger_id, 1, LeafFilterStatus::Accepted, 1, 300, now));
+        assert!(!client.handle_response(known_id, 1, LeafFilterStatus::Accepted, 1, 300, now));
+    }
+
+    #[tokio::test]
+    async fn leaf_maintenance_relay_eligibility_configured_seed_gets_subscribe_without_contact() {
+        use std::sync::atomic::AtomicU64;
+        use x0x::gossip::ParticipationMode;
+        use x0x::leaf_protocol::{
+            leaf_topic_id, LeafFilterMessage, LeafFilterOp, LeafProtocolHandle,
+            NotFullRelayCooldown,
+        };
+        use x0x::network::PeerOrigin;
+
+        let harness = LeafRelayHarness::new().await;
+        let (seed_agent_id, seed_machine_id) = harness.register_peer(false, false, false).await;
+        let (relayed_agent_id, relayed_machine_id) =
+            harness.register_peer(false, false, false).await;
+
+        let seed_addr: std::net::SocketAddr = "203.0.113.10:5483".parse().expect("seed addr");
+        let origins = vec![
+            PeerOrigin {
+                peer_id: ant_quic::PeerId(seed_machine_id.0),
+                remote_addr: Some(seed_addr),
+                direct: true,
+            },
+            PeerOrigin {
+                peer_id: ant_quic::PeerId(relayed_machine_id.0),
+                remote_addr: Some(seed_addr),
+                direct: false,
+            },
+        ];
+        let seed_machines = super::connected_seed_machines(&[seed_addr], &HashSet::new(), &origins);
+        assert!(seed_machines.contains(&seed_machine_id));
+        assert!(!seed_machines.contains(&relayed_machine_id));
+
+        let tid = leaf_topic_id("leaf.eligibility.seed");
+        let connected = [relayed_agent_id, seed_agent_id];
+        let eligible = harness.eligible_relays(&seed_machines, &connected).await;
+        assert!(eligible.contains(&seed_agent_id));
+        assert!(!eligible.contains(&relayed_agent_id));
+
+        let handle = LeafProtocolHandle::new();
+        let cooldown = std::sync::Mutex::new(NotFullRelayCooldown::new());
+        let req_counter = AtomicU64::new(1);
+        let now = std::time::Instant::now();
+
+        let planned = super::plan_leaf_maintenance_ops(
+            ParticipationMode::Leaf,
+            &[tid],
+            &connected,
+            |_| true,
+            |id| eligible.contains(id),
+            &handle,
+            &cooldown,
+            &req_counter,
+            now,
+        );
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].0, seed_agent_id);
+        assert!(matches!(
+            LeafFilterMessage::decode(&planned[0].2).expect("decode subscribe"),
+            LeafFilterMessage::Request {
+                op: LeafFilterOp::Subscribe { ref topics, .. },
+                ..
+            } if topics == &vec![tid]
+        ));
+    }
+
+    #[tokio::test]
+    async fn leaf_maintenance_relay_eligibility_same_owner_gets_subscribe_and_blocked_never_does() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use x0x::contacts::{IdentityType, TrustLevel};
+        use x0x::gossip::ParticipationMode;
+        use x0x::leaf_protocol::{
+            leaf_topic_id, LeafFilterMessage, LeafFilterOp, LeafFilterStatus, LeafProtocolHandle,
+            NotFullRelayCooldown,
+        };
+        use x0x::network::PeerOrigin;
+
+        let harness = LeafRelayHarness::new().await;
+        let (same_owner_id, _) = harness.register_peer(true, true, true).await;
+        let (blocked_id, blocked_machine_id) = harness.register_peer(true, true, true).await;
+        harness
+            .add_contact(blocked_id, TrustLevel::Blocked, IdentityType::Anonymous)
+            .await;
+
+        let seed_addr: std::net::SocketAddr = "203.0.113.20:5483".parse().expect("seed addr");
+        let seed_machines = super::connected_seed_machines(
+            &[seed_addr],
+            &HashSet::new(),
+            &[PeerOrigin {
+                peer_id: ant_quic::PeerId(blocked_machine_id.0),
+                remote_addr: Some(seed_addr),
+                direct: true,
+            }],
+        );
+        assert!(seed_machines.contains(&blocked_machine_id));
+
+        let tid = leaf_topic_id("leaf.eligibility.owner");
+        let connected = [blocked_id, same_owner_id];
+        let eligible = harness.eligible_relays(&seed_machines, &connected).await;
+        assert!(eligible.contains(&same_owner_id));
+        assert!(!eligible.contains(&blocked_id));
+
+        let handle = LeafProtocolHandle::new();
+        let cooldown = std::sync::Mutex::new(NotFullRelayCooldown::new());
+        let req_counter = AtomicU64::new(1);
+        let now = std::time::Instant::now();
+
+        let planned = super::plan_leaf_maintenance_ops(
+            ParticipationMode::Leaf,
+            &[tid],
+            &connected,
+            |_| true,
+            |id| eligible.contains(id),
+            &handle,
+            &cooldown,
+            &req_counter,
+            now,
+        );
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].0, same_owner_id);
+        assert!(matches!(
+            LeafFilterMessage::decode(&planned[0].2).expect("decode subscribe"),
+            LeafFilterMessage::Request {
+                op: LeafFilterOp::Subscribe { ref topics, .. },
+                ..
+            } if topics == &vec![tid]
+        ));
+        assert_eq!(req_counter.load(Ordering::Relaxed), 2);
+        assert!(!handle.client.lock().expect("client").handle_response(
+            blocked_id,
+            1,
+            LeafFilterStatus::Accepted,
+            1,
+            300,
+            now
         ));
     }
 }
