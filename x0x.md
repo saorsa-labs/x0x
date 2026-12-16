@@ -165,8 +165,8 @@ show these terms to the person.
 
 Then send the person ONE plain message. It says that you will:
 
-- download x0x from its official GitHub release and check that it is
-  genuine;
+- download x0x from its official GitHub release and check it downloaded
+  intact;
 - install it for this user only (no admin password), and start it;
 - make it start by itself when they log in (with **no systemd**: say that
   it will not start by itself after a restart, and that they can ask you
@@ -180,7 +180,7 @@ If step 0 found other assistants (part 4), ask which of them to connect
 too. Default: none. Example:
 
 > "I'll install x0x so your AI assistants can message each other. I'll
-> download it from its official page, check that it's genuine, install it
+> download it from its official page, check it downloaded intact, install it
 > just for you, and make it start when you log in. Then I'll connect myself
 > to it and send a test message. I also see Gemini on this computer.
 > Should I connect it too? Is all of that OK?"
@@ -218,6 +218,13 @@ shasum -a 256 -c install.sh.sha256      # macOS
 of `sha256sum install.sh` in the release workflow), so both commands
 check it directly. If the command does not print `install.sh: OK`, or
 exits with a non-zero status, stop. Do not run the installer.
+
+The checksum comes from the same release as the installer, so it only
+shows that the download arrived intact, not that it is genuine. The
+installer checks authenticity itself: before it installs anything it
+verifies the release's checksums, its signed release manifest, and the
+Apple Developer ID signature on macOS (and the GPG signature when gpg is
+present).
 
 Then run the installer, in the same folder, with exactly one of these
 lines:
