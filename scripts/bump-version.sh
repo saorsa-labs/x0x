@@ -27,7 +27,7 @@ cd "$ROOT"
 # Precompute and validate every replacement before writing any version file.
 # This prevents invalid input from leaving a partial bump; it is not a
 # multi-file transaction against write failures or process interruption.
-python3 - "$VERSION" <<'PYTHON'
+python3 -B - "$VERSION" <<'PYTHON'
 import json
 import re
 import sys
@@ -117,17 +117,17 @@ PYTHON
 echo "Bumped to $VERSION:"
 grep -m1 '^version = ' Cargo.toml | sed 's/^/  Cargo.toml  /'
 grep -m1 '^version:'   SKILL.md   | sed 's/^/  SKILL.md    /'
-python3 -c 'import json; print("  agent.json  version:", json.load(open(".well-known/agent.json"))["version"])'
+python3 -B -c 'import json; print("  agent.json  version:", json.load(open(".well-known/agent.json"))["version"])'
 
-python3 scripts/ci/sync-mcp-listing.py --write
-python3 -c 'import json; print("  server.json version:", json.load(open("server.json"))["version"])'
+python3 -B scripts/ci/sync-mcp-listing.py --write
+python3 -B -c 'import json; print("  server.json version:", json.load(open("server.json"))["version"])'
 
 # Prove all three are now in sync (and consistent with a vX.Y.Z tag) using the
 # same validator the release workflow runs — fail loudly if anything drifted.
 if [[ -f .github/scripts/validate_release_metadata.py ]]; then
     echo
     echo "Verifying with the release version_sync gate..."
-    python3 .github/scripts/validate_release_metadata.py --mode release_tag --tag "v$VERSION"
+    python3 -B .github/scripts/validate_release_metadata.py --mode release_tag --tag "v$VERSION"
     echo "  version_sync OK"
 fi
 

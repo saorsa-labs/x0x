@@ -548,6 +548,24 @@ def self_test() -> int:
         rc_bad_cargo, _out, err_bad_cargo = run_build("v9.9.9")
         expect("build fails cleanly on missing workspace.package", rc_bad_cargo == 1 and "ERROR:" in err_bad_cargo)
 
+    for bad_argv in (
+        ["--tag", "v9.9.9"],
+        ["--check", "--tag", "v9.9.9"],
+        ["--write", "--tag", "v9.9.9"],
+        ["--self-test", "--tag", "v9.9.9"],
+    ):
+        err_buf = io.StringIO()
+        code: int | str | None = None
+        with contextlib.redirect_stderr(err_buf):
+            try:
+                code = main(bad_argv)
+            except SystemExit as exc:
+                code = exc.code
+        expect(
+            f"{bad_argv} rejected with exit 2",
+            code == 2 and "--tag" in err_buf.getvalue(),
+        )
+
     if failures:
         for failure in failures:
             print(f"FAIL: {failure}")
@@ -577,6 +595,8 @@ def main(argv: list[str]) -> int:
         "--tag", help="with --build: fail unless tag matches Cargo.toml version"
     )
     args = parser.parse_args(argv)
+    if args.tag is not None and not args.build:
+        parser.error("--tag requires --build")
 
     if args.self_test:
         return self_test()

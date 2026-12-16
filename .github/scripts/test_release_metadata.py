@@ -133,10 +133,23 @@ class ReleaseCardTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         for name in [VALIDATOR, WORKFLOW, PROMOTED_WORKFLOW, CARD,
                      Path('Cargo.toml'), Path('SKILL.md'),
-                     Path('scripts/bump-version.sh')]:
+                     Path('scripts/bump-version.sh'),
+                     Path('scripts/ci/sync-mcp-listing.py'),
+                     Path('server.json'),
+                     Path('src/cli/commands/mcp_tools.json'),
+                     Path('mcp/bundle/manifest.json'),
+                     Path('mcp/bundle/server/x0x-mcp'),
+                     Path('mcp/bundle/README.md'),
+                     Path('LICENSE-APACHE'),
+                     Path('LICENSE-MIT')]:
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, target)
+        for optional in [Path('mcp/bundle/icon.png'), Path('docs/mcp.md')]:
+            if (ROOT / optional).is_file():
+                target = self.root / optional
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / optional, target)
         self.policy = json.loads((ROOT / '.github/release-metadata-policy.json').read_text())
         self.policy['rules'] = {'version_sync': self.policy['rules']['version_sync']}
         (self.root / '.github/release-metadata-policy.json').write_text(json.dumps(self.policy))
@@ -217,6 +230,10 @@ class ReleaseCardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.root / CARD).read_text(), before.replace(
             '"version": "' + self.version + '"', '"version": "9.8.7"', 1))
+        self.assertEqual(
+            json.loads((self.root / 'server.json').read_text())['version'],
+            '9.8.7',
+        )
         self.assertEqual(self.validate(tag='9.8.7').returncode, 0)
         self.assertEqual(self.validate(tag='9.8.6').returncode, 1)
 
@@ -247,7 +264,7 @@ class ReleaseCardTests(unittest.TestCase):
                 for name in ['Cargo.toml', 'SKILL.md']:
                     shutil.copyfile(ROOT / name, self.root / name)
                 (self.root / CARD).write_text(card_text)
-                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD]
+                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD, Path('server.json')]
                 before = {path: (self.root / path).read_bytes() for path in paths}
                 result = subprocess.run(['bash', 'scripts/bump-version.sh', '9.8.7'],
                                         cwd=self.root, capture_output=True, text=True)
@@ -261,7 +278,7 @@ class ReleaseCardTests(unittest.TestCase):
                 for name in ['Cargo.toml', 'SKILL.md']:
                     shutil.copyfile(ROOT / name, self.root / name)
                 (self.root / broken).write_text('no version field here\n')
-                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD]
+                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD, Path('server.json')]
                 before = {path: (self.root / path).read_bytes() for path in paths}
                 result = subprocess.run(['bash', 'scripts/bump-version.sh', '9.8.7'],
                                         cwd=self.root, capture_output=True, text=True)
