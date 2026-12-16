@@ -1,5 +1,15 @@
 # x0x hostile-peer resilience soak (`tests/hostile`)
 
+> **Safety: lab-only.** This harness never touches the public x0x network. On
+> a single machine it only talks over loopback: `--isolation netns` (Linux,
+> the default) re-execs it inside a network namespace whose only interface is
+> loopback, and `--isolation config` (macOS, or a multi-host lab) relies on
+> its address allow/deny-list instead. Every bind, bootstrap and target
+> address must be loopback (or an explicit private `--lab-cidr` you pass for
+> a multi-machine lab), and the public bootstrap/fleet addresses are a hard
+> deny-list. Never point it at, or run it from, a host you want on the public
+> network. See [Isolation](#isolation-the-harness-only-ever-talks-to-a-lab-it-started).
+
 A repeatable resilience harness: one command starts a **private, isolated**
 local x0x test network of well-behaved `x0xd` daemons plus fault-injecting
 peers that break the protocol's rules, keeps it running for a set time
