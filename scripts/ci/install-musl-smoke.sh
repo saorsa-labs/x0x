@@ -58,11 +58,16 @@ echo "== libc: $(getconf GNU_LIBC_VERSION 2>/dev/null || ldd --version 2>&1 | he
 if [ -n "${SMOKE_BIN_DIR:-}" ]; then
     BIN_DIR="$SMOKE_BIN_DIR"
 else
-    if ! printf '%s' "$SMOKE_TAG" | grep -Eqx 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'; then
-        fail "SMOKE_TAG must be a stable vX.Y.Z tag, got '$SMOKE_TAG'"
+    # Single line, only [v0-9.] (a newline is outside that set, and grep -x
+    # alone would accept any one matching line), then the exact shape.
+    case "$SMOKE_TAG" in
+        ""|*[!v0-9.]*) fail "SMOKE_TAG must be a single-line stable vX.Y.Z tag" ;;
+    esac
+    if ! printf '%s\n' "$SMOKE_TAG" | grep -Eqx 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'; then
+        fail "SMOKE_TAG must be a stable vX.Y.Z tag"
     fi
     sed "s/@X0X_INSTALL_TAG@/$SMOKE_TAG/" "$REPO_DIR/scripts/install.sh" > "$WORK/install.sh"
-    grep -q "PINNED_TAG=\"$SMOKE_TAG\"" "$WORK/install.sh" || fail "could not stamp the installer with $SMOKE_TAG"
+    grep -qF "PINNED_TAG=\"$SMOKE_TAG\"" "$WORK/install.sh" || fail "could not stamp the installer with $SMOKE_TAG"
     echo "== install.sh --no-start (pinned $SMOKE_TAG)"
     sh "$WORK/install.sh" --no-start > "$WORK/install.out" 2>&1 || { cat "$WORK/install.out" >&2; fail "install.sh failed"; }
     cat "$WORK/install.out"

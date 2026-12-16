@@ -44,8 +44,9 @@ jobs:
           SMOKE_TAG: ${{ inputs.tag || 'v0.64.0' }}
           IMAGE: ${{ matrix.image }}
         run: |
-          if ! printf '%s' "$SMOKE_TAG" | grep -Eqx 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'; then
-            echo "refusing tag (want a stable vX.Y.Z)"; exit 1
+          # bash: =~ with ^...$ anchors the whole string, so a multi-line value fails.
+          if [[ ! "$SMOKE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "refusing tag (want a single-line stable vX.Y.Z)"; exit 1
           fi
           docker run --rm \
             -v "$PWD:/work:ro" -w /work \
