@@ -499,6 +499,7 @@ fn doctor_fallback_without_x0xd() {
             "connectivity": {"detail": unreachable, "status": "fail"},
             "key_health": skipped,
             "ok": false,
+            "secret_files": {"detail": "not created yet, the daemon has not run once", "status": "ok"},
             "store_integrity": skipped,
             "upgrade": skipped,
         })
@@ -513,7 +514,7 @@ fn doctor_fallback_without_x0xd() {
     assert_eq!(
         text(&output.stdout),
         format!(
-            "Running diagnostics...\n\nConnectivity: FAIL — {unreachable}\nKey health: FAIL — skipped: daemon unreachable\nStore integrity: FAIL — skipped: daemon unreachable\nUpgrade: FAIL — skipped: daemon unreachable\n\nDiagnostics complete with failures.\n"
+            "Running diagnostics...\n\nConnectivity: FAIL — {unreachable}\nKey health: FAIL — skipped: daemon unreachable\nStore integrity: FAIL — skipped: daemon unreachable\nUpgrade: FAIL — skipped: daemon unreachable\nSecret files: OK — not created yet, the daemon has not run once\n\nDiagnostics complete with failures.\n"
         )
     );
     assert_eq!(
@@ -535,6 +536,7 @@ fn doctor_fallback_without_x0xd() {
             "connectivity": {"detail": default_unreachable, "status": "fail"},
             "key_health": skipped,
             "ok": false,
+            "secret_files": {"detail": "not created yet, the daemon has not run once", "status": "ok"},
             "store_integrity": skipped,
             "upgrade": skipped,
         })
