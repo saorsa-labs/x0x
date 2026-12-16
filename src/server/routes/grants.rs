@@ -88,8 +88,13 @@ pub(in crate::server) struct GrantIssueRequest {
     /// Grantee agent id (hex), for a grantee with no user identity.
     #[serde(default)]
     grantee_agent: Option<String>,
-    /// This owner's agents to share (hex, non-empty).
+    /// This owner's agents to share (hex, non-empty unless `all_own_agents` is true).
+    #[serde(default)]
     agents: Vec<String>,
+    /// Automatically include this daemon plus every non-revoked own daemon
+    /// with a cached owner certificate (excluding riders).
+    #[serde(default)]
+    all_own_agents: bool,
     /// Capabilities: `"dm"`, `"exec"`, `"group_invite"`, `"call"`,
     /// `{"connect":{"ports":[22]}}`,
     /// `{"data":{"group":"<stable id>","store":"scratch","access":"ro"|"rw"}}`.
@@ -203,9 +208,22 @@ pub(in crate::server) async fn grants_issue(
             .into_response()
         }
     };
-    let agents = match parse_agent_ids("agents", &req.agents) {
-        Ok(ids) => ids,
-        Err(msg) => return bad_request(msg),
+    if req.all_own_agents && !req.agents.is_empty() {
+        return bad_request("cannot combine explicit agents with all_own_agents: true".to_string());
+    }
+    if !req.all_own_agents && req.agents.is_empty() {
+        return bad_request("agents must be non-empty unless all_own_agents is true".to_string());
+    }
+    let (agents, skipped_agents) = if req.all_own_agents {
+        match state.agent.resolve_own_grant_agents().await {
+            Ok(resolved) => (resolved.agents, Some(resolved.skipped)),
+            Err(err) => return grant_error(&err),
+        }
+    } else {
+        match parse_agent_ids("agents", &req.agents) {
+            Ok(ids) => (ids, None),
+            Err(msg) => return bad_request(msg),
+        }
     };
     let deliver_to = match parse_agent_ids("deliver_to", &req.deliver_to) {
         Ok(ids) => ids,
@@ -231,7 +249,15 @@ pub(in crate::server) async fn grants_issue(
         Ok(grant) => grant,
         Err(err) => return grant_error(&err),
     };
-    deliver_new_grant(&state, grant, &deliver_to, req.include_names, None).await
+    deliver_new_grant(
+        &state,
+        grant,
+        &deliver_to,
+        req.include_names,
+        None,
+        skipped_agents,
+    )
+    .await
 }
 
 /// Deliver a newly signed and stored grant (issue or renewal) and build the
@@ -242,6 +268,7 @@ async fn deliver_new_grant(
     deliver_to: &[AgentId],
     include_names: bool,
     renews: Option<[u8; 32]>,
+    skipped_agents: Option<Vec<x0x::share_grant::SkippedOwnAgent>>,
 ) -> Response {
     let recipients = state
         .agent
@@ -278,11 +305,21 @@ async fn deliver_new_grant(
         .agent
         .deliver_share_grant_with_names(&grant, &recipients, envelope.as_ref())
         .await;
+    let user_identity_consented = state.agent.user_identity_consented();
     let mut body = serde_json::json!({
         "ok": true,
         "grant": grant.to_view(unix_now_secs(), false),
         "delivery": delivery,
+        "user_identity_consented": user_identity_consented,
     });
+    if matches!(grant.grantee, Grantee::User(_)) && !user_identity_consented {
+        body["warning"] = serde_json::json!(
+            "user identity is not announced on this daemon; run `x0x announce --include-user --consent` (or POST /announce with include_user_identity=true, human_consent=true) on each of your daemons so peer daemons can verify your certificate"
+        );
+    }
+    if let Some(skipped) = skipped_agents {
+        body["skipped_agents"] = serde_json::json!(skipped);
+    }
     if let Some(old) = renews {
         body["renews"] = serde_json::json!(hex::encode(old));
     }
@@ -366,6 +403,7 @@ pub(in crate::server) async fn grants_renew(
         &deliver_to,
         req.include_names,
         Some(grant_id),
+        None,
     )
     .await
 }
@@ -1054,6 +1092,410 @@ mod tests {
             held,
             "no grant signed"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grants_issue_all_own_agents_resolves_local_and_cached_daemons_excluding_riders(
+    ) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let user = crate::identity::UserKeypair::from_seed(&[0x36; 32])?;
+        let owner = crate::identity::UserKeypair::from_seed(&[0x36; 32])?;
+        let user_id = user.user_id();
+        let agent = Arc::new(
+            crate::Agent::builder()
+                .with_identity_dir(dir.path().join("identity"))
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key_path(dir.path().join("agent.key"))
+                .with_agent_cert_path(dir.path().join("agent.cert"))
+                .with_user_key(user)
+                .with_contact_store_path(dir.path().join("contacts.json"))
+                .build()
+                .await?,
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            dir.path(),
+            Arc::clone(&agent),
+        )
+        .await?;
+        state.agent.install_share_grant_store(Arc::new(
+            x0x::share_grant::ShareGrantStore::in_memory(
+                state.agent.agent_id(),
+                state.agent.user_id(),
+            ),
+        ));
+
+        let now = unix_now_secs();
+        let cached_kp = crate::identity::AgentKeypair::generate()?;
+        let offline_kp = crate::identity::AgentKeypair::generate()?;
+        let rider_kp = crate::identity::AgentKeypair::generate()?;
+        let revoked_kp = crate::identity::AgentKeypair::generate()?;
+
+        let cached_cert = crate::identity::AgentCertificate::issue(&owner, &cached_kp)?;
+        let offline_cert = crate::identity::AgentCertificate::issue(&owner, &offline_kp)?;
+        let rider_cert = crate::identity::AgentCertificate::issue(&owner, &rider_kp)?;
+        let revoked_cert = crate::identity::AgentCertificate::issue(&owner, &revoked_kp)?;
+
+        let discovered_entry =
+            |kp: &crate::identity::AgentKeypair, cert: crate::identity::AgentCertificate| {
+                x0x::DiscoveredAgent {
+                    agent_id: kp.agent_id(),
+                    machine_id: crate::identity::MachineId([0x77; 32]),
+                    user_id: Some(user_id),
+                    addresses: Vec::new(),
+                    announced_at: now,
+                    last_seen: now,
+                    machine_public_key: Vec::new(),
+                    nat_type: None,
+                    can_receive_direct: None,
+                    is_relay: None,
+                    is_coordinator: None,
+                    reachable_via: Vec::new(),
+                    relay_candidates: Vec::new(),
+                    cert_not_after: cert.not_after(),
+                    cert_digest: Some(x0x::announce_v3::cert_digest(
+                        &Some(user_id),
+                        &Some(cert.clone()),
+                    )),
+                    agent_certificate: Some(cert),
+                    agent_public_key: kp.public_key().as_bytes().to_vec(),
+                    self_name: None,
+                }
+            };
+        state
+            .agent
+            .insert_discovered_agent_for_testing(discovered_entry(&cached_kp, cached_cert))
+            .await;
+        state
+            .agent
+            .insert_discovered_agent_for_testing(discovered_entry(&revoked_kp, revoked_cert))
+            .await;
+
+        let jp = state
+            .agent
+            .cert_journal_path()
+            .ok_or_else(|| anyhow::anyhow!("missing cert journal path"))?;
+        for (cert, mode) in [
+            (&offline_cert, crate::profile::CertMode::Acp),
+            (&rider_cert, crate::profile::CertMode::Rider),
+        ] {
+            let rec = crate::profile::IssuedCertRecord::from_cert_with_mode(
+                &user_id,
+                cert,
+                mode,
+                Some("peer".to_string()),
+            )
+            .ok_or_else(|| anyhow::anyhow!("journal record"))?;
+            crate::profile::IssuedCertRecord::append(jp, &rec).await?;
+        }
+        let rev_rec = crate::revocation::RevocationRecord::sign(
+            crate::revocation::RevokedSubject::Agent(revoked_kp.agent_id()),
+            revoked_kp.public_key(),
+            revoked_kp.secret_key(),
+            now,
+            None,
+        )?;
+        state
+            .agent
+            .revocation_set()
+            .write()
+            .await
+            .verify_and_insert(rev_rec, None)?;
+
+        let app = grants_router(Arc::clone(&state), false);
+        let req_body = serde_json::json!({
+            "grantee_user": "bb".repeat(32),
+            "all_own_agents": true,
+            "caps": ["dm"],
+            "ttl_secs": MAX_SHARE_GRANT_LIFETIME_SECS,
+            "include_names": false,
+        })
+        .to_string();
+        let (status, json) = send(&app, owner_req("POST", "/grants", &req_body)?).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+
+        let mut expected_agents = vec![
+            hex::encode(state.agent.agent_id().as_bytes()),
+            hex::encode(cached_kp.agent_id().as_bytes()),
+        ];
+        expected_agents.sort();
+        let actual_agents: Vec<String> = json["grant"]["agents"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("agents array: {json}"))?
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        assert_eq!(actual_agents, expected_agents, "{json}");
+
+        let skipped: std::collections::BTreeMap<String, String> = json["skipped_agents"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("skipped_agents array: {json}"))?
+            .iter()
+            .filter_map(|v| {
+                Some((
+                    v["agent_id"].as_str()?.to_string(),
+                    v["reason"].as_str()?.to_string(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            skipped.get(&hex::encode(offline_kp.agent_id().as_bytes())),
+            Some(&"certificate_not_in_cache".to_string())
+        );
+        assert_eq!(
+            skipped.get(&hex::encode(rider_kp.agent_id().as_bytes())),
+            Some(&"rider_excluded".to_string())
+        );
+        assert_eq!(
+            skipped.get(&hex::encode(revoked_kp.agent_id().as_bytes())),
+            Some(&"revoked".to_string())
+        );
+
+        let conflict_body = serde_json::json!({
+            "grantee_user": "bb".repeat(32),
+            "agents": [hex::encode(state.agent.agent_id().as_bytes())],
+            "all_own_agents": true,
+            "caps": ["dm"],
+            "ttl_secs": 3600,
+        })
+        .to_string();
+        let (status, json) = send(&app, owner_req("POST", "/grants", &conflict_body)?).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grants_issue_rejects_empty_agents_without_all_own_agents() -> anyhow::Result<()> {
+        let (state, _dir) = owner_state().await?;
+        let app = grants_router(Arc::clone(&state), false);
+
+        for body in [
+            serde_json::json!({
+                "grantee_user": "bb".repeat(32),
+                "caps": ["dm"],
+                "ttl_secs": 3600,
+            }),
+            serde_json::json!({
+                "grantee_user": "bb".repeat(32),
+                "agents": [],
+                "all_own_agents": false,
+                "caps": ["dm"],
+                "ttl_secs": 3600,
+            }),
+        ] {
+            let (status, json) =
+                send(&app, owner_req("POST", "/grants", &body.to_string())?).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {json}");
+            assert!(
+                json["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("all_own_agents"),
+                "{json}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grants_issue_rejects_unknown_fields_excessive_ttl_and_allows_unannounced_grantee(
+    ) -> anyhow::Result<()> {
+        let (state, _dir) = owner_state().await?;
+        let app = grants_router(Arc::clone(&state), false);
+        let own = hex::encode(state.agent.agent_id().as_bytes());
+
+        let unknown = serde_json::json!({
+            "grantee_user": "bb".repeat(32),
+            "agents": [own.clone()],
+            "caps": ["dm"],
+            "ttl_secs": 3600,
+            "unexpected_field": true,
+        });
+        let (status, _) = send(&app, owner_req("POST", "/grants", &unknown.to_string())?).await?;
+        assert!(
+            status.is_client_error(),
+            "unknown field must be rejected: {status}"
+        );
+
+        let too_long = serde_json::json!({
+            "grantee_user": "bb".repeat(32),
+            "agents": [own.clone()],
+            "caps": ["dm"],
+            "ttl_secs": MAX_SHARE_GRANT_LIFETIME_SECS + 1,
+        });
+        let (status, json) =
+            send(&app, owner_req("POST", "/grants", &too_long.to_string())?).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+
+        let unannounced = serde_json::json!({
+            "grantee_user": "bb".repeat(32),
+            "agents": [own],
+            "caps": ["dm"],
+            "ttl_secs": 3600,
+            "include_names": false,
+        });
+        let (status, json) = send(
+            &app,
+            owner_req("POST", "/grants", &unannounced.to_string())?,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["delivery"], serde_json::json!([]), "{json}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grants_issue_reports_user_identity_consented_and_warning_when_unannounced(
+    ) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let user = crate::identity::UserKeypair::from_seed(&[0x37; 32])?;
+        let config = crate::network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse()?),
+            bootstrap_nodes: Vec::new(),
+            network_id: Some(format!("grants-consent-{}", rand::random::<u32>())),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..crate::network::NetworkConfig::default()
+        };
+        let agent = Arc::new(
+            crate::Agent::builder()
+                .with_identity_dir(dir.path().join("identity"))
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key_path(dir.path().join("agent.key"))
+                .with_agent_cert_path(dir.path().join("agent.cert"))
+                .with_user_key(user)
+                .with_contact_store_path(dir.path().join("contacts.json"))
+                .with_peer_cache_disabled()
+                .with_network_config(config)
+                .build()
+                .await?,
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            dir.path(),
+            Arc::clone(&agent),
+        )
+        .await?;
+        state.agent.install_share_grant_store(Arc::new(
+            x0x::share_grant::ShareGrantStore::in_memory(
+                state.agent.agent_id(),
+                state.agent.user_id(),
+            ),
+        ));
+        let app = axum::Router::new()
+            .route("/grants", get(grants_list).post(grants_issue))
+            .route(
+                "/announce",
+                axum::routing::post(crate::server::routes::identity::announce_identity),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state),
+                crate::server::auth::auth_middleware,
+            ))
+            .with_state(Arc::clone(&state));
+
+        let req_with_token = |method: &str, path: &str, body: &str| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {DURABLE}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+        };
+
+        let user_grant_body = serde_json::json!({
+            "grantee_user": "bb".repeat(32),
+            "all_own_agents": true,
+            "caps": ["dm"],
+            "ttl_secs": 3600,
+            "include_names": false,
+        })
+        .to_string();
+        let (status, json) =
+            send(&app, req_with_token("POST", "/grants", &user_grant_body)?).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["user_identity_consented"], false, "{json}");
+        assert!(
+            json["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("x0x announce --include-user --consent")),
+            "{json}"
+        );
+
+        let agent_grant_body = serde_json::json!({
+            "grantee_agent": "cc".repeat(32),
+            "all_own_agents": true,
+            "caps": ["dm"],
+            "ttl_secs": 3600,
+            "include_names": false,
+        })
+        .to_string();
+        let (status, json) =
+            send(&app, req_with_token("POST", "/grants", &agent_grant_body)?).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["user_identity_consented"], false, "{json}");
+        assert!(json.get("warning").is_none(), "{json}");
+
+        let (status, json) = send(
+            &app,
+            req_with_token(
+                "POST",
+                "/announce",
+                r#"{"include_user_identity":true,"human_consent":true}"#,
+            )?,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+
+        let (status, json) =
+            send(&app, req_with_token("POST", "/grants", &user_grant_body)?).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["user_identity_consented"], true, "{json}");
+        assert!(json.get("warning").is_none(), "{json}");
+
+        state.agent.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grants_issue_refuses_session_and_rider_tokens_with_403() -> anyhow::Result<()> {
+        let (state, _dir) = owner_state().await?;
+        let app = grants_router(Arc::clone(&state), true);
+        let session = state.sessions.issue();
+        let rider = {
+            let mut store = state.rider_tokens.lock().await;
+            let (token, _record) = store
+                .issue(
+                    "aa".repeat(32),
+                    Vec::new(),
+                    None,
+                    60,
+                    String::new(),
+                    None,
+                    None,
+                    crate::server::rider_auth::unix_now_secs(),
+                    Vec::new(),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("rider token issue: {e}"))?;
+            token
+        };
+        let body = serde_json::json!({
+            "grantee_user": "bb".repeat(32),
+            "all_own_agents": true,
+            "caps": ["dm"],
+            "ttl_secs": 3600,
+        })
+        .to_string();
+        for bearer in [session.as_str(), rider.as_str()] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/grants")
+                .header("authorization", format!("Bearer {bearer}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.clone()))?;
+            let (status, json) = send(&app, req).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+        }
         Ok(())
     }
 }

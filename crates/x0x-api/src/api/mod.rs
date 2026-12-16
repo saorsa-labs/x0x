@@ -2256,7 +2256,8 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::Fields(&[
             RequestField::body_json_doc("grantee_user", false),
             RequestField::body_json_doc("grantee_agent", false),
-            RequestField::body_json_doc("agents", true),
+            RequestField::body_json_doc("agents", false),
+            RequestField::body_json_doc("all_own_agents", false),
             RequestField::body_json_doc("caps", true),
             RequestField::body_json_doc("not_before", false),
             RequestField::body_json_doc("expiry", false),

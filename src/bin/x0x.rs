@@ -1018,6 +1018,39 @@ enum GrantSub {
         #[arg(long)]
         no_names: bool,
     },
+    /// Grant another user (or single agent) DM access to all of your
+    /// certified daemons.
+    Dm {
+        /// Grantee owner user id (64 hex chars from `x0x agent user-id`).
+        #[arg(
+            long,
+            value_name = "USER_ID",
+            group = "grantee",
+            required_unless_present = "agent"
+        )]
+        user: Option<String>,
+        /// Grantee agent id (64 hex chars, for a user-less peer).
+        #[arg(
+            long,
+            value_name = "AGENT_ID",
+            group = "grantee",
+            required_unless_present = "user"
+        )]
+        agent: Option<String>,
+        /// Grant lifetime in seconds (default and maximum: 7776000, 90 days).
+        #[arg(long, value_name = "SECS")]
+        ttl_secs: Option<u64>,
+        /// More agents (64 hex chars) to deliver the grant to; repeatable.
+        #[arg(long = "deliver-to", value_name = "AGENT_ID")]
+        deliver_to: Vec<String>,
+        /// Announce user identity with explicit consent on this daemon before
+        /// issuing the grant (`POST /announce`).
+        #[arg(long)]
+        announce: bool,
+        /// ADR 0079: withhold the owner and machine names from this grant.
+        #[arg(long)]
+        no_names: bool,
+    },
     /// List grants this install's owner issued, with status.
     List,
     /// Revoke a grant (owner key; gossiped on x0x.revocation.v3).
@@ -4636,6 +4669,25 @@ async fn run(
             GrantSub::Issue { grant, no_names } => {
                 commands::grant::issue(&client, &grant, no_names).await
             }
+            GrantSub::Dm {
+                user,
+                agent,
+                ttl_secs,
+                deliver_to,
+                announce,
+                no_names,
+            } => {
+                commands::grant::dm(
+                    &client,
+                    user.as_deref(),
+                    agent.as_deref(),
+                    ttl_secs,
+                    &deliver_to,
+                    announce,
+                    no_names,
+                )
+                .await
+            }
             GrantSub::List => commands::grant::list(&client).await,
             GrantSub::Revoke { id } => commands::grant::revoke(&client, &id).await,
             GrantSub::Received => commands::grant::received(&client).await,
@@ -5750,6 +5802,83 @@ mod tests {
             assert_eq!(no_names, expected);
         }
         Ok(())
+    }
+
+    #[test]
+    fn grant_dm_parses_user_and_agent_modes_and_rejects_both_or_neither() -> anyhow::Result<()> {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| -> anyhow::Result<()> {
+                let user_id = "aa".repeat(32);
+                let agent_id = "bb".repeat(32);
+                let extra = "cc".repeat(32);
+
+                let cli = Cli::try_parse_from([
+                    "x0x",
+                    "grant",
+                    "dm",
+                    "--user",
+                    &user_id,
+                    "--announce",
+                    "--ttl-secs",
+                    "3600",
+                    "--deliver-to",
+                    &extra,
+                    "--no-names",
+                ])?;
+                let Commands::Grant {
+                    sub:
+                        GrantSub::Dm {
+                            user,
+                            agent,
+                            ttl_secs,
+                            deliver_to,
+                            announce,
+                            no_names,
+                        },
+                } = cli.command
+                else {
+                    anyhow::bail!("expected grant dm");
+                };
+                assert_eq!(user.as_deref(), Some(user_id.as_str()));
+                assert_eq!(agent, None);
+                assert_eq!(ttl_secs, Some(3600));
+                assert_eq!(deliver_to, vec![extra]);
+                assert!(announce);
+                assert!(no_names);
+
+                let cli = Cli::try_parse_from(["x0x", "grant", "dm", "--agent", &agent_id])?;
+                let Commands::Grant {
+                    sub:
+                        GrantSub::Dm {
+                            user,
+                            agent,
+                            ttl_secs,
+                            deliver_to,
+                            announce,
+                            no_names,
+                        },
+                } = cli.command
+                else {
+                    anyhow::bail!("expected grant dm");
+                };
+                assert_eq!(user, None);
+                assert_eq!(agent.as_deref(), Some(agent_id.as_str()));
+                assert_eq!(ttl_secs, None);
+                assert!(deliver_to.is_empty());
+                assert!(!announce);
+                assert!(!no_names);
+
+                assert!(Cli::try_parse_from([
+                    "x0x", "grant", "dm", "--user", &user_id, "--agent", &agent_id
+                ])
+                .is_err());
+                assert!(Cli::try_parse_from(["x0x", "grant", "dm"]).is_err());
+                Ok(())
+            })
+            .map_err(|e| anyhow::anyhow!("spawn test thread: {e}"))?
+            .join()
+            .map_err(|_| anyhow::anyhow!("test thread panicked"))?
     }
 
     #[test]
