@@ -1986,7 +1986,7 @@ Each gossip message arrives as an envelope with the fields nested under
 - `event: direct.request` — `{"type":"direct.request","data":{...}}` carrying a `DmRequestSummary` whenever a pending DM request is stored in `dm_requests.db`.
 - `event: group.join_request` — `{"type":"group.join_request","data":{"request_id", "group_id", "group_name", "requester_agent_id", "requester_user_id", "requested_role", "message", "created_at", "status"}}` for groups this daemon administers. Home and `OwnerCertified` group join requests require the **durable owner token** and are hidden from browser session tokens.
 - `?backfill=N` replays up to `N` oldest-first pending `direct.request` and `group.join_request` events, deduplicating against live taps, and then emits `event: live` (`{"type":"live","data":{}}`) before switching to live events.
-- `event: resync` — `{"type":"resync","stream":"direct.request"}` when the `dm_requests` broadcast receiver lags; clients should reconcile via `GET /direct/requests`.
+- `event: resync` — `{"type":"resync","stream":"direct.request"}` when the `dm_requests` broadcast receiver lags (reconcile via `GET /direct/requests`), and `{"type":"resync","stream":"group.join_request"}` when the daemon broadcast receiver lags (reconcile via `GET /groups/:id/requests` or `?backfill=N`).
 
 ### `local:` topics (same-daemon IPC)
 
@@ -4960,6 +4960,7 @@ Server → client (complete outbound frame set):
 {"type":"direct.request","data":{...}}
 {"type":"group.join_request","data":{...}}
 {"type":"resync","stream":"direct.request"}
+{"type":"resync","stream":"group.join_request"}
 {"type":"pong"}
 {"type":"error","message":"..."}
 ```
@@ -4973,7 +4974,7 @@ Server → client (complete outbound frame set):
 | `direct_message` | `sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?` | DM arrives (`/ws/direct` only; protocol frames omitted by default unless `?include_protocol=true`; `?backfill=N` requests best-effort history rows first) |
 | `direct.request` | `data` (`DmRequestSummary`) | Pending DM request stored in `dm_requests.db` (owner-only `/ws` and `/ws/direct`; `/ws/direct?backfill=N` also replays up to `N` pending requests before `live` and deduplicates live overlaps) |
 | `group.join_request` | `data` (`request_id`, `group_id`, `group_name`, `requester_agent_id`, `requester_user_id`, `requested_role`, `message`, `created_at`, `status`) | Pending join request for an administered group (`/ws` and `/ws/direct`; `subscribe` with `backfill` also replays pending join requests for that group's topic before `live`). Home and `OwnerCertified` group requests are visible only to the durable owner token |
-| `resync` | `stream` (`"direct.request"`) | The `dm_requests` broadcast receiver lagged; reconcile via `GET /direct/requests` |
+| `resync` | `stream` (`"direct.request"` \| `"group.join_request"`) | An upstream broadcast receiver lagged, or one or more `direct.request` / `group.join_request` frames were dropped from a full WS outbound queue (coalesced to one `resync` frame per stream once queue space exists). Reconcile via `GET /direct/requests`, `GET /groups/:id/requests`, or `?backfill=N` |
 | `live` | `topic` (`"direct"` on `/ws/direct?backfill=N`) | A requested best-effort backfill attempt has transitioned to live frames (ADR-0023); this does not confirm that history existed, its query succeeded, or every replay row reached the client |
 | `subscribed` / `unsubscribed` | `topics[]` | After the corresponding client command |
 | `mention` | `topic`, `group_id`, `msg_id`, `author_agent_id`, `reason` (`"mention"` \| `"delegation"`), `mentions[]` (omitted when empty), `timestamp` | An ingested, validated group message names the local agent (ADR-0040). **Emitted only on the group's shared topic channel — the session must be subscribed to the group's topic; an unsubscribed `/ws` session gets nothing (routing still happens daemon-side).** A delegation carrier directed at the local agent produces the same frame with `reason: "delegation"` — there is no separate `delegation` event type |
@@ -5050,7 +5051,7 @@ Each WebSocket session has one bounded outbound queue (1024 frames) between
 the daemon's feeders and the socket writer; it is the daemon's only memory
 bound against a local client that stops reading. When that queue is full:
 
-- **topic / control / error / request / resync frames are dropped** (`direct.request`, `group.join_request`, `resync` — best-effort; topic data is re-obtainable via gossip and history, and pending requests are durable and re-obtainable via `GET /direct/requests`, `GET /groups/:id/requests`, or `?backfill=N`), counted in `ws_outbound_dropped`; a stranger-induced request flood cannot trigger slow-consumer close;
+- **topic / control / error / request / resync frames are dropped** (`direct.request`, `group.join_request`, `resync` — best-effort; topic data is re-obtainable via gossip and history, and pending requests are durable and re-obtainable via `GET /direct/requests`, `GET /groups/:id/requests`, or `?backfill=N`), counted in `ws_outbound_dropped`. Dropping a `direct.request` or `group.join_request` frame (or lagging its upstream broadcast receiver) latches a per-connection flag and emits one coalesced `{"type":"resync","stream":"direct.request"|"group.join_request"}` frame per stream as soon as queue space / write capacity exists; a stranger-induced request flood cannot trigger slow-consumer close;
 - **granted direct-message and keepalive frames close the session** with close code
   `1013` ("Try Again Later"), counted in `ws_slow_consumer_closes`. A 30 s
   keepalive pinger feeds this path unconditionally, so a stalled reader is
@@ -5076,7 +5077,7 @@ and teardown — this is pinned end-to-end by the ignored integration tests
 
 #### Reconnect and replay
 
-SSE events on `/events`, `/direct/events`, `/presence/events`, and `/peers/events` carry no event IDs and do not consume `Last-Event-ID`; `/events` and `/direct/events` emit `event: resync` (`{"type":"resync","stream":"direct.request"}`) if their `dm_requests` receiver lags (use `?backfill=N` or `GET /direct/requests` to reconcile). By contrast, `/rider/events` emits history-row `id:` fields and accepts `?after_id=`, though those `id:` values are not guaranteed monotonic when deferred `Unverified` rows verify late. A new `/presence/events` connection begins from
+SSE events on `/events`, `/direct/events`, `/presence/events`, and `/peers/events` carry no event IDs and do not consume `Last-Event-ID`; `/events` emits `event: resync` (`{"type":"resync","stream":"direct.request"}` or `"group.join_request"`) and `/direct/events` emits `event: resync` (`{"type":"resync","stream":"direct.request"}`) if an upstream receiver lags (use `?backfill=N`, `GET /direct/requests`, or `GET /groups/:id/requests` to reconcile). By contrast, `/rider/events` emits history-row `id:` fields and accepts `?after_id=`, though those `id:` values are not guaranteed monotonic when deferred `Unverified` rows verify late. A new `/presence/events` connection begins from
 an empty local comparison map, so currently discovered agents may be emitted as
 `online` state again. Treat presence events as state updates, not an exact
 transition log.

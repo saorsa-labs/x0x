@@ -34,10 +34,10 @@ fn direct_request_sse_data(summary: &crate::dm_requests::DmRequestSummary) -> St
     val.to_string()
 }
 
-fn direct_request_resync_sse_event() -> Event {
+fn resync_sse_event(stream: &str) -> Event {
     let payload = serde_json::json!({
         "type": RESYNC_EVENT,
-        "stream": DIRECT_REQUEST_EVENT,
+        "stream": stream,
     });
     Event::default()
         .event(RESYNC_EVENT)
@@ -249,6 +249,7 @@ pub(super) async fn events_sse(
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] SSE client lagged behind broadcast stream");
+                            yield Ok(resync_sse_event(GROUP_JOIN_REQUEST_EVENT));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -268,7 +269,7 @@ pub(super) async fn events_sse(
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] SSE client lagged behind dm_requests stream");
-                            yield Ok(direct_request_resync_sse_event());
+                            yield Ok(resync_sse_event(DIRECT_REQUEST_EVENT));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             dm_req_open = false;
@@ -585,7 +586,7 @@ pub(super) async fn direct_events_sse(
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] direct SSE client lagged behind dm_requests stream");
-                            yield Ok(direct_request_resync_sse_event());
+                            yield Ok(resync_sse_event(DIRECT_REQUEST_EVENT));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             dm_req_open = false;
@@ -1359,6 +1360,39 @@ pub(super) mod tests {
                 direct_text.contains("\"type\":\"resync\"")
                     && direct_text.contains("\"stream\":\"direct.request\""),
                 "{direct_text}"
+            );
+        });
+    }
+
+    #[test]
+    fn sse_lagged_broadcast_emits_group_join_request_resync() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+
+            let events_resp = axum::response::IntoResponse::into_response(
+                events_sse(
+                    State(Arc::clone(&state)),
+                    Some(axum::extract::Extension(
+                        crate::server::rider_auth::ActorContext::Owner { durable: true },
+                    )),
+                    axum::extract::Query(EventsParams::default()),
+                )
+                .await,
+            );
+            let mut events_stream = events_resp.into_body().into_data_stream();
+
+            for i in 0..270u16 {
+                let _ = state.broadcast_tx.send(SseEvent {
+                    event_type: "test.noise".to_string(),
+                    data: serde_json::json!({ "seq": i }),
+                });
+            }
+
+            let events_text = read_sse_until(&mut events_stream, "event: resync").await;
+            assert!(
+                events_text.contains("\"type\":\"resync\"")
+                    && events_text.contains("\"stream\":\"group.join_request\""),
+                "{events_text}"
             );
         });
     }

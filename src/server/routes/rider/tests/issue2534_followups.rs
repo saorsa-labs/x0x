@@ -1742,3 +1742,89 @@ async fn idle_rider_sse_ignores_unrelated_verified_certificates() {
         "matching verified certificate must deliver deferred row: {text}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_unverified_cap_256_age_out_10m_and_reinsert_preserves_deferred_at() {
+    assert_eq!(MAX_PENDING_UNVERIFIED_ROWS, 256);
+    assert_eq!(PENDING_UNVERIFIED_MAX_AGE, Duration::from_secs(600));
+
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let user_b = UserKeypair::generate().unwrap();
+    let unannounced = local.trusted_daemon(None).await;
+
+    let (payload, _) = rider_dm_from(&unannounced, &user_b, &rider.sub_hex, "cap-age-row");
+    local.deliver(&unannounced, payload).await;
+    let (_, _, _, _, deferred) =
+        visible_rows_for_rider_with_deferred(&local.state, &rider.record, 0, 100, None)
+            .await
+            .unwrap();
+    assert_eq!(deferred.len(), 1);
+    let template = deferred[0].clone();
+    let orig_deferred_at = template.deferred_at;
+
+    // 1. Inserting 261 rows enforces the 256-row cap by evicting the oldest 5 rows.
+    let mut pending = BTreeMap::new();
+    let total = 261usize;
+    let mut batch = Vec::with_capacity(total);
+    for i in 1..=total {
+        let mut entry = template.clone();
+        entry.row.id = i as i64;
+        batch.push(entry);
+    }
+    insert_pending_unverified(&mut pending, batch);
+    assert_eq!(pending.len(), 256);
+    assert_eq!(*pending.keys().next().unwrap(), 6);
+    assert_eq!(*pending.keys().last().unwrap(), 261);
+
+    // 2. Re-inserting an existing key does not refresh `deferred_at`.
+    let mut refreshed = template.clone();
+    refreshed.row.id = 6;
+    refreshed.deferred_at = orig_deferred_at + Duration::from_secs(300);
+    insert_pending_unverified(&mut pending, vec![refreshed]);
+    assert_eq!(
+        pending.get(&6).unwrap().deferred_at,
+        orig_deferred_at,
+        "re-inserting an existing key must preserve its original deferred_at"
+    );
+
+    // 3. Before 10 minutes (599s), row 6 remains pending; at 10 minutes (600s), it ages out
+    //    and is not delivered even if the sender cert arrives afterward.
+    let mut age_pending = BTreeMap::new();
+    let mut tracked = template.clone();
+    tracked.row.id = 6;
+    insert_pending_unverified(&mut age_pending, vec![tracked]);
+    let before_expiry = reevaluate_pending_unverified_at(
+        &local.state,
+        &rider.record,
+        &mut age_pending,
+        None,
+        orig_deferred_at + Duration::from_secs(599),
+        unix_now_secs(),
+        PENDING_UNVERIFIED_MAX_AGE,
+    )
+    .await;
+    assert!(before_expiry.is_empty());
+    assert!(age_pending.contains_key(&6));
+
+    let at_expiry = reevaluate_pending_unverified_at(
+        &local.state,
+        &rider.record,
+        &mut age_pending,
+        None,
+        orig_deferred_at + Duration::from_secs(600),
+        unix_now_secs(),
+        PENDING_UNVERIFIED_MAX_AGE,
+    )
+    .await;
+    assert!(at_expiry.is_empty());
+    assert!(
+        !age_pending.contains_key(&6),
+        "row must age out after 10 minutes"
+    );
+
+    local.announce(&unannounced, Some(&user_b)).await;
+    let after_cert =
+        reevaluate_pending_unverified(&local.state, &rider.record, &mut age_pending, None).await;
+    assert!(after_cert.is_empty());
+}

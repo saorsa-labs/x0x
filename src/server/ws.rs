@@ -872,6 +872,130 @@ fn slow_consumer_close_message() -> axum::extract::ws::Message {
     }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResyncStream {
+    DirectRequest,
+    GroupJoinRequest,
+}
+
+impl ResyncStream {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectRequest => super::sse::DIRECT_REQUEST_EVENT,
+            Self::GroupJoinRequest => super::sse::GROUP_JOIN_REQUEST_EVENT,
+        }
+    }
+}
+
+#[derive(Default)]
+struct WsPendingResync {
+    direct_request_pending: AtomicBool,
+    group_join_request_pending: AtomicBool,
+    direct_request_drops: AtomicU64,
+    group_join_request_drops: AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl WsPendingResync {
+    fn mark_dropped(&self, stream: ResyncStream) {
+        match stream {
+            ResyncStream::DirectRequest => {
+                self.direct_request_drops.fetch_add(1, Ordering::Relaxed);
+                self.direct_request_pending.store(true, Ordering::Release);
+            }
+            ResyncStream::GroupJoinRequest => {
+                self.group_join_request_drops
+                    .fetch_add(1, Ordering::Relaxed);
+                self.group_join_request_pending
+                    .store(true, Ordering::Release);
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    fn mark_lagged(&self, stream: ResyncStream) {
+        match stream {
+            ResyncStream::DirectRequest => {
+                self.direct_request_pending.store(true, Ordering::Release);
+            }
+            ResyncStream::GroupJoinRequest => {
+                self.group_join_request_pending
+                    .store(true, Ordering::Release);
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    fn has_pending(&self) -> bool {
+        self.direct_request_pending.load(Ordering::Acquire)
+            || self.group_join_request_pending.load(Ordering::Acquire)
+    }
+
+    fn take_next(&self) -> Option<ResyncStream> {
+        if self.direct_request_pending.swap(false, Ordering::AcqRel) {
+            Some(ResyncStream::DirectRequest)
+        } else if self
+            .group_join_request_pending
+            .swap(false, Ordering::AcqRel)
+        {
+            Some(ResyncStream::GroupJoinRequest)
+        } else {
+            None
+        }
+    }
+
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    #[cfg(test)]
+    fn is_pending(&self, stream: ResyncStream) -> bool {
+        match stream {
+            ResyncStream::DirectRequest => self.direct_request_pending.load(Ordering::Acquire),
+            ResyncStream::GroupJoinRequest => {
+                self.group_join_request_pending.load(Ordering::Acquire)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn drops(&self, stream: ResyncStream) -> u64 {
+        match stream {
+            ResyncStream::DirectRequest => self.direct_request_drops.load(Ordering::Relaxed),
+            ResyncStream::GroupJoinRequest => self.group_join_request_drops.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeedOutcome {
+    Sent,
+    DroppedFull,
+    Closed,
+}
+
+/// Feeder policy for durable request notifications (`direct.request`,
+/// `group.join_request`): drops on a Full outbound queue without triggering
+/// WS 1013 close, and latches a per-connection coalesced resync flag so the
+/// writer emits one `resync` frame per stream once queue space exists.
+fn feed_request_droppable(
+    tx: &mpsc::Sender<WsOutbound>,
+    msg: WsOutbound,
+    stats: &WsOutboundStats,
+    pending_resync: &WsPendingResync,
+    stream: ResyncStream,
+) -> FeedOutcome {
+    match tx.try_send(msg) {
+        Ok(()) => FeedOutcome::Sent,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            stats.ws_outbound_dropped.fetch_add(1, Ordering::Relaxed);
+            pending_resync.mark_dropped(stream);
+            FeedOutcome::DroppedFull
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => FeedOutcome::Closed,
+    }
+}
+
 /// Feeder policy for topic / control / error frames: on a Full outbound queue,
 /// drop the frame and increment `ws_outbound_dropped` (topic data is
 /// re-obtainable via gossip; control frames are best-effort). Never closes the
@@ -938,23 +1062,98 @@ async fn run_ws_writer<S, E>(
     ws_tx: &mut S,
     slow_close: &tokio_util::sync::CancellationToken,
     close_flush_budget: Duration,
+    pending_resync: &WsPendingResync,
 ) where
     S: futures::Sink<axum::extract::ws::Message, Error = E> + Unpin,
 {
     use futures::SinkExt;
+    const WS_RESYNC_INTERLEAVE_INTERVAL: usize = 64;
     let mut need_close = false;
+    let mut drained_since_resync: usize = 0;
+
     loop {
-        let msg = tokio::select! {
-            biased;
-            _ = slow_close.cancelled() => {
-                need_close = true;
-                break;
+        if slow_close.is_cancelled() {
+            need_close = true;
+            break;
+        }
+
+        let msg = if drained_since_resync >= WS_RESYNC_INTERLEAVE_INTERVAL
+            && pending_resync.has_pending()
+        {
+            if let Some(stream) = pending_resync.take_next() {
+                drained_since_resync = 0;
+                WsOutbound::Resync {
+                    stream: stream.as_str().to_string(),
+                }
+            } else {
+                continue;
             }
-            msg = outbound_rx.recv() => match msg {
-                Some(m) => m,
-                None => break, // all senders dropped / session tearing down
-            },
+        } else {
+            match outbound_rx.try_recv() {
+                Ok(m) => {
+                    drained_since_resync = drained_since_resync.saturating_add(1);
+                    m
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    if let Some(stream) = pending_resync.take_next() {
+                        drained_since_resync = 0;
+                        WsOutbound::Resync {
+                            stream: stream.as_str().to_string(),
+                        }
+                    } else {
+                        let notified = pending_resync.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if let Some(stream) = pending_resync.take_next() {
+                            drained_since_resync = 0;
+                            WsOutbound::Resync {
+                                stream: stream.as_str().to_string(),
+                            }
+                        } else {
+                            let next = tokio::select! {
+                                biased;
+                                _ = slow_close.cancelled() => {
+                                    need_close = true;
+                                    break;
+                                }
+                                msg = outbound_rx.recv() => match msg {
+                                    Some(m) => {
+                                        drained_since_resync = drained_since_resync.saturating_add(1);
+                                        Some(m)
+                                    }
+                                    None => {
+                                        if let Some(stream) = pending_resync.take_next() {
+                                            drained_since_resync = 0;
+                                            Some(WsOutbound::Resync {
+                                                stream: stream.as_str().to_string(),
+                                            })
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                },
+                                _ = &mut notified => None,
+                            };
+                            match next {
+                                Some(m) => m,
+                                None => continue,
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    if let Some(stream) = pending_resync.take_next() {
+                        drained_since_resync = 0;
+                        WsOutbound::Resync {
+                            stream: stream.as_str().to_string(),
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
         };
+
         let json = match serde_json::to_string(&msg) {
             Ok(j) => j,
             Err(_) => continue,
@@ -1266,6 +1465,7 @@ fn spawn_navigation_forwarder(
     show_visible: Arc<AtomicBool>,
     durable_owner: bool,
     seen_join_requests: SeenJoinRequests,
+    pending_resync: Arc<WsPendingResync>,
 ) -> Option<tokio::task::AbortHandle> {
     let fwd_state = Arc::clone(state);
     spawn_ws_task(state, async move {
@@ -1275,7 +1475,17 @@ fn spawn_navigation_forwarder(
                 res = call_rx.recv() => {
                     let event = match res {
                         Ok(event) => event,
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                "[6/6 x0xd] WS navigation forwarder lagged behind broadcast stream"
+                            );
+                            pending_resync.mark_lagged(ResyncStream::GroupJoinRequest);
+                            if call_tx.is_closed() {
+                                break;
+                            }
+                            continue;
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     };
                     let out = match event.event_type.as_str() {
@@ -1374,7 +1584,13 @@ fn spawn_navigation_forwarder(
                         _ => continue,
                     };
                     let kept = if matches!(out, WsOutbound::GroupJoinRequest { .. }) {
-                        feed_droppable(&call_tx, out, &call_stats)
+                        feed_request_droppable(
+                            &call_tx,
+                            out,
+                            &call_stats,
+                            &pending_resync,
+                            ResyncStream::GroupJoinRequest,
+                        ) != FeedOutcome::Closed
                     } else {
                         feed_critical(&call_tx, out, &call_stats, &call_slow_close, &call_counted)
                     };
@@ -1388,7 +1604,14 @@ fn spawn_navigation_forwarder(
                             let out = WsOutbound::DirectRequest {
                                 data: serde_json::to_value(&summary).unwrap_or_default(),
                             };
-                            if !feed_droppable(&call_tx, out, &call_stats) {
+                            if feed_request_droppable(
+                                &call_tx,
+                                out,
+                                &call_stats,
+                                &pending_resync,
+                                ResyncStream::DirectRequest,
+                            ) == FeedOutcome::Closed
+                            {
                                 break;
                             }
                         }
@@ -1397,13 +1620,8 @@ fn spawn_navigation_forwarder(
                                 skipped,
                                 "[6/6 x0xd] WS navigation forwarder lagged behind dm_requests stream"
                             );
-                            if !feed_droppable(
-                                &call_tx,
-                                WsOutbound::Resync {
-                                    stream: super::sse::DIRECT_REQUEST_EVENT.to_string(),
-                                },
-                                &call_stats,
-                            ) {
+                            pending_resync.mark_lagged(ResyncStream::DirectRequest);
+                            if call_tx.is_closed() {
                                 break;
                             }
                         }
@@ -1522,6 +1740,7 @@ async fn arm_navigation_and_advertise_session(
     slow_close_counted: &Arc<AtomicBool>,
 ) -> Option<ArmedNavigation> {
     let seen_join_requests = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let pending_resync = Arc::new(WsPendingResync::default());
     arm_navigation_and_advertise_session_with_auth(
         state,
         session,
@@ -1531,6 +1750,7 @@ async fn arm_navigation_and_advertise_session(
         slow_close_counted,
         true,
         seen_join_requests,
+        pending_resync,
     )
     .await
 }
@@ -1545,6 +1765,7 @@ async fn arm_navigation_and_advertise_session_with_auth(
     slow_close_counted: &Arc<AtomicBool>,
     durable_owner: bool,
     seen_join_requests: SeenJoinRequests,
+    pending_resync: Arc<WsPendingResync>,
 ) -> Option<ArmedNavigation> {
     let call_rx = subscribe_navigation(state);
     // `/ws/direct` receives `direct.request` via `direct_handle` (with backfill
@@ -1562,6 +1783,7 @@ async fn arm_navigation_and_advertise_session_with_auth(
         show_visible,
         durable_owner,
         seen_join_requests,
+        pending_resync,
     )?;
     // The route confirms this queue before it reports `navigated`. The
     // sender has to be on the session before insert: that insert is what
@@ -1615,6 +1837,7 @@ async fn handle_ws_connection(
     // same window; only the first should count a slow-consumer close.
     let slow_close_counted = Arc::new(AtomicBool::new(false));
     let stats = Arc::clone(&state.ws_outbound_stats);
+    let pending_resync = Arc::new(WsPendingResync::default());
 
     // Queue this window's pending show before the session is visible.
     // A newer `gui.show` broadcast is delivered after that frame, so it
@@ -1656,6 +1879,7 @@ async fn handle_ws_connection(
         &slow_close_counted,
         durable_owner,
         Arc::clone(&seen_join_requests),
+        Arc::clone(&pending_resync),
     )
     .await
     else {
@@ -1701,6 +1925,7 @@ async fn handle_ws_connection(
     let writer_session_id = session_id.clone();
     let writer_slow_close = slow_close.clone();
     let writer_flush_budget = state.ws_slow_close_flush;
+    let writer_pending_resync = Arc::clone(&pending_resync);
     // The drain owns the writer. The oneshot still returns the sink so the
     // close sequence below can finish the #287 grace flush.
     let (sink_tx, sink_rx) = tokio::sync::oneshot::channel();
@@ -1710,6 +1935,7 @@ async fn handle_ws_connection(
             &mut ws_tx,
             &writer_slow_close,
             writer_flush_budget,
+            &writer_pending_resync,
         )
         .await;
         tracing::debug!(session_id = %writer_session_id, "WebSocket writer stopped");
@@ -1783,12 +2009,21 @@ async fn handle_ws_connection(
                         entries.reverse(); // oldest-first replay
                         for entry in entries {
                             let summary = entry.to_summary();
-                            seen_dm_request_ids.insert(summary.id.clone());
                             let out = WsOutbound::DirectRequest {
                                 data: serde_json::to_value(&summary).unwrap_or_default(),
                             };
-                            if !feed_droppable(&outbound_tx, out, &stats) {
-                                break;
+                            match feed_request_droppable(
+                                &outbound_tx,
+                                out,
+                                &stats,
+                                &pending_resync,
+                                ResyncStream::DirectRequest,
+                            ) {
+                                FeedOutcome::Sent => {
+                                    seen_dm_request_ids.insert(summary.id);
+                                }
+                                FeedOutcome::DroppedFull => {}
+                                FeedOutcome::Closed => break,
                             }
                         }
                     }
@@ -1823,6 +2058,7 @@ async fn handle_ws_connection(
         let dm_stats = Arc::clone(&stats);
         let dm_slow_close = slow_close.clone();
         let dm_counted = Arc::clone(&slow_close_counted);
+        let dm_pending_resync = Arc::clone(&pending_resync);
         let admitted = spawn_ws_task(&state, async move {
             let mut dedupe = dm_backfill_hashes;
             let mut seen_req_ids = seen_dm_request_ids;
@@ -1872,7 +2108,14 @@ async fn handle_ws_connection(
                                 let out = WsOutbound::DirectRequest {
                                     data: serde_json::to_value(&summary).unwrap_or_default(),
                                 };
-                                if !feed_droppable(&tx, out, &dm_stats) {
+                                if feed_request_droppable(
+                                    &tx,
+                                    out,
+                                    &dm_stats,
+                                    &dm_pending_resync,
+                                    ResyncStream::DirectRequest,
+                                ) == FeedOutcome::Closed
+                                {
                                     break;
                                 }
                             }
@@ -1882,13 +2125,8 @@ async fn handle_ws_connection(
                                     session_id = %sid,
                                     "[6/6 x0xd] direct WS forwarder lagged behind dm_requests stream"
                                 );
-                                if !feed_droppable(
-                                    &tx,
-                                    WsOutbound::Resync {
-                                        stream: super::sse::DIRECT_REQUEST_EVENT.to_string(),
-                                    },
-                                    &dm_stats,
-                                ) {
+                                dm_pending_resync.mark_lagged(ResyncStream::DirectRequest);
+                                if tx.is_closed() {
                                     break;
                                 }
                             }
@@ -1984,6 +2222,7 @@ async fn handle_ws_connection(
                             &stats,
                             durable_owner,
                             Some(&seen_join_requests),
+                            Some(&pending_resync),
                         )
                         .await;
                     }
@@ -2165,9 +2404,20 @@ async fn handle_ws_command(
     stats: &WsOutboundStats,
     durable_owner: bool,
 ) {
-    handle_ws_command_with_dedupe(state, session_id, text, tx, stats, durable_owner, None).await;
+    handle_ws_command_with_dedupe(
+        state,
+        session_id,
+        text,
+        tx,
+        stats,
+        durable_owner,
+        None,
+        None,
+    )
+    .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_ws_command_with_dedupe(
     state: &Arc<AppState>,
     session_id: &str,
@@ -2176,6 +2426,7 @@ async fn handle_ws_command_with_dedupe(
     stats: &WsOutboundStats,
     durable_owner: bool,
     seen_join_requests: Option<&SeenJoinRequests>,
+    pending_resync: Option<&WsPendingResync>,
 ) {
     let cmd: WsInbound = match serde_json::from_str(text) {
         Ok(c) => c,
@@ -2372,11 +2623,40 @@ async fn handle_ws_command_with_dedupe(
                             for (gid, rid, data) in pending {
                                 if let Some(seen) = seen_join_requests {
                                     if let Ok(mut guard) = seen.lock() {
-                                        guard.insert((gid, rid));
+                                        guard.insert((gid.clone(), rid.clone()));
                                     }
                                 }
-                                if !feed_droppable(tx, WsOutbound::GroupJoinRequest { data }, stats)
-                                {
+                                let out = WsOutbound::GroupJoinRequest { data };
+                                let outcome = if let Some(resync) = pending_resync {
+                                    feed_request_droppable(
+                                        tx,
+                                        out,
+                                        stats,
+                                        resync,
+                                        ResyncStream::GroupJoinRequest,
+                                    )
+                                } else {
+                                    match tx.try_send(out) {
+                                        Ok(()) => FeedOutcome::Sent,
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            stats
+                                                .ws_outbound_dropped
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            FeedOutcome::DroppedFull
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            FeedOutcome::Closed
+                                        }
+                                    }
+                                };
+                                if outcome != FeedOutcome::Sent {
+                                    if let Some(seen) = seen_join_requests {
+                                        if let Ok(mut guard) = seen.lock() {
+                                            guard.remove(&(gid, rid));
+                                        }
+                                    }
+                                }
+                                if outcome == FeedOutcome::Closed {
                                     break;
                                 }
                             }
@@ -5417,7 +5697,13 @@ mod tests {
         token.cancel();
         let exited = tokio::time::timeout(
             Duration::from_secs(2),
-            run_ws_writer(&mut rx, &mut sink, &token, WS_SLOW_CLOSE_FLUSH_BUDGET),
+            run_ws_writer(
+                &mut rx,
+                &mut sink,
+                &token,
+                WS_SLOW_CLOSE_FLUSH_BUDGET,
+                &WsPendingResync::default(),
+            ),
         )
         .await
         .is_ok();
@@ -5460,7 +5746,13 @@ mod tests {
             async {
                 tokio::time::timeout(
                     Duration::from_secs(3),
-                    run_ws_writer(&mut rx, &mut sink, &token, WS_SLOW_CLOSE_FLUSH_BUDGET),
+                    run_ws_writer(
+                        &mut rx,
+                        &mut sink,
+                        &token,
+                        WS_SLOW_CLOSE_FLUSH_BUDGET,
+                        &WsPendingResync::default(),
+                    ),
                 )
                 .await
             },
@@ -5505,7 +5797,13 @@ mod tests {
         let started = std::time::Instant::now();
         let exited = tokio::time::timeout(
             Duration::from_secs(2),
-            run_ws_writer(&mut rx, &mut sink, &token, budget),
+            run_ws_writer(
+                &mut rx,
+                &mut sink,
+                &token,
+                budget,
+                &WsPendingResync::default(),
+            ),
         )
         .await
         .is_ok();
@@ -6649,6 +6947,7 @@ mod tests {
         let counted = Arc::new(AtomicBool::new(false));
         let show_visible = Arc::new(AtomicBool::new(false));
         let seen_join = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let pending_resync = Arc::new(WsPendingResync::default());
 
         let forwarder = spawn_navigation_forwarder(
             &state,
@@ -6661,6 +6960,7 @@ mod tests {
             show_visible,
             true,
             seen_join,
+            Arc::clone(&pending_resync),
         )
         .expect("spawn navigation forwarder");
 
@@ -6699,6 +6999,8 @@ mod tests {
             "stranger requests must not trigger WS 1013 slow-consumer close"
         );
         assert_eq!(stats.ws_slow_consumer_closes.load(Ordering::Relaxed), 0);
+        assert!(pending_resync.is_pending(ResyncStream::DirectRequest));
+        assert!(pending_resync.is_pending(ResyncStream::GroupJoinRequest));
 
         // Drain the full queue and verify the forwarder stayed alive for later frames.
         assert!(matches!(call_rx.recv().await, Some(WsOutbound::Pong)));
@@ -6896,5 +7198,376 @@ mod tests {
             .expect("spawn test thread")
             .join()
             .expect("join test thread")
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        blocked: bool,
+        waker: Option<std::task::Waker>,
+    }
+
+    struct GatedTestSink {
+        gate: Arc<std::sync::Mutex<GateState>>,
+        sent: Arc<std::sync::Mutex<Vec<axum::extract::ws::Message>>>,
+    }
+
+    impl futures::Sink<axum::extract::ws::Message> for GatedTestSink {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            msg: axum::extract::ws::Message,
+        ) -> Result<(), Self::Error> {
+            self.sent.lock().unwrap().push(msg);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            let mut guard = self.gate.lock().unwrap();
+            if guard.blocked {
+                guard.waker = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_direct_request_flood_full_queue_emits_coalesced_resync_without_slow_close(
+    ) -> anyhow::Result<()> {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let (call_tx, mut call_rx) = mpsc::channel(2);
+        let stats = Arc::new(WsOutboundStats::default());
+        let slow_close = tokio_util::sync::CancellationToken::new();
+        let counted = Arc::new(AtomicBool::new(false));
+        let show_visible = Arc::new(AtomicBool::new(false));
+        let seen_join = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let pending_resync = Arc::new(WsPendingResync::default());
+
+        let gate = Arc::new(std::sync::Mutex::new(GateState {
+            blocked: true,
+            waker: None,
+        }));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sink = GatedTestSink {
+            gate: Arc::clone(&gate),
+            sent: Arc::clone(&sent),
+        };
+
+        let writer_slow_close = slow_close.clone();
+        let writer_pending_resync = Arc::clone(&pending_resync);
+        let writer_handle = tokio::spawn(async move {
+            run_ws_writer(
+                &mut call_rx,
+                &mut sink,
+                &writer_slow_close,
+                WS_SLOW_CLOSE_FLUSH_BUDGET,
+                &writer_pending_resync,
+            )
+            .await;
+        });
+
+        let forwarder = spawn_navigation_forwarder(
+            &state,
+            state.broadcast_tx.subscribe(),
+            Some(state.dm_requests.subscribe()),
+            call_tx.clone(),
+            Arc::clone(&stats),
+            slow_close.clone(),
+            counted,
+            show_visible,
+            true,
+            seen_join,
+            Arc::clone(&pending_resync),
+        )
+        .expect("spawn navigation forwarder");
+
+        // Occupy the writer's in-flight `poll_flush` so the 2-slot queue fills behind it.
+        call_tx.send(WsOutbound::Pong).await?;
+        let wait_waker = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if gate.lock().unwrap().waker.is_some() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_waker,
+                "timed out waiting for writer to stall in poll_flush"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Flood both direct.request and group.join_request beyond capacity 2.
+        for i in 0..10u16 {
+            state
+                .dm_requests
+                .notify_inserted_for_test(crate::dm_requests::DmRequestSummary {
+                    id: format!("flood-dm-{i:04}"),
+                    request_id: format!("{i:032x}"),
+                    sender_agent_id: "aa".repeat(32),
+                    sender_machine_id: "bb".repeat(32),
+                    sender_user_id: "cc".repeat(32),
+                    origin_authenticated: true,
+                    content_type: "text/plain".to_string(),
+                    payload_bytes: 5,
+                    preview: Some(format!("flood-{i}")),
+                    received_at_ms: 1_700_000_000_000 + u64::from(i),
+                    expires_at_ms: 1_700_604_800_000,
+                    protocol_version: 1,
+                });
+            state
+                .broadcast_tx
+                .send(super::super::sse::SseEvent {
+                    event_type: super::super::sse::GROUP_JOIN_REQUEST_EVENT.to_string(),
+                    data: serde_json::json!({
+                        "request_id": format!("jr-flood-{i}"),
+                        "group_id": "gg".repeat(32),
+                        "requester_agent_id": "aa".repeat(32),
+                    }),
+                })
+                .expect("broadcast");
+        }
+
+        let drop_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pending_resync.drops(ResyncStream::DirectRequest) < 2
+            || pending_resync.drops(ResyncStream::GroupJoinRequest) < 2
+        {
+            assert!(
+                tokio::time::Instant::now() < drop_deadline,
+                "timed out waiting for both streams to drop on full queue"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(
+            !slow_close.is_cancelled(),
+            "stranger request flood must never trigger WS 1013 slow-consumer close"
+        );
+        assert_eq!(stats.ws_slow_consumer_closes.load(Ordering::Relaxed), 0);
+        assert!(stats.ws_outbound_dropped.load(Ordering::Relaxed) >= 4);
+
+        // Unblock the sink so queued frames drain and coalesced resync frames emit.
+        {
+            let mut guard = gate.lock().unwrap();
+            guard.blocked = false;
+            if let Some(waker) = guard.waker.take() {
+                waker.wake();
+            }
+        }
+
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let (dm_resync_count, join_resync_count) = loop {
+            let frames = sent.lock().unwrap().clone();
+            let mut dm_resync = 0usize;
+            let mut join_resync = 0usize;
+            let mut close_count = 0usize;
+            for msg in &frames {
+                match msg {
+                    axum::extract::ws::Message::Text(txt) => {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(txt) {
+                            if val["type"] == "resync" {
+                                if val["stream"] == "direct.request" {
+                                    dm_resync += 1;
+                                } else if val["stream"] == "group.join_request" {
+                                    join_resync += 1;
+                                }
+                            }
+                        }
+                    }
+                    axum::extract::ws::Message::Close(_) => close_count += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(close_count, 0, "no Close frame may be sent during flood");
+            if dm_resync >= 1 && join_resync >= 1 {
+                break (dm_resync, join_resync);
+            }
+            assert!(
+                tokio::time::Instant::now() < drain_deadline,
+                "timed out waiting for coalesced resync frames; sent={frames:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        // Give the writer one beat to ensure no duplicate resync frames follow.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(dm_resync_count, 1, "direct.request resync must coalesce");
+        assert_eq!(
+            join_resync_count, 1,
+            "group.join_request resync must coalesce"
+        );
+
+        // Session stays alive and delivers subsequent live requests.
+        state
+            .dm_requests
+            .notify_inserted_for_test(crate::dm_requests::DmRequestSummary {
+                id: "after-flood-dm".to_string(),
+                request_id: "ff".repeat(16),
+                sender_agent_id: "aa".repeat(32),
+                sender_machine_id: "bb".repeat(32),
+                sender_user_id: "cc".repeat(32),
+                origin_authenticated: true,
+                content_type: "text/plain".to_string(),
+                payload_bytes: 4,
+                preview: Some("live".to_string()),
+                received_at_ms: 1_700_000_000_999,
+                expires_at_ms: 1_700_604_800_000,
+                protocol_version: 1,
+            });
+        let live_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let saw_after = sent.lock().unwrap().iter().any(|m| {
+                matches!(
+                    m,
+                    axum::extract::ws::Message::Text(txt) if txt.contains("after-flood-dm")
+                )
+            });
+            if saw_after {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < live_deadline,
+                "timed out waiting for post-flood live direct.request"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        forwarder.abort();
+        drop(call_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer_handle).await;
+        Ok(())
+    }
+
+    #[test]
+    fn ws_direct_backfill_drop_does_not_swallow_live_request_and_marks_resync() -> anyhow::Result<()>
+    {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(16 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .expect("build tokio runtime");
+                rt.block_on(async {
+                    let (state, _dir) = isolated_ws_test_state().await;
+                    let pub_gid = super::super::sse::tests::install_request_access_group(
+                        &state,
+                        b"ws-bf-drop",
+                        "bf-drop-grp",
+                        false,
+                    )
+                    .await;
+                    let req_id = super::super::sse::tests::apply_join_request(
+                        &state,
+                        &pub_gid,
+                        Some("drop-backfill"),
+                    )
+                    .await;
+
+                    let session_id = "bf-drop-sess".to_string();
+                    state
+                        .ws_sessions
+                        .write()
+                        .await
+                        .insert(session_id.clone(), test_gui_ws_session(&session_id));
+
+                    let (tx, _rx) = mpsc::channel::<WsOutbound>(1);
+                    tx.try_send(WsOutbound::Pong).unwrap();
+                    let stats = Arc::new(WsOutboundStats::default());
+                    let seen_join = Arc::new(std::sync::Mutex::new(HashSet::new()));
+                    let pending_resync = Arc::new(WsPendingResync::default());
+                    let pub_topic = crate::groups::public_topic_for(&pub_gid);
+                    let cmd = serde_json::json!({
+                        "type": "subscribe",
+                        "topics": [pub_topic],
+                        "backfill": { "limit": 10 },
+                    })
+                    .to_string();
+
+                    handle_ws_command_with_dedupe(
+                        &state,
+                        &session_id,
+                        &cmd,
+                        &tx,
+                        &stats,
+                        true,
+                        Some(&seen_join),
+                        Some(&pending_resync),
+                    )
+                    .await;
+
+                    assert!(stats.ws_outbound_dropped.load(Ordering::Relaxed) >= 1);
+                    assert!(
+                        !seen_join.lock().unwrap().contains(&(pub_gid, req_id)),
+                        "dropped backfill join request must not remain in seen_join_requests"
+                    );
+                    assert!(
+                        pending_resync.is_pending(ResyncStream::GroupJoinRequest),
+                        "dropped backfill join request must latch group.join_request resync"
+                    );
+                    Ok(())
+                })
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread")
+    }
+
+    #[tokio::test]
+    async fn ws_direct_lagged_broadcast_emits_group_join_request_resync() -> anyhow::Result<()> {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), true).await;
+
+        let (mut ws_direct, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws/direct")).await?;
+        assert_eq!(next_ws_json(&mut ws_direct).await["type"], "connected");
+        let (mut ws_general, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+        assert_eq!(next_ws_json(&mut ws_general).await["type"], "connected");
+
+        for i in 0..270u16 {
+            let _ = state.broadcast_tx.send(super::super::sse::SseEvent {
+                event_type: "test.noise".to_string(),
+                data: serde_json::json!({ "seq": i }),
+            });
+        }
+
+        let resync_direct = loop {
+            let val = next_ws_json(&mut ws_direct).await;
+            if val["type"] == "resync" {
+                break val;
+            }
+        };
+        assert_eq!(resync_direct["stream"], "group.join_request");
+
+        let resync_general = loop {
+            let val = next_ws_json(&mut ws_general).await;
+            if val["type"] == "resync" {
+                break val;
+            }
+        };
+        assert_eq!(resync_general["stream"], "group.join_request");
+
+        let _ = shutdown.send(());
+        Ok(())
     }
 }

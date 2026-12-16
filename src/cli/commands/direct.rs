@@ -262,6 +262,7 @@ pub async fn cancel(client: &DaemonClient, logical_id: &str, agent_id: &str) -> 
 /// Safe token characters for unquoted CLI command suggestions (`id`, `group_id`, `stream`).
 pub(crate) fn is_safe_cli_token(s: &str) -> bool {
     !s.is_empty()
+        && !s.starts_with('-')
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
@@ -1214,5 +1215,22 @@ mod tests {
         let parsed_kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
         assert_eq!(parsed_kept["type"], "direct.request");
         assert_eq!(parsed_kept["id"], "req-1");
+
+        // Flag-like IDs starting with `-` must not be treated as safe unquoted tokens.
+        assert!(!is_safe_cli_token("--trust-sender"));
+        assert!(!is_safe_cli_token("-x"));
+        let flag_like = serde_json::json!({
+            "id": "--trust-sender",
+            "sender_agent_id": "aa".repeat(32),
+            "payload_bytes": 5,
+        })
+        .to_string();
+        let flag_text =
+            format_direct_sse_frame(Some("direct.request"), &flag_like, OutputFormat::Text)
+                .expect("formatted text");
+        assert!(
+            !flag_text.contains("x0x direct requests accept"),
+            "flag-like id must not be interpolated into runnable command: {flag_text}"
+        );
     }
 }

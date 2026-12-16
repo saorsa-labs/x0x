@@ -511,14 +511,33 @@ fn insert_pending_unverified(
     pending: &mut BTreeMap<u64, PendingUnverifiedRow>,
     rows: Vec<PendingUnverifiedRow>,
 ) {
+    let mut evicted_count: usize = 0;
+    let mut oldest_evicted: Option<u64> = None;
+    let mut newest_evicted: Option<u64> = None;
     for entry in rows {
         let id = row_id_u64(entry.row.id);
-        if !pending.contains_key(&id) {
-            while pending.len() >= MAX_PENDING_UNVERIFIED_ROWS {
-                let _ = pending.pop_first();
+        if pending.contains_key(&id) {
+            // Preserve the initial `deferred_at` timestamp so re-insertion
+            // cannot reset the 10-minute age-out deadline.
+            continue;
+        }
+        while pending.len() >= MAX_PENDING_UNVERIFIED_ROWS {
+            if let Some((evicted_id, _)) = pending.pop_first() {
+                oldest_evicted.get_or_insert(evicted_id);
+                newest_evicted = Some(evicted_id);
+                evicted_count += 1;
             }
         }
         pending.insert(id, entry);
+    }
+    if evicted_count > 0 {
+        tracing::warn!(
+            evicted_count,
+            oldest_evicted_row_id = ?oldest_evicted,
+            newest_evicted_row_id = ?newest_evicted,
+            cap = MAX_PENDING_UNVERIFIED_ROWS,
+            "rider pending-unverified set full; evicted oldest deferred rows"
+        );
     }
 }
 
