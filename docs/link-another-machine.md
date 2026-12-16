@@ -284,7 +284,7 @@ Get the agent ids (hex; not secret). On A and on B:
 On A, send to B. Use a short random code, for example `$(date +%s)`:
 
 ```sh
-"$X0X" direct send --logical-id link-check-<CODE> <B_AGENT_ID> "Test message from your other computer. <CODE>"
+"$X0X" direct send --logical-id link-check-<CODE> <B_AGENT_ID> "Test message from your other computer: <CODE>. Reply with only '<CODE>'."
 ```
 
 The first line of the output decides:
@@ -308,7 +308,10 @@ Then confirm on the receiving side. Both checks must pass:
 If the history on B shows nothing, also run `"$X0X" direct requests list` on
 B: a held message is not delivered. Do not wait for a reply.
 
-Then do the same from B to A, with A's agent id and a new code. The
+Then do the same from B to A, with A's agent id and a new code. Use the
+same message text. If an assistant reads it, x0x may post its printed answer
+back by itself, so the text must never ask it to run a command, use x0x, or
+send anything. The
 result is "delivered" for a direction only if both the first line and the
 receiving-side check pass.
 
