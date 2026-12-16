@@ -14,7 +14,7 @@
       "registryType": "mcpb",
       "identifier": "https://github.com/saorsa-labs/x0x/releases/download/v0.64.0/x0x.mcpb",
       "version": "0.64.0",
-      "fileSha256": "c5b9c76d68b0c3ba2e0924b7216588d6c416457f73f7dce837cea71ce66c5c75",
+      "fileSha256": "8db1d5b95e11dab029de79c5a3061998b9b1d8b54c20efa03c83bf0251f4982f",
       "transport": {
         "type": "stdio"
       }

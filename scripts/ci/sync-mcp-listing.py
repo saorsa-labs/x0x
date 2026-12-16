@@ -11,6 +11,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import io
 import json
@@ -77,6 +78,8 @@ def load_tools(root: Path) -> list[dict[str, Any]]:
     if not isinstance(tools, list) or not tools:
         raise SyncError(f"{TOOLS_REL}: expected a non-empty JSON array")
     for tool in tools:
+        if not isinstance(tool, dict):
+            raise SyncError(f"{TOOLS_REL}: each tool must be a JSON object")
         for key in ("name", "title", "description", "inputSchema", "annotations"):
             if key not in tool:
                 raise SyncError(f"{TOOLS_REL}: tool {tool.get('name')!r} missing {key!r}")
@@ -101,25 +104,39 @@ def dump_json(value: Any) -> str:
 
 
 def render_manifest(
-    text: str, version: str, tools: list[dict[str, Any]], documentation_rel: Path
+    text: str,
+    version: str,
+    tools: list[dict[str, Any]],
+    documentation_rel: Path,
+    has_icon: bool = False,
 ) -> str:
     manifest = json.loads(text)
+    if not isinstance(manifest, dict):
+        raise SyncError(f"{MANIFEST_REL}: expected a JSON object")
     manifest["version"] = version
     manifest["documentation"] = doc_url(version, documentation_rel)
     manifest["tools"] = [
         {"name": tool["name"], "description": first_sentence(tool["description"])}
         for tool in tools
     ]
+    if has_icon:
+        manifest["icon"] = "icon.png"
+    else:
+        manifest.pop("icon", None)
     return dump_json(manifest)
 
 
 def render_server_json(text: str, version: str, sha256: str) -> str:
     server = json.loads(text)
+    if not isinstance(server, dict):
+        raise SyncError(f"{SERVER_JSON_REL}: expected a JSON object")
     server["version"] = version
     packages = server.get("packages")
     if not isinstance(packages, list) or len(packages) != 1:
         raise SyncError(f"{SERVER_JSON_REL}: expected exactly one package")
     package = packages[0]
+    if not isinstance(package, dict):
+        raise SyncError(f"{SERVER_JSON_REL}: package entry must be a JSON object")
     package["identifier"] = bundle_url(version)
     package["version"] = version
     package["fileSha256"] = sha256
@@ -230,6 +247,7 @@ def expected_files(root: Path) -> tuple[dict[Path, str], bytes]:
         version,
         tools,
         documentation_rel,
+        has_icon=(root / ICON_REL).is_file(),
     )
     bundle = build_bundle(bundle_entries(root, version, manifest))
     server = render_server_json(
@@ -246,40 +264,51 @@ def expected_files(root: Path) -> tuple[dict[Path, str], bytes]:
 
 def check_server_json(text: str) -> list[str]:
     problems: list[str] = []
-    server = json.loads(text)
+    try:
+        server = json.loads(text)
+    except json.JSONDecodeError as err:
+        return [f"{SERVER_JSON_REL}: invalid JSON: {err}"]
+    if not isinstance(server, dict):
+        return [f"{SERVER_JSON_REL}: expected a JSON object"]
     name = server.get("name", "")
-    if not SERVER_NAME_RE.match(name) or not 3 <= len(name) <= 200:
+    if not isinstance(name, str) or not SERVER_NAME_RE.match(name) or not 3 <= len(name) <= 200:
         problems.append(f"{SERVER_JSON_REL}: name {name!r} is not a valid registry name")
     elif name != REGISTRY_NAME:
         problems.append(f"{SERVER_JSON_REL}: name must be {REGISTRY_NAME!r}, got {name!r}")
     description = server.get("description", "")
-    if not 1 <= len(description) <= SERVER_DESCRIPTION_MAX:
+    if not isinstance(description, str) or not 1 <= len(description) <= SERVER_DESCRIPTION_MAX:
+        desc_len = len(description) if isinstance(description, str) else type(description).__name__
         problems.append(
-            f"{SERVER_JSON_REL}: description has {len(description)} characters; "
+            f"{SERVER_JSON_REL}: description has {desc_len} characters; "
             f"allowed range is 1..{SERVER_DESCRIPTION_MAX}"
         )
     title = server.get("title")
-    if title is not None and not 1 <= len(title) <= SERVER_TITLE_MAX:
+    if title is not None and (not isinstance(title, str) or not 1 <= len(title) <= SERVER_TITLE_MAX):
         problems.append(f"{SERVER_JSON_REL}: title must be 1..{SERVER_TITLE_MAX} characters")
     if server.get("websiteUrl") != WEBSITE_URL:
         problems.append(f"{SERVER_JSON_REL}: websiteUrl must be {WEBSITE_URL!r}")
-    if (server.get("repository") or {}).get("url") != REPO_URL:
+    repo = server.get("repository")
+    if not isinstance(repo, dict) or repo.get("url") != REPO_URL:
         problems.append(f"{SERVER_JSON_REL}: repository.url must be {REPO_URL!r}")
     packages = server.get("packages")
     if not isinstance(packages, list) or len(packages) != 1:
         problems.append(f"{SERVER_JSON_REL}: expected exactly one package")
         return problems
     package = packages[0]
+    if not isinstance(package, dict):
+        problems.append(f"{SERVER_JSON_REL}: package entry must be a JSON object")
+        return problems
     if package.get("registryType") != "mcpb":
         problems.append(f"{SERVER_JSON_REL}: package registryType must be 'mcpb'")
     if package.get("transport") != {"type": "stdio"}:
         problems.append(f"{SERVER_JSON_REL}: package transport must be stdio")
     identifier = package.get("identifier", "")
-    if "mcp" not in identifier or not identifier.startswith("https://github.com/"):
+    if not isinstance(identifier, str) or "mcp" not in identifier or not identifier.startswith("https://github.com/"):
         problems.append(
             f"{SERVER_JSON_REL}: package identifier must be a GitHub release URL containing 'mcp'"
         )
-    if not SHA256_RE.match(package.get("fileSha256", "")):
+    file_sha = package.get("fileSha256", "")
+    if not isinstance(file_sha, str) or not SHA256_RE.match(file_sha):
         problems.append(f"{SERVER_JSON_REL}: fileSha256 must be 64 lowercase hex characters")
     return problems
 
@@ -287,17 +316,17 @@ def check_server_json(text: str) -> list[str]:
 def check_sync(root: Path) -> list[str]:
     try:
         expected, _bundle = expected_files(root)
+        problems: list[str] = []
+        for rel, wanted in expected.items():
+            if (root / rel).read_text(encoding="utf-8") != wanted:
+                problems.append(
+                    f"{rel}: out of sync with {TOOLS_REL} or Cargo.toml version; "
+                    "run `python3 scripts/ci/sync-mcp-listing.py --write`"
+                )
+        problems.extend(check_server_json((root / SERVER_JSON_REL).read_text(encoding="utf-8")))
+        return problems
     except (SyncError, OSError, json.JSONDecodeError) as err:
         return [str(err)]
-    problems: list[str] = []
-    for rel, wanted in expected.items():
-        if (root / rel).read_text(encoding="utf-8") != wanted:
-            problems.append(
-                f"{rel}: out of sync with {TOOLS_REL} or Cargo.toml version; "
-                "run `python3 scripts/ci/sync-mcp-listing.py --write`"
-            )
-    problems.extend(check_server_json((root / SERVER_JSON_REL).read_text(encoding="utf-8")))
-    return problems
 
 
 def write_sync(root: Path) -> None:
@@ -308,16 +337,25 @@ def write_sync(root: Path) -> None:
 
 def build(root: Path, out: Path, tag: str | None) -> int:
     problems = check_sync(root)
-    version = workspace_version(root)
-    if tag is not None and tag != f"v{version}":
-        problems.append(f"tag {tag} does not match Cargo.toml version {version}")
+    try:
+        version = workspace_version(root)
+        if tag is not None and tag != f"v{version}":
+            problems.append(f"tag {tag} does not match Cargo.toml version {version}")
+    except (SyncError, OSError) as err:
+        msg = str(err)
+        if msg not in problems:
+            problems.append(msg)
     if problems:
         for problem in problems:
             print(f"ERROR: {problem}", file=sys.stderr)
         return 1
-    _expected, bundle = expected_files(root)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(bundle)
+    try:
+        _expected, bundle = expected_files(root)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(bundle)
+    except (SyncError, OSError, json.JSONDecodeError) as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
     print(f"{hashlib.sha256(bundle).hexdigest()}  {out.name}")
     return 0
 
@@ -451,9 +489,64 @@ def self_test() -> int:
         (root / SERVER_JSON_REL).write_text(orig_server_text, encoding="utf-8")
         write_sync(root)
         out_bundle = root / "dist" / "x0x.mcpb"
-        expect("build rejects mismatched tag", build(root, out_bundle, "v0.0.0") == 1)
-        expect("build succeeds with matching tag", build(root, out_bundle, "v9.9.9") == 0)
+
+        def run_build(tag: str | None) -> tuple[int, str, str]:
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                rc = build(root, out_bundle, tag)
+            return rc, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+        rc_mismatch, _out, err_mismatch = run_build("v0.0.0")
+        expect("build rejects mismatched tag", rc_mismatch == 1 and "ERROR:" in err_mismatch)
+        rc_ok, _out, err_ok = run_build("v9.9.9")
+        expect("build succeeds with matching tag", rc_ok == 0 and err_ok == "")
         expect("built bundle file exists", out_bundle.is_file())
+
+        icon_path = root / ICON_REL
+        had_icon = icon_path.is_file()
+        orig_icon_bytes = icon_path.read_bytes() if had_icon else None
+        icon_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+        write_sync(root)
+        manifest_with_icon = json.loads((root / MANIFEST_REL).read_text(encoding="utf-8"))
+        expect("manifest sets icon when icon.png exists", manifest_with_icon.get("icon") == "icon.png")
+        expect("sync passes with icon.png", check_sync(root) == [])
+        rc_icon, _out, err_icon = run_build("v9.9.9")
+        expect("build succeeds with icon.png", rc_icon == 0 and err_icon == "")
+        with zipfile.ZipFile(out_bundle) as archive:
+            expect("bundle includes icon.png when present", "icon.png" in archive.namelist())
+        icon_path.unlink()
+        write_sync(root)
+        manifest_no_icon = json.loads((root / MANIFEST_REL).read_text(encoding="utf-8"))
+        expect("manifest drops icon when icon.png is absent", "icon" not in manifest_no_icon)
+        expect("sync passes without icon.png", check_sync(root) == [])
+        rc_no_icon, _out, err_no_icon = run_build("v9.9.9")
+        expect("build succeeds without icon.png", rc_no_icon == 0 and err_no_icon == "")
+        with zipfile.ZipFile(out_bundle) as archive:
+            expect("bundle omits icon.png when absent", "icon.png" not in archive.namelist())
+        if had_icon and orig_icon_bytes is not None:
+            icon_path.write_bytes(orig_icon_bytes)
+            write_sync(root)
+
+        (root / SERVER_JSON_REL).write_text("{bad json", encoding="utf-8")
+        expect_fail("invalid server.json reports error", root, "Expecting")
+        rc_bad_json, _out, err_bad_json = run_build(None)
+        expect("build fails cleanly on invalid server.json", rc_bad_json == 1 and "ERROR:" in err_bad_json)
+
+        (root / SERVER_JSON_REL).write_text("[]", encoding="utf-8")
+        expect_fail("non-object server.json reports error", root, "expected a JSON object")
+        rc_non_obj, _out, err_non_obj = run_build(None)
+        expect("build fails cleanly on non-object server.json", rc_non_obj == 1 and "ERROR:" in err_non_obj)
+
+        (root / SERVER_JSON_REL).unlink()
+        expect_fail("missing server.json reports error", root, "server.json")
+        rc_missing_srv, _out, err_missing_srv = run_build(None)
+        expect("build fails cleanly on missing server.json", rc_missing_srv == 1 and "ERROR:" in err_missing_srv)
+
+        (root / CARGO_REL).write_text("[package]\nname = \"x0x\"\n", encoding="utf-8")
+        expect_fail("missing workspace.package reports error", root, "missing [workspace.package]")
+        rc_bad_cargo, _out, err_bad_cargo = run_build("v9.9.9")
+        expect("build fails cleanly on missing workspace.package", rc_bad_cargo == 1 and "ERROR:" in err_bad_cargo)
 
     if failures:
         for failure in failures:
@@ -502,7 +595,12 @@ def main(argv: list[str]) -> int:
         for problem in problems:
             print(f"ERROR: {problem}", file=sys.stderr)
         return 1
-    print(f"MCP listing files are in sync (x0x {workspace_version(ROOT)}).")
+    try:
+        version = workspace_version(ROOT)
+    except (SyncError, OSError) as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    print(f"MCP listing files are in sync (x0x {version}).")
     return 0
 
 
