@@ -885,6 +885,7 @@ fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> any
         if let Some(hint) = body
             .get("hint")
             .and_then(|h| h.as_str())
+            .map(str::trim)
             .filter(|h| !h.is_empty())
         {
             rendered.push_str(&format!("\n  hint: {hint}"));
@@ -1364,19 +1365,120 @@ mod tests {
 
     #[test]
     fn recipient_rejected_server_hint_is_printed_directly() {
-        let body = serde_json::json!({
+        let queued_hint = "the recipient holds this message pending their approval; do not resend (a resend queues a second copy); on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>";
+        let queued_body = serde_json::json!({
             "ok": false,
             "error": "recipient_rejected",
             "reason": "queued_pending_approval",
             "detail": "recipient rejected: queued_pending_approval",
-            "hint": "the recipient holds this message pending their approval; do not resend (a resend queues a second copy)",
+            "hint": queued_hint,
         });
+        let queued_rendered =
+            error_from_body(reqwest::StatusCode::FORBIDDEN, &queued_body).to_string();
         assert_eq!(
-            error_from_body(reqwest::StatusCode::FORBIDDEN, &body).to_string(),
-            "recipient_rejected (HTTP 403, reason: queued_pending_approval)\n  \
-             detail: recipient rejected: queued_pending_approval\n  \
-             hint: the recipient holds this message pending their approval; do not resend (a resend queues a second copy)"
+            queued_rendered,
+            format!(
+                "recipient_rejected (HTTP 403, reason: queued_pending_approval)\n  \
+                 detail: recipient rejected: queued_pending_approval\n  \
+                 hint: {queued_hint}"
+            )
         );
+        for fragment in [
+            "holds this message",
+            "do not resend",
+            "second copy",
+            "x0x direct requests list",
+            "x0x direct requests accept <id>",
+        ] {
+            assert!(
+                queued_rendered.contains(fragment),
+                "missing {fragment:?} in {queued_rendered}"
+            );
+        }
+
+        let unverified_hint = "this message was NOT held; on the recipient, run: x0x trust set <id of this agent> trusted (x0x agent shows the id) or grant dm; or on this side, run: x0x announce --include-user --consent (needs a user key) so subsequent sends queue pending approval";
+        let unverified_body = serde_json::json!({
+            "ok": false,
+            "error": "recipient_rejected",
+            "reason": "reject_unverified_sender",
+            "detail": "recipient rejected: reject_unverified_sender",
+            "hint": unverified_hint,
+        });
+        let unverified_rendered =
+            error_from_body(reqwest::StatusCode::FORBIDDEN, &unverified_body).to_string();
+        assert_eq!(
+            unverified_rendered,
+            format!(
+                "recipient_rejected (HTTP 403, reason: reject_unverified_sender)\n  \
+                 detail: recipient rejected: reject_unverified_sender\n  \
+                 hint: {unverified_hint}"
+            )
+        );
+        for fragment in [
+            "NOT held",
+            "x0x announce --include-user --consent",
+            "(needs a user key)",
+            "x0x trust set <id of this agent> trusted",
+            "(x0x agent shows the id)",
+            "grant dm",
+        ] {
+            assert!(
+                unverified_rendered.contains(fragment),
+                "missing {fragment:?} in {unverified_rendered}"
+            );
+        }
+
+        let whitespace_hint_body = serde_json::json!({
+            "ok": false,
+            "error": "recipient_rejected",
+            "reason": "queued_pending_approval",
+            "detail": "recipient rejected: queued_pending_approval",
+            "hint": "   ",
+        });
+        let fallback_rendered =
+            error_from_body(reqwest::StatusCode::FORBIDDEN, &whitespace_hint_body).to_string();
+        assert!(
+            fallback_rendered.contains("next:  on the recipient, run: x0x direct requests list"),
+            "empty/whitespace hint must fall back to recipient_gate_hint: {fallback_rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recipient_rejected_server_hint_through_response_body() {
+        let queued = rendered_error(
+            403,
+            r#"{"ok":false,"error":"recipient_rejected","reason":"queued_pending_approval","detail":"recipient rejected: queued_pending_approval","hint":"the recipient holds this message pending their approval; do not resend (a resend queues a second copy); on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>"}"#,
+            None,
+        )
+        .await;
+        for fragment in [
+            "do not resend",
+            "x0x direct requests list",
+            "x0x direct requests accept <id>",
+        ] {
+            assert!(
+                queued.contains(fragment),
+                "missing {fragment:?} in {queued}"
+            );
+        }
+
+        let unverified = rendered_error(
+            403,
+            r#"{"ok":false,"error":"recipient_rejected","reason":"reject_unverified_sender","detail":"recipient rejected: reject_unverified_sender","hint":"this message was NOT held; on the recipient, run: x0x trust set <id of this agent> trusted (x0x agent shows the id) or grant dm; or on this side, run: x0x announce --include-user --consent (needs a user key) so subsequent sends queue pending approval"}"#,
+            None,
+        )
+        .await;
+        for fragment in [
+            "x0x announce --include-user --consent",
+            "(needs a user key)",
+            "x0x trust set <id of this agent> trusted",
+            "(x0x agent shows the id)",
+        ] {
+            assert!(
+                unverified.contains(fragment),
+                "missing {fragment:?} in {unverified}"
+            );
+        }
     }
 
     /// #2376: a durable send outlives the 30 s client default; only

@@ -1061,19 +1061,32 @@ mod tests {
         let cases = [
             (
                 "queued_pending_approval",
-                Some(
-                    "the recipient holds this message pending their approval; do not resend (a resend queues a second copy)",
-                ),
-                vec!["holds this message", "do not resend", "second copy"],
+                crate::server::recipient_rejected_hint("queued_pending_approval"),
+                vec![
+                    "holds this message",
+                    "do not resend",
+                    "second copy",
+                    "x0x direct requests list",
+                    "x0x direct requests accept <id>",
+                ],
             ),
             (
                 "reject_unverified_sender",
-                Some(
-                    "this message was NOT held; the sender must announce its owner certificate first (x0x announce --include-user --consent) or the recipient must trust the sender or grant dm",
-                ),
-                vec!["NOT held", "x0x announce --include-user --consent"],
+                crate::server::recipient_rejected_hint("reject_unverified_sender"),
+                vec![
+                    "NOT held",
+                    "x0x announce --include-user --consent",
+                    "(needs a user key)",
+                    "x0x trust set <id of this agent> trusted",
+                    "(x0x agent shows the id)",
+                    "grant dm",
+                ],
             ),
-            ("reject_blocked", None, vec![]),
+            (
+                "reject_blocked",
+                crate::server::recipient_rejected_hint("reject_blocked"),
+                vec![],
+            ),
         ];
 
         for (reason, hint, expected_fragments) in cases {
@@ -1085,6 +1098,8 @@ mod tests {
             });
             if let Some(hint_text) = hint {
                 body["hint"] = serde_json::json!(hint_text);
+            } else {
+                assert_eq!(reason, "reject_blocked");
             }
             let (url, _shutdown) =
                 crate::cli::commands::test_support::start_mock_server_with_status(403, body).await;

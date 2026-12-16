@@ -55,6 +55,8 @@ pub(super) use contacts::{
     add_contact, delete_contact, list_contacts, list_revocations, prune_contacts, quick_trust,
     revoke_contact, update_contact,
 };
+#[cfg(test)]
+pub(crate) use direct::recipient_rejected_hint;
 pub(super) use direct::{
     connect_agent, connect_machine, direct_cancel, direct_connections, direct_message_send_config,
     direct_receipt, direct_requests_accept, direct_requests_drop, direct_requests_list,

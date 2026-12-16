@@ -1386,13 +1386,13 @@ async fn cancel_queued_send(
     }
 }
 
-fn recipient_rejected_hint(reason: &str) -> Option<&'static str> {
+pub(crate) fn recipient_rejected_hint(reason: &str) -> Option<&'static str> {
     match reason {
         x0x::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL => Some(
-            "the recipient holds this message pending their approval; do not resend (a resend queues a second copy)",
+            "the recipient holds this message pending their approval; do not resend (a resend queues a second copy); on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>",
         ),
         x0x::dm_inbox::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER => Some(
-            "this message was NOT held; the sender must announce its owner certificate first (x0x announce --include-user --consent) or the recipient must trust the sender or grant dm",
+            "this message was NOT held; on the recipient, run: x0x trust set <id of this agent> trusted (x0x agent shows the id) or grant dm; or on this side, run: x0x announce --include-user --consent (needs a user key) so subsequent sends queue pending approval",
         ),
         _ => None,
     }
@@ -3447,6 +3447,14 @@ mod tests {
         assert!(queued_hint.contains("holds this message"), "{queued_hint}");
         assert!(queued_hint.contains("do not resend"), "{queued_hint}");
         assert!(queued_hint.contains("second copy"), "{queued_hint}");
+        assert!(
+            queued_hint.contains("x0x direct requests list"),
+            "{queued_hint}"
+        );
+        assert!(
+            queued_hint.contains("x0x direct requests accept <id>"),
+            "{queued_hint}"
+        );
 
         let unverified_err = x0x::dm::DmError::RecipientRejected {
             reason: x0x::dm_inbox::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER.to_string(),
@@ -3466,6 +3474,18 @@ mod tests {
         assert!(unverified_hint.contains("NOT held"), "{unverified_hint}");
         assert!(
             unverified_hint.contains("x0x announce --include-user --consent"),
+            "{unverified_hint}"
+        );
+        assert!(
+            unverified_hint.contains("(needs a user key)"),
+            "{unverified_hint}"
+        );
+        assert!(
+            unverified_hint.contains("x0x trust set <id of this agent> trusted"),
+            "{unverified_hint}"
+        );
+        assert!(
+            unverified_hint.contains("(x0x agent shows the id)"),
             "{unverified_hint}"
         );
         assert!(unverified_hint.contains("trust"), "{unverified_hint}");
