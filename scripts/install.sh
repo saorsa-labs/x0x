@@ -11,8 +11,8 @@
 #
 # What it does:
 #   1. Detects platform (Linux/macOS, x64/arm64; Linux x64 hosts older than
-#      glibc 2.39 — Debian 12, Ubuntu 22.04, RHEL 9, Alpine — get the static
-#      musl build; Linux aarch64 requires glibc 2.18+)
+#      glibc 2.39 (Debian 12, Ubuntu 22.04, RHEL 9) and musl hosts (Alpine) get
+#      the static musl build; Linux aarch64 requires glibc 2.18+)
 #   2. Downloads latest release from GitHub
 #   3. Verifies its SHA-256, the sidecar checksum, the signed ML-DSA-65
 #      release manifest, whose version and channel must match the resolved
@@ -140,7 +140,8 @@ fi
 
 # ── Detect platform ──────────────────────────────────────────────────────────
 
-# Keep in step with .github/workflows/release.yml's linux-x64-gnu runner.
+# Keep in step with .github/workflows/release.yml's linux-x64-gnu leg, which is
+# pinned to ubuntu-24.04 (glibc 2.39) so a runner migration cannot raise it.
 GNU_X64_GLIBC_FLOOR="2.39"
 
 # Detect Linux libc before downloading.
@@ -754,6 +755,17 @@ if [ -z "$VERIFY_BIN" ]; then
     : > "$PROBE_ERR"
     "$VERIFY_BIN" --verify-release-manifest "$MANIFEST" "$MANIFEST_SIG" 2>"$PROBE_ERR" || PROBE_RC=$?
 fi
+# A dynamic loader that cannot start the binary (glibc too old, library missing)
+# usually exits 127, sometimes 1. Either way it is a host problem, never a bad
+# signature, so say so and name the binary that failed.
+if [ "$PROBE_RC" -ne 0 ] && [ -s "$PROBE_ERR" ] && grep -Eq 'GLIBC_[0-9]|error while loading shared libraries|Error relocating|symbol not found' "$PROBE_ERR" 2>/dev/null; then
+    cat "$PROBE_ERR" >&2
+    echo "Error: $VERIFY_BIN cannot run on this system (C library too old or missing). This is not a signature failure. Nothing was installed." >&2
+    if [ "$VERIFY_BIN" = "$BIN/x0x" ]; then
+        echo "The installed x0x is unusable. Remove $BIN/x0x and re-run to repair the install." >&2
+    fi
+    exit 1
+fi
 if [ "$PROBE_RC" -eq 126 ] || [ "$PROBE_RC" -eq 127 ]; then
     [ -s "$PROBE_ERR" ] && cat "$PROBE_ERR" >&2
     echo "Error: cannot execute $VERIFY_BIN to verify the release (noexec mount or bad interpreter?); nothing installed." >&2
@@ -771,14 +783,6 @@ if [ "$PROBE_RC" -ge 128 ]; then
     exit 1
 fi
 if [ "$PROBE_RC" -ne 0 ]; then
-    if [ -s "$PROBE_ERR" ] && grep -Eq 'GLIBC_[0-9]|error while loading shared libraries|Error relocating|symbol not found' "$PROBE_ERR" 2>/dev/null; then
-        cat "$PROBE_ERR" >&2
-        echo "Error: the $PLATFORM build cannot run on this system (C library too old or missing). This is not a signature failure. Nothing was installed." >&2
-        if [ "$VERIFY_BIN" = "$BIN/x0x" ]; then
-            echo "The installed x0x is unusable. Remove $BIN/x0x and re-run to repair the install." >&2
-        fi
-        exit 1
-    fi
     [ -s "$PROBE_ERR" ] && cat "$PROBE_ERR" >&2
     verify_failed "release-manifest.json failed ML-DSA signature verification"
 fi

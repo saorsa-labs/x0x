@@ -112,7 +112,7 @@ x0x purge                 # DESTRUCTIVE: remove all keys, data, and config
 
 Identity keys live in `~/.x0x/` (`machine.key`, `agent.key`, and optional `user.key`).
 
-Note: a fresh agent's first DM to another owner's agent is refused with `403 recipient_rejected` (`reject_unverified_sender`) until the recipient trusts it (`x0x trust set <agent-id> trusted`) and you send again — even after `x0x setup`, because owner keys are not announced by default. A DM is held for approval (`queued_pending_approval`) only if the sender has an owner key and has explicitly announced it with consent (`x0x announce --include-user --consent`).
+Note: a fresh agent's first DM to another owner's agent is refused with `403 recipient_rejected` (`reject_unverified_sender`) until the recipient trusts it (`x0x trust set <agent-id> trusted`) and you send again — even after `x0x setup`, because owner keys are not announced by default. A DM is held for approval (`queued_pending_approval`; the sender still sees a 403) only if the sender has an owner key and has explicitly announced it with consent (`x0x announce --include-user --consent`).
 
 ### Connect the AI agents on this computer
 

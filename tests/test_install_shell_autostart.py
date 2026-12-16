@@ -2257,31 +2257,36 @@ esac
                 self.assertFalse((home / ".local" / "bin").exists())
 
     def test_probe_loader_error_reports_libc_mismatch_not_tampering(self) -> None:
-        loader_probe = (
-            "#!/usr/bin/env sh\n"
-            "cat >&2 <<'EOF'\n"
-            "x0x: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.39' not found (required by x0x)\n"
-            "EOF\n"
-            "exit 1\n"
-        )
-        for mode in ("fallback", "installed"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmpdir:
+        def loader_probe(code: int) -> str:
+            return (
+                "#!/usr/bin/env sh\n"
+                "cat >&2 <<'EOF'\n"
+                "x0x: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.39' not found (required by x0x)\n"
+                "EOF\n"
+                f"exit {code}\n"
+            )
+
+        # The loader exits 127 on real hosts; 1 is covered too.
+        for mode, code in (("fallback", 1), ("fallback", 127), ("installed", 1), ("installed", 127)):
+            probe = loader_probe(code)
+            with self.subTest(mode=mode, code=code), tempfile.TemporaryDirectory() as tmpdir:
                 result, home, _fetched = self._run_install_with_env(
                     Path(tmpdir),
                     platform="linux-x64-gnu",
                     target_triple="x86_64-unknown-linux-gnu",
                     args=["--no-start"],
                     glibc="2.39",
-                    probe_script=loader_probe if mode == "fallback" else None,
-                    installed_x0x_script=loader_probe if mode == "installed" else None,
+                    probe_script=probe if mode == "fallback" else None,
+                    installed_x0x_script=probe if mode == "installed" else None,
                 )
                 output = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 1, output)
                 self.assertIn("version `GLIBC_2.39' not found", result.stderr)
-                self.assertIn(
-                    "the linux-x64-gnu build cannot run on this system (C library too old or missing). This is not a signature failure. Nothing was installed.",
+                self.assertRegex(
                     result.stderr,
+                    r"Error: \S+/x0x cannot run on this system \(C library too old or missing\)\. This is not a signature failure\. Nothing was installed\.",
                 )
+                self.assertNotIn("noexec", output)
                 self.assertNotIn("tampered", output)
                 self.assertNotIn("failed ML-DSA", output)
                 self.assertNotIn("ML-DSA-65", output)
@@ -2291,7 +2296,7 @@ esac
                 else:
                     self.assertEqual(
                         (home / ".local" / "bin" / "x0x").read_text(encoding="utf-8"),
-                        loader_probe,
+                        probe,
                     )
 
         with tempfile.TemporaryDirectory() as tmpdir:
