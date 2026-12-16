@@ -8,6 +8,24 @@ pub mod commands;
 pub(crate) use x0x_client::build_http_client;
 pub use x0x_client::{print_value, DaemonClient, NewerOperation, OutputFormat};
 
+/// Validate a daemon instance name (`--name`).
+pub fn validate_instance_name(name: &str) -> anyhow::Result<()> {
+    if name.is_empty() || name.len() > 64 {
+        anyhow::bail!("instance name must be 1-64 characters");
+    }
+    let valid = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if !valid {
+        anyhow::bail!(
+            "instance name must start with alphanumeric and contain only alphanumeric or hyphens"
+        );
+    }
+    Ok(())
+}
+
 /// Print an error message to stderr.
 pub fn print_error(msg: &str) {
     eprintln!("error: {msg}");

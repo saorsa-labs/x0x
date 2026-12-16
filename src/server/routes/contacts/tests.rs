@@ -414,19 +414,28 @@ async fn a_trust_change_makes_a_discovered_agent_a_contact_with_its_machine() {
         let response = match route {
             "add" => {
                 let req = serde_json::from_value(serde_json::json!({ "agent_id": agent_hex }));
-                add_contact(state, Json(req.unwrap())).await.into_response()
+                add_contact(state, Some(Extension(OWNER)), Json(req.unwrap()))
+                    .await
+                    .into_response()
             }
             "trust" => {
                 let req = serde_json::from_value(
                     serde_json::json!({ "agent_id": agent_hex, "level": "trusted" }),
                 );
-                quick_trust(state, Json(req.unwrap())).await.into_response()
+                quick_trust(state, Some(Extension(OWNER)), Json(req.unwrap()))
+                    .await
+                    .into_response()
             }
             "update" => {
                 let req = serde_json::from_value(serde_json::json!({ "trust_level": "blocked" }));
-                update_contact(state, Path(agent_hex), Json(req.unwrap()))
-                    .await
-                    .into_response()
+                update_contact(
+                    state,
+                    Some(Extension(OWNER)),
+                    Path(agent_hex),
+                    Json(req.unwrap()),
+                )
+                .await
+                .into_response()
             }
             _ => {
                 let req = serde_json::from_value(serde_json::json!({ "reason": "lost device" }));
@@ -447,9 +456,13 @@ async fn a_trust_change_makes_a_discovered_agent_a_contact_with_its_machine() {
     let req = serde_json::from_value(
         serde_json::json!({ "agent_id": hex::encode(undiscovered.0), "level": "known" }),
     );
-    let response = quick_trust(State(Arc::clone(&daemon.state)), Json(req.unwrap()))
-        .await
-        .into_response();
+    let response = quick_trust(
+        State(Arc::clone(&daemon.state)),
+        Some(Extension(OWNER)),
+        Json(req.unwrap()),
+    )
+    .await
+    .into_response();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(daemon
         .contact(&undiscovered)
@@ -640,4 +653,710 @@ async fn a_queued_direct_send_makes_the_recipient_a_contact_and_a_refused_one_do
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "no logical_id");
     assert!(daemon.contact(&refused_peer).await.is_none());
+}
+
+fn enqueue_queued_dm(
+    daemon: &Daemon,
+    sender: &AgentKeypair,
+    machine: MachineId,
+    request_id: [u8; 16],
+    payload: &[u8],
+    received_at_ms: u64,
+) -> String {
+    let outcome = daemon
+        .state
+        .dm_requests
+        .enqueue(
+            x0x::dm_requests::NewDmRequest {
+                request_id,
+                sender_agent_id: hex::encode(sender.agent_id().0),
+                sender_machine_id: hex::encode(machine.0),
+                sender_user_id: hex::encode([0x66; 32]),
+                origin_authenticated: true,
+                sender_pubkey: sender.public_key().as_bytes().to_vec(),
+                payload: payload.to_vec(),
+                content_type: "text/plain".to_string(),
+                received_at_ms,
+                protocol_version: 2,
+            },
+            received_at_ms,
+        )
+        .expect("enqueue");
+    let x0x::dm_requests::EnqueueOutcome::Inserted(id) = outcome else {
+        panic!("expected Inserted, got {outcome:?}");
+    };
+    id
+}
+
+async fn api_json(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt as _;
+
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    let body = match body {
+        Some(json) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(&json).unwrap())
+        }
+        None => Body::empty(),
+    };
+    let resp = router
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn mint_session_token(router: &axum::Router) -> String {
+    let (status, body) = api_json(router, "POST", "/auth/session", "test-token", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["session_token"].as_str().unwrap().to_string()
+}
+
+fn parse_sse_direct_messages(raw: &str) -> Vec<serde_json::Value> {
+    raw.split("\n\n")
+        .filter_map(|block| {
+            let mut is_dm = false;
+            let mut data = None;
+            for line in block.lines() {
+                if line == "event: direct_message" {
+                    is_dm = true;
+                } else if let Some(rest) = line.strip_prefix("data: ") {
+                    data = Some(rest);
+                }
+            }
+            if is_dm {
+                data.map(|d| serde_json::from_str(d).unwrap())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn quick_trust_owner_releases_queued_dms_to_direct_events_and_session_does_not() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine as _;
+    use futures::StreamExt as _;
+    use tower::ServiceExt as _;
+
+    let daemon = Daemon::new().await;
+    let router = crate::server::build_api_router(&daemon.state);
+    let now_ms = x0x::dm::now_unix_ms();
+
+    let sender_a = AgentKeypair::generate().unwrap();
+    let sender_a_hex = hex::encode(sender_a.agent_id().0);
+    let sender_other = AgentKeypair::generate().unwrap();
+    let sender_other_hex = hex::encode(sender_other.agent_id().0);
+
+    enqueue_queued_dm(
+        &daemon,
+        &sender_a,
+        machine_id(),
+        [0x01; 16],
+        b"first queued dm",
+        now_ms,
+    );
+    enqueue_queued_dm(
+        &daemon,
+        &sender_a,
+        machine_id(),
+        [0x02; 16],
+        b"second queued dm",
+        now_ms + 10,
+    );
+    enqueue_queued_dm(
+        &daemon,
+        &sender_other,
+        machine_id(),
+        [0x03; 16],
+        b"other sender dm",
+        now_ms + 20,
+    );
+
+    let sse_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/direct/events")
+                .header("authorization", "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_stream = sse_resp.into_body().into_data_stream();
+
+    let (status, trust_body) = api_json(
+        &router,
+        "POST",
+        "/contacts/trust",
+        "test-token",
+        Some(serde_json::json!({
+            "agent_id": sender_a_hex,
+            "level": "trusted",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{trust_body}");
+    assert_eq!(
+        trust_body,
+        serde_json::json!({ "ok": true, "released_queued_dms": 2 })
+    );
+
+    let (req_status, req_body) = api_json(
+        &router,
+        "GET",
+        &format!("/direct/requests?sender_agent_id={sender_a_hex}"),
+        "test-token",
+        None,
+    )
+    .await;
+    assert_eq!(req_status, StatusCode::OK);
+    assert_eq!(req_body["count"], 0);
+    assert_eq!(req_body["requests"].as_array().unwrap().len(), 0);
+
+    let (all_status, all_body) =
+        api_json(&router, "GET", "/direct/requests", "test-token", None).await;
+    assert_eq!(all_status, StatusCode::OK);
+    assert_eq!(all_body["count"], 1);
+    assert_eq!(all_body["requests"][0]["sender_agent_id"], sender_other_hex);
+
+    let mut sse_raw = String::new();
+    let mut events = Vec::new();
+    while events.len() < 2 {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), sse_stream.next())
+            .await
+            .expect("timed out waiting for released /direct/events")
+            .expect("SSE stream ended")
+            .expect("SSE chunk");
+        sse_raw.push_str(&String::from_utf8_lossy(&chunk));
+        events = parse_sse_direct_messages(&sse_raw);
+    }
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sender"], sender_a_hex);
+    assert_eq!(events[0]["trust_decision"], "accept");
+    assert_eq!(
+        BASE64
+            .decode(events[0]["payload"].as_str().unwrap())
+            .unwrap(),
+        b"first queued dm"
+    );
+    assert_eq!(events[1]["sender"], sender_a_hex);
+    assert_eq!(events[1]["trust_decision"], "accept");
+    assert_eq!(
+        BASE64
+            .decode(events[1]["payload"].as_str().unwrap())
+            .unwrap(),
+        b"second queued dm"
+    );
+
+    let history_rows = daemon
+        .state
+        .agent
+        .history()
+        .unwrap()
+        .store()
+        .query(&x0x::history::HistoryQuery {
+            scope: Some(x0x::history::Scope::Dm(sender_a_hex.clone())),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(history_rows.len(), 2);
+
+    // Session token updates trust but does NOT drain queued DMs.
+    let session_token = mint_session_token(&router).await;
+    let sender_b = AgentKeypair::generate().unwrap();
+    let sender_b_hex = hex::encode(sender_b.agent_id().0);
+    enqueue_queued_dm(
+        &daemon,
+        &sender_b,
+        machine_id(),
+        [0x04; 16],
+        b"session first",
+        now_ms + 30,
+    );
+    enqueue_queued_dm(
+        &daemon,
+        &sender_b,
+        machine_id(),
+        [0x05; 16],
+        b"session second",
+        now_ms + 40,
+    );
+
+    let mut live_rx = daemon.state.agent.subscribe_direct();
+    let (s_status, s_body) = api_json(
+        &router,
+        "POST",
+        "/contacts/trust",
+        &session_token,
+        Some(serde_json::json!({
+            "agent_id": sender_b_hex,
+            "level": "trusted",
+        })),
+    )
+    .await;
+    assert_eq!(s_status, StatusCode::OK, "{s_body}");
+    assert_eq!(s_body, serde_json::json!({ "ok": true }));
+    assert!(s_body.get("released_queued_dms").is_none());
+    assert_eq!(
+        daemon
+            .contact(&sender_b.agent_id())
+            .await
+            .unwrap()
+            .trust_level,
+        TrustLevel::Trusted
+    );
+    assert!(live_rx.try_recv().is_none());
+
+    let (b_list_status, b_list_body) = api_json(
+        &router,
+        "GET",
+        &format!("/direct/requests?sender_agent_id={sender_b_hex}"),
+        "test-token",
+        None,
+    )
+    .await;
+    assert_eq!(b_list_status, StatusCode::OK);
+    assert_eq!(b_list_body["count"], 2);
+    assert!(daemon
+        .state
+        .agent
+        .history()
+        .unwrap()
+        .store()
+        .query(&x0x::history::HistoryQuery {
+            scope: Some(x0x::history::Scope::Dm(sender_b_hex.clone())),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty());
+
+    // Durable owner re-trusting sender_b now drains its 2 queued DMs.
+    let (owner_b_status, owner_b_body) = api_json(
+        &router,
+        "POST",
+        "/contacts/trust",
+        "test-token",
+        Some(serde_json::json!({
+            "agent_id": sender_b_hex,
+            "level": "trusted",
+        })),
+    )
+    .await;
+    assert_eq!(owner_b_status, StatusCode::OK, "{owner_b_body}");
+    assert_eq!(
+        owner_b_body,
+        serde_json::json!({ "ok": true, "released_queued_dms": 2 })
+    );
+    let (_, b_after) = api_json(
+        &router,
+        "GET",
+        &format!("/direct/requests?sender_agent_id={sender_b_hex}"),
+        "test-token",
+        None,
+    )
+    .await;
+    assert_eq!(b_after["count"], 0);
+    assert_eq!(live_rx.try_recv().unwrap().payload, b"session first");
+    assert_eq!(live_rx.try_recv().unwrap().payload, b"session second");
+    assert!(live_rx.try_recv().is_none());
+
+    // Trusting a sender with 0 queued DMs omits released_queued_dms.
+    let empty_sender = hex::encode(agent_id().0);
+    let (empty_status, empty_body) = api_json(
+        &router,
+        "POST",
+        "/contacts/trust",
+        "test-token",
+        Some(serde_json::json!({
+            "agent_id": empty_sender,
+            "level": "trusted",
+        })),
+    )
+    .await;
+    assert_eq!(empty_status, StatusCode::OK);
+    assert_eq!(empty_body, serde_json::json!({ "ok": true }));
+    assert!(empty_body.get("released_queued_dms").is_none());
+}
+
+#[tokio::test]
+async fn add_contact_update_contact_and_card_import_release_queued_dms_for_owner_only() {
+    let daemon = Daemon::new().await;
+    let router = crate::server::build_api_router(&daemon.state);
+    let session_token = mint_session_token(&router).await;
+    let now_ms = x0x::dm::now_unix_ms();
+    let mut live_rx = daemon.state.agent.subscribe_direct();
+
+    // 1. POST /contacts with trust_level="trusted": session keeps queue, owner drains.
+    let add_sender = AgentKeypair::generate().unwrap();
+    let add_hex = hex::encode(add_sender.agent_id().0);
+    enqueue_queued_dm(
+        &daemon,
+        &add_sender,
+        machine_id(),
+        [0x11; 16],
+        b"add-1",
+        now_ms,
+    );
+    enqueue_queued_dm(
+        &daemon,
+        &add_sender,
+        machine_id(),
+        [0x12; 16],
+        b"add-2",
+        now_ms + 1,
+    );
+
+    let (status, body) = api_json(
+        &router,
+        "POST",
+        "/contacts",
+        &session_token,
+        Some(serde_json::json!({
+            "agent_id": add_hex,
+            "trust_level": "trusted",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body.get("released_queued_dms").is_none());
+    assert!(live_rx.try_recv().is_none());
+
+    let (status, body) = api_json(
+        &router,
+        "POST",
+        "/contacts",
+        "test-token",
+        Some(serde_json::json!({
+            "agent_id": add_hex,
+            "trust_level": "trusted",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["released_queued_dms"], 2);
+    assert_eq!(live_rx.try_recv().unwrap().payload, b"add-1");
+    assert_eq!(live_rx.try_recv().unwrap().payload, b"add-2");
+    assert!(live_rx.try_recv().is_none());
+
+    // POST /contacts with trust_level="known" does not drain.
+    let known_sender = AgentKeypair::generate().unwrap();
+    let known_hex = hex::encode(known_sender.agent_id().0);
+    enqueue_queued_dm(
+        &daemon,
+        &known_sender,
+        machine_id(),
+        [0x13; 16],
+        b"stay-queued",
+        now_ms + 2,
+    );
+    let (status, body) = api_json(
+        &router,
+        "POST",
+        "/contacts",
+        "test-token",
+        Some(serde_json::json!({
+            "agent_id": known_hex,
+            "trust_level": "known",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body.get("released_queued_dms").is_none());
+    assert!(live_rx.try_recv().is_none());
+
+    // 2. PATCH /contacts/:agent_id: identity_type-only leaves queue, session leaves queue, owner drains.
+    let patch_sender = AgentKeypair::generate().unwrap();
+    let patch_hex = hex::encode(patch_sender.agent_id().0);
+    enqueue_queued_dm(
+        &daemon,
+        &patch_sender,
+        machine_id(),
+        [0x21; 16],
+        b"patch-1",
+        now_ms + 3,
+    );
+    enqueue_queued_dm(
+        &daemon,
+        &patch_sender,
+        machine_id(),
+        [0x22; 16],
+        b"patch-2",
+        now_ms + 4,
+    );
+
+    let (status, body) = api_json(
+        &router,
+        "PATCH",
+        &format!("/contacts/{patch_hex}"),
+        "test-token",
+        Some(serde_json::json!({ "identity_type": "pinned" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("released_queued_dms").is_none());
+
+    let (status, body) = api_json(
+        &router,
+        "PATCH",
+        &format!("/contacts/{patch_hex}"),
+        &session_token,
+        Some(serde_json::json!({ "trust_level": "trusted" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("released_queued_dms").is_none());
+    assert!(live_rx.try_recv().is_none());
+
+    let (status, body) = api_json(
+        &router,
+        "PATCH",
+        &format!("/contacts/{patch_hex}"),
+        "test-token",
+        Some(serde_json::json!({ "trust_level": "trusted" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["released_queued_dms"], 2);
+    assert_eq!(live_rx.try_recv().unwrap().payload, b"patch-1");
+    assert_eq!(live_rx.try_recv().unwrap().payload, b"patch-2");
+    assert!(live_rx.try_recv().is_none());
+
+    // 3. POST /agent/card/import: session keeps queue, owner drains, blocked ignores trust and keeps queue.
+    let card_sender = AgentKeypair::generate().unwrap();
+    let card_machine = machine_id();
+    let card = crate::groups::card::AgentCard::new(
+        "CardSender".to_string(),
+        &card_sender.agent_id(),
+        &hex::encode(card_machine.0),
+    );
+    enqueue_queued_dm(
+        &daemon,
+        &card_sender,
+        card_machine,
+        [0x31; 16],
+        b"card-1",
+        now_ms + 5,
+    );
+
+    let (status, body) = api_json(
+        &router,
+        "POST",
+        "/agent/card/import",
+        &session_token,
+        Some(serde_json::json!({
+            "card": card.to_link(),
+            "trust_level": "trusted",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("released_queued_dms").is_none());
+    assert!(live_rx.try_recv().is_none());
+
+    let (status, body) = api_json(
+        &router,
+        "POST",
+        "/agent/card/import",
+        "test-token",
+        Some(serde_json::json!({
+            "card": card.to_link(),
+            "trust_level": "trusted",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["released_queued_dms"], 1);
+    assert_eq!(live_rx.try_recv().unwrap().payload, b"card-1");
+    assert!(live_rx.try_recv().is_none());
+
+    let blocked_sender = AgentKeypair::generate().unwrap();
+    let blocked_machine = machine_id();
+    daemon
+        .state
+        .contacts
+        .write()
+        .await
+        .set_trust(&blocked_sender.agent_id(), TrustLevel::Blocked);
+    let blocked_card = crate::groups::card::AgentCard::new(
+        "Blocked".to_string(),
+        &blocked_sender.agent_id(),
+        &hex::encode(blocked_machine.0),
+    );
+    enqueue_queued_dm(
+        &daemon,
+        &blocked_sender,
+        blocked_machine,
+        [0x32; 16],
+        b"blocked-card-dm",
+        now_ms + 6,
+    );
+    let (status, body) = api_json(
+        &router,
+        "POST",
+        "/agent/card/import",
+        "test-token",
+        Some(serde_json::json!({
+            "card": blocked_card.to_link(),
+            "trust_level": "trusted",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["trust_level"], "Blocked");
+    assert_eq!(body["trust_change_ignored"], true);
+    assert!(body.get("released_queued_dms").is_none());
+    assert!(live_rx.try_recv().is_none());
+}
+
+#[tokio::test]
+async fn revoked_sender_or_machine_does_not_release_on_trust() {
+    let daemon = Daemon::new().await;
+    let router = crate::server::build_api_router(&daemon.state);
+    let now_ms = x0x::dm::now_unix_ms();
+    let mut live_rx = daemon.state.agent.subscribe_direct();
+
+    // 1. Revoked sender cannot be un-blocked or have queued DMs released.
+    let revoked_sender = AgentKeypair::generate().unwrap();
+    let revoked_hex = hex::encode(revoked_sender.agent_id().0);
+    daemon
+        .state
+        .contacts
+        .write()
+        .await
+        .revoke(&revoked_sender.agent_id(), "compromised");
+    enqueue_queued_dm(
+        &daemon,
+        &revoked_sender,
+        machine_id(),
+        [0x41; 16],
+        b"revoked-sender-dm",
+        now_ms,
+    );
+
+    let (status, body) = api_json(
+        &router,
+        "POST",
+        "/contacts/trust",
+        "test-token",
+        Some(serde_json::json!({
+            "agent_id": revoked_hex,
+            "level": "trusted",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("released_queued_dms").is_none());
+    assert_eq!(
+        daemon
+            .contact(&revoked_sender.agent_id())
+            .await
+            .unwrap()
+            .trust_level,
+        TrustLevel::Blocked
+    );
+    assert!(live_rx.try_recv().is_none());
+
+    let (_, list_body) = api_json(
+        &router,
+        "GET",
+        &format!("/direct/requests?sender_agent_id={revoked_hex}"),
+        "test-token",
+        None,
+    )
+    .await;
+    assert_eq!(list_body["count"], 1);
+
+    // 2. Non-revoked sender with one DM from a revoked machine and one from a clean machine:
+    //    only the clean DM is released; the revoked-machine DM stays queued.
+    let mixed_sender = AgentKeypair::generate().unwrap();
+    let mixed_hex = hex::encode(mixed_sender.agent_id().0);
+    let revoked_machine_kp = MachineKeypair::generate().unwrap();
+    let clean_machine = machine_id();
+
+    let revocation = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::Machine(revoked_machine_kp.machine_id()),
+        revoked_machine_kp.public_key(),
+        revoked_machine_kp.secret_key(),
+        unix_now(),
+        Some("lost laptop".to_string()),
+    )
+    .unwrap();
+    daemon
+        .state
+        .agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(revocation, None)
+        .unwrap();
+
+    enqueue_queued_dm(
+        &daemon,
+        &mixed_sender,
+        revoked_machine_kp.machine_id(),
+        [0x51; 16],
+        b"from-revoked-machine",
+        now_ms + 10,
+    );
+    enqueue_queued_dm(
+        &daemon,
+        &mixed_sender,
+        clean_machine,
+        [0x52; 16],
+        b"from-clean-machine",
+        now_ms + 20,
+    );
+
+    let (status, body) = api_json(
+        &router,
+        "POST",
+        "/contacts/trust",
+        "test-token",
+        Some(serde_json::json!({
+            "agent_id": mixed_hex,
+            "level": "trusted",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["released_queued_dms"], 1);
+    assert_eq!(live_rx.try_recv().unwrap().payload, b"from-clean-machine");
+    assert!(live_rx.try_recv().is_none());
+
+    let (_, remaining) = api_json(
+        &router,
+        "GET",
+        &format!("/direct/requests?sender_agent_id={mixed_hex}"),
+        "test-token",
+        None,
+    )
+    .await;
+    assert_eq!(remaining["count"], 1);
+    assert_eq!(
+        remaining["requests"][0]["sender_machine_id"],
+        hex::encode(revoked_machine_kp.machine_id().0)
+    );
 }

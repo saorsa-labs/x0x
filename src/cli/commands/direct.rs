@@ -89,6 +89,7 @@ pub async fn send(
     ack_timeout_ms: Option<u64>,
     queue_on_ack_timeout_ms: Option<u64>,
     verbose: bool,
+    target_sub_agent_id: Option<&str>,
 ) -> Result<()> {
     client.ensure_running().await?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(message.as_bytes());
@@ -125,6 +126,9 @@ pub async fn send(
     }
     if let Some(ms) = queue_on_ack_timeout_ms {
         body["queue_on_ack_timeout_ms"] = serde_json::json!(ms);
+    }
+    if let Some(target_sub_agent_id) = target_sub_agent_id {
+        body["target_sub_agent_id"] = serde_json::json!(target_sub_agent_id);
     }
     let resp = if ack_timeout_ms.is_some() {
         client
@@ -505,7 +509,7 @@ mod tests {
         assert!(full_output(&json, false), "--json");
         send(
             &dumping, PEER, "hello", None, None, None, false, false, true, None, None, None, None,
-            false,
+            false, None,
         )
         .await
         .expect("dump-request send needs no daemon");
@@ -531,7 +535,7 @@ mod tests {
         for verbose in [false, true] {
             send(
                 &client, PEER, "hello", None, None, None, false, false, true, None, None, None,
-                None, verbose,
+                None, verbose, None,
             )
             .await
             .expect("text-mode send");
@@ -566,6 +570,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await;
         assert!(result.is_ok(), "send should succeed: {:?}", result);
@@ -591,6 +596,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await;
         assert!(result.is_ok(), "send with ack should succeed: {:?}", result);
@@ -625,6 +631,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -643,6 +650,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -661,6 +669,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -721,6 +730,7 @@ mod tests {
             None,
             None,
             false,
+            Some(&"bb".repeat(32)),
         )
         .await
         .unwrap();
@@ -739,6 +749,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -761,6 +772,10 @@ mod tests {
             serde_json::json!(1_800_000_000_000u64)
         );
         assert_eq!(
+            requests[0]["target_sub_agent_id"],
+            serde_json::json!("bb".repeat(32))
+        );
+        assert_eq!(
             requests[1]["require_durable_app_ack"],
             serde_json::json!(false),
             "--no-durable-ack must reach the daemon, not be dropped"
@@ -770,6 +785,7 @@ mod tests {
             "an omitted logical_id must not be sent as null"
         );
         assert!(requests[1].get("deliver_until_ms").is_none());
+        assert!(requests[1].get("target_sub_agent_id").is_none());
     }
 
     #[tokio::test]
@@ -804,6 +820,7 @@ mod tests {
                     ack_timeout_ms,
                     None,
                     false,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -903,6 +920,7 @@ mod tests {
                     None,
                     queue,
                     false,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -984,6 +1002,7 @@ mod tests {
                 None,
                 Some(900_000),
                 verbose,
+                None,
             )
             .await
             .expect("queued-after-timeout text-mode send");

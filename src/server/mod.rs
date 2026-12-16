@@ -55,6 +55,8 @@ pub use webhook::{NotifyConfig, WebhookBodyMode, WebhookConfig};
 mod ws;
 
 #[cfg(test)]
+mod contract_sweep;
+#[cfg(test)]
 mod issue1102;
 #[cfg(test)]
 mod issue1229_delivery;
@@ -881,11 +883,15 @@ async fn serve_with_options_inner(
         participation.mode,
     );
     let site_max_upload_mbps = config.network.resolved_site_max_upload_mbps();
+    let site_max_upload_explicit = config.network.site_max_upload_mbps.is_some();
+    let site_min_peers = config.network.resolved_site_min_peers();
     let site_observed_ip = config.network.resolved_site_observed_ip();
     tracing::info!(
         max_upload_mbps = ?max_upload_mbps,
         explicit = config.network.max_upload_mbps.is_some(),
         site_max_upload_mbps = ?site_max_upload_mbps,
+        site_max_explicit = site_max_upload_explicit,
+        site_min_peers,
         site_observed_ip = ?site_observed_ip,
         "resolved upload cap"
     );
@@ -953,6 +959,17 @@ async fn serve_with_options_inner(
             .with_agent_key_path(id_dir.join("agent.key"))
             .with_agent_cert_path(id_dir.join("agent.cert"))
             .with_identity_dir(id_dir);
+    } else if let Some(home) = crate::storage::x0x_home_dir() {
+        // #1860: a default install (no configured `identity_dir`, no named
+        // instance) leaves `identity_dir` unset, yet its identity lives in
+        // the default home (`~/.x0x`, or `$X0X_HOME`). A device with no user
+        // key reads an owner-issued `agent.cert` only from an explicit
+        // certificate path, so name the default one here. Only the
+        // certificate path is scoped: keys, the user key and revocations
+        // keep their existing default-home resolution. Library agents that
+        // never go through x0xd still leave the path unset and do not pick
+        // up a host-wide file.
+        builder = builder.with_agent_cert_path(home.join("agent.cert"));
     }
 
     if let Some(ref user_key_path) = config.user_key_path {
@@ -2707,6 +2724,8 @@ async fn serve_with_options_inner(
         let explicit_upload_mbps = config.network.max_upload_mbps;
         let explicit_relay_service = config.relay_service_enabled;
         let resolved_site_max = site_max_upload_mbps;
+        let site_max_explicit = site_max_upload_explicit;
+        let resolved_site_min_peers = site_min_peers;
         let resolved_site_observed_ip = site_observed_ip;
         let leases_dir = site_leases_dir.clone();
         let loopback_env = std::env::var("X0X_TEST_AUTO_PROMOTE_LOOPBACK").ok();
@@ -2809,18 +2828,26 @@ async fn serve_with_options_inner(
                         self_observed_addrs: observed_addrs,
                     },
                 );
+                let effective_site_peers = census.site_peer_count.max(resolved_site_min_peers);
                 let plan = x0x::network::site_budget::resolve_site_effective_mbps(
                     explicit_upload_mbps,
                     participation_mode,
                     resolved_site_max,
-                    census.site_peer_count,
+                    site_max_explicit,
+                    effective_site_peers,
                 );
                 network.upload_cap().apply_site_budget(
-                    plan.effective_mbps,
-                    resolved_site_max,
-                    census.site_peer_count,
-                    plan.site_cap_active,
+                    x0x::network::upload_cap::SiteBudgetUpdate {
+                        effective_mbps: plan.effective_mbps,
+                        site_max_upload_mbps: resolved_site_max,
+                        site_max_explicit,
+                        site_peer_count: census.site_peer_count,
+                        site_min_peers: resolved_site_min_peers,
+                        site_effective_peers: effective_site_peers,
+                        site_cap_active: plan.site_cap_active,
+                    },
                 );
+                pubsub.sync_leaf_egress_to_upload_cap(network.upload_cap().site_egress_clamp_bps());
                 pubsub.set_site_promoter_state(
                     census.site_promoter_elected,
                     self_promotable && !census.site_promoter_elected,
@@ -7499,6 +7526,96 @@ mod owner_singleton_tests {
         assert!(
             err.to_string().contains("unreadable"),
             "error names the reason: {err}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod certificate_only_default_install_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    /// #1860: a certificate-only device (owner-issued `agent.cert`, no
+    /// `user.key`) on a DEFAULT daemon install — no configured
+    /// `identity_dir`, no named instance — loads its certificate from the
+    /// default identity home. FAIL-BEFORE: x0xd set the certificate path
+    /// only when `identity_dir` was `Some`, so the certificate was never
+    /// read and the device ran with no owner identity.
+    ///
+    /// The default home is pointed at a private temporary directory through
+    /// `X0X_HOME`, set before any daemon thread starts. Run it under
+    /// nextest (one process per test), as CI does.
+    #[tokio::test]
+    async fn certificate_only_device_loads_cert_on_default_install() {
+        let private_home = tempfile::tempdir().unwrap();
+        std::env::set_var("X0X_HOME", private_home.path());
+        let home = crate::storage::x0x_home_dir().expect("default identity home resolvable");
+        assert_eq!(home, private_home.path(), "default home is the private dir");
+        assert!(
+            !home.join("user.key").exists(),
+            "precondition: the default home holds no user key"
+        );
+
+        let owner = crate::identity::UserKeypair::generate().unwrap();
+        let device = crate::identity::AgentKeypair::generate().unwrap();
+        let device_id = device.agent_id();
+        crate::storage::save_agent_keypair_to(&device, home.join("agent.key"))
+            .await
+            .unwrap();
+        let cert = crate::identity::AgentCertificate::issue(&owner, &device).unwrap();
+        crate::storage::save_agent_certificate_to(&cert, home.join("agent.cert"))
+            .await
+            .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let config = DaemonConfig {
+            data_dir: root.path().join("data"),
+            identity_dir: None,
+            user_key_path: None,
+            api_address: "127.0.0.1:0".parse().unwrap(),
+            bind_address: "127.0.0.1:0".parse().unwrap(),
+            bootstrap_peers: Some(Vec::new()),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            network_id: Some(format!("x0x.test.certonly.{}", std::process::id())),
+            ..DaemonConfig::default()
+        };
+        let handle = serve_with_options(
+            config,
+            ServeOptions {
+                skip_update_check: true,
+                cli_no_port_mapping: true,
+                cli_disable_peer_cache: true,
+                self_update_enabled: false,
+                ..ServeOptions::default()
+            },
+        )
+        .await
+        .expect("default-install daemon starts");
+
+        let state = handle.test_state.upgrade().expect("live daemon state");
+        let identity = state.agent.identity();
+        let loaded = identity.agent_certificate().cloned();
+        let disclosed = identity.disclosed_user_id();
+        let agent_id = state.agent.agent_id();
+        let holds_user_key = identity.user_id();
+        drop(state);
+        handle.shutdown_and_wait().await.expect("clean shutdown");
+
+        assert_eq!(
+            agent_id, device_id,
+            "the daemon runs as the certified agent"
+        );
+        assert_eq!(holds_user_key, None, "certificate-only: no user key");
+        assert!(
+            loaded.is_some(),
+            "a certificate-only device on a default install must load ~/.x0x/agent.cert"
+        );
+        assert_eq!(
+            disclosed,
+            Some(owner.user_id()),
+            "the loaded certificate names its issuing owner"
         );
     }
 }

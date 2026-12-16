@@ -8042,31 +8042,58 @@ async function pollGroups(){
 }
 
 // Track new machines for alerts
+const MACHINE_POLL_BATCH_SIZE=20;
 let knownMachines=LS.get('known_machines',{});
 let checkNewMachinesInFlight=false;
+let checkNewMachinesCursor=0;
+function isTrackedMachineContact(c){
+  if(!c||!c.agent_id)return false;
+  const t=normalizeTrust(c.trust_level);
+  return t==='known'||t==='trusted';
+}
 async function checkNewMachines(){
   if(checkNewMachinesInFlight)return;
   checkNewMachinesInFlight=true;
+  let changed=false;
   try{
-    const contacts=S.get('contacts')||[];
-    for(const c of contacts){
-      if(isBlockedContact(c))continue;
-      const m=await api('/contacts/'+c.agent_id+'/machines');
-      if(m&&m.machines){
-        const known=knownMachines[c.agent_id]||[];
-        m.machines.forEach(machine=>{
-          if(!known.includes(machine.machine_id)){
-            if(known.length>0){
-              toast((c.label||short(c.agent_id))+' seen on new machine: '+short(machine.machine_id,8),'warning');
-            }
-            known.push(machine.machine_id);
-          }
-        });
-        knownMachines[c.agent_id]=known;
-      }
+    const eligible=(S.get('contacts')||[]).filter(isTrackedMachineContact);
+    if(eligible.length===0){
+      checkNewMachinesCursor=0;
+      return;
     }
-    LS.set('known_machines',knownMachines);
+    const batchSize=Math.min(eligible.length,MACHINE_POLL_BATCH_SIZE);
+    const start=checkNewMachinesCursor%eligible.length;
+    let processed=0;
+    try{
+      for(let i=0;i<batchSize;i++){
+        const c=eligible[(start+i)%eligible.length];
+        const m=await api('/contacts/'+c.agent_id+'/machines');
+        processed++;
+        if(m&&Array.isArray(m.machines)){
+          if(!knownMachines||typeof knownMachines!=='object'||Array.isArray(knownMachines))knownMachines={};
+          const prev=knownMachines[c.agent_id];
+          const known=Array.isArray(prev)?prev:[];
+          let contactChanged=false;
+          m.machines.forEach(machine=>{
+            if(machine&&machine.machine_id&&!known.includes(machine.machine_id)){
+              if(known.length>0){
+                toast((c.label||short(c.agent_id))+' seen on new machine: '+short(machine.machine_id,8),'warning');
+              }
+              known.push(machine.machine_id);
+              contactChanged=true;
+            }
+          });
+          if(contactChanged){
+            knownMachines[c.agent_id]=known;
+            changed=true;
+          }
+        }
+      }
+    }finally{
+      checkNewMachinesCursor=(start+processed)%eligible.length;
+    }
   }finally{
+    if(changed)LS.set('known_machines',knownMachines);
     checkNewMachinesInFlight=false;
   }
 }

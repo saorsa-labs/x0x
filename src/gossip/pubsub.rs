@@ -82,6 +82,41 @@ fn effective_byte_policy(accepted: Option<LeafEgressConfig>) -> LeafBytePolicy {
     }
 }
 
+const UNBOUNDED_EAGER_DEGREE_ESTIMATE: usize = 12;
+
+fn clamp_shed_normal_egress_to_cap(
+    mut config: LeafEgressConfig,
+    effective_cap_bps: Option<u64>,
+) -> LeafEgressConfig {
+    let Some(cap_bps) = effective_cap_bps.filter(|&bps| bps > 0) else {
+        return config;
+    };
+    if config.policy != BytePolicy::ShedNormal || config.hard_bytes_per_second == 0 {
+        return config;
+    }
+    if config.hard_bytes_per_second > cap_bps {
+        config.hard_bytes_per_second = cap_bps;
+        config.soft_bytes_per_second = config.soft_bytes_per_second.min(cap_bps);
+    }
+    config
+}
+
+pub(crate) fn estimate_local_publish_wire_bytes(
+    encoded_len: usize,
+    connected_peers: usize,
+    eager_ceiling: usize,
+) -> u64 {
+    let ceiling = if eager_ceiling == 0 {
+        UNBOUNDED_EAGER_DEGREE_ESTIMATE
+    } else {
+        eager_ceiling
+    };
+    let fanout = connected_peers.min(ceiling).max(1);
+    u64::try_from(encoded_len)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(u64::try_from(fanout).unwrap_or(u64::MAX))
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PromotedEgressPlan {
     config: LeafEgressConfig,
@@ -1512,6 +1547,132 @@ struct GroupIdentityContext {
     moves: Arc<RwLock<crate::key_move::MoveState>>,
 }
 
+/// Window (seconds) during which an already-known gossip neighbour
+/// reconnecting does not trigger a fresh re-announce.
+pub(crate) const KNOWN_NEIGHBOUR_WINDOW_SECS: u64 = 600;
+const MAX_KNOWN_NEIGHBOUR_HISTORY: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum NeighbourChange {
+    None,
+    ReturningNeighbour,
+    NewNeighbour,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct GossipNeighbourSignal {
+    notify: tokio::sync::Notify,
+    has_new_neighbour: AtomicBool,
+}
+
+impl GossipNeighbourSignal {
+    pub(crate) fn notify(&self, change: NeighbourChange) {
+        if change == NeighbourChange::None {
+            return;
+        }
+        if change == NeighbourChange::NewNeighbour {
+            self.has_new_neighbour.store(true, Ordering::Release);
+        }
+        self.notify.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notify_one(&self) {
+        self.notify(NeighbourChange::ReturningNeighbour);
+    }
+
+    pub(crate) async fn notified(&self) -> NeighbourChange {
+        self.notify.notified().await;
+        if self.has_new_neighbour.swap(false, Ordering::AcqRel) {
+            NeighbourChange::NewNeighbour
+        } else {
+            NeighbourChange::ReturningNeighbour
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct GossipNeighbourTracker {
+    known_window: Duration,
+    active: HashSet<PeerId>,
+    recently_seen: HashMap<PeerId, Instant>,
+    known_history: HashSet<PeerId>,
+    known_history_order: VecDeque<PeerId>,
+}
+
+impl Default for GossipNeighbourTracker {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(KNOWN_NEIGHBOUR_WINDOW_SECS))
+    }
+}
+
+impl GossipNeighbourTracker {
+    pub(crate) fn new(known_window: Duration) -> Self {
+        Self {
+            known_window,
+            active: HashSet::new(),
+            recently_seen: HashMap::new(),
+            known_history: HashSet::new(),
+            known_history_order: VecDeque::new(),
+        }
+    }
+
+    fn record_history(&mut self, peer: PeerId) {
+        if self.known_history.insert(peer) {
+            self.known_history_order.push_back(peer);
+            while self.known_history.len() > MAX_KNOWN_NEIGHBOUR_HISTORY {
+                if let Some(oldest) = self.known_history_order.pop_front() {
+                    self.known_history.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn classify_peer(&self, peer: &PeerId, now: Instant) -> NeighbourChange {
+        if self.active.contains(peer) {
+            return NeighbourChange::None;
+        }
+        if self
+            .recently_seen
+            .get(peer)
+            .is_some_and(|&seen| now.saturating_duration_since(seen) < self.known_window)
+        {
+            return NeighbourChange::None;
+        }
+        if self.known_history.contains(peer) {
+            NeighbourChange::ReturningNeighbour
+        } else {
+            NeighbourChange::NewNeighbour
+        }
+    }
+
+    pub(crate) fn update(&mut self, current: &[PeerId], now: Instant) -> NeighbourChange {
+        let mut change = NeighbourChange::None;
+        for peer in current {
+            change = change.max(self.classify_peer(peer, now));
+        }
+        self.active = current.iter().copied().collect();
+        for &peer in current {
+            self.recently_seen.insert(peer, now);
+            self.record_history(peer);
+        }
+        self.recently_seen.retain(|peer, seen| {
+            self.active.contains(peer) || now.saturating_duration_since(*seen) < self.known_window
+        });
+        change
+    }
+
+    pub(crate) fn note_neighbour(&mut self, peer: PeerId, now: Instant) -> NeighbourChange {
+        let change = self.classify_peer(&peer, now);
+        self.active.insert(peer);
+        self.recently_seen.insert(peer, now);
+        self.record_history(peer);
+        change
+    }
+}
+
 pub struct PubSubManager {
     network: Arc<NetworkNode>,
     plumtree: Arc<PlumtreePubSub<PubSubTransport>>,
@@ -1588,6 +1749,9 @@ pub struct PubSubManager {
     publisher_topics: Arc<super::participation::PublisherTopics>,
     local_publish_topics: super::participation::BoundedTopicSet,
     zero_fanout_warns: Mutex<HashMap<String, Instant>>,
+    plumtree_mesh_peers: std::sync::Mutex<HashSet<PeerId>>,
+    gossip_neighbour_tracker: std::sync::Mutex<GossipNeighbourTracker>,
+    gossip_neighbour_signal: Arc<GossipNeighbourSignal>,
     #[cfg(test)]
     refreshed_topic_ids: std::sync::Mutex<Vec<TopicId>>,
     #[cfg(test)]
@@ -2247,7 +2411,9 @@ impl PubSubManager {
 
         let mut cfg = self.egress_config.clone();
         cfg.participation = mode;
-        let requested = leaf_egress_config(&cfg);
+        let requested = leaf_egress_config(&cfg).map(|base| {
+            clamp_shed_normal_egress_to_cap(base, self.network.upload_cap().site_egress_clamp_bps())
+        });
         if let Err(err) = self.install_runtime_leaf_egress(requested, false, "participation") {
             tracing::warn!(?mode, reason = %err, "participation transition kept prior leaf egress budget");
         }
@@ -2277,7 +2443,7 @@ impl PubSubManager {
 
     pub fn set_auto_promote_state(&self, enabled: bool, promoted: bool) {
         self.auto_promote_public.store(enabled, Ordering::Relaxed);
-        self.auto_promoted.store(promoted, Ordering::Relaxed);
+        self.auto_promoted.store(promoted, Ordering::Release);
     }
 
     /// Update single-promoter-per-site election state and deferral reason.
@@ -2344,8 +2510,12 @@ impl PubSubManager {
                     return false;
                 }
                 let plan = auto_promoted_egress_plan(&self.egress_config);
+                let clamped_config = clamp_shed_normal_egress_to_cap(
+                    plan.config,
+                    self.network.upload_cap().site_egress_clamp_bps(),
+                );
                 if let Err(reason) = self.install_runtime_leaf_egress(
-                    Some(plan.config),
+                    Some(clamped_config),
                     plan.auto_promoted_budget,
                     "auto-promotion",
                 ) {
@@ -2374,7 +2544,12 @@ impl PubSubManager {
                 {
                     let mut cfg = self.egress_config.clone();
                     cfg.participation = self.participation();
-                    let baseline = leaf_egress_config(&cfg);
+                    let baseline = leaf_egress_config(&cfg).map(|base| {
+                        clamp_shed_normal_egress_to_cap(
+                            base,
+                            self.network.upload_cap().site_egress_clamp_bps(),
+                        )
+                    });
                     let _ = self.install_runtime_leaf_egress(
                         baseline,
                         false,
@@ -2400,11 +2575,27 @@ impl PubSubManager {
                 }
                 let mut cfg = self.egress_config.clone();
                 cfg.participation = self.participation();
-                let baseline = leaf_egress_config(&cfg);
-                let _ = self.install_runtime_leaf_egress(baseline, false, "auto-demotion");
+                let baseline = leaf_egress_config(&cfg).map(|base| {
+                    clamp_shed_normal_egress_to_cap(
+                        base,
+                        self.network.upload_cap().site_egress_clamp_bps(),
+                    )
+                });
+                {
+                    let mut active = self
+                        .active_egress_config
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = self.install_runtime_leaf_egress_locked(
+                        &mut active,
+                        baseline,
+                        false,
+                        "auto-demotion",
+                    );
+                    self.set_auto_promote_state(auto_promote_enabled, false);
+                }
                 self.set_auto_promote_blocked_reason(None);
                 self.set_participation_reason("default_leaf");
-                self.set_auto_promote_state(auto_promote_enabled, false);
                 if !self.network.set_relay_service_enabled(false).await {
                     tracing::warn!(
                         target: "x0x::auto_promote",
@@ -2413,6 +2604,54 @@ impl PubSubManager {
                 }
                 true
             }
+        }
+    }
+
+    /// Clamp an already-active `ShedNormal` Leaf egress hard limit to
+    /// `effective_cap_bps` without ever switching an `ObserveOnly` node to
+    /// `ShedNormal`.
+    pub fn sync_leaf_egress_to_upload_cap(&self, effective_cap_bps: Option<u64>) {
+        let mut active = self
+            .active_egress_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.participation() != ParticipationMode::Leaf {
+            return;
+        }
+        let promoted = self.auto_promoted.load(Ordering::Acquire);
+        let (desired, auto_promoted_budget) = if promoted {
+            let plan = auto_promoted_egress_plan(&self.egress_config);
+            (
+                Some(clamp_shed_normal_egress_to_cap(
+                    plan.config,
+                    effective_cap_bps,
+                )),
+                plan.auto_promoted_budget,
+            )
+        } else {
+            if self.egress_config.byte_policy != LeafBytePolicy::ShedNormal {
+                return;
+            }
+            let mut cfg = self.egress_config.clone();
+            cfg.participation = ParticipationMode::Leaf;
+            let Some(base) = leaf_egress_config(&cfg) else {
+                return;
+            };
+            (
+                Some(clamp_shed_normal_egress_to_cap(base, effective_cap_bps)),
+                false,
+            )
+        };
+        if let Err(err) = self.install_runtime_leaf_egress_locked(
+            &mut active,
+            desired,
+            auto_promoted_budget,
+            "site-budget-clamp",
+        ) {
+            tracing::warn!(
+                reason = %err,
+                "site-budget leaf egress clamp kept prior leaf egress budget"
+            );
         }
     }
 
@@ -2434,6 +2673,16 @@ impl PubSubManager {
             .active_egress_config
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.install_runtime_leaf_egress_locked(&mut active, desired, auto_promoted_budget, context)
+    }
+
+    fn install_runtime_leaf_egress_locked(
+        &self,
+        active: &mut Option<LeafEgressConfig>,
+        desired: Option<LeafEgressConfig>,
+        auto_promoted_budget: bool,
+        context: &str,
+    ) -> Result<(), String> {
         if same_leaf_egress_config(*active, desired) {
             self.effective_byte_policy_raw
                 .store(effective_byte_policy(desired) as u8, Ordering::Release);
@@ -2697,6 +2946,9 @@ impl PubSubManager {
             unsubscribed_refused_graft_equiv: AtomicU64::new(0),
             publisher_topics: Arc::default(),
             local_publish_topics: super::participation::BoundedTopicSet::default(),
+            plumtree_mesh_peers: std::sync::Mutex::new(HashSet::new()),
+            gossip_neighbour_tracker: std::sync::Mutex::new(GossipNeighbourTracker::default()),
+            gossip_neighbour_signal: Arc::new(GossipNeighbourSignal::default()),
             #[cfg(test)]
             refreshed_topic_ids: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -3841,14 +4093,38 @@ impl PubSubManager {
             .ok_or_else(|| NetworkError::SerializationError("Missing V3 envelope".to_string()))
     }
 
+    async fn estimated_local_publish_wire_bytes(&self, encoded_len: usize) -> u64 {
+        let eager_ceiling = if self.participation().forwards_passthrough() {
+            FULL_EAGER_DEGREE_CEILING
+        } else {
+            self.egress_config.leaf_max_eager_degree
+        };
+        let connected_peers = self.transport.connected_peer_ids().await.len();
+        estimate_local_publish_wire_bytes(encoded_len, connected_peers, eager_ceiling)
+    }
+
     pub(crate) async fn pace_upload(
         &self,
         upload_class: crate::network::upload_cap::UploadClass,
         estimated_bytes: u64,
     ) {
+        if !self.network.upload_cap().is_enabled()
+            || matches!(
+                upload_class,
+                crate::network::upload_cap::UploadClass::NeverWait
+                    | crate::network::upload_cap::UploadClass::ForwardedGossip
+            )
+        {
+            return;
+        }
+        let scaled_bytes = self
+            .estimated_local_publish_wire_bytes(
+                usize::try_from(estimated_bytes).unwrap_or(usize::MAX),
+            )
+            .await;
         self.network
             .upload_cap()
-            .pace_local_publish(upload_class, estimated_bytes)
+            .pace_local_publish(upload_class, scaled_bytes)
             .await;
     }
 
@@ -3971,13 +4247,18 @@ impl PubSubManager {
         self.network
             .upload_cap()
             .record_local_publish_class(payload_hash, publish_class);
-        if !already_paced {
+        if !already_paced
+            && self.network.upload_cap().is_enabled()
+            && !matches!(
+                publish_class,
+                crate::network::upload_cap::UploadClass::NeverWait
+                    | crate::network::upload_cap::UploadClass::ForwardedGossip
+            )
+        {
+            let estimated_bytes = self.estimated_local_publish_wire_bytes(encoded.len()).await;
             self.network
                 .upload_cap()
-                .pace_local_publish(
-                    publish_class,
-                    u64::try_from(encoded.len()).unwrap_or(u64::MAX),
-                )
+                .pace_local_publish(publish_class, estimated_bytes)
                 .await;
         }
         if !self.participation().forwards_passthrough() {
@@ -4147,6 +4428,21 @@ impl PubSubManager {
                 "Failed to handle PlumTree pubsub message from {}: {e}",
                 crate::logging::LogPeerId::from(peer)
             );
+        } else {
+            let is_mesh_peer = {
+                let sub = self
+                    .subscribed_topic_ids
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if hop_local {
+                    !sub.is_empty()
+                } else {
+                    ordinary_frame.is_some_and(|header| sub.contains(&header.topic))
+                }
+            };
+            if is_mesh_peer {
+                self.record_plumtree_mesh_peer(peer);
+            }
         }
     }
 
@@ -4399,12 +4695,35 @@ impl PubSubManager {
         }
     }
 
+    pub(crate) fn gossip_neighbour_notifier(&self) -> Arc<GossipNeighbourSignal> {
+        Arc::clone(&self.gossip_neighbour_signal)
+    }
+
+    fn record_plumtree_mesh_peer(&self, peer: PeerId) {
+        self.plumtree_mesh_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(peer);
+        let change = {
+            let mut tracker = self
+                .gossip_neighbour_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tracker.note_neighbour(peer, Instant::now())
+        };
+        self.gossip_neighbour_signal.notify(change);
+    }
+
     /// Re-initialize PlumTree peers for all locally subscribed topics.
     ///
     /// This ensures that newly connected peers are added to the eager set
     /// for existing topics. Without this, a peer that connects after a topic
     /// is subscribed would never receive messages on that topic from this node.
     pub async fn refresh_topic_peers(&self) {
+        self.refresh_topic_peers_with_active_view(&[]).await;
+    }
+
+    pub(crate) async fn refresh_topic_peers_with_active_view(&self, active_view: &[PeerId]) {
         let peers: Vec<PeerId> = self.transport.connected_peer_ids().await;
 
         let subscribed: Vec<String> = self.topic_ref_counts.read().await.keys().cloned().collect();
@@ -4427,6 +4746,40 @@ impl PubSubManager {
             self.apply_topic_peers_from_snapshot(*topic_id, &peers, &mut ordered_peers)
                 .await;
         }
+
+        // Notify after subscribed topics (including IDENTITY_ANNOUNCE_TOPIC) have
+        // updated PlumTree membership, and before the passthrough early return
+        // so Leaf nodes also trigger re-announce on new gossip neighbours.
+        // Only confirmed PlumTree topic-mesh peers and connected HyParView
+        // active-view peers count as gossip neighbours (not transport-only peers).
+        let connected_set: HashSet<PeerId> = peers.iter().copied().collect();
+        let gossip_neighbours = {
+            let mut mesh = self
+                .plumtree_mesh_peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mesh.retain(|peer| connected_set.contains(peer));
+            if subscribed_ids.is_empty() {
+                Vec::new()
+            } else {
+                let mut neighbours: Vec<PeerId> = mesh.iter().copied().collect();
+                let mut seen: HashSet<PeerId> = neighbours.iter().copied().collect();
+                for &peer in active_view {
+                    if connected_set.contains(&peer) && seen.insert(peer) {
+                        neighbours.push(peer);
+                    }
+                }
+                neighbours
+            }
+        };
+        let change = {
+            let mut tracker = self
+                .gossip_neighbour_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tracker.update(&gossip_neighbours, Instant::now())
+        };
+        self.gossip_neighbour_signal.notify(change);
 
         if !self.participation().forwards_passthrough() {
             return;
@@ -12284,6 +12637,48 @@ mod tests {
             "fresh manager must expose `eager_duplicate_dropped_pre_verify` as a zero u64 counter"
         );
     }
+
+    #[tokio::test]
+    async fn gossip_neighbour_notifier_ignores_transport_only_peers_and_fires_for_mesh_peers() {
+        let p1 = PeerId::new([1u8; 32]);
+        let p2 = PeerId::new([2u8; 32]);
+        let manager = membership_manager(2, None, vec![p1, p2]).await;
+        let _sub = manager
+            .subscribe(crate::IDENTITY_ANNOUNCE_TOPIC.to_string())
+            .await;
+        let notifier = manager.gossip_neighbour_notifier();
+
+        manager.refresh_topic_peers().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), notifier.notified())
+                .await
+                .is_err(),
+            "transport-only peers must not trigger gossip neighbour notification"
+        );
+
+        manager.refresh_topic_peers_with_active_view(&[p1]).await;
+        let first = tokio::time::timeout(Duration::from_secs(1), notifier.notified())
+            .await
+            .expect("HyParView active_view neighbour must notify");
+        assert_eq!(first, NeighbourChange::NewNeighbour);
+
+        // Churning p1 out and back into active_view within the 600s window is ignored.
+        manager.refresh_topic_peers_with_active_view(&[]).await;
+        manager.refresh_topic_peers_with_active_view(&[p1]).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), notifier.notified())
+                .await
+                .is_err(),
+            "reconnecting known neighbour within window must not notify"
+        );
+
+        // A confirmed PlumTree mesh peer notifies immediately as NewNeighbour.
+        manager.record_plumtree_mesh_peer(p2);
+        let second = tokio::time::timeout(Duration::from_secs(1), notifier.notified())
+            .await
+            .expect("PlumTree mesh neighbour must notify");
+        assert_eq!(second, NeighbourChange::NewNeighbour);
+    }
 }
 
 #[cfg(test)]
@@ -14619,6 +15014,190 @@ mod auto_promote_tests {
     }
 
     #[tokio::test]
+    async fn sync_leaf_egress_never_switches_observe_only_to_shed_normal() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(2.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        let default_cfg = GossipConfig::default();
+        manager
+            .configure_egress(&default_cfg)
+            .await
+            .expect("configure default leaf");
+
+        manager.sync_leaf_egress_to_upload_cap(Some(125_000));
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ObserveOnly);
+        let active = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("active egress");
+        assert_eq!(active.policy, BytePolicy::ObserveOnly);
+        assert_eq!(
+            active.hard_bytes_per_second,
+            default_cfg.leaf_egress_hard_bytes_per_sec
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_leaf_egress_clamps_explicit_shed_normal_and_restores() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(2.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig {
+                byte_policy: LeafBytePolicy::ShedNormal,
+                leaf_egress_soft_bytes_per_sec: 150_000,
+                leaf_egress_hard_bytes_per_sec: 262_144,
+                ..GossipConfig::default()
+            })
+            .await
+            .expect("configure shed_normal leaf");
+
+        manager.sync_leaf_egress_to_upload_cap(Some(125_000));
+        let clamped = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("clamped egress");
+        assert_eq!(clamped.policy, BytePolicy::ShedNormal);
+        assert_eq!(clamped.hard_bytes_per_second, 125_000);
+        assert_eq!(clamped.soft_bytes_per_second, 125_000);
+
+        manager.sync_leaf_egress_to_upload_cap(Some(250_000));
+        let raised = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("raised egress");
+        assert_eq!(raised.hard_bytes_per_second, 250_000);
+        assert_eq!(raised.soft_bytes_per_second, 150_000);
+
+        manager.sync_leaf_egress_to_upload_cap(None);
+        let restored = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("restored egress");
+        assert_eq!(restored.hard_bytes_per_second, 262_144);
+        assert_eq!(restored.soft_bytes_per_second, 150_000);
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_clamps_promoted_shed_normal_when_site_budget_explicit() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(3.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig::default())
+            .await
+            .expect("configure observe_only leaf");
+
+        manager.network.upload_cap().apply_site_budget(
+            crate::network::upload_cap::SiteBudgetUpdate {
+                effective_mbps: Some(1.0),
+                site_max_upload_mbps: Some(2.0),
+                site_max_explicit: true,
+                site_peer_count: 2,
+                site_min_peers: 2,
+                site_effective_peers: 2,
+                site_cap_active: true,
+            },
+        );
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        let promoted = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("promoted egress");
+        assert_eq!(promoted.policy, BytePolicy::ShedNormal);
+        assert_eq!(promoted.hard_bytes_per_second, 125_000);
+        assert_eq!(promoted.soft_bytes_per_second, 125_000);
+
+        manager.sync_leaf_egress_to_upload_cap(Some(83_333));
+        let reclamped = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("reclamped egress");
+        assert_eq!(reclamped.hard_bytes_per_second, 83_333);
+        assert_eq!(reclamped.soft_bytes_per_second, 83_333);
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Demote, true, None, None)
+                .await
+        );
+        let demoted = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("demoted egress");
+        assert_eq!(demoted.policy, BytePolicy::ObserveOnly);
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_default_leaf_with_site_max_unset_keeps_512kib_egress_at_n3() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(3.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig::default())
+            .await
+            .expect("configure default leaf");
+
+        manager.network.upload_cap().apply_site_budget(
+            crate::network::upload_cap::SiteBudgetUpdate {
+                effective_mbps: Some(8.0 / 3.0),
+                site_max_upload_mbps: Some(8.0),
+                site_max_explicit: false,
+                site_peer_count: 3,
+                site_min_peers: 1,
+                site_effective_peers: 3,
+                site_cap_active: true,
+            },
+        );
+        assert_eq!(manager.network.upload_cap().site_egress_clamp_bps(), None);
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        let promoted = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("promoted egress");
+        assert_eq!(promoted.policy, BytePolicy::ShedNormal);
+        assert_eq!(promoted.soft_bytes_per_second, 262_144);
+        assert_eq!(promoted.hard_bytes_per_second, 524_288);
+
+        manager
+            .sync_leaf_egress_to_upload_cap(manager.network.upload_cap().site_egress_clamp_bps());
+        let after_tick = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("post-tick egress");
+        assert_eq!(after_tick.policy, BytePolicy::ShedNormal);
+        assert_eq!(after_tick.soft_bytes_per_second, 262_144);
+        assert_eq!(after_tick.hard_bytes_per_second, 524_288);
+    }
+
+    #[tokio::test]
     async fn topic_subscription_query_by_id() {
         let manager = PubSubManager::new(test_node().await, test_support::signing_context())
             .expect("manager");
@@ -15188,5 +15767,85 @@ mod publish_with_target_tests {
             .expect("sub B open");
         assert_eq!(delivered.payload, statement);
         assert!(delivered.verified);
+    }
+
+    #[test]
+    fn estimate_local_publish_wire_bytes_scales_by_clamped_fanout() {
+        assert_eq!(estimate_local_publish_wire_bytes(1024, 0, 2), 1024);
+        assert_eq!(estimate_local_publish_wire_bytes(1024, 1, 2), 1024);
+        assert_eq!(estimate_local_publish_wire_bytes(1024, 5, 2), 2048);
+        assert_eq!(
+            estimate_local_publish_wire_bytes(1024, 5, FULL_EAGER_DEGREE_CEILING),
+            3072
+        );
+        assert_eq!(estimate_local_publish_wire_bytes(1024, 20, 0), 12 * 1024);
+    }
+
+    #[test]
+    fn gossip_neighbour_tracker_fires_on_first_and_new_neighbour_only() {
+        let p1 = PeerId::new([1u8; 32]);
+        let p2 = PeerId::new([2u8; 32]);
+        let t0 = Instant::now();
+        let mut tracker = GossipNeighbourTracker::default();
+
+        assert_eq!(tracker.update(&[], t0), NeighbourChange::None);
+        assert_eq!(tracker.update(&[p1], t0), NeighbourChange::NewNeighbour);
+        assert_eq!(
+            tracker.update(&[p1], t0 + Duration::from_secs(1)),
+            NeighbourChange::None
+        );
+        assert_eq!(
+            tracker.update(&[p1, p2], t0 + Duration::from_secs(2)),
+            NeighbourChange::NewNeighbour
+        );
+        assert_eq!(
+            tracker.update(&[p1], t0 + Duration::from_secs(3)),
+            NeighbourChange::None
+        );
+        // Reconnecting p2 within the 600s window must not fire.
+        assert_eq!(
+            tracker.update(&[p1, p2], t0 + Duration::from_secs(4)),
+            NeighbourChange::None
+        );
+    }
+
+    #[test]
+    fn gossip_neighbour_tracker_ignores_steady_churn_of_known_neighbours_within_window() {
+        let p1 = PeerId::new([1u8; 32]);
+        let p2 = PeerId::new([2u8; 32]);
+        let p3 = PeerId::new([3u8; 32]);
+        let t0 = Instant::now();
+        let mut tracker = GossipNeighbourTracker::new(Duration::from_secs(600));
+
+        assert_eq!(tracker.update(&[p1, p2], t0), NeighbourChange::NewNeighbour);
+
+        // Steady churn of p1 and p2 every 20s inside the 600s window is ignored.
+        for step in 1..=20 {
+            let t = t0 + Duration::from_secs(step * 20);
+            assert_eq!(tracker.update(&[p1], t), NeighbourChange::None);
+            assert_eq!(
+                tracker.update(&[p1, p2], t + Duration::from_secs(1)),
+                NeighbourChange::None
+            );
+            assert_eq!(
+                tracker.note_neighbour(p2, t + Duration::from_secs(2)),
+                NeighbourChange::None
+            );
+        }
+
+        // After p1 stays gone for >= 600s, returning is classified as ReturningNeighbour.
+        let t_gone = t0 + Duration::from_secs(410);
+        assert_eq!(tracker.update(&[p2], t_gone), NeighbourChange::None);
+        let t_return = t_gone + Duration::from_secs(600);
+        assert_eq!(
+            tracker.update(&[p1, p2], t_return),
+            NeighbourChange::ReturningNeighbour
+        );
+
+        // A genuinely new neighbour returns NewNeighbour.
+        assert_eq!(
+            tracker.update(&[p1, p2, p3], t_return + Duration::from_secs(1)),
+            NeighbourChange::NewNeighbour
+        );
     }
 }

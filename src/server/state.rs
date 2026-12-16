@@ -47,20 +47,7 @@ pub(super) type GossipRosterHints =
     BTreeMap<String, Option<(String, String, Vec<x0x::identity::AgentId>)>>;
 
 fn validate_instance_name_grammar(name: &str) -> anyhow::Result<()> {
-    if name.is_empty() || name.len() > 64 {
-        anyhow::bail!("instance name must be 1-64 characters");
-    }
-    let valid = name
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    if !valid {
-        anyhow::bail!(
-            "instance name must start with alphanumeric and contain only alphanumeric or hyphens"
-        );
-    }
-    Ok(())
+    crate::cli::validate_instance_name(name)
 }
 
 /// Validate a daemon instance name without taking ownership or allocating on
@@ -580,11 +567,19 @@ pub struct DaemonNetworkConfig {
 
     /// Shared per-site upload budget in megabits per second (`[network] site_max_upload_mbps`).
     ///
-    /// Unset defaults to `8.0` Mbps on Leaf daemons (`min(node_cap, max(site_max / N_site, 1.0))`);
-    /// explicit `0.0` disables per-site sharing. Never lowers an explicit
-    /// `max_upload_mbps` and never affects Full daemons.
+    /// Unset defaults to `8.0` Mbps on Leaf daemons (`min(node_cap, max(site_max / N_site, 1.0))`),
+    /// where an explicit `max_upload_mbps` is never lowered. When set explicitly to
+    /// a positive value, acts as a true site-wide ceiling (`min(node_cap, site_max / N_site)`,
+    /// no `1.0` Mbps floor) even when `max_upload_mbps` is also set; explicit `0.0`
+    /// disables per-site sharing. Never affects Full daemons.
     #[serde(default)]
     pub site_max_upload_mbps: Option<f64>,
+
+    /// Minimum co-located site peer count (`[network] site_min_peers`, `1..=64`).
+    ///
+    /// Unset defaults to `1`. Effective divisor is `max(census.site_peer_count, site_min_peers)`.
+    #[serde(default)]
+    pub site_min_peers: Option<usize>,
 
     /// Secondary observed-public-IP corroboration policy for per-site upload
     /// sharing (`[network] site_observed_ip`: `"auto"`, `"always"`, or `"off"`).
@@ -656,6 +651,7 @@ impl DaemonNetworkConfig {
     pub fn validate(&self) -> Result<(), String> {
         x0x::network::upload_cap::validate_max_upload_mbps(self.max_upload_mbps)?;
         x0x::network::upload_cap::validate_site_max_upload_mbps(self.site_max_upload_mbps)?;
+        x0x::network::site_budget::validate_site_min_peers(self.site_min_peers)?;
         if let Some(ref mode) = self.site_observed_ip {
             x0x::network::site_budget::parse_site_observed_ip_mode(mode)?;
         }
@@ -671,6 +667,11 @@ impl DaemonNetworkConfig {
     /// Resolve `[network] site_max_upload_mbps` (`None` -> `Some(8.0)`, `Some(0.0)` -> `None`).
     pub fn resolved_site_max_upload_mbps(&self) -> Option<f64> {
         x0x::network::upload_cap::resolve_site_max_upload_mbps(self.site_max_upload_mbps)
+    }
+
+    /// Resolve `[network] site_min_peers` (`None` -> `1`, clamped to `1..=64`).
+    pub fn resolved_site_min_peers(&self) -> usize {
+        x0x::network::site_budget::resolve_site_min_peers(self.site_min_peers)
     }
 
     /// Resolve `[network] site_observed_ip`, defaulting to `Auto`.
@@ -703,6 +704,7 @@ impl Default for DaemonNetworkConfig {
         Self {
             max_upload_mbps: None,
             site_max_upload_mbps: None,
+            site_min_peers: None,
             site_observed_ip: None,
             relay_forward_mode: None,
             auto_migrate: true,
@@ -2898,6 +2900,37 @@ abort_on_stall = true
             assert!(
                 err.contains("site_max_upload_mbps"),
                 "error should name site_max_upload_mbps: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_site_min_peers_defaults_parses_and_validates() {
+        let default_cfg: DaemonConfig = toml::from_str("").expect("empty config parses");
+        assert_eq!(default_cfg.network.site_min_peers, None);
+        assert_eq!(default_cfg.network.resolved_site_min_peers(), 1);
+        assert!(default_cfg.network.validate().is_ok());
+
+        for count in [1usize, 2, 64] {
+            let (parsed, ignored) = super::super::config::parse_with_ignored_keys(&format!(
+                "[network]\nsite_min_peers = {count}\n"
+            ))
+            .expect("parses");
+            assert!(ignored.is_empty(), "expected no ignored keys: {ignored:?}");
+            assert_eq!(parsed.network.site_min_peers, Some(count));
+            assert_eq!(parsed.network.resolved_site_min_peers(), count);
+            assert!(parsed.network.validate().is_ok());
+        }
+
+        for bad in [
+            "[network]\nsite_min_peers = 0\n",
+            "[network]\nsite_min_peers = 65\n",
+        ] {
+            let cfg: DaemonConfig = toml::from_str(bad).expect("invalid value parses as usize");
+            let err = cfg.network.validate().unwrap_err();
+            assert!(
+                err.contains("site_min_peers"),
+                "error should name site_min_peers: {err}"
             );
         }
     }

@@ -331,6 +331,7 @@ mod tests {
                 .expect("downgrade body");
         let _ = update_contact(
             State(std::sync::Arc::clone(&state)),
+            None,
             Path(hex::encode(member.0)),
             Json(req),
         )
@@ -536,6 +537,7 @@ mod tests {
         .expect("update body");
         let response = update_contact(
             State(std::sync::Arc::clone(&state)),
+            None,
             Path(hex::encode(member.0)),
             Json(req),
         )

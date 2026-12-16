@@ -1136,8 +1136,8 @@ function makeEl(id=''){
   await ctx.checkNewMachines();
   assert.deepEqual(
     machineCalls,
-    ['/contacts/'+contacts[3].agent_id+'/machines','/contacts/'+contacts[4].agent_id+'/machines','/contacts/'+contacts[5].agent_id+'/machines'],
-    'checkNewMachines skips blocked contacts of any case'
+    ['/contacts/'+contacts[3].agent_id+'/machines','/contacts/'+contacts[4].agent_id+'/machines'],
+    'checkNewMachines polls only Known and Trusted contacts (skips Blocked and Unknown)'
   );
 
   const detailEl=makeEl('detail-content');
@@ -1244,6 +1244,177 @@ function makeEl(id=''){
     'subsequent pass runs again after completion and after rejected pass'
   );
   console.log('PASS gui_check_new_machines_guards_overlapping_passes');
+})();
+"#,
+    );
+}
+
+#[test]
+fn gui_check_new_machines_filters_bounds_and_avoids_redundant_writes() {
+    run_gui_node_behavior(
+        "checkNewMachines filtering, batching, and storage write check",
+        r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeEl(id=''){
+  return {
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],
+    classList:{add(){},remove(){},toggle(){},contains(){return false}},
+    appendChild(c){this.children.push(c);return c},remove(){},focus(){},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){},
+  };
+}
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const store=new Map();
+  const knownWrites=[];
+  const storage={
+    getItem:k=>store.has(k)?store.get(k):null,
+    setItem:(k,v)=>{
+      if(k==='x0x_v2_known_machines')knownWrites.push(JSON.parse(v));
+      store.set(k,String(v));
+    },
+    removeItem:k=>store.delete(k),
+  };
+  const ctx=vm.createContext({
+    console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  const S=vm.runInContext('S',ctx);
+  const BATCH=vm.runInContext('MACHINE_POLL_BATCH_SIZE',ctx);
+  assert(Number.isInteger(BATCH)&&BATCH>0&&BATCH<=25,'MACHINE_POLL_BATCH_SIZE is a small positive integer');
+
+  const mkId=i=>i.toString(16).padStart(64,'0');
+  const eligibleCount=BATCH*2+5;
+  const contacts=[];
+  const expectedEligible=[];
+  for(let i=0;i<eligibleCount;i++){
+    const id=mkId(i+1);
+    const trust=['Known','known','Trusted','TRUSTED'][i%4];
+    contacts.push({agent_id:id,label:'E'+i,trust_level:trust});
+    expectedEligible.push(id);
+  }
+  // Interleave Unknown, Blocked, missing-trust, and missing-agent_id contacts.
+  contacts.splice(2,0,{agent_id:mkId(9001),label:'U1',trust_level:'Unknown'});
+  contacts.splice(7,0,{agent_id:mkId(9002),label:'U2',trust_level:'unknown'});
+  contacts.splice(11,0,{agent_id:mkId(9003),label:'B1',trust_level:'Blocked'});
+  contacts.splice(15,0,{agent_id:mkId(9004),label:'B2',trust_level:'blocked'});
+  contacts.splice(20,0,{agent_id:mkId(9005),label:'MissingTrust'});
+  contacts.splice(22,0,{label:'NoAgentId',trust_level:'Trusted'});
+  S.set('contacts',contacts);
+
+  const calls=[];
+  const machineMap=new Map();
+  ctx.api=async path=>{
+    calls.push(path);
+    const id=path.split('/')[2];
+    return {machines:machineMap.get(id)||[]};
+  };
+
+  // Pass 1..3: bounded per-pass request count, skips Unknown/Blocked, rotates across all eligible contacts.
+  const seenIds=new Set();
+  for(let pass=0;pass<3;pass++){
+    calls.length=0;
+    await ctx.checkNewMachines();
+    assert.equal(calls.length,BATCH,'pass '+(pass+1)+' polls at most MACHINE_POLL_BATCH_SIZE contacts');
+    for(const path of calls){
+      const id=path.split('/')[2];
+      assert(expectedEligible.includes(id),'polled contact must be Known or Trusted: '+id);
+      seenIds.add(id);
+    }
+  }
+  assert.equal(seenIds.size,eligibleCount,'all eligible contacts are covered across rotating passes');
+  assert.equal(knownWrites.length,0,'no localStorage write when no machines were added');
+
+  // Shrink to 2 eligible contacts and test change-only persistence + new machine alert.
+  const a1=mkId(101),a2=mkId(102);
+  S.set('contacts',[
+    {agent_id:a1,label:'Alice',trust_level:'Known'},
+    {agent_id:a2,label:'Bob',trust_level:'Trusted'},
+    {agent_id:mkId(103),label:'UnknownPeer',trust_level:'Unknown'},
+    {agent_id:mkId(104),label:'BlockedPeer',trust_level:'Blocked'},
+  ]);
+  machineMap.set(a1,[{machine_id:'mach-1'}]);
+  machineMap.set(a2,[]);
+  calls.length=0;
+  await ctx.checkNewMachines();
+  assert.deepEqual(
+    [...calls].sort(),
+    ['/contacts/'+a1+'/machines','/contacts/'+a2+'/machines'].sort()
+  );
+  assert.equal(knownWrites.length,1,'writes localStorage once when a machine is first learned');
+  assert.deepEqual(knownWrites[0][a1],['mach-1']);
+  assert.equal(getEl('toasts').children.length,0,'first seen machine does not toast');
+
+  // Re-poll with unchanged machines: must not rewrite localStorage.
+  await ctx.checkNewMachines();
+  assert.equal(knownWrites.length,1,'unchanged pass does not rewrite localStorage');
+
+  // Add a second machine for Alice: triggers toast and writes localStorage once.
+  machineMap.set(a1,[{machine_id:'mach-1'},{machine_id:'mach-2'}]);
+  await ctx.checkNewMachines();
+  assert.equal(knownWrites.length,2,'new machine triggers localStorage write');
+  assert.deepEqual(knownWrites[1][a1],['mach-1','mach-2']);
+  assert.equal(getEl('toasts').children.length,1,'second machine triggers warning toast');
+
+  // Mid-batch error persists earlier contact progress and resumes at the failed contact.
+  const a5=mkId(105);
+  S.set('contacts',[
+    {agent_id:a1,label:'Alice',trust_level:'Known'},
+    {agent_id:a2,label:'Bob',trust_level:'Trusted'},
+    {agent_id:a5,label:'Carol',trust_level:'Trusted'},
+  ]);
+  // Reset cursor by polling zero-eligible once.
+  S.set('contacts',[]);
+  await ctx.checkNewMachines();
+  S.set('contacts',[
+    {agent_id:a1,label:'Alice',trust_level:'Known'},
+    {agent_id:a2,label:'Bob',trust_level:'Trusted'},
+    {agent_id:a5,label:'Carol',trust_level:'Trusted'},
+  ]);
+  machineMap.set(a1,[{machine_id:'mach-1'},{machine_id:'mach-2'},{machine_id:'mach-3'}]);
+  let failOn=a2;
+  ctx.api=async path=>{
+    calls.push(path);
+    const id=path.split('/')[2];
+    if(id===failOn)throw new Error('transient');
+    return {machines:machineMap.get(id)||[]};
+  };
+  calls.length=0;
+  await assert.rejects(()=>ctx.checkNewMachines(),/transient/);
+  assert.deepEqual(calls,['/contacts/'+a1+'/machines','/contacts/'+a2+'/machines']);
+  assert.equal(knownWrites.length,3,'earlier contact machine progress persisted even when later contact fails');
+  failOn=null;
+  calls.length=0;
+  await ctx.checkNewMachines();
+  assert.deepEqual(
+    calls,
+    ['/contacts/'+a2+'/machines','/contacts/'+a5+'/machines','/contacts/'+a1+'/machines'],
+    'next pass resumes from the failed contact instead of skipping it'
+  );
+
+  // Zero eligible contacts: zero API calls, zero storage writes.
+  S.set('contacts',[{agent_id:mkId(201),trust_level:'Unknown'},{agent_id:mkId(202),trust_level:'Blocked'}]);
+  calls.length=0;
+  await ctx.checkNewMachines();
+  assert.equal(calls.length,0,'no API calls when only Unknown/Blocked contacts exist');
+  assert.equal(knownWrites.length,3,'no storage write when zero eligible contacts exist');
+
+  console.log('PASS gui_check_new_machines_filters_bounds_and_avoids_redundant_writes');
 })();
 "#,
     );

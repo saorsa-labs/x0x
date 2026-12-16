@@ -654,6 +654,8 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:12700/status
 #     "cap_bytes_per_sec": 375000,
 #     "site_max_upload_mbps": 8.0,
 #     "site_peer_count": 1,
+#     "site_min_peers": 1,
+#     "site_effective_peers": 1,
 #     "site_cap_active": false,
 #     "forwarded_gossip_degraded": false,
 #     "sent_bytes": { "total": 0, "never_wait": 0, "brief_wait": 0, "forwarded_gossip": 0, "hold_back": 0 },
@@ -726,15 +728,28 @@ configured by `[network] max_upload_mbps` (default `3.0` Mbps on Leaf
 daemons, `null` / measure-only on Full daemons; `0.0` disables the cap on
 any mode, and positive values must be within `0.01..=100000.0` Mbps) and
 per-site sharing configured by `[network] site_max_upload_mbps` (default
-`8.0` Mbps on Leaf, `0.0` disables; live-updated every 30 s to
-`min(node_cap, max(site_max / N_site, 1.0))`, never lowering an explicit
-`max_upload_mbps` and leaving Full untouched; reported via additive
-`site_max_upload_mbps`, `site_peer_count`, and `site_cap_active`) and
-`[network] site_observed_ip` (`"auto"` | `"always"` | `"off"`, default
-`"auto"`, controlling post-grace secondary observed-IP corroboration:
-`"auto"` activates only when `!browsing || !advertising` after a 2-tick / 60 s
-startup grace, `"always"` ignores mDNS flags post-grace for silent multicast
-blackholes such as AP isolation or split VLANs, and `"off"` disables it).
+`8.0` Mbps on Leaf, `0.0` disables) and `[network] site_min_peers`
+(optional `1..=64`, default `1`, setting the minimum peer divisor
+`N_eff = max(site_peer_count, site_min_peers)`). On the default path
+(`site_max_upload_mbps` unset), the cap is live-updated every 30 s to
+`min(node_cap, max(site_max / N_eff, 1.0))`, never lowering an explicit
+`max_upload_mbps` and leaving default-path `shed_normal` egress budgets
+and `Full` untouched. When `[network] site_max_upload_mbps` is set
+explicitly to a positive value on a `Leaf`, it acts as an opt-in
+site-wide ceiling: the `1.0` Mbps floor is dropped (`min(node_cap,
+site_max / N_eff)`), overriding an explicit positive `max_upload_mbps`
+(`max_upload_mbps = 0.0`, `site_max_upload_mbps = 0.0`, and `Full` stay
+untouched), and any already-active `shed_normal` Leaf egress hard limit
+(and soft limit if above hard) is clamped to `<= cap_bytes_per_sec`
+without switching `observe_only` nodes to `shed_normal`. Status reports
+these via additive `site_max_upload_mbps`, `site_peer_count` (raw
+discovered census), `site_min_peers`, `site_effective_peers`, and
+`site_cap_active`, alongside `[network] site_observed_ip` (`"auto"` |
+`"always"` | `"off"`, default `"auto"`, controlling post-grace secondary
+observed-IP corroboration: `"auto"` activates only when
+`!browsing || !advertising` after a 2-tick / 60 s startup grace, `"always"`
+ignores mDNS flags post-grace for silent multicast blackholes such as AP
+isolation or split VLANs, and `"off"` disables it).
 Outbound frames are divided into four classes: `never_wait` (membership,
 revocation carriers, and group-control commits — never waits, still
 counted), `brief_wait` (own direct messages and own publishes — bounded
@@ -772,9 +787,9 @@ contains the same sentence as the startup error log. See
 | GET | `/agent` | `x0x agent` | Local agent identity, with the agent public key (`agent_public_key`) |
 | POST | `/announce` | `x0x announce` | Re-announce identity to the network |
 | GET | `/agent/user-id` | `x0x agent user-id` | Current user ID if configured |
-| GET | `/agent/card` | `x0x agent card [DISPLAY_NAME] [--include-groups] [--include-local-addresses]` | Generate a shareable, signed identity card (`--include-local-addresses` adds loopback/RFC1918 addresses for local testnet cards; off by default so shared cards don't leak unroutable addresses) |
-| GET | `/.well-known/agent-card.json` | — | A2A-compatible discovery card (ADR-0017) |
-| GET | `/onboard` | `x0x onboard [--inline-card] [--no-card] [--card-file <PATH>]` | Install-and-join recipe (#894): Markdown + structured steps that teach another agent to install x0x and DM this agent, with the signed card link (`?card=file\|inline\|lookup`, default `file`; `?card_file=` names the handed-over file in the recipe) |
+| GET | `/agent/card` | `x0x agent card [DISPLAY_NAME] [--include-groups] [--include-local-addresses] [--include-stores] [--no-addresses]` | Generate a shareable, signed identity card (`--include-local-addresses` adds loopback/RFC1918 addresses for local testnet cards; `--no-addresses` omits dial addresses; `--include-stores` includes plain-store topics; group-store topics are never included) |
+| GET | `/.well-known/agent-card.json` | — | A2A-compatible discovery card (ADR-0017; store topics omitted by default, group-store topics never included) |
+| GET | `/onboard` | `x0x onboard [--inline-card] [--no-card] [--card-file <PATH>]` | Install-and-join recipe (#894): Markdown + structured steps that teach another agent to install x0x and DM this agent, with the signed card link (`?card=file\|inline\|lookup`, default `file` written to `<data_dir>/x0x-invite-card.txt`; `?card_file=` names the handed-over file in the recipe) |
 | POST | `/agent/card/import` | `x0x agent import` | Import a card into contacts (verifies signature; never changes existing trust: floor at existing level, Blocked is sticky) |
 | POST | `/agent/sign` | `x0x agent sign` | Detached ML-DSA-65 signature over caller-supplied bytes |
 | POST | `/agent/verify` | `x0x agent verify` | Verify a detached ML-DSA-65 signature against a caller-supplied public key |
@@ -1072,7 +1087,13 @@ it receives a later announce without the identity.
 
 ### Agent card query params
 
-`GET /agent/card?display_name=Alice&include_groups=true`
+`GET /agent/card?display_name=Alice&include_groups=true&include_local_addresses=false&include_stores=false&no_addresses=false`
+
+- `display_name` — fallback display name when no profile is stored (deprecated; `PUT /profile` takes precedence).
+- `include_groups` — include invite links for active groups where this agent is admin (`false` by default).
+- `include_local_addresses` — include loopback/RFC1918 addresses for local testnets (`false` by default).
+- `include_stores` — include plain (non-group) KV store topics (`false` by default; group-store topics are **never** included).
+- `no_addresses` — omit all dial addresses (`false` by default).
 
 ### Agent card signing (ADR-0017)
 
@@ -1120,11 +1141,11 @@ unambiguous user intent and always apply the requested level.
 [Agent2Agent (A2A)](https://a2a-protocol.org)-compatible Agent Card
 (`application/json`) derived from the local agent's signed card. x0x-native data
 is carried under `x0x`-prefixed extension members (`x0xAgentId`,
-`x0xAgentPublicKey`, `x0xSignature`, `x0xCertificate`, …); KV stores and public
-groups become A2A `skills`; the `exec` skill is advertised only when remote-exec
-is enabled. This is the discovery half of A2A interop — see
-`docs/design/a2a-agent-card-adapter.md`. The A2A-over-x0x message binding
-(`docs/design/a2a-over-x0x-binding.md`) is a tracked follow-up.
+`x0xAgentPublicKey`, `x0xSignature`, `x0xCertificate`, …); store topics are
+omitted by default (group-store topics are never included); the `exec` skill is
+advertised only when remote-exec is enabled. This is the discovery half of A2A
+interop — see `docs/design/a2a-agent-card-adapter.md`. The A2A-over-x0x message
+binding (`docs/design/a2a-over-x0x-binding.md`) is a tracked follow-up.
 
 ### Sign request body
 
@@ -1328,6 +1349,30 @@ A token minted with no `scopes` lists `"scopes": []`.
 - The delegation capability must not outlive
   `min(cert expiry, token expiry)` — a longer `not_after` answers
   `400` with the bound named.
+
+#### Scoped rider inbox, SSE, and direct messages (`/rider/*`)
+
+| Method | Endpoint | Scope | Purpose |
+|---|---|---|---|
+| GET | `/rider/inbox` | `inbox:read` (plus `dm:read` for rider DM rows) | Read durable per-rider inbox rows within granted groups and rider DMs |
+| POST | `/rider/inbox/ack` | `inbox:read` (plus `dm:read` for rider DM rows) | Monotonically advance `cursor` (`up_to_id`) or ack specific `msg_ids` |
+| GET | `/rider/events` | `inbox:read` (plus `dm:read` for rider DM rows) | Scoped SSE stream of inbox rows (`high_water` advances past `Unverified` rows; holds back on `Busy` or a `revocation_resync_required()` hold) |
+| GET | `/rider/directory` | `inbox:read` | List local and same-owner harnesses |
+| POST | `/rider/status` | `inbox:read` | Self-report rider state (`idle \| busy \| error`) |
+| POST | `/rider/refresh` | `inbox:read` | Rotate bearer token with fresh `x0x.rider-delegation.v2` PoP |
+| POST | `/rider/veto` | `inbox:read` | File an advisory anomaly veto pausing auto-refresh for a rider family |
+| POST | `/rider/dm/send` | `dm:send` | Send an attributed rider DM carrying verified `RiderProvenance` |
+
+All `/rider/*` routes require a rider bearer token in the `Authorization` header (never `?token=`) and refuse owner/session tokens with `403`.
+
+- **`GET /rider/inbox` and `POST /rider/inbox/ack`:** Rider DMs require `dm:read` in addition to `inbox:read` and are visible only when the sending rider's certificate `UserId` matches the sending daemon's verified owner and the row passes revocation/delivery-gate checks. `POST /rider/inbox/ack` clamps `up_to_id` (`latest_visible_id_for_rider`) using the same owner, revocation, and delivery-gate filters and stops before any `Busy` or resync-held row so `up_to_id: u64::MAX` cannot probe hidden row ids.
+- **`GET /rider/events`:** Advances `high_water` past `Unverified` rows (rows whose sending daemon lacks a verified owner certificate yet), while holding back on `Busy` evidence or an active `revocation_resync_required()` hold. If a daemon's missing certificate arrives later, the row appears on `GET /rider/inbox` (cursor-based, unless acked past) and on newly opened `/rider/events` streams, not on an already-open live stream; rows withheld during `Busy` evidence or a resync hold are delivered on the open live stream once the hold clears.
+- **`POST /rider/dm/send`:** Verifies `dm:send` scope and the rider's delegation capability, then enforces the owner's DM allow policy (`require_owner_allows_dm`) and binds delivery to the admitted target machine when one is named (`send_direct_bound_to_machine`). Typed refusal responses:
+  - `403` `"reason": "delegation_dm_denied"` — rider delegation does not authorize `dm:send` (or is expired/invalid)
+  - `403` `"reason": "target_blocked"` — target daemon is `Blocked` or revoked (agent, contact, machine, or agent-machine binding)
+  - `403` `"reason": "target_machine_mismatch"` — target daemon is pinned to a machine that no authority store names for it
+  - `403` `"reason": "target_not_allowed"` — target daemon is not this daemon, a `Trusted` contact, a same-owner agent, or a current `Dm` ShareGrant holder
+  - `503` `"reason": "trust_evidence_busy"` — owner trust evidence is contended or revocation state requires resync (`revocation_resync_required`); retry the send
 
 #### Local harness wake supervisor (`/owner/harnesses`)
 
@@ -1893,7 +1938,7 @@ or an illegal placement; `501` ceremony disabled.
   decimal places).
 
 Optional transport tuning under `[network]` in the daemon TOML (`max_upload_mbps`,
-`site_max_upload_mbps`, `site_observed_ip`, `relay_forward_mode`, `auto_migrate`,
+`site_max_upload_mbps`, `site_min_peers`, `site_observed_ip`, `relay_forward_mode`, `auto_migrate`,
 `standby_relay_failover`, `nat64_synthesis`, `keep_alive_policy`,
 `auto_promote_public`, and `force_advertise_public`) is documented in
 [docs/nat-traversal-strategy.md](nat-traversal-strategy.md) and
@@ -1984,6 +2029,23 @@ Query params:
 | POST | `/contacts/:agent_id/revoke` | `x0x contacts revoke ...` | Revoke a contact |
 | GET | `/contacts/:agent_id/revocations` | `x0x contacts revocations <agent_id>` | List revocations |
 
+#### Release queued DMs on trust
+
+When a sender is set to `Trusted` through `POST /contacts/trust`,
+`POST /contacts`, `PATCH /contacts/:agent_id`, or `POST /agent/card/import`,
+and the caller holds the **durable owner token**, that sender's queued direct
+messages are released through the same path as
+`POST /direct/requests/:id/accept`: revocation check, durable history commit,
+and delivery to `/direct/events`, `/ws/direct` and webhooks. A session token
+still changes the trust level but does not release the queue. Nothing is
+released when the stored trust stays `Blocked`, for example for a revoked key,
+or for a card import whose trust change is ignored.
+
+When at least one queued message is released, the success response
+(`200`, or `201` for `POST /contacts`) carries an additive optional integer
+field `released_queued_dms` with the number released. The field is omitted
+when nothing is released.
+
 ### Who is a contact
 
 An identity announcement does not make an agent a contact. An agent that this
@@ -2063,7 +2125,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 |---|---|---|---|
 | POST | `/agents/connect` | `x0x direct connect <agent_id>` | Establish a direct connection |
 | POST | `/machines/connect` | `x0x machines connect <machine_id>` | Establish a machine-id transport connection |
-| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>]` | Send a direct base64 payload. Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). With the opt-in `queue_on_ack_timeout_ms` a published send whose ACK timed out is queued (202) instead of 504; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-opt-in) |
+| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). With the opt-in `queue_on_ack_timeout_ms` a published send whose ACK timed out is queued (202) instead of 504; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-opt-in) |
 | GET | `/direct/connections` | `x0x direct connections` | List active direct connections |
 | DELETE | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct cancel <logical_id> <agent_id>` | Cancel a [queued send](#queued-durable-send-1109) that is still held. 200 with `status: "cancelled"`; 404 `not_queued` when none is held; 503 `outbox_not_durable` when the cancel cannot be recorded (the send stays held); 409 `send_in_flight` while an attempt is in flight (it cannot be recalled; retry after it ends) |
 | GET | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct receipt <logical_id> <agent_id>` | Outcome of a durable send made under `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or `unknown`, and for a queued send also `queued`, `expired` or `failed` (#1109). See [Durable send receipts](#durable-send-receipts-1109) |
@@ -2157,6 +2219,8 @@ yields two different requests. The token itself never goes on the wire.
 
 Reusing a `logical_id` for *different* payload bytes is a **409
 `idempotency_conflict`** — see below.
+
+Optional field `target_sub_agent_id` (64-hex string): address an owner direct message to a specific rider sub-agent hosted on the recipient daemon (or on this daemon via loopback). Owner tokens only (`403` for rider tokens). When set, the daemon wraps the payload in the `application/x0x-owner-rider-dm+json` v1 envelope (prefix `x0x-owner-rider-dm-v1\0` + JSON `{v: 1, target_sub_agent_id, body_b64, owner_provenance: {cert_b64, owner_user_id, daemon_agent_id}}`) before outbox queuing or send so durable ACKs, `logical_id`, and `deliver_until_ms` apply unchanged. Plain sends without `target_sub_agent_id` whose payload starts with `x0x-owner-rider-dm-v1\0` or declares `"content_type": "application/x0x-owner-rider-dm+json"` are rejected with `403`. Remote sends require positive capability evidence of `owner_rider_dm_v1` (bit 28 on `CapabilityRegistry`), answering `409 recipient_upgrade_required` or `409 recipient_capability_unavailable` without silent storage or fallback; loopback sends bypass the capability gate and wake `/rider/events`. On the receiving daemon, `GET /rider/inbox` and `GET /rider/events` expose verified same-owner messages (with `dm:read` scope, non-expired certificate, and unrevoked sender/rider) with `content_type: "application/x0x-owner-rider-dm+json"`, inner `body_b64`, `rider_provenance: null`, `owner_provenance: {owner_user_id, daemon_agent_id, verified_at_ingest: true}`, `addressed_to_me: true`, `is_self: false`, and `same_owner: true`.
 
 > **Removed (ADR 0030 §4): `require_gossip_ack`.** Setting this field in any
 > form — `true`, `false`, or a non-boolean — is now **400
@@ -2266,7 +2330,7 @@ Notable codes:
 | 400 | `logical_id_requires_durable_ack` | `logical_id` was sent with `require_durable_app_ack: false`. Only the durable path honours the id; drop one or the other. |
 | 403 | `recipient_pairing_denied` | The local ADR-0043 B/P gate denied the `(agent, machine)` pairing that the send resolved: a tombstone retired the binding (B), or a current placement record pins the agent to another machine (P). Nothing was sent. A retry fails the same way until the binding or placement changes. Rust callers get `DmError::RecipientPairingDenied { denial }`. Before this code, this denial answered 500 `envelope_construction` (gossip path) or 500 `publish_failed` (pinned path). A denial on the raw-QUIC path still answers `publish_failed`. |
 | 403 | `recipient_machine_revoked` | The machine the send resolved for the recipient is revoked (ADR 0110 §3, D70). That device is denied and nothing was sent; the recipient agent keeps its group seats until the agent itself is revoked. A retry fails the same way until the recipient announces from another machine. Rust callers get `DmError::RecipientMachineRevoked { machine }`. A revoked binding answers `recipient_pairing_denied`. |
-| 403 | `recipient_rejected` | The recipient's inbound trust policy rejected the DM. The JSON body includes an additive `reason` string from the recipient's `RejectedByPolicy` ACK: `queued_pending_approval` when the sender carries a verified owner certificate and the DM was held in the recipient's local requests queue (`dm_requests.db`) pending owner approval via `/direct/requests/:id/accept`; `reject_unverified_sender` when the sender is not trusted/same-owner/granted and has no verified owner certificate (or exceeded the 64 KiB request-queue payload cap); or the recipient's contact-policy denial string (`reject_blocked`, `reject_machine_mismatch`). |
+| 403 | `recipient_rejected` | The recipient's inbound trust policy rejected the DM. The JSON body includes an additive `reason` string from the recipient's `RejectedByPolicy` ACK: `queued_pending_approval` when the sender carries a verified owner certificate and the DM was held in the recipient's local requests queue (`dm_requests.db`) pending owner approval via `/direct/requests/:id/accept`; `reject_unverified_sender` when the sender is not trusted/same-owner/granted and has no verified owner certificate (or exceeded the 64 KiB request-queue payload cap); or the recipient's contact-policy denial string (`reject_blocked`, `reject_machine_mismatch`). The gate runs on the recipient, so a trust level that the sender sets in its own contacts does not change the result. For `reject_unverified_sender`, the recipient marks the sender `trusted` (`x0x trust set <sender> trusted`) or its owner issues the sender a `dm` share grant. A contact at `known`, the default of `x0x contacts add` and `x0x agent import`, is not enough. For `queued_pending_approval`, the recipient holds the message; a second send queues a second copy. |
 | 404 | `recipient_key_unavailable` | The recipient has published no KEM key, or is entirely unknown to this daemon — **no capability advert and no contact card at all**. A durable send to a stranger answers this, not the 409 below. |
 | 409 | `recipient_key_invalid` | Our view of the recipient's key material has not converged. Transient — retry. |
 | 409 | `recipient_ack_semantics_unavailable` | The send required ADR 0030 durable application-ACK semantics and the recipient advertises no current v2 capability. A peer you hold **any** contact card for lands here rather than on the 404 — including one whose advert has not converged yet, since that peer is known and may simply need upgrading. Returned after one forced targeted capability refresh, so it is fast and deterministic rather than a timeout. The caller retries, surfaces "peer needs upgrade", or resends with `require_durable_app_ack: false` — the daemon never downgrades silently. |
@@ -4184,7 +4248,9 @@ signed group message. `mentions` is an array of AgentId hex (empty when there
 are none). `rider_provenance` is `null`, or
 `{"sub_agent_id", "rider_token_id", "scope", "verified_at_ingest": true}` when
 a rider sent the message. Rows that ingested under fork quarantine also carry
-`fork_quarantined_at_ingest: true`.
+`fork_quarantined_at_ingest: true`. Owner-to-rider DM rows carry
+`content_type: "application/x0x-owner-rider-dm+json"` and an additive
+`target_sub_agent_id` field.
 
 Outbound DM rows this daemon sent (`direction: "Outbound"`,
 `provenance: "LocalSend"`) also carry `delivery_state` (#2454), in the rows
@@ -5288,6 +5354,7 @@ x0x direct send <agent_id> hello --logical-id order-42   # retry-safe identity
 x0x direct send <agent_id> hello --no-durable-ack        # reach a 0.37.x peer
 x0x direct send <agent_id> hello --prefer-raw-quic-if-connected false  # gossip-first (pre-v0.37 behavior)
 x0x direct send <agent_id> hello --prefer-raw-quic-if-connected true --raw-quic-receive-ack-ms 4000 --stop-fallback-on-raw-error
+x0x direct send --to-rider <sub_agent_id> <daemon_agent_id> hello   # owner-to-rider DM (daemon_agent_id required)
 x0x direct events --backfill 20        # request up to 20 stored DM rows, then live (ADR-0023 §7)
 x0x ws direct --backfill 20            # same best-effort request via the WebSocket stream URL
 x0x groups create

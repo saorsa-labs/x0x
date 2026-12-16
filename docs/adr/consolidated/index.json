@@ -33,7 +33,7 @@
       "revision": 1,
       "path": "A04-r01-agent-attachment-and-inbound-events.md",
       "title": "Agent Attachment and Inbound Events",
-      "sha256": "93076f1f03f5e4822b62074c673693a6911772d3c57347166c28103fabaf7e68"
+      "sha256": "1ab7016c1b5950ae9ad57592da096f94ca02b4189e8f146018c83d494550517f"
     },
     {
       "id": "A05",
@@ -47,7 +47,7 @@
       "revision": 1,
       "path": "A06-r01-gossip-relay-roles-and-resource-limits.md",
       "title": "Gossip Relay Roles and Resource Limits",
-      "sha256": "a24af9814fa951712f961332edb584085dbc36a8ecb08c2a6e252a2995c9e97b"
+      "sha256": "38e053689a8f25abf21dc1173f2963b78599e0714f19be5408fc0af0581b6991"
     },
     {
       "id": "A07",

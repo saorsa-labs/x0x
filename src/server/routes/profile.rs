@@ -439,6 +439,7 @@ mod tests {
                 display_name: Some("query-param-name".to_string()),
                 include_groups: None,
                 include_local_addresses: false,
+                ..Default::default()
             }),
         )
         .await

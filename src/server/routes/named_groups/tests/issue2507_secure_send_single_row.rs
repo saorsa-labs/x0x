@@ -7,33 +7,44 @@ struct Rider {
     actor: crate::server::rider_auth::ActorContext,
 }
 
+async fn daemon_with_owner(
+    agent_key: x0x::identity::AgentKeypair,
+    history_enabled: bool,
+    owner: Option<&x0x::identity::UserKeypair>,
+) -> Result<(Arc<AppState>, tempfile::TempDir)> {
+    let dir = tempfile::tempdir()?;
+    let data_dir = dir.path();
+    let mut builder = Agent::builder()
+        .with_identity_dir(data_dir)
+        .with_machine_key(data_dir.join("machine.key"))
+        .with_agent_key(agent_key)
+        .with_agent_cert_path(data_dir.join("agent.cert"))
+        .with_user_key_path(data_dir.join("user.key"))
+        .with_peer_cache_disabled()
+        .with_peer_cache_dir(data_dir.join("peers"))
+        .with_contact_store_path(data_dir.join("contacts.json"))
+        .with_network_config(isolated_loopback_config("issue-2507"))
+        .with_history(x0x::history::HistoryConfig {
+            enabled: history_enabled,
+            db_path: history_enabled.then(|| data_dir.join("history.db")),
+            ..x0x::history::HistoryConfig::default()
+        });
+    if let Some(u) = owner {
+        let (pub_bytes, sec_bytes) = u.to_bytes();
+        builder = builder.with_user_key(x0x::identity::UserKeypair::from_bytes(
+            &pub_bytes, &sec_bytes,
+        )?);
+    }
+    let agent = Arc::new(builder.build().await?);
+    let state = secure_endpoint_test_state_at(data_dir, agent).await?;
+    Ok((state, dir))
+}
+
 async fn daemon_with(
     agent_key: x0x::identity::AgentKeypair,
     history_enabled: bool,
 ) -> Result<(Arc<AppState>, tempfile::TempDir)> {
-    let dir = tempfile::tempdir()?;
-    let data_dir = dir.path();
-    let agent = Arc::new(
-        Agent::builder()
-            .with_identity_dir(data_dir)
-            .with_machine_key(data_dir.join("machine.key"))
-            .with_agent_key(agent_key)
-            .with_agent_cert_path(data_dir.join("agent.cert"))
-            .with_user_key_path(data_dir.join("user.key"))
-            .with_peer_cache_disabled()
-            .with_peer_cache_dir(data_dir.join("peers"))
-            .with_contact_store_path(data_dir.join("contacts.json"))
-            .with_network_config(isolated_loopback_config("issue-2507"))
-            .with_history(x0x::history::HistoryConfig {
-                enabled: history_enabled,
-                db_path: history_enabled.then(|| data_dir.join("history.db")),
-                ..x0x::history::HistoryConfig::default()
-            })
-            .build()
-            .await?,
-    );
-    let state = secure_endpoint_test_state_at(data_dir, agent).await?;
-    Ok((state, dir))
+    daemon_with_owner(agent_key, history_enabled, None).await
 }
 
 async fn daemon() -> Result<(Arc<AppState>, tempfile::TempDir)> {
@@ -339,11 +350,12 @@ async fn rider_send_is_one_inbox_row_on_the_sending_daemon_treekem() -> Result<(
 
 #[tokio::test]
 async fn same_agent_keypair_on_another_machine_is_ingested_and_delivered() -> Result<()> {
+    let owner = x0x::identity::UserKeypair::generate()?;
     let kp_a = x0x::identity::AgentKeypair::generate()?;
     let kp_bytes = x0x::storage::serialize_agent_keypair(&kp_a)?;
     let kp_b = x0x::storage::deserialize_agent_keypair(&kp_bytes)?;
-    let (state_a, _dir_a) = daemon_with(kp_a, true).await?;
-    let (state_b, _dir_b) = daemon_with(kp_b, true).await?;
+    let (state_a, _dir_a) = daemon_with_owner(kp_a, true, Some(&owner)).await?;
+    let (state_b, _dir_b) = daemon_with_owner(kp_b, true, Some(&owner)).await?;
     assert_eq!(state_a.agent.agent_id(), state_b.agent.agent_id());
     assert_ne!(state_a.agent.machine_id(), state_b.agent.machine_id());
 
@@ -354,7 +366,6 @@ async fn same_agent_keypair_on_another_machine_is_ingested_and_delivered() -> Re
     install_secure_endpoint_group(&state_b, &group_id, stable, x0x::mls::SecureGroupPlane::Gss)
         .await;
 
-    let owner = x0x::identity::UserKeypair::generate()?;
     let groups = vec![stable.to_string()];
     let sender_b = enrol_rider(&state_b, &owner, &groups).await?;
     add_group_member(&state_a, stable, &sender_b.sub_hex).await;

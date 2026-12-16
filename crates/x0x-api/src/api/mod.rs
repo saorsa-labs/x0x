@@ -380,7 +380,13 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "agent card",
         description: "Generate shareable identity card",
         category: "identity",
-        request: RequestSpec::Fields(&[RequestField::query_as("display_name", false, "DISPLAY_NAME"), RequestField::query("include_groups", false), RequestField::query("include_local_addresses", false)]),
+        request: RequestSpec::Fields(&[
+            RequestField::query_as("display_name", false, "DISPLAY_NAME"),
+            RequestField::query("include_groups", false),
+            RequestField::query("include_local_addresses", false),
+            RequestField::query("include_stores", false),
+            RequestField::query("no_addresses", false),
+        ]),
     },
     EndpointDef {
         method: Method::Get,
@@ -1275,7 +1281,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "direct send",
         description: "Send direct message",
         category: "direct",
-        request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("payload", true, "MESSAGE"), RequestField::body_bool_default_true("prefer_raw_quic_if_connected"), RequestField::body("raw_quic_receive_ack_ms", false), RequestField::body("stop_fallback_on_raw_error", false), RequestField::body("require_gossip", false), RequestField::body_ignored("require_gossip_ack"), RequestField::body_as("require_ack_ms", false, "--require-ack-ms"), RequestField::body_as("require_durable_app_ack", false, "--no-durable-ack"), RequestField::body("logical_id", false), RequestField::body("deliver_until_ms", false), RequestField::body("ack_timeout_ms", false), RequestField::body_as("queue_on_ack_timeout_ms", false, "--queue-on-timeout")]),
+        request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("payload", true, "MESSAGE"), RequestField::body_bool_default_true("prefer_raw_quic_if_connected"), RequestField::body("raw_quic_receive_ack_ms", false), RequestField::body("stop_fallback_on_raw_error", false), RequestField::body("require_gossip", false), RequestField::body_ignored("require_gossip_ack"), RequestField::body_as("require_ack_ms", false, "--require-ack-ms"), RequestField::body_as("require_durable_app_ack", false, "--no-durable-ack"), RequestField::body("logical_id", false), RequestField::body("deliver_until_ms", false), RequestField::body("ack_timeout_ms", false), RequestField::body_as("queue_on_ack_timeout_ms", false, "--queue-on-timeout"), RequestField::body_as("target_sub_agent_id", false, "--to-rider")]),
     },
     EndpointDef {
         method: Method::Get,

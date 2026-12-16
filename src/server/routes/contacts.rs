@@ -62,6 +62,23 @@ pub(in crate::server) async fn drop_queued_sends_if_blocked(
     }
 }
 
+pub(super) async fn maybe_release_queued_dms(
+    state: &Arc<AppState>,
+    actor: Option<&axum::extract::Extension<crate::server::rider_auth::ActorContext>>,
+    agent_id: x0x::identity::AgentId,
+    requested_trusted: bool,
+) -> usize {
+    if !requested_trusted || !actor.is_some_and(|axum::extract::Extension(a)| a.is_durable_owner())
+    {
+        return 0;
+    }
+    // Re-check stored trust: revoked keys are forced to Blocked by ContactStore.
+    if state.contacts.read().await.trust_level(&agent_id) != TrustLevel::Trusted {
+        return 0;
+    }
+    super::direct::release_queued_dms_for_trusted_sender(state, agent_id).await
+}
+
 /// Give the contact `agent_id` the machine record that its next identity
 /// announcement would give it.
 ///
@@ -381,6 +398,7 @@ pub(in crate::server) async fn list_contacts(
 /// POST /contacts — add a new contact.
 pub(in crate::server) async fn add_contact(
     State(state): State<Arc<AppState>>,
+    actor: Option<axum::extract::Extension<crate::server::rider_auth::ActorContext>>,
     Json(req): Json<AddContactRequest>,
 ) -> impl IntoResponse {
     let agent_id = match parse_agent_id_hex(&req.agent_id) {
@@ -422,16 +440,26 @@ pub(in crate::server) async fn add_contact(
     state.contacts.write().await.add(contact);
     seed_contact_machine(&state, agent_id).await;
     sync_contact_relationship(&state, agent_id).await;
-
-    (
-        StatusCode::CREATED,
-        Json(serde_json::json!({ "ok": true, "agent_id": hex::encode(agent_id.0) })),
+    let released = maybe_release_queued_dms(
+        &state,
+        actor.as_ref(),
+        agent_id,
+        trust_level == TrustLevel::Trusted,
     )
+    .await;
+
+    let mut body = serde_json::json!({ "ok": true, "agent_id": hex::encode(agent_id.0) });
+    if released > 0 {
+        body["released_queued_dms"] = serde_json::json!(released);
+    }
+
+    (StatusCode::CREATED, Json(body))
 }
 
 /// PATCH /contacts/:agent_id — update trust level and/or identity type for a contact.
 pub(in crate::server) async fn update_contact(
     State(state): State<Arc<AppState>>,
+    actor: Option<axum::extract::Extension<crate::server::rider_auth::ActorContext>>,
     Path(agent_id_hex): Path<String>,
     Json(req): Json<UpdateContactRequest>,
 ) -> impl IntoResponse {
@@ -484,8 +512,20 @@ pub(in crate::server) async fn update_contact(
     drop(store);
     seed_contact_machine(&state, agent_id).await;
     sync_contact_relationship(&state, agent_id).await;
+    let released = maybe_release_queued_dms(
+        &state,
+        actor.as_ref(),
+        agent_id,
+        trust_level == Some(TrustLevel::Trusted),
+    )
+    .await;
 
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+    let mut body = serde_json::json!({ "ok": true });
+    if released > 0 {
+        body["released_queued_dms"] = serde_json::json!(released);
+    }
+
+    (StatusCode::OK, Json(body))
 }
 
 /// DELETE /contacts/:agent_id — remove a contact.
@@ -515,6 +555,7 @@ pub(in crate::server) async fn delete_contact(
 /// POST /contacts/trust — quick trust shorthand.
 pub(in crate::server) async fn quick_trust(
     State(state): State<Arc<AppState>>,
+    actor: Option<axum::extract::Extension<crate::server::rider_auth::ActorContext>>,
     Json(req): Json<QuickTrustRequest>,
 ) -> impl IntoResponse {
     let agent_id = match parse_agent_id_hex(&req.agent_id) {
@@ -544,8 +585,20 @@ pub(in crate::server) async fn quick_trust(
         .set_trust(&agent_id, trust_level);
     seed_contact_machine(&state, agent_id).await;
     sync_contact_relationship(&state, agent_id).await;
+    let released = maybe_release_queued_dms(
+        &state,
+        actor.as_ref(),
+        agent_id,
+        trust_level == TrustLevel::Trusted,
+    )
+    .await;
 
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+    let mut body = serde_json::json!({ "ok": true });
+    if released > 0 {
+        body["released_queued_dms"] = serde_json::json!(released);
+    }
+
+    (StatusCode::OK, Json(body))
 }
 
 /// POST /contacts/:agent_id/revoke — permanently revoke an agent's key.

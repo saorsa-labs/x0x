@@ -227,6 +227,25 @@ impl ShareGrantV2 {
     /// # Errors
     /// [`ShareGrantError::Malformed`].
     pub fn from_dm_payload(payload: &[u8]) -> Result<Self, ShareGrantError> {
+        Self::from_dm_payload_inner(payload, true)
+    }
+
+    /// Decode a typed v2 DM payload without logging or incrementing
+    /// `wire_compat` unknown-variant counters.
+    ///
+    /// Use in local/speculative classifiers where user text starting with
+    /// `x0x-sharegrant-v2\0` may be probed alongside real v2 grant frames.
+    ///
+    /// # Errors
+    /// [`ShareGrantError::Malformed`].
+    pub fn from_dm_payload_quiet(payload: &[u8]) -> Result<Self, ShareGrantError> {
+        Self::from_dm_payload_inner(payload, false)
+    }
+
+    fn from_dm_payload_inner(
+        payload: &[u8],
+        report_unknown: bool,
+    ) -> Result<Self, ShareGrantError> {
         let body = payload
             .strip_prefix(SHARE_GRANT_V2_DM_PREFIX)
             .ok_or_else(|| ShareGrantError::Malformed("missing v2 prefix".into()))?;
@@ -234,10 +253,14 @@ impl ShareGrantV2 {
             return Err(ShareGrantError::Malformed("oversized".into()));
         }
         let envelope: Self = strict_decode(body, MAX_SHARE_GRANT_V2_BYTES as u64).map_err(|e| {
-            ShareGrantError::Malformed(format!(
-                "decode: {}",
-                crate::wire_compat::classify_bincode("ShareGrantV2", &e)
-            ))
+            if report_unknown {
+                ShareGrantError::Malformed(format!(
+                    "decode: {}",
+                    crate::wire_compat::classify_bincode("ShareGrantV2", &e)
+                ))
+            } else {
+                ShareGrantError::Malformed(format!("decode: {e}"))
+            }
         })?;
         let canonical = bincode::serialize(&envelope)
             .map_err(|e| ShareGrantError::Malformed(format!("re-encode: {e}")))?;
