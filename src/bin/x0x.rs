@@ -5504,8 +5504,8 @@ mod tests {
         Ok(())
     }
 
-    // #2378: `--queue-on-timeout` is off unless given, parses a duration to
-    // ms, and refuses a queued or non-durable send.
+    // `x0x direct send` queues for 24 h by default; `--queue-on-timeout` overrides
+    // the duration, and `--no-queue` opts out (conflicting with override/deadline).
     #[test]
     fn direct_send_queue_on_timeout_is_opt_in_and_parses_a_duration() -> anyhow::Result<()> {
         let agent = "aa".repeat(32);
@@ -5516,24 +5516,36 @@ mod tests {
         };
         let queue_of = |cli: Cli| match cli.command {
             Commands::Direct {
-                sub: DirectSub::Send {
-                    queue_on_timeout, ..
-                },
-            } => Ok(queue_on_timeout),
+                sub:
+                    DirectSub::Send {
+                        queue_on_timeout,
+                        no_queue,
+                        ..
+                    },
+            } => Ok((queue_on_timeout, no_queue)),
             _ => anyhow::bail!("expected direct send"),
         };
-        assert_eq!(queue_of(parse(&[])?)?, None);
+        assert_eq!(queue_of(parse(&[])?)?, (None, false));
+        assert_eq!(queue_of(parse(&["--no-queue"])?)?, (None, true));
         assert_eq!(
             queue_of(parse(&["--queue-on-timeout", "15m"])?)?,
-            Some(900_000)
+            (Some(900_000), false)
         );
         assert_eq!(
             queue_of(parse(&["--queue-on-timeout", "30"])?)?,
-            Some(30_000)
+            (Some(30_000), false)
         );
         assert!(parse(&["--queue-on-timeout", "0"]).is_err());
         for conflicting in [
             &["--no-durable-ack", "--queue-on-timeout", "15m"][..],
+            &["--no-queue", "--queue-on-timeout", "15m"][..],
+            &[
+                "--no-queue",
+                "--logical-id",
+                "order-1",
+                "--deliver-until-ms",
+                "1800000000000",
+            ][..],
             &[
                 "--logical-id",
                 "order-1",

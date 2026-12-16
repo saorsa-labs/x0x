@@ -65,12 +65,11 @@ async fn queued_send_to_cold_recipient_is_held_then_delivered_once() {
     assert!(status.is_success(), "add contact: {status} {body}");
     bob.kill();
 
-    let (status, body) = post(
-        &alice,
-        "/direct/send",
-        &send_body(&bob_id, b"sync-cold", None),
-    )
-    .await;
+    // Opt out of the 24 h default queue so this cold-recipient test asserts
+    // the synchronous 409 contract before exercising explicit `deliver_until_ms`.
+    let mut cold_sync_body = send_body(&bob_id, b"sync-cold", None);
+    cold_sync_body["queue_on_ack_timeout_ms"] = json!(0);
+    let (status, body) = post(&alice, "/direct/send", &cold_sync_body).await;
     assert_eq!(status, StatusCode::CONFLICT, "cold sync send: {body}");
     assert_eq!(
         body["error"], "recipient_ack_semantics_unavailable",
@@ -158,7 +157,10 @@ async fn sync_send_to_stopped_peer_settles_delivered_late() {
     signal(bob.pid(), "STOP");
     let stopped_at = Instant::now();
     let sync_logical_id = format!("qdm-sync-{}", rand::random::<u32>());
-    let sync_body = send_body(&bob_id, b"sync-to-stopped-bob", Some(&sync_logical_id));
+    // Opt out of the 24 h default queue so the synchronous 504 + `delivered_late`
+    // ledger path is exercised directly.
+    let mut sync_body = send_body(&bob_id, b"sync-to-stopped-bob", Some(&sync_logical_id));
+    sync_body["queue_on_ack_timeout_ms"] = json!(0);
     let (status, body) = post(&alice, "/direct/send", &sync_body).await;
     assert_eq!(
         status,
@@ -369,6 +371,111 @@ async fn queue_on_ack_timeout_delivers_once_after_five_minute_outage() {
     bob.restart().await;
     let settled = poll_until(
         "the held send settles after bob returns",
+        Duration::from_secs(120),
+        || settled_receipt(&alice, &logical_id, &bob_id),
+    )
+    .await;
+    assert_settled_delivered(&settled, &payload);
+    wait_until_left_outbox(&alice, &request_id).await;
+    assert_eq!(
+        inbound_copies(&bob, &alice_id, &payload).await,
+        1,
+        "bob must store exactly one copy after returning"
+    );
+}
+
+/// Default `POST /direct/send` (no queue field, no `logical_id`) survives an
+/// outage longer than the 24 s ack window and delivers once after Bob returns.
+#[tokio::test]
+#[ignore = "default-queue outage test; run explicitly with --run-ignored ignored-only"]
+async fn default_send_queues_and_delivers_once_after_outage() {
+    let outage_secs: u64 = std::env::var("X0X_TEST_OUTAGE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let outage = Duration::from_secs(outage_secs);
+
+    let alice = DaemonFixture::start("qdm-def-alice").await;
+    let mut bob = DaemonFixture::start_with_config(
+        "qdm-def-bob",
+        &format!("bootstrap_peers = [\"{}\"]\n", quic_addr(&alice).await),
+    )
+    .await;
+    import_card(&alice, &bob).await;
+    import_card(&bob, &alice).await;
+    let bob_id = agent_id(&bob).await;
+    let alice_id = agent_id(&alice).await;
+
+    poll_until(
+        "a warm-up durable send is delivered",
+        Duration::from_secs(60),
+        || async {
+            let (status, body) = post(
+                &alice,
+                "/direct/send",
+                &send_body(&bob_id, b"warm-up", None),
+            )
+            .await;
+            if status == StatusCode::OK {
+                Ok(())
+            } else {
+                Err(format!("{status} {body}"))
+            }
+        },
+    )
+    .await;
+    wait_until_link_quiet(&alice, &bob).await;
+
+    bob.kill();
+    let down_at = Instant::now();
+
+    let payload = format!("qdm-def-{}", rand::random::<u64>()).into_bytes();
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let body = send_body(&bob_id, &payload, None);
+    let (status, resp) = post(&alice, "/direct/send", &body).await;
+    let after = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert_eq!(status, StatusCode::ACCEPTED, "default queue: {resp}");
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["outcome"], "queued", "{resp}");
+    let logical_id = resp["logical_id"]
+        .as_str()
+        .expect("auto logical_id")
+        .to_string();
+    assert!(logical_id.starts_with("auto:"), "{resp}");
+    let until = resp["deliver_until_ms"].as_u64().expect("deliver_until_ms");
+    let day_ms = 24 * 60 * 60 * 1000;
+    assert!(
+        (before + day_ms..=after + day_ms).contains(&until),
+        "default horizon must be 24 h: {resp}"
+    );
+    let request_id = resp["request_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        receipt(&alice, &logical_id, &bob_id).await["status"],
+        "queued"
+    );
+    assert!(
+        held_obligation(&alice, &request_id).is_some(),
+        "obligation must be stored on disk"
+    );
+
+    if let Some(remaining) = outage.checked_sub(down_at.elapsed()) {
+        tokio::time::sleep(remaining).await;
+    }
+    assert_eq!(
+        receipt(&alice, &logical_id, &bob_id).await["status"],
+        "queued",
+        "obligation must stay queued before bob returns"
+    );
+
+    bob.restart().await;
+    let settled = poll_until(
+        "the default-queued send settles after bob returns",
         Duration::from_secs(120),
         || settled_receipt(&alice, &logical_id, &bob_id),
     )

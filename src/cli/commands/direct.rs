@@ -960,6 +960,33 @@ mod tests {
             serde_json::json!(900_000)
         );
         assert!(requests[1].get("queue_on_ack_timeout_ms").is_none());
+
+        send(
+            &live,
+            &"aa".repeat(32),
+            "hello",
+            None,
+            None,
+            None,
+            false,
+            false,
+            true,
+            None,
+            None,
+            None,
+            Some(0),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let last_body = captured
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(_, b)| b.clone())
+            .unwrap();
+        assert_eq!(last_body["queue_on_ack_timeout_ms"], serde_json::json!(0));
     }
 
     /// WHY: #2378 + #2398: a queued-after-ack-timeout 202 response includes
@@ -988,7 +1015,7 @@ mod tests {
             out,
             format!(
                 "ok: true\n\
-                 pending: queued; the daemon keeps retrying until 1800000900000 (unix ms)\n\
+                 pending: queued (after ack_timeout); the daemon keeps retrying until 1800000900000 (unix ms)\n\
                  check with: x0x direct receipt auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10 {PEER}"
             )
         );

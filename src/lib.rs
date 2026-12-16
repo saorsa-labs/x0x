@@ -28227,8 +28227,9 @@ const RECONNECT_FAILURE_COOLDOWN_R1_FLOOR: std::time::Duration = std::time::Dura
 #[derive(Clone)]
 struct R1ReconnectHandoff {
     contact_store: std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
-    identity_cache:
-        std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>>,
+    identity_cache: std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
+    >,
     direct_messaging: std::sync::Arc<direct::DirectMessaging>,
     online_reconnector_wake: std::sync::Arc<tokio::sync::Notify>,
 }
@@ -28279,9 +28280,7 @@ impl R1ReconnectHandoff {
     }
 }
 
-async fn bound_phase2_connect<F, T, E>(
-    fut: F,
-) -> Result<Result<T, E>, tokio::time::error::Elapsed>
+async fn bound_phase2_connect<F, T, E>(fut: F) -> Result<Result<T, E>, tokio::time::error::Elapsed>
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
@@ -43702,6 +43701,229 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_phase2_timeout_bounds_hanging_connect_to_10s() {
+        let start = tokio::time::Instant::now();
+        let res = bound_phase2_connect(std::future::pending::<Result<(), ()>>()).await;
+        assert!(res.is_err(), "hanging Phase 2 connect must time out");
+        assert_eq!(start.elapsed(), RECONNECT_PHASE2_DIAL_TIMEOUT);
+        assert_eq!(
+            RECONNECT_PHASE2_DIAL_TIMEOUT,
+            std::time::Duration::from_secs(10)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r1_eligible_first_redial_fires_within_60s() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct PausedClock {
+            epoch: tokio::time::Instant,
+            unix_base: u64,
+        }
+        impl connect::reconnector::ReconnectClock for PausedClock {
+            fn now(&self) -> connect::reconnector::ReconnectClockReading {
+                let mono = self.epoch.elapsed();
+                let secs = mono.as_secs();
+                connect::reconnector::ReconnectClockReading {
+                    mono,
+                    unix_secs: self.unix_base + secs,
+                    unix_ms: (self.unix_base + secs) * 1000 + u64::from(mono.subsec_millis()),
+                }
+            }
+        }
+
+        struct SinglePeerSource {
+            cand: connect::reconnector::ReconnectCandidate,
+        }
+        #[async_trait::async_trait]
+        impl connect::reconnector::ReconnectPeerSource for SinglePeerSource {
+            async fn snapshot(&self) -> connect::reconnector::ReconnectScanSnapshot {
+                connect::reconnector::ReconnectScanSnapshot {
+                    candidates: vec![self.cand.clone()],
+                    announce_freshness_secs: 1200,
+                    leaf_mode: false,
+                }
+            }
+        }
+
+        struct GatedDialer {
+            proactive_active: Arc<AtomicBool>,
+            dialed_at: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
+            epoch: tokio::time::Instant,
+        }
+        #[async_trait::async_trait]
+        impl connect::reconnector::ReconnectDialer for GatedDialer {
+            async fn pre_dial(
+                &self,
+                _cand: &connect::reconnector::ReconnectCandidate,
+                _path: connect::reconnector::DialPath,
+                _shutdown: &tokio_util::sync::CancellationToken,
+            ) -> bool {
+                !self.proactive_active.load(Ordering::Acquire)
+            }
+
+            async fn dial(
+                &self,
+                _cand: &connect::reconnector::ReconnectCandidate,
+                _path: connect::reconnector::DialPath,
+                _shutdown: &tokio_util::sync::CancellationToken,
+            ) -> connect::reconnector::DialOutcome {
+                *self.dialed_at.lock().expect("lock") = Some(self.epoch.elapsed());
+                connect::reconnector::DialOutcome::Connected(
+                    connect::reconnector::EstablishedPath::Direct,
+                )
+            }
+        }
+
+        // Non-R1 peers retain the full 60 s failure cooldown against NAT churn.
+        assert_eq!(
+            reconnect_failure_cooldown(false, std::time::Duration::from_secs(33), 0.5),
+            RECONNECT_FAILURE_COOLDOWN
+        );
+        assert_eq!(
+            RECONNECT_FAILURE_COOLDOWN,
+            std::time::Duration::from_secs(60)
+        );
+
+        // R1-eligible peers enforce the >=5 s floor and <=12 s jittered cap,
+        // bounded by RECONNECT_R1_MAX_HOLD (50 s).
+        for (elapsed_secs, jitter) in [(10u64, 0.0f64), (33, 1.0), (48, 1.0)] {
+            let cd = reconnect_failure_cooldown(
+                true,
+                std::time::Duration::from_secs(elapsed_secs),
+                jitter,
+            );
+            assert!(
+                cd >= RECONNECT_FAILURE_COOLDOWN_R1_FLOOR,
+                "cooldown below floor: {cd:?}"
+            );
+            assert!(cd <= std::time::Duration::from_secs(12), "cd={cd:?}");
+        }
+
+        // Simulate both fast-fail (31 s ladder) and blackholed (5 s + 10 s per attempt)
+        // proactive reconnects releasing `active_reconnects` and waking R1.
+        for (scenario, attempt_cost_secs) in [("fast-fail", 0u64), ("blackholed", 15u64)] {
+            let epoch = tokio::time::Instant::now();
+            let proactive_active = Arc::new(AtomicBool::new(true));
+            let dialed_at = Arc::new(std::sync::Mutex::new(None));
+            let wake = Arc::new(tokio::sync::Notify::new());
+            let shutdown = tokio_util::sync::CancellationToken::new();
+
+            let cand = connect::reconnector::ReconnectCandidate {
+                agent_id: identity::AgentId([0x11; 32]),
+                machine_id: identity::MachineId([0x22; 32]),
+                addresses: vec!["127.0.0.1:12345".parse().expect("addr")],
+                announced_at: 1_700_000_000,
+                last_seen: 1_700_000_000,
+                has_live_presence: true,
+                nat_type: Some("FullCone".to_string()),
+                can_receive_direct: Some(true),
+                reachable_via: Vec::new(),
+                is_contact: true,
+                last_outbound_dm_ms: Some(1_700_000_000_000),
+                last_disconnect_reason: Some(network::DisconnectReason::Transport),
+                is_connected: false,
+                is_revoked: false,
+                is_denied: false,
+                is_suppressed: false,
+            };
+
+            let reconnector = connect::OnlineReconnector::new(
+                connect::ReconnectorConfig::default(),
+                Arc::new(PausedClock {
+                    epoch,
+                    unix_base: 1_700_000_000,
+                }),
+                Arc::new(SinglePeerSource { cand }),
+                Arc::new(GatedDialer {
+                    proactive_active: Arc::clone(&proactive_active),
+                    dialed_at: Arc::clone(&dialed_at),
+                    epoch,
+                }),
+                Arc::new(connect::ReconnectDiagnostics::new()),
+            )
+            .with_jitter(Arc::new(|| 1.0));
+            let r1_task = tokio::spawn(reconnector.run(Arc::clone(&wake), shutdown.clone()));
+
+            let active = Arc::clone(&proactive_active);
+            let w = Arc::clone(&wake);
+            tokio::spawn(async move {
+                let started = tokio::time::Instant::now();
+                for (attempt, &delay) in RECONNECT_BACKOFF_DELAYS.iter().enumerate() {
+                    if reconnect_r1_should_handoff(started.elapsed(), attempt) {
+                        break;
+                    }
+                    tokio::time::sleep(delay).await;
+                    if attempt_cost_secs > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(attempt_cost_secs)).await;
+                    }
+                }
+                let cd = reconnect_failure_cooldown(true, started.elapsed(), 1.0);
+                tokio::time::sleep(cd).await;
+                active.store(false, Ordering::Release);
+                w.notify_one();
+            });
+
+            for _ in 0..70 {
+                if dialed_at.lock().expect("lock").is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            shutdown.cancel();
+            let _ = r1_task.await;
+
+            let fired = dialed_at
+                .lock()
+                .expect("lock")
+                .unwrap_or_else(|| panic!("{scenario}: R1 never dialed within 70 s"));
+            assert!(
+                fired <= std::time::Duration::from_secs(60),
+                "{scenario}: R1 first redial must fire <= 60 s (got {fired:?})"
+            );
+            assert!(
+                fired >= std::time::Duration::from_secs(35),
+                "{scenario}: R1 first redial must respect floor+jitter (got {fired:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_send_failure_wakes_online_reconnector() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_dir(dir.path().join("peers"))
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("agent");
+
+        let wake = std::sync::Arc::clone(&agent.online_reconnector_wake);
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        let peer = identity::AgentId([0x44; 32]);
+        let err = agent
+            .send_direct_with_config(
+                &peer,
+                b"wake-check".to_vec(),
+                dm::DmSendConfig {
+                    require_durable_app_ack: true,
+                    ..dm::DmSendConfig::default()
+                },
+            )
+            .await
+            .expect_err("unknown peer durable send must fail");
+        assert!(matches!(err, dm::DmError::RecipientKeyUnavailable(_)));
+        tokio::time::timeout(std::time::Duration::from_millis(200), notified)
+            .await
+            .expect("failing durable send must notify online_reconnector_wake");
     }
 
     /// A peer rejected by pinned-bootstrap policy must stay disconnected for
