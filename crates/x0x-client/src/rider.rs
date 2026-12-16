@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use x0x_identity::identity::AgentKeypair;
 use x0x_identity::rider::sign_rider_delegation_v2;
 
-use crate::daemon::{build_http_client, DaemonClient};
+use crate::http::{build_http_client, resolve_base_url};
 
 const REFRESH_LEAD_SECS: u64 = 7 * 86_400;
 const DEFAULT_TTL_DAYS: u64 = 30;
@@ -75,7 +75,7 @@ pub fn resolve_daemon_base_url(
     api_override: Option<&str>,
 ) -> Result<String> {
     let data_dir = dirs::data_dir().context("cannot determine data directory")?;
-    DaemonClient::resolve_base_url(instance, api_override, &data_dir)
+    resolve_base_url(instance, api_override, &data_dir)
 }
 
 pub fn harness_dir(data_dir: &Path, label: &str) -> PathBuf {

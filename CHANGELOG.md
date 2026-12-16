@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking and behaviour changes
+
+- **Typed `x0x-client` 0.65 public SDK surface and `EndpointDef.retry_safe` (#2509) — BREAKING (crate default features & `EndpointDef`):**
+  - Adds non-wire `retry_safe: bool` to `x0x_api::api::EndpointDef` (and `find_endpoint`) across all registry endpoints (`GET`, `DELETE`, `PUT`, idempotent `PATCH`, and read-only/idempotent `POST` routes).
+  - Gates `DaemonClient` (plus `NewerOperation`, `OutputFormat`, `print_value`, `direct_send_timeout_for`, `DIRECT_SEND_*`) behind feature `cli`, `RiderClient` behind feature `rider`, and `build_http_client` behind `cli`/`rider`, with `default = []` (removing `anyhow` from the default `x0x-client` dependency graph; external callers of `DaemonClient`/`RiderClient` must enable `features = ["cli"]` and/or `["rider"]`, while `x0x` enables both).
+  - Adds the typed SDK surface in `crates/x0x-client`: `BoxFuture`, `Client` (redacted `Debug`, no total timeout, 5 s connect timeout, loopback `no_proxy`, strict `for_instance` / `for_instance_in` with no silent `127.0.0.1:12700` fallback), `Instance`, `ApiPath`, `encode_path_segment`, `Query` (including validated `Query::Verbatim`), `RequestOptions`, `Response`, `EventStream`, `HistoryQuery`, `HistoryPage`, `SessionPass`, `#[non_exhaustive] Error`, `retry_safe`, dyn-compatible `X0xApi` (plus `Arc<T>` impl), and `#[cfg(feature = "mock")] MockClient`. No wire change.
 ### Security
 
 - **fips204 0.5.1 and saorsa-pqc 0.5.3 (RUSTSEC-2026-0682):** the direct `fips204` pins in `x0x`, `x0x-identity` and `x0x-release` move from 0.4.6 to 0.5.1, and `saorsa-pqc` moves from 0.5.2 to 0.5.3, so the dependency tree holds only fips204 0.5.1. This clears RUSTSEC-2026-0682 (possible 32-bit overflow in ML-DSA verification). ML-DSA key and signature encodings and verification results are unchanged between fips204 0.4.6 and 0.5.1. No wire or API change.
