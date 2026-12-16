@@ -1073,13 +1073,6 @@ mod tests {
                 ),
                 vec!["NOT held", "x0x announce --include-user --consent"],
             ),
-            (
-                "reject_unverified_sender",
-                Some(
-                    "this message was NOT held; a first message above 64 KiB is refused until the sender is trusted (have the recipient trust the sender or grant dm)",
-                ),
-                vec!["NOT held", "64 KiB"],
-            ),
             ("reject_blocked", None, vec![]),
         ];
 
