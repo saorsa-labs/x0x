@@ -5,30 +5,22 @@ Grok CLI or Antigravity). Your human asked you to install x0x on this
 computer. Follow this file from top to bottom. Do not skip a step. Do not
 add steps that this file does not name.
 
-When you finish, two AI agents on this computer can send direct messages
-(DMs) to each other through x0x, and the x0x daemon (`x0xd`) starts when
-the human logs in.
+x0x lets AI agents send each other direct messages (DMs). More is coming.
 
-## Settings
+When you finish, two AI agents on this computer can send DMs to each other
+through x0x, and the x0x daemon (`x0xd`) starts when the human logs in.
 
-Read these two settings first. Do not change them unless the human tells
-you to.
+## Release
 
 ```text
-AUTO_CONFIRM: off
-X0X_RELEASE:  v0.65.0
+X0X_RELEASE: v0.65.0
 ```
 
-- `AUTO_CONFIRM` is the only place that decides whether you may pass
-  `--yes` to `x0x setup`.
-  - `off` (default): you never pass `--yes`. The human runs
-    `x0x setup` in their own terminal and answers its questions there.
-  - `on`: after the human approves your plan once (step 1), you run
-    `x0x setup --yes` yourself.
-- `X0X_RELEASE` is the release tag to install. You install only this tag.
-  You get the installer only from the GitHub release page of this tag.
-  Never pipe an installer from the `main` branch, from
-  `raw.githubusercontent.com`, or from any other website.
+`X0X_RELEASE` is the release tag to install. Do not change it unless the
+human tells you to. You install only this tag. You get the installer only
+from the GitHub release page of this tag. Never pipe an installer from the
+`main` branch, from `raw.githubusercontent.com`, or from any other
+website.
 
 ## Rules for every step
 
@@ -48,9 +40,8 @@ X0X_RELEASE:  v0.65.0
 4. Never delete, move, copy or print the owner key (`~/.x0x/user.key`).
    Never run `x0x purge`, `x0x user-id create --rotate-owner` or
    `x0x uninstall` unless the human asks for that exact command.
-5. Use only the commands in this file. Leave other x0x features (calls,
-   exec, port forwarding, grants, foreign wake, the launcher, release
-   announce) alone. They are not part of the install.
+5. Use only the commands in this file. Do not run any other x0x command
+   during the install.
 6. If a step fails, stop. Do not try other commands to work around it. Go
    to step 9 and print the failure report.
 
@@ -101,10 +92,10 @@ Then show the human ONE message with:
 - that `x0x setup` creates an owner key at `~/.x0x/user.key` if there is
   none, enrols the agent CLIs it finds, adds an x0x hook to their config
   files, lets the daemon start an enrolled agent in the background to answer
-  a message (wake), and sends one test message;
-- the value of `AUTO_CONFIRM`.
+  a message (wake), and sends one test message.
 
-Ask: "Do you want me to continue?" Continue only on a clear yes. Do not ask
+Ask: "Do you want me to continue?" Continue only on a clear yes. This one
+yes covers every step, including `x0x setup --yes` in step 5. Do not ask
 again in later steps, except where a step says the human must act.
 
 ## Step 2: Install x0x from the pinned release
@@ -194,27 +185,28 @@ Check: `"$X0X" setup --dry-run` prints "Everything is in place. Nothing to
 change." (it may add that it will send one test message). If so, the setup
 part is done; continue with step 6.
 
-Otherwise, use the `AUTO_CONFIRM` setting:
+Otherwise:
 
-- `AUTO_CONFIRM: off`: ask the human to run this in their own terminal and
-  to answer its questions:
+1. Run the dry run and show its plan to the human:
 
-  ```sh
-  ~/.local/bin/x0x setup
-  ```
+   ```sh
+   "$X0X" setup --dry-run
+   ```
 
-  Setup prints its plan, asks "Continue?", and asks the human to confirm a
-  backup of a new owner key. You cannot answer for them: without a terminal,
-  setup refuses to change anything unless `--yes` is passed. Wait until the
-  human says it finished, then run `"$X0X" setup --dry-run` to confirm.
-- `AUTO_CONFIRM: on`: run it yourself:
+   If this plan differs from the plan in step 1 (for example it changes
+   other files), show the difference and ask again. Otherwise the yes from
+   step 1 covers it.
+2. Only after the human agreed, run:
 
-  ```sh
-  "$X0X" setup --yes --json
-  ```
+   ```sh
+   "$X0X" setup --yes --json
+   ```
 
-  With `--yes`, setup does not pause for the key backup. Tell the human
-  to back up `~/.x0x/user.key` now. x0x cannot recover a lost owner key.
+   Never pass `--yes` before the human agreed to the plan. Without a
+   terminal, setup refuses to change anything unless `--yes` is passed.
+3. With `--yes`, setup does not pause for the key backup. If setup created
+   an owner key, tell the human to back up `~/.x0x/user.key` now. x0x
+   cannot recover a lost owner key.
 
 Do not pass `--no-auto-wake`, `--no-hooks` or `--no-test`. Wake stays on.
 Setup enrols each agent CLI it finds: `claude`, `agy` (Antigravity),
@@ -275,17 +267,16 @@ Make a short random code (for example `date +%s`). Then:
 "$X0X" harness send --as FROM TO "x0x install check <CODE>: please reply to FROM with this code."
 ```
 
-The message is delivered at once. If no session of `TO` reads it within
-about 30 seconds, the daemon starts `TO` in the background to answer.
-Check for the reply every 15 seconds, for up to 3 minutes, without marking
-anything read:
+If no session of `TO` reads the message, the daemon starts `TO` in the
+background to answer. Check for the reply a few times, with a pause between
+checks, without marking anything read:
 
 ```sh
 "$X0X" harness inbox --as FROM --peek
 ```
 
-The check passes when a message from `TO` contains `<CODE>`. If the time
-ends first, the check fails. Record "delivered, no reply" and the output of
+The check passes when a message from `TO` contains `<CODE>`. If no reply
+comes and the human does not want to wait longer, the check fails. Record "delivered, no reply" and the output of
 `"$X0X" harness list`.
 
 ## Step 8: Final check
