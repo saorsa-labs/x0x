@@ -30,11 +30,11 @@ itself. Do this:
 
 - Check the URL in step 0 (part 6) and again in step 2, before you use it.
   If a check fails, stop and report it.
-- Name it to the person in the step 1 plan, for example: "This install
-  will come from a test copy on this computer (<URL>), not from GitHub.
-  Is that what you want?" If they do not know about a test copy, or say it
-  is not theirs, stop. Do not install. A clear yes to the plan is their
-  approval.
+- State it in the step 1 plan as one line among the facts, for example:
+  "Download from: your local test copy at <URL> (not GitHub)." Do not ask a
+  separate question about the source; the single plan yes covers it. If the
+  person says they do not know about a test copy, or that it is not
+  theirs, stop. Do not install.
 - The override changes only the step 2 download URL. Everything else still
   applies: the step 1 yes, the step 4 dry run, and the fresh yes before
   `--yes`.
@@ -255,9 +255,10 @@ person.
 Then send the person ONE plain message. It says that you will:
 
 - download x0x from its official GitHub release and check it downloaded
-  intact. With a local test copy (see Release), name it instead: say that
-  the download comes from a test copy on this computer, give its URL, and
-  ask whether that is what they want;
+  intact. With a local test copy (see Release), state the source as one
+  fact line instead, for example "Download from: your local test copy at
+  <URL>". Do not ask a separate question about the source; the plan yes
+  covers it;
 - install it for this user only (no admin password), and start it;
 - make it start by itself when they log in (with **no systemd**: say that
   it will not start by itself after a restart, and that they can ask you
@@ -282,6 +283,12 @@ Example (one other assistant):
 > intact, install it just for you, and make it start when you log in. Then
 > I'll connect myself and Gemini to it, which changes one settings file for
 > each of us, and send a test message between us. Is all of that OK?"
+
+With a local test copy, the same message replaces "from its official page"
+with one fact line, and still ends with the single question:
+
+> "... Download from: your local test copy at <URL>. ... Is all of that
+> OK?"
 
 Continue only on a clear yes. A plain yes covers everything the plan
 named, including the assistant you included by default. If the person
