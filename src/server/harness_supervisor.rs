@@ -1803,6 +1803,12 @@ struct ProdWakeExecutor {
     state: Arc<AppState>,
 }
 
+impl ProdWakeExecutor {
+    async fn send_failure_notice_with_bin(&self, x0x_bin: &Path, notice: WakeFailureNotice) {
+        dispatch_wake_failure_notice(x0x_bin, self.state.instance_name.as_deref(), notice).await;
+    }
+}
+
 /// How long a wake waits for an evidence store that is loading or that a
 /// writer holds. After that the author counts as foreign.
 const SAME_OWNER_EVIDENCE_WAIT: Duration = Duration::from_secs(2);
@@ -1896,7 +1902,8 @@ impl WakeActionExecutor for ProdWakeExecutor {
     }
 
     async fn send_failure_notice(&self, notice: WakeFailureNotice) {
-        dispatch_wake_failure_notice(notice).await;
+        let x0x_bin = sibling_x0x_bin();
+        self.send_failure_notice_with_bin(&x0x_bin, notice).await;
     }
 
     async fn is_same_owner_author(&self, author_agent_hex: &str) -> bool {
@@ -2704,21 +2711,79 @@ fn sibling_x0x_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(exe_name))
 }
 
-async fn send_harness_auto_reply(label: &str, sender_label: &str, message: &str) -> bool {
-    let x0x_bin = sibling_x0x_bin();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HarnessCliAction<'a> {
+    SendAutoReply {
+        label: &'a str,
+        sender_label: &'a str,
+        message: &'a str,
+    },
+    OwnerDm {
+        label: &'a str,
+        daemon_agent_id: &'a str,
+        target_sub_agent_id: &'a str,
+        message: &'a str,
+    },
+}
+
+fn harness_cli_argv<'a>(
+    instance_name: Option<&'a str>,
+    action: HarnessCliAction<'a>,
+) -> Vec<&'a str> {
+    let mut args = Vec::with_capacity(10);
+    if let Some(name) = instance_name {
+        args.push("--name");
+        args.push(name);
+    }
+    args.push("harness");
+    match action {
+        HarnessCliAction::SendAutoReply {
+            label,
+            sender_label,
+            message,
+        } => {
+            args.extend_from_slice(&["send", "--as", label, "--auto", "--", sender_label, message]);
+        }
+        HarnessCliAction::OwnerDm {
+            label,
+            daemon_agent_id,
+            target_sub_agent_id,
+            message,
+        } => {
+            args.extend_from_slice(&[
+                "dm",
+                "--as",
+                label,
+                "--",
+                daemon_agent_id,
+                target_sub_agent_id,
+                message,
+            ]);
+        }
+    }
+    args
+}
+
+async fn send_harness_auto_reply(
+    x0x_bin: &Path,
+    instance_name: Option<&str>,
+    label: &str,
+    sender_label: &str,
+    message: &str,
+) -> bool {
     let mut cmd = tokio::process::Command::new(x0x_bin);
-    cmd.arg("harness")
-        .arg("send")
-        .arg("--as")
-        .arg(label)
-        .arg("--auto")
-        .arg("--")
-        .arg(sender_label)
-        .arg(message)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
+    cmd.args(harness_cli_argv(
+        instance_name,
+        HarnessCliAction::SendAutoReply {
+            label,
+            sender_label,
+            message,
+        },
+    ))
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
     match tokio::time::timeout(
         Duration::from_secs(AUTO_REPLY_SEND_TIMEOUT_SECS),
         cmd.status(),
@@ -2746,25 +2811,27 @@ async fn send_harness_auto_reply(label: &str, sender_label: &str, message: &str)
 }
 
 async fn send_harness_owner_dm(
+    x0x_bin: &Path,
+    instance_name: Option<&str>,
     label: &str,
     daemon_agent_id: &str,
     target_sub_agent_id: &str,
     message: &str,
 ) -> bool {
-    let x0x_bin = sibling_x0x_bin();
     let mut cmd = tokio::process::Command::new(x0x_bin);
-    cmd.arg("harness")
-        .arg("dm")
-        .arg("--as")
-        .arg(label)
-        .arg("--")
-        .arg(daemon_agent_id)
-        .arg(target_sub_agent_id)
-        .arg(message)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
+    cmd.args(harness_cli_argv(
+        instance_name,
+        HarnessCliAction::OwnerDm {
+            label,
+            daemon_agent_id,
+            target_sub_agent_id,
+            message,
+        },
+    ))
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
     match tokio::time::timeout(
         Duration::from_secs(AUTO_REPLY_SEND_TIMEOUT_SECS),
         cmd.status(),
@@ -2791,8 +2858,14 @@ async fn send_harness_owner_dm(
     }
 }
 
-async fn dispatch_wake_failure_notice(notice: WakeFailureNotice) {
+async fn dispatch_wake_failure_notice(
+    x0x_bin: &Path,
+    instance_name: Option<&str>,
+    notice: WakeFailureNotice,
+) {
     let _ = send_harness_auto_reply(
+        x0x_bin,
+        instance_name,
         &notice.harness_label,
         &notice.sender_label,
         &notice.group_text,
@@ -2800,6 +2873,8 @@ async fn dispatch_wake_failure_notice(notice: WakeFailureNotice) {
     .await;
     if let Some((daemon_agent_id, target_sub_agent_id, detail_text)) = notice.owner_dm {
         let _ = send_harness_owner_dm(
+            x0x_bin,
+            instance_name,
             &notice.harness_label,
             &daemon_agent_id,
             &target_sub_agent_id,
@@ -3504,13 +3579,44 @@ async fn execute_headless_wake(
     row_id: u64,
     attempt: u32,
     body: &str,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let x0x_bin = sibling_x0x_bin();
+    execute_headless_wake_with_x0x_bin(
+        state,
+        registry,
+        entry,
+        sender,
+        row_id,
+        attempt,
+        body,
+        shutdown_rx,
+        &x0x_bin,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_headless_wake_with_x0x_bin(
+    state: &AppState,
+    registry: &Arc<Mutex<HarnessRegistry>>,
+    entry: &LocalHarnessEntry,
+    sender: &WakeSender,
+    row_id: u64,
+    attempt: u32,
+    body: &str,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    x0x_bin: &Path,
 ) {
     let path_env = std::env::var_os("PATH");
     let home = dirs::home_dir();
     let fallback_dirs = fallback_bin_dirs(home.as_deref());
     let inbox = Arc::clone(&state.rider_inbox);
     let sub = entry.sub_agent_id.clone();
+    let notice_instance_name = state.instance_name.clone();
+    let reply_instance_name = state.instance_name.clone();
+    let notice_bin = x0x_bin.to_path_buf();
+    let reply_bin = x0x_bin.to_path_buf();
     let _ = execute_headless_wake_with(
         registry,
         entry,
@@ -3523,10 +3629,20 @@ async fn execute_headless_wake(
         unix_now_secs(),
         &mut shutdown_rx,
         probe_login_shell_bin,
-        dispatch_wake_failure_notice,
-        |label, reply_target, reply| async move {
+        move |notice| async move {
+            dispatch_wake_failure_notice(&notice_bin, notice_instance_name.as_deref(), notice)
+                .await;
+        },
+        move |label, reply_target, reply| async move {
             send_reply_and_ack(&inbox, &sub, row_id, || async move {
-                send_harness_auto_reply(&label, &reply_target, &reply).await
+                send_harness_auto_reply(
+                    &reply_bin,
+                    reply_instance_name.as_deref(),
+                    &label,
+                    &reply_target,
+                    &reply,
+                )
+                .await
             })
             .await
         },
@@ -9537,5 +9653,276 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = worker.await;
+    }
+
+    #[test]
+    fn harness_cli_argv_passes_global_name_flag_before_subcommand_only_when_named() {
+        let daemon_hex = "11".repeat(32);
+        let sub_hex = "22".repeat(32);
+
+        assert_eq!(
+            harness_cli_argv(
+                Some("alice"),
+                HarnessCliAction::SendAutoReply {
+                    label: "claude",
+                    sender_label: "bob",
+                    message: "hello",
+                },
+            ),
+            vec![
+                "--name", "alice", "harness", "send", "--as", "claude", "--auto", "--", "bob",
+                "hello",
+            ]
+        );
+        assert_eq!(
+            harness_cli_argv(
+                None,
+                HarnessCliAction::SendAutoReply {
+                    label: "claude",
+                    sender_label: "bob",
+                    message: "hello",
+                },
+            ),
+            vec!["harness", "send", "--as", "claude", "--auto", "--", "bob", "hello"]
+        );
+
+        assert_eq!(
+            harness_cli_argv(
+                Some("alice"),
+                HarnessCliAction::OwnerDm {
+                    label: "claude",
+                    daemon_agent_id: &daemon_hex,
+                    target_sub_agent_id: &sub_hex,
+                    message: "detail",
+                },
+            ),
+            vec![
+                "--name",
+                "alice",
+                "harness",
+                "dm",
+                "--as",
+                "claude",
+                "--",
+                daemon_hex.as_str(),
+                sub_hex.as_str(),
+                "detail",
+            ]
+        );
+        assert_eq!(
+            harness_cli_argv(
+                None,
+                HarnessCliAction::OwnerDm {
+                    label: "claude",
+                    daemon_agent_id: &daemon_hex,
+                    target_sub_agent_id: &sub_hex,
+                    message: "detail",
+                },
+            ),
+            vec![
+                "harness",
+                "dm",
+                "--as",
+                "claude",
+                "--",
+                daemon_hex.as_str(),
+                sub_hex.as_str(),
+                "detail",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn named_instance_wake_reply_and_failure_notice_pass_instance_name() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let agent = Arc::new(
+            x0x::Agent::builder()
+                .with_identity_dir(data_dir)
+                .with_machine_key(data_dir.join("machine.key"))
+                .with_agent_key(x0x::identity::AgentKeypair::generate().unwrap())
+                .with_agent_cert_path(data_dir.join("agent.cert"))
+                .with_user_key_path(data_dir.join("user.key"))
+                .with_peer_cache_disabled()
+                .with_contact_store_path(data_dir.join("contacts.json"))
+                .build()
+                .await
+                .unwrap(),
+        );
+        let mut state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            data_dir, agent,
+        )
+        .await
+        .unwrap();
+        Arc::get_mut(&mut state).unwrap().instance_name = Some("alice".to_string());
+
+        let bin_dir = data_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_claude = bin_dir.join("claude");
+        std::fs::write(&fake_claude, "#!/bin/sh\nprintf 'pong\\n'\n").unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let argv_log = data_dir.join("argv.log");
+        let fake_x0x = bin_dir.join("x0x");
+        std::fs::write(
+            &fake_x0x,
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{}'; done\nprintf '===END===\\n' >> '{}'\n",
+                argv_log.display(),
+                argv_log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_x0x, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target_sub = "aa".repeat(32);
+        let sender_sub = "55".repeat(32);
+        let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let mut entry = test_entry("claude", &target_sub, "g-named", true);
+        entry.bin_path = Some(fake_claude.to_string_lossy().into_owned());
+        entry.wake_delay_secs = 0;
+
+        let reg = Arc::new(Mutex::new(
+            HarnessRegistry::load(data_dir.join(HARNESSES_FILE)).await,
+        ));
+        reg.lock().await.upsert(entry.clone()).await.unwrap();
+
+        let owner_sender = WakeSender {
+            label: sender_sub[..12].to_string(),
+            reply_target: sender_sub.clone(),
+            same_owner: true,
+            daemon_agent_id: local_hex.clone(),
+            sub_agent_id: Some(sender_sub.clone()),
+        };
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        execute_headless_wake_with_x0x_bin(
+            &state,
+            &reg,
+            &entry,
+            &owner_sender,
+            1,
+            1,
+            "ping",
+            shutdown_rx.clone(),
+            &fake_x0x,
+        )
+        .await;
+
+        let parse_invocations = |raw: &str| -> Vec<Vec<String>> {
+            let mut out = Vec::new();
+            let mut cur = Vec::new();
+            for line in raw.lines() {
+                if line == "===END===" {
+                    out.push(std::mem::take(&mut cur));
+                } else {
+                    cur.push(line.to_string());
+                }
+            }
+            out
+        };
+
+        let recorded = parse_invocations(&std::fs::read_to_string(&argv_log).unwrap());
+        assert_eq!(
+            recorded,
+            vec![vec![
+                "--name".to_string(),
+                "alice".to_string(),
+                "harness".to_string(),
+                "send".to_string(),
+                "--as".to_string(),
+                "claude".to_string(),
+                "--auto".to_string(),
+                "--".to_string(),
+                sender_sub.clone(),
+                "pong".to_string(),
+            ]]
+        );
+
+        std::fs::write(&argv_log, "").unwrap();
+        {
+            let executor = ProdWakeExecutor {
+                state: Arc::clone(&state),
+            };
+            executor
+                .send_failure_notice_with_bin(
+                    &fake_x0x,
+                    WakeFailureNotice {
+                        harness_label: "claude".to_string(),
+                        sender_label: sender_sub.clone(),
+                        group_text: "group notice".to_string(),
+                        owner_dm: Some((
+                            local_hex.clone(),
+                            sender_sub.clone(),
+                            "owner detail".to_string(),
+                        )),
+                    },
+                )
+                .await;
+        }
+
+        let notice_recorded = parse_invocations(&std::fs::read_to_string(&argv_log).unwrap());
+        assert_eq!(
+            notice_recorded,
+            vec![
+                vec![
+                    "--name".to_string(),
+                    "alice".to_string(),
+                    "harness".to_string(),
+                    "send".to_string(),
+                    "--as".to_string(),
+                    "claude".to_string(),
+                    "--auto".to_string(),
+                    "--".to_string(),
+                    sender_sub.clone(),
+                    "group notice".to_string(),
+                ],
+                vec![
+                    "--name".to_string(),
+                    "alice".to_string(),
+                    "harness".to_string(),
+                    "dm".to_string(),
+                    "--as".to_string(),
+                    "claude".to_string(),
+                    "--".to_string(),
+                    local_hex,
+                    sender_sub.clone(),
+                    "owner detail".to_string(),
+                ],
+            ]
+        );
+
+        std::fs::write(&argv_log, "").unwrap();
+        Arc::get_mut(&mut state).unwrap().instance_name = None;
+        execute_headless_wake_with_x0x_bin(
+            &state,
+            &reg,
+            &entry,
+            &owner_sender,
+            2,
+            1,
+            "ping again",
+            shutdown_rx,
+            &fake_x0x,
+        )
+        .await;
+
+        let unnamed_recorded = parse_invocations(&std::fs::read_to_string(&argv_log).unwrap());
+        assert_eq!(
+            unnamed_recorded,
+            vec![vec![
+                "harness".to_string(),
+                "send".to_string(),
+                "--as".to_string(),
+                "claude".to_string(),
+                "--auto".to_string(),
+                "--".to_string(),
+                sender_sub,
+                "pong".to_string(),
+            ]]
+        );
     }
 }
