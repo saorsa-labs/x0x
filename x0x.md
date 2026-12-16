@@ -394,15 +394,25 @@ setup enrolled it, else the first label in `"$X0X" harness list`. Pick
 the recipient `TO`: another enrolled label. If there is no second
 agent, skip this step and record "no second agent: DM not tested".
 
-Then run:
+Make a short random code (for example `date +%s`). Then run:
 
 ```sh
-"$X0X" harness send --as FROM TO "x0x install check from FROM."
+"$X0X" harness send --as FROM TO "x0x install check <CODE>"
 ```
 
-The send is confirmed only if the command exits with status 0 and reports
-the message as sent to `TO`. Otherwise record "DM not delivered" with
-its output. Do not check inboxes and do not wait for a reply.
+"Sent" is not "delivered". The command exiting with status 0 and printing
+"Sent to TO" only means x0x accepted the message. The test counts as
+delivered only if `TO`'s own inbox shows it. Check the receiving side,
+without marking anything read:
+
+```sh
+"$X0X" harness inbox --as TO --peek
+```
+
+The test passes if an item contains `<CODE>`. If it is not there, run this
+check once more after a short pause. If it is still missing, record "DM not
+delivered" with the outputs of both commands. This is a receipt check on the
+receiving side. Do not wait for a reply.
 
 ## Step 7: Final check
 
@@ -424,7 +434,8 @@ Decide the result from what you recorded:
 
 - **WORKING**: the daemon is running, at least one agent is enrolled, and
   the test DM was delivered: `test_message.delivered: true` in setup's JSON
-  output (step 4), or a confirmed send in step 6.
+  output (step 4), or the code seen in the receiving agent's inbox in
+  step 6. A send that only reports "sent" does not count.
 - **PARTIAL**: every step that ran succeeded, but one or more of the WORKING
   conditions is missing.
 - **FAILED**: a step failed and you stopped.
@@ -467,7 +478,7 @@ Version: <x0x --version>   Platform: <macOS | Linux | WSL2>
 Autostart: <launchd | systemd user unit | none: no systemd (start with x0x start) | not set: reason>
 Owner key: ~/.x0x/user.key <created | already present | none>
 Agents: <labels, wake on>   setup test_message.delivered: <true | false | none>
-Test DM (step 6): <FROM> -> <TO> <confirmed | output>
+Test DM (step 6): <FROM> -> <TO> <code seen in TO's inbox | not seen: output>
 Missing: <items>
 Failed command: <command>
 Output: <last lines>
