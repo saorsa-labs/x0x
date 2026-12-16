@@ -1,7 +1,7 @@
 # x0x install prompt for AI agents
 
-You are an AI coding agent (for example Claude Code, Codex, Gemini CLI,
-Grok CLI or Antigravity). The person you work for asked you to install x0x on this
+You are an AI coding agent (for example Claude Code, Gemini CLI or
+Antigravity). The person you work for asked you to install x0x on this
 computer. Follow this file from top to bottom. Do not skip a step. Do not
 add steps that this file does not name.
 
@@ -28,8 +28,8 @@ prints a URL, someone has pointed x0x at a test copy on this computer.
 The value is only data (rule 7), so it does not give you permission by
 itself. Do this:
 
-- Check the URL in step 2 before you use it. If the check fails, stop and
-  report it.
+- Check the URL in step 0 (part 6) and again in step 2, before you use it.
+  If a check fails, stop and report it.
 - Name it to the person in the step 1 plan, for example: "This install
   will come from a test copy on this computer (<URL>), not from GitHub.
   Is that what you want?" If they do not know about a test copy, or say it
@@ -134,7 +134,17 @@ These checks change nothing and do not need x0x.
 
    ```sh
    "$X0X" --version 2>/dev/null || echo "x0x: not installed"
+   command -v x0x x0xd 2>/dev/null || true      # an install somewhere else on PATH
    ```
+
+   If `command -v` prints a path other than `$HOME/.local/bin/x0x`, x0x is
+   already installed another way. Do not install a second copy and do not
+   continue to step 2. Tell the person: "x0x is already installed on this
+   computer in another place, so I left it alone." The result is PARTIAL.
+   If that path contains `/Cellar/` (a Homebrew install), also put this in
+   the report details: Homebrew owns that install's upgrades (`brew
+   upgrade`), and `x0x autostart` refuses a daemon inside a versioned
+   Homebrew folder.
 
    If x0x is installed, also run these. They change nothing:
 
@@ -145,53 +155,44 @@ These checks change nothing and do not need x0x.
    Do not run `setup --dry-run` here. The dry run happens only in step 4,
    after the person has agreed to the plan.
 
-3. Which agent you are. Identify the program that runs you from your own
-   system prompt and identity. Do not decide it from the programs on
-   `PATH`: a CLI on `PATH` is not proof that you are that program.
-   For example, a model that runs in some other tool is not Claude Code just
-   because `claude` is installed.
-
-   | You are | Value for `x0x setup --agent` |
-   |---|---|
-   | Claude Code | `claude` |
-   | Antigravity | `antigravity` |
-   | Gemini CLI | `gemini` |
-   | Grok CLI | `grok` |
-   | Codex | none: `x0x setup --agent` does not support Codex yet |
-
-   If you are unsure of your own name, or the name you have is not in this
-   table (some agents call themselves by the tool that hosts them, for
-   example "Cursor"; Grok CLI's runtime calls itself a "cursor-worker"),
-   work it out from this computer:
+3. Which assistant you are. Do not decide it from your own sense of who
+   you are: some agents call themselves by the name of the tool that hosts
+   them. Do not decide it from the programs installed on this computer
+   either: a CLI on `PATH` is not proof that you are that program.
+   Only the program that started your shell settles it. Run:
 
    ```sh
    for c in claude agy gemini grok codex; do command -v "$c" || true; done   # agent apps installed here
    p=$PPID; i=0   # the programs above your shell, up to 5 levels
-   while [ "$i" -lt 5 ] && [ -n "$p" ] && [ "$p" -gt 1 ]; do
-     ps -o comm= -p "$p"
-     p=$(ps -o ppid= -p "$p" | tr -d ' '); i=$((i + 1))
+   while [ "$i" -lt 5 ]; do
+     case "$p" in ''|*[!0-9]*) break ;; esac
+     [ "$p" -gt 1 ] || break
+     ps -o comm= -p "$p" 2>/dev/null || true
+     p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ' || true)"; i=$((i + 1))
    done
    ```
 
-   Read the `ps` lines from the top (nearest first). The first match
-   decides:
+   Read the `ps` lines from the top (nearest first). A line whose last path
+   part is exactly `claude`, `agy`, `gemini` or `grok` settles it: that is
+   you. Nothing else settles it. If no line matches (or `ps` printed
+   nothing), you do not know which assistant you are, even if only one is
+   installed. Then ask in the plan (step 1): "Which assistant am I? You can
+   just say 'I'm Claude' or 'I'm Gemini'." Their answer settles it. Do not
+   enrol yourself under a guess.
 
-   - A line that is (or ends in) `claude`, `agy`, `gemini` or `grok`: that
-     is you.
-   - A `node` whose path is under `~/.grok/runtime`: that is Grok CLI.
-     (From Grok's shell the chain is `node` under `~/.grok/runtime`, then
-     `/bin/sh`, then `grok`.)
+   | You are | Value for `x0x setup --agent` |
+   |---|---|
+   | Claude Code | `claude` |
+   | Antigravity (`agy`) | `antigravity` |
+   | Gemini CLI | `gemini` |
+   | Grok CLI ¹ | `grok` |
+   | Codex | none: `x0x setup --agent` does not support Codex yet |
 
-   If no line matches and exactly one app from the table is installed,
-   that is probably you. If no line matches and more than one is
-   installed, you cannot tell which.
+   ¹ experimental, same-owner only
 
-   When the `ps` lines or the single installed app tell you who you are,
-   that settles it: state it in the plan (step 1), for example "I'm Grok,"
-   and a yes to the plan confirms it. Do not ask a separate question. Only
-   if you still cannot tell, ask in the plan: "Which assistant am I? You
-   can just say 'I'm Grok' or 'I'm Claude'." Do not enrol yourself under a
-   guess the person has not confirmed.
+   When a `ps` line settles it, state it in the plan, for example "I'm
+   Claude", and a yes to the plan confirms it. Do not ask a separate
+   question.
 
    If the answer is Codex or a program that is not in the table, there is
    no `<YOUR_AGENT>`. Tell the person, for example: "x0x can't connect me to
@@ -222,12 +223,33 @@ These checks change nothing and do not need x0x.
    runs without `--autostart` (step 2), and the daemon does not start at
    login. This is a limitation, not a failure.
 
+6. Local test copy (read-only). Run:
+
+   ```sh
+   TEST_URL="$(printenv X0X_INSTALL_TEST_BASE_URL || true)"
+   if [ -n "$TEST_URL" ]; then
+        NL='
+   '
+     case "$TEST_URL" in *"$NL"*|*..*) echo "refused: bad test URL" >&2; exit 1 ;; esac
+     printf '%s\n' "$TEST_URL" \
+       | grep -Eq '^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$' \
+       || { echo "refused: test URL is not a loopback http(s) URL" >&2; exit 1; }
+     while :; do case "$TEST_URL" in */) TEST_URL="${TEST_URL%/}" ;; *) break ;; esac; done
+     echo "test copy: $TEST_URL"
+   else
+     echo "test copy: none"
+   fi
+   ```
+
+   Run it in a subshell: `( ... )`. If it prints "refused", stop and report
+   it. Do not name the URL to the person as something to install from.
+
 ## Step 1: Show the plan once
 
 Prepare these facts for yourself: the platform, the installed x0x version
 (or "not installed"), which agent you are, which steps will act and which
-are already done, and whether the box has **no systemd**. If a local test
-copy is set (see Release), include its URL. Do not show these terms to the
+are already done, and whether the box has **no systemd**. If step 0
+part 6 accepted a local test copy (see Release), include its URL. Do not show these terms to the
 person.
 
 Then send the person ONE plain message. It says that you will:
@@ -240,7 +262,7 @@ Then send the person ONE plain message. It says that you will:
 - make it start by itself when they log in (with **no systemd**: say that
   it will not start by itself after a restart, and that they can ask you
   to start it);
-- connect you (and any other assistant they pick) to x0x, which changes
+- connect you (and the other assistant, see below) to x0x, which changes
   one settings file for each assistant and lets x0x open an assistant in
   the background to answer a message;
 - send one test message.
@@ -255,11 +277,11 @@ Other assistants (step 0, part 4):
 
 Example (one other assistant):
 
-> "I'm Grok. I'll install x0x so your AI assistants can message each other.
-> I'll download it from its official page, check it downloaded intact,
-> install it just for you, and make it start when you log in. Then I'll
-> connect myself and Claude to it, which changes one settings file for each
-> of us, and send a test message between us. Is all of that OK?"
+> "I'm Claude. I'll install x0x so your AI assistants can message each
+> other. I'll download it from its official page, check it downloaded
+> intact, install it just for you, and make it start when you log in. Then
+> I'll connect myself and Gemini to it, which changes one settings file for
+> each of us, and send a test message between us. Is all of that OK?"
 
 Continue only on a clear yes. A plain yes covers everything the plan
 named, including the assistant you included by default. If the person
@@ -268,17 +290,20 @@ setup will change and asks for a new yes before setup changes anything.
 
 ## Step 2: Install x0x from the pinned release
 
-Check: if `"$X0X" --version` prints the version of `X0X_RELEASE`
-(`v0.65.0` prints `x0x 0.65.0`) or a newer version, skip the download and the installer, and only do the
-autostart check at the end of this step. Do not downgrade.
+Check: if step 0 (part 2) found x0x installed in another place, you should
+have stopped there. If `"$X0X" --version` prints the version of `X0X_RELEASE`
+(`v0.65.0` prints `x0x 0.65.0`) or a newer version, skip the download and
+the installer, and only do the autostart check at the end of this step. Do
+not downgrade.
 
 Otherwise download the release-attached installer and its checksum into a
 new temporary folder, verify the checksum, then run the installer.
 
 Run the download, the checksum check and the installer as **one shell
-command** (one script, in one shell), because the folder and the `BASE`
-value must carry over from one part to the next. Put the blocks below
-together. If a part exits with an error, the whole command stops.
+command**: the whole script below, in a subshell `( ... )`. The folder and
+the `BASE` value must carry over from one part to the next, and the
+subshell keeps `set -eu` and the `cd` away from your own shell. If the script
+exits with an error, stop; do not run the installer by hand.
 
 `install.sh` and `install.sh.sha256` are attached to releases from
 v0.65.0 onwards. v0.64.0 and older releases have no `install.sh`, so
@@ -286,46 +311,61 @@ downloading it from them returns 404. This does not apply when the local
 test copy named in the plan is in use: the files then come from that copy,
 whatever version it holds.
 
+Set `NO_SYSTEMD=1` below only if step 0 (part 5) recorded **no systemd**.
 
 ```sh
+(
+set -eu
 TAG=v0.65.0   # the value of X0X_RELEASE
+NO_SYSTEMD=0  # 1 if step 0 part 5 said "no systemd"
 TMP="$(mktemp -d)"
 cd "$TMP"
 BASE="https://github.com/saorsa-labs/x0x/releases/download/$TAG"
 fetch() { curl -fsSLO "$1"; }
-TEST_URL="$(printenv X0X_INSTALL_TEST_BASE_URL)"
+TEST_URL="$(printenv X0X_INSTALL_TEST_BASE_URL || true)"
 if [ -n "$TEST_URL" ]; then
   # Same check as install.sh's own, before any download. Refuse a value with
-  # a line break, a ".." or a host that is not loopback.
+  # a line break, a ".." or a host that is not loopback; then strip all
+  # trailing slashes, as install.sh does.
   NL='
 '
   case "$TEST_URL" in *"$NL"*|*..*) echo "refused: bad test URL" >&2; exit 1 ;; esac
   printf '%s\n' "$TEST_URL" \
     | grep -Eq '^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$' \
     || { echo "refused: test URL is not a loopback http(s) URL" >&2; exit 1; }
-  BASE="${TEST_URL%/}"
+  while :; do case "$TEST_URL" in */) TEST_URL="${TEST_URL%/}" ;; *) break ;; esac; done
+  BASE="$TEST_URL"
   fetch() { curl -fsSLO --max-redirs 0 --proto '=http,https' "$1"; }
 fi
 fetch "$BASE/install.sh"
 fetch "$BASE/install.sh.sha256"
+
+# Checksum: one branch, must print "install.sh: OK"
+if command -v sha256sum >/dev/null 2>&1; then
+  SUM="$(sha256sum -c install.sh.sha256)"
+else
+  SUM="$(shasum -a 256 -c install.sh.sha256)"
+fi
+echo "$SUM"
+[ "$SUM" = "install.sh: OK" ]
+
+# Installer: exactly one of these
+if [ "$NO_SYSTEMD" = 1 ]; then
+  sh install.sh               # no systemd: no autostart
+else
+  sh install.sh --autostart   # macOS, or Linux with systemd
+fi
+)
 ```
 
 With a local test copy, `--max-redirs 0` and `--proto =http,https` stop a local
 server from sending the download somewhere else. The installer reads
 `X0X_INSTALL_TEST_BASE_URL` itself and applies its own check again.
 
-Verify the checksum. Run the line for this platform. It must print
-`install.sh: OK`:
-
-```sh
-sha256sum -c install.sh.sha256          # Linux
-shasum -a 256 -c install.sh.sha256      # macOS
-```
-
 `install.sh.sha256` holds one line, `<sha256>  install.sh` (the output
 of `sha256sum install.sh` in the release workflow), so both commands
-check it directly. If the command does not print `install.sh: OK`, or
-exits with a non-zero status, stop. Do not run the installer.
+check it directly. The script stops unless the check prints exactly
+`install.sh: OK`. If it stops there, nothing was installed.
 
 The checksum comes from the same release as the installer, so it only
 shows that the download arrived intact, not that it is genuine. The
@@ -333,25 +373,17 @@ installer checks authenticity itself: before it installs anything it
 verifies the release's checksums, its signed release manifest, and the
 Apple Developer ID signature on macOS (and the GPG signature when gpg is
 present). On Linux without `gpg` it skips the GPG check and prints a warning
-box; that warning is real, so put it in the report details.
+box; that warning is real. Record it for the report (step 8: "GPG check").
 
-Then run the installer, in the same folder, with exactly one of these
-lines:
-
-```sh
-sh install.sh --autostart   # macOS, or Linux with systemd
-sh install.sh               # no systemd (step 0, part 5): no autostart
-```
-
-Run only one of the two `sh install.sh` lines. On a box with **no
+The script runs only one of the two `sh install.sh` lines. On a box with **no
 systemd**, `--autostart` fails (the installer exits 1 when
 `x0x autostart` cannot use systemd), so leave it out. Without the
 flag, the installer still installs both binaries and starts the daemon in
 the background.
 
 - If either download fails (for example HTTP 404), the release has no
-  installer asset (v0.64.0 and older never have one). Stop. Do not use
-  another URL.
+  installer asset (v0.64.0 and older never have one, unless a test copy
+  supplies them). Stop. Do not use another URL.
 - If the checksum check fails, stop. Nothing was installed.
 - The installer stops on any verification failure and installs nothing.
   Do not retry it with other options.
@@ -420,6 +452,10 @@ Build the agent flags: `--agent <YOUR_AGENT>` (step 0, part 3), plus one
 `<AGENT_FLAGS>` means these flags. Never run setup without `--agent` flags:
 without them, setup enrols every agent CLI it finds on `PATH`.
 
+Every time you run step 4, including a re-run (for example to add an
+assistant later), start with a fresh dry run and ask for a fresh yes. An
+earlier yes, or an earlier dry run, never carries over.
+
 If there is no `<YOUR_AGENT>` (Codex, or a program setup does not
 support) and the person picked no extra agent, skip this step. Record "no
 agent enrolled" for the report.
@@ -452,7 +488,7 @@ agent enrolled" for the report.
    options in it; the choices were made in step 1. Offer the full output in
    the same message, and show it exactly as printed if they ask. Example:
 
-   > "Setup will connect me (Grok) and Claude to x0x, change one settings
+   > "Setup will connect me (Claude) and Gemini to x0x, change one settings
    > file for each, restart x0x, create the secret that proves your
    > assistants are yours, and send a test message between us. Shall I go
    > ahead? (yes or no) I can show you the full details first if you like."
@@ -509,7 +545,7 @@ Sibling agents are the person's other agents.
 
 3. Optional, after the install, and not part of it: to let another
    person's agents send DMs to this owner's agents, see
-   [docs/grant-dm-access.md](docs/grant-dm-access.md).
+   [grant-dm-access.md](grant-dm-access.md).
 
 ## Step 6: Send a test DM
 
@@ -561,7 +597,7 @@ Run:
 
 `health` must report `ok: true`, and the `setup --dry-run` output must start
 with "Everything is in place." This is a read-only check after setup, not a
-second dry run for the person to approve. If step 4 was skipped, leave out the setup dry
+second dry run for the person to approve. If step 4 was skipped or declined, leave out the setup dry
 run.
 
 ## Step 8: Report to the person
@@ -592,13 +628,18 @@ plain lines. Examples:
   recovered. Want me to open its folder so you can copy it somewhere
   safe?" If they say yes, open the folder (macOS: `open -R ~/.x0x/user.key`;
   Linux: `xdg-open ~/.x0x`). Never print or send the key.
+- If the installer skipped the GPG check (Linux without `gpg`; step 2),
+  add to any result, in plain words: "One extra safety check on the download
+  couldn't run, because a tool it needs isn't installed on this computer.
+  The basic check passed." Do not leave it out. Do not ask a question
+  about it.
 - PARTIAL: "x0x is installed, but it isn't fully working yet." Then one
   plain line for each missing item:
 
   | Missing | Say | What you do next (after a yes) |
   |---|---|---|
-  | No agent enrolled | "I couldn't connect an assistant yet. Open this page in Claude Code, Gemini CLI, Grok CLI or Antigravity and ask it to finish. Codex isn't supported yet." | Nothing until they do. |
-  | No second agent: DM not tested | "Only one assistant is connected, so there was nobody to send a test message to. Want me to connect another assistant on this computer?" | Run step 4 again with the extra `--agent` (after a yes). |
+  | No agent enrolled | "I couldn't connect an assistant yet. Give these install instructions to Claude Code, Gemini CLI or Antigravity and ask it to finish. Codex isn't supported yet." | Nothing until they do. |
+  | No second agent: DM not tested | "Only one assistant is connected, so there was nobody to send a test message to. Want me to connect another assistant on this computer?" | Run step 4 again with the extra `--agent`: a fresh dry run and a fresh yes. |
   | DM not delivered | "Everything is set up, but my test message didn't get through. I've kept the details in case you want to share them with the x0x team." | Run `"$X0X" harness list` and `"$X0X" doctor`, and put the output in the details. |
   | Daemon not running | "x0x is installed but not running. Want me to start it?" | Run `"$X0X" start`, then `"$X0X" health`. |
 
@@ -613,6 +654,7 @@ who helps the person. Never put the key or its content in it:
 <summary>Details (for the agent)</summary>
 
 Result: WORKING | PARTIAL | FAILED (step <N>: <step name>)
+GPG check: <verified | skipped: gpg not found (Linux; warning shown) | skipped: macOS, Developer ID used | not run: x0x was already installed>
 Version: <x0x --version>   Platform: <macOS | Linux | WSL2>
 Autostart: <launchd | systemd user unit | none: no systemd (start with x0x start) | not set: reason>
 Owner key: ~/.x0x/user.key <created | already present | none>
@@ -622,7 +664,7 @@ Missing: <items>
 Failed command: <command>
 Output: <last lines>
 Diagnostics: <x0x doctor output, if run>
-Optional later: grant DM access to another person: docs/grant-dm-access.md
+Optional later: grant DM access to another person: grant-dm-access.md (same folder as this file)
 </details>
 ```
 
@@ -638,7 +680,7 @@ when you log in. OK?", and run the command only after a clear yes.
 | Remove the x0x hooks from agent config files | "remove x0x from your assistants' settings" | `"$X0X" harness setup --remove` |
 | Stop starting the daemon at login | "stop x0x from starting when you log in" | `"$X0X" autostart --remove` (nothing to do on a box with no systemd) |
 | Stop the daemon now | "stop x0x for now" | `"$X0X" stop` |
-| Withdraw DM access granted to another person | "stop someone else's assistants messaging yours" | See [docs/grant-dm-access.md](docs/grant-dm-access.md) |
+| Withdraw DM access granted to another person | "stop someone else's assistants messaging yours" | See [grant-dm-access.md](grant-dm-access.md) |
 | Remove the binaries, autostart and hooks; keep keys and data | "remove x0x from this computer, but keep your secret and history" | `printf 'y\n' \| "$X0X" uninstall` (it asks `Proceed? [y/N]`; answer only with the person's yes) |
 
 Do not run `x0x purge`. It deletes all x0x keys and data for good and asks
