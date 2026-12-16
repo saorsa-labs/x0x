@@ -826,6 +826,10 @@ async fn load_config(path: &Path) -> Result<(DaemonConfig, Vec<String>)> {
         .socks
         .validate()
         .map_err(|e| anyhow::anyhow!("invalid [socks] configuration: {e}"))?;
+    config
+        .plugins
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid [plugins] configuration: {e}"))?;
     Ok((config, findings.warning_lines()))
 }
 

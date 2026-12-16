@@ -732,6 +732,90 @@ enum Commands {
         #[command(subcommand)]
         sub: AiSub,
     },
+    /// Install and manage companion plugins (such as `fae`).
+    Plugin {
+        #[command(subcommand)]
+        sub: PluginSub,
+    },
+    /// Control the local Fae Speech-to-Speech voice sidecar.
+    #[command(visible_alias = "fae")]
+    Voice {
+        #[command(subcommand)]
+        sub: VoiceSub,
+    },
+}
+
+/// `x0x plugin` sub-actions.
+#[derive(Subcommand)]
+enum PluginSub {
+    /// Install or update a signed out-of-process companion plugin (e.g. `fae`).
+    Install {
+        /// Plugin identifier (`fae` or alias `personal-helper`).
+        name: String,
+        /// Path or HTTPS URL to a signed `.tar.gz` plugin release archive.
+        #[arg(long)]
+        artifact: Option<String>,
+        /// Path or HTTPS URL to the detached ML-DSA-65 `.sig` for `--artifact`
+        /// (defaults to `<artifact>.sig`).
+        #[arg(long, requires = "artifact")]
+        artifact_sig: Option<String>,
+        /// Path or HTTPS URL to the signed `weights.manifest.json`.
+        #[arg(long)]
+        weights_manifest: Option<String>,
+        /// Path or HTTPS URL to the detached ML-DSA-65 `.sig` for `--weights-manifest`
+        /// (defaults to `<weights-manifest>.sig`).
+        #[arg(long, requires = "weights_manifest")]
+        weights_manifest_sig: Option<String>,
+        /// Directory containing weight files to verify against `weights.manifest.json`
+        /// (defaults to the extracted plugin directory).
+        #[arg(long)]
+        weights_dir: Option<PathBuf>,
+        /// Skip Python virtual environment creation.
+        #[arg(long)]
+        skip_venv: bool,
+        /// Base model override.
+        #[arg(long)]
+        model: Option<String>,
+        /// Fine-tuned LoRA adapter path relative to the plugin dir (preserved on reinstall when omitted).
+        #[arg(long)]
+        adapter: Option<PathBuf>,
+    },
+    /// List installed plugins.
+    List,
+    /// Inspect installation and runtime status of a plugin.
+    Status {
+        /// Plugin identifier (`fae` or alias `personal-helper`).
+        name: String,
+    },
+    /// Remove an installed plugin.
+    Remove {
+        /// Plugin identifier (`fae` or alias `personal-helper`).
+        name: String,
+    },
+}
+
+/// `x0x voice` (`x0x fae`) sub-actions.
+#[derive(Subcommand)]
+enum VoiceSub {
+    /// Start the Fae local voice assistant sidecar.
+    Start {
+        /// Run in foreground instead of detaching.
+        #[arg(long)]
+        foreground: bool,
+        /// Trigger mode override (`push-to-talk`, `wake-word`, `always-listening`).
+        #[arg(long)]
+        trigger: Option<String>,
+        /// Inference backend override (`transformers`, `vllm`, `mlx`, `mock`).
+        #[arg(long)]
+        backend: Option<String>,
+        /// Path to `fae.toml`.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Stop the running Fae voice assistant sidecar.
+    Stop,
+    /// Check Fae voice assistant status.
+    Status,
 }
 
 /// `x0x ai` sub-actions.
@@ -3212,6 +3296,71 @@ async fn run(
                 },
             };
         }
+        Commands::Plugin { sub } => {
+            let x0x_home = x0x_identity::storage::default_home_dir().ok_or_else(|| {
+                anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)")
+            })?;
+            return match sub {
+                PluginSub::Install {
+                    name,
+                    artifact,
+                    artifact_sig,
+                    weights_manifest,
+                    weights_manifest_sig,
+                    weights_dir,
+                    skip_venv,
+                    model,
+                    adapter,
+                } => {
+                    commands::plugin::install(
+                        &x0x_home,
+                        &commands::plugin::PluginInstallOpts {
+                            name,
+                            artifact: artifact.as_deref(),
+                            artifact_sig: artifact_sig.as_deref(),
+                            weights_manifest: weights_manifest.as_deref(),
+                            weights_manifest_sig: weights_manifest_sig.as_deref(),
+                            weights_dir: weights_dir.as_deref(),
+                            skip_venv: *skip_venv,
+                            model: model.as_deref(),
+                            adapter: adapter.as_deref(),
+                        },
+                        format,
+                    )
+                    .await
+                }
+                PluginSub::List => commands::plugin::list(&x0x_home, format),
+                PluginSub::Status { name } => commands::plugin::status(&x0x_home, name, format),
+                PluginSub::Remove { name } => {
+                    commands::plugin::remove(&x0x_home, name, format).await
+                }
+            };
+        }
+        Commands::Voice { sub } => {
+            let x0x_home = x0x_identity::storage::default_home_dir().ok_or_else(|| {
+                anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)")
+            })?;
+            return match sub {
+                VoiceSub::Start {
+                    foreground,
+                    trigger,
+                    backend,
+                    config,
+                } => {
+                    commands::voice::start(
+                        &x0x_home,
+                        *foreground,
+                        trigger.as_deref(),
+                        backend.as_deref(),
+                        config.as_deref(),
+                        format,
+                    )
+                    .await
+                }
+                VoiceSub::Stop => commands::voice::stop(&x0x_home, format).await,
+                VoiceSub::Status => commands::voice::status(&x0x_home, format).await,
+            };
+        }
         Commands::Harness { sub } => match sub {
             HarnessSub::Who => return commands::harness::who(name, format).await,
             HarnessSub::Setup { target, remove } => {
@@ -4745,6 +4894,8 @@ async fn run(
         },
         Commands::Routes { .. }
         | Commands::Ai { .. }
+        | Commands::Plugin { .. }
+        | Commands::Voice { .. }
         | Commands::Mcp { .. }
         | Commands::Tree
         | Commands::Uninstall
@@ -4942,6 +5093,8 @@ x0x (v{VERSION})
     +-- routes             Print all 130 REST API routes
     +-- tree               This command tree
     +-- ws sessions        List WebSocket sessions
+    +-- plugin             Install or manage companion plugins (e.g. fae)
+    +-- voice / fae        Start, stop, or inspect the Fae voice sidecar
     +-- uninstall          Remove x0x binaries (keeps data)
     +-- purge              Remove ALL data and keys (destructive)
 ";

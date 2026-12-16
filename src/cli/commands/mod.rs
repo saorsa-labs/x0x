@@ -27,6 +27,7 @@ pub mod messaging;
 pub mod names;
 pub mod network;
 pub mod onboard;
+pub mod plugin;
 pub mod presence;
 pub mod purge;
 pub mod report;
@@ -36,6 +37,7 @@ pub mod store;
 pub mod tasks;
 pub mod upgrade;
 pub mod user_id;
+pub mod voice;
 pub mod ws;
 
 #[cfg(test)]
