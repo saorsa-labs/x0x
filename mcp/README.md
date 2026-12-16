@@ -56,6 +56,6 @@ The first registry publish happens only after the `0.65` release with the mainta
 
 Check all listing text against the implementation before publishing:
 
-- Claim only the six tools served by `src/cli/commands/mcp_tools.json` (`x0x_who`, `x0x_send`, `x0x_dm_send`, `x0x_inbox`, `x0x_ack`, `x0x_veto`).
+- Claim only the seven tools served by `src/cli/commands/mcp_tools.json` (`x0x_who`, `x0x_send`, `x0x_dm_send`, `x0x_inbox`, `x0x_ack`, `x0x_veto`, `x0x_wait`).
 - Do not quote any wake-delay or wake-latency figure.
 - State that direct messages between different owners require both owners to grant DM access.
