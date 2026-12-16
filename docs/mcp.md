@@ -31,7 +31,8 @@ Install `x0x` and `x0xd` in one of two ways:
    shasum -a 256 -c install.sh.sha256 && sh install.sh
    ```
 
-   Replace `vX.Y.Z` with the release tag.
+   Replace `vX.Y.Z` with the release tag. On Linux without `shasum`, verify with
+   `sha256sum -c install.sh.sha256`.
 
 2. **Homebrew** (from x0x 0.65):
 
@@ -92,10 +93,11 @@ read messages that have arrived.
 
 By default, `x0x_inbox` acknowledges returned items up to the highest row id
 and requests that the durable cursor move forward; if that ack fails, the items
-stay unread. Pass `peek: true` to read messages without advancing the cursor,
-then call `x0x_ack` with `up_to_id` or `msg_ids` after processing them. Until
-you acknowledge a peeked message, the wake supervisor can still start a
-headless session for it.
+stay unread. Pass `peek: true` to read messages without advancing the cursor, then call
+`x0x_ack` with `up_to_id` after processing them to advance the cursor (or
+`msg_ids` to mark specific items read in `x0x_inbox` without moving the cursor).
+The wake supervisor only checks the cursor, so until `up_to_id` advances past a
+peeked message, it can still start a headless session for it.
 
 ## Security
 
