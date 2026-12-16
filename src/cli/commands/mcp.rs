@@ -193,7 +193,21 @@ async fn dispatch_tool(rc: &mut RiderClient, name: &str, args: &Value) -> Result
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("missing message"))?;
             let sent = send_as(rc, args["group_id"].as_str(), false, target, message).await?;
-            Ok(sent.response)
+            let mut result = sent.response;
+            if !sent.warnings.is_empty() || !sent.notes.is_empty() {
+                if !result.is_object() {
+                    result = json!({ "response": result });
+                }
+                if let Some(obj) = result.as_object_mut() {
+                    if !sent.warnings.is_empty() {
+                        obj.insert("warnings".to_string(), json!(sent.warnings));
+                    }
+                    if !sent.notes.is_empty() {
+                        obj.insert("notes".to_string(), json!(sent.notes));
+                    }
+                }
+            }
+            Ok(result)
         }
         "x0x_dm_send" => {
             let daemon_agent_id = args["daemon_agent_id"]
@@ -332,5 +346,126 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
+    }
+
+    #[tokio::test]
+    async fn x0x_send_includes_warnings_and_notes_when_non_empty() {
+        use x0x_client::rider::{save_local_state, save_rider_token, HarnessLocalState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: "aa".repeat(32),
+            daemon_agent_id: "00".repeat(32),
+            group_id: "g1".to_string(),
+            token_id: 1,
+            family_id: 1,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["g1".to_string()],
+            scopes: vec!["inbox:read".to_string()],
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(dir.path(), &state).unwrap();
+        save_rider_token(dir.path(), "claude", "tok").unwrap();
+
+        let directory_body = json!({
+            "ok": true,
+            "harnesses": [
+                { "label": "gemini", "sub_agent_id": "bb".repeat(32), "group_id": "g1", "local": true },
+                { "label": "gemini", "qualified_label": "gemini@remote", "sub_agent_id": "cc".repeat(32), "group_id": "g2", "local": false }
+            ]
+        });
+
+        let app = axum::Router::new()
+            .route(
+                "/rider/directory",
+                axum::routing::get(move || {
+                    let body = directory_body.clone();
+                    async move { axum::Json(body) }
+                }),
+            )
+            .route(
+                "/groups/:gid/send",
+                axum::routing::post(
+                    move |axum::extract::Path(gid): axum::extract::Path<String>| async move {
+                        axum::Json(json!({ "ok": true, "msg_id": format!("msg-{gid}") }))
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let mut rc =
+            RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "claude")
+                .unwrap();
+
+        let call_send = |id: u64, target: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "x0x_send",
+                    "arguments": { "target": target, "message": "hi" }
+                }
+            })
+        };
+
+        // 1. Reachable target -> no warnings or notes keys.
+        let resp_ok = handle_rpc(&mut rc, &call_send(1, "bb".repeat(32).as_str()))
+            .await
+            .unwrap();
+        assert_eq!(resp_ok["result"]["isError"], json!(false));
+        let payload_ok: Value =
+            serde_json::from_str(resp_ok["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(payload_ok["ok"], json!(true));
+        assert!(payload_ok.get("warnings").is_none(), "{payload_ok}");
+        assert!(payload_ok.get("notes").is_none(), "{payload_ok}");
+
+        // 2. Partial reachability -> includes non-empty warnings array, omits notes.
+        let resp_warn = handle_rpc(&mut rc, &call_send(2, "gemini")).await.unwrap();
+        assert_eq!(resp_warn["result"]["isError"], json!(false));
+        let payload_warn: Value =
+            serde_json::from_str(resp_warn["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let warnings = payload_warn["warnings"].as_array().unwrap();
+        assert!(!warnings.is_empty(), "{payload_warn}");
+        assert!(
+            warnings[0].as_str().unwrap().contains("gemini@remote"),
+            "{payload_warn}"
+        );
+        assert!(payload_warn.get("notes").is_none(), "{payload_warn}");
+
+        // 3. Unknown 64-hex target -> includes non-empty notes array, omits warnings.
+        let resp_note = handle_rpc(&mut rc, &call_send(3, &"ee".repeat(32)))
+            .await
+            .unwrap();
+        assert_eq!(resp_note["result"]["isError"], json!(false));
+        let payload_note: Value =
+            serde_json::from_str(resp_note["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let notes = payload_note["notes"].as_array().unwrap();
+        assert!(!notes.is_empty(), "{payload_note}");
+        assert!(
+            notes[0].as_str().unwrap().contains("unknown"),
+            "{payload_note}"
+        );
+        assert!(payload_note.get("warnings").is_none(), "{payload_note}");
+
+        let _ = tx.send(());
     }
 }
