@@ -774,6 +774,7 @@ pub(super) async fn ws_direct_handler(
     >,
     session: Option<axum::extract::Extension<crate::server::auth::SessionLink>>,
 ) -> impl IntoResponse {
+    state.record_owner_history_read(&actor);
     let (visible_gui, session_token) = crate::gui::parse_gui_ws_query(raw.as_deref());
     let socket_tx = detach_ws_session(
         state,
@@ -1957,6 +1958,11 @@ async fn handle_ws_command(
         }
 
         WsInbound::Subscribe { topics, backfill } => {
+            if backfill.is_some() {
+                state.record_owner_history_read(&crate::server::rider_auth::ActorContext::Owner {
+                    durable: durable_owner,
+                });
+            }
             // Shared fan-out: one gossip subscription per topic, broadcast to all WS sessions
             let mut handles = Vec::new();
             let already_subscribed = {

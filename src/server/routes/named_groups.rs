@@ -27417,6 +27417,7 @@ pub(in crate::server) async fn get_group_public_messages(
     // extractor. The actor stays: the ADR-0066 §3a annotation below is
     // actor-scoped and must not drift from `GET /history`.
     let stable_id = access.stable_id().to_string();
+    state.record_owner_history_read(&actor);
 
     // #2124: past the cap of listeners for groups with no stored record,
     // the read starts no listener. It still serves any stored history.
@@ -62346,6 +62347,9 @@ pub(in crate::server) mod tests {
             agent,
             history_record_topics: Vec::new(),
             history_config: x0x::history::HistoryConfig::default(),
+            last_owner_read_ms: std::sync::atomic::AtomicU64::new(
+                crate::server::state::unix_now_ms(),
+            ),
             groups_config: crate::server::DaemonGroupsConfig::default(),
             report_config: crate::server::DaemonReportConfig::default(),
             subscriptions: RwLock::new(HashMap::new()),

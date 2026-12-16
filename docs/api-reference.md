@@ -4230,7 +4230,7 @@ Local, per-daemon history store for `dm:` / `group:` / `topic:` scopes.
 | GET | `/history/scopes` | `x0x history scopes [--after-scope S] [--limit N]` | Enumerate the scopes that hold retained rows, with per-scope row count and newest `seen_at_ms` |
 | GET | `/history/message/:msg_id` | `x0x history message <MSG_ID>` | Point lookup of one row by exposed `msg_id` (`?scope=` for canonical group ids; 404 when absent, 400 malformed) |
 | GET | `/history/search` | `x0x history search [SCOPE] <QUERY>` | Full-text search over text payloads. `scope` is **optional**: omitted, it searches every retained scope |
-| GET | `/history/stats` | `x0x history stats` | Row counts, database size, retention bounds |
+| GET | `/history/stats` | `x0x history stats` | Row counts, database size, retention bounds (`effective_max_age_days`, `readers_present`, `retention.{max_bytes,max_age_days,reader_max_age_days,no_reader_max_age_days,scope_limits}`) |
 | GET | `/history/policy` | `x0x history policy` | Local history policy in force (ADR 0116): rules, defaults, protected groups, counters. **Owner-only** (durable token) |
 | POST | `/history/retain` | `x0x history retain [--max-rows N] [--budget-ms MS]` | Trim local history now under its startup policy, within a row and time budget (ADR 0116). **Owner-only** (durable token) |
 | DELETE | `/history` | `x0x history purge <SCOPE>` | Purge one scope from the local store (local-only). 409 `history_retention_busy` while a retention operation runs |

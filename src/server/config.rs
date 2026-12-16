@@ -624,4 +624,41 @@ enabled = false
         let t = root("[history]\nenabled = false\n");
         assert!(diagnose_section_placement(&t).is_empty());
     }
+
+    #[test]
+    fn daemon_config_history_absent_defaults_to_90_7() {
+        let (config, ignored) = parse_with_ignored_keys("").expect("empty config parses");
+        assert!(ignored.is_empty(), "got ignored keys: {ignored:?}");
+        assert!(config.history.enabled);
+        assert_eq!(config.history.max_age_days, 0);
+        assert_eq!(config.history.reader_max_age_days, 90);
+        assert_eq!(config.history.no_reader_max_age_days, 7);
+    }
+
+    #[test]
+    fn daemon_config_history_section_missing_age_keys_defaults_to_90_7() {
+        let src = "[history]\nmax_bytes = 123456\n";
+        let (config, ignored) = parse_with_ignored_keys(src).expect("config parses");
+        assert!(ignored.is_empty(), "got ignored keys: {ignored:?}");
+        assert!(config.history.enabled);
+        assert_eq!(config.history.max_bytes, 123_456);
+        assert_eq!(config.history.max_age_days, 0);
+        assert_eq!(config.history.reader_max_age_days, 90);
+        assert_eq!(config.history.no_reader_max_age_days, 7);
+    }
+
+    #[test]
+    fn daemon_config_history_explicit_age_keys_including_zero_honoured() {
+        let src = "[history]\n\
+                   enabled = false\n\
+                   reader_max_age_days = 0\n\
+                   no_reader_max_age_days = 14\n\
+                   max_age_days = 3\n";
+        let (config, ignored) = parse_with_ignored_keys(src).expect("config parses");
+        assert!(ignored.is_empty(), "got ignored keys: {ignored:?}");
+        assert!(!config.history.enabled);
+        assert_eq!(config.history.reader_max_age_days, 0);
+        assert_eq!(config.history.no_reader_max_age_days, 14);
+        assert_eq!(config.history.max_age_days, 3);
+    }
 }
