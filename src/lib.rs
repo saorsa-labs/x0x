@@ -29638,12 +29638,7 @@ impl Agent {
             poll_interval,
             std::sync::Arc::clone(&self.resume_clock)
                 as std::sync::Arc<dyn connect::resume::ResumeClock>,
-            std::sync::Arc::new(|| {
-                collect_local_interface_addrs(0)
-                    .into_iter()
-                    .map(|addr| addr.ip())
-                    .collect()
-            }),
+            std::sync::Arc::new(connect::resume::collect_resume_local_interface_ips),
             None,
         );
     }
@@ -54692,21 +54687,18 @@ mod tests {
                 resume_detect_jump_secs: 15,
                 interface_poll_secs: 5,
                 debounce: std::time::Duration::from_millis(20),
+                resume_sweep_cooldown_secs: 0,
             },
             Some(std::time::Duration::from_millis(20)),
             std::sync::Arc::clone(&clock) as std::sync::Arc<dyn connect::resume::ResumeClock>,
             std::sync::Arc::new(move || local_ips_reader.lock().expect("ips").clone()),
-            None,
+            Some(std::sync::Arc::new(std::collections::BTreeSet::new)),
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        // First ExternalAddressDiscovered establishes (or repeats) baseline without triggering resume.
-        let baseline_ext = alice_net
-            .external_addr()
-            .await
-            .unwrap_or_else(|| "198.51.100.1:5483".parse().expect("sa"));
+        // First ExternalAddressDiscovered establishes baseline without triggering resume.
         alice_net.emit_event(network::NetworkEvent::ExternalAddressDiscovered {
-            address: baseline_ext,
+            address: "198.52.100.1:5483".parse().expect("sa"),
         });
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), resume_rx.recv())
@@ -54715,12 +54707,14 @@ mod tests {
             "initial external address must only record baseline"
         );
 
-        // Changed ExternalAddressDiscovered triggers ExternalAddrChange, probes live bob
-        // (stays connected), resets reconnector wake flag, and publishes an announcement.
+        // Changed ExternalAddressDiscovered (3 stable reports) triggers ExternalAddrChange,
+        // probes live bob (stays connected), resets reconnector wake flag, and re-announces.
         clock.set(1_800_000_005, 5);
-        alice_net.emit_event(network::NetworkEvent::ExternalAddressDiscovered {
-            address: "203.0.113.9:5483".parse().expect("sa"),
-        });
+        for _ in 0..connect::resume::DEFAULT_EXTERNAL_ADDR_STABLE_POLLS {
+            alice_net.emit_event(network::NetworkEvent::ExternalAddressDiscovered {
+                address: "203.0.114.9:5483".parse().expect("sa"),
+            });
+        }
         let ext_ev = tokio::time::timeout(std::time::Duration::from_secs(3), resume_rx.recv())
             .await
             .expect("external addr resume timeout")
@@ -54927,15 +54921,15 @@ mod tests {
         let ext_fn = std::sync::Arc::new(move || {
             let n = poll_count_for_ext.fetch_add(1, Ordering::AcqRel);
             if n == 0 {
-                return ["198.51.100.1".parse().expect("ip")].into_iter().collect();
+                return ["198.52.100.1".parse().expect("ip")].into_iter().collect();
             }
             clock_for_ext.set(1_800_000_000 + (n as u64) * 5, (n as u64) * 5);
             if stable_mode_for_ext.load(Ordering::Acquire) {
-                ["203.0.113.99".parse().expect("ip")].into_iter().collect()
+                ["203.0.114.99".parse().expect("ip")].into_iter().collect()
             } else if n % 2 == 1 {
-                ["203.0.113.1".parse().expect("ip")].into_iter().collect()
+                ["203.0.114.1".parse().expect("ip")].into_iter().collect()
             } else {
-                ["198.51.100.2".parse().expect("ip")].into_iter().collect()
+                ["198.52.100.2".parse().expect("ip")].into_iter().collect()
             }
         });
 
@@ -54944,6 +54938,7 @@ mod tests {
                 resume_detect_jump_secs: 15,
                 interface_poll_secs: 5,
                 debounce: std::time::Duration::from_millis(10),
+                resume_sweep_cooldown_secs: 60,
             },
             Some(std::time::Duration::from_millis(15)),
             std::sync::Arc::clone(&clock) as std::sync::Arc<dyn connect::resume::ResumeClock>,

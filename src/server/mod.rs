@@ -3649,6 +3649,7 @@ async fn serve_with_options_inner(
                     resume_detect_jump_secs: config.network.resume_detect_jump_secs,
                     interface_poll_secs: config.network.interface_poll_secs,
                     debounce: x0x::connect::resume::DEFAULT_RESUME_DEBOUNCE,
+                    resume_sweep_cooldown_secs: config.network.resume_sweep_cooldown_secs,
                 });
             let resume_wake_tx = wake_tx.clone();
             let resume_broadcast_tx = state.broadcast_tx.clone();

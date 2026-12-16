@@ -4173,21 +4173,22 @@ impl NetworkNode {
         Some(node.quic()?.status().await)
     }
 
-    /// Return the canonical set of external IP addresses currently observed
-    /// across live connections, falling back to [`Self::external_addr`] when
-    /// full node status is unavailable.
+    /// Return the canonical set of globally routable external IP addresses
+    /// currently observed across live connections without rebuilding full
+    /// [`ant_quic::NodeStatus`].
     pub async fn observed_external_ips(&self) -> std::collections::BTreeSet<std::net::IpAddr> {
-        if let Some(status) = self.node_status().await {
-            return status
-                .external_addrs
-                .into_iter()
-                .map(|addr| normalize_v4_mapped_addr(addr).ip())
-                .collect();
-        }
-        self.external_addr()
-            .await
-            .map(|addr| normalize_v4_mapped_addr(addr).ip())
+        let Some(node) = self.node.read().await.as_ref().cloned() else {
+            return std::collections::BTreeSet::new();
+        };
+        let Some(quic) = node.quic() else {
+            return std::collections::BTreeSet::new();
+        };
+        quic.inner_endpoint()
+            .all_external_addrs()
             .into_iter()
+            .chain(quic.external_addr())
+            .map(|addr| normalize_v4_mapped_addr(addr).ip())
+            .filter(|ip| crate::is_globally_routable(*ip))
             .collect()
     }
 

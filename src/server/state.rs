@@ -647,6 +647,11 @@ pub struct DaemonNetworkConfig {
     /// changes (`[network] interface_poll_secs`, default `5`, `0` disables).
     #[serde(default = "default_interface_poll_secs")]
     pub interface_poll_secs: u64,
+
+    /// Minimum cooldown (seconds) between non-sleep resume sweeps
+    /// (`[network] resume_sweep_cooldown_secs`, default `60`, `0` disables).
+    #[serde(default = "default_resume_sweep_cooldown_secs")]
+    pub resume_sweep_cooldown_secs: u64,
 }
 
 impl DaemonNetworkConfig {
@@ -721,6 +726,7 @@ impl Default for DaemonNetworkConfig {
             force_advertise_public: false,
             resume_detect_jump_secs: DEFAULT_RESUME_DETECT_JUMP_SECS,
             interface_poll_secs: DEFAULT_INTERFACE_POLL_SECS,
+            resume_sweep_cooldown_secs: DEFAULT_RESUME_SWEEP_COOLDOWN_SECS,
         }
     }
 }
@@ -797,6 +803,9 @@ pub const DEFAULT_RESUME_DETECT_JUMP_SECS: u64 =
     x0x::connect::resume::DEFAULT_RESUME_DETECT_JUMP_SECS;
 /// Default interface/sleep-wake poll interval in seconds (`[network] interface_poll_secs`).
 pub const DEFAULT_INTERFACE_POLL_SECS: u64 = x0x::connect::resume::DEFAULT_INTERFACE_POLL_SECS;
+/// Default cooldown in seconds between non-sleep resume sweeps (`[network] resume_sweep_cooldown_secs`).
+pub const DEFAULT_RESUME_SWEEP_COOLDOWN_SECS: u64 =
+    x0x::connect::resume::DEFAULT_RESUME_SWEEP_COOLDOWN_SECS;
 
 fn default_resume_detect_jump_secs() -> u64 {
     DEFAULT_RESUME_DETECT_JUMP_SECS
@@ -804,6 +813,10 @@ fn default_resume_detect_jump_secs() -> u64 {
 
 fn default_interface_poll_secs() -> u64 {
     DEFAULT_INTERFACE_POLL_SECS
+}
+
+fn default_resume_sweep_cooldown_secs() -> u64 {
+    DEFAULT_RESUME_SWEEP_COOLDOWN_SECS
 }
 
 fn default_auto_promote_public() -> bool {
@@ -2997,21 +3010,24 @@ abort_on_stall = true
         let default_cfg = DaemonNetworkConfig::default();
         assert_eq!(default_cfg.resume_detect_jump_secs, 15);
         assert_eq!(default_cfg.interface_poll_secs, 5);
+        assert_eq!(default_cfg.resume_sweep_cooldown_secs, 60);
 
         let empty: DaemonConfig = toml::from_str("").expect("empty config parses");
         assert_eq!(empty.network.resume_detect_jump_secs, 15);
         assert_eq!(empty.network.interface_poll_secs, 5);
+        assert_eq!(empty.network.resume_sweep_cooldown_secs, 60);
 
         let (overridden, ignored) = super::super::config::parse_with_ignored_keys(
-            "[network]\nresume_detect_jump_secs = 30\ninterface_poll_secs = 2\n",
+            "[network]\nresume_detect_jump_secs = 30\ninterface_poll_secs = 2\nresume_sweep_cooldown_secs = 120\n",
         )
         .expect("override parses");
         assert!(ignored.is_empty(), "expected no ignored keys: {ignored:?}");
         assert_eq!(overridden.network.resume_detect_jump_secs, 30);
         assert_eq!(overridden.network.interface_poll_secs, 2);
+        assert_eq!(overridden.network.resume_sweep_cooldown_secs, 120);
 
         let (disabled, ignored_zero) = super::super::config::parse_with_ignored_keys(
-            "[network]\nresume_detect_jump_secs = 0\ninterface_poll_secs = 0\n",
+            "[network]\nresume_detect_jump_secs = 0\ninterface_poll_secs = 0\nresume_sweep_cooldown_secs = 0\n",
         )
         .expect("zero disables parses");
         assert!(
@@ -3020,5 +3036,6 @@ abort_on_stall = true
         );
         assert_eq!(disabled.network.resume_detect_jump_secs, 0);
         assert_eq!(disabled.network.interface_poll_secs, 0);
+        assert_eq!(disabled.network.resume_sweep_cooldown_secs, 0);
     }
 }
