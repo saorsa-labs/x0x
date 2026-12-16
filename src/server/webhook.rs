@@ -120,6 +120,10 @@ pub struct WebhookConfig {
     /// Maximum Unicode scalar characters retained in `text` under `full` mode.
     #[serde(default = "default_max_text_chars")]
     pub max_text_chars: usize,
+    /// Deliver owner-issued rider chat in listed `group:<group_id>` selectors while
+    /// keeping owner-agent self-posts, DMs, mentions, and raw topics suppressed.
+    #[serde(default)]
+    pub include_local_riders: bool,
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) allow_insecure_loopback_for_test: bool,
@@ -141,6 +145,7 @@ impl Default for WebhookConfig {
             max_per_day: default_max_per_day(),
             body_mode: WebhookBodyMode::Full,
             max_text_chars: default_max_text_chars(),
+            include_local_riders: false,
             #[cfg(test)]
             allow_insecure_loopback_for_test: false,
         }
@@ -553,6 +558,7 @@ pub(crate) struct ValidatedWebhook {
     max_per_day: u32,
     body_mode: WebhookBodyMode,
     max_text_chars: usize,
+    include_local_riders: bool,
     allow_insecure_loopback_for_test: bool,
 }
 
@@ -642,6 +648,7 @@ impl ValidatedWebhook {
             max_per_day: cfg.max_per_day,
             body_mode: cfg.body_mode,
             max_text_chars: cfg.max_text_chars,
+            include_local_riders: cfg.include_local_riders,
             allow_insecure_loopback_for_test: allow_test_loopback,
         })
     }
@@ -1999,34 +2006,81 @@ pub(super) async fn webhooks_diagnostics(
     }))
 }
 
-async fn is_echo_author(state: &AppState, author_hex: &str, rider_sub_id: Option<&str>) -> bool {
-    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
-    let author_lower = author_hex.to_ascii_lowercase();
-    if author_lower == local_hex {
-        return true;
-    }
-    let certs = state.agent.owner_issued_certificates().await;
-    is_echo_author_with_roster(&local_hex, &certs, &author_lower, rider_sub_id)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EchoClassification {
+    External,
+    OwnerRider,
+    OwnerSelf,
 }
 
+impl EchoClassification {
+    pub(crate) fn is_suppressed(self, include_local_riders: bool) -> bool {
+        match self {
+            Self::External => false,
+            Self::OwnerSelf => true,
+            Self::OwnerRider => !include_local_riders,
+        }
+    }
+}
+
+async fn classify_echo_author(
+    state: &AppState,
+    author_hex: &str,
+    rider_sub_id: Option<&str>,
+) -> EchoClassification {
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+    if rider_sub_id.is_none() && author_hex.eq_ignore_ascii_case(&local_hex) {
+        return EchoClassification::OwnerSelf;
+    }
+    let certs = state.agent.owner_issued_certificates().await;
+    classify_echo_author_with_roster(&local_hex, &certs, author_hex, rider_sub_id)
+}
+
+pub(crate) fn classify_echo_author_with_roster(
+    local_hex: &str,
+    certs: &[x0x::OwnerIssuedCert],
+    author_hex: &str,
+    rider_sub_id: Option<&str>,
+) -> EchoClassification {
+    // Check rider provenance before `author_hex == local_hex` because local
+    // rider group sends are signed by this daemon's key with verified
+    // `rider_provenance.sub_agent_id`.
+    let sub_is_owner_rider = rider_sub_id.is_some_and(|sub| {
+        !sub.eq_ignore_ascii_case(local_hex)
+            && certs
+                .iter()
+                .any(|c| c.mode == CertMode::Rider && c.agent_id.eq_ignore_ascii_case(sub))
+    });
+    if sub_is_owner_rider {
+        return EchoClassification::OwnerRider;
+    }
+    if author_hex.eq_ignore_ascii_case(local_hex) {
+        return EchoClassification::OwnerSelf;
+    }
+    let author_is_owner_rider = certs
+        .iter()
+        .any(|c| c.mode == CertMode::Rider && c.agent_id.eq_ignore_ascii_case(author_hex));
+    if author_is_owner_rider {
+        return EchoClassification::OwnerRider;
+    }
+    EchoClassification::External
+}
+
+async fn is_echo_author(state: &AppState, author_hex: &str, rider_sub_id: Option<&str>) -> bool {
+    classify_echo_author(state, author_hex, rider_sub_id)
+        .await
+        .is_suppressed(false)
+}
+
+#[cfg(test)]
 pub(crate) fn is_echo_author_with_roster(
     local_hex: &str,
     certs: &[x0x::OwnerIssuedCert],
     author_hex: &str,
     rider_sub_id: Option<&str>,
 ) -> bool {
-    let author_lower = author_hex.to_ascii_lowercase();
-    if author_lower == local_hex.to_ascii_lowercase() {
-        return true;
-    }
-    let rider_sub_lower = rider_sub_id.map(str::to_ascii_lowercase);
-    certs.iter().any(|c| {
-        c.mode == CertMode::Rider
-            && (c.agent_id.eq_ignore_ascii_case(&author_lower)
-                || rider_sub_lower
-                    .as_deref()
-                    .is_some_and(|sub| c.agent_id.eq_ignore_ascii_case(sub)))
-    })
+    classify_echo_author_with_roster(local_hex, certs, author_hex, rider_sub_id)
+        .is_suppressed(false)
 }
 
 async fn resolve_from_name(state: &AppState, agent_hex: &str) -> Option<String> {
@@ -2418,7 +2472,16 @@ async fn emit_group_public_message(
         .rider_provenance
         .as_ref()
         .map(|rp| rp.sub_agent_id.as_str());
-    if is_echo_author(state, &pm.author_agent_id, rider_sub).await {
+    if let Some(sub) = rider_sub {
+        if delivery_gate::stored_sender_delivery_refused(state, sub).await {
+            return;
+        }
+    }
+    let echo = classify_echo_author(state, &pm.author_agent_id, rider_sub).await;
+    if !subscribers
+        .iter()
+        .any(|sub| !echo.is_suppressed(sub.config.include_local_riders))
+    {
         return;
     }
     let topic = public_topic_for(stable_group_id);
@@ -2426,6 +2489,9 @@ async fn emit_group_public_message(
     let dedupe_key = group_dedupe_key(&pm.author_agent_id, pm.timestamp, &pm.signature);
     let msg_id = pm.msg_id();
     for sub in subscribers {
+        if echo.is_suppressed(sub.config.include_local_riders) {
+            continue;
+        }
         if let Some(seen_ms) = backfill_row_seen_ms {
             let Some(sub_since_ms) = sub.backfill_since_ms else {
                 continue;

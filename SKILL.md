@@ -288,9 +288,10 @@ max_per_hour = 6
 max_per_day = 60
 body_mode = "full"                                        # or "metadata" (no text)
 max_text_chars = 2000
+include_local_riders = false                              # true: deliver owner-rider group:<gid> chat
 ```
 
-Both secret files must be `0600` (group/world-readable files are refused) and are zeroized in memory. Unverified DMs and unsigned/unverified topic messages are dropped; when `dm_allowlist` is non-empty, only verified DMs from listed senders are delivered. Fast lane (`fast_window_ms`) carries verified DMs and mentions; group/topic events coalesce in `batch_window_ms`. Hard `max_per_hour` / `max_per_day` caps persist across restarts, holding excess items and sending fast items first with `"rate_limited": true`. Inspect delivery health (never secrets) with `GET /diagnostics/webhooks` (durable owner token only; riders `403`).
+Both secret files must be `0600` (group/world-readable files are refused) and are zeroized in memory. Unverified DMs and unsigned/unverified topic messages are dropped; when `dm_allowlist` is non-empty, only verified DMs from listed senders are delivered. Set `include_local_riders = true` to deliver owner-issued rider chat in listed `group:<gid>` selectors (owner self-posts, DMs, mentions, and raw topics stay suppressed). Fast lane (`fast_window_ms`) carries verified DMs and mentions; group/topic events coalesce in `batch_window_ms`. Hard `max_per_hour` / `max_per_day` caps persist across restarts, holding excess items and sending fast items first with `"rate_limited": true`. Inspect delivery health (never secrets) with `GET /diagnostics/webhooks` (durable owner token only; riders `403`).
 
 Each signed POST carries `X-X0x-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`:
 
