@@ -800,8 +800,10 @@ contains the same sentence as the startup error log. See
 ### Agent identity response
 
 `GET /agent` returns `agent_id`, `machine_id`, `user_id` (or `null`),
-`agent_public_key`, `kem_public_key_b64` and, when they are set, the profile
-names `human_name`, `display_name` and `machine_name`.
+`agent_public_key`, `kem_public_key_b64`, `user_identity_consented` (boolean
+indicating whether this daemon has consented to publicly announce its user
+identity), and, when they are set, the profile names `human_name`,
+`display_name` and `machine_name`.
 
 - `agent_public_key` — the agent's ML-DSA-65 public key in hex (1952 bytes,
   3904 hex characters). `agent_id` is the SHA-256 of the domain separator
@@ -4682,7 +4684,15 @@ a typed `403`.
 ```
 
 - `grantee_user` or `grantee_agent` (64-hex): set exactly one, else `400`.
-- `agents` (required, non-empty): this owner's agents to share.
+- `agents` (optional when `all_own_agents: true`, otherwise required and
+  non-empty): this owner's agents to share. Cannot be combined with
+  `all_own_agents: true` (`400`).
+- `all_own_agents` (optional boolean, default `false`): automatically include
+  this daemon plus every non-revoked own daemon whose `AgentCertificate` is in
+  the local discovery cache (excluding `CertMode::Rider` entries; cross-owner
+  rider DMs travel through their host daemons). Note: `POST /grants` sets
+  `deny_unknown_fields`, so sending `all_own_agents` to an older daemon returns
+  `400` rather than being ignored.
 - `caps` (required, non-empty): any of `"dm"`, `"exec"`, `"group_invite"`,
   `"call"`, `{"connect":{"ports":[...]}}`,
   `{"data":{"group":"<stable group id>","store":"<name>","access":"ro"|"rw"}}`.
@@ -4718,6 +4728,19 @@ a typed `403`.
 
 An install with no owner identity (user key) answers `409`.
 
+The `POST /grants` response also includes:
+
+- `user_identity_consented`: boolean indicating whether this daemon currently
+  has `include_user_identity` consent enabled.
+- `warning` (present only when `grantee_user` is set and
+  `user_identity_consented` is `false`): reminds the caller to run
+  `x0x announce --include-user --consent` on each of their daemons so peer
+  daemons can verify their certificates.
+- `skipped_agents` (present when `all_own_agents: true`): list of
+  `{"agent_id": "<64-hex>", "reason": "..."}` entries for own roster/local
+  candidates excluded from `grant.agents` (e.g. `"certificate_not_in_cache"`,
+  `"rider_excluded"`, `"revoked"`, or `"local_agent_not_certified"`).
+
 Each `delivery` entry in the response reports `envelope`: `"v1"` or `"v2"`
 (which payload that recipient was sent, or queued with — a failed v2
 recipient is queued with its signed names, and every outbox retry resends
@@ -4741,10 +4764,20 @@ recipient's current advert lacks the bit, so the recipient must upgrade.
 body as a literal, `@path`, a bare path, or `-` for stdin, plus the optional
 `--no-names` flag.
 
+`x0x grant dm` is the one-step cross-owner DM grant command (grant DM access):
+
+1. Both owners share their 64-hex `user_id` (`x0x agent user-id`).
+2. Each owner runs `x0x announce --include-user --consent` on each of their
+   daemons (or passes `--announce` on `x0x grant dm` for the local daemon).
+3. Each owner runs `x0x grant dm --user <PEER_USER_ID>` (or `--agent <AGENT_ID>`
+   for a user-less peer), which sends `POST /grants` with
+   `"all_own_agents": true`, `"caps": ["dm"]`, and the 90-day default TTL
+   (`7776000` s, overridable via `--ttl-secs`).
+
 | Method | Endpoint | CLI | Purpose |
 |---|---|---|---|
 | GET | `/grants` | `x0x grant list` | List share grants this install's owner issued, with status |
-| POST | `/grants` | `x0x grant issue <GRANT_JSON>` | Sign a share grant with the owner key, store it, and deliver it by durable DM |
+| POST | `/grants` | `x0x grant issue <GRANT_JSON>` / `x0x grant dm --user <id>` | Sign a share grant with the owner key, store it, and deliver it by durable DM |
 | DELETE | `/grants/:id` | `x0x grant revoke <id>` | Revoke a share grant (owner key; revocation gossiped on `x0x.revocation.v3` and pushed directly to capable recipients) |
 | GET | `/grants/received` | `x0x grant received` | List share grants that name this install as grantee |
 | GET | `/grants/data/:agent/:group/:store` | `x0x grant data keys <agent> <group> <store>` | List the keys of a store on a granted agent, read through a received `ShareCap::Data` grant (#1094). `:group` is the stable group id and `:store` the store name, as in the grant. Returns `keys` (`key`, `content_type`, `size`, `updated_at`) and `truncated`. 403 when the granted agent holds no grant that covers the read; 503 when it does not hold the store open; 424 when the agent does not advertise `data_read_v1`; 504 when no reply comes within 15 s. Durable owner token |

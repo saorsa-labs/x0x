@@ -111,6 +111,27 @@ pub const MAX_SHARE_GRANT_LIFETIME_SECS: u64 = 90 * 24 * 60 * 60;
 /// an owner that is still online.
 pub const MAX_SHARE_GRANT_START_LEAD_SECS: u64 = 600;
 
+/// An own agent skipped during automatic own-daemon grant resolution, with the
+/// machine-readable reason why it was not included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedOwnAgent {
+    /// Hex-encoded 32-byte agent id.
+    pub agent_id: String,
+    /// Why this candidate was excluded (`"revoked"`, `"rider_excluded"`,
+    /// `"certificate_not_in_cache"`, or `"local_agent_not_certified"`).
+    pub reason: String,
+}
+
+/// Result of resolving this owner's grantable daemon agents for
+/// `all_own_agents`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnGrantAgentsResolution {
+    /// Certified, non-revoked own daemon agent ids suitable for `grant.agents`.
+    pub agents: Vec<AgentId>,
+    /// Own candidates from the owner roster or local daemon that were excluded.
+    pub skipped: Vec<SkippedOwnAgent>,
+}
+
 /// Who a grant is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2245,6 +2266,30 @@ impl crate::Agent {
     }
 
     /// Whether `agent` is this daemon's own agent (with a certificate from
+    /// `owner`) or has a cached valid certificate chaining to `owner`.
+    async fn agent_is_certified_locally_or_in_cache(
+        &self,
+        agent: &AgentId,
+        owner: &UserId,
+    ) -> bool {
+        let now = unix_now_secs();
+        if *agent == self.agent_id() {
+            return self.identity.agent_certificate().is_some_and(|cert| {
+                crate::owner_trust::certificate_chains_to_owner(owner, agent, cert, false, now)
+            });
+        }
+        let cert = self
+            .identity_discovery_cache
+            .read()
+            .await
+            .get(agent)
+            .and_then(|entry| entry.agent_certificate.clone());
+        cert.is_some_and(|cert| {
+            crate::owner_trust::certificate_chains_to_owner(owner, agent, &cert, false, now)
+        })
+    }
+
+    /// Whether `agent` is this daemon's own agent (with a certificate from
     /// `owner`), has a cached valid certificate chaining to `owner`, or has an
     /// active certificate issued by this owner in the local issuance journal.
     async fn agent_is_certified_by(&self, agent: &AgentId, owner: &UserId) -> bool {
@@ -2254,37 +2299,134 @@ impl crate::Agent {
                 return false;
             }
         }
-        let now = unix_now_secs();
-        let certified = if *agent == self.agent_id() {
-            self.identity.agent_certificate().is_some_and(|cert| {
-                crate::owner_trust::certificate_chains_to_owner(owner, agent, cert, false, now)
-            })
+        let certified = if self
+            .agent_is_certified_locally_or_in_cache(agent, owner)
+            .await
+        {
+            true
         } else {
-            let cert = self
-                .identity_discovery_cache
-                .read()
+            let now = unix_now_secs();
+            self.owner_journal_certificate_for(agent)
                 .await
-                .get(agent)
-                .and_then(|entry| entry.agent_certificate.clone());
-            if cert.is_some_and(|cert| {
-                crate::owner_trust::certificate_chains_to_owner(owner, agent, &cert, false, now)
-            }) {
-                true
-            } else {
-                self.owner_journal_certificate_for(agent)
-                    .await
-                    .is_some_and(|cert| {
-                        crate::owner_trust::certificate_chains_to_owner(
-                            owner, agent, &cert, false, now,
-                        )
-                    })
-            }
+                .is_some_and(|cert| {
+                    crate::owner_trust::certificate_chains_to_owner(owner, agent, &cert, false, now)
+                })
         };
         if !certified {
             return false;
         }
         let revoked = self.revocation_set.read().await;
         !revoked.revocation_resync_required() && !revoked.is_agent_revoked(agent)
+    }
+
+    /// Resolve this owner's certified, non-revoked daemon agents for
+    /// `all_own_agents` grants, keeping certificate verification strict
+    /// (local agent certificate plus cached verified certificates) and
+    /// reporting any excluded roster/local candidates with their reason.
+    ///
+    /// Riders (`CertMode::Rider`) are never listed in `grant.agents` (cross-owner
+    /// rider DMs travel through their host daemons).
+    pub async fn resolve_own_grant_agents(
+        &self,
+    ) -> Result<OwnGrantAgentsResolution, ShareGrantError> {
+        let owner_key = self.identity.user_keypair().ok_or_else(|| {
+            ShareGrantError::Invalid("share grants need an owner identity (user key)".into())
+        })?;
+        let owner = owner_key.user_id();
+        let roster = self.owner_issued_certificates().await;
+        let mut roster_modes: BTreeMap<[u8; 32], crate::profile::CertMode> = BTreeMap::new();
+        let mut candidates: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let local_agent = self.agent_id();
+        candidates.insert(local_agent.0);
+
+        for record in roster {
+            let Ok(bytes) = hex::decode(&record.agent_id) else {
+                continue;
+            };
+            let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+                continue;
+            };
+            roster_modes.insert(arr, record.mode);
+            candidates.insert(arr);
+        }
+
+        {
+            let cache = self.identity_discovery_cache.read().await;
+            for (agent_id, entry) in cache.iter() {
+                let owns_entry = entry
+                    .agent_certificate
+                    .as_ref()
+                    .and_then(|c| c.user_id().ok())
+                    .is_some_and(|u| u == owner);
+                if owns_entry {
+                    candidates.insert(agent_id.0);
+                }
+            }
+        }
+
+        let revoked_candidates: BTreeSet<[u8; 32]> = {
+            let revoked = self.revocation_set.read().await;
+            candidates
+                .iter()
+                .copied()
+                .filter(|raw| revoked.is_agent_revoked(&AgentId(*raw)))
+                .collect()
+        };
+
+        let mut agents = Vec::new();
+        let mut skipped = Vec::new();
+        for raw in candidates {
+            let candidate = AgentId(raw);
+            if candidate == local_agent {
+                if revoked_candidates.contains(&raw) {
+                    skipped.push(SkippedOwnAgent {
+                        agent_id: hex::encode(candidate.as_bytes()),
+                        reason: "revoked".to_string(),
+                    });
+                } else if self
+                    .agent_is_certified_locally_or_in_cache(&candidate, &owner)
+                    .await
+                {
+                    agents.push(candidate);
+                } else {
+                    skipped.push(SkippedOwnAgent {
+                        agent_id: hex::encode(candidate.as_bytes()),
+                        reason: "local_agent_not_certified".to_string(),
+                    });
+                }
+                continue;
+            }
+
+            if roster_modes.get(&raw) == Some(&crate::profile::CertMode::Rider) {
+                skipped.push(SkippedOwnAgent {
+                    agent_id: hex::encode(candidate.as_bytes()),
+                    reason: "rider_excluded".to_string(),
+                });
+            } else if revoked_candidates.contains(&raw) {
+                skipped.push(SkippedOwnAgent {
+                    agent_id: hex::encode(candidate.as_bytes()),
+                    reason: "revoked".to_string(),
+                });
+            } else if self
+                .agent_is_certified_locally_or_in_cache(&candidate, &owner)
+                .await
+            {
+                agents.push(candidate);
+            } else {
+                skipped.push(SkippedOwnAgent {
+                    agent_id: hex::encode(candidate.as_bytes()),
+                    reason: "certificate_not_in_cache".to_string(),
+                });
+            }
+        }
+
+        if agents.is_empty() {
+            return Err(ShareGrantError::Invalid(
+                "no certified own daemon agents available to grant".into(),
+            ));
+        }
+
+        Ok(OwnGrantAgentsResolution { agents, skipped })
     }
 
     /// Recipients a grant is delivered to: the grantee's known agents
