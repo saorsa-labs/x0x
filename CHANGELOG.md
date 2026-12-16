@@ -4,13 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking and behaviour changes
+
+- **Durable `POST /direct/send` queues for 24 h by default on retryable failures (David's 16 Dec 2026 ruling, A07 amendment):** Durable user DMs (`require_durable_app_ack` true/omitted, without `deliver_until_ms`) now default `queue_on_ack_timeout_ms` to `86_400_000` ms (24 h). Online peers still return fast `200 OK` (recipient durably committed); when the synchronous send hits any outbox-retryable error (timeout, `peer_likely_offline`, `peer_disconnected`, `recipient_undiscovered`, `no_connectivity`, `publish_failed`, etc.), the daemon stores the obligation under the same `logical_id` (`auto:<uuid>` or caller's) and `request_id` and answers `202 Accepted` `{ok: true, outcome: "queued", logical_id, deliver_until_ms, request_id, queued_after, ...}`. Callers checking only `ok: true` must inspect `outcome` (`"queued"` is held at the sender, not yet delivered). Pass `"queue_on_ack_timeout_ms": 0` (CLI `--no-queue`) to opt out and keep the synchronous 504/502/503/404/409 error, or pass `--queue-on-timeout <dur>` to override the horizon (clamped to 24 h). Non-durable sends (`require_durable_app_ack: false`), internal/reserved protocol frames (`x0x-exec-v1\0` and `protocol/*`), WebSocket `send_direct`, rider DMs (`POST /rider/dm/send`), non-retryable policy/conflict errors, and outbox-refusal fallbacks stay unqueued. No wire format or storage schema change.
+
 ### Security
 
 - **fips204 0.5.1 and saorsa-pqc 0.5.3 (RUSTSEC-2026-0682):** the direct `fips204` pins in `x0x`, `x0x-identity` and `x0x-release` move from 0.4.6 to 0.5.1, and `saorsa-pqc` moves from 0.5.2 to 0.5.3, so the dependency tree holds only fips204 0.5.1. This clears RUSTSEC-2026-0682 (possible 32-bit overflow in ML-DSA verification). ML-DSA key and signature encodings and verification results are unchanged between fips204 0.4.6 and 0.5.1. No wire or API change.
 
 ### Fixed
 
-- **Offline-DM outbox reliability fixes (opt-in `queue_on_ack_timeout_ms` unchanged default):**
+- **Faster R1 redial handoff (~45–60 s first redial) and durable-send reconnector wakeup:** Bounded Phase 2 `connect_cached_peer` inside `schedule_reconnect` to `10 s` (`RECONNECT_PHASE2_DIAL_TIMEOUT`), added a `30 s` proactive handoff budget and jittered `5–12 s` cooldown (floored at `5 s`) for `OnlineReconnector`-eligible contacts/recent-DM peers (waking `online_reconnector_wake` when `active_reconnects` clears, while non-R1 peers keep the full `60 s` cooldown against dead-peer NAT churn), and woke `online_reconnector_wake` when a durable send fails or queues. No wire or API change.
+- **Offline-DM outbox reliability fixes:**
   - `DirectSendOutbox` now treats `DmError::NoConnectivity` and `DmError::PublishFailed` as retryable so transient sender network drops or transport publish errors keep obligations held instead of failing permanently.
   - `PeerConnected` outbox wakes fall back to the identity discovery cache when `authenticated_machine_bindings` is cold after a sender restart (without overriding existing authenticated bindings).
   - Throttled early wakes within the 2 s `DIRECT_SEND_NUDGE_MIN_MS` window coalesce into one pending nudge per recipient rather than being dropped, and the first post-wake failure per non-woken backoff cycle caps its follow-up delay at 15 s (`DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS`) without resetting `retry_count`.

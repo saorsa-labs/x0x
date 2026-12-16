@@ -826,8 +826,8 @@ enum HarnessSub {
     ///
     /// Best-effort group message: no delivery ACK, a member offline longer than
     /// about 60 s misses it, and the sender still gets HTTP 200. For
-    /// offline-tolerant delivery, the owner should use `x0x direct send
-    /// --queue-on-timeout <dur>` (or `deliver_until_ms` with a `logical_id`).
+    /// offline-tolerant delivery, the owner should use `x0x direct send`
+    /// (queues up to 24 h by default, or `deliver_until_ms` with a `logical_id`).
     Send {
         /// Sender harness label.
         #[arg(long = "as", value_name = "LABEL")]
@@ -847,8 +847,8 @@ enum HarnessSub {
     /// Send an attributed rider direct message to a target harness on a daemon.
     ///
     /// Synchronous send answering HTTP 502 on failure (not queued). For
-    /// offline-tolerant delivery, the owner should use `x0x direct send
-    /// --queue-on-timeout <dur>` (or `deliver_until_ms` with a `logical_id`).
+    /// offline-tolerant delivery, the owner should use `x0x direct send`
+    /// (queues up to 24 h by default, or `deliver_until_ms` with a `logical_id`).
     Dm {
         /// Sender harness label.
         #[arg(long = "as", value_name = "LABEL")]
@@ -2132,13 +2132,11 @@ enum DirectSub {
         /// --require-ack-ms, which is a post-send liveness probe.
         #[arg(long, conflicts_with = "deliver_until_ms")]
         ack_timeout_ms: Option<u64>,
-        /// Opt-in, off by default (#2378): if the durable ACK times out after
-        /// the message was published, queue it for this long (seconds, or
-        /// 90s / 15m / 2h; at most 24 h) under the same logical id instead
-        /// of failing with 504. The daemon then answers 202
-        /// `outcome: "queued"`: the message is QUEUED, not delivered. Exit
-        /// status is still 0, so scripts must check `outcome`; follow up
-        /// with `x0x direct receipt`. If the outbox refuses, the 504 stands.
+        /// Override how long the daemon queues a durable send on a retryable
+        /// failure (seconds, or 90s / 15m / 2h; at most 24 h). Durable sends
+        /// already queue for up to 24 h by default; pass `--no-queue` to opt
+        /// out. When queued, the daemon answers 202 `outcome: "queued"` (exit
+        /// 0, not yet delivered; follow up with `x0x direct receipt`).
         #[arg(
             long,
             value_name = "DURATION",
@@ -2146,6 +2144,11 @@ enum DirectSub {
             conflicts_with_all = ["deliver_until_ms", "no_durable_ack"]
         )]
         queue_on_timeout: Option<u64>,
+        /// Disable default 24 h outbox queueing on retryable failures (sends
+        /// `queue_on_ack_timeout_ms: 0` so the daemon answers 504/502/503
+        /// immediately instead of 202 `outcome: "queued"`).
+        #[arg(long, conflicts_with_all = ["queue_on_timeout", "deliver_until_ms"])]
+        no_queue: bool,
         /// Print the daemon's whole response, not just the one-line outcome
         /// (`--json` always prints the whole response).
         #[arg(long, short)]
@@ -3927,9 +3930,11 @@ async fn run(
                 deliver_until_ms,
                 ack_timeout_ms,
                 queue_on_timeout,
+                no_queue,
                 verbose,
                 to_rider,
             } => {
+                let effective_queue_on_timeout = if no_queue { Some(0) } else { queue_on_timeout };
                 commands::direct::send(
                     &client,
                     &agent_id,
@@ -3943,7 +3948,7 @@ async fn run(
                     logical_id.as_deref(),
                     deliver_until_ms,
                     ack_timeout_ms,
-                    queue_on_timeout,
+                    effective_queue_on_timeout,
                     verbose,
                     to_rider.as_deref(),
                 )

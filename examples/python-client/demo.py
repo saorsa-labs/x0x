@@ -165,7 +165,7 @@ def send_with_retry(client: X0xClient, recipient: str, payload: bytes) -> str:
         attempt += 1
         try:
             receipt = client.send_dm(recipient, payload, logical_id="python-client-demo:1")
-            return receipt.path
+            return "queued" if receipt.queued else receipt.path
         except TRANSIENT_SEND_ERRORS as exc:
             if time.monotonic() >= deadline:
                 raise X0xError(f"send did not converge within {SEND_DEADLINE_SECS}s: {exc}") from exc

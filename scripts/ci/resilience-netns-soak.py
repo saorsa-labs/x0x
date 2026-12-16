@@ -3447,6 +3447,7 @@ class ResilienceSoakRunner:
                         "payload": base64.b64encode(b"x0x-v2-advert-probe").decode("ascii"),
                         "require_durable_app_ack": True,
                         "prefer_raw_quic_if_connected": False,
+                        "queue_on_ack_timeout_ms": 0,
                     },
                     timeout=20.0,
                 )

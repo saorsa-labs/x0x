@@ -202,12 +202,16 @@ fn send_outcome_line(
         .map(|id| format!("\ncheck with: x0x direct receipt {id} {agent_id}"))
         .unwrap_or_default();
     if str_field("outcome") == Some("queued") {
+        let after = str_field("queued_after")
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" (after {s})"))
+            .unwrap_or_default();
         let until = resp
             .get("deliver_until_ms")
             .and_then(|v| v.as_u64())
             .map(|ms| format!(" until {ms} (unix ms)"))
             .unwrap_or_default();
-        return format!("pending: queued; the daemon keeps retrying{until}{receipt}");
+        return format!("pending: queued{after}; the daemon keeps retrying{until}{receipt}");
     }
     let path = str_field("path").unwrap_or("unknown");
     let retries = resp

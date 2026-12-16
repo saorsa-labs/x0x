@@ -4889,6 +4889,10 @@ async function sendDm(){
   const msg={text:t,sender_name:name,sender_id:S.get('agentId'),timestamp:Date.now(),own:true,pk:dmPk(S.get('agentId')||'',payload)};
   addDmMsg(target,msg);
   inp.value='';inp.focus();
+  if(resp&&resp.outcome==='queued'){
+    toast('Message queued — will retry for up to 24 h','info');
+    return;
+  }
   if(body.require_ack_ms&&resp&&resp.require_ack){
     const a=resp.require_ack;
     if(a.ok){
