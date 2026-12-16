@@ -4757,7 +4757,7 @@ recipient's current advert lacks the bit, so the recipient must upgrade.
 body as a literal, `@path`, a bare path, or `-` for stdin, plus the optional
 `--no-names` flag.
 
-`x0x grant dm` is the ergonomic cross-owner DM pairing command:
+`x0x grant dm` is the one-step cross-owner DM grant command (grant DM access):
 
 1. Both owners share their 64-hex `user_id` (`x0x agent user-id`).
 2. Each owner runs `x0x announce --include-user --consent` on each of their

@@ -3,7 +3,7 @@
 use crate::cli::{encode_segment, print_value, DaemonClient};
 use anyhow::Result;
 
-/// Default DM pairing grant lifetime (90 days, matching the protocol maximum).
+/// Default DM grant lifetime (90 days, matching the protocol maximum).
 pub const DEFAULT_DM_GRANT_TTL_SECS: u64 = crate::share_grant::MAX_SHARE_GRANT_LIFETIME_SECS;
 
 /// Exact CLI command for opting a daemon into announcing its user identity.

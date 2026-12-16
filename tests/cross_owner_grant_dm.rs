@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Cross-owner DM pairing via `ShareGrant` (`Grantee::User`, `ShareCap::Dm`):
+//! Cross-owner DM grant via `ShareGrant` (`Grantee::User`, `ShareCap::Dm`):
 //! - Automatic own-daemon resolution (`resolve_own_grant_agents`) with strict
 //!   cache verification and explicit `skipped_agents` reasons (including
 //!   `rider_excluded` and `certificate_not_in_cache`)
