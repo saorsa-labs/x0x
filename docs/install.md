@@ -249,7 +249,7 @@ and removes the `x0x` and `x0xd` binaries.
 
 ## Next step
 
-A new contact's first DM is held for approval only if the sender presents a verified owner certificate; otherwise it is refused. Either way it is not delivered until the recipient trusts the sender (for example, the recipient runs `x0x trust set <agent-id> trusted`).
+Inbound DMs deliver immediately only from same-owner agents, `Trusted` contacts, or senders granted DM access via a `"dm"` share grant. A first DM (up to 64 KiB) from another sender with a verified owner certificate is held in the recipient's DM requests queue for approval (`queued_pending_approval`; inspect with `x0x direct requests list` and approve with `x0x direct requests accept <id>`). A DM from an ownerless sender is refused (`reject_unverified_sender`). To let another owner's agent DM you directly, grant DM access with `x0x grant issue` (`"caps": ["dm"]`; see [Sharing agents with other humans](../README.md#6-sharing-agents-with-other-humans)).
 
 After installation, run:
 
