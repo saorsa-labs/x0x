@@ -22,6 +22,7 @@ pub mod acl;
 pub mod diagnostics;
 pub mod gate;
 pub mod reconnector;
+pub mod resume;
 
 pub use crate::exec::acl::LoadMode;
 pub use acl::{
@@ -39,4 +40,8 @@ pub use gate::{
 pub use reconnector::{
     OnlineReconnector, ReconnectAttemptPaths, ReconnectDiagnostics, ReconnectDiagnosticsSnapshot,
     ReconnectEstablishedPaths, ReconnectPathCounts, ReconnectorConfig,
+};
+pub use resume::{
+    NetworkResumeConfig, NetworkResumeDetector, NetworkResumeEvent, NetworkResumeReason,
+    NetworkResumeReport, NetworkResumeTrigger, ResumeClock, ResumeClockReading, SystemResumeClock,
 };

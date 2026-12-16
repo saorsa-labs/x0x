@@ -443,6 +443,16 @@ fn adapter_name_for_entry(entry: &LocalHarnessEntry) -> &str {
     crate::harness_adapter::adapter_name(&crate::harness_adapter::AdapterEntry::from(entry))
 }
 
+fn foreign_wake_supported_for_entry(entry: &LocalHarnessEntry) -> bool {
+    match entry.adapter.as_deref().filter(|name| !name.is_empty()) {
+        Some(name) => crate::harness_adapter::BUILTIN_PROFILES
+            .iter()
+            .find(|p| p.name == name)
+            .is_some_and(|p| p.bin == entry.bin && p.foreign_text_only.is_some()),
+        None => crate::harness_adapter::foreign_text_only_spec_for_bin(&entry.bin).is_some(),
+    }
+}
+
 #[cfg(test)]
 fn foreign_text_only_spec(bin: &str) -> Option<ForeignTextOnlyCliSpec> {
     crate::harness_adapter::foreign_text_only_spec_for_bin(bin)
@@ -1633,6 +1643,7 @@ impl LocalHarnessEntry {
 pub(super) struct LocalHarnessView {
     #[serde(flatten)]
     pub entry: LocalHarnessEntry,
+    pub foreign_wake_supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_wake_error: Option<String>,
 }
@@ -2146,9 +2157,11 @@ impl HarnessRegistry {
             .values()
             .cloned()
             .map(|entry| {
+                let foreign_wake_supported = foreign_wake_supported_for_entry(&entry);
                 let last_wake_error = self.last_wake_errors.get(&entry.label).cloned();
                 LocalHarnessView {
                     entry,
+                    foreign_wake_supported,
                     last_wake_error,
                 }
             })
@@ -16880,5 +16893,60 @@ mod tests {
                 "pong".to_string(),
             ]]
         );
+    }
+
+    #[test]
+    fn foreign_wake_supported_predicate_matches_supervisor_spec() {
+        for bin in x0x_api::harness::ALLOWED_HARNESS_BINS {
+            assert_eq!(
+                x0x_api::harness::foreign_wake_supported_for_bin(bin),
+                foreign_text_only_spec(bin).is_some(),
+                "x0x_api::harness::foreign_wake_supported_for_bin drifted from foreign_text_only_spec for {bin}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_harnesses_view_exposes_foreign_wake_supported() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        {
+            let mut reg = state.harness_registry.lock().await;
+            reg.upsert(test_entry("claude", &"aa".repeat(32), "g1", false))
+                .await
+                .unwrap();
+            let mut agy_entry = test_entry("agy", &"bb".repeat(32), "g1", false);
+            agy_entry.bin = "agy".to_string();
+            reg.upsert(agy_entry).await.unwrap();
+            let mut gemini_entry = test_entry("gemini", &"cc".repeat(32), "g1", false);
+            gemini_entry.bin = "gemini".to_string();
+            reg.upsert(gemini_entry).await.unwrap();
+        }
+
+        let (forbidden_status, _) = owner_harnesses_list(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: false }),
+        )
+        .await;
+        assert_eq!(forbidden_status, StatusCode::FORBIDDEN);
+
+        let (status, Json(body)) = owner_harnesses_list(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        let list = body["harnesses"].as_array().expect("harnesses array");
+        let find = |label: &str| {
+            list.iter()
+                .find(|item| item["label"].as_str() == Some(label))
+                .expect("entry present")
+        };
+        assert_eq!(find("claude")["foreign_wake_supported"], true);
+        assert_eq!(find("agy")["foreign_wake_supported"], false);
+        assert_eq!(find("gemini")["foreign_wake_supported"], false);
     }
 }

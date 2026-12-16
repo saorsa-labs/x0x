@@ -915,6 +915,11 @@ pub struct Agent {
     online_reconnector_started: std::sync::atomic::AtomicBool,
     online_reconnector_diagnostics: std::sync::Arc<connect::ReconnectDiagnostics>,
     online_reconnector_wake: std::sync::Arc<tokio::sync::Notify>,
+    online_reconnector_reset: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    network_resume_watcher_started: std::sync::atomic::AtomicBool,
+    network_resume_tx: tokio::sync::broadcast::Sender<connect::resume::NetworkResumeEvent>,
+    external_addr_tx: tokio::sync::broadcast::Sender<std::net::SocketAddr>,
+    resume_reannounce_gate: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     /// Ensures direct message listener is spawned once.
     direct_listener_started: std::sync::atomic::AtomicBool,
     /// Issue #120: opt-in gate for surfacing the transport-observed peer
@@ -25130,6 +25135,7 @@ impl Agent {
             online_reconnector_wake: std::sync::Arc::clone(&event_online_wake),
         };
         let lifecycle_r1_handoff = event_r1_handoff.clone();
+        let event_external_addr_tx = self.external_addr_tx.clone();
         let revocation_snapshot_gate = std::sync::Arc::clone(&self.revocation_snapshot_gate);
         let revocation_snapshot_wake = std::sync::Arc::clone(&self.revocation_snapshot_wake);
         self.spawn_tracked(async move {
@@ -25294,6 +25300,9 @@ impl Agent {
                             );
                         }
                         event_online_wake.notify_one();
+                    }
+                    network::NetworkEvent::ExternalAddressDiscovered { address } => {
+                        let _ = event_external_addr_tx.send(address);
                     }
                     _ => {}
                 }
@@ -30786,8 +30795,259 @@ impl Agent {
             std::sync::Arc::clone(&self.online_reconnector_diagnostics),
         );
         let wake = std::sync::Arc::clone(&self.online_reconnector_wake);
+        let reset_flag = std::sync::Arc::clone(&self.online_reconnector_reset);
         let shutdown = self.shutdown_token.clone();
-        self.spawn_tracked(reconnector.run(wake, shutdown));
+        self.spawn_tracked(reconnector.run_with_reset(wake, reset_flag, shutdown));
+    }
+
+    /// Subscribe to debounced sleep/wake and interface/NAT change resume events.
+    #[must_use]
+    pub fn subscribe_network_resume(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<connect::resume::NetworkResumeEvent> {
+        self.network_resume_tx.subscribe()
+    }
+
+    /// Clear background reconnector backoff/cooldowns and wake it immediately.
+    pub fn reset_reconnector_backoff_and_wake(&self) {
+        connect::OnlineReconnector::reset_backoff_and_wake(
+            &self.online_reconnector_reset,
+            &self.online_reconnector_wake,
+        );
+    }
+
+    /// Probe connected peers, reset reconnector backoff, redial seeds if zero
+    /// peers remain, re-announce identity (rate-limited unless `ip_changed`),
+    /// and emit the resume event.
+    pub async fn handle_network_resume(
+        &self,
+        event: connect::resume::NetworkResumeEvent,
+        ip_changed: bool,
+    ) -> connect::resume::NetworkResumeReport {
+        let now = std::time::Instant::now();
+        let allow_reannounce = {
+            let mut gate = self
+                .resume_reannounce_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if ip_changed || event.reason.is_address_change() {
+                *gate = None;
+            }
+            let allowed = gate.is_none_or(|prev| {
+                now.saturating_duration_since(prev)
+                    >= connect::resume::RESUME_REANNOUNCE_MIN_INTERVAL
+            });
+            if allowed {
+                *gate = Some(now);
+            }
+            allowed
+        };
+        self.handle_network_resume_inner(event, allow_reannounce)
+            .await
+    }
+
+    async fn handle_network_resume_inner(
+        &self,
+        event: connect::resume::NetworkResumeEvent,
+        allow_reannounce: bool,
+    ) -> connect::resume::NetworkResumeReport {
+        let mut report = connect::resume::NetworkResumeReport::default();
+
+        if let Some(network) = self.network.as_ref().map(std::sync::Arc::clone) {
+            let peers = network.connected_peers().await;
+            report.probed_total = peers.len();
+            if !peers.is_empty() && !self.shutdown_token.is_cancelled() {
+                let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(
+                    connect::resume::RESUME_PEER_PROBE_MAX_CONCURRENT,
+                ));
+                let futures = peers.into_iter().map(|peer_id| {
+                    let net = std::sync::Arc::clone(&network);
+                    let sem = std::sync::Arc::clone(&sem);
+                    let shutdown = self.shutdown_token.clone();
+                    async move {
+                        let Ok(_permit) = sem.acquire_owned().await else {
+                            return None;
+                        };
+                        if shutdown.is_cancelled() {
+                            return None;
+                        }
+                        let probe = tokio::select! {
+                            biased;
+                            () = shutdown.cancelled() => return None,
+                            res = net.probe_peer(peer_id, connect::resume::RESUME_PEER_PROBE_TIMEOUT) => res,
+                        };
+                        Some((peer_id, probe))
+                    }
+                });
+                let results = futures::future::join_all(futures).await;
+                for item in results.into_iter().flatten() {
+                    let (peer_id, probe) = item;
+                    match probe {
+                        Some(Ok(_)) => {
+                            report.probed_alive += 1;
+                        }
+                        Some(Err(err))
+                            if !matches!(
+                                err,
+                                ant_quic::NodeError::Endpoint(
+                                    ant_quic::EndpointError::PeerNotFound(_)
+                                )
+                            ) =>
+                        {
+                            if network.disconnect(&peer_id).await.is_ok() {
+                                report.disconnected_dead += 1;
+                            }
+                        }
+                        Some(Err(_)) | None => {}
+                    }
+                }
+            }
+
+            self.reset_reconnector_backoff_and_wake();
+            report.reconnector_woken = true;
+
+            if network.connected_peers().await.is_empty()
+                && !network.config().bootstrap_nodes.is_empty()
+                && !self.shutdown_token.is_cancelled()
+            {
+                let bootstrap_nodes = network.config().bootstrap_nodes.clone();
+                let _ = self
+                    .connect_bootstrap_happy_eyeballs(
+                        &network,
+                        &bootstrap_nodes,
+                        &self.shutdown_token,
+                    )
+                    .await;
+                report.redialed_seeds = true;
+            }
+        } else {
+            self.reset_reconnector_backoff_and_wake();
+            report.reconnector_woken = true;
+        }
+
+        if allow_reannounce && !self.shutdown_token.is_cancelled() {
+            let res = if self
+                .user_identity_consented
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                self.reannounce_identity_if_consented().await
+            } else {
+                self.reannounce_identity_lightweight().await
+            };
+            match res {
+                Ok(()) => report.reannounced = true,
+                Err(err) => {
+                    tracing::debug!(%err, "network resume identity re-announce failed");
+                }
+            }
+        }
+
+        let _ = self.network_resume_tx.send(event);
+        report
+    }
+
+    /// Spawn the background sleep/wake, local interface, and external-address
+    /// change watcher on this agent (idempotent).
+    pub fn spawn_network_resume_watcher(
+        self: &std::sync::Arc<Self>,
+        config: connect::resume::NetworkResumeConfig,
+    ) {
+        let poll_interval = (config.interface_poll_secs > 0)
+            .then(|| std::time::Duration::from_secs(config.interface_poll_secs));
+        self.spawn_network_resume_watcher_with_sources(
+            config,
+            poll_interval,
+            std::sync::Arc::new(connect::resume::SystemResumeClock::new()),
+            std::sync::Arc::new(|| {
+                collect_local_interface_addrs(0)
+                    .into_iter()
+                    .map(|addr| addr.ip())
+                    .collect()
+            }),
+        );
+    }
+
+    pub(crate) fn spawn_network_resume_watcher_with_sources(
+        self: &std::sync::Arc<Self>,
+        config: connect::resume::NetworkResumeConfig,
+        poll_interval: Option<std::time::Duration>,
+        clock: std::sync::Arc<dyn connect::resume::ResumeClock>,
+        local_addrs_fn: std::sync::Arc<
+            dyn Fn() -> std::collections::BTreeSet<std::net::IpAddr> + Send + Sync,
+        >,
+    ) {
+        if self
+            .network_resume_watcher_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        self.start_network_event_listener();
+        let agent = std::sync::Arc::clone(self);
+        let shutdown = self.shutdown_token.clone();
+        let mut ext_rx = self.external_addr_tx.subscribe();
+        self.spawn_tracked(async move {
+            let initial_ext = match agent.network.as_ref() {
+                Some(net) => net.external_addr().await,
+                None => None,
+            };
+            let mut detector = connect::resume::NetworkResumeDetector::new(
+                config,
+                clock.now(),
+                local_addrs_fn(),
+                initial_ext,
+            );
+            let mut ticker = poll_interval.map(|dur| {
+                let mut iv = tokio::time::interval(dur);
+                iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                iv
+            });
+            if let Some(ref mut iv) = ticker {
+                iv.tick().await;
+            }
+            loop {
+                let pending_delay = detector.next_pending_delay(clock.now().mono);
+                let trigger = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    _ = async {
+                        match ticker.as_mut() {
+                            Some(iv) => {
+                                iv.tick().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        let reading = clock.now();
+                        let ext = match agent.network.as_ref() {
+                            Some(net) => net.external_addr().await,
+                            None => None,
+                        };
+                        detector.poll(reading, local_addrs_fn(), ext)
+                    }
+                    recv = ext_rx.recv() => match recv {
+                        Ok(address) => detector.note_external_addr(clock.now(), address),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    () = async {
+                        match pending_delay {
+                            Some(delay) => tokio::time::sleep(delay).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        detector.flush_pending(clock.now())
+                    }
+                };
+                if let Some(trigger) = trigger {
+                    let allow_reannounce =
+                        detector.allow_reannounce(clock.now().mono, trigger.ip_changed);
+                    let _ = agent
+                        .handle_network_resume_inner(trigger.event, allow_reannounce)
+                        .await;
+                }
+            }
+        });
     }
 }
 
@@ -31950,6 +32210,13 @@ impl AgentBuilder {
                 connect::ReconnectDiagnostics::new(),
             ),
             online_reconnector_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
+            online_reconnector_reset: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
+            network_resume_watcher_started: std::sync::atomic::AtomicBool::new(false),
+            network_resume_tx: tokio::sync::broadcast::channel(32).0,
+            external_addr_tx: tokio::sync::broadcast::channel(16).0,
+            resume_reannounce_gate: std::sync::Arc::new(std::sync::Mutex::new(None)),
             direct_listener_started: std::sync::atomic::AtomicBool::new(false),
             observed_prefix_enabled,
             presence,
@@ -58962,6 +59229,229 @@ mod tests {
 
         node.shutdown().await;
         seed2.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_addr_and_clock_jump_trigger_peer_probe_and_reannounce() {
+        use std::sync::atomic::Ordering;
+
+        struct FakeResumeClock {
+            reading: std::sync::Mutex<connect::resume::ResumeClockReading>,
+        }
+        impl FakeResumeClock {
+            fn new(unix_secs: u64, mono_secs: u64) -> Self {
+                Self {
+                    reading: std::sync::Mutex::new(connect::resume::ResumeClockReading {
+                        unix_secs,
+                        mono: std::time::Duration::from_secs(mono_secs),
+                    }),
+                }
+            }
+            fn set(&self, unix_secs: u64, mono_secs: u64) {
+                *self.reading.lock().expect("clock") = connect::resume::ResumeClockReading {
+                    unix_secs,
+                    mono: std::time::Duration::from_secs(mono_secs),
+                };
+            }
+        }
+        impl connect::resume::ResumeClock for FakeResumeClock {
+            fn now(&self) -> connect::resume::ResumeClockReading {
+                *self.reading.lock().expect("clock")
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = std::sync::Arc::new(build_isolated_loopback_agent(dir.path(), "alice").await);
+        let bob = build_isolated_loopback_agent(dir.path(), "bob").await;
+
+        let alice_net = alice.network().expect("alice net").clone();
+        let bob_addr = normalize_loopback_addr(
+            bob.network()
+                .expect("bob net")
+                .bound_addr()
+                .await
+                .expect("bob bound"),
+        );
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        alice_net.connect_addr(bob_addr).await.expect("connect bob");
+        let conn_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !alice_net.is_connected(&bob_peer).await {
+            assert!(tokio::time::Instant::now() < conn_deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let runtime = alice
+            .gossip_runtime
+            .as_ref()
+            .expect("alice gossip runtime")
+            .clone();
+        let mut announce_wire = runtime
+            .pubsub()
+            .subscribe(IDENTITY_ANNOUNCE_TOPIC.to_string())
+            .await;
+
+        let mut resume_rx = alice.subscribe_network_resume();
+        let mut net_rx = alice_net.subscribe();
+        let mut lifecycle_rx = alice_net
+            .subscribe_all_peer_events()
+            .await
+            .expect("lifecycle rx");
+        let clock = std::sync::Arc::new(FakeResumeClock::new(1_800_000_000, 0));
+        let local_ips = std::sync::Arc::new(std::sync::Mutex::new(
+            ["192.168.1.10".parse().expect("ip")]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<std::net::IpAddr>>(),
+        ));
+        let local_ips_reader = std::sync::Arc::clone(&local_ips);
+
+        alice.spawn_network_resume_watcher_with_sources(
+            connect::resume::NetworkResumeConfig {
+                resume_detect_jump_secs: 15,
+                interface_poll_secs: 5,
+                debounce: std::time::Duration::from_millis(20),
+            },
+            Some(std::time::Duration::from_millis(20)),
+            std::sync::Arc::clone(&clock) as std::sync::Arc<dyn connect::resume::ResumeClock>,
+            std::sync::Arc::new(move || local_ips_reader.lock().expect("ips").clone()),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // First ExternalAddressDiscovered establishes (or repeats) baseline without triggering resume.
+        let baseline_ext = alice_net
+            .external_addr()
+            .await
+            .unwrap_or_else(|| "198.51.100.1:5483".parse().expect("sa"));
+        alice_net.emit_event(network::NetworkEvent::ExternalAddressDiscovered {
+            address: baseline_ext,
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), resume_rx.recv())
+                .await
+                .is_err(),
+            "initial external address must only record baseline"
+        );
+
+        // Changed ExternalAddressDiscovered triggers ExternalAddrChange, probes live bob
+        // (stays connected), resets reconnector wake flag, and publishes an announcement.
+        clock.set(1_800_000_005, 5);
+        alice_net.emit_event(network::NetworkEvent::ExternalAddressDiscovered {
+            address: "203.0.113.9:5483".parse().expect("sa"),
+        });
+        let ext_ev = tokio::time::timeout(std::time::Duration::from_secs(3), resume_rx.recv())
+            .await
+            .expect("external addr resume timeout")
+            .expect("resume channel open");
+        assert_eq!(
+            ext_ev.reason,
+            connect::resume::NetworkResumeReason::ExternalAddrChange
+        );
+        assert!(alice.online_reconnector_reset.swap(false, Ordering::AcqRel));
+        assert!(
+            alice_net.is_connected(&bob_peer).await,
+            "live peer must stay connected after resume probe"
+        );
+        let first_ann = next_v3_announcement(&mut announce_wire).await;
+        assert_eq!(first_ann.payload_version, 0);
+
+        // Sleep/wake clock jump (>15s wall jump while mono stays flat) inside the 30s
+        // re-announce gate triggers SleepWake and sets reconnector reset, without re-announcing.
+        clock.set(1_800_000_030, 6);
+        let sleep_ev = tokio::time::timeout(std::time::Duration::from_secs(3), resume_rx.recv())
+            .await
+            .expect("sleep_wake resume timeout")
+            .expect("resume channel open");
+        assert_eq!(
+            sleep_ev.reason,
+            connect::resume::NetworkResumeReason::SleepWake { jump_secs: 24 }
+        );
+        assert!(alice.online_reconnector_reset.swap(false, Ordering::AcqRel));
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                next_v3_announcement(&mut announce_wire),
+            )
+            .await
+            .is_err(),
+            "sleep_wake inside 30s without IP change must respect re-announce rate limit"
+        );
+
+        // Local interface change inside the 30s window resets the gate and re-announces immediately.
+        clock.set(1_800_000_035, 11);
+        local_ips
+            .lock()
+            .expect("ips")
+            .insert("10.0.0.42".parse().expect("ip"));
+        let iface_ev = tokio::time::timeout(std::time::Duration::from_secs(3), resume_rx.recv())
+            .await
+            .expect("interface_change resume timeout")
+            .expect("resume channel open");
+        assert_eq!(
+            iface_ev.reason,
+            connect::resume::NetworkResumeReason::InterfaceChange
+        );
+        let _ = next_v3_announcement(&mut announce_wire).await;
+
+        // Direct `handle_network_resume` while `bob` is live probes `bob` and keeps it connected.
+        let live_report = alice
+            .handle_network_resume(
+                connect::resume::NetworkResumeEvent {
+                    reason: connect::resume::NetworkResumeReason::SleepWake { jump_secs: 20 },
+                    at_unix: 1_800_000_050,
+                },
+                false,
+            )
+            .await;
+        assert_eq!(live_report.probed_total, 1);
+        assert_eq!(live_report.probed_alive, 1);
+        assert_eq!(live_report.disconnected_dead, 0);
+        assert!(live_report.reconnector_woken);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), resume_rx.recv())
+            .await
+            .expect("direct resume event")
+            .expect("resume channel open");
+
+        // Shut down `bob` and verify `alice` observes disconnect (either via QUIC lifecycle
+        // close or via `handle_network_resume` probing a half-open peer and calling disconnect).
+        let _ = bob.shutdown().await;
+        let disc_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while alice_net.is_connected(&bob_peer).await {
+            if tokio::time::Instant::now() >= disc_deadline {
+                let report = alice
+                    .handle_network_resume(
+                        connect::resume::NetworkResumeEvent {
+                            reason: connect::resume::NetworkResumeReason::SleepWake {
+                                jump_secs: 20,
+                            },
+                            at_unix: 1_800_000_060,
+                        },
+                        false,
+                    )
+                    .await;
+                assert_eq!(report.disconnected_dead, 1);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!alice_net.is_connected(&bob_peer).await);
+        let mut saw_disconnect = false;
+        while let Ok(ev) = net_rx.try_recv() {
+            if let network::NetworkEvent::PeerDisconnected { peer_id, .. } = ev {
+                if peer_id == bob_peer.0 {
+                    saw_disconnect = true;
+                }
+            }
+        }
+        while let Ok((peer_id, ev)) = lifecycle_rx.try_recv() {
+            if peer_id == bob_peer && matches!(ev, ant_quic::PeerLifecycleEvent::Closed { .. }) {
+                saw_disconnect = true;
+            }
+        }
+        assert!(
+            saw_disconnect,
+            "expected disconnect or lifecycle Closed for bob"
+        );
+
+        alice.shutdown().await;
     }
 }
 #[test]

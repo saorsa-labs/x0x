@@ -23,6 +23,16 @@ use super::state::AppState;
 pub(super) const HEALTH_VERDICT_EVENT: &str = "system.health_verdict";
 /// Event type for a change of the M1 upgrade input.
 pub(super) const UPGRADE_STATE_EVENT: &str = "system.upgrade_state";
+/// Event type emitted on host sleep/wake or local/external address change.
+pub(super) const NETWORK_RESUME_EVENT: &str = "system.network_resume";
+
+/// Build an [`SseEvent`] for a [`crate::connect::resume::NetworkResumeEvent`].
+pub(super) fn network_resume_event(event: crate::connect::resume::NetworkResumeEvent) -> SseEvent {
+    SseEvent {
+        event_type: NETWORK_RESUME_EVENT.to_string(),
+        data: event.reason.to_event_data(event.at_unix),
+    }
+}
 
 /// The parts of the upgrade input whose change is an upgrade-state event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,5 +223,52 @@ mod tests {
         let event = events.try_recv().expect("one system event");
         assert_eq!(event.event_type, HEALTH_VERDICT_EVENT);
         assert_eq!(event.data["previous"], "unseen");
+    }
+
+    #[test]
+    fn network_resume_event_serializes_reasons_and_optional_jump_secs() {
+        use crate::connect::resume::{NetworkResumeEvent, NetworkResumeReason};
+
+        let sleep = network_resume_event(NetworkResumeEvent {
+            reason: NetworkResumeReason::SleepWake { jump_secs: 42 },
+            at_unix: 1_800_000_042,
+        });
+        assert_eq!(sleep.event_type, NETWORK_RESUME_EVENT);
+        assert_eq!(
+            sleep.data,
+            serde_json::json!({
+                "reason": "sleep_wake",
+                "jump_secs": 42,
+                "at_unix": 1_800_000_042u64,
+            })
+        );
+
+        let iface = network_resume_event(NetworkResumeEvent {
+            reason: NetworkResumeReason::InterfaceChange,
+            at_unix: 1_800_000_050,
+        });
+        assert_eq!(iface.event_type, NETWORK_RESUME_EVENT);
+        assert_eq!(
+            iface.data,
+            serde_json::json!({
+                "reason": "interface_change",
+                "at_unix": 1_800_000_050u64,
+            })
+        );
+        assert!(iface.data.get("jump_secs").is_none());
+
+        let ext = network_resume_event(NetworkResumeEvent {
+            reason: NetworkResumeReason::ExternalAddrChange,
+            at_unix: 1_800_000_060,
+        });
+        assert_eq!(ext.event_type, NETWORK_RESUME_EVENT);
+        assert_eq!(
+            ext.data,
+            serde_json::json!({
+                "reason": "external_addr_change",
+                "at_unix": 1_800_000_060u64,
+            })
+        );
+        assert!(ext.data.get("jump_secs").is_none());
     }
 }

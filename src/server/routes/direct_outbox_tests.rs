@@ -4711,3 +4711,182 @@ async fn owner_rider_dm_empty_capability_cache_retries_until_advert_arrives() {
         Some("recipient_upgrade_required")
     );
 }
+
+#[tokio::test]
+async fn direct_send_expired_emits_sse_and_ws_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let (broadcast_tx, mut broadcast_rx) =
+        tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
+    outbox.emit_events_to(broadcast_tx);
+
+    let peer = AgentId([0xcd; 32]);
+    let peer_hex = hex::encode(peer.as_bytes());
+    let logical_id = "expire-sse-1";
+    let rid = request_id_for(logical_id, peer);
+    let rid_hex = hex::encode(rid);
+    let mut entry = obligation(logical_id, peer, NOW + 30_000);
+    entry.payload = b"secret-sse-payload".to_vec();
+    assert_eq!(
+        outbox.enqueue(entry, no_record()).await,
+        EnqueueOutcome::Queued
+    );
+
+    let transport = ScriptedTransport::with(vec![Err(timeout())]);
+    outbox.step(at(NOW, 0), &unknown, &transport).await;
+    assert_eq!(transport.calls(), 1);
+    assert!(
+        broadcast_rx.try_recv().is_err(),
+        "retryable attempt before deadline must not emit direct_send.expired"
+    );
+
+    outbox
+        .step(at(NOW + 30_000, 30_000), &unknown, &transport)
+        .await;
+    assert!(outbox.snapshot().await.is_empty());
+    assert_eq!(status(&outbox, peer, &rid).await.status, "expired");
+
+    let event = broadcast_rx
+        .try_recv()
+        .expect("direct_send.expired event emitted on expiry");
+    assert_eq!(event.event_type, DIRECT_SEND_EXPIRED_EVENT);
+    assert_eq!(event.data["logical_id"], logical_id);
+    assert_eq!(event.data["request_id"], rid_hex);
+    assert_eq!(event.data["agent_id"], peer_hex);
+    assert_eq!(event.data["retry_count"], 1);
+    assert_eq!(event.data["last_error"], "timeout");
+    assert_eq!(event.data["expired_at_ms"], NOW + 30_000);
+    assert!(
+        event.data.get("payload").is_none(),
+        "direct_send.expired must never include payload bytes: {:?}",
+        event.data
+    );
+    assert!(broadcast_rx.try_recv().is_err());
+
+    // A failed SQLite commit must not emit `direct_send.expired`.
+    let entry2 = obligation("expire-sse-ro", peer, NOW + 40_000);
+    assert_eq!(
+        outbox.enqueue(entry2, no_record()).await,
+        EnqueueOutcome::Queued
+    );
+    outbox
+        .set_read_only_for_test(true)
+        .await
+        .expect("set read-only");
+    outbox
+        .step(at(NOW + 40_000, 40_000), &unknown, &transport)
+        .await;
+    assert!(
+        broadcast_rx.try_recv().is_err(),
+        "failed outbox commit must not emit direct_send.expired"
+    );
+    outbox
+        .set_read_only_for_test(false)
+        .await
+        .expect("clear read-only");
+}
+
+#[tokio::test]
+async fn direct_outbox_system_resume_bypasses_offline_probe_and_delivers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = std::sync::Arc::new(outbox_in(&dir));
+    let peer = agent(19);
+    let rid = request_id_for("resume-wake-1", peer);
+    assert_eq!(
+        outbox
+            .enqueue(
+                obligation("resume-wake-1", peer, NOW + 7_200_000),
+                no_record()
+            )
+            .await,
+        EnqueueOutcome::Queued
+    );
+
+    let transport = std::sync::Arc::new(ScriptedTransport::with(vec![Err(timeout()), Ok(())]));
+    transport.offline.store(true, Ordering::SeqCst);
+
+    // First attempt fails and sets `offline_probe_after` (~30m) + backoff.
+    outbox.step(at(NOW, 0), &unknown, transport.as_ref()).await;
+    assert_eq!(transport.calls(), 1);
+    assert_eq!(outbox.snapshot().await.len(), 1);
+
+    // Regular step 1s later is gated by backoff + offline_probe_after.
+    outbox
+        .step(at(NOW + 1_000, 1_000), &unknown, transport.as_ref())
+        .await;
+    assert_eq!(transport.calls(), 1);
+
+    // Rapid duplicate nudge inside DIRECT_SEND_NUDGE_MIN_MS does not double-nudge.
+    assert!(
+        outbox.nudge_all_on_resume(at(NOW + 1_000, 1_000)).await,
+        "first resume nudge must match held recipient"
+    );
+    assert!(
+        !outbox.nudge_all_on_resume(at(NOW + 1_500, 1_500)).await,
+        "duplicate resume nudge inside DIRECT_SEND_NUDGE_MIN_MS must be suppressed"
+    );
+
+    // Reset state for full worker-loop `DirectSendWake::SystemResume` test past nudge min interval.
+    transport.results.lock().unwrap().push_front(Ok(()));
+    let dir2 = tempfile::tempdir().expect("tempdir2");
+    let outbox2 = std::sync::Arc::new(outbox_in(&dir2));
+    assert_eq!(
+        outbox2
+            .enqueue(
+                obligation("resume-wake-2", peer, NOW + 7_200_000),
+                no_record()
+            )
+            .await,
+        EnqueueOutcome::Queued
+    );
+    let transport2 = std::sync::Arc::new(ScriptedTransport::with(vec![Err(timeout()), Ok(())]));
+    transport2.offline.store(true, Ordering::SeqCst);
+    outbox2
+        .step(at(NOW, 0), &unknown, transport2.as_ref())
+        .await;
+    assert_eq!(transport2.calls(), 1);
+
+    let (wake_tx, wake_rx) = tokio::sync::mpsc::channel(16);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let worker = {
+        let outbox = std::sync::Arc::clone(&outbox2);
+        let transport = std::sync::Arc::clone(&transport2);
+        tokio::spawn(async move {
+            let clock = || at(NOW + 5_000, 5_000);
+            run_direct_send_worker(
+                &outbox,
+                &unknown,
+                transport.as_ref(),
+                &clock,
+                wake_rx,
+                async move {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await;
+        })
+    };
+
+    wake_tx
+        .send(DirectSendWake::SystemResume)
+        .await
+        .expect("worker alive");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while status(&outbox2, peer, &request_id_for("resume-wake-2", peer))
+        .await
+        .status
+        != "delivered"
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "SystemResume must bypass offline_probe_after and deliver held send"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(transport2.calls(), 2);
+    assert!(outbox2.snapshot().await.is_empty());
+
+    let _ = stop_tx.send(());
+    let _ = worker.await;
+    let _ = rid;
+}
