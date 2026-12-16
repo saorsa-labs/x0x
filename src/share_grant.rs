@@ -1650,6 +1650,7 @@ pub(crate) async fn evaluate_grant_access_for_agent_with_evidence(
     let live: Vec<ShareGrant> = {
         let revoked = revocation_set.read().await;
         if revoked.revocation_resync_required()
+            || revoked.is_agent_revoked(&target_agent)
             || revoked.is_agent_revoked(requester_agent)
             || revoked.is_machine_revoked(requester_machine)
             || revoked.is_binding_revoked(requester_agent, requester_machine)
@@ -2247,28 +2248,43 @@ impl crate::Agent {
     /// `owner`), has a cached valid certificate chaining to `owner`, or has an
     /// active certificate issued by this owner in the local issuance journal.
     async fn agent_is_certified_by(&self, agent: &AgentId, owner: &UserId) -> bool {
+        {
+            let revoked = self.revocation_set.read().await;
+            if revoked.revocation_resync_required() || revoked.is_agent_revoked(agent) {
+                return false;
+            }
+        }
         let now = unix_now_secs();
-        if *agent == self.agent_id() {
-            return self.identity.agent_certificate().is_some_and(|cert| {
+        let certified = if *agent == self.agent_id() {
+            self.identity.agent_certificate().is_some_and(|cert| {
                 crate::owner_trust::certificate_chains_to_owner(owner, agent, cert, false, now)
-            });
-        }
-        let cert = self
-            .identity_discovery_cache
-            .read()
-            .await
-            .get(agent)
-            .and_then(|entry| entry.agent_certificate.clone());
-        if cert.is_some_and(|cert| {
-            crate::owner_trust::certificate_chains_to_owner(owner, agent, &cert, false, now)
-        }) {
-            return true;
-        }
-        self.owner_journal_certificate_for(agent)
-            .await
-            .is_some_and(|cert| {
-                crate::owner_trust::certificate_chains_to_owner(owner, agent, &cert, false, now)
             })
+        } else {
+            let cert = self
+                .identity_discovery_cache
+                .read()
+                .await
+                .get(agent)
+                .and_then(|entry| entry.agent_certificate.clone());
+            if cert.is_some_and(|cert| {
+                crate::owner_trust::certificate_chains_to_owner(owner, agent, &cert, false, now)
+            }) {
+                true
+            } else {
+                self.owner_journal_certificate_for(agent)
+                    .await
+                    .is_some_and(|cert| {
+                        crate::owner_trust::certificate_chains_to_owner(
+                            owner, agent, &cert, false, now,
+                        )
+                    })
+            }
+        };
+        if !certified {
+            return false;
+        }
+        let revoked = self.revocation_set.read().await;
+        !revoked.revocation_resync_required() && !revoked.is_agent_revoked(agent)
     }
 
     /// Recipients a grant is delivered to: the grantee's known agents

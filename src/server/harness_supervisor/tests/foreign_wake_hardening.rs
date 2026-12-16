@@ -170,22 +170,7 @@ impl ForeignProdRig {
             expiry,
         )
         .unwrap();
-        let mut reg_now = unix_now_secs();
-        if reg_now >= expiry {
-            // Test expired grant: accept in window or insert directly into store.
-            let fresh = ShareGrant::sign(
-                &self.owner,
-                grant_id,
-                grantee,
-                vec![self.claude_sub.agent_id()],
-                vec![ShareCap::Dm],
-                reg_now.saturating_sub(60),
-                reg_now + 60,
-            )
-            .unwrap();
-            let _ = fresh;
-        }
-        reg_now = not_before.max(unix_now_secs());
+        let reg_now = not_before.max(unix_now_secs());
         if reg_now < expiry {
             self.grants.accept(grant.clone(), reg_now).await.unwrap();
         }
@@ -252,6 +237,16 @@ impl WakeActionExecutor for ProdAuthRecordedExecutor {
         sender: &WakeSender,
     ) -> ForeignWakeDecision {
         self.prod.authorize_foreign_wake(entry, sender).await
+    }
+
+    async fn authorize_foreign_wake_for_enqueue(
+        &self,
+        entry: &LocalHarnessEntry,
+        sender: &WakeSender,
+    ) -> ForeignWakeDecision {
+        self.prod
+            .authorize_foreign_wake_for_enqueue(entry, sender)
+            .await
     }
 }
 
@@ -855,6 +850,7 @@ async fn per_sender_agent_and_user_budgets_isolate_exhaustion_and_persist() {
             &entry,
             Some(ForeignSenderBudgetKey {
                 sender_agent_id: &agent_a1,
+                sender_sub_agent_id: None,
                 sender_user_id: Some(&user_a),
             }),
             t0,
@@ -867,6 +863,7 @@ async fn per_sender_agent_and_user_budgets_isolate_exhaustion_and_persist() {
             &entry,
             Some(ForeignSenderBudgetKey {
                 sender_agent_id: &agent_a1,
+                sender_sub_agent_id: None,
                 sender_user_id: Some(&user_a),
             }),
             t0 + 10,
@@ -881,6 +878,7 @@ async fn per_sender_agent_and_user_budgets_isolate_exhaustion_and_persist() {
             &entry,
             Some(ForeignSenderBudgetKey {
                 sender_agent_id: &agent_a1,
+                sender_sub_agent_id: None,
                 sender_user_id: Some(&user_a),
             }),
             t0 + 20,
@@ -899,6 +897,7 @@ async fn per_sender_agent_and_user_budgets_isolate_exhaustion_and_persist() {
             &entry,
             Some(ForeignSenderBudgetKey {
                 sender_agent_id: &agent_a2,
+                sender_sub_agent_id: None,
                 sender_user_id: Some(&user_a),
             }),
             t0 + 30,
@@ -917,6 +916,7 @@ async fn per_sender_agent_and_user_budgets_isolate_exhaustion_and_persist() {
             &entry,
             Some(ForeignSenderBudgetKey {
                 sender_agent_id: &agent_b,
+                sender_sub_agent_id: None,
                 sender_user_id: Some(&user_b),
             }),
             t0 + 40,
@@ -939,6 +939,7 @@ async fn per_sender_agent_and_user_budgets_isolate_exhaustion_and_persist() {
             &entry,
             Some(ForeignSenderBudgetKey {
                 sender_agent_id: &agent_a1,
+                sender_sub_agent_id: None,
                 sender_user_id: Some(&user_a),
             }),
             t1,
@@ -951,6 +952,7 @@ async fn per_sender_agent_and_user_budgets_isolate_exhaustion_and_persist() {
             &entry,
             Some(ForeignSenderBudgetKey {
                 sender_agent_id: &agent_a1,
+                sender_sub_agent_id: None,
                 sender_user_id: Some(&user_a),
             }),
             t1 + 10,
@@ -970,6 +972,7 @@ async fn per_sender_agent_and_user_budgets_isolate_exhaustion_and_persist() {
             &entry,
             Some(ForeignSenderBudgetKey {
                 sender_agent_id: &agent_a1,
+                sender_sub_agent_id: None,
                 sender_user_id: Some(&user_a),
             }),
             t1 + 20,
@@ -986,6 +989,7 @@ async fn per_sender_agent_and_user_budgets_isolate_exhaustion_and_persist() {
             &entry,
             Some(ForeignSenderBudgetKey {
                 sender_agent_id: &agent_b,
+                sender_sub_agent_id: None,
                 sender_user_id: Some(&user_b),
             }),
             t1 + 30,
@@ -1186,4 +1190,888 @@ async fn upgrade_preserves_existing_harnesses_json_and_rest_defaults_claude_only
         .unwrap();
     assert_eq!(optout_view["max_foreign_wakes_per_sender_hour"], 1);
     assert_eq!(optout_view["max_foreign_wakes_per_sender_day"], 4);
+}
+
+#[tokio::test]
+async fn enqueue_time_per_sender_budget_precheck_prevents_queue_starvation() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = Arc::new(x0x::history::Store::open(&dir.path().join("history.db")).unwrap());
+    let inbox = Arc::new(
+        crate::server::rider_inbox::RiderInboxStore::open(&dir.path().join("rider_inbox.db"))
+            .unwrap(),
+    );
+    let local_hex = "11".repeat(32);
+    let flooder_hex = "22".repeat(32);
+    let fair_foreign_hex = "33".repeat(32);
+    let target_sub = "44".repeat(32);
+    let harnesses_path = dir.path().join(HARNESSES_FILE);
+
+    let mut entry = test_entry("claude", &target_sub, GROUP, true);
+    entry.wake_delay_secs = 0;
+    entry.max_wakes_per_hour = 20;
+    entry.max_wakes_per_day = 40;
+    entry.max_foreign_wakes_per_sender_hour = 2;
+    entry.max_foreign_wakes_per_sender_day = 10;
+
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(entry).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let first_release = Arc::new(tokio::sync::Notify::new());
+    let exec = RecordedExecutor {
+        first_wake_started: Some(Arc::clone(&first_started)),
+        first_wake_release: Some(Arc::clone(&first_release)),
+        persist_in_flight: true,
+        ..Default::default()
+    };
+    exec.trusted_foreign_senders
+        .lock()
+        .unwrap()
+        .insert(flooder_hex.clone());
+    exec.trusted_foreign_senders
+        .lock()
+        .unwrap()
+        .insert(fair_foreign_hex.clone());
+    let exec = Arc::new(exec);
+
+    let (wake_tx, _) = tokio::sync::broadcast::channel(32);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&history),
+        rider_inbox: Arc::clone(&inbox),
+        local_agent_hex: local_hex.clone(),
+        registry: Arc::clone(&registry),
+        wake_tx: wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: 4,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Hold the first same-owner wake while flooder bursts 10 mentions into a capacity-4 queue.
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    insert_encrypted_mention_row(
+        &history,
+        GROUP,
+        "hold-1",
+        &local_hex,
+        None,
+        &target_sub,
+        "hold worker",
+        now_ms,
+        now_ms,
+        Direction::Outbound,
+    );
+    let _ = wake_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), first_started.notified())
+        .await
+        .unwrap();
+
+    for i in 0..10 {
+        insert_encrypted_mention_row(
+            &history,
+            GROUP,
+            &format!("flood-{i}"),
+            &flooder_hex,
+            None,
+            &target_sub,
+            &format!("flood-{i}"),
+            now_ms + 10 + i,
+            now_ms + 10 + i,
+            Direction::Inbound,
+        );
+    }
+    insert_encrypted_mention_row(
+        &history,
+        GROUP,
+        "fair-foreign",
+        &fair_foreign_hex,
+        None,
+        &target_sub,
+        "fair foreign",
+        now_ms + 30,
+        now_ms + 30,
+        Direction::Inbound,
+    );
+    insert_encrypted_mention_row(
+        &history,
+        GROUP,
+        "fair-owner",
+        &local_hex,
+        None,
+        &target_sub,
+        "fair owner",
+        now_ms + 31,
+        now_ms + 31,
+        Direction::Outbound,
+    );
+    let _ = wake_tx.send(());
+
+    // Wait until the batch is processed while worker is still held: only 2 flooder jobs + 2 fair jobs in flight.
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let snap = registry.lock().await.in_flight_snapshot();
+        if snap
+            .iter()
+            .any(|r| r.sender_id == local_hex && r.attempts == 0)
+        {
+            assert!(
+                snap.iter().filter(|r| r.sender_id == flooder_hex).count() <= 2,
+                "flooder must never hold more than 2 in-flight slots: {snap:?}"
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < wait_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Subsequent burst from already-exhausted flooder must also drop before queueing.
+    for i in 10..20 {
+        insert_encrypted_mention_row(
+            &history,
+            GROUP,
+            &format!("flood-{i}"),
+            &flooder_hex,
+            None,
+            &target_sub,
+            &format!("flood-{i}"),
+            now_ms + 40 + i,
+            now_ms + 40 + i,
+            Direction::Inbound,
+        );
+    }
+    let _ = wake_tx.send(());
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        registry
+            .lock()
+            .await
+            .in_flight_snapshot()
+            .iter()
+            .filter(|r| r.sender_id == flooder_hex)
+            .count()
+            <= 2
+    );
+
+    first_release.notify_one();
+    wait_for_len(&exec.wakes, &exec.wake_notify, 5).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 5);
+    assert_eq!(
+        wakes
+            .iter()
+            .filter(|w| w.daemon_agent_id == flooder_hex)
+            .count(),
+        2
+    );
+    assert!(wakes.iter().any(|w| w.body == "fair foreign"));
+    assert!(wakes.iter().any(|w| w.body == "fair owner"));
+    assert!(exec.notices.lock().unwrap().is_empty());
+    assert!(registry.lock().await.list_views()[0]
+        .last_wake_error
+        .is_none());
+}
+
+#[tokio::test]
+async fn some_none_branch_enforces_sub_binding_revocation_and_grantee_sub_agent() {
+    let rig = ForeignProdRig::new().await;
+    let entry = rig.claude_entry();
+    let now = unix_now_secs();
+
+    // 1. Trusted contact with discovery-cache machine only (no authority binding => Some(None) branch):
+    //    binding revocation on sender_sub must deny with refused_sender_revoked.
+    let peer = rig.peer();
+    let sub_kp = AgentKeypair::generate().unwrap();
+    let sub_hex = hex::encode(sub_kp.agent_id().as_bytes());
+    let cert = AgentCertificate::issue(&peer.user, &peer.daemon_kp).unwrap();
+    let mut seen = crate::discovered_agent_fixture(0, now, &[], Some(peer.user.user_id()));
+    seen.agent_id = peer.daemon_id;
+    seen.machine_id = peer.machine_id;
+    seen.agent_public_key = peer.daemon_kp.public_key().as_bytes().to_vec();
+    seen.agent_certificate = Some(cert);
+    rig.state
+        .agent
+        .identity_discovery_cache()
+        .write()
+        .await
+        .insert(peer.daemon_id, seen);
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+    assert!(matches!(
+        rig.authorize(&entry, &peer, Some(&sub_hex)).await,
+        ForeignWakeDecision::Allow { .. }
+    ));
+
+    let sub_cert = AgentCertificate::issue(&peer.user, &sub_kp).unwrap();
+    {
+        let rev_set = rig.state.agent.revocation_set();
+        let mut r = rev_set.write().await;
+        let rec = RevocationRecord::sign(
+            RevokedSubject::AgentMachineBinding(x0x::revocation::AgentMachineBinding {
+                agent: sub_kp.agent_id(),
+                machine: peer.machine_id,
+                move_epoch: 1,
+            }),
+            peer.user.public_key(),
+            peer.user.secret_key(),
+            now,
+            Some("unbound rider compromised".to_string()),
+        )
+        .unwrap();
+        r.verify_and_insert(rec, Some(&sub_cert)).unwrap();
+    }
+    assert_eq!(
+        rig.authorize(&entry, &peer, Some(&sub_hex)).await,
+        ForeignWakeDecision::Deny {
+            reason: "refused_sender_revoked"
+        }
+    );
+
+    // 2. Grant issued directly to Grantee::Agent(sender_sub) allows wake, and revoking sender_sub denies.
+    let grant_peer = rig.peer();
+    let grant_sub_kp = AgentKeypair::generate().unwrap();
+    let grant_sub_hex = hex::encode(grant_sub_kp.agent_id().as_bytes());
+    rig.announce_and_bind(&grant_peer).await;
+    rig.accept_grant(
+        [0x41; 32],
+        Grantee::Agent(grant_sub_kp.agent_id()),
+        vec![rig.claude_sub.agent_id()],
+        vec![ShareCap::Dm],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .await;
+    assert!(matches!(
+        rig.authorize(&entry, &grant_peer, Some(&grant_sub_hex))
+            .await,
+        ForeignWakeDecision::Allow { .. }
+    ));
+
+    {
+        let rev_set = rig.state.agent.revocation_set();
+        let mut r = rev_set.write().await;
+        let rec = RevocationRecord::sign(
+            RevokedSubject::Agent(grant_sub_kp.agent_id()),
+            grant_sub_kp.public_key(),
+            grant_sub_kp.secret_key(),
+            now,
+            Some("sender sub revoked".to_string()),
+        )
+        .unwrap();
+        r.verify_and_insert(rec, None).unwrap();
+    }
+    assert_eq!(
+        rig.authorize(&entry, &grant_peer, Some(&grant_sub_hex))
+            .await,
+        ForeignWakeDecision::Deny {
+            reason: "refused_sender_revoked"
+        }
+    );
+}
+
+#[tokio::test]
+async fn revoked_target_harness_rejected_for_share_grant_issue_and_foreign_wake() {
+    let rig = ForeignProdRig::new().await;
+    let entry = rig.claude_entry();
+    let now = unix_now_secs();
+
+    let claude_cert = AgentCertificate::issue(&rig.owner, &rig.claude_sub).unwrap();
+    let journal_record = x0x::profile::IssuedCertRecord::from_cert_with_mode(
+        &rig.owner.user_id(),
+        &claude_cert,
+        x0x::profile::CertMode::Acp,
+        Some("claude".to_string()),
+    )
+    .unwrap();
+    x0x::profile::IssuedCertRecord::append(
+        rig.state.agent.cert_journal_path().unwrap(),
+        &journal_record,
+    )
+    .await
+    .unwrap();
+
+    let peer = rig.peer();
+    rig.announce_and_bind(&peer).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+    assert!(rig
+        .state
+        .agent
+        .issue_share_grant(
+            Grantee::Agent(peer.daemon_id),
+            vec![rig.claude_sub.agent_id()],
+            vec![ShareCap::Dm],
+            now.saturating_sub(10),
+            now + 600,
+        )
+        .await
+        .is_ok());
+
+    {
+        let rev_set = rig.state.agent.revocation_set();
+        let mut r = rev_set.write().await;
+        let rec = RevocationRecord::sign(
+            RevokedSubject::Agent(rig.claude_sub.agent_id()),
+            rig.claude_sub.public_key(),
+            rig.claude_sub.secret_key(),
+            now,
+            Some("revoked target harness".to_string()),
+        )
+        .unwrap();
+        r.verify_and_insert(rec, None).unwrap();
+    }
+
+    assert!(rig
+        .state
+        .agent
+        .issue_share_grant(
+            Grantee::Agent(peer.daemon_id),
+            vec![rig.claude_sub.agent_id()],
+            vec![ShareCap::Dm],
+            now.saturating_sub(10),
+            now + 600,
+        )
+        .await
+        .is_err());
+
+    assert_eq!(
+        rig.authorize(&entry, &peer, None).await,
+        ForeignWakeDecision::Deny {
+            reason: "refused_target_harness_revoked"
+        }
+    );
+}
+
+#[tokio::test]
+async fn restart_recovery_drops_revoked_foreign_sender_without_wake() {
+    let rig = ForeignProdRig::new().await;
+    let peer = rig.peer();
+    rig.announce_and_bind(&peer).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let entry = rig.claude_entry();
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let row = insert_encrypted_mention_row(
+        &rig.history,
+        GROUP,
+        "revoked-rec-1",
+        &peer.daemon_hex,
+        None,
+        &rig.claude_sub_hex,
+        "queued before revoke and restart",
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let harnesses_path = rig.dir.path().join("rec-revoked-harnesses.json");
+    let mut reg = HarnessRegistry::load(harnesses_path.clone()).await;
+    reg.upsert(entry).await.unwrap();
+    reg.advance_cursor(row, unix_now_secs()).await.unwrap();
+    reg.record_in_flight(
+        InFlightWakeRecord {
+            row_id: u64::try_from(row).unwrap(),
+            harness_label: "claude".to_string(),
+            sender_id: peer.daemon_hex.clone(),
+            same_owner: false,
+            sender_daemon_id: Some(peer.daemon_hex.clone()),
+            sender_user_id: None,
+            attempts: 1,
+            started_unix: unix_now_secs(),
+        },
+        unix_now_secs(),
+    )
+    .await
+    .unwrap();
+
+    // Revoke before restart recovery runs.
+    rig.state
+        .agent
+        .contacts()
+        .write()
+        .await
+        .revoke(&peer.daemon_id, "revoked before restart");
+
+    let registry = Arc::new(Mutex::new(HarnessRegistry::load(harnesses_path).await));
+    let exec = Arc::new(ProdAuthRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (wake_tx, _) = tokio::sync::broadcast::channel(32);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: hex::encode(rig.state.agent.agent_id().as_bytes()),
+        registry: Arc::clone(&registry),
+        wake_tx,
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+
+    let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if registry.lock().await.in_flight_snapshot().is_empty() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < clear_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn enqueue_time_foreign_auth_bounds_busy_evidence_stall() {
+    let rig = ForeignProdRig::new().await;
+    let evidence = rig.state.agent.peer_evidence();
+    rig.state
+        .agent
+        .start_peer_evidence(
+            rig.dir.path().join("evidence"),
+            x0x::peer_evidence::EvidenceConfig::default(),
+            Arc::new(|_| Some(true)),
+        )
+        .unwrap();
+    assert!(evidence.wait(0).await);
+    let store = evidence.store().unwrap();
+
+    let entry = rig.claude_entry();
+    let harnesses_path = rig.dir.path().join("busy-harnesses.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(entry.clone()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(ProdAuthRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (wake_tx, _) = tokio::sync::broadcast::channel(32);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: hex::encode(rig.state.agent.agent_id().as_bytes()),
+        registry: Arc::clone(&registry),
+        wake_tx: wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let sample_peer = rig.peer();
+    let sample_sender = WakeSender {
+        label: sample_peer.daemon_hex[..12].to_string(),
+        reply_target: sample_peer.daemon_hex.clone(),
+        same_owner: false,
+        daemon_agent_id: sample_peer.daemon_hex.clone(),
+        sub_agent_id: None,
+    };
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let mut last_row = 0;
+    for i in 0..5 {
+        let peer = rig.peer();
+        last_row = insert_encrypted_mention_row(
+            &rig.history,
+            GROUP,
+            &format!("busy-{i}"),
+            &peer.daemon_hex,
+            None,
+            &rig.claude_sub_hex,
+            &format!("busy-{i}"),
+            now_ms + i,
+            now_ms + i,
+            Direction::Inbound,
+        );
+    }
+
+    let held = store.hold_state_for_testing();
+    let direct_start = tokio::time::Instant::now();
+    assert_eq!(
+        exec.authorize_foreign_wake_for_enqueue(&entry, &sample_sender)
+            .await,
+        ForeignWakeDecision::Deny {
+            reason: "refused_evidence_busy"
+        }
+    );
+    assert!(
+        direct_start.elapsed() < Duration::from_millis(600),
+        "enqueue foreign auth must use short wait (~200ms), took {:?}",
+        direct_start.elapsed()
+    );
+
+    let start = tokio::time::Instant::now();
+    let _ = wake_tx.send(());
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(3_500);
+    loop {
+        if registry.lock().await.persisted_cursor() == Some(last_row) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "supervisor batch stalled past bounded concurrent enqueue wait"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(start.elapsed() < Duration::from_millis(3_500));
+    drop(held);
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn foreign_sender_override_raises_named_sender_on_one_harness_only_and_keeps_gate() {
+    let rig = ForeignProdRig::new().await;
+    let now = unix_now_secs();
+
+    let sender_a = rig.peer();
+    let sender_a_same_user = rig.peer();
+    // Give sender_a_same_user the same user_id as sender_a via a cert from sender_a.user.
+    let cert_same_user =
+        AgentCertificate::issue(&sender_a.user, &sender_a_same_user.daemon_kp).unwrap();
+    rig.announce_and_bind(&sender_a).await;
+    {
+        let mut seen = crate::discovered_agent_fixture(0, now, &[], Some(sender_a.user.user_id()));
+        seen.agent_id = sender_a_same_user.daemon_id;
+        seen.machine_id = sender_a_same_user.machine_id;
+        seen.agent_public_key = sender_a_same_user
+            .daemon_kp
+            .public_key()
+            .as_bytes()
+            .to_vec();
+        seen.agent_certificate = Some(cert_same_user);
+        rig.state
+            .agent
+            .identity_discovery_cache()
+            .write()
+            .await
+            .insert(sender_a_same_user.daemon_id, seen);
+        x0x::dm_inbox::record_authenticated_machine_binding(
+            &rig.state.agent.authenticated_machine_bindings(),
+            sender_a_same_user.daemon_id,
+            sender_a_same_user.machine_id,
+            now,
+        )
+        .await;
+    }
+    let sender_b = rig.peer();
+    rig.announce_and_bind(&sender_b).await;
+    let ungranted_with_override = rig.peer();
+    rig.announce_and_bind(&ungranted_with_override).await;
+
+    // Grant DM access to claude_sub and other_sub for sender_a, sender_a_same_user, sender_b (NOT ungranted_with_override).
+    for (idx, p) in [&sender_a, &sender_a_same_user, &sender_b]
+        .into_iter()
+        .enumerate()
+    {
+        rig.accept_grant(
+            [0x50 + idx as u8; 32],
+            Grantee::Agent(p.daemon_id),
+            vec![rig.claude_sub.agent_id(), rig.other_sub.agent_id()],
+            vec![ShareCap::Dm],
+            now.saturating_sub(10),
+            now + 3_600,
+        )
+        .await;
+    }
+
+    let mut claude_entry = rig.claude_entry();
+    claude_entry.max_wakes_per_hour = 8;
+    claude_entry.max_wakes_per_day = 20;
+    claude_entry.foreign_sender_overrides = vec![
+        x0x_api::harness::ForeignSenderWakeOverride {
+            sender_agent_id: sender_a.daemon_hex.clone(),
+            max_wakes_per_hour: 5,
+            max_wakes_per_day: 12,
+        },
+        x0x_api::harness::ForeignSenderWakeOverride {
+            sender_agent_id: ungranted_with_override.daemon_hex.clone(),
+            max_wakes_per_hour: 50,
+            max_wakes_per_day: 100,
+        },
+        // Attempted lower override must never reduce shipped defaults (2/h, 10/day).
+        x0x_api::harness::ForeignSenderWakeOverride {
+            sender_agent_id: sender_b.daemon_hex.clone(),
+            max_wakes_per_hour: 1,
+            max_wakes_per_day: 1,
+        },
+    ];
+    let mut other_entry = test_entry("claude-other", &rig.other_sub_hex, GROUP, true);
+    other_entry.wake_delay_secs = 0;
+
+    // Gate is still enforced even when sender has an override.
+    assert_eq!(
+        rig.authorize(&claude_entry, &ungranted_with_override, None)
+            .await,
+        ForeignWakeDecision::Deny {
+            reason: "refused_untrusted_sender"
+        }
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await;
+    reg.upsert(claude_entry.clone()).await.unwrap();
+    reg.upsert(other_entry.clone()).await.unwrap();
+    let t0 = now.saturating_sub(100);
+
+    // sender_a gets 5 wakes on claude_entry (override 5/12, bounded by harness cap 8/20).
+    for i in 0..5 {
+        assert_eq!(
+            reg.try_acquire_wake_for_sender(
+                &claude_entry,
+                Some(ForeignSenderBudgetKey {
+                    sender_agent_id: &sender_a.daemon_hex,
+                    sender_sub_agent_id: None,
+                    sender_user_id: Some(&sender_a.user_hex),
+                }),
+                t0 + i,
+            ),
+            WakeAcquireOutcome::Acquired
+        );
+        reg.release_wake(&claude_entry.label);
+    }
+    assert_eq!(
+        reg.try_acquire_wake_for_sender(
+            &claude_entry,
+            Some(ForeignSenderBudgetKey {
+                sender_agent_id: &sender_a.daemon_hex,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&sender_a.user_hex),
+            }),
+            t0 + 10,
+        ),
+        WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+            scope: RateLimitScope::SenderAgent,
+            kind: RateLimitKind::Hourly,
+            limit: 5,
+            retry_after_secs: 3_590,
+        })
+    );
+
+    // Another agent of the same user without an override still uses default 2/h (already exceeded by sender_a's 5 wakes).
+    assert_eq!(
+        reg.try_acquire_wake_for_sender(
+            &claude_entry,
+            Some(ForeignSenderBudgetKey {
+                sender_agent_id: &sender_a_same_user.daemon_hex,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&sender_a.user_hex),
+            }),
+            t0 + 11,
+        ),
+        WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+            scope: RateLimitScope::SenderUser,
+            kind: RateLimitKind::Hourly,
+            limit: 2,
+            retry_after_secs: 3_589,
+        })
+    );
+
+    // sender_a on a DIFFERENT harness still gets only the default 2/h.
+    for i in 0..2 {
+        assert_eq!(
+            reg.try_acquire_wake_for_sender(
+                &other_entry,
+                Some(ForeignSenderBudgetKey {
+                    sender_agent_id: &sender_a.daemon_hex,
+                    sender_sub_agent_id: None,
+                    sender_user_id: Some(&sender_a.user_hex),
+                }),
+                t0 + 20 + i,
+            ),
+            WakeAcquireOutcome::Acquired
+        );
+        reg.release_wake(&other_entry.label);
+    }
+    assert!(matches!(
+        reg.try_acquire_wake_for_sender(
+            &other_entry,
+            Some(ForeignSenderBudgetKey {
+                sender_agent_id: &sender_a.daemon_hex,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&sender_a.user_hex),
+            }),
+            t0 + 25,
+        ),
+        WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+            scope: RateLimitScope::SenderAgent,
+            limit: 2,
+            ..
+        })
+    ));
+
+    // sender_b keeps shipped default 2/h (cannot be lowered to 1) and pushes harness total to 7/8.
+    for i in 0..2 {
+        assert_eq!(
+            reg.try_acquire_wake_for_sender(
+                &claude_entry,
+                Some(ForeignSenderBudgetKey {
+                    sender_agent_id: &sender_b.daemon_hex,
+                    sender_sub_agent_id: None,
+                    sender_user_id: Some(&sender_b.user_hex),
+                }),
+                t0 + 30 + i,
+            ),
+            WakeAcquireOutcome::Acquired
+        );
+        reg.release_wake(&claude_entry.label);
+    }
+    assert!(matches!(
+        reg.try_acquire_wake_for_sender(
+            &claude_entry,
+            Some(ForeignSenderBudgetKey {
+                sender_agent_id: &sender_b.daemon_hex,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&sender_b.user_hex),
+            }),
+            t0 + 35,
+        ),
+        WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+            scope: RateLimitScope::SenderAgent,
+            limit: 2,
+            ..
+        })
+    ));
+
+    // Per-harness cap still bounds overridden sender even if override exceeds harness cap.
+    let mut capped_entry = claude_entry.clone();
+    capped_entry.max_wakes_per_hour = 7;
+    assert_eq!(
+        reg.try_acquire_wake_for_sender(
+            &capped_entry,
+            Some(ForeignSenderBudgetKey {
+                sender_agent_id: &sender_a.daemon_hex,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&sender_a.user_hex),
+            }),
+            t0 + 40,
+        ),
+        WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+            scope: RateLimitScope::Harness,
+            kind: RateLimitKind::Hourly,
+            limit: 7,
+            retry_after_secs: 3_560,
+        })
+    );
+
+    // Revoking sender_a denies even with override.
+    rig.state
+        .agent
+        .contacts()
+        .write()
+        .await
+        .revoke(&sender_a.daemon_id, "revoked soak sender");
+    assert_eq!(
+        rig.authorize(&claude_entry, &sender_a, None).await,
+        ForeignWakeDecision::Deny {
+            reason: "refused_sender_revoked"
+        }
+    );
+}
+
+#[tokio::test]
+async fn rest_foreign_sender_overrides_and_caps_round_trip_and_validate() {
+    let rig = ForeignProdRig::new().await;
+    let durable = ActorContext::Owner { durable: true };
+    let sender_upper = "AB".repeat(32);
+
+    let (status_ok, Json(body_ok)) = owner_harnesses_register(
+        State(Arc::clone(&rig.state)),
+        axum::extract::Extension(durable.clone()),
+        Json(
+            serde_json::from_value(serde_json::json!({
+                "label": "claude-soak",
+                "sub_agent_id": rig.claude_sub_hex,
+                "group_id": GROUP,
+                "bin": "claude",
+                "max_wakes_per_hour": 30,
+                "max_wakes_per_day": 200,
+                "foreign_sender_overrides": [{
+                    "sender_agent_id": sender_upper,
+                    "max_wakes_per_hour": 20,
+                    "max_wakes_per_day": 100
+                }]
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status_ok, StatusCode::OK);
+    assert_eq!(body_ok["harness"]["max_wakes_per_hour"], 30);
+    assert_eq!(body_ok["harness"]["max_wakes_per_day"], 200);
+    assert_eq!(body_ok["harness"]["max_foreign_wakes_per_sender_hour"], 2);
+    assert_eq!(body_ok["harness"]["max_foreign_wakes_per_sender_day"], 10);
+    assert_eq!(
+        body_ok["harness"]["foreign_sender_overrides"][0]["sender_agent_id"],
+        "ab".repeat(32)
+    );
+    assert_eq!(
+        body_ok["harness"]["foreign_sender_overrides"][0]["max_wakes_per_hour"],
+        20
+    );
+    assert_eq!(
+        body_ok["harness"]["foreign_sender_overrides"][0]["max_wakes_per_day"],
+        100
+    );
+
+    let (status_list, Json(list_body)) = owner_harnesses_list(
+        State(Arc::clone(&rig.state)),
+        axum::extract::Extension(durable.clone()),
+    )
+    .await;
+    assert_eq!(status_list, StatusCode::OK);
+    let soak_view = list_body["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["label"] == "claude-soak")
+        .unwrap();
+    assert_eq!(
+        soak_view["foreign_sender_overrides"][0]["sender_agent_id"],
+        "ab".repeat(32)
+    );
+
+    for bad_overrides in [
+        serde_json::json!([{"sender_agent_id": "not-hex", "max_wakes_per_hour": 5, "max_wakes_per_day": 10}]),
+        serde_json::json!([{"sender_agent_id": "aa".repeat(32), "max_wakes_per_hour": 0, "max_wakes_per_day": 10}]),
+        serde_json::json!([{"sender_agent_id": "aa".repeat(32), "max_wakes_per_hour": 10, "max_wakes_per_day": 5}]),
+        serde_json::json!([
+            {"sender_agent_id": "aa".repeat(32), "max_wakes_per_hour": 5, "max_wakes_per_day": 10},
+            {"sender_agent_id": "AA".repeat(32), "max_wakes_per_hour": 6, "max_wakes_per_day": 12}
+        ]),
+    ] {
+        let (st, _) = owner_harnesses_register(
+            State(Arc::clone(&rig.state)),
+            axum::extract::Extension(durable.clone()),
+            Json(
+                serde_json::from_value(serde_json::json!({
+                    "label": "claude-bad",
+                    "sub_agent_id": rig.claude_sub_hex,
+                    "group_id": GROUP,
+                    "bin": "claude",
+                    "foreign_sender_overrides": bad_overrides
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
 }

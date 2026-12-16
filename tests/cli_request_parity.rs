@@ -1224,8 +1224,6 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
 const API_ONLY_FIELDS: &[(&str, &str, &str)] = &[
     ("PATCH", "/task-lists/:id/tasks/:tid", "to_agent"),
     ("POST", "/owner/harnesses", "wake_delay_secs"),
-    ("POST", "/owner/harnesses", "max_wakes_per_hour"),
-    ("POST", "/owner/harnesses", "max_wakes_per_day"),
     (
         "POST",
         "/owner/harnesses",

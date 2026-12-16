@@ -906,13 +906,13 @@
             "required": false
           },
           {
-            "cli": "api-only",
+            "cli": "default",
             "in": "body",
             "name": "max_wakes_per_hour",
             "required": false
           },
           {
-            "cli": "api-only",
+            "cli": "default",
             "in": "body",
             "name": "max_wakes_per_day",
             "required": false
@@ -927,6 +927,12 @@
             "cli": "api-only",
             "in": "body",
             "name": "max_foreign_wakes_per_sender_day",
+            "required": false
+          },
+          {
+            "cli": "--sender-wake-budget",
+            "in": "body",
+            "name": "foreign_sender_overrides",
             "required": false
           }
         ],

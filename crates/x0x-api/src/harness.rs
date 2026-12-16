@@ -31,6 +31,72 @@ impl ForeignWakeProfile {
     }
 }
 
+/// Per-sender, per-harness foreign wake-budget override (soak/test use).
+///
+/// Raises the per-sender limits for `sender_agent_id` on one enrolled harness
+/// without changing the shipped defaults for other senders or bypassing the
+/// grant/revocation gate; remains bounded by the harness's per-harness caps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignSenderWakeOverride {
+    pub sender_agent_id: String,
+    pub max_wakes_per_hour: usize,
+    pub max_wakes_per_day: usize,
+}
+
+impl ForeignSenderWakeOverride {
+    /// Parse `<AGENT_ID>:<PER_HOUR>/<PER_DAY>` CLI input.
+    pub fn parse_cli(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let Some((agent_raw, limits_raw)) = trimmed.split_once(':') else {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: expected <AGENT_ID>:<PER_HOUR>/<PER_DAY>"
+            ));
+        };
+        if limits_raw.contains(':') {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: expected a single ':' between agent id and limits"
+            ));
+        }
+        let sender_agent_id = agent_raw.trim().to_ascii_lowercase();
+        if sender_agent_id.len() != 64 || !sender_agent_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: agent id must be 64 hex characters"
+            ));
+        }
+        let Some((hour_raw, day_raw)) = limits_raw.split_once('/') else {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: expected <PER_HOUR>/<PER_DAY> after ':'"
+            ));
+        };
+        if day_raw.contains('/') {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: expected a single '/' between hourly and daily caps"
+            ));
+        }
+        let max_wakes_per_hour = hour_raw.trim().parse::<usize>().map_err(|_| {
+            format!("invalid --sender-wake-budget {raw:?}: invalid hourly wake cap {hour_raw:?}")
+        })?;
+        let max_wakes_per_day = day_raw.trim().parse::<usize>().map_err(|_| {
+            format!("invalid --sender-wake-budget {raw:?}: invalid daily wake cap {day_raw:?}")
+        })?;
+        if max_wakes_per_hour == 0 || max_wakes_per_day == 0 {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: hourly and daily caps must be >= 1"
+            ));
+        }
+        if max_wakes_per_day < max_wakes_per_hour {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: daily cap ({max_wakes_per_day}) must be >= hourly cap ({max_wakes_per_hour})"
+            ));
+        }
+        Ok(Self {
+            sender_agent_id,
+            max_wakes_per_hour,
+            max_wakes_per_day,
+        })
+    }
+}
+
 /// Default `(allow_foreign_wake, foreign_wake_profile)` for a harness executable.
 /// Under David's 16 Dec 2026 ruling (A12), only `claude` defaults to foreign wake ON
 /// (`text_only`); every other CLI remains off / fail-closed (#2382).
@@ -256,5 +322,43 @@ mod tests {
             default_foreign_wake_for_bin("unknown"),
             (false, ForeignWakeProfile::Off)
         );
+    }
+
+    #[test]
+    fn foreign_sender_wake_override_parses_and_validates_cli_format() {
+        let upper = "AB".repeat(32);
+        let parsed = ForeignSenderWakeOverride::parse_cli(&format!(" {upper}:20/100 ")).unwrap();
+        assert_eq!(
+            parsed,
+            ForeignSenderWakeOverride {
+                sender_agent_id: "ab".repeat(32),
+                max_wakes_per_hour: 20,
+                max_wakes_per_day: 100,
+            }
+        );
+        let equal_caps =
+            ForeignSenderWakeOverride::parse_cli(&format!("{}:5/5", "11".repeat(32))).unwrap();
+        assert_eq!(equal_caps.max_wakes_per_hour, 5);
+        assert_eq!(equal_caps.max_wakes_per_day, 5);
+
+        let valid_hex = "aa".repeat(32);
+        for bad in [
+            "no-colon".to_string(),
+            format!("{valid_hex}:10:20/30"),
+            format!("{valid_hex}:10"),
+            format!("{valid_hex}:10/20/30"),
+            "abcd:10/20".to_string(),
+            format!("{}:10/20", "zz".repeat(32)),
+            format!("{valid_hex}:0/10"),
+            format!("{valid_hex}:10/0"),
+            format!("{valid_hex}:10/5"),
+            format!("{valid_hex}:abc/10"),
+            format!("{valid_hex}:10/def"),
+        ] {
+            assert!(
+                ForeignSenderWakeOverride::parse_cli(&bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }
