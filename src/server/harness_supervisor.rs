@@ -408,8 +408,9 @@ fn foreign_text_only_spec(bin: &str) -> Option<ForeignTextOnlyCliSpec> {
 
 fn same_owner_lockdown_args(bin: &str) -> &'static [&'static str] {
     match bin {
-        // Grok skips project .grok/config.toml until interactively trusted, so
-        // headless SameOwner lockdown must pass explicit CLI deny/tool flags.
+        // CLI flags are the primary lockdown and apply even with an explicit
+        // --cwd; the workdir .grok/config.toml is a second layer whose trust
+        // handling differs by Grok version.
         "grok" => &[
             "--permission-mode",
             "dontAsk",
@@ -430,7 +431,7 @@ fn same_owner_lockdown_args(bin: &str) -> &'static [&'static str] {
             "--deny",
             "MCPTool",
             "--max-turns",
-            "4",
+            "8",
         ],
         "claude" => &[
             "--permission-mode",
@@ -3360,11 +3361,23 @@ where
                         "configured harness cwd is missing or not a directory; falling back to locked-down workdir"
                     );
                 }
-                let data_dir = registry
-                    .lock()
-                    .await
-                    .data_dir()
-                    .unwrap_or_else(|| PathBuf::from("."));
+                let Some(data_dir) = registry.lock().await.data_dir() else {
+                    report_wake_failure_with(
+                        registry,
+                        &entry.label,
+                        sender,
+                        WakeFailureKind::SpawnError,
+                        None,
+                        "",
+                        Some("workdir_error=registry path has no parent data_dir"),
+                        now_unix,
+                        send_failure_notice,
+                    )
+                    .await;
+                    let _ =
+                        clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
+                    return false;
+                };
                 match crate::harness_workdir::ensure_harness_workdir(
                     &data_dir,
                     &entry.label,
@@ -3412,6 +3425,15 @@ where
             cwd,
         },
         _ => {
+            tracing::error!(
+                harness = %entry.label,
+                bin = %entry.bin,
+                same_owner = sender.same_owner,
+                has_foreign_spec = foreign_spec.is_some(),
+                has_foreign_temp_dir = foreign_temp_dir.is_some(),
+                has_same_owner_cwd = same_owner_cwd.is_some(),
+                "unreachable harness launch-mode state; aborting wake without spawning"
+            );
             let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
             return false;
         }
@@ -9208,6 +9230,10 @@ mod tests {
         let expected_prefix = same_owner_lockdown_args("grok");
         assert!(argv_lines.len() > expected_prefix.len() + 1);
         assert_eq!(&argv_lines[..expected_prefix.len()], expected_prefix);
+        assert!(
+            argv_lines.windows(2).any(|w| w == ["--max-turns", "8"]),
+            "expected --max-turns 8 in grok argv: {argv_lines:?}"
+        );
         assert_eq!(argv_lines[expected_prefix.len()], "-p");
         assert!(!argv_lines.contains(&"--safe-mode"));
         assert!(!argv_lines.contains(&"--tools"));
@@ -9335,12 +9361,113 @@ mod tests {
             ));
 
             match bin {
-                "grok" => assert!(expected_workdir.join(".grok/config.toml").is_file()),
+                "grok" => {
+                    assert!(
+                        argv_lines.windows(2).any(|w| w == ["--max-turns", "8"]),
+                        "expected --max-turns 8 in grok argv: {argv_lines:?}"
+                    );
+                    assert!(expected_workdir.join(".grok/config.toml").is_file());
+                }
                 "claude" => assert!(expected_workdir.join(".claude/settings.json").is_file()),
                 "gemini" => assert_eq!(std::fs::read_dir(&expected_workdir).unwrap().count(), 0),
                 _ => {}
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_owner_wake_fails_closed_when_registry_has_no_data_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin_dir = tempfile::tempdir().unwrap();
+        let marker_file = bin_dir.path().join("spawned.txt");
+        let fake_grok = bin_dir.path().join("grok");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf 'spawned' > '{marker}'\n\
+             echo 'should-not-run'\n",
+            marker = marker_file.display(),
+        );
+        std::fs::write(&fake_grok, script).unwrap();
+        std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let owner_sender = WakeSender {
+            label: "antigravity".to_string(),
+            reply_target: "antigravity".to_string(),
+            same_owner: true,
+            daemon_agent_id: "11".repeat(32),
+            sub_agent_id: Some("22".repeat(32)),
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (sent, notices, last_err) = rt.block_on(async {
+            let reg = Arc::new(Mutex::new(
+                HarnessRegistry::load(PathBuf::from(HARNESSES_FILE)).await,
+            ));
+            let entry = LocalHarnessEntry {
+                label: "grok".to_string(),
+                sub_agent_id: "33".repeat(32),
+                group_id: "g1".to_string(),
+                bin: "grok".to_string(),
+                bin_path: Some(fake_grok.display().to_string()),
+                cwd: None,
+                auto_wake: true,
+                allow_foreign_wake: false,
+                foreign_wake_profile: ForeignWakeProfile::Off,
+                wake_delay_secs: 0,
+                max_wakes_per_hour: 6,
+                max_wakes_per_day: 40,
+            };
+            {
+                let mut guard = reg.lock().await;
+                assert!(guard.data_dir().is_none());
+                guard.entries.insert(entry.label.clone(), entry.clone());
+            }
+            let notices: Arc<Mutex<Vec<WakeFailureNotice>>> = Arc::new(Mutex::new(Vec::new()));
+            let notices_clone = Arc::clone(&notices);
+            let (_tx, mut rx) = tokio::sync::watch::channel(false);
+            let sent = execute_headless_wake_with(
+                &reg,
+                &entry,
+                &owner_sender,
+                11,
+                1,
+                "owner ping",
+                Some(bin_dir.path().as_os_str()),
+                &[],
+                4_000,
+                &mut rx,
+                |_| async { None },
+                |notice| async move {
+                    notices_clone.lock().await.push(notice);
+                },
+                |_, _, _| async move {
+                    panic!("unexpected reply sent on fail-closed spawn error");
+                },
+            )
+            .await;
+            let recorded_notices = notices.lock().await.clone();
+            let last_err = reg.lock().await.last_wake_errors.get("grok").cloned();
+            (sent, recorded_notices, last_err)
+        });
+
+        assert!(!sent);
+        assert!(
+            !marker_file.exists(),
+            "harness binary must not be spawned when data_dir is missing"
+        );
+        assert_eq!(notices.len(), 1);
+        assert!(
+            last_err
+                .as_deref()
+                .is_some_and(|e| e.contains("spawn_error")),
+            "expected spawn_error in last_wake_errors, got {last_err:?}"
+        );
     }
 
     #[cfg(unix)]
