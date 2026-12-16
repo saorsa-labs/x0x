@@ -353,6 +353,18 @@ impl HistoryHandle {
             .map(Some)
     }
 
+    /// Register the daemon's `/rider/events` wake sender so inbound rider DMs
+    /// notify SSE readers strictly after SQLite commit.
+    pub(crate) fn set_rider_dm_wake_tx(&self, tx: tokio::sync::broadcast::Sender<()>) {
+        self.writer.set_rider_dm_wake_tx(tx);
+    }
+
+    /// True once [`Self::set_rider_dm_wake_tx`] has wired a wake sender.
+    #[must_use]
+    pub(crate) fn has_rider_dm_wake_tx(&self) -> bool {
+        self.writer.has_rider_dm_wake_tx()
+    }
+
     /// Remove a locally-sent DM row whose send the queue refused (#2454).
     pub(crate) fn remove_outbound_dm(&self, msg_id: [u8; 32]) {
         self.writer.remove_outbound_dm(msg_id);

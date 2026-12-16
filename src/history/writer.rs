@@ -108,6 +108,9 @@ pub struct WriterHandle {
     shutdown_incomplete: Arc<std::sync::atomic::AtomicBool>,
     /// Present only for a W3-H inline writer. Inserts do not use `tx`.
     inline_store: Option<Arc<Store>>,
+    /// Broadcast channel signalled strictly after an inbound rider-wake DM
+    /// row commits to SQLite so `/rider/events` never wakes ahead of the write.
+    rider_dm_wake: Arc<std::sync::OnceLock<tokio::sync::broadcast::Sender<()>>>,
 }
 
 impl std::fmt::Debug for WriterHandle {
@@ -118,13 +121,45 @@ impl std::fmt::Debug for WriterHandle {
     }
 }
 
+fn is_inbound_rider_wake_dm(record: &HistoryRecord) -> bool {
+    matches!(record.scope, super::record::Scope::Dm(_))
+        && record.direction == super::record::Direction::Inbound
+        && crate::dm::is_rider_wake_dm_payload(&record.payload)
+}
+
+fn notify_rider_dm_wake(slot: &std::sync::OnceLock<tokio::sync::broadcast::Sender<()>>) {
+    if let Some(tx) = slot.get() {
+        let _ = tx.send(());
+    }
+}
+
 impl WriterHandle {
+    /// Register the daemon's `/rider/events` broadcast sender so inbound
+    /// rider-wake DMs notify readers strictly after SQLite commit.
+    pub(crate) fn set_rider_dm_wake_tx(&self, tx: tokio::sync::broadcast::Sender<()>) {
+        let _ = self.rider_dm_wake.set(tx);
+    }
+
+    /// True once [`Self::set_rider_dm_wake_tx`] has wired a wake sender.
+    pub(crate) fn has_rider_dm_wake_tx(&self) -> bool {
+        self.rider_dm_wake.get().is_some()
+    }
+
     /// Enqueue a record; drops (and counts) when the queue is full or the
     /// writer has shut down. Never blocks.
     pub fn record(&self, record: HistoryRecord) {
         if let Some(store) = &self.inline_store {
+            let wake = is_inbound_rider_wake_dm(&record);
             let result = store.insert(&record);
             note_insert(&self.counters, &result);
+            if wake
+                && matches!(
+                    result,
+                    Ok(InsertOutcome::Inserted | InsertOutcome::Replaced)
+                )
+            {
+                notify_rider_dm_wake(&self.rider_dm_wake);
+            }
             return;
         }
         match self.tx.try_send(WriteCommand::BestEffort(record)) {
@@ -142,8 +177,17 @@ impl WriterHandle {
     /// cannot get ahead of durable history.
     pub async fn record_committed(&self, record: HistoryRecord) -> HistoryResult<InsertOutcome> {
         if let Some(store) = &self.inline_store {
+            let wake = is_inbound_rider_wake_dm(&record);
             let result = store.insert(&record);
             note_insert(&self.counters, &result);
+            if wake
+                && matches!(
+                    result,
+                    Ok(InsertOutcome::Inserted | InsertOutcome::Replaced)
+                )
+            {
+                notify_rider_dm_wake(&self.rider_dm_wake);
+            }
             return result;
         }
         let (reply, receipt) = tokio::sync::oneshot::channel();
@@ -297,11 +341,19 @@ impl Writer {
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_finished = Arc::clone(&finished);
         let shutdown_incomplete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rider_dm_wake = Arc::new(std::sync::OnceLock::new());
+        let thread_rider_dm_wake = Arc::clone(&rider_dm_wake);
         let thread = std::thread::Builder::new()
             .name("x0x-history-writer".into())
             .spawn(move || {
                 let _done = WriterFinished(thread_finished);
-                writer_loop(&store, &rx, &shutdown_rx, &thread_counters);
+                writer_loop(
+                    &store,
+                    &rx,
+                    &shutdown_rx,
+                    &thread_counters,
+                    &thread_rider_dm_wake,
+                );
             })
             .ok();
         if thread.is_none() {
@@ -315,6 +367,7 @@ impl Writer {
                 counters,
                 shutdown_incomplete,
                 inline_store: None,
+                rider_dm_wake,
             },
             thread,
             shutdown_tx,
@@ -333,6 +386,7 @@ impl Writer {
                 counters: Arc::new(HistoryCounters::default()),
                 shutdown_incomplete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 inline_store: Some(store),
+                rider_dm_wake: Arc::new(std::sync::OnceLock::new()),
             },
             thread: None,
             shutdown_tx,
@@ -474,6 +528,7 @@ fn writer_loop(
     rx: &mpsc::Receiver<WriteCommand>,
     shutdown_rx: &mpsc::Receiver<()>,
     counters: &HistoryCounters,
+    rider_dm_wake: &std::sync::OnceLock<tokio::sync::broadcast::Sender<()>>,
 ) {
     let mut batch: Vec<HistoryRecord> = Vec::with_capacity(BATCH_MAX);
     loop {
@@ -483,12 +538,12 @@ fn writer_loop(
         // whatever is immediately available up to BATCH_MAX.
         match rx.recv_timeout(BATCH_WINDOW) {
             Ok(command) => {
-                process_command(store, command, &mut batch, counters);
+                process_command(store, command, &mut batch, counters, rider_dm_wake);
                 let mut commands_processed = 1;
                 while commands_processed < BATCH_MAX {
                     match rx.try_recv() {
                         Ok(command) => {
-                            process_command(store, command, &mut batch, counters);
+                            process_command(store, command, &mut batch, counters, rider_dm_wake);
                             commands_processed += 1;
                         }
                         Err(_) => break,
@@ -497,21 +552,26 @@ fn writer_loop(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                flush(store, &mut batch, counters);
+                flush(store, &mut batch, counters, rider_dm_wake);
                 return;
             }
         }
 
-        flush(store, &mut batch, counters);
+        flush(store, &mut batch, counters, rider_dm_wake);
 
         if shutting_down {
-            drain_at_shutdown(store, rx, counters);
+            drain_at_shutdown(store, rx, counters, rider_dm_wake);
             return;
         }
     }
 }
 
-fn drain_at_shutdown(store: &Store, rx: &mpsc::Receiver<WriteCommand>, counters: &HistoryCounters) {
+fn drain_at_shutdown(
+    store: &Store,
+    rx: &mpsc::Receiver<WriteCommand>,
+    counters: &HistoryCounters,
+    rider_dm_wake: &std::sync::OnceLock<tokio::sync::broadcast::Sender<()>>,
+) {
     let deadline = std::time::Instant::now() + SHUTDOWN_DRAIN_GRACE;
     let mut batch: Vec<HistoryRecord> = Vec::with_capacity(BATCH_MAX);
     loop {
@@ -535,10 +595,10 @@ fn drain_at_shutdown(store: &Store, rx: &mpsc::Receiver<WriteCommand>, counters:
         }
         match rx.try_recv() {
             Ok(command) => {
-                process_command(store, command, &mut batch, counters);
+                process_command(store, command, &mut batch, counters, rider_dm_wake);
             }
             Err(_) => {
-                flush(store, &mut batch, counters);
+                flush(store, &mut batch, counters, rider_dm_wake);
                 return;
             }
         }
@@ -565,20 +625,30 @@ fn process_command(
     command: WriteCommand,
     batch: &mut Vec<HistoryRecord>,
     counters: &HistoryCounters,
+    rider_dm_wake: &std::sync::OnceLock<tokio::sync::broadcast::Sender<()>>,
 ) {
     match command {
         WriteCommand::BestEffort(record) => {
             batch.push(record);
             if batch.len() >= BATCH_MAX {
-                flush(store, batch, counters);
+                flush(store, batch, counters, rider_dm_wake);
             }
         }
         WriteCommand::Commit { record, reply } => {
             // Preserve producer order: everything queued before this receipt
             // is committed before the receipt-bearing record.
-            flush(store, batch, counters);
+            flush(store, batch, counters, rider_dm_wake);
+            let wake = is_inbound_rider_wake_dm(&record);
             let result = store.insert(&record);
             note_insert(counters, &result);
+            if wake
+                && matches!(
+                    result,
+                    Ok(InsertOutcome::Inserted | InsertOutcome::Replaced)
+                )
+            {
+                notify_rider_dm_wake(rider_dm_wake);
+            }
             let _ = reply.send(result);
         }
         WriteCommand::OutboundDm {
@@ -587,7 +657,7 @@ fn process_command(
             write,
             reply,
         } => {
-            flush(store, batch, counters);
+            flush(store, batch, counters, rider_dm_wake);
             let result = store.insert_outbound_dm(&record, request_id, write);
             note_outbound_dm(counters, &result);
             if let Some(reply) = reply {
@@ -599,11 +669,11 @@ fn process_command(
             only,
             state,
         } => {
-            flush(store, batch, counters);
+            flush(store, batch, counters, rider_dm_wake);
             apply_dm_delivery(store, counters, request_id, only, state);
         }
         WriteCommand::RemoveOutboundDm(msg_id) => {
-            flush(store, batch, counters);
+            flush(store, batch, counters, rider_dm_wake);
             apply_remove_outbound_dm(store, counters, msg_id);
         }
     }
@@ -658,14 +728,23 @@ fn abandon_command(command: WriteCommand) {
     }
 }
 
-fn flush(store: &Store, batch: &mut Vec<HistoryRecord>, counters: &HistoryCounters) {
+fn flush(
+    store: &Store,
+    batch: &mut Vec<HistoryRecord>,
+    counters: &HistoryCounters,
+    rider_dm_wake: &std::sync::OnceLock<tokio::sync::broadcast::Sender<()>>,
+) {
     if batch.is_empty() {
         return;
     }
+    let has_rider_dm = batch.iter().any(is_inbound_rider_wake_dm);
     match store.insert_batch(batch) {
         Ok((written, dups)) => {
             counters.written_total.fetch_add(written, Ordering::Relaxed);
             counters.dedup_hits.fetch_add(dups, Ordering::Relaxed);
+            if has_rider_dm && written > 0 {
+                notify_rider_dm_wake(rider_dm_wake);
+            }
         }
         Err(e) => {
             counters
@@ -1201,5 +1280,118 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let _ = query.join();
+    }
+
+    #[tokio::test]
+    async fn inbound_rider_dm_wakes_only_after_commit_and_ignores_duplicates_and_outbound() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("history.db")).unwrap());
+        let writer = Writer::spawn(Arc::clone(&store));
+        let handle = writer.handle();
+        let (wake_tx, mut wake_rx) = tokio::sync::broadcast::channel(16);
+        handle.set_rider_dm_wake_tx(wake_tx);
+        assert!(handle.has_rider_dm_wake_tx());
+
+        let rider_payload = |body: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "version": crate::dm::RIDER_DM_ENVELOPE_VERSION,
+                "content_type": crate::dm::RIDER_DM_CONTENT_TYPE,
+                "target_sub_agent_id": "aa".repeat(32),
+                "body": body,
+                "rider_provenance": { "sub_agent_id": "bb".repeat(32) }
+            }))
+            .unwrap()
+        };
+
+        let make_dm = |direction: Direction, payload: Vec<u8>| HistoryRecord {
+            msg_id: HistoryRecord::compute_msg_id(None, &payload),
+            scope: Scope::Dm("cc".repeat(32)),
+            author_agent: Some("cc".repeat(32)),
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: 100,
+            seen_at_ms: 100,
+            direction,
+            content_type: "application/octet-stream".to_string(),
+            payload,
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+
+        // 1. Outbound rider DM and plain inbound DM do not fire wakes.
+        let outbound = make_dm(Direction::Outbound, rider_payload("hello outbound"));
+        assert!(matches!(
+            handle.record_committed(outbound).await.unwrap(),
+            InsertOutcome::Inserted
+        ));
+        let plain = make_dm(Direction::Inbound, b"ordinary dm".to_vec());
+        assert!(matches!(
+            handle.record_committed(plain).await.unwrap(),
+            InsertOutcome::Inserted
+        ));
+        assert!(
+            wake_rx.try_recv().is_err(),
+            "outbound and plain DMs must not trigger rider_dm_wake"
+        );
+
+        // 2. Inbound RiderDmEnvelope via record_committed wakes only after commit.
+        let inbound_committed = make_dm(Direction::Inbound, rider_payload("hello rider"));
+        let committed_id = inbound_committed.msg_id;
+        assert!(matches!(
+            handle
+                .record_committed(inbound_committed.clone())
+                .await
+                .unwrap(),
+            InsertOutcome::Inserted
+        ));
+        assert!(
+            wake_rx.try_recv().is_ok(),
+            "committed inbound RiderDmEnvelope must signal wake"
+        );
+        let rows = store
+            .query(&HistoryQuery {
+                scope: Some(Scope::Dm("cc".repeat(32))),
+                ..HistoryQuery::default()
+            })
+            .unwrap();
+        assert!(rows.iter().any(|r| r.record.msg_id == committed_id));
+
+        // 3. Duplicate record_committed must not re-wake.
+        assert!(matches!(
+            handle.record_committed(inbound_committed).await.unwrap(),
+            InsertOutcome::Duplicate
+        ));
+        assert!(
+            wake_rx.try_recv().is_err(),
+            "duplicate inbound RiderDmEnvelope must not wake again"
+        );
+
+        // 4. Inbound RiderDmEnvelope via best-effort batch flush wakes after commit.
+        let inbound_batched = make_dm(Direction::Inbound, rider_payload("hello rider batched"));
+        let batched_id = inbound_batched.msg_id;
+        handle.record(inbound_batched);
+        tokio::time::timeout(Duration::from_secs(2), wake_rx.recv())
+            .await
+            .expect("batched inbound RiderDmEnvelope must wake")
+            .expect("wake channel open");
+        let rows = store
+            .query(&HistoryQuery {
+                scope: Some(Scope::Dm("cc".repeat(32))),
+                ..HistoryQuery::default()
+            })
+            .unwrap();
+        assert!(
+            rows.iter().any(|r| r.record.msg_id == batched_id),
+            "row must be committed in Store when wake arrives"
+        );
+
+        assert!(writer.shutdown());
     }
 }

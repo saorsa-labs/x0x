@@ -59,6 +59,69 @@ That setup is human-managed and documented in the README's [*Add a second device
 - Home seating, enrollment and sync of the device follow the usual steps, run on the device with `user.key`.
 - x0x has no owner-key rotation. If the device with `user.key` is lost, the owner identity is lost or compromised: create a new one and tell your contacts.
 
+#### Second machine: getting two of your machines to DM each other
+
+Two paths let your agents on Machine 1 and Machine 2 exchange direct messages. Both paths still require manual steps today.
+
+**Option 1 — Certificate-only second machine (`x0x owner agents issue` + `agent.cert`, no `user.key`):**
+
+Keep `user.key` on Machine 1 only, and run Machine 2 with an owner-issued `agent.cert`.
+
+1. On Machine 1 (`user.key`), run `x0x setup`. With your consent, `x0x setup` sends `POST /announce` with `include_user_identity: true` and `human_consent: true`, and saves `user-consent.bin` so Machine 1 shares its `AgentCertificate` with peers.
+2. On Machine 2, start `x0xd` and read its identity fields with `x0x agent` (`agent_public_key`, `agent_id`, and `machine_id`).
+3. On Machine 1, issue Machine 2's certificate:
+
+   ```bash
+   x0x owner agents issue <M2_AGENT_PUBLIC_KEY> --mode acp
+   ```
+
+   Base64-decode `certificate.storage_b64` from the output into Machine 2's `agent.cert` (`~/.x0x/agent.cert` by default, or `<identity_dir>/agent.cert`), then restart Machine 2's `x0xd`.
+4. On Machine 2, publish its owner consent once:
+
+   ```bash
+   x0x announce --include-user --consent
+   ```
+
+   Machine 1 now receives Machine 2's `AgentCertificate`.
+5. **Manual step on Machine 1 — enroll Machine 2:** Machine 1's same-owner DM gate requires Machine 2 in its owner device set (`x0x sync enroll` does not auto-enroll discovered peers). Run on Machine 1:
+
+   ```bash
+   x0x sync enroll <M2_MACHINE_ID>
+   ```
+
+6. **Manual step on Machine 2 — accept Machine 1's DMs:** Because Machine 2 holds no `user.key`, it has no owner device store and does not accept Machine 1 via same-owner trust today. DMs from Machine 1 wait in Machine 2's request queue (`GET /direct/requests`, reason `queued_pending_approval`). Trust Machine 1 explicitly on Machine 2:
+
+   ```bash
+   x0x contacts trust <M1_AGENT_ID> trusted
+   ```
+
+   Or accept the queued request with `POST /direct/requests/<REQUEST_ID>/accept` (`{"trust_sender":true}`).
+
+Limits for Option 1: a certificate-only machine cannot run `x0x setup`, cannot enroll riders (`POST /owner/riders` requires `user.key`), and cannot run `x0x sync enroll`.
+
+**Option 2 — Second owner machine (same `user.key` on both machines):**
+
+Use this option when you want riders and `OwnerSync` on both machines.
+
+1. Place the **same** `user.key` on Machine 2 before running `x0x setup`: either run `x0x user-id create <PATH> --from-seed <HEX>` with the same 32-byte seed, or copy `user.key` from Machine 1. Do not run `x0x setup` before the key is in place, or `x0x setup` creates a new, different owner.
+2. Run `x0x setup` on both Machine 1 and Machine 2. Each machine records durable announce consent (`user-consent.bin`) and enrolls its local riders.
+3. **Manual step — bilateral device enrollment:** Read each machine's `machine_id` with `x0x agent`, then enroll each machine on the other:
+
+   ```bash
+   # On Machine 1:
+   x0x sync enroll <M2_MACHINE_ID>
+   # On Machine 2:
+   x0x sync enroll <M1_MACHINE_ID>
+   ```
+
+Once both machines enroll each other and exchange consented announcements, both daemon DMs and rider DMs (`POST /rider/dm/send`) succeed in both directions via same-owner trust.
+
+**Manual steps that remain today:**
+
+- **No auto-enrollment:** x0xd never auto-enrolls discovered peer machines; run `x0x sync enroll <MACHINE_ID>` manually.
+- **No cert-only same-owner DM acceptance:** on a cert-only machine without `user.key`, trust Machine 1 manually with `x0x contacts trust <M1_AGENT_ID> trusted` or accept its queued request.
+- **Rider DM addressing and wake:** `POST /rider/dm/send` takes raw 64-hex `(daemon_agent_id, target_sub_agent_id)` pairs (read from `GET /rider/directory`). Committed rider DMs wake live `/rider/events` SSE streams immediately, both locally and from remote peers; sleeping headless harnesses still wake only on group messages, not DMs.
+
 Then, on the seating device:
 
 - read the joining device's agent id there with `x0x agent` (it must be a different agent);

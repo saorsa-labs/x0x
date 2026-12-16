@@ -274,6 +274,9 @@ enum Commands {
         /// Do not send the test message.
         #[arg(long)]
         no_test: bool,
+        /// Do not disclose your owner identity in network announcements.
+        #[arg(long)]
+        no_announce_owner: bool,
         /// Print the plan and change nothing.
         #[arg(long)]
         dry_run: bool,
@@ -3075,6 +3078,7 @@ async fn run(
             no_hooks,
             no_auto_wake,
             no_test,
+            no_announce_owner,
             dry_run,
         } => {
             let options = commands::setup::Options {
@@ -3083,6 +3087,7 @@ async fn run(
                 no_hooks: *no_hooks,
                 no_auto_wake: *no_auto_wake,
                 no_test: *no_test,
+                no_announce_owner: *no_announce_owner,
                 dry_run: *dry_run,
             };
             return commands::setup::run(name, api, format, &options).await;
@@ -5565,6 +5570,7 @@ mod tests {
                 no_hooks: false,
                 no_auto_wake: false,
                 no_test: false,
+                no_announce_owner: false,
                 dry_run: false,
             } if agents.is_empty() => {}
             _ => anyhow::bail!("bare setup must leave every flag off"),
@@ -5583,6 +5589,7 @@ mod tests {
             "--no-hooks",
             "--no-auto-wake",
             "--no-test",
+            "--no-announce-owner",
             "--dry-run",
         ])?;
         anyhow::ensure!(cli.instance.as_deref() == Some("alice"));
@@ -5593,6 +5600,7 @@ mod tests {
                 no_hooks: true,
                 no_auto_wake: true,
                 no_test: true,
+                no_announce_owner: true,
                 dry_run: true,
             } => {
                 anyhow::ensure!(agents == ["claude", "gemini"]);

@@ -1731,6 +1731,10 @@ async fn serve_with_options_inner(
         named_group_test_recorders: state::NamedGroupTestRecorders::default(),
     });
 
+    if let Some(history) = state.agent.history() {
+        history.set_rider_dm_wake_tx(state.rider_wake_tx.clone());
+    }
+
     install_revocation_snapshot_authority(&state).await;
 
     if routes::history::ReaperQuarantinePins::install(&state) {

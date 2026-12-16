@@ -46,6 +46,8 @@ pub struct Options {
     pub no_auto_wake: bool,
     /// Do not send the test message.
     pub no_test: bool,
+    /// Do not disclose your owner identity in network announcements.
+    pub no_announce_owner: bool,
     /// Show the plan and change nothing.
     pub dry_run: bool,
 }
@@ -393,12 +395,23 @@ pub(crate) struct Report {
     declined: bool,
     owner: Option<OwnerReport>,
     daemon: Option<DaemonReport>,
+    announce_owner: Option<AnnounceState>,
     agents: Vec<AgentReport>,
     /// Supported agent CLIs that were not found.
     not_found: Vec<&'static str>,
     test_message: Option<TestReport>,
     warnings: Vec<String>,
     next_steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AnnounceState {
+    Consented,
+    Existing,
+    /// A dry run: consented announce would be sent.
+    Planned,
+    Skipped,
 }
 
 #[derive(Debug, Serialize)]
@@ -577,6 +590,7 @@ struct DaemonSeen {
     base_url: String,
     version: Option<String>,
     owner: Option<String>,
+    user_identity_consented: bool,
 }
 
 async fn see_daemon<D: DaemonControl>(daemon: &D) -> Result<Option<(DaemonClient, DaemonSeen)>> {
@@ -589,21 +603,29 @@ async fn see_daemon<D: DaemonControl>(daemon: &D) -> Result<Option<(DaemonClient
         .await
         .ok()
         .and_then(|health| health["version"].as_str().map(str::to_string));
-    let owner = daemon_owner(&client).await?;
+    let (owner, user_identity_consented) = daemon_owner_and_consent(&client).await?;
     let seen = DaemonSeen {
         base_url: client.base_url().to_string(),
         version,
         owner,
+        user_identity_consented,
     };
     Ok(Some((client, seen)))
 }
 
-async fn daemon_owner(client: &DaemonClient) -> Result<Option<String>> {
+async fn daemon_owner_and_consent(client: &DaemonClient) -> Result<(Option<String>, bool)> {
     let reply = client
         .get("/agent/user-id")
         .await
         .context("the daemon did not say who owns it")?;
-    Ok(reply["user_id"].as_str().map(str::to_string))
+    Ok((
+        reply["user_id"].as_str().map(str::to_string),
+        reply["user_identity_consented"].as_bool().unwrap_or(false),
+    ))
+}
+
+async fn daemon_owner(client: &DaemonClient) -> Result<Option<String>> {
+    Ok(daemon_owner_and_consent(client).await?.0)
 }
 
 enum Enrolment {
@@ -728,6 +750,7 @@ struct Plan {
     create_key: bool,
     start_daemon: bool,
     restart_daemon: bool,
+    announce_owner: bool,
     enrol: Vec<&'static str>,
     wake_off: Vec<&'static str>,
     hooks: Vec<PathBuf>,
@@ -739,6 +762,7 @@ impl Plan {
         self.create_key
             || self.start_daemon
             || self.restart_daemon
+            || self.announce_owner
             || !self.enrol.is_empty()
             || !self.wake_off.is_empty()
             || !self.hooks.is_empty()
@@ -757,6 +781,11 @@ fn make_plan(looked: &Looked, selection: &Selection, options: &Options) -> Plan 
     let daemon_owner = looked.daemon.as_ref().and_then(|d| d.owner.as_deref());
     let create_key = matches!(looked.key, OwnerKey::Missing) && daemon_owner.is_none();
     let restart_daemon = looked.daemon.is_some() && daemon_owner.is_none();
+    let announce_owner = !options.no_announce_owner
+        && !looked
+            .daemon
+            .as_ref()
+            .is_some_and(|d| d.user_identity_consented);
     let mut enrol = Vec::new();
     let mut wake_off = Vec::new();
     for (agent, state) in selection.agents.iter().zip(&looked.enrolments) {
@@ -784,6 +813,7 @@ fn make_plan(looked: &Looked, selection: &Selection, options: &Options) -> Plan 
         create_key,
         start_daemon: looked.daemon.is_none(),
         restart_daemon,
+        announce_owner,
         enrol,
         wake_off,
         hooks,
@@ -954,6 +984,14 @@ fn print_plan(
     if plan.restart_daemon {
         steps.push("Restart the x0x daemon, so that it loads the owner key.".to_string());
     }
+    if plan.announce_owner {
+        steps.push(
+            "Announce your owner identity on the network, with your consent.\n     \
+             Other devices that belong to you receive your agent certificate.\n     \
+             Consent is saved and lasts across restarts. Pass --no-announce-owner to skip."
+                .to_string(),
+        );
+    }
     if !plan.enrol.is_empty() {
         let wake = if options.no_auto_wake {
             "The daemon will not start an enrolled agent in the background.".to_string()
@@ -1065,6 +1103,13 @@ pub(crate) async fn run_with<D: DaemonControl>(
     };
     if options.dry_run {
         report.dry_run = true;
+        report.announce_owner = Some(if plan.announce_owner {
+            AnnounceState::Planned
+        } else if options.no_announce_owner {
+            AnnounceState::Skipped
+        } else {
+            AnnounceState::Existing
+        });
         report.agents = planned_agents(&selection, &looked, options);
         writeln!(out, "Dry run: nothing was changed.")?;
         return Ok(report);
@@ -1108,6 +1153,7 @@ pub(crate) async fn run_with<D: DaemonControl>(
         started,
         restarted,
     });
+    report.announce_owner = Some(ensure_owner_announced(&client, &plan, options, out).await?);
 
     let registry = registered_agents(&client).await?;
     for (agent, hook) in selection.agents.iter().zip(looked.hooks) {
@@ -1250,6 +1296,33 @@ async fn ensure_owner_loaded<D: DaemonControl>(
             }
         }
     }
+}
+
+async fn ensure_owner_announced(
+    client: &DaemonClient,
+    plan: &Plan,
+    options: &Options,
+    out: &mut dyn Write,
+) -> Result<AnnounceState> {
+    let (_, already_consented) = daemon_owner_and_consent(client).await?;
+    if already_consented {
+        return Ok(AnnounceState::Existing);
+    }
+    if !plan.announce_owner || options.no_announce_owner {
+        return Ok(AnnounceState::Skipped);
+    }
+    client
+        .post(
+            "/announce",
+            &serde_json::json!({
+                "include_user_identity": true,
+                "human_consent": true,
+            }),
+        )
+        .await
+        .context("could not announce your owner identity")?;
+    writeln!(out, "Owner identity announced (consent saved).")?;
+    Ok(AnnounceState::Consented)
 }
 
 async fn connect_agent(
@@ -1676,6 +1749,9 @@ mod tests {
     #[derive(Default)]
     struct World {
         owner: Option<String>,
+        user_identity_consented: bool,
+        announce_bodies: Vec<serde_json::Value>,
+        announce_status: Option<u16>,
         harnesses: Vec<serde_json::Value>,
         /// Rider token to sub-agent id.
         riders: HashMap<String, String>,
@@ -1710,8 +1786,28 @@ mod tests {
                 ("GET", "/health") => ok(serde_json::json!({
                     "ok": true, "status": "healthy", "version": "0.0.0-test", "uptime_secs": 1,
                 })),
-                ("GET", "/agent/user-id") => {
-                    ok(serde_json::json!({ "ok": true, "user_id": self.owner }))
+                ("GET", "/agent/user-id") => ok(serde_json::json!({
+                    "ok": true,
+                    "user_id": self.owner,
+                    "user_identity_consented": self.user_identity_consented,
+                })),
+                ("POST", "/announce") => {
+                    if let Some(status) = self.announce_status {
+                        return (
+                            status,
+                            serde_json::json!({ "ok": false, "error": "injected announce failure" }),
+                        );
+                    }
+                    self.announce_bodies.push(body.clone());
+                    let include = body["include_user_identity"].as_bool().unwrap_or(false);
+                    let consent = body["human_consent"].as_bool().unwrap_or(false);
+                    if include && consent {
+                        self.user_identity_consented = true;
+                    }
+                    ok(serde_json::json!({
+                        "ok": true,
+                        "include_user_identity": include,
+                    }))
                 }
                 ("GET", "/owner/harnesses") | ("GET", "/rider/directory") => {
                     ok(serde_json::json!({ "ok": true, "harnesses": self.harnesses }))
@@ -2155,10 +2251,12 @@ mod tests {
         for step in [
             "1. Create your owner key at",
             "2. Restart the x0x daemon, so that it loads the owner key.",
-            "3. Enrol claude and gemini as your agents.",
+            "3. Announce your owner identity on the network, with your consent.",
+            "Pass --no-announce-owner to skip.",
+            "4. Enrol claude and gemini as your agents.",
             "Pass --no-auto-wake to turn that off.",
-            "4. Add an x0x hook, so that each agent sees its messages. Files to change:",
-            "5. Send one test message from claude to gemini.",
+            "5. Add an x0x hook, so that each agent sees its messages. Files to change:",
+            "6. Send one test message from claude to gemini.",
         ] {
             assert!(out.contains(step), "missing {step:?} in:\n{out}");
         }
@@ -2667,6 +2765,95 @@ mod tests {
             "match"
         );
         assert!(find_test_item(&page, "abc", "cc").is_none());
+    }
+
+    #[tokio::test]
+    async fn setup_announces_owner_only_after_consent_and_shows_in_dry_run() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+
+        let dry = Options {
+            dry_run: true,
+            ..Options::default()
+        };
+        let (dry_res, dry_out) = rig.run(&dry, &mut Script::default()).await;
+        let dry_report = dry_res.unwrap();
+        assert_eq!(dry_report.announce_owner, Some(AnnounceState::Planned));
+        assert!(dry_out.contains("Announce your owner identity on the network, with your consent."));
+        assert!(dry_out.contains("Pass --no-announce-owner to skip."));
+        assert!(rig.world.lock().unwrap().announce_bodies.is_empty());
+
+        let mut decline = Script {
+            answers: vec![false],
+            ..Script::default()
+        };
+        let (declined_res, _) = rig.run(&Options::default(), &mut decline).await;
+        assert!(declined_res.unwrap().declined);
+        assert!(rig.world.lock().unwrap().announce_bodies.is_empty());
+
+        let (report, out) = rig.run_yes().await;
+        assert_eq!(report.announce_owner, Some(AnnounceState::Consented));
+        assert!(out.contains("Owner identity announced (consent saved)."));
+        {
+            let world = rig.world.lock().unwrap();
+            assert!(world.user_identity_consented);
+            assert_eq!(
+                world.announce_bodies,
+                vec![serde_json::json!({
+                    "include_user_identity": true,
+                    "human_consent": true,
+                })]
+            );
+        }
+
+        rig.world.lock().unwrap().requests.clear();
+        let (second_res, _) = rig.run(&Options::default(), &mut Script::default()).await;
+        let second_report = second_res.unwrap();
+        assert_eq!(second_report.announce_owner, Some(AnnounceState::Existing));
+        assert_eq!(
+            rig.world.lock().unwrap().announce_bodies.len(),
+            1,
+            "second run must not re-announce once consent is recorded"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_announce_owner_skips_announce_consent() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        let options = Options {
+            yes: true,
+            no_announce_owner: true,
+            ..Options::default()
+        };
+        let (res, out) = rig.run(&options, &mut Script::default()).await;
+        let report = res.unwrap();
+        assert!(report.ready);
+        assert_eq!(report.announce_owner, Some(AnnounceState::Skipped));
+        assert!(!out.contains("Announce your owner identity"));
+        assert!(!out.contains("Owner identity announced"));
+        let world = rig.world.lock().unwrap();
+        assert!(!world.user_identity_consented);
+        assert!(world.announce_bodies.is_empty());
+    }
+
+    #[tokio::test]
+    async fn announce_failure_surfaces_error_without_reporting_consent() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.world.lock().unwrap().announce_status = Some(500);
+        let (res, _) = rig
+            .run(
+                &Options {
+                    yes: true,
+                    ..Options::default()
+                },
+                &mut Script::default(),
+            )
+            .await;
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(
+            err.contains("could not announce your owner identity"),
+            "{err}"
+        );
+        assert!(!rig.world.lock().unwrap().user_identity_consented);
     }
 
     #[test]

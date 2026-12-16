@@ -42,10 +42,14 @@ announce. The consent is now durable:
   certificate.
 - The record applies only to the identity it names. The agent must have a
   certificate, disclose the same user ID, and have the same agent ID. If
-  not, the agent announces without the user identity. A release build loads
-  `agent.cert` only beside the user key, so durable consent applies to
-  devices that hold the user key. A device with a certificate and no user
-  key is not a production configuration today.
+  not, the agent announces without the user identity. Default installs and
+  instances with an explicit `identity_dir` load `agent.cert` even when no
+  `user.key` is present (`#1860`/`#2597`), so durable consent works on both
+  owner-key devices and certificate-only devices.
+- `x0x setup` asks the owner to consent to identity announcements (and records
+  the consent after approval; pass `--no-announce-owner` to skip). `GET
+  /agent/user-id` reports `user_identity_consented` so setup and tools can
+  check consent without re-announcing.
 - A missing, unreadable or damaged record means "not consented". The daemon
   starts.
 - `POST /announce` with `withdraw_consent: true` removes the record and

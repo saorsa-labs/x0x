@@ -1771,6 +1771,71 @@ pub fn decode_owner_rider_dm_envelope(
     Ok((env, body_b64))
 }
 
+/// Fixed content type for attributed rider->rider DM envelopes (`POST /rider/dm/send`).
+pub const RIDER_DM_CONTENT_TYPE: &str = "application/x0x-rider-dm+json";
+/// Wire version for attributed rider->rider DM envelopes.
+pub const RIDER_DM_ENVELOPE_VERSION: u8 = 1;
+
+fn deserialize_json_string<'de, D>(deserializer: D) -> std::result::Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StringVisitor;
+
+    impl serde::de::Visitor<'_> for StringVisitor {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON string")
+        }
+
+        fn visit_str<E>(self, _v: &str) -> std::result::Result<(), E> {
+            Ok(())
+        }
+    }
+
+    deserializer.deserialize_str(StringVisitor)
+}
+
+/// True when `payload` is a well-formed JSON `RiderDmEnvelope` (v1,
+/// `application/x0x-rider-dm+json`, 64-hex `target_sub_agent_id`, string
+/// `body`, and `rider_provenance`). Does not verify signatures.
+#[must_use]
+pub fn is_rider_dm_envelope_payload(payload: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct RiderDmEnvelopeProbe {
+        version: u8,
+        content_type: String,
+        target_sub_agent_id: String,
+        #[serde(deserialize_with = "deserialize_json_string")]
+        body: (),
+        rider_provenance: serde::de::IgnoredAny,
+    }
+
+    let trimmed = payload.trim_ascii_start();
+    if !trimmed.starts_with(b"{") {
+        return false;
+    }
+    let Ok(probe) = serde_json::from_slice::<RiderDmEnvelopeProbe>(trimmed) else {
+        return false;
+    };
+    let _ = (probe.body, probe.rider_provenance);
+    probe.version == RIDER_DM_ENVELOPE_VERSION
+        && probe.content_type == RIDER_DM_CONTENT_TYPE
+        && probe.target_sub_agent_id.len() == 64
+        && probe
+            .target_sub_agent_id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+}
+
+/// True when `payload` targets a rider inbox (either an owner->rider envelope
+/// or a rider->rider envelope) and should wake `/rider/events` once committed.
+#[must_use]
+pub fn is_rider_wake_dm_payload(payload: &[u8]) -> bool {
+    payload.starts_with(OWNER_RIDER_DM_PREFIX) || is_rider_dm_envelope_payload(payload)
+}
+
 /// True when a plain send payload attempts to smuggle the reserved owner->rider prefix or content type.
 #[must_use]
 pub fn is_reserved_owner_rider_dm_payload(payload: &[u8]) -> bool {
@@ -5449,5 +5514,81 @@ mod tests {
         let v1_caps = DmCapabilities::v1_gossip_ready(vec![1; 1184]);
         assert_eq!(v1_caps.max_protocol_version, DM_PROTOCOL_V1);
         assert!(!v1_caps.supports_durable_app_ack());
+    }
+
+    #[test]
+    fn rider_dm_envelope_detector_matches_valid_and_rejects_malformed() {
+        let sub = "aa".repeat(32);
+        let valid = serde_json::to_vec(&serde_json::json!({
+            "version": RIDER_DM_ENVELOPE_VERSION,
+            "content_type": RIDER_DM_CONTENT_TYPE,
+            "target_sub_agent_id": sub,
+            "body": "hello rider",
+            "rider_provenance": { "sub_agent_id": "bb".repeat(32) }
+        }))
+        .unwrap();
+        assert!(is_rider_dm_envelope_payload(&valid));
+        assert!(is_rider_wake_dm_payload(&valid));
+
+        let mut padded = b" \n\t".to_vec();
+        padded.extend_from_slice(&valid);
+        assert!(is_rider_dm_envelope_payload(&padded));
+
+        let mut owner_payload = OWNER_RIDER_DM_PREFIX.to_vec();
+        owner_payload.extend_from_slice(br#"{"v":1}"#);
+        assert!(!is_rider_dm_envelope_payload(&owner_payload));
+        assert!(is_rider_wake_dm_payload(&owner_payload));
+
+        assert!(!is_rider_dm_envelope_payload(b"plain text dm"));
+        assert!(!is_rider_wake_dm_payload(b"plain text dm"));
+
+        let wrong_version = serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "content_type": RIDER_DM_CONTENT_TYPE,
+            "target_sub_agent_id": sub,
+            "body": "hello",
+            "rider_provenance": {}
+        }))
+        .unwrap();
+        assert!(!is_rider_dm_envelope_payload(&wrong_version));
+
+        let wrong_ct = serde_json::to_vec(&serde_json::json!({
+            "version": RIDER_DM_ENVELOPE_VERSION,
+            "content_type": "text/plain",
+            "target_sub_agent_id": sub,
+            "body": "hello",
+            "rider_provenance": {}
+        }))
+        .unwrap();
+        assert!(!is_rider_dm_envelope_payload(&wrong_ct));
+
+        let bad_hex = serde_json::to_vec(&serde_json::json!({
+            "version": RIDER_DM_ENVELOPE_VERSION,
+            "content_type": RIDER_DM_CONTENT_TYPE,
+            "target_sub_agent_id": "zz".repeat(32),
+            "body": "hello",
+            "rider_provenance": {}
+        }))
+        .unwrap();
+        assert!(!is_rider_dm_envelope_payload(&bad_hex));
+
+        let non_string_body = serde_json::to_vec(&serde_json::json!({
+            "version": RIDER_DM_ENVELOPE_VERSION,
+            "content_type": RIDER_DM_CONTENT_TYPE,
+            "target_sub_agent_id": sub,
+            "body": 42,
+            "rider_provenance": {}
+        }))
+        .unwrap();
+        assert!(!is_rider_dm_envelope_payload(&non_string_body));
+
+        let missing_prov = serde_json::to_vec(&serde_json::json!({
+            "version": RIDER_DM_ENVELOPE_VERSION,
+            "content_type": RIDER_DM_CONTENT_TYPE,
+            "target_sub_agent_id": sub,
+            "body": "hello"
+        }))
+        .unwrap();
+        assert!(!is_rider_dm_envelope_payload(&missing_prov));
     }
 }

@@ -14086,9 +14086,9 @@ impl Agent {
                 };
                 if *to == self.identity.agent_id()
                     && matches!(outcome, OutboundHistoryOutcome::Mirror)
-                    && payload.starts_with(dm::OWNER_RIDER_DM_PREFIX)
+                    && dm::is_rider_wake_dm_payload(&payload)
                 {
-                    // Loopback owner->rider DMs wake `/rider/events` right after send returns;
+                    // Loopback rider/owner->rider DMs wake `/rider/events` right after send returns;
                     // await SQLite commit so the woken reader immediately sees the row.
                     let _ = history_handle
                         .record_outbound_dm_committed(record, request_id, write)

@@ -1584,6 +1584,7 @@ pub(in crate::server) async fn agent_user_id_handler(
     Json(serde_json::json!({
         "ok": true,
         "user_id": user_id,
+        "user_identity_consented": state.agent.user_identity_consented(),
     }))
 }
 
@@ -3439,5 +3440,114 @@ mod issue1458_tests {
             creator_hex,
             "creator provenance must be the group creator, not the inviting admin"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use axum::routing::{get, post};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn agent_user_id_reports_user_identity_consented_lifecycle() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let user = crate::identity::UserKeypair::from_seed(&[0x44; 32])?;
+        let expected_user_id = hex::encode(user.user_id().0);
+        let config = crate::network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse()?),
+            bootstrap_nodes: Vec::new(),
+            network_id: Some(format!("user-id-consent-{}", rand::random::<u32>())),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..crate::network::NetworkConfig::default()
+        };
+        let agent = Arc::new(
+            crate::Agent::builder()
+                .with_identity_dir(dir.path())
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key_path(dir.path().join("agent.key"))
+                .with_agent_cert_path(dir.path().join("agent.cert"))
+                .with_user_key(user)
+                .with_contact_store_path(dir.path().join("contacts.json"))
+                .with_peer_cache_disabled()
+                .with_network_config(config)
+                .build()
+                .await?,
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            dir.path(),
+            agent,
+        )
+        .await?;
+        let app = axum::Router::new()
+            .route("/agent/user-id", get(agent_user_id_handler))
+            .route("/announce", post(announce_identity))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state),
+                crate::server::auth::auth_middleware,
+            ))
+            .with_state(Arc::clone(&state));
+
+        let call = |method: &str, path: &str, body: Option<serde_json::Value>| {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", "Bearer test-token");
+            let body_bytes = if let Some(b) = body {
+                req = req.header("content-type", "application/json");
+                axum::body::Body::from(b.to_string())
+            } else {
+                axum::body::Body::empty()
+            };
+            let req = req.body(body_bytes).expect("request");
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.expect("response");
+                let status = resp.status();
+                let bytes = to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("body bytes");
+                let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+                (status, json)
+            }
+        };
+
+        let (status, json) = call("GET", "/agent/user-id", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["user_id"], expected_user_id);
+        assert_eq!(json["user_identity_consented"], false);
+
+        let (status, json) = call(
+            "POST",
+            "/announce",
+            Some(serde_json::json!({
+                "include_user_identity": true,
+                "human_consent": true,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+
+        let (status, json) = call("GET", "/agent/user-id", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["user_identity_consented"], true);
+
+        let (status, json) = call(
+            "POST",
+            "/announce",
+            Some(serde_json::json!({ "withdraw_consent": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+
+        let (status, json) = call("GET", "/agent/user-id", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["user_identity_consented"], false);
+
+        state.agent.shutdown().await;
+        Ok(())
     }
 }
