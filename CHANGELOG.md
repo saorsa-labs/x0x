@@ -14,7 +14,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - **`x0x mcp` answers the handshake before setup, documents tools, and trims tool payloads — BEHAVIOUR CHANGE:**
-  - `x0x mcp --as <label>` now reads stdin and answers `initialize`, `ping`, and `tools/list` immediately without opening the rider token or contacting `x0xd` (malformed `--as` labels still fail at startup). Opening the rider client happens lazily on the first `tools/call`: if setup or the daemon is not ready, the call returns an MCP tool error (`isError: true`) instructing the user to run `x0x setup` or `x0x start`, and subsequent tool calls retry without restarting the MCP client.
+  - `x0x mcp --as <label>` now reads stdin and answers `initialize`, `ping`, and `tools/list` immediately without opening the rider token or contacting `x0xd` (malformed `--as` labels still fail at startup). Opening the rider client happens lazily on the first `tools/call`: if the harness is not set up, the call returns an MCP tool error (`isError: true`) instructing the user to run `x0x setup` or `x0x start`, and subsequent tool calls retry without restarting the MCP client.
   - Moves the tool catalogue to `src/cli/commands/mcp_tools.json` with `title`, fuller descriptions (covering limits and failure cases), per-parameter descriptions, and MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), and adds `instructions` to the `initialize` result (protocol revision stays `2024-11-05`, tools only).
   - `x0x_send` now strips `ciphertext_b64` from the daemon send response.
   - `x0x_inbox` aligns its `limit` JSON schema and clamp to `1..=100` (`RIDER_HISTORY_MAX_LIMIT`, default `50`) instead of `200`.
