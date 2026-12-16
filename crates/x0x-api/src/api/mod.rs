@@ -2916,4 +2916,30 @@ mod tests {
         assert!(find_endpoint(Method::Get, "/health/").is_none());
         assert!(find_endpoint(Method::Get, "/no/such/route").is_none());
     }
+
+    #[test]
+    fn overlapping_same_method_endpoints_agree_on_retry_safe() {
+        fn patterns_overlap(a: &str, b: &str) -> bool {
+            let a_segs: Vec<&str> = a.split('/').collect();
+            let b_segs: Vec<&str> = b.split('/').collect();
+            a_segs.len() == b_segs.len()
+                && a_segs.iter().zip(&b_segs).all(|(sa, sb)| {
+                    sa == sb
+                        || (sa.starts_with(':') && !sb.is_empty())
+                        || (sb.starts_with(':') && !sa.is_empty())
+                })
+        }
+
+        for (i, a) in ENDPOINTS.iter().enumerate() {
+            for b in &ENDPOINTS[i + 1..] {
+                if a.method == b.method && patterns_overlap(a.path, b.path) {
+                    assert_eq!(
+                        a.retry_safe, b.retry_safe,
+                        "overlapping endpoints disagree on retry_safe: {} {} ({}) vs {} {} ({})",
+                        a.method, a.path, a.retry_safe, b.method, b.path, b.retry_safe,
+                    );
+                }
+            }
+        }
+    }
 }
