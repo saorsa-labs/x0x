@@ -96,7 +96,9 @@ async fn new_node(bind: SocketAddr, hub: SocketAddr) -> Result<Node> {
         .port_mapping_enabled(false)
         .max_message_size(8 * 1024 * 1024)
         .build();
-    Node::with_config(cfg).await.map_err(|e| anyhow!("node: {e:?}"))
+    Node::with_config(cfg)
+        .await
+        .map_err(|e| anyhow!("node: {e:?}"))
 }
 
 async fn connect(node: &Node, hub: SocketAddr) -> Result<PeerId> {
@@ -114,8 +116,13 @@ async fn open_write(node: &Node, peer: &PeerId, data: &[u8], finish: bool) -> Re
         .get_quic_connection(peer)
         .map_err(|e| anyhow!("get_connection: {e:?}"))?
         .ok_or_else(|| anyhow!("no live connection"))?;
-    let mut uni = conn.open_uni().await.map_err(|e| anyhow!("open_uni: {e:?}"))?;
-    uni.write_all(data).await.map_err(|e| anyhow!("write: {e:?}"))?;
+    let mut uni = conn
+        .open_uni()
+        .await
+        .map_err(|e| anyhow!("open_uni: {e:?}"))?;
+    uni.write_all(data)
+        .await
+        .map_err(|e| anyhow!("write: {e:?}"))?;
     if finish {
         let _ = uni.finish();
     } else {
@@ -130,21 +137,47 @@ fn deadline(duration: f64) -> Instant {
     Instant::now() + Duration::from_secs_f64(duration.clamp(1.0, 24.0 * 3600.0))
 }
 
-async fn mode_malformed(node: &Node, peer: PeerId, plane: &str, until: Instant, label: &str) -> Result<()> {
+async fn mode_malformed(
+    node: &Node,
+    peer: PeerId,
+    plane: &str,
+    until: Instant,
+    label: &str,
+) -> Result<()> {
     // Clear the plane gate first so gossip frames reach the parser.
     let _ = node.send(&peer, &plane_hello_frame(plane)).await;
-    let types = [ST_MEMBERSHIP, ST_PUBSUB, ST_BULK, ST_DIRECT, ST_RELAYED_DM, ST_PLANE_HELLO, 0x7f, 0xff];
+    let types = [
+        ST_MEMBERSHIP,
+        ST_PUBSUB,
+        ST_BULK,
+        ST_DIRECT,
+        ST_RELAYED_DM,
+        ST_PLANE_HELLO,
+        0x7f,
+        0xff,
+    ];
     let mut sent = 0u64;
     let mut errors = 0u64;
     while Instant::now() < until {
         for &t in &types {
             // A mix of empty, 1-byte, truncated-header, and random bodies.
             for body in [
-                vec![t],                                   // type byte only
-                {   let mut v = vec![t]; v.extend_from_slice(&rand_bytes(3)); v }  // tiny
-                ,
-                {   let mut v = vec![t]; v.extend_from_slice(&rand_bytes(64)); v },
-                {   let mut v = vec![t]; v.extend_from_slice(&rand_bytes(4096)); v },
+                vec![t], // type byte only
+                {
+                    let mut v = vec![t];
+                    v.extend_from_slice(&rand_bytes(3));
+                    v
+                }, // tiny
+                {
+                    let mut v = vec![t];
+                    v.extend_from_slice(&rand_bytes(64));
+                    v
+                },
+                {
+                    let mut v = vec![t];
+                    v.extend_from_slice(&rand_bytes(4096));
+                    v
+                },
             ] {
                 match node.send(&peer, &body).await {
                     Ok(()) => sent += 1,
@@ -154,11 +187,21 @@ async fn mode_malformed(node: &Node, peer: PeerId, plane: &str, until: Instant, 
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    emit(label, "malformed_frames", serde_json::json!({ "sent": sent, "errors": errors }));
+    emit(
+        label,
+        "malformed_frames",
+        serde_json::json!({ "sent": sent, "errors": errors }),
+    );
     Ok(())
 }
 
-async fn mode_oversized(node: &Node, peer: PeerId, plane: &str, until: Instant, label: &str) -> Result<()> {
+async fn mode_oversized(
+    node: &Node,
+    peer: PeerId,
+    plane: &str,
+    until: Instant,
+    label: &str,
+) -> Result<()> {
     let _ = node.send(&peer, &plane_hello_frame(plane)).await;
     let mut sent = 0u64;
     let mut errors = 0u64;
@@ -178,11 +221,21 @@ async fn mode_oversized(node: &Node, peer: PeerId, plane: &str, until: Instant, 
             }
         }
     }
-    emit(label, "oversized_frames", serde_json::json!({ "sent": sent, "errors": errors, "sizes": sizes }));
+    emit(
+        label,
+        "oversized_frames",
+        serde_json::json!({ "sent": sent, "errors": errors, "sizes": sizes }),
+    );
     Ok(())
 }
 
-async fn mode_stalled(node: &Node, peer: PeerId, plane: &str, until: Instant, label: &str) -> Result<()> {
+async fn mode_stalled(
+    node: &Node,
+    peer: PeerId,
+    plane: &str,
+    until: Instant,
+    label: &str,
+) -> Result<()> {
     let _ = node.send(&peer, &plane_hello_frame(plane)).await;
     let mut opened = 0u64;
     let mut errors = 0u64;
@@ -198,16 +251,30 @@ async fn mode_stalled(node: &Node, peer: PeerId, plane: &str, until: Instant, la
                 Err(_) => errors += 1,
             }
         }
-        if opened % 96 == 0 {
-            emit(label, "stalled_progress", serde_json::json!({ "opened": opened, "errors": errors }));
+        if opened.is_multiple_of(96) {
+            emit(
+                label,
+                "stalled_progress",
+                serde_json::json!({ "opened": opened, "errors": errors }),
+            );
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    emit(label, "stalled_streams", serde_json::json!({ "opened": opened, "errors": errors }));
+    emit(
+        label,
+        "stalled_streams",
+        serde_json::json!({ "opened": opened, "errors": errors }),
+    );
     Ok(())
 }
 
-async fn mode_id_churn(bind: SocketAddr, hub: SocketAddr, plane: &str, until: Instant, label: &str) -> Result<()> {
+async fn mode_id_churn(
+    bind: SocketAddr,
+    hub: SocketAddr,
+    plane: &str,
+    until: Instant,
+    label: &str,
+) -> Result<()> {
     let mut cycles = 0u64;
     let mut connect_errors = 0u64;
     while Instant::now() < until {
@@ -226,16 +293,29 @@ async fn mode_id_churn(bind: SocketAddr, hub: SocketAddr, plane: &str, until: In
             },
             Err(_) => connect_errors += 1,
         }
-        if cycles % 20 == 0 && cycles > 0 {
-            emit(label, "id_churn_progress", serde_json::json!({ "cycles": cycles, "connect_errors": connect_errors }));
+        if cycles.is_multiple_of(20) && cycles > 0 {
+            emit(
+                label,
+                "id_churn_progress",
+                serde_json::json!({ "cycles": cycles, "connect_errors": connect_errors }),
+            );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    emit(label, "id_churn", serde_json::json!({ "cycles": cycles, "connect_errors": connect_errors }));
+    emit(
+        label,
+        "id_churn",
+        serde_json::json!({ "cycles": cycles, "connect_errors": connect_errors }),
+    );
     Ok(())
 }
 
-async fn mode_connect_flood(bind: SocketAddr, hub: SocketAddr, until: Instant, label: &str) -> Result<()> {
+async fn mode_connect_flood(
+    bind: SocketAddr,
+    hub: SocketAddr,
+    until: Instant,
+    label: &str,
+) -> Result<()> {
     // One stable identity, many short connections.
     let mut conns = 0u64;
     let mut errors = 0u64;
@@ -252,7 +332,11 @@ async fn mode_connect_flood(bind: SocketAddr, hub: SocketAddr, until: Instant, l
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    emit(label, "connect_flood", serde_json::json!({ "connections": conns, "errors": errors }));
+    emit(
+        label,
+        "connect_flood",
+        serde_json::json!({ "connections": conns, "errors": errors }),
+    );
     Ok(())
 }
 
@@ -274,7 +358,11 @@ async fn mode_plane_mismatch(node: &Node, peer: PeerId, until: Instant, label: &
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    emit(label, "plane_mismatch", serde_json::json!({ "hellos_sent": sent }));
+    emit(
+        label,
+        "plane_mismatch",
+        serde_json::json!({ "hellos_sent": sent }),
+    );
     Ok(())
 }
 
@@ -286,11 +374,19 @@ async fn main() -> Result<()> {
     // Isolation: the peer refuses any bootstrap that is not loopback or a
     // private range — it must only ever reach a lab it was pointed at.
     if !is_lab_addr(&hub) {
-        emit(&cli.label, "refused", serde_json::json!({ "reason": "non-lab bootstrap", "addr": hub.to_string() }));
+        emit(
+            &cli.label,
+            "refused",
+            serde_json::json!({ "reason": "non-lab bootstrap", "addr": hub.to_string() }),
+        );
         return Err(anyhow!("refusing non-lab bootstrap {hub}"));
     }
     let until = deadline(cli.duration);
-    emit(&cli.label, "start", serde_json::json!({ "mode": cli.mode, "bootstrap": hub.to_string() }));
+    emit(
+        &cli.label,
+        "start",
+        serde_json::json!({ "mode": cli.mode, "bootstrap": hub.to_string() }),
+    );
 
     let result = match cli.mode.as_str() {
         "id_churn" => mode_id_churn(bind, hub, &cli.plane, until, &cli.label).await,
@@ -299,10 +395,18 @@ async fn main() -> Result<()> {
             // Modes that reuse one connection.
             let node = new_node(bind, hub).await?;
             let peer = connect(&node, hub).await?;
-            emit(&cli.label, "connected", serde_json::json!({ "peer": format!("{peer:?}") }));
+            emit(
+                &cli.label,
+                "connected",
+                serde_json::json!({ "peer": format!("{peer:?}") }),
+            );
             let r = match other {
-                "malformed_frames" => mode_malformed(&node, peer, &cli.plane, until, &cli.label).await,
-                "oversized_frames" => mode_oversized(&node, peer, &cli.plane, until, &cli.label).await,
+                "malformed_frames" => {
+                    mode_malformed(&node, peer, &cli.plane, until, &cli.label).await
+                }
+                "oversized_frames" => {
+                    mode_oversized(&node, peer, &cli.plane, until, &cli.label).await
+                }
                 "stalled_streams" => mode_stalled(&node, peer, &cli.plane, until, &cli.label).await,
                 "plane_mismatch" => mode_plane_mismatch(&node, peer, until, &cli.label).await,
                 m => Err(anyhow!("unknown mode {m}")),
@@ -313,7 +417,11 @@ async fn main() -> Result<()> {
     };
     match &result {
         Ok(()) => emit(&cli.label, "done", serde_json::json!({ "mode": cli.mode })),
-        Err(e) => emit(&cli.label, "error", serde_json::json!({ "mode": cli.mode, "error": e.to_string() })),
+        Err(e) => emit(
+            &cli.label,
+            "error",
+            serde_json::json!({ "mode": cli.mode, "error": e.to_string() }),
+        ),
     }
     result
 }
@@ -324,7 +432,9 @@ fn is_lab_addr(addr: &SocketAddr) -> bool {
         return true;
     }
     match ip {
-        std::net::IpAddr::V4(v4) => v4.is_private() || v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64,
+        std::net::IpAddr::V4(v4) => {
+            v4.is_private() || v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64
+        }
         std::net::IpAddr::V6(v6) => {
             let s = v6.segments()[0];
             (s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfe80
