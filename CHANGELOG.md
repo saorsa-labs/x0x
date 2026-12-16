@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **MCP directory listing files, bundle builder, and manual registry workflow:** adds `server.json` (`io.github.saorsa-labs/x0x`), the launcher-only MCPB bundle under `mcp/bundle/` (`manifest.json`, `README.md`, and POSIX `sh` launcher `server/x0x-mcp` that invokes the local `x0x mcp` or prints install instructions and exits `127` when missing), `mcp/Dockerfile` (installs one tagged release via its checksum-verified installer and starts `x0x mcp`), and `mcp/README.md`. Adds `scripts/ci/sync-mcp-listing.py` (`--check`, `--write`, `--build`, `--self-test`) wired into `scripts/bump-version.sh`, CI (`ci.yml`), and `release.yml` (verifies `x0x.mcpb` SHA-256 against `server.json` and attaches `x0x.mcpb`, `x0x.mcpb.sha256`, and `server.json`). Adds manual `workflow_dispatch`-only `.github/workflows/publish-mcp-registry.yml` using GitHub OIDC (`mcp-publisher login github-oidc`) and SHA-256-verified tool download (first publish gated until after `0.65` with maintainer go).
+
 ### Security
 
 - **fips204 0.5.1 and saorsa-pqc 0.5.3 (RUSTSEC-2026-0682):** the direct `fips204` pins in `x0x`, `x0x-identity` and `x0x-release` move from 0.4.6 to 0.5.1, and `saorsa-pqc` moves from 0.5.2 to 0.5.3, so the dependency tree holds only fips204 0.5.1. This clears RUSTSEC-2026-0682 (possible 32-bit overflow in ML-DSA verification). ML-DSA key and signature encodings and verification results are unchanged between fips204 0.4.6 and 0.5.1. No wire or API change.

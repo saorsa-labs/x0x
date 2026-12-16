@@ -822,6 +822,19 @@ jobs:
             --agent-card release-files/agent.json
           ls -la release-files/
 
+      - name: Build MCP bundle
+        run: |
+          set -euo pipefail
+          python3 -B scripts/ci/sync-mcp-listing.py --build release-files/x0x.mcpb --tag "${GITHUB_REF_NAME}"
+          (cd release-files && sha256sum x0x.mcpb > x0x.mcpb.sha256 && sha256sum -c x0x.mcpb.sha256)
+          expected=$(python3 -c 'import json; print(json.load(open("server.json"))["packages"][0]["fileSha256"])')
+          actual=$(cut -d' ' -f1 release-files/x0x.mcpb.sha256)
+          if [ "$expected" != "$actual" ]; then
+            echo "::error::x0x.mcpb SHA-256 $actual does not match server.json $expected"
+            exit 1
+          fi
+          cp server.json release-files/server.json
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
