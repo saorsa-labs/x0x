@@ -285,6 +285,103 @@ async fn lost_ack_then_sender_restart_settles_delivered_without_second_copy() {
     );
 }
 
+/// Opt-in `queue_on_ack_timeout_ms` survives a multi-minute recipient outage
+/// (default 5 minutes; override with `X0X_TEST_OUTAGE_SECS`) and delivers
+/// exactly once after the recipient returns.
+///
+/// Uses `DaemonFixture` (loopback-only isolated ports, `--no-hard-coded-bootstrap`,
+/// `mdns_enabled = false`, private `network_id`).
+///
+/// Run on Linux (isolated network namespace):
+///   `python3 scripts/dev/test-isolated.py nextest --all-features -- -E 'test(queue_on_ack_timeout_delivers_once_after_five_minute_outage)' --run-ignored ignored-only`
+/// Run on macOS (build `x0xd` first with `cargo build --bin x0xd`):
+///   `cargo nextest run --test queued_dm_two_daemon --run-ignored ignored-only -E 'test(queue_on_ack_timeout_delivers_once_after_five_minute_outage)'`
+#[tokio::test]
+#[ignore = "5-minute outage test; run explicitly with --run-ignored ignored-only"]
+async fn queue_on_ack_timeout_delivers_once_after_five_minute_outage() {
+    let outage_secs: u64 = std::env::var("X0X_TEST_OUTAGE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let outage = Duration::from_secs(outage_secs);
+
+    let alice = DaemonFixture::start("qdm-5m-alice").await;
+    let mut bob = DaemonFixture::start_with_config(
+        "qdm-5m-bob",
+        &format!("bootstrap_peers = [\"{}\"]\n", quic_addr(&alice).await),
+    )
+    .await;
+    import_card(&alice, &bob).await;
+    import_card(&bob, &alice).await;
+    let bob_id = agent_id(&bob).await;
+    let alice_id = agent_id(&alice).await;
+
+    poll_until(
+        "a warm-up durable send is delivered",
+        Duration::from_secs(60),
+        || async {
+            let (status, body) = post(
+                &alice,
+                "/direct/send",
+                &send_body(&bob_id, b"warm-up", None),
+            )
+            .await;
+            if status == StatusCode::OK {
+                Ok(())
+            } else {
+                Err(format!("{status} {body}"))
+            }
+        },
+    )
+    .await;
+    wait_until_link_quiet(&alice, &bob).await;
+
+    bob.kill();
+    let down_at = Instant::now();
+
+    let payload = format!("qdm-5m-{}", rand::random::<u64>()).into_bytes();
+    let logical_id = format!("qdm-5m-{}", rand::random::<u32>());
+    let mut body = send_body(&bob_id, &payload, Some(&logical_id));
+    body["queue_on_ack_timeout_ms"] = json!(1_800_000);
+    let (status, resp) = post(&alice, "/direct/send", &body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "opt-in queue: {resp}");
+    assert_eq!(resp["outcome"], "queued", "{resp}");
+    assert!(resp["queued_after"].as_str().is_some(), "{resp}");
+    let request_id = resp["request_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        receipt(&alice, &logical_id, &bob_id).await["status"],
+        "queued"
+    );
+    assert!(
+        held_obligation(&alice, &request_id).is_some(),
+        "obligation must be stored on disk"
+    );
+
+    if let Some(remaining) = outage.checked_sub(down_at.elapsed()) {
+        tokio::time::sleep(remaining).await;
+    }
+    assert_eq!(
+        receipt(&alice, &logical_id, &bob_id).await["status"],
+        "queued",
+        "obligation must still be queued before bob returns"
+    );
+
+    bob.restart().await;
+    let settled = poll_until(
+        "the held send settles after bob returns",
+        Duration::from_secs(120),
+        || settled_receipt(&alice, &logical_id, &bob_id),
+    )
+    .await;
+    assert_settled_delivered(&settled, &payload);
+    wait_until_left_outbox(&alice, &request_id).await;
+    assert_eq!(
+        inbound_copies(&bob, &alice_id, &payload).await,
+        1,
+        "bob must store exactly one copy after returning"
+    );
+}
+
 /// Poll `probe` every 250 ms until it answers `Ok` or `within` ends.
 async fn poll_until<T, F, Fut>(what: &str, within: Duration, mut probe: F) -> T
 where

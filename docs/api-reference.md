@@ -2125,7 +2125,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 |---|---|---|---|
 | POST | `/agents/connect` | `x0x direct connect <agent_id>` | Establish a direct connection |
 | POST | `/machines/connect` | `x0x machines connect <machine_id>` | Establish a machine-id transport connection |
-| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). With the opt-in `queue_on_ack_timeout_ms` a published send whose ACK timed out is queued (202) instead of 504; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-opt-in) |
+| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). With the opt-in `queue_on_ack_timeout_ms` a durable send that fails with a retryable error (timeout, offline/disconnected peer, undiscovered recipient, or transient sender network/publish fault) is queued (202) instead of failing immediately; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-opt-in) |
 | GET | `/direct/connections` | `x0x direct connections` | List active direct connections |
 | DELETE | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct cancel <logical_id> <agent_id>` | Cancel a [queued send](#queued-durable-send-1109) that is still held. 200 with `status: "cancelled"`; 404 `not_queued` when none is held; 503 `outbox_not_durable` when the cancel cannot be recorded (the send stays held); 409 `send_in_flight` while an attempt is in flight (it cannot be recalled; retry after it ends) |
 | GET | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct receipt <logical_id> <agent_id>` | Outcome of a durable send made under `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or `unknown`, and for a queued send also `queued`, `expired` or `failed` (#1109). See [Durable send receipts](#durable-send-receipts-1109) |
@@ -2257,14 +2257,21 @@ send waits for the message ACK.
 ### Queue on ACK timeout (#2378, opt-in)
 
 `queue_on_ack_timeout_ms` (CLI `--queue-on-timeout <duration>`) is off by
-default. Absent or 0, a durable ACK timeout is the 504 `ack_unknown` described
-above. Set to a horizon in ms, it changes only this case: the durable
-synchronous send timed out (`error: "timeout"`) after its envelope was
-published and the ACK wait ran (`ack_wait_ms > 0`), for any `reason`. The
-daemon then stores the send on the [queued send](#queued-durable-send-1109)
-outbox under the same `logical_id` (the caller's or the `auto:` id) and so
-the same `request_id`, with `deliver_until_ms` = now + the horizon (clamped
-to 24 h), and answers 202:
+default. Absent or 0, a failed durable synchronous send answers with its
+normal error (such as 504 `ack_unknown` or 502 `peer_likely_offline`)
+unchanged. Set to a horizon in ms, when a durable synchronous send fails
+with any retryable error that the [queued send](#queued-durable-send-1109)
+outbox retries — including post-publish or pre-publish `timeout`
+(`ack_wait_ms == 0` or `stages` absent), `peer_likely_offline`,
+`peer_disconnected`, `recipient_undiscovered`, `no_connectivity`,
+`publish_failed`, `recipient_ack_semantics_unavailable`,
+`recipient_key_unavailable`, `recipient_key_invalid`,
+`local_gossip_unavailable`, `receiver_backpressured`, and
+`recipient_capability_pending` — the daemon stores the send on the outbox
+under the same `logical_id` (the caller's or the `auto:` id) and so the
+same `request_id`, with `deliver_until_ms` = now + the horizon (clamped to
+24 h), records the DM contact interaction and `pending` history delivery
+state like `deliver_until_ms`, and answers 202:
 
 ```json
 {"ok": true, "outcome": "queued", "queued_after": "ack_timeout",
@@ -2274,16 +2281,23 @@ to 24 h), and answers 202:
  "elapsed_ms": 27012, "budget_stage": "ack_wait_ms"}
 ```
 
+For `timeout` errors `queued_after` is `"ack_timeout"` (with `reason` and
+any present stage timers copied from the 504); for other retryable errors
+`queued_after` is the route error code (such as `"peer_likely_offline"`,
+`"peer_disconnected"`, or `"recipient_undiscovered"`).
+
 `queued` is not delivered: the message may still arrive, late or by a worker
 retry (the recipient deduplicates the same `request_id`). Read the outcome
 with `GET /direct/receipts/:logical_id`; it reads `queued`, then `delivered`
 (or `expired`, `failed`, `cancelled`), as for any queued send.
 
-The plain 504 still answers when the send timed out before any ACK wait
-(`ack_wait_ms` 0, for example the 3 s strict gate), and when the outbox
-refuses the send (full, `idempotency_conflict`, `send_in_flight`, write
-failure). Every other error, including the strict-gate 404/409 refusals,
-answers as before. The field needs durable delivery: with
+Non-retryable errors (such as 403 `recipient_rejected`,
+`recipient_pairing_denied`, `recipient_machine_revoked`, 409
+`idempotency_conflict`, `recipient_upgrade_required`,
+`recipient_capability_unavailable`, 413 `payload_too_large`, and 500
+`envelope_construction`) are never queued, and when the outbox refuses the
+send (full, `idempotency_conflict`, `send_in_flight`, write failure) the
+original error response still answers. The field needs durable delivery: with
 `require_durable_app_ack: false` it is 400
 `queue_on_ack_timeout_requires_durable_ack`. With `deliver_until_ms` it is
 400 `queue_on_ack_timeout_with_deliver_until`, because that send is queued
