@@ -71,14 +71,14 @@ You need to run commands on B. Use the first way that works:
 
 1. **SSH from A.** Check: `ssh -o BatchMode=yes <B> true`, where `<B>` is
    a hostname, IP address or Tailscale name of B. If a sign-in or an
-   access prompt appears (for example Tailscale SSH), ask the person to
+   access prompt appears (for example a Tailscale SSH check), ask the person to
    approve it: "Your other computer is asking to let me in. Please
    approve." Then run each "on B" command as `ssh <B> '<command>'`.
 2. **An agent on B.** If you cannot reach B, ask: "Please open your AI
    assistant on your other computer and give it this page." That agent
-   runs the "on B" steps. Pass it values (such as A's machine id) through
-   your conversation with the person only as a short code to paste, never
-   the key.
+   runs the "on B" steps. Do not pass it the key. It gets A's
+   machine id and agent id (not secret) from your conversation with the
+   person, as text to paste.
 
 ## Step 0: Check both machines and ask once
 
@@ -98,7 +98,18 @@ On B:
 uname -s; uname -m
 "$X0X" --version 2>/dev/null || echo "x0x: not installed"
 "$X0X" user-id inspect 2>/dev/null || echo "no owner key on B"
+command -v claude agy gemini grok codex     # assistants installed on B
+ls -la ~/.x0x 2>/dev/null                    # names and modes only
+ls -la "$HOME/Library/Application Support/x0x" "$HOME/.local/share/x0x" 2>/dev/null
+launchctl print "gui/$(id -u)/com.saorsalabs.x0xd" >/dev/null 2>&1 && echo "autostart: launchd"   # macOS
+systemctl --user is-enabled x0xd 2>/dev/null                                                    # Linux
 ```
+
+Write down what B looked like before you change anything: whether
+`~/.x0x` existed and with what mode, which files were in it and in x0x's
+data folder, whether x0x was running, whether autostart was on, and which
+assistants are installed. The undo section needs it. On A, also write down
+whether `sync devices` listed any device.
 
 | B has | Then |
 |---|---|
@@ -124,57 +135,48 @@ clicks or plugs in.
 | Order | Method | Available when | What the person does |
 |---|---|---|---|
 | 1 | scp over SSH (also over a Tailscale address) | You can reach B by SSH (see above) | Nothing, or approve a sign-in |
-| 2 | Taildrop (`tailscale file cp`) | Both machines are on the same Tailscale network | Click Accept on B, if asked |
-| 3 | AirDrop | Both are Macs, near each other, with an agent on B | Click the other Mac in the AirDrop window, then Accept on B |
-| 4 | USB stick | No network path | Plug the stick into A, then into B |
+| 2 | AirDrop | Both are Macs, near each other, with an agent on B | Pick the other Mac in the AirDrop window, then click Accept on B |
+| 3 | USB stick | No network path | Plug the stick into A, then into B |
 
 ## Step 2: Copy the owner key to B
 
 Check first: if B already holds a key with A's user_id, skip this step.
 
-Make the folder on B:
+Never change the mode of an existing `~/.x0x` on B (it may be 755 for
+other tools). Only create it, with mode 700, when it does not exist yet:
 
 ```sh
-mkdir -p ~/.x0x && chmod 700 ~/.x0x          # on B
+[ -d ~/.x0x ] || mkdir -m 700 ~/.x0x          # on B; leaves an existing folder alone
 ```
 
 **1. scp over SSH.** On A. The `test` stops the copy if B already has a
 key:
 
 ```sh
-ssh <B> 'mkdir -p ~/.x0x && chmod 700 ~/.x0x && test ! -e ~/.x0x/user.key' \
+ssh <B> '[ -d ~/.x0x ] || mkdir -m 700 ~/.x0x; test ! -e ~/.x0x/user.key' \
   && scp -p ~/.x0x/user.key <B>:.x0x/user.key \
   && ssh <B> 'chmod 600 ~/.x0x/user.key'
 ```
 
-**2. Taildrop.** On A: `tailscale file cp ~/.x0x/user.key <B>:`. Say: "A
-file is arriving on your other computer. If it asks, please click
-Accept." On B:
-
-```sh
-# Linux:
-tailscale file get ~/.x0x/ && chmod 600 ~/.x0x/user.key
-# macOS (the file lands in Downloads):
-test ! -e ~/.x0x/user.key && mv ~/Downloads/user.key ~/.x0x/user.key && chmod 600 ~/.x0x/user.key
-```
-
-**3. AirDrop.** On A, open the file in Finder: `open -R ~/.x0x/user.key`.
+**2. AirDrop.** On A, open the file in Finder: `open -R ~/.x0x/user.key`.
 Say: "A Finder window shows a file called user.key. Please drag it onto
 your other Mac in AirDrop, then click Accept on the other Mac." (Naming
 the file here is the one exception, because the person must find it.) On
 B, the agent there runs:
 
 ```sh
+[ -d ~/.x0x ] || mkdir -m 700 ~/.x0x
 test ! -e ~/.x0x/user.key && mv ~/Downloads/user.key ~/.x0x/user.key && chmod 600 ~/.x0x/user.key
 ```
 
-**4. USB stick.** Say: "Please plug a USB stick into this computer and tell
+**3. USB stick.** Say: "Please plug a USB stick into this computer and tell
 me when it's in." Find the mount point (for example `/Volumes/NAME` or
 `/media/$USER/NAME`). On A: `cp ~/.x0x/user.key <STICK>/user.key`.
 Say: "Please move the stick to your other computer and tell me when it's
 in." On B:
 
 ```sh
+[ -d ~/.x0x ] || mkdir -m 700 ~/.x0x
 test ! -e ~/.x0x/user.key && cp <STICK>/user.key ~/.x0x/user.key && chmod 600 ~/.x0x/user.key
 rm <STICK>/user.key
 ```
@@ -190,11 +192,18 @@ storage.)
 ls -l ~/.x0x/user.key      # -rw------- on B
 ```
 
-If they differ, or the mode is not 600, stop.
+If they differ, or the mode of `user.key` is not 600, stop.
 
 ## Step 3: Install x0x and run setup on B
 
 On B, follow [x0x.md](../x0x.md) steps 0 to 4, with these changes:
+
+- If B has no assistant installed (step 0), there is nothing to name with
+  `--agent`. Run the dry run and the setup without `--agent`. The dry run
+  must say `Agents none found`; if it lists any assistant, stop and use
+  `--agent` for the ones the person picked. Setup then only restarts the
+  daemon so that it holds the key, enrols no agent, and sends no test
+  message (result PARTIAL "no agent on B"; step 5 still works).
 
 - The key is already on B (step 2), so the daemon loads it when it starts.
   If x0x was already running on B, setup restarts the daemon to load it.
@@ -205,7 +214,7 @@ On B, follow [x0x.md](../x0x.md) steps 0 to 4, with these changes:
 Run the dry run:
 
 ```sh
-"$X0X" setup --dry-run --agent <YOUR_AGENT>
+"$X0X" setup --dry-run --agent <YOUR_AGENT>      # no --agent flag if B has no assistant
 ```
 
 It must show `Owner key  ~/.x0x/user.key (<words>)` with A's words. If it
@@ -222,7 +231,7 @@ If the person asks for details, show the raw dry-run output. Only after a
 clear yes, run:
 
 ```sh
-"$X0X" setup --yes --json --agent <YOUR_AGENT>
+"$X0X" setup --yes --json --agent <YOUR_AGENT>   # no --agent flag if B has no assistant
 ```
 
 Record the enrolled agents and `test_message.delivered`.
@@ -261,18 +270,47 @@ connect. Same-owner machines need no grant and no `x0x trust set`.
 
 ## Step 5: Send a test DM between A and B
 
-On B: `"$X0X" agent --json` (`agent_id`) and `"$X0X" harness list`
-(`sub_agent_id`). On A, as an agent enrolled on A:
+Use `x0x direct send`: it works between the two daemons and needs no
+assistant on either machine. Do not use `harness dm` or `harness send` for
+this test. `harness dm` prints "Sent rider DM" and exits 0 even when
+nothing arrives. Never treat "sent" as delivered.
+
+Get the agent ids (hex; not secret). On A and on B:
 
 ```sh
-"$X0X" harness dm --as <A_LABEL> <B_AGENT_ID> <B_SUB_AGENT_ID> "Test message from your other computer."
+"$X0X" agent --json      # agent_id
 ```
 
-Confirmed only if it exits 0 and prints
-`Sent rider DM to <B_SUB_AGENT_ID> via daemon <B_AGENT_ID>`. A `403`
-with `target_not_allowed` usually means step 4 is not complete. Then
-send the other way, from B to A. Do not check inboxes and do not wait for
-a reply.
+On A, send to B. Use a short random code, for example `$(date +%s)`:
+
+```sh
+"$X0X" direct send --logical-id link-check-<CODE> <B_AGENT_ID> "Test message from your other computer. <CODE>"
+```
+
+The first line of the output decides:
+
+| Output | Meaning |
+|---|---|
+| `delivered: the recipient acknowledged it (path gossip_inbox, …)` | Delivered. Go on to the receiver check. |
+| `delivered locally: the recipient is this daemon` | Wrong id: you sent to A itself. Not a test. |
+| `sent: delivery is not confirmed …` or `QUEUED, not delivered …` | Not delivered. Do not count it. |
+| An error, or a 403 or 409 | Not delivered. A 403 `target_not_allowed` usually means step 4 is not finished. |
+
+Then confirm on the receiving side. Both checks must pass:
+
+```sh
+# On A: the receipt for that send
+"$X0X" direct receipt link-check-<CODE> <B_AGENT_ID>      # must say delivered
+# On B: the message is in B's own history, from A
+"$X0X" history list dm:<A_AGENT_ID> --limit 5             # must show the code <CODE>
+```
+
+If the history on B shows nothing, also run `"$X0X" direct requests list` on
+B: a held message is not delivered. Do not wait for a reply.
+
+Then do the same from B to A, with A's agent id and a new code. The
+result is "delivered" for a direction only if both the first line and the
+receiving-side check pass.
 
 ## Step 6: Final check
 
@@ -289,8 +327,9 @@ On both machines:
 Decide the result:
 
 - **LINKED**: B holds A's key (mode 600), setup ran on B with it, both
-  machines list both machine ids, and a test DM was confirmed in at least
-  one direction.
+  machines list both machine ids, and a test DM was **delivered and seen
+  on the receiving side** (step 5) in at least one direction. "Sent" never
+  counts.
 - **PARTIAL**: every step that ran succeeded, but something is missing.
 - **FAILED**: a step failed.
 
@@ -321,8 +360,8 @@ Result: LINKED | PARTIAL | FAILED (step <N>)
 Owner user_id (first 12): <...>   words: <...>
 Machine A: <this_machine_id>   Machine B: <this_machine_id>
 Device set: A lists [<ids>]; B lists [<ids>]; last_session_ok: <...>
-Agents on B: <labels>   setup test_message.delivered: <true|false|none>
-DM A->B: <confirmed | output>   DM B->A: <confirmed | output>
+Agents on B: <labels, or none: no assistant installed>   setup test_message.delivered: <true|false|none>
+DM A->B: <first line; receipt; seen on B: yes/no>   DM B->A: <same>
 Missing: <items>   Failed command: <command>   Output: <last lines>
 Undo: see the table below
 </details>
@@ -332,16 +371,82 @@ Never put the key or its content in the report.
 
 ## Undo
 
-The person does not need to run these. If they ask to undo, explain in
-plain words what you will undo, get a yes, then run the commands.
+The person does not need to run these. If they ask to undo, say in plain
+words what you will undo ("I'll unlink your other computer and remove x0x's
+secret from it"), get a yes, then run the commands in this order. The order
+matters: if you delete the key while x0x is still running, the x0x app on B
+crashes and restarts in a loop ("user key is missing"), and B's other x0x
+work stops.
 
-| Undo | Command |
+Use what you wrote down in step 0 about B. Undo only what the link added.
+Never chmod `~/.x0x`.
+
+**1. On A: take B out of the device set.**
+
+```sh
+"$X0X" sync revoke <B_MACHINE_ID>
+```
+
+If A's device list was empty before step 4, also run
+`"$X0X" sync revoke <A_MACHINE_ID>`, so that A is back as it was.
+
+**2. On B, while x0x is still running:**
+
+```sh
+"$X0X" sync revoke <A_MACHINE_ID>
+"$X0X" harness remove <label>               # once for each assistant setup connected
+"$X0X" harness setup <label> --remove       # removes only x0x's own hook from the assistant's settings
+```
+
+`harness setup --remove` edits the assistant's settings file (for example
+`~/.claude/settings.json`) and removes only x0x's hook. Never delete that
+file, or any other settings file. If setup created it new on B, an empty
+`{}` may remain; leave it.
+
+**3. On B: stop the x0x app, so that it cannot restart.** Do this before
+you remove any file. Use the one that matches B:
+
+```sh
+launchctl bootout "gui/$(id -u)/com.saorsalabs.x0xd"     # macOS, with autostart
+systemctl --user disable --now x0xd                      # Linux, with systemd
+"$X0X" stop                                               # no autostart
+```
+
+Check that it is stopped: `"$X0X" health` must fail to connect.
+
+**4. On B: remove what the link added.** Only these, and only if they were
+not there before step 0:
+
+```sh
+rm ~/.x0x/user.key ~/.x0x/owner.json ~/.x0x/agent.cert ~/.x0x/owner-cert-journal.jsonl
+# x0x's data folder: ~/Library/Application Support/x0x on macOS, ~/.local/share/x0x on Linux
+D="$HOME/Library/Application Support/x0x"; [ -d "$D" ] || D="$HOME/.local/share/x0x"
+rm -f "$D/profile.json" "$D/rider-tokens.json"
+rm -rf "$D/sync"
+```
+
+Also remove any other file or folder that appears in B's listing now but
+was not in the one from step 0 (for example `harnesses.json` and the
+`harnesses` folder, if no assistant was connected before). Leave
+`~/.x0x` itself, with its mode as it is.
+
+**5. On B: put x0x back as it was.** If x0x was running before step 0, or
+autostart was on, start it again (it then has no owner, as before):
+
+```sh
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.saorsalabs.x0xd.plist   # macOS, if autostart was on
+systemctl --user enable --now x0xd                                                    # Linux, if autostart was on
+"$X0X" start                                                                          # running before, no autostart
+```
+
+Check with `"$X0X" health`, and that `"$X0X" agent --json` shows no
+`user_id`.
+
+**Other cases**
+
+| Case | Command |
 |---|---|
-| Remove B from the owner device set | On A: `x0x sync revoke <B_MACHINE_ID>` |
-| Remove A from B's device set | On B: `x0x sync revoke <A_MACHINE_ID>` |
-| Remove an agent enrolled on B | On B: `x0x harness remove <label>` |
 | Revoke one of B's agents for the whole owner | On A: `x0x owner agents revoke <AGENT_ID>` (ids from `x0x owner agents`) |
 | B is lost or stolen | On A: `x0x owner lose-device <B_MACHINE_ID>` |
-| Remove the owner key from B | On B: `x0x stop`, then `rm ~/.x0x/user.key`. B then has an owner record but no key; setup on B reports the key as missing until it is restored. |
-| Remove x0x from B, keep data | On B: `x0x uninstall` (asks to confirm on its terminal) |
+| Remove x0x from B, keep data | Stop x0x first (step 3). Then, on B: `x0x uninstall` (asks to confirm on its terminal) |
 | Delete ALL x0x data and keys on B | On B: `x0x purge` (asks to confirm; cannot be undone). Only if the person asks for it in so many words. |
