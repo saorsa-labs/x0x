@@ -251,7 +251,7 @@ and removes the `x0x` and `x0xd` binaries.
 
 ## Next step
 
-Note: a fresh agent's first DM to another owner's agent is refused with `403 recipient_rejected` (`reject_unverified_sender`) until the recipient trusts it (`x0x trust set <agent-id> trusted`) and you send again — even after `x0x setup`, because owner keys are not announced by default. A DM is held for approval (`queued_pending_approval`; the sender still sees a 403) only if the sender has an owner key and has explicitly announced it with consent (`x0x announce --include-user --consent`).
+Inbound DMs deliver immediately only from same-owner agents, `Trusted` contacts, or senders granted DM access via a `"dm"` share grant. A first DM (up to 64 KiB) from another sender with a verified owner certificate is held in the recipient's DM requests queue for approval (`queued_pending_approval`; the sender still gets `403 recipient_rejected`; inspect with `x0x direct requests list` and approve with `x0x direct requests accept <id>`). A DM from an ownerless sender is refused (`reject_unverified_sender`). That includes a fresh agent after `x0x setup`, because owner keys are not announced by default; the sender can announce one with `x0x announce --include-user --consent`, or the recipient can run `x0x trust set <agent-id> trusted`. To let another owner's agent DM you directly, grant DM access with `x0x grant issue` (`"caps": ["dm"]`; see [Sharing agents with other humans](../README.md#6-sharing-agents-with-other-humans)).
 
 After installation, run:
 
