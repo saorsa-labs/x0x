@@ -14,16 +14,32 @@ pub enum DmGrantGrantee {
     Agent(String),
 }
 
+/// A local harness label resolved from `GET /owner/harnesses`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedHarness {
+    pub label: String,
+    pub sub_agent_id: String,
+    #[serde(default)]
+    pub allow_foreign_wake: Option<bool>,
+}
+
 /// Options for [`DaemonClient::issue_dm_grant`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DmGrantOptions {
     /// Resolve this owner's certified, non-revoked daemons automatically
-    /// (`all_own_agents: true`). When `false`, `agents` must be non-empty and
-    /// `all_own_agents` is omitted from the request for backward compatibility
-    /// with older daemons.
+    /// (`all_own_agents: true`). When `false`, `agents` or `harnesses` must be
+    /// non-empty and `all_own_agents` is omitted from the request for backward
+    /// compatibility with older daemons. When `true` and `agents` or `harnesses`
+    /// is non-empty, those explicit agent IDs are unioned with the resolved own
+    /// daemons.
     pub all_own_agents: bool,
-    /// Explicit 64-hex agent ids to share when `all_own_agents` is `false`.
+    /// Explicit 64-hex agent ids to share (required when `all_own_agents` is
+    /// `false` and `harnesses` is empty; unioned with resolved own daemons when
+    /// `all_own_agents` is `true`).
     pub agents: Vec<String>,
+    /// Local harness labels to resolve via `GET /owner/harnesses` and include
+    /// in `agents`.
+    pub harnesses: Vec<String>,
     /// Grant lifetime in seconds (default and maximum: 90 days).
     pub ttl_secs: u64,
     /// Extra 64-hex agent ids to deliver the grant to.
@@ -37,6 +53,7 @@ impl Default for DmGrantOptions {
         Self {
             all_own_agents: true,
             agents: Vec::new(),
+            harnesses: Vec::new(),
             ttl_secs: MAX_SHARE_GRANT_LIFETIME_SECS,
             deliver_to: Vec::new(),
             include_names: true,
@@ -53,8 +70,8 @@ pub struct SkippedOwnAgent {
 
 /// Typed `POST /grants` response returned by [`DaemonClient::issue_dm_grant`].
 ///
-/// Additive fields (`user_identity_consented`, `warning`, `skipped_agents`)
-/// default cleanly when talking to older `x0xd` releases.
+/// Additive fields (`user_identity_consented`, `warning`, `skipped_agents`,
+/// `released_count`) default cleanly when talking to older `x0xd` releases.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantIssueResponse {
     pub ok: bool,
@@ -68,6 +85,8 @@ pub struct GrantIssueResponse {
     pub warning: Option<String>,
     #[serde(default)]
     pub skipped_agents: Vec<SkippedOwnAgent>,
+    #[serde(default)]
+    pub released_count: Option<usize>,
 }
 
 /// Output format for CLI responses.
@@ -816,21 +835,95 @@ impl DaemonClient {
         Ok(())
     }
 
+    /// Resolve local harness labels to their enrolled `sub_agent_id` via
+    /// `GET /owner/harnesses`.
+    pub async fn resolve_harnesses(&self, labels: &[String]) -> Result<Vec<ResolvedHarness>> {
+        if labels.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut requested = Vec::new();
+        for raw in labels {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("harness label cannot be empty");
+            }
+            if !requested
+                .iter()
+                .any(|existing: &String| existing == trimmed)
+            {
+                requested.push(trimmed.to_string());
+            }
+        }
+        let resp = self.get("/owner/harnesses").await?;
+        let entries = resp
+            .get("harnesses")
+            .and_then(|v| v.as_array())
+            .context("unexpected GET /owner/harnesses response: missing harnesses array")?;
+        let mut available = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let label = entry
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if label.is_empty() {
+                continue;
+            }
+            let sub_agent_id = entry
+                .get("sub_agent_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let allow_foreign_wake = entry.get("allow_foreign_wake").and_then(|v| v.as_bool());
+            available.push(ResolvedHarness {
+                label,
+                sub_agent_id,
+                allow_foreign_wake,
+            });
+        }
+        let available_labels: Vec<&str> = available.iter().map(|h| h.label.as_str()).collect();
+        let mut resolved = Vec::with_capacity(requested.len());
+        for label in requested {
+            let Some(found) = available.iter().find(|h| h.label == label) else {
+                let registered = if available_labels.is_empty() {
+                    "none".to_string()
+                } else {
+                    available_labels.join(", ")
+                };
+                anyhow::bail!(
+                    "unknown local harness label '{label}' (registered: {registered}; run `x0x harness list` to inspect enrolled harnesses)"
+                );
+            };
+            if found.sub_agent_id.trim().is_empty() {
+                anyhow::bail!("local harness '{label}' has no sub_agent_id");
+            }
+            resolved.push(found.clone());
+        }
+        Ok(resolved)
+    }
+
     /// Issue a `dm` ShareGrant via `POST /grants`.
     ///
     /// When `options.all_own_agents` is `true`, `"all_own_agents": true` is sent
-    /// and `"agents"` is omitted. When `false`, `"agents"` is sent and
-    /// `"all_own_agents"` is omitted so older daemons with `deny_unknown_fields`
-    /// remain compatible.
+    /// and `"agents"` is included only if explicit `agents` or `harnesses` are
+    /// provided. When `false`, `"agents"` is sent and `"all_own_agents"` is
+    /// omitted so older daemons with `deny_unknown_fields` remain compatible.
     pub async fn issue_dm_grant(
         &self,
         grantee: DmGrantGrantee,
         options: DmGrantOptions,
     ) -> Result<GrantIssueResponse> {
-        if options.all_own_agents && !options.agents.is_empty() {
-            anyhow::bail!("cannot combine explicit agents with all_own_agents: true");
+        let resolved_harnesses = self.resolve_harnesses(&options.harnesses).await?;
+        let mut agents = options.agents;
+        for harness in resolved_harnesses {
+            if !agents
+                .iter()
+                .any(|existing| existing == &harness.sub_agent_id)
+            {
+                agents.push(harness.sub_agent_id);
+            }
         }
-        if !options.all_own_agents && options.agents.is_empty() {
+        if !options.all_own_agents && agents.is_empty() {
             anyhow::bail!("agents must be non-empty when all_own_agents is false");
         }
         let mut body = serde_json::Map::new();
@@ -844,8 +937,11 @@ impl DaemonClient {
         }
         if options.all_own_agents {
             body.insert("all_own_agents".to_string(), serde_json::json!(true));
+            if !agents.is_empty() {
+                body.insert("agents".to_string(), serde_json::json!(agents));
+            }
         } else {
-            body.insert("agents".to_string(), serde_json::json!(options.agents));
+            body.insert("agents".to_string(), serde_json::json!(agents));
         }
         body.insert("caps".to_string(), serde_json::json!(["dm"]));
         body.insert("ttl_secs".to_string(), serde_json::json!(options.ttl_secs));
@@ -2145,6 +2241,7 @@ mod tests {
             "user_identity_consented": false,
             "warning": "user identity is not announced",
             "skipped_agents": [{"agent_id": skipped_id, "reason": "certificate_not_in_cache"}],
+            "released_count": 3,
         });
         let (base_url, rx) = spawn_mock_grant_server(200, resp_json).await;
         let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).expect("client");
@@ -2179,6 +2276,7 @@ mod tests {
                 reason: "certificate_not_in_cache".to_string(),
             }]
         );
+        assert_eq!(resp.released_count, Some(3));
     }
 
     #[tokio::test]
@@ -2200,6 +2298,7 @@ mod tests {
                 DmGrantOptions {
                     all_own_agents: false,
                     agents: vec![own_agent.clone()],
+                    harnesses: Vec::new(),
                     ttl_secs: 3600,
                     deliver_to: vec![],
                     include_names: false,
@@ -2218,6 +2317,140 @@ mod tests {
         assert_eq!(resp.user_identity_consented, None);
         assert_eq!(resp.warning, None);
         assert!(resp.skipped_agents.is_empty());
+        assert_eq!(resp.released_count, None);
+    }
+
+    #[tokio::test]
+    async fn daemon_client_issue_dm_grant_with_harnesses_resolves_via_owner_harnesses_and_includes_in_agents(
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let user_id = "aa".repeat(32);
+        let claude_sub = "44".repeat(32);
+        let claude_sub_srv = claude_sub.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut recorded = Vec::new();
+            for idx in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let req = read_http_request(&mut socket).await;
+                recorded.push(req);
+                let payload = if idx == 0 {
+                    serde_json::to_vec(&serde_json::json!({
+                        "ok": true,
+                        "harnesses": [
+                            {"label": "claude", "sub_agent_id": claude_sub_srv, "allow_foreign_wake": true},
+                            {"label": "other", "sub_agent_id": "55".repeat(32), "allow_foreign_wake": false},
+                        ]
+                    }))
+                    .expect("encode")
+                } else {
+                    serde_json::to_vec(&serde_json::json!({
+                        "ok": true,
+                        "grant": {"grant_id": "11".repeat(32)},
+                        "delivery": [],
+                        "released_count": 2,
+                    }))
+                    .expect("encode")
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                socket.write_all(head.as_bytes()).await.expect("write head");
+                socket.write_all(&payload).await.expect("write body");
+                let _ = socket.shutdown().await;
+            }
+            let _ = tx.send(recorded);
+        });
+
+        let client = DaemonClient::new(None, Some(&format!("http://{addr}")), OutputFormat::Json)
+            .expect("client");
+        let resp = client
+            .issue_dm_grant(
+                DmGrantGrantee::User(user_id.clone()),
+                DmGrantOptions {
+                    harnesses: vec!["claude".to_string()],
+                    ..DmGrantOptions::default()
+                },
+            )
+            .await
+            .expect("issue_dm_grant with harness");
+
+        let recorded = rx.await.expect("recorded");
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            recorded[0].0.starts_with("GET /owner/harnesses "),
+            "{}",
+            recorded[0].0
+        );
+        assert!(
+            recorded[1].0.starts_with("POST /grants "),
+            "{}",
+            recorded[1].0
+        );
+        assert_eq!(recorded[1].1["grantee_user"], user_id);
+        assert_eq!(recorded[1].1["all_own_agents"], true);
+        assert_eq!(recorded[1].1["agents"], serde_json::json!([claude_sub]));
+        assert_eq!(recorded[1].1["caps"], serde_json::json!(["dm"]));
+        assert_eq!(resp.released_count, Some(2));
+    }
+
+    #[tokio::test]
+    async fn daemon_client_issue_dm_grant_with_unknown_harness_label_errors_without_posting_grant()
+    {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let paths_srv = Arc::clone(&paths);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let (req_line, _) = read_http_request(&mut socket).await;
+            paths_srv.lock().expect("lock").push(req_line);
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "harnesses": [
+                    {"label": "claude", "sub_agent_id": "44".repeat(32), "allow_foreign_wake": true},
+                ]
+            }))
+            .expect("encode");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            socket.write_all(&payload).await.expect("write body");
+            let _ = socket.shutdown().await;
+        });
+
+        let client = DaemonClient::new(None, Some(&format!("http://{addr}")), OutputFormat::Json)
+            .expect("client");
+        let err = client
+            .issue_dm_grant(
+                DmGrantGrantee::User("aa".repeat(32)),
+                DmGrantOptions {
+                    harnesses: vec!["missing-bot".to_string()],
+                    ..DmGrantOptions::default()
+                },
+            )
+            .await
+            .expect_err("unknown harness label must fail");
+        server.await.expect("server");
+        let msg = err.to_string();
+        assert!(msg.contains("missing-bot"), "{msg}");
+        assert!(msg.contains("claude"), "{msg}");
+        let seen = paths.lock().expect("lock").clone();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].starts_with("GET /owner/harnesses "), "{seen:?}");
     }
 
     #[tokio::test]

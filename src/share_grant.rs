@@ -2265,9 +2265,12 @@ impl crate::Agent {
     }
 
     /// Whether `agent` is this daemon's own agent (with a certificate from
-    /// `owner`), has a cached valid certificate chaining to `owner`, or has an
-    /// active certificate issued by this owner in the local issuance journal.
-    async fn agent_is_certified_by(&self, agent: &AgentId, owner: &UserId) -> bool {
+    /// `owner`) or has a cached valid certificate chaining to `owner`.
+    async fn agent_is_certified_locally_or_in_cache(
+        &self,
+        agent: &AgentId,
+        owner: &UserId,
+    ) -> bool {
         let now = unix_now_secs();
         if *agent == self.agent_id() {
             return self.identity.agent_certificate().is_some_and(|cert| {
@@ -2280,11 +2283,22 @@ impl crate::Agent {
             .await
             .get(agent)
             .and_then(|entry| entry.agent_certificate.clone());
-        if cert.is_some_and(|cert| {
+        cert.is_some_and(|cert| {
             crate::owner_trust::certificate_chains_to_owner(owner, agent, &cert, false, now)
-        }) {
+        })
+    }
+
+    /// Whether `agent` is this daemon's own agent (with a certificate from
+    /// `owner`), has a cached valid certificate chaining to `owner`, or has an
+    /// active certificate issued by this owner in the local issuance journal.
+    async fn agent_is_certified_by(&self, agent: &AgentId, owner: &UserId) -> bool {
+        if self
+            .agent_is_certified_locally_or_in_cache(agent, owner)
+            .await
+        {
             return true;
         }
+        let now = unix_now_secs();
         self.owner_journal_certificate_for(agent)
             .await
             .is_some_and(|cert| {
@@ -2356,7 +2370,10 @@ impl crate::Agent {
                         agent_id: hex::encode(candidate.as_bytes()),
                         reason: "revoked".to_string(),
                     });
-                } else if self.agent_is_certified_by(&candidate, &owner).await {
+                } else if self
+                    .agent_is_certified_locally_or_in_cache(&candidate, &owner)
+                    .await
+                {
                     agents.push(candidate);
                 } else {
                     skipped.push(SkippedOwnAgent {
@@ -2377,7 +2394,10 @@ impl crate::Agent {
                     agent_id: hex::encode(candidate.as_bytes()),
                     reason: "revoked".to_string(),
                 });
-            } else if self.agent_is_certified_by(&candidate, &owner).await {
+            } else if self
+                .agent_is_certified_locally_or_in_cache(&candidate, &owner)
+                .await
+            {
                 agents.push(candidate);
             } else {
                 skipped.push(SkippedOwnAgent {

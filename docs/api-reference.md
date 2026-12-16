@@ -4680,8 +4680,9 @@ a typed `403`.
 
 - `grantee_user` or `grantee_agent` (64-hex): set exactly one, else `400`.
 - `agents` (optional when `all_own_agents: true`, otherwise required and
-  non-empty): this owner's agents to share. Cannot be combined with
-  `all_own_agents: true` (`400`).
+  non-empty): this owner's agents to share. When combined with
+  `all_own_agents: true`, explicit owner-certified agents (such as local
+  harness `sub_agent_id`s) are unioned with the resolved own daemons.
 - `all_own_agents` (optional boolean, default `false`): automatically include
   this daemon plus every non-revoked own daemon whose `AgentCertificate` is in
   the local discovery cache (excluding `CertMode::Rider` entries; cross-owner
@@ -4735,6 +4736,9 @@ The `POST /grants` response also includes:
   `{"agent_id": "<64-hex>", "reason": "..."}` entries for own roster/local
   candidates excluded from `grant.agents` (e.g. `"certificate_not_in_cache"`,
   `"rider_excluded"`, `"revoked"`, or `"local_agent_not_certified"`).
+- `released_count` (optional integer, omitted when `0`): number of queued DM
+  requests in `dm_requests.db` released and delivered for senders newly admitted
+  by an active `dm` grant covering this daemon (durable owner token only).
 
 Each `delivery` entry in the response reports `envelope`: `"v1"` or `"v2"`
 (which payload that recipient was sent, or queued with — a failed v2
@@ -4767,7 +4771,10 @@ body as a literal, `@path`, a bare path, or `-` for stdin, plus the optional
 3. Each owner runs `x0x grant dm --user <PEER_USER_ID>` (or `--agent <AGENT_ID>`
    for a user-less peer), which sends `POST /grants` with
    `"all_own_agents": true`, `"caps": ["dm"]`, and the 90-day default TTL
-   (`7776000` s, overridable via `--ttl-secs`).
+   (`7776000` s, overridable via `--ttl-secs`). Pass repeatable
+   `--harness <LABEL>` to resolve local harness labels via `GET /owner/harnesses`
+   and include their `sub_agent_id`s in `agents` so the grantee's `@mentions`
+   can wake those harnesses.
 
 | Method | Endpoint | CLI | Purpose |
 |---|---|---|---|
