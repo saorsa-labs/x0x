@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 import hashlib
+import http.server
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -1824,6 +1828,159 @@ exit 1
             )
             self.assertNotEqual(result.returncode, 0, result.stderr + result.stdout)
             self.assertIn("X0X_INSTALL_TEST_ALLOW_PRERELEASE must be 1, 0, or unset", result.stderr)
+
+    def test_override_refuses_loopback_redirect_to_non_loopback_url(self) -> None:
+        real_curl = shutil.which("curl")
+        self.assertIsNotNone(real_curl, "curl is required on PATH for redirect test")
+        assert real_curl is not None
+
+        remote_hits: list[str] = []
+        loopback_hits: list[str] = []
+
+        class RemoteHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                remote_hits.append(self.path)
+                body = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        remote_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RemoteHandler)
+        remote_server.daemon_threads = True
+        remote_port = remote_server.server_address[1]
+
+        class LoopbackHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                loopback_hits.append(self.path)
+                if self.path == "/latest.json":
+                    body = b'{"tag_name": "v0.48.0"}\n'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(302)
+                self.send_header("Location", f"http://remote.invalid:{remote_port}{self.path}")
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        loopback_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
+        loopback_server.daemon_threads = True
+        loopback_port = loopback_server.server_address[1]
+
+        threading.Thread(target=remote_server.serve_forever, daemon=True).start()
+        threading.Thread(target=loopback_server.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                fake_bin = tmp / "fake-bin"
+                home = tmp / "home"
+                fake_bin.mkdir()
+                home.mkdir()
+                fake_uname(fake_bin)
+                write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+                curl_args_log = tmp / "curl-args.log"
+                curl_rc_log = tmp / "curl-rc.log"
+                write_executable(
+                    fake_bin / "curl",
+                    f"""#!/usr/bin/env sh
+printf '%s\\n' "$*" >> {shlex.quote(str(curl_args_log))}
+{shlex.quote(real_curl)} --noproxy '*' --resolve {shlex.quote(f"remote.invalid:{remote_port}:127.0.0.1")} "$@"
+rc=$?
+printf '%s\\n' "$rc" >> {shlex.quote(str(curl_rc_log))}
+exit "$rc"
+""",
+                )
+                result = self._run(
+                    tmp,
+                    fake_bin,
+                    home,
+                    extra_env={"X0X_INSTALL_TEST_BASE_URL": f"http://127.0.0.1:{loopback_port}"},
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("download failed", output)
+                self.assertFalse((home / ".local" / "bin" / "x0x").exists())
+                self.assertIn("/latest.json", loopback_hits)
+                self.assertIn(f"/x0x-{PLATFORM}.tar.gz", loopback_hits)
+                self.assertEqual(remote_hits, [])
+                curl_rcs = [
+                    int(line)
+                    for line in curl_rc_log.read_text(encoding="utf-8").splitlines()
+                ]
+                self.assertGreater(len(curl_rcs), 1)
+                self.assertEqual(curl_rcs[0], 0)
+                for rc in curl_rcs[1:]:
+                    self.assertIn(rc, (1, 47))
+        finally:
+            loopback_server.shutdown()
+            loopback_server.server_close()
+            remote_server.shutdown()
+            remote_server.server_close()
+
+    def test_override_redirect_flags_and_default_fetch_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin = tmp / "fake-bin"
+            home = tmp / "home"
+            fake_bin.mkdir()
+            home.mkdir()
+            fake_uname(fake_bin)
+            write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+            curl_log = tmp / "curl.log"
+            write_executable(
+                fake_bin / "curl",
+                f'#!/usr/bin/env sh\nprintf "%s\\n" "$*" >> "{curl_log}"\nexit 1\n',
+            )
+            result = self._run(tmp, fake_bin, home)
+            self.assertNotEqual(result.returncode, 0)
+            curl_lines = curl_log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(curl_lines)
+            for line in curl_lines:
+                self.assertIn("-sfL", line)
+                self.assertNotIn("--max-redirs", line)
+                self.assertNotIn("--proto-redir", line)
+
+        for use_override in (False, True):
+            with self.subTest(use_override=use_override), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                fake_bin = tmp / "fake-bin"
+                home = tmp / "home"
+                fake_bin.mkdir()
+                home.mkdir()
+                fake_uname(fake_bin)
+                write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+                wget_log = tmp / "wget.log"
+                write_executable(
+                    fake_bin / "wget",
+                    f'#!/usr/bin/env sh\nprintf "%s\\n" "$*" >> "{wget_log}"\nexit 1\n',
+                )
+                extra_env = (
+                    {"X0X_INSTALL_TEST_BASE_URL": "http://127.0.0.1:8123"}
+                    if use_override
+                    else None
+                )
+                result = self._run(tmp, fake_bin, home, extra_env=extra_env)
+                self.assertNotEqual(result.returncode, 0)
+                wget_lines = wget_log.read_text(encoding="utf-8").splitlines()
+                self.assertTrue(wget_lines)
+                for line in wget_lines:
+                    if use_override:
+                        self.assertIn("--max-redirect=0", line)
+                    else:
+                        self.assertNotIn("--max-redirect=0", line)
 
 
 if __name__ == "__main__":

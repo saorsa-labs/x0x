@@ -211,13 +211,19 @@ fetch() {
     FETCH_ATTEMPT=1
     while :; do
         if [ "$DOWNLOADER" = "curl" ]; then
-            if [ -n "$AUTH" ]; then
+            if [ -n "${TEST_BASE_URL:-}" ]; then
+                # Refuse redirects under the loopback override so a local
+                # listener cannot bounce fetches to a remote origin.
+                curl -sfL --proto-redir -all --max-redirs 0 "$1" -o "$2" && return 0
+            elif [ -n "$AUTH" ]; then
                 curl -sfL -H "$AUTH" "$1" -o "$2" && return 0
             else
                 curl -sfL "$1" -o "$2" && return 0
             fi
         else
-            if [ -n "$AUTH" ]; then
+            if [ -n "${TEST_BASE_URL:-}" ]; then
+                wget -qO "$2" --max-redirect=0 "$1" && return 0
+            elif [ -n "$AUTH" ]; then
                 wget -qO "$2" --header="$AUTH" "$1" && return 0
             else
                 wget -qO "$2" "$1" && return 0

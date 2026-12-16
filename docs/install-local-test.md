@@ -20,7 +20,7 @@ All integrity checks stay active when either variable is set:
 - GPG verification against `CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29` when `gpg` is on `PATH`
 - Apple Developer ID `codesign` verification against team `2CXD4KLQZG` on macOS
 
-If any required file is missing or fails verification, the installer stops and installs nothing.
+If any required file is missing or fails verification, the installer stops and installs nothing. On a fresh Linux host without `gpg` (and no already-installed `x0x` from v0.46.5+), the ML-DSA-65 check runs the downloaded binary against its own manifest and is therefore self-attesting rather than an independent trust anchor.
 
 ## Why loopback-only and why a separate prerelease override
 
