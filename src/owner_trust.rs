@@ -554,6 +554,33 @@ impl OwnerTrust {
         .await
     }
 
+    /// Nonblocking grant eval for a specific target agent (`target_agent`,
+    /// e.g. an enrolled local harness's `sub_agent_id`) rather than the
+    /// daemon's own `AgentId`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn grant_access_for_agent_nonblocking(
+        &self,
+        contact_store: &RwLock<ContactStore>,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        requester_agent: &AgentId,
+        requester_sub_agent: Option<&AgentId>,
+        target_agent: &AgentId,
+        machine_id: &MachineId,
+    ) -> NonblockingEval<crate::share_grant::GrantAccessEval> {
+        self.grant_access_eval_for_target(
+            contact_store,
+            discovery_cache,
+            revocation_set,
+            requester_agent,
+            requester_sub_agent,
+            Some(*target_agent),
+            machine_id,
+            false,
+        )
+        .await
+    }
+
     async fn grant_access_eval(
         &self,
         contact_store: &RwLock<ContactStore>,
@@ -563,35 +590,82 @@ impl OwnerTrust {
         machine_id: &MachineId,
         allow_evidence_lookup: bool,
     ) -> NonblockingEval<crate::share_grant::GrantAccessEval> {
+        self.grant_access_eval_for_target(
+            contact_store,
+            discovery_cache,
+            revocation_set,
+            agent_id,
+            None,
+            None,
+            machine_id,
+            allow_evidence_lookup,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn grant_access_eval_for_target(
+        &self,
+        contact_store: &RwLock<ContactStore>,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        agent_id: &AgentId,
+        sub_agent_id: Option<&AgentId>,
+        target_agent: Option<AgentId>,
+        machine_id: &MachineId,
+        allow_evidence_lookup: bool,
+    ) -> NonblockingEval<crate::share_grant::GrantAccessEval> {
         let Some(store) = self.share_grant_store() else {
             return NonblockingEval::Done(crate::share_grant::GrantAccessEval::default());
         };
-        let base = {
-            let contacts = contact_store.read().await;
-            TrustEvaluator::new(&contacts).evaluate(&TrustContext {
-                agent_id,
-                machine_id,
-            })
-        };
-        // Construction-injected clock after the contact-store await; callers
-        // cannot pass now (Codex P2 / #1488 RC10).
-        let now_unix = self.now_unix_secs();
+        let target_agent = target_agent.unwrap_or_else(|| store.local_agent());
         let rejected = |decision: TrustDecision| {
             matches!(
                 decision,
                 TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
             )
         };
-        if rejected(base) {
+        let eval_contacts = |contacts: &ContactStore| -> bool {
+            let decision = TrustEvaluator::new(contacts).evaluate(&TrustContext {
+                agent_id,
+                machine_id,
+            });
+            if rejected(decision) || contacts.is_revoked(agent_id) {
+                return true;
+            }
+            if let Some(sub) = sub_agent_id {
+                if contacts.is_revoked(sub) {
+                    return true;
+                }
+                let sub_decision = TrustEvaluator::new(contacts).evaluate(&TrustContext {
+                    agent_id: sub,
+                    machine_id,
+                });
+                if rejected(sub_decision) {
+                    return true;
+                }
+            }
+            false
+        };
+        let base_rejected = {
+            let contacts = contact_store.read().await;
+            eval_contacts(&contacts)
+        };
+        // Construction-injected clock after the contact-store await; callers
+        // cannot pass now (Codex P2 / #1488 RC10).
+        let now_unix = self.now_unix_secs();
+        if base_rejected {
             return NonblockingEval::Done(crate::share_grant::GrantAccessEval::default());
         }
         let evidence = self.evidence();
-        let access = match crate::share_grant::evaluate_grant_access_with_evidence(
+        let access = match crate::share_grant::evaluate_grant_access_for_agent_with_evidence(
             &store,
             &self.bindings,
             discovery_cache,
             revocation_set,
             agent_id,
+            sub_agent_id,
+            target_agent,
             machine_id,
             now_unix,
             evidence.as_ref(),
@@ -604,14 +678,11 @@ impl OwnerTrust {
         };
         // Final contact read, as in `evaluate_pair`: a `Blocked` or re-pin
         // that landed while the grant was being evaluated still wins.
-        let last = {
+        let last_rejected = {
             let contacts = contact_store.read().await;
-            TrustEvaluator::new(&contacts).evaluate(&TrustContext {
-                agent_id,
-                machine_id,
-            })
+            eval_contacts(&contacts)
         };
-        if rejected(last) {
+        if last_rejected {
             return NonblockingEval::Done(crate::share_grant::GrantAccessEval::default());
         }
         NonblockingEval::Done(access)

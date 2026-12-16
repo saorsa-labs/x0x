@@ -19,7 +19,7 @@ use crate::cli::commands::harness::{self, HookTarget};
 use crate::cli::commands::{lifecycle, user_id};
 use crate::cli::{DaemonClient, OutputFormat};
 use crate::lifecycle::service as daemon;
-use x0x_api::harness::{harness_bin_name_matches, is_executable_file, ForeignWakeProfile};
+use x0x_api::harness::{harness_bin_name_matches, is_executable_file};
 use x0x_client::rider::{load_local_state, load_rider_token, resolve_data_dir, RiderClient};
 use x0x_identity::profile::OwnerProfile;
 
@@ -1290,6 +1290,8 @@ async fn connect_agent(
                 .as_deref()
                 .and_then(|cli| wake_path(cli, &agent.bin));
             let mut notes = Vec::new();
+            let (allow_foreign_wake, foreign_wake_profile) =
+                x0x_api::harness::default_foreign_wake_for_bin(&agent.bin);
             harness::enrol_rider(
                 client,
                 &host.data_dir,
@@ -1300,9 +1302,10 @@ async fn connect_agent(
                 None,
                 RIDER_TTL_DAYS,
                 !options.no_auto_wake,
-                false,
-                ForeignWakeProfile::Off,
+                allow_foreign_wake,
+                foreign_wake_profile,
                 &[],
+                &harness::EnrolWakeBudgets::default(),
                 true,
                 &mut |note| notes.push(note),
             )
