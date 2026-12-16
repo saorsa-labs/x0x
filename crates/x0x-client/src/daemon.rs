@@ -21,6 +21,18 @@ pub struct ResolvedHarness {
     pub sub_agent_id: String,
     #[serde(default)]
     pub allow_foreign_wake: Option<bool>,
+    #[serde(default)]
+    pub foreign_wake_profile: Option<String>,
+}
+
+impl ResolvedHarness {
+    /// Whether this harness has both foreign-wake controls enabled
+    /// (`allow_foreign_wake == true` and `foreign_wake_profile == "text_only"`).
+    #[must_use]
+    pub fn is_foreign_wake_enabled(&self) -> bool {
+        self.allow_foreign_wake == Some(true)
+            && self.foreign_wake_profile.as_deref() == Some("text_only")
+    }
 }
 
 /// Options for [`DaemonClient::issue_dm_grant`].
@@ -875,10 +887,15 @@ impl DaemonClient {
                 .unwrap_or_default()
                 .to_string();
             let allow_foreign_wake = entry.get("allow_foreign_wake").and_then(|v| v.as_bool());
+            let foreign_wake_profile = entry
+                .get("foreign_wake_profile")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             available.push(ResolvedHarness {
                 label,
                 sub_agent_id,
                 allow_foreign_wake,
+                foreign_wake_profile,
             });
         }
         let available_labels: Vec<&str> = available.iter().map(|h| h.label.as_str()).collect();
@@ -2363,8 +2380,8 @@ mod tests {
                     serde_json::to_vec(&serde_json::json!({
                         "ok": true,
                         "harnesses": [
-                            {"label": "claude", "sub_agent_id": claude_sub_srv, "allow_foreign_wake": true},
-                            {"label": "other", "sub_agent_id": "55".repeat(32), "allow_foreign_wake": false},
+                            {"label": "claude", "sub_agent_id": claude_sub_srv, "allow_foreign_wake": true, "foreign_wake_profile": "text_only"},
+                            {"label": "other", "sub_agent_id": "55".repeat(32), "allow_foreign_wake": false, "foreign_wake_profile": "off"},
                         ]
                     }))
                     .expect("encode")
@@ -2439,7 +2456,7 @@ mod tests {
             let payload = serde_json::to_vec(&serde_json::json!({
                 "ok": true,
                 "harnesses": [
-                    {"label": "claude", "sub_agent_id": "44".repeat(32), "allow_foreign_wake": true},
+                    {"label": "claude", "sub_agent_id": "44".repeat(32), "allow_foreign_wake": true, "foreign_wake_profile": "text_only"},
                 ]
             }))
             .expect("encode");
@@ -2512,5 +2529,179 @@ mod tests {
             .await
             .expect_err("unreachable daemon must fail");
         assert!(!err.to_string().is_empty());
+    }
+
+    #[tokio::test]
+    async fn daemon_client_resolve_harnesses_parses_foreign_wake_profile_and_checks_enabled() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let (req_line, _) = read_http_request(&mut socket).await;
+            assert!(req_line.starts_with("GET /owner/harnesses "), "{req_line}");
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "harnesses": [
+                    {
+                        "label": "claude",
+                        "sub_agent_id": "44".repeat(32),
+                        "allow_foreign_wake": true,
+                        "foreign_wake_profile": "text_only",
+                    },
+                    {
+                        "label": "profile-off",
+                        "sub_agent_id": "55".repeat(32),
+                        "allow_foreign_wake": true,
+                        "foreign_wake_profile": "off",
+                    },
+                    {
+                        "label": "master-off",
+                        "sub_agent_id": "66".repeat(32),
+                        "allow_foreign_wake": false,
+                        "foreign_wake_profile": "text_only",
+                    },
+                    {
+                        "label": "legacy",
+                        "sub_agent_id": "77".repeat(32),
+                    },
+                ]
+            }))
+            .expect("encode");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            socket.write_all(&payload).await.expect("write body");
+            let _ = socket.shutdown().await;
+        });
+
+        let client = DaemonClient::new(None, Some(&format!("http://{addr}")), OutputFormat::Json)
+            .expect("client");
+        let resolved = client
+            .resolve_harnesses(&[
+                "claude".to_string(),
+                "profile-off".to_string(),
+                "master-off".to_string(),
+                "legacy".to_string(),
+            ])
+            .await
+            .expect("resolve_harnesses");
+        server.await.expect("server");
+
+        assert_eq!(resolved.len(), 4);
+        assert!(resolved[0].is_foreign_wake_enabled());
+        assert_eq!(
+            resolved[0].foreign_wake_profile.as_deref(),
+            Some("text_only")
+        );
+        assert!(!resolved[1].is_foreign_wake_enabled());
+        assert_eq!(resolved[1].foreign_wake_profile.as_deref(), Some("off"));
+        assert!(!resolved[2].is_foreign_wake_enabled());
+        assert!(!resolved[3].is_foreign_wake_enabled());
+        assert_eq!(resolved[3].foreign_wake_profile, None);
+    }
+
+    #[tokio::test]
+    async fn daemon_client_resolve_harnesses_handles_http_and_network_failures() {
+        use tokio::io::AsyncWriteExt;
+
+        async fn serve_once(status: &'static str, body: Vec<u8>) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let (req_line, _) = read_http_request(&mut socket).await;
+                assert!(req_line.starts_with("GET /owner/harnesses "), "{req_line}");
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.expect("write head");
+                socket.write_all(&body).await.expect("write body");
+                let _ = socket.shutdown().await;
+            });
+            format!("http://{addr}")
+        }
+
+        // 403 Forbidden (both direct resolve_harnesses and verifying issue_dm_grant never calls POST /grants).
+        let url_403 = serve_once(
+            "403 Forbidden",
+            serde_json::to_vec(&serde_json::json!({"ok": false, "error": "owner token required"}))
+                .unwrap(),
+        )
+        .await;
+        let client_403 = DaemonClient::new(None, Some(&url_403), OutputFormat::Json).unwrap();
+        let err = client_403
+            .issue_dm_grant(
+                DmGrantGrantee::User("aa".repeat(32)),
+                DmGrantOptions {
+                    harnesses: vec!["claude".to_string()],
+                    ..DmGrantOptions::default()
+                },
+            )
+            .await
+            .expect_err("403 from GET /owner/harnesses must abort before POST /grants");
+        assert!(err.to_string().contains("owner token required"), "{err}");
+
+        // 500 Internal Server Error.
+        let url_500 = serve_once(
+            "500 Internal Server Error",
+            serde_json::to_vec(&serde_json::json!({"ok": false, "error": "registry read failed"}))
+                .unwrap(),
+        )
+        .await;
+        let client_500 = DaemonClient::new(None, Some(&url_500), OutputFormat::Json).unwrap();
+        let err = client_500
+            .resolve_harnesses(&["claude".to_string()])
+            .await
+            .expect_err("500 must fail");
+        assert!(err.to_string().contains("registry read failed"), "{err}");
+
+        // Malformed JSON body.
+        let url_bad_json = serve_once("200 OK", b"{not valid json".to_vec()).await;
+        let client_bad_json =
+            DaemonClient::new(None, Some(&url_bad_json), OutputFormat::Json).unwrap();
+        assert!(client_bad_json
+            .resolve_harnesses(&["claude".to_string()])
+            .await
+            .is_err());
+
+        // Valid JSON missing `harnesses` array.
+        let url_missing_arr = serve_once(
+            "200 OK",
+            serde_json::to_vec(&serde_json::json!({"ok": true})).unwrap(),
+        )
+        .await;
+        let client_missing_arr =
+            DaemonClient::new(None, Some(&url_missing_arr), OutputFormat::Json).unwrap();
+        let err = client_missing_arr
+            .resolve_harnesses(&["claude".to_string()])
+            .await
+            .expect_err("missing harnesses array must fail");
+        assert!(err.to_string().contains("missing harnesses array"), "{err}");
+
+        // Connection refused / closed port.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let dead_addr = dead_listener.local_addr().expect("addr");
+        drop(dead_listener);
+        let dead_client = DaemonClient::new(
+            None,
+            Some(&format!("http://{dead_addr}")),
+            OutputFormat::Json,
+        )
+        .unwrap();
+        assert!(dead_client
+            .resolve_harnesses(&["claude".to_string()])
+            .await
+            .is_err());
     }
 }

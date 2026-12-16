@@ -139,12 +139,25 @@ pub fn format_dm_grant_harness_wake_lines(
     let fmt_item = |h: &x0x_client::ResolvedHarness| format!("{} ({})", h.label, h.sub_agent_id);
     let wakeable: Vec<String> = harnesses
         .iter()
-        .filter(|h| h.allow_foreign_wake != Some(false))
+        .filter(|h| h.is_foreign_wake_enabled())
         .map(fmt_item)
         .collect();
-    let disabled: Vec<String> = harnesses
+    let master_off: Vec<String> = harnesses
         .iter()
         .filter(|h| h.allow_foreign_wake == Some(false))
+        .map(fmt_item)
+        .collect();
+    let profile_off: Vec<String> = harnesses
+        .iter()
+        .filter(|h| {
+            h.allow_foreign_wake == Some(true)
+                && h.foreign_wake_profile.as_deref() != Some("text_only")
+        })
+        .map(fmt_item)
+        .collect();
+    let unknown: Vec<String> = harnesses
+        .iter()
+        .filter(|h| h.allow_foreign_wake.is_none())
         .map(fmt_item)
         .collect();
     let wakeable_line = (!wakeable.is_empty()).then(|| {
@@ -153,12 +166,26 @@ pub fn format_dm_grant_harness_wake_lines(
             wakeable.join(", ")
         )
     });
-    let disabled_line = (!disabled.is_empty()).then(|| {
-        format!(
-            "note: local harness(es) included in grant but foreign wake is currently off: {} (enable with `x0x harness foreign-wake <label> text-only`)",
-            disabled.join(", ")
-        )
-    });
+    let mut notes = Vec::new();
+    if !master_off.is_empty() {
+        notes.push(format!(
+            "note: local harness(es) included in grant but allow_foreign_wake is off: {} (re-enrol with `x0x harness enrol <label> --allow-foreign-wake --foreign-wake-profile text-only`)",
+            master_off.join(", ")
+        ));
+    }
+    if !profile_off.is_empty() {
+        notes.push(format!(
+            "note: local harness(es) included in grant but foreign_wake_profile is not text_only: {} (enable with `x0x harness foreign-wake <label> text-only`)",
+            profile_off.join(", ")
+        ));
+    }
+    if !unknown.is_empty() {
+        notes.push(format!(
+            "note: local harness(es) included in grant but daemon did not report foreign wake status: {} (verify with `x0x harness list`)",
+            unknown.join(", ")
+        ));
+    }
+    let disabled_line = (!notes.is_empty()).then(|| notes.join("\n"));
     (wakeable_line, disabled_line)
 }
 
@@ -772,8 +799,8 @@ mod tests {
                         axum::Json(serde_json::json!({
                             "ok": true,
                             "harnesses": [
-                                {"label": "claude", "sub_agent_id": claude_resp, "allow_foreign_wake": true},
-                                {"label": "helper", "sub_agent_id": helper_resp, "allow_foreign_wake": false},
+                                {"label": "claude", "sub_agent_id": claude_resp, "allow_foreign_wake": true, "foreign_wake_profile": "text_only"},
+                                {"label": "helper", "sub_agent_id": helper_resp, "allow_foreign_wake": false, "foreign_wake_profile": "off"},
                             ],
                         }))
                     }
@@ -853,7 +880,7 @@ mod tests {
                     axum::Json(serde_json::json!({
                         "ok": true,
                         "harnesses": [
-                            {"label": "claude", "sub_agent_id": "44".repeat(32), "allow_foreign_wake": true},
+                            {"label": "claude", "sub_agent_id": "44".repeat(32), "allow_foreign_wake": true, "foreign_wake_profile": "text_only"},
                         ],
                     }))
                 }),
@@ -908,22 +935,105 @@ mod tests {
             label: "claude".to_string(),
             sub_agent_id: "44".repeat(32),
             allow_foreign_wake: Some(true),
+            foreign_wake_profile: Some("text_only".to_string()),
+        };
+        let profile_off = x0x_client::ResolvedHarness {
+            label: "claude-off".to_string(),
+            sub_agent_id: "55".repeat(32),
+            allow_foreign_wake: Some(true),
+            foreign_wake_profile: Some("off".to_string()),
         };
         let codex = x0x_client::ResolvedHarness {
             label: "codex".to_string(),
-            sub_agent_id: "55".repeat(32),
+            sub_agent_id: "66".repeat(32),
             allow_foreign_wake: Some(false),
+            foreign_wake_profile: Some("off".to_string()),
+        };
+        let master_off_text_only = x0x_client::ResolvedHarness {
+            label: "gemini".to_string(),
+            sub_agent_id: "77".repeat(32),
+            allow_foreign_wake: Some(false),
+            foreign_wake_profile: Some("text_only".to_string()),
+        };
+        let legacy = x0x_client::ResolvedHarness {
+            label: "legacy".to_string(),
+            sub_agent_id: "88".repeat(32),
+            allow_foreign_wake: None,
+            foreign_wake_profile: None,
+        };
+        let legacy_profile_omitted = x0x_client::ResolvedHarness {
+            label: "legacy-on".to_string(),
+            sub_agent_id: "99".repeat(32),
+            allow_foreign_wake: Some(true),
+            foreign_wake_profile: None,
         };
         let grantee = format!("user {}", "aa".repeat(32));
-        let (wakeable, disabled) = format_dm_grant_harness_wake_lines(&grantee, &[claude, codex]);
+        let (wakeable, disabled) = format_dm_grant_harness_wake_lines(
+            &grantee,
+            &[
+                claude.clone(),
+                profile_off.clone(),
+                codex.clone(),
+                master_off_text_only.clone(),
+                legacy.clone(),
+                legacy_profile_omitted.clone(),
+            ],
+        );
         let wakeable = wakeable.expect("wakeable line");
         let disabled = disabled.expect("disabled line");
+
         assert!(wakeable.contains("claude"));
         assert!(wakeable.contains(&"44".repeat(32)));
         assert!(wakeable.contains(&grantee));
-        assert!(disabled.contains("codex"));
-        assert!(disabled.contains(&"55".repeat(32)));
-        for line in [&wakeable, &disabled] {
+        for non_wakeable in [
+            "claude-off",
+            "codex",
+            "gemini",
+            "legacy",
+            "legacy-on",
+            &"55".repeat(32),
+            &"66".repeat(32),
+            &"77".repeat(32),
+            &"88".repeat(32),
+            &"99".repeat(32),
+        ] {
+            assert!(!wakeable.contains(non_wakeable), "{wakeable}");
+            assert!(disabled.contains(non_wakeable), "{disabled}");
+        }
+
+        // Master switch off must NOT suggest `x0x harness foreign-wake` alone; it must suggest re-enrol.
+        let (_, only_master_off) =
+            format_dm_grant_harness_wake_lines(&grantee, &[codex, master_off_text_only]);
+        let only_master_off = only_master_off.expect("master off note");
+        assert!(
+            only_master_off.contains(
+                "x0x harness enrol <label> --allow-foreign-wake --foreign-wake-profile text-only"
+            ),
+            "{only_master_off}"
+        );
+        assert!(
+            !only_master_off.contains("x0x harness foreign-wake"),
+            "{only_master_off}"
+        );
+
+        // Profile off (with allow_foreign_wake == true) suggests `x0x harness foreign-wake <label> text-only`.
+        let (_, only_profile_off) =
+            format_dm_grant_harness_wake_lines(&grantee, &[profile_off, legacy_profile_omitted]);
+        let only_profile_off = only_profile_off.expect("profile off note");
+        assert!(
+            only_profile_off.contains("x0x harness foreign-wake <label> text-only"),
+            "{only_profile_off}"
+        );
+
+        // Unknown / omitted fields do not claim wakeability.
+        let (legacy_wakeable, legacy_disabled) =
+            format_dm_grant_harness_wake_lines(&grantee, &[legacy]);
+        assert!(legacy_wakeable.is_none());
+        assert!(legacy_disabled
+            .expect("unknown note")
+            .contains("x0x harness list"));
+
+        for line in [&wakeable, &disabled, &only_master_off, &only_profile_off] {
             let lower = line.to_ascii_lowercase();
             assert!(!lower.contains("pair"), "{line}");
             assert!(!lower.contains("trust"), "{line}");

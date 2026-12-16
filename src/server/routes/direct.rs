@@ -1745,12 +1745,25 @@ async fn grant_admits_queued_entry(
     entry: &x0x::dm_requests::DmRequestEntry,
     now_secs: u64,
 ) -> bool {
+    if !entry.origin_authenticated {
+        return false;
+    }
     let Ok(entry_sender) = parse_agent_id_hex(&entry.sender_agent_id) else {
         return false;
     };
     let Ok(entry_machine) = parse_machine_id_hex(&entry.sender_machine_id) else {
         return false;
     };
+    if let Some(bound) = x0x::dm_inbox::authenticated_machine_binding(
+        state.agent.owner_trust().authenticated_bindings(),
+        &entry_sender,
+    )
+    .await
+    {
+        if bound != entry_machine {
+            return false;
+        }
+    }
     {
         let contacts = state.contacts.read().await;
         if contacts.is_revoked(&entry_sender) {
@@ -1800,28 +1813,23 @@ async fn grant_admits_queued_entry(
                     )
                 });
             }
-            if let Some(rt) = state.agent.owner_trust().evidence() {
-                if !rt.ready_now() {
-                    return false;
-                }
-                match rt.try_usable(entry_sender, entry_machine, now_secs.saturating_mul(1000)) {
-                    Ok(Some(view)) => view.certificate.as_ref().is_some_and(|cert| {
-                        x0x::owner_trust::certificate_chains_to_owner(
-                            &grantee_user,
-                            &entry_sender,
-                            cert,
-                            false,
-                            now_secs,
-                        )
-                    }),
-                    Ok(None) => {
-                        entry.origin_authenticated
-                            && entry.sender_user_id == hex::encode(grantee_user.0)
-                    }
-                    Err(()) => false,
-                }
-            } else {
-                entry.origin_authenticated && entry.sender_user_id == hex::encode(grantee_user.0)
+            let Some(rt) = state.agent.owner_trust().evidence() else {
+                return false;
+            };
+            if !rt.ready_now() {
+                return false;
+            }
+            match rt.try_usable(entry_sender, entry_machine, now_secs.saturating_mul(1000)) {
+                Ok(Some(view)) => view.certificate.as_ref().is_some_and(|cert| {
+                    x0x::owner_trust::certificate_chains_to_owner(
+                        &grantee_user,
+                        &entry_sender,
+                        cert,
+                        false,
+                        now_secs,
+                    )
+                }),
+                Ok(None) | Err(()) => false,
             }
         }
     }
@@ -1849,6 +1857,7 @@ pub(super) async fn release_queued_dms_for_grant(
         let revoked_arc = state.agent.revocation_set();
         let revoked = revoked_arc.read().await;
         if revoked.revocation_resync_required()
+            || revoked.is_agent_revoked(&state.agent.agent_id())
             || revoked.is_share_grant_revoked(&grant.grant_id, &grant.owner)
         {
             return 0;

@@ -219,6 +219,20 @@ pub(in crate::server) async fn grants_issue(
         Ok(ids) => ids,
         Err(msg) => return bad_request(msg),
     };
+    {
+        let revoked_arc = state.agent.revocation_set();
+        let revoked = revoked_arc.read().await;
+        if revoked.revocation_resync_required() {
+            return bad_request(
+                "cannot issue share grant while revocation resync is required".to_string(),
+            );
+        }
+        for id in &explicit_agents {
+            if revoked.is_agent_revoked(id) {
+                return bad_request(format!("agent {} is revoked", hex::encode(id.as_bytes())));
+            }
+        }
+    }
     let (agents, skipped_agents) = if req.all_own_agents {
         match state.agent.resolve_own_grant_agents().await {
             Ok(mut resolved) => {
@@ -2059,6 +2073,325 @@ mod tests {
         assert_eq!(json["released_count"], 1, "{json}");
         assert_eq!(live_rx.try_recv().unwrap().payload, b"held-dm");
         assert_eq!(state.dm_requests.count(now_ms + 100).unwrap(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grants_issue_release_gate_rejects_expired_user_cert_uncached_user_and_unauthenticated_agent(
+    ) -> anyhow::Result<()> {
+        let (state, _dir) = owner_state_with_history().await?;
+        let app = grants_router(Arc::clone(&state), true);
+        let now_secs = unix_now_secs();
+        let now_ms = crate::server::routes::direct_outbox::now_unix_ms();
+
+        let bob_owner = x0x::identity::UserKeypair::from_seed(&[0xB2; 32])?;
+        let bob_user = bob_owner.user_id();
+        let machine_a = x0x::identity::MachineId([0x44; 32]);
+        let machine_b = x0x::identity::MachineId([0x45; 32]);
+
+        let valid_bob = x0x::identity::AgentKeypair::generate()?;
+        let expired_bob = x0x::identity::AgentKeypair::generate()?;
+        let uncached_bob = x0x::identity::AgentKeypair::generate()?;
+        let claim_agent = x0x::identity::AgentKeypair::generate()?;
+        let mismatched_agent = x0x::identity::AgentKeypair::generate()?;
+
+        let valid_cert = x0x::identity::AgentCertificate::issue(&bob_owner, &valid_bob)?;
+        state
+            .agent
+            .insert_discovered_agent_for_testing(discovered_peer_entry(
+                &valid_bob,
+                machine_a,
+                Some(valid_cert),
+                Some(bob_user),
+                now_secs,
+            ))
+            .await;
+
+        let expired_cert = x0x::identity::AgentCertificate::issue_with_expiry(
+            &bob_owner,
+            &expired_bob,
+            Some(now_secs.saturating_sub(x0x::identity::EXPIRY_CLOCK_SKEW_SECS + 60)),
+        )?;
+        state
+            .agent
+            .insert_discovered_agent_for_testing(discovered_peer_entry(
+                &expired_bob,
+                machine_a,
+                Some(expired_cert),
+                Some(bob_user),
+                now_secs,
+            ))
+            .await;
+
+        // `uncached_bob` is intentionally omitted from discovery cache (and evidence is None).
+        // Even with origin_authenticated: true and sender_user_id == bob_user, Grantee::User must fail closed.
+
+        // `mismatched_agent` has an authenticated machine binding to `machine_b`, while the queued row claims `machine_a`.
+        state
+            .agent
+            .record_authenticated_machine_binding_for_testing(
+                mismatched_agent.agent_id(),
+                machine_b,
+            )
+            .await;
+
+        enqueue_test_dm_request(
+            &state,
+            &valid_bob,
+            machine_a,
+            &bob_user,
+            [0x11; 16],
+            b"valid-bob",
+            now_ms,
+        );
+        enqueue_test_dm_request(
+            &state,
+            &expired_bob,
+            machine_a,
+            &bob_user,
+            [0x12; 16],
+            b"expired-bob",
+            now_ms + 10,
+        );
+        enqueue_test_dm_request(
+            &state,
+            &uncached_bob,
+            machine_a,
+            &bob_user,
+            [0x13; 16],
+            b"uncached-bob",
+            now_ms + 20,
+        );
+        state
+            .dm_requests
+            .enqueue(
+                x0x::dm_requests::NewDmRequest {
+                    request_id: [0x14; 16],
+                    sender_agent_id: hex::encode(claim_agent.agent_id().0),
+                    sender_machine_id: hex::encode(machine_a.0),
+                    sender_user_id: String::new(),
+                    origin_authenticated: false,
+                    sender_pubkey: claim_agent.public_key().as_bytes().to_vec(),
+                    payload: b"claim-only".to_vec(),
+                    content_type: "text/plain".to_string(),
+                    received_at_ms: now_ms + 30,
+                    protocol_version: 2,
+                },
+                now_ms + 30,
+            )
+            .expect("enqueue claim");
+        enqueue_test_dm_request(
+            &state,
+            &mismatched_agent,
+            machine_a,
+            &bob_user,
+            [0x15; 16],
+            b"mismatch-machine",
+            now_ms + 40,
+        );
+
+        let dur_req = |body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/grants")
+                .header("authorization", format!("Bearer {DURABLE}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+        let own_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let mut live_rx = state.agent.subscribe_direct();
+
+        // 1. Grantee::User(bob_user) releases ONLY `valid_bob`; expired & uncached stay queued.
+        let (status, json) = send(
+            &app,
+            dur_req(serde_json::json!({
+                "grantee_user": hex::encode(bob_user.as_bytes()),
+                "agents": [own_hex],
+                "caps": ["dm"],
+                "ttl_secs": 3600,
+                "include_names": false,
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["released_count"], 1, "{json}");
+        assert_eq!(live_rx.try_recv().unwrap().payload, b"valid-bob");
+        assert!(live_rx.try_recv().is_none());
+
+        // 2. Grantee::Agent(claim_agent) must NOT release `origin_authenticated: false`.
+        let (status, json) = send(
+            &app,
+            dur_req(serde_json::json!({
+                "grantee_agent": hex::encode(claim_agent.agent_id().as_bytes()),
+                "agents": [own_hex],
+                "caps": ["dm"],
+                "ttl_secs": 3600,
+                "include_names": false,
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(json.get("released_count").is_none(), "{json}");
+        assert!(live_rx.try_recv().is_none());
+
+        // 3. Grantee::Agent(mismatched_agent) must NOT release when authenticated machine binding differs.
+        let (status, json) = send(
+            &app,
+            dur_req(serde_json::json!({
+                "grantee_agent": hex::encode(mismatched_agent.agent_id().as_bytes()),
+                "agents": [own_hex],
+                "caps": ["dm"],
+                "ttl_secs": 3600,
+                "include_names": false,
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(json.get("released_count").is_none(), "{json}");
+        assert!(live_rx.try_recv().is_none());
+
+        let remaining = state
+            .dm_requests
+            .list(None, None, 20, now_ms + 100)
+            .unwrap();
+        let remaining_senders: std::collections::BTreeSet<String> =
+            remaining.into_iter().map(|r| r.sender_agent_id).collect();
+        let expected_remaining: std::collections::BTreeSet<String> = [
+            hex::encode(expired_bob.agent_id().as_bytes()),
+            hex::encode(uncached_bob.agent_id().as_bytes()),
+            hex::encode(claim_agent.agent_id().as_bytes()),
+            hex::encode(mismatched_agent.agent_id().as_bytes()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(remaining_senders, expected_remaining);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grants_issue_rejects_revoked_explicit_agent_with_all_own_agents() -> anyhow::Result<()>
+    {
+        let (state, _dir) = owner_state_with_history().await?;
+        let app = grants_router(Arc::clone(&state), true);
+        let now_secs = unix_now_secs();
+
+        let owner_user = state.agent.user_id().unwrap();
+        let revoked_harness = x0x::identity::AgentKeypair::generate()?;
+        let owner_cert = x0x::identity::AgentCertificate::issue(
+            &x0x::identity::UserKeypair::from_seed(&[0x39; 32])?,
+            &revoked_harness,
+        )?;
+        let jp = state.agent.cert_journal_path().unwrap();
+        let rec = x0x::profile::IssuedCertRecord::from_cert_with_mode(
+            &owner_user,
+            &owner_cert,
+            x0x::profile::CertMode::Acp,
+            Some("claude".to_string()),
+        )
+        .unwrap();
+        x0x::profile::IssuedCertRecord::append(jp, &rec).await?;
+
+        let rev_rec = x0x::revocation::RevocationRecord::sign(
+            x0x::revocation::RevokedSubject::Agent(revoked_harness.agent_id()),
+            revoked_harness.public_key(),
+            revoked_harness.secret_key(),
+            now_secs,
+            Some("compromised harness".to_string()),
+        )?;
+        state
+            .agent
+            .revocation_set()
+            .write()
+            .await
+            .verify_and_insert(rev_rec, None)?;
+
+        let grantee = x0x::identity::UserKeypair::from_seed(&[0xD1; 32])?.user_id();
+        let revoked_hex = hex::encode(revoked_harness.agent_id().as_bytes());
+        let grantee_hex = hex::encode(grantee.as_bytes());
+
+        let dur_req = |body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/grants")
+                .header("authorization", format!("Bearer {DURABLE}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        // 1. `all_own_agents: true` + explicit revoked agent must fail 400 and issue no grant.
+        let (status, json) = send(
+            &app,
+            dur_req(serde_json::json!({
+                "grantee_user": grantee_hex,
+                "all_own_agents": true,
+                "agents": [revoked_hex],
+                "caps": ["dm"],
+                "ttl_secs": 3600,
+                "include_names": false,
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(
+            json["error"].as_str().unwrap_or("").contains("revoked"),
+            "{json}"
+        );
+
+        // 2. `all_own_agents: false` + explicit revoked agent must fail 400 and issue no grant.
+        let (status, json) = send(
+            &app,
+            dur_req(serde_json::json!({
+                "grantee_user": grantee_hex,
+                "all_own_agents": false,
+                "agents": [revoked_hex],
+                "caps": ["dm"],
+                "ttl_secs": 3600,
+                "include_names": false,
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(
+            json["error"].as_str().unwrap_or("").contains("revoked"),
+            "{json}"
+        );
+        assert!(
+            state
+                .agent
+                .share_grant_store()
+                .unwrap()
+                .grants(x0x::share_grant::GrantRole::Issued)
+                .is_empty(),
+            "revoked explicit agent must never issue a grant"
+        );
+
+        // 3. `all_own_agents: true` omitting the revoked agent succeeds, excludes it, and reports reason=revoked.
+        let (status, json) = send(
+            &app,
+            dur_req(serde_json::json!({
+                "grantee_user": grantee_hex,
+                "all_own_agents": true,
+                "caps": ["dm"],
+                "ttl_secs": 3600,
+                "include_names": false,
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let skipped = json["skipped_agents"].as_array().expect("skipped_agents");
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s["agent_id"] == revoked_hex && s["reason"] == "revoked"),
+            "{skipped:?}"
+        );
+        let granted_agents = json["grant"]["agents"].as_array().expect("grant.agents");
+        assert!(
+            !granted_agents.iter().any(|a| a == &revoked_hex),
+            "{granted_agents:?}"
+        );
         Ok(())
     }
 }
