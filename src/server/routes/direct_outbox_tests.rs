@@ -4173,3 +4173,102 @@ fn non_retryable_errors_stay_terminal() {
         assert!(!is_retryable(err), "{err:?} must remain non-retryable");
     }
 }
+
+fn test_discovered_agent(agent_id: AgentId, machine_id: MachineId) -> crate::DiscoveredAgent {
+    let now = now_unix_ms() / 1_000;
+    crate::DiscoveredAgent {
+        agent_id,
+        machine_id,
+        user_id: None,
+        addresses: Vec::new(),
+        announced_at: now,
+        last_seen: now,
+        machine_public_key: Vec::new(),
+        nat_type: None,
+        can_receive_direct: None,
+        is_relay: None,
+        is_coordinator: None,
+        reachable_via: Vec::new(),
+        relay_candidates: Vec::new(),
+        self_name: None,
+        cert_digest: None,
+        cert_not_after: None,
+        agent_certificate: None,
+        agent_public_key: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn peer_connected_wake_falls_back_to_discovery_cache_when_bindings_cold() {
+    let (state, _dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+        .await
+        .expect("test state");
+    let machine_a = MachineId([0x11; 32]);
+    let machine_b = MachineId([0x22; 32]);
+
+    let a_cold_match = AgentId([0x01; 32]);
+    let a_cold_other = AgentId([0x02; 32]);
+    let a_cold_zero = AgentId([0x03; 32]);
+    let a_auth_override = AgentId([0x04; 32]);
+    let a_auth_match = AgentId([0x05; 32]);
+
+    for (id, machine) in [
+        (a_cold_match, machine_a),
+        (a_cold_other, machine_b),
+        (a_cold_zero, MachineId([0; 32])),
+        // Discovery says machine_a, but authoritative binding says machine_b.
+        (a_auth_override, machine_a),
+    ] {
+        state
+            .agent
+            .insert_discovered_agent_for_testing(test_discovered_agent(id, machine))
+            .await;
+    }
+
+    let now_secs = now_unix_ms() / 1_000;
+    crate::dm_inbox::record_authenticated_machine_binding(
+        &state.agent.authenticated_machine_bindings(),
+        a_auth_override,
+        machine_b,
+        now_secs,
+    )
+    .await;
+    crate::dm_inbox::record_authenticated_machine_binding(
+        &state.agent.authenticated_machine_bindings(),
+        a_auth_match,
+        machine_a,
+        now_secs,
+    )
+    .await;
+
+    let transport = AgentDirectSendTransport(&state);
+    let held: HashSet<AgentId> = [
+        a_cold_match,
+        a_cold_other,
+        a_cold_zero,
+        a_auth_override,
+        a_auth_match,
+    ]
+    .into_iter()
+    .collect();
+
+    assert_eq!(
+        transport.agents_on_machine(machine_a, &held, 10).await,
+        vec![a_cold_match, a_auth_match],
+        "cold discovery match and warm binding match both wake; warm binding overrides stale discovery; zero machine ignored"
+    );
+
+    assert_eq!(
+        transport.agents_on_machine(machine_a, &held, 1).await,
+        vec![a_cold_match],
+        "limit is enforced in deterministic AgentId order across mixed auth and discovery matches"
+    );
+
+    assert_eq!(
+        transport
+            .agents_on_machine(MachineId([0; 32]), &held, 10)
+            .await,
+        Vec::<AgentId>::new(),
+        "zero machine_id never matches discovery fallback"
+    );
+}

@@ -935,13 +935,37 @@ impl DirectSendTransport for AgentDirectSendTransport<'_> {
         let mut candidates: Vec<AgentId> = held.iter().copied().collect();
         candidates.sort_by_key(|a| a.0);
         Box::pin(async move {
-            let bindings = self.0.agent.authenticated_machine_bindings();
-            let cache = bindings.read().await;
-            candidates
-                .into_iter()
-                .filter(|agent| cache.peek(agent).is_some_and(|b| b.machine_id == machine))
-                .take(limit)
-                .collect()
+            let mut matched = Vec::new();
+            let mut unresolved = Vec::new();
+            {
+                let bindings = self.0.agent.authenticated_machine_bindings();
+                let cache = bindings.read().await;
+                for agent in candidates {
+                    match cache.peek(&agent) {
+                        Some(binding) if binding.machine_id == machine => matched.push(agent),
+                        Some(_) => {}
+                        None => unresolved.push(agent),
+                    }
+                }
+            }
+            // Cold after a sender restart, authenticated_machine_bindings is
+            // empty; fall back to the discovery cache only to select wake
+            // candidates (each send still enforces ADR-0043/ADR-0115 gates).
+            if !unresolved.is_empty() {
+                let discovery = self.0.agent.identity_discovery_cache();
+                let cache = discovery.read().await;
+                for agent in unresolved {
+                    if cache
+                        .get(&agent)
+                        .is_some_and(|d| d.machine_id != MachineId([0; 32]) && d.machine_id == machine)
+                    {
+                        matched.push(agent);
+                    }
+                }
+            }
+            matched.sort_by_key(|a| a.0);
+            matched.truncate(limit);
+            matched
         })
     }
 
