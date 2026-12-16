@@ -234,6 +234,55 @@ fn enrol_step_error(err: anyhow::Error, step: &'static str, label: &str) -> anyh
     }
 }
 
+pub(crate) fn scopes_with_defaults(extra_scopes: &[String]) -> Vec<String> {
+    let mut scopes: Vec<String> = DEFAULT_SCOPES.iter().map(|s| (*s).to_string()).collect();
+    for s in extra_scopes {
+        if !scopes.contains(s) {
+            scopes.push(s.clone());
+        }
+    }
+    scopes
+}
+
+fn apply_scope_edits(current: &[String], add: &[String], remove: &[String]) -> Result<Vec<String>> {
+    for scope in add.iter().chain(remove.iter()) {
+        if !crate::server::RIDER_SCOPES.contains(&scope.as_str()) {
+            bail!("unknown rider scope: {scope}");
+        }
+    }
+    let mut scopes = Vec::new();
+    for scope in current {
+        if !remove.contains(scope) && !scopes.contains(scope) {
+            scopes.push(scope.clone());
+        }
+    }
+    for scope in add {
+        if !remove.contains(scope) && !scopes.contains(scope) {
+            scopes.push(scope.clone());
+        }
+    }
+    Ok(scopes)
+}
+
+fn merge_group_list(primary: &str, existing: &[String], extra: &[String]) -> Result<Vec<String>> {
+    let mut groups = Vec::new();
+    if !primary.is_empty() {
+        groups.push(primary.to_string());
+    }
+    for gid in existing.iter().chain(extra.iter()) {
+        if !gid.is_empty() && !groups.contains(gid) {
+            groups.push(gid.clone());
+        }
+    }
+    if groups.len() > crate::server::RIDER_MAX_GROUPS {
+        bail!(
+            "rider token exceeds maximum of {} granted groups",
+            crate::server::RIDER_MAX_GROUPS
+        );
+    }
+    Ok(groups)
+}
+
 /// `x0x harness enrol <label>` — one-command enrollment using the owner token.
 #[allow(clippy::too_many_arguments)]
 pub async fn enrol(
@@ -251,11 +300,13 @@ pub async fn enrol(
     extra_scopes: &[String],
 ) -> Result<()> {
     let data_dir = resolve_data_dir(instance)?;
+    let scopes = scopes_with_defaults(extra_scopes);
     enrol_in_dir(
         client,
         &data_dir,
         label,
         group_id,
+        &[],
         bin,
         bin_path,
         cwd,
@@ -263,10 +314,11 @@ pub async fn enrol(
         auto_wake,
         allow_foreign_wake,
         foreign_wake_profile,
-        extra_scopes,
+        &scopes,
         bin_path.is_none(),
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -275,6 +327,7 @@ async fn enrol_in_dir(
     data_dir: &Path,
     label: &str,
     group_id: Option<&str>,
+    extra_groups: &[String],
     bin: Option<&str>,
     bin_path: Option<&str>,
     cwd: Option<&str>,
@@ -282,14 +335,15 @@ async fn enrol_in_dir(
     auto_wake: bool,
     allow_foreign_wake: bool,
     foreign_wake_profile: ForeignWakeProfile,
-    extra_scopes: &[String],
+    scopes: &[String],
     allow_drop_bin_path: bool,
-) -> Result<()> {
+) -> Result<HarnessLocalState> {
     let state = enrol_rider(
         client,
         data_dir,
         label,
         group_id,
+        extra_groups,
         bin,
         bin_path,
         cwd,
@@ -297,7 +351,7 @@ async fn enrol_in_dir(
         auto_wake,
         allow_foreign_wake,
         foreign_wake_profile,
-        extra_scopes,
+        scopes,
         allow_drop_bin_path,
         &mut |warning| eprintln!("{warning}"),
     )
@@ -313,7 +367,7 @@ async fn enrol_in_dir(
             );
         }
     }
-    Ok(())
+    Ok(state)
 }
 
 /// Enrol `label` and return its saved state. Prints nothing: each warning
@@ -324,6 +378,7 @@ pub(crate) async fn enrol_rider(
     data_dir: &Path,
     label: &str,
     group_id: Option<&str>,
+    extra_groups: &[String],
     bin: Option<&str>,
     bin_path: Option<&str>,
     cwd: Option<&str>,
@@ -331,7 +386,7 @@ pub(crate) async fn enrol_rider(
     auto_wake: bool,
     allow_foreign_wake: bool,
     foreign_wake_profile: ForeignWakeProfile,
-    extra_scopes: &[String],
+    scopes: &[String],
     allow_drop_bin_path: bool,
     warn: &mut (dyn FnMut(String) + Send),
 ) -> Result<HarnessLocalState> {
@@ -353,6 +408,7 @@ pub(crate) async fn enrol_rider(
         .context("GET /agent did not return agent_id")?
         .to_string();
     let gid = resolve_or_create_harness_group(client, group_id).await?;
+    let groups = merge_group_list(&gid, &[], extra_groups)?;
 
     let kp = load_or_generate_keypair(data_dir, label)?;
     let sub_agent_id = hex::encode(kp.agent_id().as_bytes());
@@ -370,32 +426,34 @@ pub(crate) async fn enrol_rider(
         .await
         .map_err(|e| enrol_step_error(e, "POST /owner/agents/issue", label))?;
 
-    // Admit the sub-agent to the harness group (idempotent if already present);
+    // Admit the sub-agent to every granted group (idempotent if already present);
     // supply a real TreeKEM KeyPackage so MlsEncrypted (`private_secure`) groups
     // admit the sub-agent cleanly too.
-    let tk_seed =
-        *blake3::hash(format!("x0x.harness.tk|{sub_agent_id}|{gid}").as_bytes()).as_bytes();
-    let tk_kp_b64 = x0x_identity::mls_member::prepare_member(kp.agent_id(), &tk_seed)
-        .ok()
-        .map(|pm| BASE64.encode(pm.key_package_bytes()));
-    let mut member_body = serde_json::json!({
-        "agent_id": sub_agent_id,
-        "display_name": label,
-    });
-    if let Some(kp_b64) = tk_kp_b64 {
-        member_body["treekem_key_package_b64"] = serde_json::Value::String(kp_b64);
+    for group in &groups {
+        let tk_seed =
+            *blake3::hash(format!("x0x.harness.tk|{sub_agent_id}|{group}").as_bytes()).as_bytes();
+        let tk_kp_b64 = x0x_identity::mls_member::prepare_member(kp.agent_id(), &tk_seed)
+            .ok()
+            .map(|pm| BASE64.encode(pm.key_package_bytes()));
+        let mut member_body = serde_json::json!({
+            "agent_id": sub_agent_id,
+            "display_name": label,
+        });
+        if let Some(kp_b64) = tk_kp_b64 {
+            member_body["treekem_key_package_b64"] = serde_json::Value::String(kp_b64);
+        }
+        let _ = client
+            .post(&format!("/groups/{group}/members"), &member_body)
+            .await;
     }
-    let _ = client
-        .post(&format!("/groups/{gid}/members"), &member_body)
-        .await;
 
-    let mut scopes: Vec<String> = DEFAULT_SCOPES.iter().map(|s| (*s).to_string()).collect();
-    for s in extra_scopes {
-        if !scopes.contains(s) {
-            scopes.push(s.clone());
+    let mut dedup_scopes: Vec<String> = Vec::new();
+    for s in scopes {
+        if !dedup_scopes.contains(s) {
+            dedup_scopes.push(s.clone());
         }
     }
-    let groups = vec![gid.clone()];
+    let scopes = dedup_scopes;
     let ttl_secs = ttl_days.clamp(1, 90) * 86_400;
     let now = unix_now_secs();
     let (payload_b64, signature) = sign_rider_delegation_v2(
@@ -609,11 +667,13 @@ mod enrol_owner_tests {
 
     async fn run_enrol(mock: &MockDaemon, data_dir: &Path) -> anyhow::Error {
         let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Text).unwrap();
+        let default_scopes = scopes_with_defaults(&[]);
         enrol_in_dir(
             &client,
             data_dir,
             "claude",
             None,
+            &[],
             None,
             None,
             None,
@@ -621,7 +681,7 @@ mod enrol_owner_tests {
             false,
             false,
             ForeignWakeProfile::Off,
-            &[],
+            &default_scopes,
             true,
         )
         .await
@@ -768,21 +828,237 @@ mod enrol_owner_tests {
                 .unwrap();
         assert!(warn_on.is_none());
     }
+
+    struct RecordingMockDaemon {
+        url: String,
+        requests: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+        _shutdown: tokio::sync::oneshot::Sender<()>,
+    }
+
+    async fn recording_server(routes: Vec<(&'static str, u16, String)>) -> RecordingMockDaemon {
+        let routes: Arc<HashMap<&'static str, (u16, String)>> = Arc::new(
+            routes
+                .into_iter()
+                .map(|(key, status, body)| (key, (status, body)))
+                .collect(),
+        );
+        let requests: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap = Arc::clone(&requests);
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap = Arc::clone(&cap);
+            let routes = Arc::clone(&routes);
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                cap.lock().unwrap().push((key.clone(), parsed));
+                let (status, body) = routes.get(key.as_str()).cloned().unwrap_or((
+                    500,
+                    r#"{"ok":false,"error":"unexpected request"}"#.to_string(),
+                ));
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+        RecordingMockDaemon {
+            url: format!("http://{addr}"),
+            requests,
+            _shutdown: tx,
+        }
+    }
+
+    fn seed_enrolled_state(dir: &Path, label: &str, groups: Vec<String>, scopes: Vec<String>) {
+        let kp = load_or_generate_keypair(dir, label).unwrap();
+        let state = HarnessLocalState {
+            label: label.to_string(),
+            sub_agent_id: hex::encode(kp.agent_id().as_bytes()),
+            daemon_agent_id: DAEMON_AGENT_ID.to_string(),
+            group_id: groups[0].clone(),
+            token_id: 5,
+            family_id: 5,
+            refresh_seq: 0,
+            expires_at_unix: 4_102_444_800,
+            max_refresh_until: None,
+            groups,
+            scopes,
+            bin: label.to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(dir, &state).unwrap();
+        save_rider_token(dir, label, "old-token").unwrap();
+    }
+
+    #[tokio::test]
+    async fn renew_add_and_remove_scope_drops_default_scope_and_keeps_multiple_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_enrolled_state(
+            dir.path(),
+            "claude",
+            vec!["g1".to_string(), "g2".to_string()],
+            vec![
+                "inbox:read".to_string(),
+                "dm:read".to_string(),
+                "dm:send".to_string(),
+            ],
+        );
+
+        let mut routes = healthy_routes();
+        routes.push((
+            "GET /owner/harnesses",
+            200,
+            r#"{"ok":true,"harnesses":[]}"#.into(),
+        ));
+        routes.push(("POST /groups/g2/members", 200, r#"{"ok":true}"#.into()));
+        routes.push(("DELETE /owner/riders/5", 200, r#"{"ok":true}"#.into()));
+        let mock = recording_server(routes).await;
+        let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Json).unwrap();
+
+        let new_state = renew_in_dir(
+            &client,
+            dir.path(),
+            "claude",
+            30,
+            &["contacts:read".to_string()],
+            &["dm:send".to_string()],
+        )
+        .await
+        .unwrap();
+
+        let expected_scopes = vec![
+            "inbox:read".to_string(),
+            "dm:read".to_string(),
+            "contacts:read".to_string(),
+        ];
+        assert_eq!(new_state.scopes, expected_scopes);
+        assert_eq!(new_state.groups, vec!["g1".to_string(), "g2".to_string()]);
+
+        let saved = load_local_state(dir.path(), "claude").unwrap();
+        assert_eq!(saved.scopes, expected_scopes);
+        assert_eq!(saved.groups, vec!["g1".to_string(), "g2".to_string()]);
+        assert_eq!(saved.token_id, 7);
+
+        let reqs = mock.requests.lock().unwrap();
+        let issue_body = reqs
+            .iter()
+            .find(|(k, _)| k == "POST /owner/riders")
+            .map(|(_, b)| b.clone())
+            .expect("POST /owner/riders recorded");
+        assert_eq!(
+            issue_body["scopes"],
+            serde_json::json!(["inbox:read", "dm:read", "contacts:read"])
+        );
+        assert_eq!(issue_body["groups"], serde_json::json!(["g1", "g2"]));
+        assert!(
+            reqs.iter().any(|(k, _)| k == "DELETE /owner/riders/5"),
+            "previous token family must be revoked"
+        );
+    }
+
+    #[tokio::test]
+    async fn renew_rejects_unknown_scope_before_calling_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_enrolled_state(
+            dir.path(),
+            "claude",
+            vec!["g1".to_string()],
+            vec!["inbox:read".to_string()],
+        );
+        let mock = recording_server(vec![]).await;
+        let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Json).unwrap();
+
+        let err = renew_in_dir(
+            &client,
+            dir.path(),
+            "claude",
+            30,
+            &["bogus:scope".to_string()],
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown rider scope"), "{err}");
+        assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn grant_group_joins_via_invite_persists_group_and_renews_token() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_enrolled_state(
+            dir.path(),
+            "claude",
+            vec!["g1".to_string()],
+            vec!["inbox:read".to_string(), "dm:send".to_string()],
+        );
+
+        let mut routes = healthy_routes();
+        routes.push((
+            "GET /owner/harnesses",
+            200,
+            r#"{"ok":true,"harnesses":[]}"#.into(),
+        ));
+        routes.push((
+            "POST /groups/join",
+            200,
+            r#"{"ok":true,"group_id":"g2","join_state":"active"}"#.into(),
+        ));
+        routes.push(("POST /groups/g2/members", 200, r#"{"ok":true}"#.into()));
+        routes.push(("DELETE /owner/riders/5", 200, r#"{"ok":true}"#.into()));
+        let mock = recording_server(routes).await;
+        let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Json).unwrap();
+
+        let new_state = grant_group_in_dir(&client, dir.path(), "claude", "x0x://invite/g2", 30)
+            .await
+            .unwrap();
+
+        assert_eq!(new_state.groups, vec!["g1".to_string(), "g2".to_string()]);
+        let saved = load_local_state(dir.path(), "claude").unwrap();
+        assert_eq!(saved.groups, vec!["g1".to_string(), "g2".to_string()]);
+        assert_eq!(
+            saved.scopes,
+            vec!["inbox:read".to_string(), "dm:send".to_string()]
+        );
+
+        let reqs = mock.requests.lock().unwrap();
+        let join_body = reqs
+            .iter()
+            .find(|(k, _)| k == "POST /groups/join")
+            .map(|(_, b)| b.clone())
+            .expect("POST /groups/join recorded");
+        assert_eq!(join_body["invite"], serde_json::json!("x0x://invite/g2"));
+        let issue_body = reqs
+            .iter()
+            .find(|(k, _)| k == "POST /owner/riders")
+            .map(|(_, b)| b.clone())
+            .expect("POST /owner/riders recorded");
+        assert_eq!(issue_body["groups"], serde_json::json!(["g1", "g2"]));
+        assert!(reqs.iter().any(|(k, _)| k == "DELETE /owner/riders/5"));
+    }
 }
 
-/// `x0x harness renew <label>` — owner-signed renewal when revoked or envelope exhausted.
-/// Preserves existing supervisor `auto_wake`/`allow_foreign_wake` settings and
-/// revokes the superseded token family after issuing the new token.
-pub async fn renew(
+async fn load_supervisor_settings(
     client: &DaemonClient,
-    instance: Option<&str>,
     label: &str,
-    ttl_days: u64,
-) -> Result<()> {
-    validate_label(label)?;
-    let data_dir = resolve_data_dir(instance)?;
-    let prev = load_local_state(&data_dir, label)?;
-    let (auto_wake, allow_foreign_wake, foreign_wake_profile, existing_bin_path) = client
+) -> (bool, bool, ForeignWakeProfile, Option<String>) {
+    client
         .get("/owner/harnesses")
         .await
         .ok()
@@ -806,15 +1082,120 @@ pub async fn renew(
                     })
             })
         })
-        .unwrap_or((false, false, ForeignWakeProfile::Off, None));
+        .unwrap_or((false, false, ForeignWakeProfile::Off, None))
+}
+
+async fn renew_in_dir(
+    client: &DaemonClient,
+    data_dir: &Path,
+    label: &str,
+    ttl_days: u64,
+    add_scopes: &[String],
+    remove_scopes: &[String],
+) -> Result<HarnessLocalState> {
+    validate_label(label)?;
+    let prev = load_local_state(data_dir, label)?;
+    let final_scopes = apply_scope_edits(&prev.scopes, add_scopes, remove_scopes)?;
+    let final_groups = merge_group_list(&prev.group_id, &prev.groups, &[])?;
+    let extra_groups: Vec<String> = final_groups
+        .iter()
+        .filter(|g| g.as_str() != prev.group_id.as_str())
+        .cloned()
+        .collect();
+    let (auto_wake, allow_foreign_wake, foreign_wake_profile, existing_bin_path) =
+        load_supervisor_settings(client, label).await;
     let carry_bin_path = existing_bin_path
         .or(prev.bin_path)
         .filter(|p| is_executable_file(Path::new(p)));
-    enrol_in_dir(
+    let new_state = enrol_in_dir(
+        client,
+        data_dir,
+        label,
+        Some(&prev.group_id),
+        &extra_groups,
+        Some(&prev.bin),
+        carry_bin_path.as_deref(),
+        prev.cwd.as_deref(),
+        ttl_days,
+        auto_wake,
+        allow_foreign_wake,
+        foreign_wake_profile,
+        &final_scopes,
+        true,
+    )
+    .await?;
+    if prev.token_id > 0 && prev.token_id != new_state.token_id {
+        let _ = client
+            .delete(&format!("/owner/riders/{}", prev.token_id))
+            .await;
+    }
+    Ok(new_state)
+}
+
+/// `x0x harness renew <label> [--add-scope <scope>] [--remove-scope <scope>]` —
+/// owner-signed renewal when revoked, envelope exhausted, or changing scopes.
+/// Preserves existing supervisor `auto_wake`/`allow_foreign_wake` settings,
+/// keeps all previously granted groups, and revokes the superseded token family.
+pub async fn renew(
+    client: &DaemonClient,
+    instance: Option<&str>,
+    label: &str,
+    ttl_days: u64,
+    add_scopes: &[String],
+    remove_scopes: &[String],
+) -> Result<()> {
+    let data_dir = resolve_data_dir(instance)?;
+    renew_in_dir(
         client,
         &data_dir,
         label,
+        ttl_days,
+        add_scopes,
+        remove_scopes,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn grant_group_in_dir(
+    client: &DaemonClient,
+    data_dir: &Path,
+    label: &str,
+    invite_link: &str,
+    ttl_days: u64,
+) -> Result<HarnessLocalState> {
+    validate_label(label)?;
+    let invite = invite_link.trim();
+    if invite.is_empty() {
+        bail!("--invite must not be empty");
+    }
+    let prev = load_local_state(data_dir, label)?;
+    let joined = client
+        .post("/groups/join", &serde_json::json!({ "invite": invite }))
+        .await
+        .context("POST /groups/join failed")?;
+    let joined_group_id = joined["group_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("POST /groups/join did not return group_id")?
+        .to_string();
+    let final_groups = merge_group_list(&prev.group_id, &prev.groups, &[joined_group_id])?;
+    let extra_groups: Vec<String> = final_groups
+        .iter()
+        .filter(|g| g.as_str() != prev.group_id.as_str())
+        .cloned()
+        .collect();
+    let (auto_wake, allow_foreign_wake, foreign_wake_profile, existing_bin_path) =
+        load_supervisor_settings(client, label).await;
+    let carry_bin_path = existing_bin_path
+        .or(prev.bin_path)
+        .filter(|p| is_executable_file(Path::new(p)));
+    let new_state = enrol_in_dir(
+        client,
+        data_dir,
+        label,
         Some(&prev.group_id),
+        &extra_groups,
         Some(&prev.bin),
         carry_bin_path.as_deref(),
         prev.cwd.as_deref(),
@@ -826,11 +1207,26 @@ pub async fn renew(
         true,
     )
     .await?;
-    if prev.token_id > 0 {
+    if prev.token_id > 0 && prev.token_id != new_state.token_id {
         let _ = client
             .delete(&format!("/owner/riders/{}", prev.token_id))
             .await;
     }
+    Ok(new_state)
+}
+
+/// `x0x harness grant-group <label> --invite <link>` — join a named group on
+/// the daemon, persist the group id in harness `state.json`, and renew the
+/// rider token with the group added.
+pub async fn grant_group(
+    client: &DaemonClient,
+    instance: Option<&str>,
+    label: &str,
+    invite_link: &str,
+    ttl_days: u64,
+) -> Result<()> {
+    let data_dir = resolve_data_dir(instance)?;
+    grant_group_in_dir(client, &data_dir, label, invite_link, ttl_days).await?;
     Ok(())
 }
 
@@ -937,6 +1333,32 @@ pub async fn status(
     let resp = rc
         .post_json("/rider/status", &serde_json::json!({ "state": state }))
         .await?;
+    crate::cli::print_value(format, &resp);
+    Ok(())
+}
+
+/// `x0x harness node --as <label>` (`GET /rider/node`)
+pub async fn node(
+    instance: Option<&str>,
+    api_override: Option<&str>,
+    label: &str,
+    format: OutputFormat,
+) -> Result<()> {
+    let mut rc = RiderClient::open(instance, api_override, label)?;
+    let resp = rc.get_json("/rider/node").await?;
+    crate::cli::print_value(format, &resp);
+    Ok(())
+}
+
+/// `x0x harness groups --as <label>` (`GET /rider/groups`)
+pub async fn groups(
+    instance: Option<&str>,
+    api_override: Option<&str>,
+    label: &str,
+    format: OutputFormat,
+) -> Result<()> {
+    let mut rc = RiderClient::open(instance, api_override, label)?;
+    let resp = rc.get_json("/rider/groups").await?;
     crate::cli::print_value(format, &resp);
     Ok(())
 }

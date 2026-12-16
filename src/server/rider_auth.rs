@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 /// Upper bound on granted named-group ids per rider token.
-pub(super) const RIDER_MAX_GROUPS: usize = 32;
+pub(crate) const RIDER_MAX_GROUPS: usize = 32;
 /// Default rider-token lifetime: 30 days (A04 amendment, 8 Dec 2026).
 pub(super) const RIDER_DEFAULT_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 /// Maximum rider-token lifetime: 90 days.
@@ -75,6 +75,10 @@ pub(super) const FILES_READ_SCOPE: &str = "files:read";
 pub(super) const FILES_WRITE_SCOPE: &str = "files:write";
 /// Use of the loopback `/v1` inference gateway (E3a, D12).
 pub(super) const INFER_USE_SCOPE: &str = "infer:use";
+/// Scoped rider contact list read.
+pub(crate) const SCOPE_CONTACTS_READ: &str = "contacts:read";
+/// Scoped rider contact block (lower-only, never raises trust).
+pub(crate) const SCOPE_CONTACTS_BLOCK: &str = "contacts:block";
 
 /// The one rider-reachable group store name (ADR 0075 decision 4).
 pub(in crate::server) const SCRATCH_STORE_NAME: &str = "scratch";
@@ -181,6 +185,8 @@ pub(super) fn rider_route_allowed(
         (method.as_str(), path),
         ("GET", "/rider/inbox")
             | ("GET", "/rider/directory")
+            | ("GET", "/rider/node")
+            | ("GET", "/rider/groups")
             | ("POST", "/rider/inbox/ack")
             | ("GET", "/rider/events")
             | ("POST", "/rider/status")
@@ -259,26 +265,30 @@ fn is_task_write_path(method: &axum::http::Method, path: &str) -> bool {
     }
 }
 
+/// Complete allowlist of rider-token scopes the owner may mint.
+pub(crate) const RIDER_SCOPES: &[&str] = &[
+    GUI_SHOW_SCOPE,
+    SCRATCH_READ_SCOPE,
+    SCRATCH_READ_WRITE_SCOPE,
+    INBOX_READ_SCOPE,
+    DM_READ_SCOPE,
+    DM_SEND_SCOPE,
+    TASKS_READ_SCOPE,
+    TASKS_WRITE_SCOPE,
+    FILES_READ_SCOPE,
+    FILES_WRITE_SCOPE,
+    INFER_USE_SCOPE,
+    SCOPE_CONTACTS_READ,
+    SCOPE_CONTACTS_BLOCK,
+];
+
 /// Accept only the defined scopes. An empty list is the default minimal token.
 /// Duplicates collapse to a single entry.
 /// `Err` is the rejected scope text, with no added words.
 pub(super) fn parse_rider_scopes(scopes: &[String]) -> Result<Vec<String>, String> {
-    const KNOWN: [&str; 11] = [
-        GUI_SHOW_SCOPE,
-        SCRATCH_READ_SCOPE,
-        SCRATCH_READ_WRITE_SCOPE,
-        INBOX_READ_SCOPE,
-        DM_READ_SCOPE,
-        DM_SEND_SCOPE,
-        TASKS_READ_SCOPE,
-        TASKS_WRITE_SCOPE,
-        FILES_READ_SCOPE,
-        FILES_WRITE_SCOPE,
-        INFER_USE_SCOPE,
-    ];
     let mut parsed = Vec::new();
     for scope in scopes {
-        let Some(known) = KNOWN.iter().find(|known| *known == scope) else {
+        let Some(known) = RIDER_SCOPES.iter().find(|known| *known == scope) else {
             return Err(scope.clone());
         };
         if !parsed.iter().any(|have| have == known) {
@@ -2103,5 +2113,112 @@ mod tests {
         );
         assert!(store.validate(&tok2, 2_201).is_none());
         assert!(store.lookup_for_refresh(&tok2, 2_201).is_none());
+    }
+
+    #[test]
+    fn parse_rider_scopes_accepts_contacts_scopes_and_rejects_unknown() {
+        let all_scopes: Vec<String> = RIDER_SCOPES.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(parse_rider_scopes(&all_scopes).unwrap(), all_scopes);
+
+        let parsed = parse_rider_scopes(&[
+            SCOPE_CONTACTS_READ.to_string(),
+            SCOPE_CONTACTS_READ.to_string(),
+            SCOPE_CONTACTS_BLOCK.to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                SCOPE_CONTACTS_READ.to_string(),
+                SCOPE_CONTACTS_BLOCK.to_string(),
+            ]
+        );
+
+        for unknown in [
+            "contacts:write",
+            "contacts:unblock",
+            "trust:write",
+            "groups:join",
+            "contacts",
+            "not-a-scope",
+        ] {
+            assert_eq!(
+                parse_rider_scopes(&[unknown.to_string()]),
+                Err(unknown.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn default_harness_scopes_exclude_contacts_and_files() {
+        // Mirrors `DEFAULT_SCOPES` in `src/cli/commands/harness.rs` (private there).
+        const HARNESS_DEFAULT_SCOPES: &[&str] = &[
+            "inbox:read",
+            "dm:read",
+            "dm:send",
+            "scratch:read_write",
+            "tasks:read",
+            "tasks:write",
+        ];
+
+        let default_vec: Vec<String> = HARNESS_DEFAULT_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(parse_rider_scopes(&default_vec).unwrap(), default_vec);
+
+        for scope in HARNESS_DEFAULT_SCOPES {
+            assert!(
+                !scope.starts_with("contacts:") && !scope.starts_with("files:"),
+                "default harness scopes must not include {scope}"
+            );
+            assert_ne!(*scope, SCOPE_CONTACTS_READ);
+            assert_ne!(*scope, SCOPE_CONTACTS_BLOCK);
+            assert_ne!(*scope, FILES_READ_SCOPE);
+            assert_ne!(*scope, FILES_WRITE_SCOPE);
+        }
+
+        for opt_in in [
+            SCOPE_CONTACTS_READ,
+            SCOPE_CONTACTS_BLOCK,
+            FILES_READ_SCOPE,
+            FILES_WRITE_SCOPE,
+        ] {
+            assert!(
+                RIDER_SCOPES.contains(&opt_in),
+                "RIDER_SCOPES must allow owner minting of {opt_in}"
+            );
+        }
+    }
+
+    #[test]
+    fn rider_routes_allow_node_and_groups_only_with_inbox_read() {
+        let inbox = vec![INBOX_READ_SCOPE.to_string()];
+        for path in ["/rider/node", "/rider/groups"] {
+            assert!(rider_route_allowed(&Method::GET, path, &inbox), "{path}");
+            assert!(
+                !rider_route_allowed(&Method::GET, path, &[]),
+                "{path} must deny empty scopes"
+            );
+            for other in [
+                DM_READ_SCOPE,
+                DM_SEND_SCOPE,
+                SCOPE_CONTACTS_READ,
+                SCOPE_CONTACTS_BLOCK,
+                FILES_READ_SCOPE,
+                GUI_SHOW_SCOPE,
+            ] {
+                assert!(
+                    !rider_route_allowed(&Method::GET, path, &[other.to_string()]),
+                    "{path} must deny {other}"
+                );
+            }
+            for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+                assert!(
+                    !rider_route_allowed(&method, path, &inbox),
+                    "{method} {path} must be denied"
+                );
+            }
+        }
     }
 }
