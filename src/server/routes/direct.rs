@@ -4742,8 +4742,7 @@ mod tests {
                 .copied()
         };
 
-        // 1. Existing row in AckUnknown transitions to Pending on opt-in queue,
-        //    then Delivered when the outbox settles.
+        // 1. Existing row in AckUnknown transitions to Pending on opt-in queue.
         let rid_timeout = x0x::dm::DmLogicalId::parse("hist-timeout")
             .expect("valid")
             .request_id(me, peer);
