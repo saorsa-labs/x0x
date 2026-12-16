@@ -73,7 +73,7 @@ fn upsert_peer(data_dir: &Path, entry: HarnessPeerEntry) -> Result<()> {
     write_secret_file(&path, &bytes)
 }
 
-pub(crate) fn default_bin_for_label(label: &str) -> String {
+pub fn default_bin_for_label(label: &str) -> String {
     match label {
         "antigravity" | "agy" => "agy".to_string(),
         other => other.to_string(),

@@ -31,6 +31,17 @@ impl ForeignWakeProfile {
     }
 }
 
+/// Default `(allow_foreign_wake, foreign_wake_profile)` for a harness executable.
+/// Under David's 16 Dec 2026 ruling (A12), only `claude` defaults to foreign wake ON
+/// (`text_only`); every other CLI remains off / fail-closed (#2382).
+pub fn default_foreign_wake_for_bin(bin: &str) -> (bool, ForeignWakeProfile) {
+    if bin == "claude" {
+        (true, ForeignWakeProfile::TextOnly)
+    } else {
+        (false, ForeignWakeProfile::Off)
+    }
+}
+
 /// Returns whether `bin` is in [`ALLOWED_HARNESS_BINS`].
 pub fn validate_harness_bin(bin: &str) -> bool {
     ALLOWED_HARNESS_BINS.contains(&bin)
@@ -224,5 +235,26 @@ mod tests {
             Some(ForeignWakeProfile::TextOnly)
         );
         assert_eq!(ForeignWakeProfile::parse_cli("invalid"), None);
+    }
+
+    #[test]
+    fn default_foreign_wake_for_bin_enables_claude_only() {
+        assert_eq!(
+            default_foreign_wake_for_bin("claude"),
+            (true, ForeignWakeProfile::TextOnly)
+        );
+        for bin in ALLOWED_HARNESS_BINS {
+            if bin != "claude" {
+                assert_eq!(
+                    default_foreign_wake_for_bin(bin),
+                    (false, ForeignWakeProfile::Off),
+                    "{bin} must default to foreign wake off"
+                );
+            }
+        }
+        assert_eq!(
+            default_foreign_wake_for_bin("unknown"),
+            (false, ForeignWakeProfile::Off)
+        );
     }
 }

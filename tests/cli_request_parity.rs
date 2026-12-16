@@ -1226,6 +1226,16 @@ const API_ONLY_FIELDS: &[(&str, &str, &str)] = &[
     ("POST", "/owner/harnesses", "wake_delay_secs"),
     ("POST", "/owner/harnesses", "max_wakes_per_hour"),
     ("POST", "/owner/harnesses", "max_wakes_per_day"),
+    (
+        "POST",
+        "/owner/harnesses",
+        "max_foreign_wakes_per_sender_hour",
+    ),
+    (
+        "POST",
+        "/owner/harnesses",
+        "max_foreign_wakes_per_sender_day",
+    ),
     ("GET", "/rider/inbox", "after_id"),
     ("GET", "/rider/inbox", "scope"),
     ("GET", "/rider/inbox", "include_acked"),

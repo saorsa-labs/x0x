@@ -916,6 +916,18 @@
             "in": "body",
             "name": "max_wakes_per_day",
             "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "body",
+            "name": "max_foreign_wakes_per_sender_hour",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "body",
+            "name": "max_foreign_wakes_per_sender_day",
+            "required": false
           }
         ],
         "kind": "fields"

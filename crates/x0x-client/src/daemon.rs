@@ -1815,4 +1815,133 @@ mod tests {
             );
         });
     }
+
+    #[tokio::test]
+    async fn owner_harnesses_sdk_contract_and_network_failures() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for idx in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = match idx {
+                    0 => {
+                        assert!(req.starts_with("POST /owner/harnesses "), "{req}");
+                        assert!(
+                            req.contains("authorization: Bearer sdk-test-token")
+                                || req.contains("Authorization: Bearer sdk-test-token"),
+                            "{req}"
+                        );
+                        assert!(req.contains("max_foreign_wakes_per_sender_hour"), "{req}");
+                        assert!(req.contains("max_foreign_wakes_per_sender_day"), "{req}");
+                        (
+                            "200 OK",
+                            r#"{"ok":true,"harness":{"label":"claude","allow_foreign_wake":true,"foreign_wake_profile":"text_only","max_foreign_wakes_per_sender_hour":2,"max_foreign_wakes_per_sender_day":10}}"#,
+                        )
+                    }
+                    1 => {
+                        assert!(req.starts_with("GET /owner/harnesses "), "{req}");
+                        (
+                            "200 OK",
+                            r#"{"ok":true,"harnesses":[{"label":"claude","allow_foreign_wake":true,"foreign_wake_profile":"text_only","max_foreign_wakes_per_sender_hour":2,"max_foreign_wakes_per_sender_day":10}]}"#,
+                        )
+                    }
+                    2 => {
+                        assert!(req.starts_with("POST /owner/harnesses "), "{req}");
+                        (
+                            "403 Forbidden",
+                            r#"{"ok":false,"error":"owner-admin endpoints require the durable API token"}"#,
+                        )
+                    }
+                    _ => {
+                        // Drop immediately without HTTP response to simulate network reset/drop.
+                        drop(sock);
+                        continue;
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DaemonClient::new_in(
+            None,
+            Some(&format!("http://{addr}")),
+            Some("sdk-test-token"),
+            dir.path(),
+            OutputFormat::Json,
+        )
+        .unwrap();
+
+        let post_resp = client
+            .post(
+                "/owner/harnesses",
+                &serde_json::json!({
+                    "label": "claude",
+                    "sub_agent_id": "aa".repeat(32),
+                    "group_id": "g1",
+                    "bin": "claude",
+                    "max_foreign_wakes_per_sender_hour": 2,
+                    "max_foreign_wakes_per_sender_day": 10,
+                }),
+            )
+            .await
+            .expect("POST /owner/harnesses succeeds");
+        assert_eq!(post_resp["ok"], true);
+        assert_eq!(post_resp["harness"]["allow_foreign_wake"], true);
+        assert_eq!(post_resp["harness"]["foreign_wake_profile"], "text_only");
+        assert_eq!(post_resp["harness"]["max_foreign_wakes_per_sender_hour"], 2);
+        assert_eq!(post_resp["harness"]["max_foreign_wakes_per_sender_day"], 10);
+
+        let list_resp = client
+            .get("/owner/harnesses")
+            .await
+            .expect("GET /owner/harnesses succeeds");
+        assert_eq!(list_resp["harnesses"][0]["label"], "claude");
+        assert_eq!(
+            list_resp["harnesses"][0]["max_foreign_wakes_per_sender_day"],
+            10
+        );
+
+        let err_403 = client
+            .post("/owner/harnesses", &serde_json::json!({"label": "claude"}))
+            .await
+            .expect_err("403 must surface error");
+        assert!(err_403.to_string().contains("403"), "{err_403}");
+
+        let err_drop = client
+            .get("/owner/harnesses")
+            .await
+            .expect_err("dropped connection must fail cleanly");
+        assert!(!err_drop.to_string().is_empty());
+
+        server.await.unwrap();
+
+        // Closed loopback port fails cleanly.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let closed_client = DaemonClient::new_in(
+            None,
+            Some(&format!("http://{closed_addr}")),
+            Some("sdk-test-token"),
+            dir.path(),
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let err_closed = closed_client
+            .get("/owner/harnesses")
+            .await
+            .expect_err("unreachable loopback port must fail cleanly");
+        assert!(!err_closed.to_string().is_empty());
+    }
 }

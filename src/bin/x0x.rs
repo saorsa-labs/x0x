@@ -794,12 +794,15 @@ enum HarnessSub {
         /// Disable headless auto-wake for this harness.
         #[arg(long)]
         no_auto_wake: bool,
-        /// Allow cross-user messages to trigger headless auto-wake (OFF by default).
+        /// Allow cross-user messages to trigger headless auto-wake (defaults ON for `claude`, OFF otherwise).
         #[arg(long)]
         allow_foreign_wake: bool,
-        /// Per-harness foreign wake profile (`off` or `text-only`; default: `off`).
-        #[arg(long, value_name = "PROFILE", default_value = "off")]
-        foreign_wake_profile: String,
+        /// Explicitly disable cross-user headless auto-wake (overrides the `claude` default).
+        #[arg(long, conflicts_with = "allow_foreign_wake")]
+        no_foreign_wake: bool,
+        /// Per-harness foreign wake profile (`off` or `text-only`; defaults to `text-only` for `claude`, `off` otherwise).
+        #[arg(long, value_name = "PROFILE")]
+        foreign_wake_profile: Option<String>,
         /// Extra rider scopes to include in the delegation.
         #[arg(long = "scope")]
         scopes: Vec<String>,
@@ -2972,6 +2975,30 @@ fn reset_sigpipe_to_default() {
     }
 }
 
+fn resolve_enrol_foreign_wake(
+    bin: &str,
+    allow_foreign_wake: bool,
+    no_foreign_wake: bool,
+    foreign_wake_profile: Option<&str>,
+) -> anyhow::Result<(bool, x0x_api::harness::ForeignWakeProfile)> {
+    let (default_allow, default_profile) = x0x_api::harness::default_foreign_wake_for_bin(bin);
+    let effective_allow = if allow_foreign_wake {
+        true
+    } else if no_foreign_wake {
+        false
+    } else {
+        default_allow
+    };
+    let effective_profile = match foreign_wake_profile {
+        Some(raw) => x0x_api::harness::ForeignWakeProfile::parse_cli(raw).ok_or_else(|| {
+            anyhow::anyhow!("invalid --foreign-wake-profile {raw:?}: expected 'off' or 'text-only'")
+        })?,
+        None if no_foreign_wake => x0x_api::harness::ForeignWakeProfile::Off,
+        None => default_profile,
+    };
+    Ok((effective_allow, effective_profile))
+}
+
 fn main() -> ExitCode {
     if let Some(result) = x0x_release::verification_probe::run_if_requested(x0x::VERSION) {
         return match result {
@@ -4700,15 +4727,20 @@ async fn run(
                 ttl_days,
                 no_auto_wake,
                 allow_foreign_wake,
+                no_foreign_wake,
                 foreign_wake_profile,
                 scopes,
             } => {
-                let profile = x0x_api::harness::ForeignWakeProfile::parse_cli(&foreign_wake_profile)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "invalid --foreign-wake-profile {foreign_wake_profile:?}: expected 'off' or 'text-only'"
-                        )
-                    })?;
+                let effective_bin = bin
+                    .as_deref()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| commands::harness::default_bin_for_label(&label));
+                let (effective_allow_foreign_wake, profile) = resolve_enrol_foreign_wake(
+                    &effective_bin,
+                    allow_foreign_wake,
+                    no_foreign_wake,
+                    foreign_wake_profile.as_deref(),
+                )?;
                 commands::harness::enrol(
                     &client,
                     name,
@@ -4719,7 +4751,7 @@ async fn run(
                     cwd.as_deref(),
                     ttl_days,
                     !no_auto_wake,
-                    allow_foreign_wake,
+                    effective_allow_foreign_wake,
                     profile,
                     &scopes,
                 )
@@ -5609,6 +5641,46 @@ mod tests {
             Commands::Presence { sub: None } => Ok(()),
             _ => anyhow::bail!("expected bare presence to parse without nested subcommand"),
         }
+    }
+
+    #[test]
+    fn resolve_enrol_foreign_wake_defaults_claude_on_and_non_claude_off() -> anyhow::Result<()> {
+        use x0x_api::harness::ForeignWakeProfile;
+
+        assert_eq!(
+            resolve_enrol_foreign_wake("claude", false, false, None)?,
+            (true, ForeignWakeProfile::TextOnly)
+        );
+        assert_eq!(
+            resolve_enrol_foreign_wake("claude", false, true, None)?,
+            (false, ForeignWakeProfile::Off)
+        );
+        assert_eq!(
+            resolve_enrol_foreign_wake("claude", false, false, Some("off"))?,
+            (true, ForeignWakeProfile::Off)
+        );
+        for bin in ["gemini", "agy", "grok", "codex", "cursor"] {
+            assert_eq!(
+                resolve_enrol_foreign_wake(bin, false, false, None)?,
+                (false, ForeignWakeProfile::Off),
+                "{bin} must default to foreign wake off"
+            );
+        }
+        assert!(resolve_enrol_foreign_wake("claude", false, false, Some("invalid")).is_err());
+
+        assert!(Cli::try_parse_from([
+            "x0x",
+            "harness",
+            "enrol",
+            "claude",
+            "--allow-foreign-wake",
+            "--no-foreign-wake",
+        ])
+        .is_err());
+        assert!(
+            Cli::try_parse_from(["x0x", "harness", "enrol", "claude", "--no-foreign-wake"]).is_ok()
+        );
+        Ok(())
     }
 
     // #1354: `--bundle` is an optional-value flag with three parse states —

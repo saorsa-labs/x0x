@@ -42,6 +42,8 @@ pub(super) const WAKE_STATE_FILE: &str = "wake-state.json";
 const DEFAULT_WAKE_DELAY_SECS: u64 = 30;
 const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
 const DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
+const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR: usize = 2;
+const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY: usize = 10;
 const WAKE_TIMEOUT_SECS: u64 = 600;
 const AUTO_REPLY_SEND_TIMEOUT_SECS: u64 = 300;
 const IN_FLIGHT_RECORD_MAX_AGE_SECS: u64 = WAKE_TIMEOUT_SECS + AUTO_REPLY_SEND_TIMEOUT_SECS;
@@ -551,7 +553,15 @@ enum RateLimitKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateLimitScope {
+    Harness,
+    SenderAgent,
+    SenderUser,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RateLimitExceeded {
+    scope: RateLimitScope,
     kind: RateLimitKind,
     limit: usize,
     retry_after_secs: u64,
@@ -588,16 +598,21 @@ fn format_wait_duration(secs: u64) -> String {
 
 fn format_rate_limit_detail(exceeded: RateLimitExceeded) -> String {
     let wait = format_wait_duration(exceeded.retry_after_secs);
+    let scope_prefix = match exceeded.scope {
+        RateLimitScope::Harness => "",
+        RateLimitScope::SenderAgent => "per-sender agent ",
+        RateLimitScope::SenderUser => "per-sender user ",
+    };
     match exceeded.kind {
         RateLimitKind::Hourly => {
             format!(
-                "hourly limit ({}/hour) reached, retry in {wait}",
+                "{scope_prefix}hourly limit ({}/hour) reached, retry in {wait}",
                 exceeded.limit
             )
         }
         RateLimitKind::Daily => {
             format!(
-                "daily limit ({}/day) reached, retry in {wait}",
+                "{scope_prefix}daily limit ({}/day) reached, retry in {wait}",
                 exceeded.limit
             )
         }
@@ -854,7 +869,9 @@ pub(super) struct LocalHarnessEntry {
     pub cwd: Option<String>,
     #[serde(default = "default_true")]
     pub auto_wake: bool,
-    /// Cross-user auto-wake is OFF by default (A04 / A12, 8 Dec 2026).
+    /// Cross-user auto-wake is OFF by default in persisted entries for
+    /// backward-compatible upgrades; `POST /owner/harnesses` and CLI
+    /// enrolment apply `default_foreign_wake_for_bin` (`claude` ON, others OFF).
     #[serde(default)]
     pub allow_foreign_wake: bool,
     #[serde(default)]
@@ -865,6 +882,67 @@ pub(super) struct LocalHarnessEntry {
     pub max_wakes_per_hour: usize,
     #[serde(default = "default_max_day")]
     pub max_wakes_per_day: usize,
+    #[serde(default = "default_max_foreign_sender_hour")]
+    pub max_foreign_wakes_per_sender_hour: usize,
+    #[serde(default = "default_max_foreign_sender_day")]
+    pub max_foreign_wakes_per_sender_day: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(super) struct RegisterHarnessRequest {
+    pub label: String,
+    pub sub_agent_id: String,
+    pub group_id: String,
+    pub bin: String,
+    #[serde(default)]
+    pub bin_path: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_wake: bool,
+    #[serde(default)]
+    pub allow_foreign_wake: Option<bool>,
+    #[serde(default)]
+    pub foreign_wake_profile: Option<ForeignWakeProfile>,
+    #[serde(default = "default_wake_delay")]
+    pub wake_delay_secs: u64,
+    #[serde(default = "default_max_hour")]
+    pub max_wakes_per_hour: usize,
+    #[serde(default = "default_max_day")]
+    pub max_wakes_per_day: usize,
+    #[serde(default = "default_max_foreign_sender_hour")]
+    pub max_foreign_wakes_per_sender_hour: usize,
+    #[serde(default = "default_max_foreign_sender_day")]
+    pub max_foreign_wakes_per_sender_day: usize,
+}
+
+impl RegisterHarnessRequest {
+    fn into_entry(self) -> LocalHarnessEntry {
+        let (default_allow, default_profile) =
+            x0x_api::harness::default_foreign_wake_for_bin(&self.bin);
+        let allow_foreign_wake = self.allow_foreign_wake.unwrap_or(default_allow);
+        let foreign_wake_profile = match self.foreign_wake_profile {
+            Some(profile) => profile,
+            None if allow_foreign_wake => default_profile,
+            None => ForeignWakeProfile::Off,
+        };
+        LocalHarnessEntry {
+            label: self.label,
+            sub_agent_id: self.sub_agent_id,
+            group_id: self.group_id,
+            bin: self.bin,
+            bin_path: self.bin_path,
+            cwd: self.cwd,
+            auto_wake: self.auto_wake,
+            allow_foreign_wake,
+            foreign_wake_profile,
+            wake_delay_secs: self.wake_delay_secs,
+            max_wakes_per_hour: self.max_wakes_per_hour,
+            max_wakes_per_day: self.max_wakes_per_day,
+            max_foreign_wakes_per_sender_hour: self.max_foreign_wakes_per_sender_hour,
+            max_foreign_wakes_per_sender_day: self.max_foreign_wakes_per_sender_day,
+        }
+    }
 }
 
 impl LocalHarnessEntry {
@@ -897,6 +975,14 @@ fn default_max_day() -> usize {
     DEFAULT_MAX_WAKES_PER_DAY
 }
 
+fn default_max_foreign_sender_hour() -> usize {
+    DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR
+}
+
+fn default_max_foreign_sender_day() -> usize {
+    DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct HarnessRegistryFile {
     harnesses: BTreeMap<String, LocalHarnessEntry>,
@@ -923,6 +1009,10 @@ struct WakeStateFile {
     cursor: Option<i64>,
     #[serde(default)]
     wake_timestamps: BTreeMap<String, Vec<u64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    foreign_sender_agent_wake_timestamps: BTreeMap<String, BTreeMap<String, Vec<u64>>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    foreign_sender_user_wake_timestamps: BTreeMap<String, BTreeMap<String, Vec<u64>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     in_flight: Vec<InFlightWakeRecord>,
 }
@@ -965,14 +1055,57 @@ fn sanitize_in_flight_records(
     out
 }
 
-async fn load_wake_state(
-    path: &Path,
-    now_unix: u64,
-) -> (
-    Option<i64>,
-    HashMap<String, Vec<u64>>,
-    Vec<InFlightWakeRecord>,
-) {
+struct LoadedWakeState {
+    cursor: Option<i64>,
+    wake_timestamps: HashMap<String, Vec<u64>>,
+    foreign_sender_agent_wake_timestamps: HashMap<String, HashMap<String, Vec<u64>>>,
+    foreign_sender_user_wake_timestamps: HashMap<String, HashMap<String, Vec<u64>>>,
+    in_flight: Vec<InFlightWakeRecord>,
+}
+
+fn retain_nested_timestamps(
+    raw: BTreeMap<String, BTreeMap<String, Vec<u64>>>,
+    cutoff_day: u64,
+) -> HashMap<String, HashMap<String, Vec<u64>>> {
+    let mut out = HashMap::new();
+    for (label, senders) in raw {
+        let mut retained_senders = HashMap::new();
+        for (sender_id, mut ts_list) in senders {
+            ts_list.retain(|&ts| ts >= cutoff_day);
+            if !ts_list.is_empty() {
+                retained_senders.insert(sender_id.to_ascii_lowercase(), ts_list);
+            }
+        }
+        if !retained_senders.is_empty() {
+            out.insert(label, retained_senders);
+        }
+    }
+    out
+}
+
+fn prune_and_serialize_nested_timestamps(
+    map: &mut HashMap<String, HashMap<String, Vec<u64>>>,
+    cutoff_day: u64,
+) -> BTreeMap<String, BTreeMap<String, Vec<u64>>> {
+    map.retain(|_, senders| {
+        senders.retain(|_, ts_list| {
+            ts_list.retain(|&ts| ts >= cutoff_day);
+            !ts_list.is_empty()
+        });
+        !senders.is_empty()
+    });
+    map.iter()
+        .map(|(label, senders)| {
+            let sorted: BTreeMap<String, Vec<u64>> = senders
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            (label.clone(), sorted)
+        })
+        .collect()
+}
+
+async fn load_wake_state(path: &Path, now_unix: u64) -> LoadedWakeState {
     match tokio::fs::read(path).await {
         Ok(bytes) => match serde_json::from_slice::<WakeStateFile>(&bytes) {
             Ok(state) => {
@@ -984,9 +1117,21 @@ async fn load_wake_state(
                         wake_timestamps.insert(label, ts_list);
                     }
                 }
+                let foreign_sender_agent_wake_timestamps = retain_nested_timestamps(
+                    state.foreign_sender_agent_wake_timestamps,
+                    cutoff_day,
+                );
+                let foreign_sender_user_wake_timestamps =
+                    retain_nested_timestamps(state.foreign_sender_user_wake_timestamps, cutoff_day);
                 let cursor = state.cursor.filter(|&c| c >= 0);
                 let in_flight = sanitize_in_flight_records(state.in_flight, now_unix);
-                (cursor, wake_timestamps, in_flight)
+                LoadedWakeState {
+                    cursor,
+                    wake_timestamps,
+                    foreign_sender_agent_wake_timestamps,
+                    foreign_sender_user_wake_timestamps,
+                    in_flight,
+                }
             }
             Err(e) => {
                 tracing::warn!(
@@ -994,17 +1139,35 @@ async fn load_wake_state(
                     error = %e,
                     "failed to parse harness wake state; starting empty"
                 );
-                (None, HashMap::new(), Vec::new())
+                LoadedWakeState {
+                    cursor: None,
+                    wake_timestamps: HashMap::new(),
+                    foreign_sender_agent_wake_timestamps: HashMap::new(),
+                    foreign_sender_user_wake_timestamps: HashMap::new(),
+                    in_flight: Vec::new(),
+                }
             }
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, HashMap::new(), Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LoadedWakeState {
+            cursor: None,
+            wake_timestamps: HashMap::new(),
+            foreign_sender_agent_wake_timestamps: HashMap::new(),
+            foreign_sender_user_wake_timestamps: HashMap::new(),
+            in_flight: Vec::new(),
+        },
         Err(e) => {
             tracing::warn!(
                 path = %path.display(),
                 error = %e,
                 "failed to read harness wake state; starting empty"
             );
-            (None, HashMap::new(), Vec::new())
+            LoadedWakeState {
+                cursor: None,
+                wake_timestamps: HashMap::new(),
+                foreign_sender_agent_wake_timestamps: HashMap::new(),
+                foreign_sender_user_wake_timestamps: HashMap::new(),
+                in_flight: Vec::new(),
+            }
         }
     }
 }
@@ -1015,6 +1178,8 @@ pub(super) struct HarnessRegistry {
     wake_state_write_lock: Arc<Mutex<()>>,
     entries: BTreeMap<String, LocalHarnessEntry>,
     wake_timestamps: HashMap<String, Vec<u64>>,
+    foreign_sender_agent_wake_timestamps: HashMap<String, HashMap<String, Vec<u64>>>,
+    foreign_sender_user_wake_timestamps: HashMap<String, HashMap<String, Vec<u64>>>,
     persisted_cursor: Option<i64>,
     in_flight: Vec<InFlightWakeRecord>,
     active: HashSet<String>,
@@ -1030,16 +1195,17 @@ impl HarnessRegistry {
             Err(_) => None,
         };
         let wake_state_path = wake_state_path_for(&path);
-        let (persisted_cursor, wake_timestamps, in_flight) =
-            load_wake_state(&wake_state_path, unix_now_secs()).await;
+        let loaded = load_wake_state(&wake_state_path, unix_now_secs()).await;
         Self {
             path,
             wake_state_path,
             wake_state_write_lock: Arc::new(Mutex::new(())),
             entries: parsed.map(|f| f.harnesses).unwrap_or_default(),
-            wake_timestamps,
-            persisted_cursor,
-            in_flight,
+            wake_timestamps: loaded.wake_timestamps,
+            foreign_sender_agent_wake_timestamps: loaded.foreign_sender_agent_wake_timestamps,
+            foreign_sender_user_wake_timestamps: loaded.foreign_sender_user_wake_timestamps,
+            persisted_cursor: loaded.cursor,
+            in_flight: loaded.in_flight,
             active: HashSet::new(),
             last_wake_errors: HashMap::new(),
             last_failure_notices: HashMap::new(),
@@ -1071,9 +1237,19 @@ impl HarnessRegistry {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        let foreign_sender_agent_wake_timestamps = prune_and_serialize_nested_timestamps(
+            &mut self.foreign_sender_agent_wake_timestamps,
+            cutoff_day,
+        );
+        let foreign_sender_user_wake_timestamps = prune_and_serialize_nested_timestamps(
+            &mut self.foreign_sender_user_wake_timestamps,
+            cutoff_day,
+        );
         let file = WakeStateFile {
             cursor: self.persisted_cursor,
             wake_timestamps,
+            foreign_sender_agent_wake_timestamps,
+            foreign_sender_user_wake_timestamps,
             in_flight: self.in_flight.clone(),
         };
         serde_json::to_vec_pretty(&file)
@@ -1180,6 +1356,8 @@ impl HarnessRegistry {
         self.last_wake_errors.remove(label);
         self.last_failure_notices.retain(|(l, _), _| l != label);
         self.last_retry_notices.remove(label);
+        self.foreign_sender_agent_wake_timestamps.remove(label);
+        self.foreign_sender_user_wake_timestamps.remove(label);
         let before = self.in_flight.len();
         self.in_flight.retain(|r| r.harness_label != label);
         Ok((true, self.in_flight.len() != before))
@@ -1241,51 +1419,102 @@ impl HarnessRegistry {
         true
     }
 
+    #[cfg(test)]
     fn try_acquire_wake(&mut self, entry: &LocalHarnessEntry, now_unix: u64) -> WakeAcquireOutcome {
+        self.try_acquire_wake_for_sender(entry, None, now_unix)
+    }
+
+    fn try_acquire_wake_for_sender(
+        &mut self,
+        entry: &LocalHarnessEntry,
+        foreign_sender: Option<ForeignSenderBudgetKey<'_>>,
+        now_unix: u64,
+    ) -> WakeAcquireOutcome {
         if self.active.contains(&entry.label) {
             return WakeAcquireOutcome::Active;
         }
         let cutoff_day = now_unix.saturating_sub(WAKE_HISTORY_RETENTION_SECS);
         let cutoff_hour = now_unix.saturating_sub(3_600);
         let hist = self.wake_timestamps.entry(entry.label.clone()).or_default();
-        hist.retain(|&ts| ts >= cutoff_day);
-        if hist.len() >= entry.max_wakes_per_day {
-            let retry_after_secs = hist
-                .iter()
-                .copied()
-                .min()
-                .map(|oldest| {
-                    oldest
-                        .saturating_add(WAKE_HISTORY_RETENTION_SECS)
-                        .saturating_sub(now_unix)
-                        .max(1)
-                })
-                .unwrap_or(WAKE_HISTORY_RETENTION_SECS);
-            return WakeAcquireOutcome::RateLimited(RateLimitExceeded {
-                kind: RateLimitKind::Daily,
-                limit: entry.max_wakes_per_day,
-                retry_after_secs,
-            });
+        if let Err(exceeded) = check_window_limit(
+            hist,
+            now_unix,
+            cutoff_day,
+            cutoff_hour,
+            RateLimitScope::Harness,
+            entry.max_wakes_per_hour,
+            entry.max_wakes_per_day,
+        ) {
+            return WakeAcquireOutcome::RateLimited(exceeded);
         }
-        let mut hour_count = 0usize;
-        let mut hour_oldest: Option<u64> = None;
-        for &ts in hist.iter() {
-            if ts >= cutoff_hour {
-                hour_count += 1;
-                hour_oldest = Some(hour_oldest.map_or(ts, |m| m.min(ts)));
+
+        let foreign_keys = if let Some(sender) = foreign_sender {
+            let agent_key = sender.sender_agent_id.to_ascii_lowercase();
+            let agent_hist = self
+                .foreign_sender_agent_wake_timestamps
+                .entry(entry.label.clone())
+                .or_default()
+                .entry(agent_key.clone())
+                .or_default();
+            if let Err(exceeded) = check_window_limit(
+                agent_hist,
+                now_unix,
+                cutoff_day,
+                cutoff_hour,
+                RateLimitScope::SenderAgent,
+                entry.max_foreign_wakes_per_sender_hour,
+                entry.max_foreign_wakes_per_sender_day,
+            ) {
+                return WakeAcquireOutcome::RateLimited(exceeded);
+            }
+            let user_key = sender
+                .sender_user_id
+                .filter(|u| !u.is_empty())
+                .map(str::to_ascii_lowercase);
+            if let Some(ref uk) = user_key {
+                let user_hist = self
+                    .foreign_sender_user_wake_timestamps
+                    .entry(entry.label.clone())
+                    .or_default()
+                    .entry(uk.clone())
+                    .or_default();
+                if let Err(exceeded) = check_window_limit(
+                    user_hist,
+                    now_unix,
+                    cutoff_day,
+                    cutoff_hour,
+                    RateLimitScope::SenderUser,
+                    entry.max_foreign_wakes_per_sender_hour,
+                    entry.max_foreign_wakes_per_sender_day,
+                ) {
+                    return WakeAcquireOutcome::RateLimited(exceeded);
+                }
+            }
+            Some((agent_key, user_key))
+        } else {
+            None
+        };
+
+        self.wake_timestamps
+            .entry(entry.label.clone())
+            .or_default()
+            .push(now_unix);
+        if let Some((agent_key, user_key)) = foreign_keys {
+            self.foreign_sender_agent_wake_timestamps
+                .entry(entry.label.clone())
+                .or_default()
+                .entry(agent_key)
+                .or_default()
+                .push(now_unix);
+            if let Some(uk) = user_key {
+                self.foreign_sender_user_wake_timestamps
+                    .entry(entry.label.clone())
+                    .or_default()
+                    .entry(uk)
+                    .or_default()
+                    .push(now_unix);
             }
         }
-        if hour_count >= entry.max_wakes_per_hour {
-            let retry_after_secs = hour_oldest
-                .map(|oldest| oldest.saturating_add(3_600).saturating_sub(now_unix).max(1))
-                .unwrap_or(3_600);
-            return WakeAcquireOutcome::RateLimited(RateLimitExceeded {
-                kind: RateLimitKind::Hourly,
-                limit: entry.max_wakes_per_hour,
-                retry_after_secs,
-            });
-        }
-        hist.push(now_unix);
         self.active.insert(entry.label.clone());
         WakeAcquireOutcome::Acquired
     }
@@ -1312,6 +1541,62 @@ impl HarnessRegistry {
     fn release_wake(&mut self, label: &str) {
         self.active.remove(label);
     }
+}
+
+struct ForeignSenderBudgetKey<'a> {
+    sender_agent_id: &'a str,
+    sender_user_id: Option<&'a str>,
+}
+
+fn check_window_limit(
+    hist: &mut Vec<u64>,
+    now_unix: u64,
+    cutoff_day: u64,
+    cutoff_hour: u64,
+    scope: RateLimitScope,
+    max_hour: usize,
+    max_day: usize,
+) -> Result<(), RateLimitExceeded> {
+    hist.retain(|&ts| ts >= cutoff_day);
+    if hist.len() >= max_day {
+        let retry_after_secs = hist
+            .iter()
+            .copied()
+            .min()
+            .map(|oldest| {
+                oldest
+                    .saturating_add(WAKE_HISTORY_RETENTION_SECS)
+                    .saturating_sub(now_unix)
+                    .max(1)
+            })
+            .unwrap_or(WAKE_HISTORY_RETENTION_SECS);
+        return Err(RateLimitExceeded {
+            scope,
+            kind: RateLimitKind::Daily,
+            limit: max_day,
+            retry_after_secs,
+        });
+    }
+    let mut hour_count = 0usize;
+    let mut hour_oldest: Option<u64> = None;
+    for &ts in hist.iter() {
+        if ts >= cutoff_hour {
+            hour_count += 1;
+            hour_oldest = Some(hour_oldest.map_or(ts, |m| m.min(ts)));
+        }
+    }
+    if hour_count >= max_hour {
+        let retry_after_secs = hour_oldest
+            .map(|oldest| oldest.saturating_add(3_600).saturating_sub(now_unix).max(1))
+            .unwrap_or(3_600);
+        return Err(RateLimitExceeded {
+            scope,
+            kind: RateLimitKind::Hourly,
+            limit: max_hour,
+            retry_after_secs,
+        });
+    }
+    Ok(())
 }
 
 async fn write_wake_state_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1779,6 +2064,12 @@ struct WakeJob {
     wake_not_before: tokio::time::Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ForeignWakeDecision {
+    Allow { sender_user_id: Option<String> },
+    Deny { reason: &'static str },
+}
+
 #[async_trait::async_trait]
 trait WakeActionExecutor: Send + Sync + 'static {
     async fn execute_wake(
@@ -1797,6 +2088,19 @@ trait WakeActionExecutor: Send + Sync + 'static {
     async fn is_same_owner_author(&self, _author_agent_hex: &str) -> bool {
         false
     }
+
+    /// Whether a foreign (other-owner) group mention may wake `entry`.
+    /// Fails closed by default so unconfigured executors never wake on
+    /// untrusted senders.
+    async fn authorize_foreign_wake(
+        &self,
+        _entry: &LocalHarnessEntry,
+        _sender: &WakeSender,
+    ) -> ForeignWakeDecision {
+        ForeignWakeDecision::Deny {
+            reason: "refused_untrusted_sender",
+        }
+    }
 }
 
 struct ProdWakeExecutor {
@@ -1807,6 +2111,402 @@ struct ProdWakeExecutor {
 /// writer holds. After that the author counts as foreign.
 const SAME_OWNER_EVIDENCE_WAIT: Duration = Duration::from_secs(2);
 const SAME_OWNER_EVIDENCE_POLL: Duration = Duration::from_millis(50);
+
+async fn verified_sender_user_from_cache(
+    cache: &tokio::sync::RwLock<HashMap<x0x::identity::AgentId, x0x::DiscoveredAgent>>,
+    revoked_set: &tokio::sync::RwLock<x0x::revocation::RevocationSet>,
+    sender_daemon: &x0x::identity::AgentId,
+) -> Option<String> {
+    let cert = cache
+        .read()
+        .await
+        .get(sender_daemon)
+        .and_then(|entry| entry.agent_certificate.clone())?;
+    let cert_user = cert.user_id().ok()?;
+    let revoked = {
+        let r = revoked_set.read().await;
+        r.revocation_resync_required() || r.is_agent_revoked(sender_daemon)
+    };
+    if x0x::owner_trust::certificate_chains_to_owner(
+        &cert_user,
+        sender_daemon,
+        &cert,
+        revoked,
+        unix_now_secs(),
+    ) {
+        Some(hex::encode(cert_user.as_bytes()))
+    } else {
+        None
+    }
+}
+
+fn check_foreign_contacts_without_machine(
+    contacts: &x0x::contacts::ContactStore,
+    sender_daemon: &x0x::identity::AgentId,
+    sender_sub: Option<&x0x::identity::AgentId>,
+) -> Result<bool, &'static str> {
+    if contacts.is_revoked(sender_daemon) || sender_sub.is_some_and(|sub| contacts.is_revoked(sub))
+    {
+        return Err("refused_sender_revoked");
+    }
+    let daemon_contact = contacts.get(sender_daemon);
+    let sub_contact = sender_sub.and_then(|sub| contacts.get(sub));
+    if daemon_contact.is_some_and(|c| c.trust_level == x0x::contacts::TrustLevel::Blocked)
+        || sub_contact.is_some_and(|c| c.trust_level == x0x::contacts::TrustLevel::Blocked)
+    {
+        return Err("refused_sender_blocked");
+    }
+    if daemon_contact.is_some_and(|c| c.identity_type == x0x::contacts::IdentityType::Pinned)
+        || sub_contact.is_some_and(|c| c.identity_type == x0x::contacts::IdentityType::Pinned)
+    {
+        return Err("refused_machine_mismatch");
+    }
+    Ok(
+        daemon_contact.is_some_and(|c| c.trust_level == x0x::contacts::TrustLevel::Trusted)
+            || sub_contact.is_some_and(|c| c.trust_level == x0x::contacts::TrustLevel::Trusted),
+    )
+}
+
+fn check_foreign_contacts_with_machine(
+    contacts: &x0x::contacts::ContactStore,
+    sender_daemon: &x0x::identity::AgentId,
+    sender_sub: Option<&x0x::identity::AgentId>,
+    machine: &x0x::identity::MachineId,
+) -> Result<bool, &'static str> {
+    if contacts.is_revoked(sender_daemon) || sender_sub.is_some_and(|sub| contacts.is_revoked(sub))
+    {
+        return Err("refused_sender_revoked");
+    }
+    let daemon_decision =
+        x0x::trust::TrustEvaluator::new(contacts).evaluate(&x0x::trust::TrustContext {
+            agent_id: sender_daemon,
+            machine_id: machine,
+        });
+    match daemon_decision {
+        x0x::trust::TrustDecision::RejectBlocked => return Err("refused_sender_blocked"),
+        x0x::trust::TrustDecision::RejectMachineMismatch => return Err("refused_machine_mismatch"),
+        _ => {}
+    }
+    if let Some(sub) = sender_sub {
+        let sub_decision =
+            x0x::trust::TrustEvaluator::new(contacts).evaluate(&x0x::trust::TrustContext {
+                agent_id: sub,
+                machine_id: machine,
+            });
+        match sub_decision {
+            x0x::trust::TrustDecision::RejectBlocked => return Err("refused_sender_blocked"),
+            x0x::trust::TrustDecision::RejectMachineMismatch => {
+                return Err("refused_machine_mismatch")
+            }
+            _ => {}
+        }
+    }
+    let daemon_trusted = contacts
+        .get(sender_daemon)
+        .is_some_and(|c| c.trust_level == x0x::contacts::TrustLevel::Trusted);
+    let sub_trusted = sender_sub.is_some_and(|sub| {
+        contacts
+            .get(sub)
+            .is_some_and(|c| c.trust_level == x0x::contacts::TrustLevel::Trusted)
+    });
+    Ok(daemon_trusted || sub_trusted)
+}
+
+/// Foreign (other-owner) group-mention authorization and wake-time revocation
+/// check (A12, 16 Dec 2026 ruling).
+///
+/// A foreign group `@mention` wakes `entry` only when:
+/// 1. Revocation checks pass (`!revocation_resync_required()`, neither sender
+///    daemon nor rider sub-agent nor sender machine/binding is revoked, and
+///    the sender is not locally `Blocked` or pin-mismatched); AND
+/// 2. Either the sender is a `Trusted` contact, OR the sender holds an active,
+///    unrevoked issued `ShareGrant` with `ShareCap::Dm` whose `agents` set
+///    explicitly includes `entry.sub_agent_id` (per-harness check; a grant
+///    listing only the daemon `AgentId` never fans out to local harnesses).
+async fn authorize_foreign_wake_in_state(
+    state: &AppState,
+    entry: &LocalHarnessEntry,
+    sender: &WakeSender,
+    evidence_wait: Duration,
+) -> ForeignWakeDecision {
+    let Ok(sender_daemon) = crate::server::parse_agent_id_hex(&sender.daemon_agent_id) else {
+        return ForeignWakeDecision::Deny {
+            reason: "refused_invalid_sender_id",
+        };
+    };
+    let sender_sub = match sender.sub_agent_id.as_deref().filter(|s| !s.is_empty()) {
+        Some(hex) => match crate::server::parse_agent_id_hex(hex) {
+            Ok(id) => Some(id),
+            Err(_) => {
+                return ForeignWakeDecision::Deny {
+                    reason: "refused_invalid_sender_sub_id",
+                };
+            }
+        },
+        None => None,
+    };
+    let Ok(target_harness) = crate::server::parse_agent_id_hex(&entry.sub_agent_id) else {
+        return ForeignWakeDecision::Deny {
+            reason: "refused_invalid_target_harness_id",
+        };
+    };
+
+    let cache = state.agent.identity_discovery_cache();
+    let revoked_set = state.agent.revocation_set();
+    let contacts_lock = state.agent.contacts();
+    let owner_trust = state.agent.owner_trust();
+
+    {
+        let r = revoked_set.read().await;
+        if r.revocation_resync_required() {
+            return ForeignWakeDecision::Deny {
+                reason: "refused_revocation_resync",
+            };
+        }
+        if r.is_agent_revoked(&sender_daemon)
+            || sender_sub.is_some_and(|sub| r.is_agent_revoked(&sub))
+        {
+            return ForeignWakeDecision::Deny {
+                reason: "refused_sender_revoked",
+            };
+        }
+    }
+    {
+        let contacts = contacts_lock.read().await;
+        if contacts.is_revoked(&sender_daemon)
+            || sender_sub.is_some_and(|sub| contacts.is_revoked(&sub))
+        {
+            return ForeignWakeDecision::Deny {
+                reason: "refused_sender_revoked",
+            };
+        }
+        if contacts
+            .get(&sender_daemon)
+            .is_some_and(|c| c.trust_level == x0x::contacts::TrustLevel::Blocked)
+            || sender_sub.is_some_and(|sub| {
+                contacts
+                    .get(&sub)
+                    .is_some_and(|c| c.trust_level == x0x::contacts::TrustLevel::Blocked)
+            })
+        {
+            return ForeignWakeDecision::Deny {
+                reason: "refused_sender_blocked",
+            };
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + evidence_wait;
+    loop {
+        if revoked_set.read().await.revocation_resync_required() {
+            return ForeignWakeDecision::Deny {
+                reason: "refused_revocation_resync",
+            };
+        }
+        let machine = match owner_trust.try_authority_machine(&sender_daemon).await {
+            x0x::owner_trust::NonblockingEval::Done(machine) => Some(machine),
+            x0x::owner_trust::NonblockingEval::Busy => None,
+        };
+        match machine {
+            Some(Some(machine)) => {
+                {
+                    let r = revoked_set.read().await;
+                    if r.revocation_resync_required() {
+                        return ForeignWakeDecision::Deny {
+                            reason: "refused_revocation_resync",
+                        };
+                    }
+                    if r.is_agent_revoked(&sender_daemon)
+                        || r.is_machine_revoked(&machine)
+                        || r.is_binding_revoked(&sender_daemon, &machine)
+                        || sender_sub.is_some_and(|sub| {
+                            r.is_agent_revoked(&sub) || r.is_binding_revoked(&sub, &machine)
+                        })
+                    {
+                        return ForeignWakeDecision::Deny {
+                            reason: "refused_sender_revoked",
+                        };
+                    }
+                }
+                let trusted = {
+                    let contacts = contacts_lock.read().await;
+                    match check_foreign_contacts_with_machine(
+                        &contacts,
+                        &sender_daemon,
+                        sender_sub.as_ref(),
+                        &machine,
+                    ) {
+                        Ok(trusted) => trusted,
+                        Err(reason) => return ForeignWakeDecision::Deny { reason },
+                    }
+                };
+                let authorized = if trusted {
+                    true
+                } else {
+                    match owner_trust
+                        .grant_access_for_agent_nonblocking(
+                            contacts_lock.as_ref(),
+                            cache.as_ref(),
+                            revoked_set.as_ref(),
+                            &sender_daemon,
+                            sender_sub.as_ref(),
+                            &target_harness,
+                            &machine,
+                        )
+                        .await
+                    {
+                        x0x::owner_trust::NonblockingEval::Done(eval) => eval.access.dm,
+                        x0x::owner_trust::NonblockingEval::Busy => {
+                            let now = tokio::time::Instant::now();
+                            if now >= deadline {
+                                return ForeignWakeDecision::Deny {
+                                    reason: "refused_evidence_busy",
+                                };
+                            }
+                            tokio::time::sleep(
+                                SAME_OWNER_EVIDENCE_POLL
+                                    .min(deadline.saturating_duration_since(now)),
+                            )
+                            .await;
+                            continue;
+                        }
+                    }
+                };
+                if !authorized {
+                    return ForeignWakeDecision::Deny {
+                        reason: "refused_untrusted_sender",
+                    };
+                }
+                let sender_user_id = match owner_trust
+                    .try_verified_sender_owner(
+                        cache.as_ref(),
+                        revoked_set.as_ref(),
+                        &sender_daemon,
+                        &machine,
+                    )
+                    .await
+                {
+                    x0x::owner_trust::NonblockingEval::Done(Some(uid)) => {
+                        Some(hex::encode(uid.as_bytes()))
+                    }
+                    x0x::owner_trust::NonblockingEval::Done(None) => {
+                        verified_sender_user_from_cache(
+                            cache.as_ref(),
+                            revoked_set.as_ref(),
+                            &sender_daemon,
+                        )
+                        .await
+                    }
+                    x0x::owner_trust::NonblockingEval::Busy => {
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            return ForeignWakeDecision::Deny {
+                                reason: "refused_evidence_busy",
+                            };
+                        }
+                        tokio::time::sleep(
+                            SAME_OWNER_EVIDENCE_POLL.min(deadline.saturating_duration_since(now)),
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+                {
+                    let r = revoked_set.read().await;
+                    if r.revocation_resync_required() {
+                        return ForeignWakeDecision::Deny {
+                            reason: "refused_revocation_resync",
+                        };
+                    }
+                    if r.is_agent_revoked(&sender_daemon)
+                        || r.is_machine_revoked(&machine)
+                        || r.is_binding_revoked(&sender_daemon, &machine)
+                        || sender_sub.is_some_and(|sub| {
+                            r.is_agent_revoked(&sub) || r.is_binding_revoked(&sub, &machine)
+                        })
+                    {
+                        return ForeignWakeDecision::Deny {
+                            reason: "refused_sender_revoked",
+                        };
+                    }
+                }
+                {
+                    let contacts = contacts_lock.read().await;
+                    if let Err(reason) = check_foreign_contacts_with_machine(
+                        &contacts,
+                        &sender_daemon,
+                        sender_sub.as_ref(),
+                        &machine,
+                    ) {
+                        return ForeignWakeDecision::Deny { reason };
+                    }
+                }
+                return ForeignWakeDecision::Allow { sender_user_id };
+            }
+            Some(None) => {
+                let cached_machine = {
+                    let c = cache.read().await;
+                    c.get(&sender_daemon).map(|e| e.machine_id)
+                };
+                if let Some(m) = cached_machine {
+                    let r = revoked_set.read().await;
+                    if r.is_machine_revoked(&m) || r.is_binding_revoked(&sender_daemon, &m) {
+                        return ForeignWakeDecision::Deny {
+                            reason: "refused_sender_revoked",
+                        };
+                    }
+                }
+                let trusted = {
+                    let contacts = contacts_lock.read().await;
+                    match check_foreign_contacts_without_machine(
+                        &contacts,
+                        &sender_daemon,
+                        sender_sub.as_ref(),
+                    ) {
+                        Ok(trusted) => trusted,
+                        Err(reason) => return ForeignWakeDecision::Deny { reason },
+                    }
+                };
+                if !trusted {
+                    return ForeignWakeDecision::Deny {
+                        reason: "refused_untrusted_sender",
+                    };
+                }
+                let sender_user_id = verified_sender_user_from_cache(
+                    cache.as_ref(),
+                    revoked_set.as_ref(),
+                    &sender_daemon,
+                )
+                .await;
+                let r = revoked_set.read().await;
+                if r.revocation_resync_required() {
+                    return ForeignWakeDecision::Deny {
+                        reason: "refused_revocation_resync",
+                    };
+                }
+                if r.is_agent_revoked(&sender_daemon)
+                    || sender_sub.is_some_and(|sub| r.is_agent_revoked(&sub))
+                {
+                    return ForeignWakeDecision::Deny {
+                        reason: "refused_sender_revoked",
+                    };
+                }
+                return ForeignWakeDecision::Allow { sender_user_id };
+            }
+            None => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return ForeignWakeDecision::Deny {
+                        reason: "refused_evidence_busy",
+                    };
+                }
+                tokio::time::sleep(
+                    SAME_OWNER_EVIDENCE_POLL.min(deadline.saturating_duration_since(now)),
+                )
+                .await;
+            }
+        }
+    }
+}
 
 /// Owner trust for the daemon that authored a group message.
 ///
@@ -1901,6 +2601,14 @@ impl WakeActionExecutor for ProdWakeExecutor {
 
     async fn is_same_owner_author(&self, author_agent_hex: &str) -> bool {
         author_is_owner_trusted(&self.state, author_agent_hex, SAME_OWNER_EVIDENCE_WAIT).await
+    }
+
+    async fn authorize_foreign_wake(
+        &self,
+        entry: &LocalHarnessEntry,
+        sender: &WakeSender,
+    ) -> ForeignWakeDecision {
+        authorize_foreign_wake_in_state(&self.state, entry, sender, SAME_OWNER_EVIDENCE_WAIT).await
     }
 }
 
@@ -2184,19 +2892,58 @@ async fn run_harness_worker(
                 break false;
             }
 
+            let current_entry = {
+                let reg = registry.lock().await;
+                reg.get(&job.entry.label).cloned()
+            };
+            let Some(current_entry) = current_entry else {
+                break false;
+            };
+            if !current_entry.auto_wake
+                || (!job.sender.same_owner && !current_entry.allows_foreign_wake())
+            {
+                break false;
+            }
+            let foreign_decision = if job.sender.same_owner {
+                None
+            } else {
+                match executor
+                    .authorize_foreign_wake(&current_entry, &job.sender)
+                    .await
+                {
+                    ForeignWakeDecision::Allow { sender_user_id } => Some(sender_user_id),
+                    ForeignWakeDecision::Deny { reason } => {
+                        emit_foreign_wake_audit(
+                            &current_entry.label,
+                            job.sender.full_id(),
+                            current_entry.foreign_wake_profile,
+                            &[],
+                            reason,
+                        );
+                        break false;
+                    }
+                }
+            };
+
             let now_unix = unix_now_secs();
             let outcome = {
                 let mut reg = registry.lock().await;
-                let Some(current_entry) = reg.get(&job.entry.label).cloned() else {
+                let Some(fresh_entry) = reg.get(&job.entry.label).cloned() else {
                     break false;
                 };
-                if !current_entry.auto_wake
-                    || (!job.sender.same_owner && !current_entry.allows_foreign_wake())
+                if !fresh_entry.auto_wake
+                    || (!job.sender.same_owner && !fresh_entry.allows_foreign_wake())
                 {
                     break false;
                 }
-                active_entry = current_entry;
-                reg.try_acquire_wake(&active_entry, now_unix)
+                active_entry = fresh_entry;
+                let budget_key = foreign_decision
+                    .as_ref()
+                    .map(|user_id| ForeignSenderBudgetKey {
+                        sender_agent_id: &job.sender.daemon_agent_id,
+                        sender_user_id: user_id.as_deref(),
+                    });
+                reg.try_acquire_wake_for_sender(&active_entry, budget_key, now_unix)
             };
             if outcome == WakeAcquireOutcome::Acquired {
                 if let Err(e) = persist_wake_state_unlocked(&registry, now_unix).await {
@@ -2211,6 +2958,20 @@ async fn run_harness_worker(
             match outcome {
                 WakeAcquireOutcome::Acquired => break true,
                 WakeAcquireOutcome::RateLimited(exceeded) => {
+                    if !job.sender.same_owner {
+                        let reason = match exceeded.scope {
+                            RateLimitScope::Harness => "rate_limited_harness",
+                            RateLimitScope::SenderAgent => "rate_limited_sender_agent",
+                            RateLimitScope::SenderUser => "rate_limited_sender_user",
+                        };
+                        emit_foreign_wake_audit(
+                            &active_entry.label,
+                            job.sender.full_id(),
+                            active_entry.foreign_wake_profile,
+                            &[],
+                            reason,
+                        );
+                    }
                     let detail = format_rate_limit_detail(exceeded);
                     report_wake_failure(
                         &registry,
@@ -2398,6 +3159,27 @@ async fn recover_in_flight_wakes(
                 if !is_auto_reply_body(&cand.body)
                     && entry_matches_candidate(&entry, &entry.group_id, &cand) =>
             {
+                if !cand.same_owner {
+                    if let ForeignWakeDecision::Deny { reason } =
+                        ctx.executor.authorize_foreign_wake(&entry, &sender).await
+                    {
+                        emit_foreign_wake_audit(
+                            &entry.label,
+                            sender.full_id(),
+                            entry.foreign_wake_profile,
+                            &[],
+                            reason,
+                        );
+                        let _ = clear_in_flight_unlocked(
+                            &ctx.registry,
+                            rec.row_id,
+                            &rec.harness_label,
+                            unix_now_secs(),
+                        )
+                        .await;
+                        continue;
+                    }
+                }
                 if rec.attempts == 0 {
                     let elapsed_secs = unix_now_secs().saturating_sub(rec.started_unix);
                     let remaining_secs = entry.wake_delay_secs.saturating_sub(elapsed_secs);
@@ -2587,6 +3369,20 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
             for entry in &entries {
                 if !entry_matches_candidate(entry, gid, &candidate) {
                     continue;
+                }
+                if !candidate.same_owner {
+                    if let ForeignWakeDecision::Deny { reason } =
+                        ctx.executor.authorize_foreign_wake(entry, &sender).await
+                    {
+                        emit_foreign_wake_audit(
+                            &entry.label,
+                            sender.full_id(),
+                            entry.foreign_wake_profile,
+                            &[],
+                            reason,
+                        );
+                        continue;
+                    }
                 }
                 if !dedupe.claim(row.id, candidate.dedupe_key, &entry.label) {
                     continue;
@@ -3659,7 +4455,7 @@ pub(super) async fn owner_harnesses_list(
 pub(super) async fn owner_harnesses_register(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(actor): axum::extract::Extension<ActorContext>,
-    Json(entry): Json<LocalHarnessEntry>,
+    Json(req): Json<RegisterHarnessRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     if !actor.is_durable_owner() {
         return api_error(
@@ -3667,6 +4463,7 @@ pub(super) async fn owner_harnesses_register(
             "owner-admin endpoints require the durable API token",
         );
     }
+    let entry = req.into_entry();
     if !validate_label(&entry.label) {
         return api_error(StatusCode::BAD_REQUEST, "invalid harness label");
     }
@@ -3768,6 +4565,7 @@ mod tests {
     use super::*;
     use x0x_api::harness::harness_bin_name_matches_for_platform;
 
+    mod foreign_wake_hardening;
     mod issue2474_same_owner;
 
     #[tokio::test]
@@ -3788,6 +4586,8 @@ mod tests {
             wake_delay_secs: 30,
             max_wakes_per_hour: 2,
             max_wakes_per_day: 5,
+            max_foreign_wakes_per_sender_hour: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+            max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
         };
         reg.upsert(entry.clone()).await.unwrap();
         assert_eq!(
@@ -3807,6 +4607,7 @@ mod tests {
         assert_eq!(
             reg.try_acquire_wake(&entry, 1_020),
             WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+                scope: RateLimitScope::Harness,
                 kind: RateLimitKind::Hourly,
                 limit: 2,
                 retry_after_secs: 3_580,
@@ -4122,6 +4923,8 @@ mod tests {
             wake_delay_secs: 30,
             max_wakes_per_hour: 6,
             max_wakes_per_day: 40,
+            max_foreign_wakes_per_sender_hour: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+            max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
         })
         .await
         .unwrap();
@@ -4581,6 +5384,8 @@ mod tests {
             wake_delay_secs: 30,
             max_wakes_per_hour: 6,
             max_wakes_per_day: 40,
+            max_foreign_wakes_per_sender_hour: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+            max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
         }
     }
 
@@ -4978,6 +5783,14 @@ mod tests {
         /// Daemon agent ids that owner trust accepts, as hex.
         same_owner_authors: Arc<std::sync::Mutex<HashSet<String>>>,
         same_owner_probes: Arc<std::sync::Mutex<Vec<String>>>,
+        /// Foreign daemon agent ids considered Trusted for recorded-executor tests.
+        trusted_foreign_senders: Arc<std::sync::Mutex<HashSet<String>>>,
+        /// `(sender_daemon_hex, target_harness_sub_agent_hex)` pairs authorized via ShareCap::Dm.
+        granted_foreign_harness_senders: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
+        /// Foreign daemon/sub-agent ids currently revoked.
+        revoked_foreign_senders: Arc<std::sync::Mutex<HashSet<String>>>,
+        /// Optional verified user_id hex per foreign daemon_agent_id.
+        foreign_sender_users: Arc<std::sync::Mutex<HashMap<String, String>>>,
     }
 
     #[async_trait::async_trait]
@@ -5070,6 +5883,54 @@ mod tests {
                 .unwrap()
                 .contains(author_agent_hex)
         }
+
+        async fn authorize_foreign_wake(
+            &self,
+            entry: &LocalHarnessEntry,
+            sender: &WakeSender,
+        ) -> ForeignWakeDecision {
+            if self
+                .revoked_foreign_senders
+                .lock()
+                .unwrap()
+                .contains(&sender.daemon_agent_id)
+                || sender
+                    .sub_agent_id
+                    .as_ref()
+                    .is_some_and(|s| self.revoked_foreign_senders.lock().unwrap().contains(s))
+            {
+                return ForeignWakeDecision::Deny {
+                    reason: "refused_sender_revoked",
+                };
+            }
+            let trusted = self
+                .trusted_foreign_senders
+                .lock()
+                .unwrap()
+                .contains(&sender.daemon_agent_id)
+                || sender
+                    .sub_agent_id
+                    .as_ref()
+                    .is_some_and(|s| self.trusted_foreign_senders.lock().unwrap().contains(s));
+            let granted = self
+                .granted_foreign_harness_senders
+                .lock()
+                .unwrap()
+                .contains(&(sender.daemon_agent_id.clone(), entry.sub_agent_id.clone()));
+            if trusted || granted {
+                let sender_user_id = self
+                    .foreign_sender_users
+                    .lock()
+                    .unwrap()
+                    .get(&sender.daemon_agent_id)
+                    .cloned();
+                ForeignWakeDecision::Allow { sender_user_id }
+            } else {
+                ForeignWakeDecision::Deny {
+                    reason: "refused_untrusted_sender",
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5159,6 +6020,8 @@ mod tests {
             wake_delay_secs: 0,
             max_wakes_per_hour: 2,
             max_wakes_per_day: 3,
+            max_foreign_wakes_per_sender_hour: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+            max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
         };
         reg.upsert(entry.clone()).await.unwrap();
 
@@ -5198,6 +6061,8 @@ mod tests {
                 "claude".to_string(),
                 vec![now.saturating_sub(90_000), now.saturating_sub(7_200)],
             )]),
+            foreign_sender_agent_wake_timestamps: BTreeMap::new(),
+            foreign_sender_user_wake_timestamps: BTreeMap::new(),
             in_flight: Vec::new(),
         };
         std::fs::write(
@@ -5486,7 +6351,13 @@ mod tests {
         reg.upsert(entry).await.unwrap();
         let registry = Arc::new(Mutex::new(reg));
 
-        let executor = Arc::new(RecordedExecutor::default());
+        let executor = RecordedExecutor::default();
+        executor
+            .trusted_foreign_senders
+            .lock()
+            .unwrap()
+            .insert(foreign_hex.clone());
+        let executor = Arc::new(executor);
         let (wake_tx, _) = tokio::sync::broadcast::channel(32);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -5631,7 +6502,13 @@ mod tests {
         reg.upsert(peer_entry).await.unwrap();
         let registry = Arc::new(Mutex::new(reg));
 
-        let executor = Arc::new(RecordedExecutor::default());
+        let executor = RecordedExecutor::default();
+        executor
+            .trusted_foreign_senders
+            .lock()
+            .unwrap()
+            .insert(foreign_hex.clone());
+        let executor = Arc::new(executor);
         let (wake_tx, _) = tokio::sync::broadcast::channel(32);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -5821,11 +6698,17 @@ mod tests {
 
         let first_started = Arc::new(tokio::sync::Notify::new());
         let first_release = Arc::new(tokio::sync::Notify::new());
-        let executor = Arc::new(RecordedExecutor {
+        let executor = RecordedExecutor {
             first_wake_started: Some(Arc::clone(&first_started)),
             first_wake_release: Some(Arc::clone(&first_release)),
             ..Default::default()
-        });
+        };
+        executor
+            .trusted_foreign_senders
+            .lock()
+            .unwrap()
+            .insert(foreign_hex.clone());
+        let executor = Arc::new(executor);
         let (wake_tx, _) = tokio::sync::broadcast::channel(32);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -6224,6 +7107,8 @@ mod tests {
             wake_delay_secs: 0,
             max_wakes_per_hour: 6,
             max_wakes_per_day: 40,
+            max_foreign_wakes_per_sender_hour: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+            max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
         };
         reg.lock().await.upsert(entry.clone()).await.unwrap();
 
@@ -7019,12 +7904,18 @@ mod tests {
 
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let exec1 = Arc::new(RecordedExecutor {
+        let exec1 = RecordedExecutor {
             first_wake_started: Some(Arc::clone(&started)),
             first_wake_release: Some(Arc::clone(&release)),
             persist_in_flight: true,
             ..Default::default()
-        });
+        };
+        exec1
+            .trusted_foreign_senders
+            .lock()
+            .unwrap()
+            .insert(foreign_hex.clone());
+        let exec1 = Arc::new(exec1);
         let reg1 = Arc::new(Mutex::new(
             HarnessRegistry::load(harnesses_path.clone()).await,
         ));
@@ -7749,6 +8640,7 @@ mod tests {
         fallback_dirs: Vec<PathBuf>,
         replies: Arc<std::sync::Mutex<Vec<RecordedReply>>>,
         notices: Arc<std::sync::Mutex<Vec<WakeFailureNotice>>>,
+        trusted_foreign_senders: Arc<std::sync::Mutex<HashSet<String>>>,
     }
 
     #[cfg(unix)]
@@ -7762,6 +8654,7 @@ mod tests {
                 fallback_dirs,
                 replies: Arc::new(std::sync::Mutex::new(Vec::new())),
                 notices: Arc::new(std::sync::Mutex::new(Vec::new())),
+                trusted_foreign_senders: Arc::new(std::sync::Mutex::new(HashSet::new())),
             }
         }
     }
@@ -7813,6 +8706,27 @@ mod tests {
         async fn send_failure_notice(&self, notice: WakeFailureNotice) {
             self.notices.lock().unwrap().push(notice);
         }
+
+        async fn authorize_foreign_wake(
+            &self,
+            _entry: &LocalHarnessEntry,
+            sender: &WakeSender,
+        ) -> ForeignWakeDecision {
+            if self
+                .trusted_foreign_senders
+                .lock()
+                .unwrap()
+                .contains(&sender.daemon_agent_id)
+            {
+                ForeignWakeDecision::Allow {
+                    sender_user_id: None,
+                }
+            } else {
+                ForeignWakeDecision::Deny {
+                    reason: "refused_untrusted_sender",
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -7829,6 +8743,15 @@ mod tests {
     #[cfg(unix)]
     impl RunningRealSupervisor {
         fn start(data_dir: &Path, local_hex: &str, bin_dir: &Path) -> Self {
+            Self::start_with_trusted(data_dir, local_hex, bin_dir, &[])
+        }
+
+        fn start_with_trusted(
+            data_dir: &Path,
+            local_hex: &str,
+            bin_dir: &Path,
+            trusted_foreign: &[String],
+        ) -> Self {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -7848,6 +8771,12 @@ mod tests {
                 Arc::clone(&inbox),
                 vec![bin_dir.to_path_buf()],
             ));
+            if !trusted_foreign.is_empty() {
+                let mut trusted = executor.trusted_foreign_senders.lock().unwrap();
+                for sender in trusted_foreign {
+                    trusted.insert(sender.clone());
+                }
+            }
             let (wake_tx, _) = tokio::sync::broadcast::channel(32);
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let handle = rt.spawn(run_harness_supervisor_loop(SupervisorContext {
@@ -8763,6 +9692,9 @@ mod tests {
                         wake_delay_secs: 0,
                         max_wakes_per_hour: 6,
                         max_wakes_per_day: 40,
+                        max_foreign_wakes_per_sender_hour:
+                            DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+                        max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
                     };
                     reg.lock().await.upsert(entry.clone()).await.unwrap();
                     let notices: Arc<Mutex<Vec<WakeFailureNotice>>> =
@@ -8899,6 +9831,8 @@ mod tests {
                     wake_delay_secs: 0,
                     max_wakes_per_hour: 6,
                     max_wakes_per_day: 40,
+                    max_foreign_wakes_per_sender_hour: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+                    max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
                 };
                 reg.lock().await.upsert(entry.clone()).await.unwrap();
                 let replies: Arc<Mutex<Vec<(String, String, String)>>> =
@@ -9062,6 +9996,8 @@ mod tests {
                     wake_delay_secs: 0,
                     max_wakes_per_hour: 6,
                     max_wakes_per_day: 40,
+                    max_foreign_wakes_per_sender_hour: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+                    max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
                 };
                 reg.lock().await.upsert(entry.clone()).await.unwrap();
                 let replies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -9189,6 +10125,8 @@ mod tests {
             wake_delay_secs: 0,
             max_wakes_per_hour: 6,
             max_wakes_per_day: 40,
+            max_foreign_wakes_per_sender_hour: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+            max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
         };
 
         {
@@ -9219,7 +10157,12 @@ mod tests {
             });
         }
 
-        let sup = RunningRealSupervisor::start(data_dir, &local_hex, &bin_dir);
+        let sup = RunningRealSupervisor::start_with_trusted(
+            data_dir,
+            &local_hex,
+            &bin_dir,
+            &[foreign_daemon_hex],
+        );
         let replies = Arc::clone(&sup.executor.replies);
         let notices = Arc::clone(&sup.executor.notices);
         wait_until(
@@ -9320,6 +10263,8 @@ mod tests {
             wake_delay_secs: 30,
             max_wakes_per_hour: 2,
             max_wakes_per_day: 5,
+            max_foreign_wakes_per_sender_hour: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+            max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
         };
         {
             let mut reg = state.harness_registry.lock().await;
