@@ -40,7 +40,8 @@ Example lines (adapt the names to the person's computers):
 - "Please sign in to your other Mac in the window that just opened."
 - "Your other computer is asking whether to allow this connection. Please
   click Allow."
-- "Click Accept on the AirDrop that just arrived on your other Mac."
+- "Click Accept on the AirDrop that just arrived on your other Mac." (only
+  if you fall back to AirDrop; see step 1)
 - "Please plug a USB stick into this computer. Tell me when it's in."
 - "Please open your AI assistant on your other computer and give it this
   page. I'll pick up from there."
@@ -120,12 +121,81 @@ whether `sync devices` listed any device.
 Then ask the person once, in plain words. For example:
 
 > "I'll link this computer to your other computer, so your agents on both
-> can message each other. I'll copy a secret that proves both computers
-> are yours, install the x0x app on the other computer, connect the two,
-> and send a test message. I may ask you to sign in or click Accept once.
-> Is that OK?"
+> can message each other. First I'll save a copy of x0x's settings on the
+> other computer, so I can put everything back if you want to undo. Then
+> I'll copy a secret that proves both computers are yours, install the x0x
+> app on the other computer, connect the two, and send a test message. I
+> may ask you to sign in or approve once. Is that OK?"
 
 Continue only on a clear yes.
+
+### Back up B before you change it
+
+Do this right after the yes, before step 1. The undo restores B from this
+backup instead of hunting down files one by one.
+
+The backup holds B's x0x state: the whole `~/.x0x`, x0x's data folder,
+x0x's config folder on Linux, the autostart file, and the assistant settings
+files that x0x setup edits. It also records which of these existed, so the
+undo can remove anything that was not there before.
+
+x0x's data folder is `~/Library/Application Support/x0x` on macOS (it
+also holds `config.toml`). On Linux it is `$XDG_DATA_HOME/x0x`, by default
+`~/.local/share/x0x`, and the config is in `$XDG_CONFIG_HOME/x0x`, by
+default `~/.config/x0x`. The assistant files are the ones in x0x's hook
+table: `~/.claude/settings.json` (Claude), `~/.gemini/settings.json`
+(Gemini), `~/.gemini/config/hooks.json` (Antigravity) and
+`~/.grok/hooks/x0x-harness.json` (Grok).
+
+On B (over SSH: `ssh <B> sh -s <<'EOF'` … `EOF`):
+
+```sh
+umask 077
+BK="$HOME/x0x-link-backup-$(date +%Y%m%d-%H%M%S)"
+mkdir -m 700 "$BK"
+if [ "$(uname -s)" = Darwin ]; then
+  DATA="$HOME/Library/Application Support/x0x"; CONF=""
+  AUTO="$HOME/Library/LaunchAgents/com.saorsalabs.x0xd.plist"
+else
+  DATA="${XDG_DATA_HOME:-$HOME/.local/share}/x0x"; CONF="${XDG_CONFIG_HOME:-$HOME/.config}/x0x"
+  AUTO="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/x0xd.service"
+fi
+{
+  # backed-up paths: "existed" or "absent"
+  for P in "$HOME/.x0x" "$DATA" "$CONF" "$AUTO" \
+           "$HOME/.claude/settings.json" "$HOME/.gemini/settings.json" \
+           "$HOME/.gemini/config/hooks.json" "$HOME/.grok/hooks/x0x-harness.json"; do
+    [ -n "$P" ] || continue
+    if [ -e "$P" ]; then echo "existed $P"; else echo "absent $P"; fi
+  done
+  # folders setup may create: recorded only, not backed up
+  for P in "$HOME/.claude" "$HOME/.gemini" "$HOME/.gemini/config" "$HOME/.grok" "$HOME/.grok/hooks"; do
+    if [ -d "$P" ]; then echo "direxisted $P"; else echo "dirabsent $P"; fi
+  done
+} > "$BK/manifest.txt"
+# paths relative to your home folder, for tar
+grep '^existed ' "$BK/manifest.txt" | cut -d' ' -f2- | while IFS= read -r P; do
+  case "$P" in "$HOME"/?*) printf '%s\n' "${P#"$HOME"/}" ;; *) echo "outside home: $P" >&2 ;; esac
+done > "$BK/files.txt"
+if [ -s "$BK/files.txt" ]; then
+  tar -C "$HOME" -czf "$BK/state.tar.gz" -T "$BK/files.txt" && tar -tzf "$BK/state.tar.gz" >/dev/null
+fi
+chmod 600 "$BK"/*
+echo "backup: $BK"; cat "$BK/manifest.txt"
+```
+
+If it prints "outside home" (a data or config folder moved outside the
+home folder with `XDG_DATA_HOME` or `XDG_CONFIG_HOME`), stop and tell the
+person you can't make a safe backup; do not link. If x0x is running on B,
+the backup is taken while it runs; that is fine,
+because the undo stops it before restoring. If `tar` fails, stop: do not
+link without a backup. Write down the backup folder (`BK`) for the undo
+and the report.
+
+The backup holds secrets: B's own keys and, if B already had it, the owner
+key. Keep it on B only, with mode 600 (folder 700). Never copy it off B,
+print it, or upload it. Delete it (`rm -rf "$BK"`) once the undo is done,
+or once the link is confirmed good (step 7).
 
 ## Step 1: Pick the most hands-off transfer
 
@@ -135,8 +205,13 @@ clicks or plugs in.
 | Order | Method | Available when | What the person does |
 |---|---|---|---|
 | 1 | scp over SSH (also over a Tailscale address) | You can reach B by SSH (see above) | Nothing, or approve a sign-in |
-| 2 | AirDrop | Both are Macs, near each other, with an agent on B | Pick the other Mac in the AirDrop window, then click Accept on B |
-| 3 | USB stick | No network path | Plug the stick into A, then into B |
+| 2 | USB stick | No network path | Plug the stick into A, then into B |
+| 3 | AirDrop (untested fallback) | Both are Macs, near each other, with an agent on B, and the person can be at both | Pick the other Mac in the AirDrop window on A, then walk over and click Accept on B |
+
+scp over SSH is the main route; use it whenever it works. AirDrop has not
+been tested for this yet, and it needs the person at both computers. Use it
+only when neither SSH nor a USB stick is possible, and check the result
+closely.
 
 ## Step 2: Copy the owner key to B
 
@@ -158,18 +233,7 @@ ssh <B> '[ -d ~/.x0x ] || mkdir -m 700 ~/.x0x; test ! -e ~/.x0x/user.key' \
   && ssh <B> 'chmod 600 ~/.x0x/user.key'
 ```
 
-**2. AirDrop.** On A, open the file in Finder: `open -R ~/.x0x/user.key`.
-Say: "A Finder window shows a file called user.key. Please drag it onto
-your other Mac in AirDrop, then click Accept on the other Mac." (Naming
-the file here is the one exception, because the person must find it.) On
-B, the agent there runs:
-
-```sh
-[ -d ~/.x0x ] || mkdir -m 700 ~/.x0x
-test ! -e ~/.x0x/user.key && mv ~/Downloads/user.key ~/.x0x/user.key && chmod 600 ~/.x0x/user.key
-```
-
-**3. USB stick.** Say: "Please plug a USB stick into this computer and tell
+**2. USB stick.** Say: "Please plug a USB stick into this computer and tell
 me when it's in." Find the mount point (for example `/Volumes/NAME` or
 `/media/$USER/NAME`). On A: `cp ~/.x0x/user.key <STICK>/user.key`.
 Say: "Please move the stick to your other computer and tell me when it's
@@ -184,6 +248,18 @@ rm <STICK>/user.key
 Then say: "You can unplug the stick. It held a secret for a moment, so
 keep it somewhere safe or wipe it." (`rm` does not reliably erase flash
 storage.)
+
+**3. AirDrop (untested fallback; needs the person at both Macs).** On A,
+open the file in Finder: `open -R ~/.x0x/user.key`.
+Say: "A Finder window shows a file called user.key. Please drag it onto
+your other Mac in AirDrop, then click Accept on the other Mac." (Naming
+the file here is the one exception, because the person must find it.) On
+B, the agent there runs:
+
+```sh
+[ -d ~/.x0x ] || mkdir -m 700 ~/.x0x
+test ! -e ~/.x0x/user.key && mv ~/Downloads/user.key ~/.x0x/user.key && chmod 600 ~/.x0x/user.key
+```
 
 **Check on both machines:**
 
@@ -352,6 +428,10 @@ Say it in plain words. Examples:
   was lost. Here's what happened: <one plain sentence>. Want me to try
   again?"
 
+If the result is LINKED and the person is happy with it, delete the
+backup on B (`rm -rf "$BK"`); it holds secrets. If the result is PARTIAL
+or FAILED, keep it until the person decides: try again or undo.
+
 Then add a collapsed section with the detail, for the agent or for anyone
 who helps the person:
 
@@ -365,6 +445,7 @@ Machine A: <this_machine_id>   Machine B: <this_machine_id>
 Device set: A lists [<ids>]; B lists [<ids>]; last_session_ok: <...>
 Agents on B: <labels, or none: no assistant installed>   setup test_message.delivered: <true|false|none>
 DM A->B: <first line; receipt; seen on B: yes/no>   DM B->A: <same>
+Backup on B: <folder, or deleted, or none>
 Missing: <items>   Failed command: <command>   Output: <last lines>
 Undo: see the table below
 </details>
@@ -375,14 +456,14 @@ Never put the key or its content in the report.
 ## Undo
 
 The person does not need to run these. If they ask to undo, say in plain
-words what you will undo ("I'll unlink your other computer and remove x0x's
-secret from it"), get a yes, then run the commands in this order. The order
-matters: if you delete the key while x0x is still running, the x0x app on B
-crashes and restarts in a loop ("user key is missing"), and B's other x0x
-work stops.
+words what you will undo ("I'll unlink your other computer and put its x0x
+settings back as they were"), get a yes, then run the steps in this order.
+The order matters: if you change x0x's files while x0x is still running, the
+x0x app on B can crash and restart in a loop ("user key is missing"), and
+B's other x0x work stops.
 
-Use what you wrote down in step 0 about B. Undo only what the link added.
-Never chmod `~/.x0x`.
+The undo restores B from the backup made in step 0. Never chmod `~/.x0x`;
+the restore puts back its mode as it was.
 
 **1. On A: take B out of the device set.**
 
@@ -398,16 +479,17 @@ If A's device list was empty before step 4, also run
 ```sh
 "$X0X" sync revoke <A_MACHINE_ID>
 "$X0X" harness remove <label>               # once for each assistant setup connected
-"$X0X" harness setup <label> --remove       # removes only x0x's own hook from the assistant's settings
+"$X0X" harness setup <label> --remove       # takes x0x's hook out of the assistant's settings
 ```
 
-`harness setup --remove` edits the assistant's settings file (for example
-`~/.claude/settings.json`) and removes only x0x's hook. Never delete that
-file, or any other settings file. If setup created it new on B, an empty
-`{}` may remain; leave it.
+What `harness setup --remove` does to the settings file (for example
+`~/.claude/settings.json`): it takes out x0x's hooks and keeps the rest. If
+the file held only x0x hooks, it deletes the whole file. It can leave an
+empty `~/.claude` folder behind. Step 4 fixes both: it puts the file back
+if it existed before, and removes the folder if x0x made it.
 
 **3. On B: stop the x0x app, so that it cannot restart.** Do this before
-you remove any file. Use the one that matches B:
+you touch any file. Use the one that matches B:
 
 ```sh
 launchctl bootout "gui/$(id -u)/com.saorsalabs.x0xd"     # macOS, with autostart
@@ -417,24 +499,52 @@ systemctl --user disable --now x0xd                      # Linux, with systemd
 
 Check that it is stopped: `"$X0X" health` must fail to connect.
 
-**4. On B: remove what the link added.** Only these, and only if they were
-not there before step 0:
+**4. On B: restore from the backup.** `BK` is the backup folder from step 0.
+First check it is there: `ls -l "$BK"` shows `manifest.txt` (and
+`state.tar.gz` if anything existed before). Then:
 
 ```sh
-rm ~/.x0x/user.key ~/.x0x/owner.json ~/.x0x/agent.cert ~/.x0x/owner-cert-journal.jsonl
+BK="<backup folder from step 0>"
+# 1. Remove the current state of every backed-up path (existed or not).
+grep -E '^(existed|absent) ' "$BK/manifest.txt" | cut -d' ' -f2- | while IFS= read -r P; do
+  case "$P" in "$HOME"/?*) rm -rf "$P" ;; esac
+done
+# 2. Put back what existed before, with its modes.
+[ -f "$BK/state.tar.gz" ] && tar -C "$HOME" -xpzf "$BK/state.tar.gz"
+# 3. Remove folders that x0x created, if empty (deepest first).
+for D in .grok/hooks .gemini/config .claude .gemini .grok; do
+  grep -qxF "dirabsent $HOME/$D" "$BK/manifest.txt" && rmdir "$HOME/$D" 2>/dev/null
+done
+# Linux: if a systemd unit was removed or restored
+command -v systemctl >/dev/null && systemctl --user daemon-reload 2>/dev/null
+cat "$BK/manifest.txt"
+```
+
+Check: each "existed" path is back, and each "absent" path is gone
+(including `~/.x0x` itself, and `~/.claude` if it was not there before).
+
+**No backup?** Only if the backup is missing (for example, B was linked
+with an older version of this page), remove these by hand instead, and only
+the ones that were not there before step 0:
+
+```sh
+rm -f ~/.x0x/user.key ~/.x0x/owner.json ~/.x0x/agent.cert ~/.x0x/owner-cert-journal.jsonl
 # x0x's data folder: ~/Library/Application Support/x0x on macOS, ~/.local/share/x0x on Linux
 D="$HOME/Library/Application Support/x0x"; [ -d "$D" ] || D="$HOME/.local/share/x0x"
-rm -f "$D/profile.json" "$D/rider-tokens.json"
-rm -rf "$D/sync"
+rm -f "$D/profile.json" "$D/rider-tokens.json" "$D/home.json" "$D/harnesses.json" \
+      "$D/named_groups.json" "$D/home-suite-groups.json" "$D/treekem/member-key-packages.json"
+rm -f "$D/treekem/<HOMEGROUP>.snap"        # <HOMEGROUP>: the home group id; the .snap that appeared since step 0
+rm -rf "$D/sync" "$D/harnesses"
 ```
 
 Also remove any other file or folder that appears in B's listing now but
-was not in the one from step 0 (for example `harnesses.json` and the
-`harnesses` folder, if no assistant was connected before). Leave
-`~/.x0x` itself, with its mode as it is.
+was not in the one from step 0. Leave `~/.x0x` itself, with its mode as
+it is. If `harness setup --remove` deleted an assistant settings file that
+existed before, you cannot get it back without a backup: tell the person
+plainly which assistant's settings were reset.
 
 **5. On B: put x0x back as it was.** If x0x was running before step 0, or
-autostart was on, start it again (it then has no owner, as before):
+autostart was on, start it again:
 
 ```sh
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.saorsalabs.x0xd.plist   # macOS, if autostart was on
@@ -442,8 +552,13 @@ systemctl --user enable --now x0xd                                              
 "$X0X" start                                                                          # running before, no autostart
 ```
 
-Check with `"$X0X" health`, and that `"$X0X" agent --json` shows no
-`user_id`.
+If x0x was not running and autostart was off before, leave it stopped.
+Check with `"$X0X" health` (if it should be running), and that
+`"$X0X" user-id inspect` shows what it showed in step 0 (no owner key, if B
+had none).
+
+**6. On B: delete the backup.** It holds secrets (B's own keys, and the
+owner key if B had it). Once the checks pass: `rm -rf "$BK"`.
 
 **Other cases**
 
