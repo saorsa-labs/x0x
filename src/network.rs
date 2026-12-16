@@ -15145,6 +15145,7 @@ mod tests {
                                 Arc::clone(&listener_tracker),
                                 crate::DialClaims::default(),
                                 Arc::new(crate::connect::ReconnectDiagnostics::new()),
+                                crate::ReconnectClassifyContext::default(),
                             );
                         }
                         Ok(_) => {}
@@ -15337,6 +15338,7 @@ mod tests {
             tracker,
             crate::DialClaims::default(),
             Arc::new(crate::connect::ReconnectDiagnostics::new()),
+            crate::ReconnectClassifyContext::default(),
         );
         if claim_during_wait {
             let mut reached_cache = false;
@@ -15466,6 +15468,7 @@ mod tests {
             tracker,
             crate::DialClaims::default(),
             Arc::clone(&diagnostics),
+            crate::ReconnectClassifyContext::default(),
         );
         // The second attempt starts only after the first dial returned.
         let mut counts = diagnostics.snapshot().bounded_redial;
