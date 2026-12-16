@@ -32,6 +32,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 PING_RE = re.compile(r"\[x0x-soak\]\s+seq=(\d+)\s+tx=(\d+)")
 PONG_RE = re.compile(r"\bpong\s+seq=(\d+)(?:\s+rx=(\d+))?", re.IGNORECASE)
+HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 FAILURE_RE = re.compile(r"wake failed|cannot take foreign wakes")
 RATE_LIMIT_RE = re.compile(r"wake failed \(rate_limited[^)]*\):.*?retry in ((?:\d+[hms]\s*)+)")
 
@@ -43,7 +44,10 @@ DEFAULT_TIMEOUT_SECS = 900
 DEFAULT_MIN_PINGS = 20
 CLOCK_TOLERANCE_MS = 2_000
 SEND_SLACK_MS = 15_000
-IDLE_SECS = 1.5
+# Matches rider_events_sse poll_tick (Duration::from_secs(2)) in src/server/routes/rider.rs.
+RIDER_SSE_POLL_SECS = 2.0
+IDLE_SECS = RIDER_SSE_POLL_SECS + 1.5
+DEFAULT_FETCH_BUDGET_SECS = 120.0
 NOTICE_JOIN_MS = 5_000
 PING_INSTRUCTION = " Reply with one line and nothing else: pong seq={seq} rx=<unix time now, in ms>"
 
@@ -111,6 +115,18 @@ def _decode_item(raw: Any) -> Optional[EventItem]:
     )
 
 
+def dedupe_events(items: Iterable[EventItem]) -> List[EventItem]:
+    """Deduplicate decoded events by non-zero row_id, keeping row_id order."""
+    by_id: Dict[int, EventItem] = {}
+    loose: List[EventItem] = []
+    for item in items:
+        if item.row_id:
+            by_id[item.row_id] = item
+        else:
+            loose.append(item)
+    return sorted(by_id.values(), key=lambda item: item.row_id) + loose
+
+
 def parse_events(text: str) -> List[EventItem]:
     """Parse SSE output, JSON lines, or an `inbox --json` document."""
     raws: List[Any] = []
@@ -133,17 +149,12 @@ def parse_events(text: str) -> List[EventItem]:
                 raws.append(json.loads(line))
             except json.JSONDecodeError:
                 continue
-    by_id: Dict[int, EventItem] = {}
-    loose: List[EventItem] = []
+    decoded: List[EventItem] = []
     for raw in raws:
         item = _decode_item(raw)
-        if item is None:
-            continue
-        if item.row_id:
-            by_id[item.row_id] = item
-        else:
-            loose.append(item)
-    return sorted(by_id.values(), key=lambda item: item.row_id) + loose
+        if item is not None:
+            decoded.append(item)
+    return dedupe_events(decoded)
 
 
 def parse_ping_log(text: str) -> List[PingRecord]:
@@ -220,7 +231,11 @@ def build_samples(
             "Capture events from the agent that sent the pings."
         )
 
-    replies = [item for item in all_items if not item.is_self and PONG_RE.search(item.body)]
+    replies = [
+        item
+        for item in all_items
+        if not item.is_self and not PING_RE.search(item.body) and PONG_RE.search(item.body)
+    ]
     notices = [item for item in all_items if not item.is_self and item.is_auto and FAILURE_RE.search(item.body)]
     if target:
         replies = [item for item in replies if item.author.startswith(target)]
@@ -662,8 +677,16 @@ def local_harness(x0x: List[str], label_or_id: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def fetch_events(x0x: List[str], label: str, after_id: int, seconds: float) -> str:
+def fetch_events(
+    x0x: List[str],
+    label: str,
+    after_id: int,
+    seconds: float,
+    idle_secs: float = IDLE_SECS,
+    stop_when_empty: bool = False,
+) -> str:
     """Capture stored events for `label` via `x0x harness events`."""
+    poll_sleep = min(0.1, max(0.01, idle_secs / 4.0))
     for attempt in range(8):
         proc = subprocess.Popen(
             [*x0x, "harness", "events", "--as", label, "--after-id", str(after_id)],
@@ -688,9 +711,11 @@ def fetch_events(x0x: List[str], label: str, after_id: int, seconds: float) -> s
         started = time.monotonic()
         while proc.poll() is None:
             now = time.monotonic()
-            if now - started >= seconds or (chunks and now - last_output[0] >= IDLE_SECS):
+            if now - started >= seconds or (
+                (chunks or stop_when_empty) and now - last_output[0] >= idle_secs
+            ):
                 break
-            time.sleep(0.1)
+            time.sleep(poll_sleep)
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -715,20 +740,39 @@ def fetch_events(x0x: List[str], label: str, after_id: int, seconds: float) -> s
     )
 
 
-def fetch_all_events(x0x: List[str], label: str, after_id: int, seconds: float) -> Tuple[str, int]:
+def fetch_all_events(
+    x0x: List[str],
+    label: str,
+    after_id: int,
+    seconds: float,
+    *,
+    budget_secs: Optional[float] = None,
+    idle_secs: float = IDLE_SECS,
+) -> Tuple[str, int]:
     """Read stored events in bounded passes until no new row id arrives."""
     text = ""
     last_id = after_id
-    for _ in range(200):
-        started = time.monotonic()
-        chunk = fetch_events(x0x, label, last_id, seconds)
-        ids = [item.row_id for item in parse_events(chunk)]
-        if not ids or max(ids) <= last_id:
+    total_budget = max(seconds, DEFAULT_FETCH_BUDGET_SECS) if budget_secs is None else budget_secs
+    deadline = time.monotonic() + total_budget
+    passes = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        chunk = fetch_events(
+            x0x,
+            label,
+            last_id,
+            min(seconds, remaining),
+            idle_secs=idle_secs,
+            stop_when_empty=passes > 0,
+        )
+        passes += 1
+        new_ids = [item.row_id for item in parse_events(chunk) if item.row_id > last_id]
+        if not new_ids:
             break
         text += chunk if chunk.endswith("\n") else chunk + "\n"
-        last_id = max(ids)
-        if time.monotonic() - started < seconds:
-            break
+        last_id = max(new_ids)
     return text, last_id
 
 
@@ -746,6 +790,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     items: List[EventItem] = []
     for path in args.events:
         items.extend(parse_events(Path(path).read_text(encoding="utf-8", errors="replace")))
+    items = dedupe_events(items)
     logged: List[PingRecord] = []
     for path in args.ping_log or []:
         logged.extend(parse_ping_log(Path(path).read_text(encoding="utf-8", errors="replace")))
@@ -777,9 +822,19 @@ def cmd_collect(args: argparse.Namespace) -> int:
 def cmd_run(args: argparse.Namespace) -> int:
     x0x = shlex.split(args.x0x)
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     target_entry = local_harness(x0x, args.to)
     wake_delay = args.wake_delay_secs
+
+    dm_target = args.to
+    if args.mode == "dm":
+        if target_entry is not None and target_entry.get("sub_agent_id"):
+            dm_target = str(target_entry["sub_agent_id"])
+        if not HEX64_RE.match(dm_target):
+            print(
+                f"error: --mode dm requires a 64-hex sub_agent_id for --to (or a locally registered label): {args.to}",
+                file=sys.stderr,
+            )
+            return 2
 
     if target_entry is not None:
         if wake_delay is None:
@@ -807,6 +862,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
+    out_dir.mkdir(parents=True, exist_ok=True)
     events_path = out_dir / "events.sse"
     pings_path = out_dir / "pings.log"
     started_ms = int(time.time() * 1000)
@@ -820,7 +876,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             if not args.bare:
                 body += PING_INSTRUCTION.format(seq=seq)
             if args.mode == "dm":
-                command = [*x0x, "harness", "dm", "--as", args.label, args.daemon, args.to, body]
+                command = [*x0x, "harness", "dm", "--as", args.label, args.daemon, dm_target, body]
             else:
                 command = [*x0x, "harness", "send", "--as", args.label]
                 if args.group:
@@ -847,7 +903,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     deadline = time.time() + args.wait
     samples, warnings = read_back()
-    while time.time() < deadline and any(s.outcome in ("pending", "unanswered") for s in samples):
+    while time.time() < deadline and any(s.outcome == "pending" for s in samples):
         time.sleep(10)
         samples, warnings = read_back()
 
@@ -1100,16 +1156,182 @@ def run_self_test() -> int:
         tmp = Path(tmpdir)
         sse_file = tmp / "events.sse"
         sse_file.write_text(sse, encoding="utf-8")
-        drop_file = tmp / "dropped.sse"
-        drop_file.write_text(
-            "\n".join(line for line in sse.splitlines() if "seq=7 " not in line) + "\n",
-            encoding="utf-8",
-        )
+        single_json = tmp / "single.json"
+        merged_json = tmp / "merged.json"
+        blocks = [block for block in sse.strip().split("\n\n") if block.strip()]
+        part1 = tmp / "part1.sse"
+        part2 = tmp / "part2.sse"
+        part1.write_text("\n\n".join(blocks[:35]) + "\n\n", encoding="utf-8")
+        part2.write_text("\n\n".join(blocks[21:]) + "\n\n", encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
-            rc_ok = main(["analyze", str(sse_file), "--now-ms", str(now), "--wake-delay-secs", "12"])
+            rc_ok = main(
+                [
+                    "analyze",
+                    str(sse_file),
+                    "--now-ms",
+                    str(now),
+                    "--wake-delay-secs",
+                    "12",
+                    "--json-out",
+                    str(single_json),
+                ]
+            )
+            rc_merged = main(
+                [
+                    "analyze",
+                    str(part1),
+                    str(part2),
+                    "--now-ms",
+                    str(now),
+                    "--wake-delay-secs",
+                    "12",
+                    "--json-out",
+                    str(merged_json),
+                ]
+            )
             rc_none = main(["analyze", str(sse_file), "--now-ms", str(now), "--min-pings", "25"])
         expect("analyze exit 0 with headline", rc_ok, 0)
+        expect("analyze multi-file exit 0", rc_merged, 0)
         expect("analyze exit 3 without headline", rc_none, 3)
+        expect(
+            "analyze deduplicates overlapping files",
+            json.loads(merged_json.read_text(encoding="utf-8")),
+            json.loads(single_json.read_text(encoding="utf-8")),
+        )
+
+        # Foreign pings carry PING_INSTRUCTION (`pong seq=N rx=...`); they must not count as replies.
+        foreign_ping = _synth_row(1, f"me -> @peer: [x0x-soak] seq=1 tx={base}", base, is_self=True, author=me, mentions=[peer])
+        foreign_ping += _synth_row(
+            2,
+            f"foreign -> @other: [x0x-soak] seq=1 tx={base + 1_000}" + PING_INSTRUCTION.format(seq=1),
+            base + 1_100,
+            author=foreign,
+            same_owner=False,
+        )
+        fp_samples, fp_warnings = build_samples(parse_events(foreign_ping), [], now, 900_000)
+        expect("foreign ping instruction ignored as reply", [s.outcome for s in fp_samples], ["unanswered"])
+        expect("foreign ping leaves no stray pong warning", any("match no ping" in w for w in fp_warnings), False)
+
+        expect("idle cutoff exceeds daemon poll interval", IDLE_SECS > RIDER_SSE_POLL_SECS, True)
+        calls_log = tmp / "calls.log"
+        fake_x0x = tmp / "fake_x0x.py"
+        fake_x0x.write_text(
+            "\n".join(
+                [
+                    "import base64, json, sys, time",
+                    "from pathlib import Path",
+                    f"calls_log = Path({str(calls_log)!r})",
+                    "args = sys.argv[1:]",
+                    "if args[:2] == ['harness', 'list']:",
+                    "    print(json.dumps({'harnesses': [{'label': 'off-target', 'sub_agent_id': 'e' * 64, 'auto_wake': False}]}))",
+                    "    sys.exit(0)",
+                    "if args[:2] == ['harness', 'events']:",
+                    "    after_id = int(args[args.index('--after-id') + 1])",
+                    "    with calls_log.open('a', encoding='utf-8') as f:",
+                    "        f.write(f'{after_id}\\n')",
+                    "    def emit_batch(start_id, end_id):",
+                    "        for rid in range(start_id, end_id + 1):",
+                    "            raw = {",
+                    "                'id': rid,",
+                    "                'body_b64': base64.b64encode(f'msg {rid}'.encode()).decode('ascii'),",
+                    "                'is_self': False,",
+                    "                'same_owner': True,",
+                    "                'sent_at_ms': 1_800_000_000_000 + rid,",
+                    "                'seen_at_ms': 1_800_000_000_000 + rid,",
+                    "                'author_agent': 'b' * 64,",
+                    "                'rider_provenance': {'sub_agent_id': 'b' * 64},",
+                    "                'mentions': [],",
+                    "                'scope': 'group:' + 'c' * 64,",
+                    "            }",
+                    "            sys.stdout.write(f'id: {rid}\\nevent: inbox\\ndata: {json.dumps(raw)}\\n\\n')",
+                    "        sys.stdout.flush()",
+                    "    if after_id < 320:",
+                    "        b1_end = min(after_id + 100, 320)",
+                    "        emit_batch(after_id + 1, b1_end)",
+                    "        if b1_end < 320:",
+                    "            time.sleep(0.05)",
+                    "            emit_batch(b1_end + 1, min(b1_end + 100, 320))",
+                    "    time.sleep(10.0)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        fake_cmd = [sys.executable, str(fake_x0x)]
+        all_sse, last_id = fetch_all_events(fake_cmd, "sender", 0, 2.0, budget_secs=15.0, idle_secs=0.25)
+        parsed_all = parse_events(all_sse)
+        expect("pagination last_id", last_id, 320)
+        expect("pagination total items", len(parsed_all), 320)
+        expect("pagination contiguous ids", [item.row_id for item in parsed_all], list(range(1, 321)))
+        expect(
+            "pagination after_id sequence",
+            [int(line) for line in calls_log.read_text(encoding="utf-8").splitlines()],
+            [0, 200, 320],
+        )
+
+        budget_log = tmp / "budget_calls.log"
+        budget_x0x = tmp / "budget_x0x.py"
+        budget_x0x.write_text(
+            "\n".join(
+                [
+                    "import base64, json, sys, time",
+                    "from pathlib import Path",
+                    f"calls_log = Path({str(budget_log)!r})",
+                    "args = sys.argv[1:]",
+                    "after_id = int(args[args.index('--after-id') + 1])",
+                    "with calls_log.open('a', encoding='utf-8') as f:",
+                    "    f.write(f'{after_id}\\n')",
+                    "for rid in range(after_id + 1, after_id + 101):",
+                    "    raw = {'id': rid, 'body_b64': base64.b64encode(b'x').decode('ascii'), 'is_self': False, 'same_owner': True, 'sent_at_ms': 1, 'seen_at_ms': 1, 'author_agent': 'b'*64, 'rider_provenance': {'sub_agent_id': 'b'*64}, 'mentions': [], 'scope': 'group:' + 'c'*64}",
+                    "    sys.stdout.write(f'id: {rid}\\nevent: inbox\\ndata: {json.dumps(raw)}\\n\\n')",
+                    "sys.stdout.flush()",
+                    "time.sleep(10.0)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        _, budget_last_id = fetch_all_events(
+            [sys.executable, str(budget_x0x)], "sender", 0, 2.0, budget_secs=0.3, idle_secs=0.6
+        )
+        expect("pagination respects time budget", budget_last_id, 100)
+        expect(
+            "pagination budget stops after 1 pass",
+            [int(line) for line in budget_log.read_text(encoding="utf-8").splitlines()],
+            [0],
+        )
+
+        x0x_str = " ".join(shlex.quote(part) for part in fake_cmd)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc_dm_bad = main(
+                [
+                    "run",
+                    "--as",
+                    "sender",
+                    "--to",
+                    "remote-label",
+                    "--mode",
+                    "dm",
+                    "--daemon",
+                    "d" * 64,
+                    "--x0x",
+                    x0x_str,
+                ]
+            )
+            rc_auto_off = main(
+                [
+                    "run",
+                    "--as",
+                    "sender",
+                    "--to",
+                    "off-target",
+                    "--force",
+                    "--x0x",
+                    x0x_str,
+                ]
+            )
+        expect("dm unresolved label exits 2", rc_dm_bad, 2)
+        expect("auto_wake off exits 2 even with --force", rc_auto_off, 2)
 
     if failures:
         for failure in failures:
@@ -1180,7 +1402,11 @@ def main(argv: List[str]) -> int:
 
     run = commands.add_parser("run", help="send pings, collect events, and print the report")
     run.add_argument("--as", dest="label", required=True, help="sending agent label")
-    run.add_argument("--to", required=True, help="target label or 64-hex sub_agent_id")
+    run.add_argument(
+        "--to",
+        required=True,
+        help="target label or 64-hex sub_agent_id (64-hex required for --mode dm unless registered locally)",
+    )
     run.add_argument("--mode", choices=("send", "dm"), default="send", help="send: group mention (default); dm: direct message")
     run.add_argument("--daemon", help="daemon agent id when --mode dm is set")
     run.add_argument("--group", help="group id when --mode send is set")
@@ -1191,7 +1417,11 @@ def main(argv: List[str]) -> int:
     run.add_argument("--after-id", type=int, default=0, help=argparse.SUPPRESS)
     run.add_argument("--fetch-seconds", type=float, default=10.0, help=argparse.SUPPRESS)
     run.add_argument("--bare", action="store_true", help="send only `[x0x-soak] seq=<n> tx=<ms>` without instruction text")
-    run.add_argument("--force", action="store_true", help="send even if local wake limits would be exceeded")
+    run.add_argument(
+        "--force",
+        action="store_true",
+        help="send even if local wake limits would be exceeded (still exits 2 if auto_wake is off)",
+    )
     run.add_argument("--out-dir", default="wake-timing-run", help="directory for events.sse and pings.log (default %(default)s)")
     run.add_argument("--x0x", default=default_x0x(), help="x0x CLI command (default %(default)s)")
     _add_report_options(run)

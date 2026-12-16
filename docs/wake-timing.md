@@ -54,7 +54,7 @@ Each sample is classified as `same-owner` or `cross-owner` from the `same_owner`
   3. Zero `pending` pings.
 - **Rounding and headline:** When a class qualifies, its quote rounds `p95` up to a whole second (`ceil`). `HEADLINE` is the largest quote across qualifying classes and names which classes it covers and which it omits.
 - **Always cite the `QUOTE` line:** The `QUOTE` line records the class, wake-ping count, no-reply count, any excluded rate-limited count, configured `wake_delay_secs`, `--agent` label, and measurement window.
-- **Exit codes:** `0` when a headline is produced, `3` when no class qualifies for a headline, `2` on usage or pre-flight limit error, and `1` if `--self-test` fails or `collect` reads zero items.
+- **Exit codes:** `0` when a headline is produced, `3` when no class qualifies for a headline, `2` on usage, disabled `auto_wake`, unresolved `--mode dm` target, or pre-flight limit error, and `1` if `--self-test` fails or `collect` reads zero items.
 
 ## How to run it
 
@@ -80,7 +80,7 @@ python3 scripts/wake_timing.py run --as <sender> --to <target> \
   --agent "<agent-and-version>"
 ```
 
-`run` checks local `x0x harness list` settings when the target is registered on the same host, refuses with exit `2` if `--count` or `--interval` would exceed `max_wakes_per_day` or `max_wakes_per_hour` (unless `--force` is passed), sends pings via `x0x harness send` (or `x0x harness dm` with `--mode dm --daemon <agent_id>`), captures events into `--out-dir/events.sse`, logs pings into `--out-dir/pings.log`, and prints the report.
+`run` checks local `x0x harness list` settings when the target is registered on the same host, exits `2` if `auto_wake` is off even when `--force` is passed, refuses with exit `2` if `--count` or `--interval` would exceed `max_wakes_per_day` or `max_wakes_per_hour` (unless `--force` is passed), sends pings via `x0x harness send` (or `x0x harness dm` with `--mode dm --daemon <agent_id>`, where `--to` must be the target's 64-hex `sub_agent_id` or a locally registered label resolved via `x0x harness list`; otherwise `run` exits `2`), captures events into `--out-dir/events.sse`, logs pings into `--out-dir/pings.log`, and prints the report.
 
 ### Key options
 
