@@ -89,10 +89,26 @@ their window) are informational: investigate but they do not fail the run.
 
 Everything needed to triage is under `$OUT`: `report.json` has every gate's
 evidence, per-node resource series and fault observations; `nodes/<n>/daemon.log`
-is each daemon's full log; `wire-*.log` is each peer's action trace. Attach the
-whole `$OUT` directory (minus key material, which the harness never prints) to
-the bug. To reproduce one scenario in minutes rather than hours, re-run with
-`--duration 10m --profile dev` and the same seed.
+is each daemon's full log; `wire-*.log` is each peer's action trace.
+
+`$OUT` also holds every node's secrets, so do not attach it as it is. The
+harness never prints key material to its logs, but each node keeps under
+`$OUT/nodes/<n>/`:
+
+- `identity/`: the node's machine, agent and (if used) user keys;
+- `data/`: its state, including the `api-token` file;
+- `home/`: its home directory.
+
+Leave those three out when you attach the run, for example:
+
+```sh
+tar -czf hsoak-run.tgz -C "$OUT" \
+  --exclude='nodes/*/identity' --exclude='nodes/*/data' --exclude='nodes/*/home' .
+```
+
+This keeps `report.json`, every `nodes/<n>/daemon.log` and the
+`wire-*.log` traces. To reproduce one scenario in minutes rather than hours,
+re-run with `--duration 10m --profile dev` and the same seed.
 
 ## Tuning thresholds
 

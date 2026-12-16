@@ -264,7 +264,7 @@ class GroupWorkload:
             for m in self.members:
                 if seen[m.name] or not m.running():
                     continue
-                if self._member_saw(m, marker):
+                if self._member_saw(m, marker) is True:
                     seen[m.name] = True
             if all(seen.values()):
                 break
@@ -272,10 +272,17 @@ class GroupWorkload:
         self.message_convergence = {"ok": all(seen.values()), "seen": seen, "marker": marker}
         return self.message_convergence
 
-    def _member_saw(self, m: Daemon, marker: str) -> bool:
+    def _member_saw(self, m: Daemon, marker: str) -> bool | None:
+        """True if ``m`` holds the marker; False if every read succeeded and
+        none holds it; None if a read failed and the marker was not found
+        (unreachable member or REST error: could not check)."""
+        unchecked = False
         for path in (f"/groups/{self.group_id}/messages?limit=200",
                      f"/history?scope=group:{self.stable_id}&limit=200"):
             body = m.try_get(path, timeout=15)
+            if body is None:
+                unchecked = True
+                continue
             blob = str(body)
             if marker in blob:
                 return True
@@ -285,7 +292,7 @@ class GroupWorkload:
                 p = _row_payload_b64(row)
                 if p and marker.encode() in unb64(p):
                     return True
-        return False
+        return None if unchecked else False
 
 
 # ── KV workload ───────────────────────────────────────────────────────────

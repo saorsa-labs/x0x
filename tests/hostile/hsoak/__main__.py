@@ -269,7 +269,7 @@ def main(argv=None):
 
         # ── reconcile correctness after the faults ──────────────────────
         nodes_by_name = {n.name: n for n in cluster.all_daemons}
-        if group.converge_membership:
+        if group.created:
             group_message = group.converge_message(timeout_s=min(90.0, duration_s * 0.3))
         workload_summary = {
             "dm": dm.reconcile(nodes_by_name, settle_s=min(25.0, max(10.0, duration_s * 0.05))),

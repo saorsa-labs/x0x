@@ -9,6 +9,7 @@ REST call still goes to ``127.0.0.1``.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shlex
@@ -188,6 +189,16 @@ class Host:
     def tail(self, path: str, max_bytes: int) -> str:
         raise NotImplementedError
 
+    def read_from(self, path: str, offset: int, max_bytes: int) -> tuple[int, bytes] | None:
+        """Up to ``max_bytes`` raw bytes of ``path`` starting at byte ``offset``.
+
+        Returns ``(size, data)``, where ``size`` is the file's current size, or
+        ``None`` when the file cannot be read. When ``offset`` is at or past the
+        end, ``data`` is empty; a ``size`` below the caller's offset means the
+        file shrank (rotated or truncated) and the caller resets.
+        """
+        raise NotImplementedError
+
     def put(self, local: Path, remote: str) -> None:
         raise NotImplementedError
 
@@ -298,6 +309,18 @@ class LocalHost(Host):
         except OSError:
             return ""
 
+    def read_from(self, path, offset, max_bytes):
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                if offset >= size:
+                    return size, b""
+                fh.seek(offset)
+                return size, fh.read(max_bytes)
+        except OSError:
+            return None
+
     def put(self, local, remote):
         if Path(local).resolve() != Path(remote).resolve():
             import shutil
@@ -390,6 +413,27 @@ class SshHost(Host):
     def tail(self, path, max_bytes):
         rc, out, _ = self.run(["tail", "-c", str(int(max_bytes)), path], timeout=30)
         return out if rc == 0 else ""
+
+    def read_from(self, path, offset, max_bytes):
+        # Size on the first line, then the byte range base64-encoded so byte
+        # offsets stay exact through the text-mode ssh pipe.
+        q = shlex.quote(path)
+        script = (f"wc -c < {q} | tr -d ' ' && "
+                  f"tail -c +{int(offset) + 1} {q} | head -c {int(max_bytes)} | base64")
+        rc, out, _ = self.run(["sh", "-c", script], timeout=60)
+        if rc != 0:
+            return None
+        first, _, rest = out.partition("\n")
+        try:
+            size = int(first.strip())
+        except ValueError:
+            return None
+        if offset >= size:
+            return size, b""
+        try:
+            return size, base64.b64decode(rest)
+        except (ValueError, TypeError):
+            return None
 
     def put(self, local, remote):
         with open(local, "rb") as fh:

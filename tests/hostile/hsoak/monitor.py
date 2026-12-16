@@ -25,6 +25,10 @@ PANIC_RE = re.compile(r"(panicked at|RUST_BACKTRACE|stack backtrace:|fatal runti
                       r"SIGSEGV|SIGABRT|memory allocation of)", re.IGNORECASE)
 SQLITE_RE = re.compile(r"(SQLITE_CORRUPT|database disk image is malformed|database or disk is full|"
                        r"SQLITE_FULL|SQLITE_IOERR)", re.IGNORECASE)
+# Log scanning reads forward from a tracked offset in chunks of this size,
+# at most this many chunks per sample.
+LOG_SCAN_CHUNK = 1_000_000
+LOG_SCAN_MAX_CHUNKS = 16
 ERROR_RE = re.compile(r'(\bERROR\b|"level"\s*:\s*"ERROR")')
 # Only a real trip, never the startup INFO "armed" line (which itself
 # contains the words "watchdog", "unserved", "miss_threshold" and
@@ -57,6 +61,7 @@ class NodeSeries:
     role: str
     samples: list[dict] = field(default_factory=list)
     log_offset: int = 0
+    log_resets: int = 0
     error_lines: list[str] = field(default_factory=list)
     panic_lines: list[str] = field(default_factory=list)
     sqlite_lines: list[str] = field(default_factory=list)
@@ -173,10 +178,35 @@ class Monitor(threading.Thread):
         return out
 
     def _scan_log(self, node, s: NodeSeries) -> None:
-        text = node.host.tail(node.log_path, 200_000)
-        # Re-scan from the recorded offset within the tail window.
-        lines = text.splitlines()
-        for line in lines[-2000:]:
+        # Read forward from the byte offset the last scan stopped at, so no
+        # line is missed between samples however fast the log grows. A file
+        # smaller than the offset was rotated or truncated (a restart can
+        # recreate it): start again from the beginning.
+        for _ in range(LOG_SCAN_MAX_CHUNKS):
+            got = node.host.read_from(node.log_path, s.log_offset, LOG_SCAN_CHUNK)
+            if got is None:
+                return
+            size, data = got
+            if size < s.log_offset:
+                s.log_offset = 0
+                s.log_resets += 1
+                continue
+            if not data:
+                return
+            end = data.rfind(b"\n")
+            if end < 0:
+                if len(data) < LOG_SCAN_CHUNK:
+                    return  # an unfinished last line; read it whole next time
+                end = len(data) - 1  # a line longer than a chunk: scan it in parts
+            s.log_offset += end + 1
+            self._scan_lines(data[: end + 1].decode("utf-8", errors="replace"), s)
+            if len(data) < LOG_SCAN_CHUNK:
+                return
+        # Still behind after the per-sample cap. The offset is kept, so the
+        # next sample carries on from here and nothing is skipped.
+
+    def _scan_lines(self, text: str, s: NodeSeries) -> None:
+        for line in text.splitlines():
             if PANIC_RE.search(line) and line not in s.panic_lines[-5:]:
                 s.panic_lines.append(line.strip()[:500])
             if SQLITE_RE.search(line) and line not in s.sqlite_lines[-5:]:

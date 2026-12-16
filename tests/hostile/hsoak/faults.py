@@ -267,11 +267,20 @@ class RemovedMemberChatter(FaultScenario):
             sends.append(r["status"])
             time.sleep(2.0)
         eff.observations["post_removal_send_statuses"] = sends
-        # Did any honest member see the post-removal marker?
+        # Did any honest member see the post-removal marker? True = leaked,
+        # False = checked and absent, None = could not check (member down or
+        # its REST reads failed). None is inconclusive, never "no leak".
         leaked = {}
         for m in self.group.members:
-            if m.running():
-                leaked[m.name] = self.group._member_saw(m, marker)
+            saw = None
+            for attempt in range(3):
+                if not m.running():
+                    break
+                saw = self.group._member_saw(m, marker)
+                if saw is not None:
+                    break
+                time.sleep(2.0)
+            leaked[m.name] = saw
         eff.observations["post_removal_marker"] = marker
         eff.observations["leaked_to"] = leaked
         eff.ended_ms = now_ms()

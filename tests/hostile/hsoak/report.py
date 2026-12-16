@@ -236,14 +236,32 @@ def _fault_gates(eff: dict) -> list[Gate]:
             hard=False,
         ))
     elif name == "removed_member_chatter":
-        leaked = {k: v for k, v in obs.get("leaked_to", {}).items() if v}
-        out.append(Gate(
-            "fault.removed_member.no_leak",
-            "fail" if leaked else "pass",
-            "a removed member's post-removal message reached an honest member" if leaked
-            else "no post-removal message leaked to honest members",
-            evidence=obs,
-        ))
+        checks = obs.get("leaked_to")
+        if checks is None:
+            # The scenario stopped before its check (no rogue, no group, or
+            # the rogue could not join): nothing was graded.
+            out.append(Gate(
+                "fault.removed_member.no_leak", "skip",
+                "post-removal check did not run: " + "; ".join(eff.get("notes") or ["no observations"]),
+                evidence=obs, hard=False,
+            ))
+        else:
+            leaked = sorted(k for k, v in checks.items() if v is True)
+            unchecked = sorted(k for k, v in checks.items() if v is None)
+            if leaked:
+                status = "fail"
+                detail = f"a removed member's post-removal message reached {', '.join(leaked)}"
+            elif unchecked or not checks:
+                # Could not check every honest member: inconclusive, which
+                # fails the gate rather than passing it as "no leak".
+                status = "fail"
+                detail = ("inconclusive: could not check "
+                          + (", ".join(unchecked) if unchecked else "any honest member")
+                          + " for the post-removal message")
+            else:
+                status = "pass"
+                detail = f"no post-removal message leaked to {len(checks)} honest member(s)"
+            out.append(Gate("fault.removed_member.no_leak", status, detail, evidence=obs))
     elif name == "reconnect_churn":
         rc = obs.get("reconnected")
         out.append(Gate(
