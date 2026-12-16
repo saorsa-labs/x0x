@@ -18,6 +18,37 @@ pub(crate) fn shim_active() -> bool {
     }
 }
 
+/// Serializes tests that toggle `W3H_SHIM_ACTIVE` and restores the previous
+/// value on drop.
+#[cfg(test)]
+pub(crate) struct W3hShimEnvGuard {
+    prev: Option<std::ffi::OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl W3hShimEnvGuard {
+    pub(crate) fn arm() -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = std::env::var_os("W3H_SHIM_ACTIVE");
+        std::env::set_var("W3H_SHIM_ACTIVE", "1");
+        Self { prev, _lock: lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for W3hShimEnvGuard {
+    fn drop(&mut self) {
+        match self.prev.take() {
+            Some(val) => std::env::set_var("W3H_SHIM_ACTIVE", val),
+            None => std::env::remove_var("W3H_SHIM_ACTIVE"),
+        }
+    }
+}
+
 #[cfg(not(test))]
 pub(crate) mod fs {
     pub use tokio::fs::{

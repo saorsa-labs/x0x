@@ -1165,10 +1165,9 @@ async fn write_private_bytes_durable_guarded_after_rename(
         unique
     ));
 
-    // Durable point 1: stage inline at mode 0600 and fsync before the rename
-    // (inline std::fs avoids blocking-pool stalls under W3-H paused clocks).
-    if let Err(err) = crate::secret_file::write_staged_secret_file_sync(&tmp_path, &bytes) {
-        let _ = std::fs::remove_file(&tmp_path);
+    // Durable point 1: stage at mode 0600 and fsync before the rename
+    // (`write_staged_secret_file` runs inline under W3-H and on spawn_blocking otherwise).
+    if let Err(err) = crate::secret_file::write_staged_secret_file(&tmp_path, &bytes).await {
         return Err(DurableWriteError::BeforeRename(err));
     }
 
@@ -1800,21 +1799,44 @@ pub(crate) async fn void_user_disclosure_consent(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
             // A 0500 directory blocks temp creation/rename but still lets the
-            // owner truncate an existing file in place.
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .create(false)
-                .open(path)
-                .map_err(IdentityError::from)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = file.metadata().map_err(IdentityError::from)?.permissions();
-                perms.set_mode(0o600);
-                file.set_permissions(perms).map_err(IdentityError::from)?;
-            }
-            file.sync_all().map_err(IdentityError::from)
+            // owner truncate an existing regular file in place (never follow symlinks).
+            let path = path.to_path_buf();
+            crate::secret_file::run_blocking(move || {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing to truncate non-regular consent file: {}",
+                                path.display()
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(err);
+                    }
+                    Err(meta_err) => return Err(meta_err),
+                }
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).truncate(true).create(false);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NOFOLLOW);
+                }
+                let file = options.open(&path)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = file.metadata()?.permissions();
+                    perms.set_mode(0o600);
+                    file.set_permissions(perms)?;
+                }
+                file.sync_all()
+            })
+            .await
+            .map_err(IdentityError::from)
         }
         Err(err) => Err(IdentityError::from(err)),
     }
@@ -3795,23 +3817,6 @@ mod tests {
         );
     }
 
-    /// Restores `W3H_SHIM_ACTIVE` on drop so an early return / panic cannot
-    /// leak the env into another test in the same process.
-    struct W3hShimEnvGuard;
-    impl W3hShimEnvGuard {
-        fn arm() -> Self {
-            // SAFETY: test-only env mutation; Drop restores.
-            std::env::set_var("W3H_SHIM_ACTIVE", "1");
-            Self
-        }
-    }
-    impl Drop for W3hShimEnvGuard {
-        fn drop(&mut self) {
-            // SAFETY: paired with [`W3hShimEnvGuard::arm`].
-            std::env::remove_var("W3H_SHIM_ACTIVE");
-        }
-    }
-
     /// #1245: with the W3-H shim env set, durable create/write/sync must
     /// run inline on the current-thread runtime so an occupied blocking
     /// pool worker cannot stall the write (same-instant wakeup cause).
@@ -3819,13 +3824,13 @@ mod tests {
     /// paused auto-advance, so a virtual sleep cannot detect the stall.
     #[test]
     fn write_private_bytes_durable_is_inline_when_shim_env_set() {
+        let _shim_env = crate::w3h_inline::W3hShimEnvGuard::arm();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
             .build()
             .expect("current-thread runtime");
         rt.block_on(async {
-            let _shim_env = W3hShimEnvGuard::arm();
             let (lock_tx, lock_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let blocker = tokio::task::spawn_blocking(move || {
@@ -4029,6 +4034,60 @@ mod tests {
                 .await
                 .expect("consent void, including the file fsync");
             assert_eq!(std::fs::read(&path).expect("read voided record").len(), 0);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn void_user_disclosure_consent_fallback_refuses_symlink_in_0500_dir() {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let dir = tempfile::tempdir().expect("tempdir");
+
+            let target = dir.path().join("target.bin");
+            std::fs::write(&target, b"keep-target").expect("seed target");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod target");
+
+            let ro_dir = dir.path().join("ro");
+            std::fs::create_dir(&ro_dir).expect("mkdir ro");
+            let link = ro_dir.join(USER_CONSENT_FILE);
+            symlink(&target, &link).expect("symlink consent");
+            let regular = ro_dir.join("regular-consent.bin");
+            std::fs::write(&regular, b"consented-bytes").expect("seed regular");
+            std::fs::set_permissions(&regular, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod regular");
+
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500))
+                .expect("chmod 0500");
+            let link_res = void_user_disclosure_consent(&link).await;
+            let regular_res = void_user_disclosure_consent(&regular).await;
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("restore 0700");
+
+            assert!(link_res.is_err(), "symlink fallback must fail closed");
+            assert!(std::fs::symlink_metadata(&link)
+                .expect("lstat link")
+                .file_type()
+                .is_symlink());
+            assert_eq!(std::fs::read(&target).expect("target"), b"keep-target");
+            assert_eq!(
+                std::fs::symlink_metadata(&target)
+                    .expect("target meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+
+            regular_res.expect("regular file in 0500 dir voids in place");
+            assert_eq!(std::fs::read(&regular).expect("read voided"), b"");
+            assert_eq!(
+                std::fs::symlink_metadata(&regular)
+                    .expect("regular meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
         }
 
         #[tokio::test]

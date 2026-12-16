@@ -2161,30 +2161,13 @@ fn draw_exact(buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// Restores `W3H_SHIM_ACTIVE` on drop so an early `?` / panic cannot leak
-/// the env into another test in the same process.
-struct W3hShimEnvGuard;
-impl W3hShimEnvGuard {
-    fn arm() -> Self {
-        // SAFETY: test-only env mutation; Drop restores.
-        std::env::set_var("W3H_SHIM_ACTIVE", "1");
-        Self
-    }
-}
-impl Drop for W3hShimEnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: paired with [`W3hShimEnvGuard::arm`].
-        std::env::remove_var("W3H_SHIM_ACTIVE");
-    }
-}
-
 /// #1245: with the W3-H shim env set, history `run_blocking` runs inline so
 /// a completion cannot reorder other ready tasks via the blocking pool.
 #[test]
 fn w3h_run_blocking_is_inline_when_shim_env_set() -> Result<()> {
+    let _shim_env = crate::w3h_inline::W3hShimEnvGuard::arm();
     super::block_on_paused(async move {
         let runtime_tid = std::thread::current().id();
-        let _shim_env = W3hShimEnvGuard::arm();
         let blocking_tid = std::sync::Arc::new(std::sync::Mutex::new(None));
         let slot = std::sync::Arc::clone(&blocking_tid);
         let value = crate::history::run_blocking(move || {

@@ -1699,15 +1699,12 @@ impl OwnerSyncStore {
     }
 
     /// Write `bytes` to a unique temp file next to `path` and fsync it.
-    /// Returns the temp path; on error the temp file is removed.
+    /// Returns the temp path; on error `write_staged_secret_file` cleans up any file it created.
     async fn stage_file(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("tmp-{}-{unique}", std::process::id()));
-        if let Err(err) = crate::secret_file::write_staged_secret_file(&tmp, bytes).await {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
+        crate::secret_file::write_staged_secret_file(&tmp, bytes).await?;
         Ok(tmp)
     }
 

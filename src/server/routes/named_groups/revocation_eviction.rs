@@ -5300,10 +5300,7 @@ pub(super) async fn write_bytes_durably(
         }
     };
     let temp = path.with_file_name(format!("{file_name}.tmp-{suffix}"));
-    if let Err(error) = crate::secret_file::write_staged_secret_file(&temp, bytes).await {
-        let _ = crate::w3h_inline::fs::remove_file(&temp).await;
-        return Err(error);
-    }
+    crate::secret_file::write_staged_secret_file(&temp, bytes).await?;
     if let Err(error) = crate::w3h_inline::fs::rename(&temp, path).await {
         let _ = crate::w3h_inline::fs::remove_file(&temp).await;
         return Err(error);

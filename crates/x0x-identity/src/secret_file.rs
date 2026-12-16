@@ -44,7 +44,8 @@ pub fn write_secret_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 ///
 /// Missing parent directories are created with mode `0700` on Unix. If `path`
 /// already exists (including as a symlink), this returns
-/// [`io::ErrorKind::AlreadyExists`] without modifying it.
+/// [`io::ErrorKind::AlreadyExists`] without modifying it. Falls back to an
+/// exclusive `create_new` write when the filesystem does not support hard links.
 ///
 /// # Errors
 ///
@@ -63,7 +64,36 @@ pub fn write_new_secret_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = stage_temp_file(dir, file_name, bytes)?;
     let link_result = fs::hard_link(&tmp, path);
     let _ = fs::remove_file(&tmp);
-    link_result?;
+    match link_result {
+        Ok(()) => sync_parent(dir),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+        Err(_) => write_new_secret_file_direct(path, dir, bytes),
+    }
+}
+
+fn write_new_secret_file_direct(path: &Path, dir: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let write_res = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
     sync_parent(dir)
 }
 
@@ -88,7 +118,14 @@ pub fn ensure_secret_dir(dir: &Path) -> io::Result<()> {
                 format!("path exists and is not a directory: {}", dir.display()),
             ));
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(dir).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("path exists and is a dangling symlink: {}", dir.display()),
+                ));
+            }
+        }
         Err(err) => return Err(err),
     }
 
@@ -451,6 +488,65 @@ mod tests {
         {
             assert_eq!(unix_mode(&fresh), 0o600);
             assert_eq!(unix_mode(&dir.path().join("keys")), 0o700);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_secret_dir_rejects_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_target = dir.path().join("missing_target");
+        let link = dir.path().join("dangling_dir");
+        symlink(&missing_target, &link).expect("create dangling symlink");
+
+        let err = ensure_secret_dir(&link).expect_err("dangling symlink must fail");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        let child_err =
+            ensure_secret_dir(&link.join("child")).expect_err("child under dangling symlink");
+        assert!(
+            matches!(
+                child_err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
+            ),
+            "unexpected error kind: {child_err:?}"
+        );
+
+        let meta = fs::symlink_metadata(&link).expect("lstat dangling");
+        assert!(meta.file_type().is_symlink());
+        assert!(!missing_target.exists());
+    }
+
+    #[test]
+    fn write_new_secret_file_direct_creates_exclusive_0600_and_refuses_existing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fresh = dir.path().join("direct.key");
+        write_new_secret_file_direct(&fresh, dir.path(), b"direct-secret")
+            .expect("direct exclusive create");
+        assert_eq!(fs::read(&fresh).expect("read"), b"direct-secret");
+        #[cfg(unix)]
+        assert_eq!(unix_mode(&fresh), 0o600);
+
+        let err = write_new_secret_file_direct(&fresh, dir.path(), b"overwrite")
+            .expect_err("must refuse existing file");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&fresh).expect("read intact"), b"direct-secret");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = dir.path().join("direct-target.txt");
+            fs::write(&target, b"target-data").expect("seed target");
+            let link = dir.path().join("direct.link");
+            symlink(&target, &link).expect("create symlink");
+            let err = write_new_secret_file_direct(&link, dir.path(), b"overwrite")
+                .expect_err("must refuse existing symlink");
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            assert!(fs::symlink_metadata(&link)
+                .expect("lstat")
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read(&target).expect("target intact"), b"target-data");
         }
     }
 }
