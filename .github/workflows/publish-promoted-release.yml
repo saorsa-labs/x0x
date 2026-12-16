@@ -388,7 +388,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      # Pinned to a master commit (channel branches are force-pushed); toolchain set explicitly.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Verify tag matches all workspace crate versions
         env:
@@ -420,7 +423,8 @@ jobs:
 
       - name: Publish workspace in dependency order
         env:
-          CRATES_OIDC: ${{ vars.CRATES_OIDC }}
+          # Same case-insensitive expression as the auth step's if, so the guard below matches it.
+          CRATES_OIDC: ${{ vars.CRATES_OIDC == 'true' }}
           OIDC_TOKEN: ${{ steps.auth.outputs.token }}
           # OIDC token when enabled; otherwise the shared org CARGO_REGISTRY_TOKEN secret.
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
@@ -472,7 +476,7 @@ jobs:
             echo "$output"
             if [ "$status" -eq 0 ]; then
               echo "::notice::$c $v uploaded to crates.io"
-            elif echo "$output" | grep -qiE "already (uploaded|exists)"; then
+            elif grep -qiE "already (uploaded|exists)" <<< "$output"; then
               echo "::notice::$c $v already on crates.io — treating as success"
             else
               echo "::error::cargo publish -p $c failed (exit $status); see log above"
