@@ -994,6 +994,8 @@ pub(in crate::server) fn is_retryable(error: &DmError) -> bool {
             | DmError::RecipientKeyUnavailable(_)
             | DmError::RecipientKeyInvalid(_)
             | DmError::RecipientCapabilityPending { .. }
+            | DmError::NoConnectivity(_)
+            | DmError::PublishFailed(_)
     )
 }
 

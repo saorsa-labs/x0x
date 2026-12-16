@@ -4109,3 +4109,67 @@ async fn d20_expiry_emits_warn_with_fields_and_no_payload() {
         "must not log payload bytes: {logs}"
     );
 }
+
+#[tokio::test]
+async fn transient_sender_network_errors_are_retryable_and_deliver_on_recovery() {
+    for (label, err, expected_code) in [
+        (
+            "no-conn",
+            DmError::NoConnectivity("sender offline".to_string()),
+            "no_connectivity",
+        ),
+        (
+            "pub-fail",
+            DmError::PublishFailed("transient transport failure".to_string()),
+            "publish_failed",
+        ),
+    ] {
+        assert!(is_retryable(&err), "{label} must be retryable");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outbox = outbox_in(&dir);
+        let peer = agent(2);
+        let rid = request_id_for(label, peer);
+        outbox
+            .enqueue(obligation(label, peer, NOW + 60_000), no_record())
+            .await;
+
+        let transport = ScriptedTransport::with(vec![Err(err), Ok(())]);
+        outbox.step(at(NOW, 0), &unknown, &transport).await;
+        let held = outbox.snapshot().await;
+        assert_eq!(held.len(), 1, "{label}: obligation must stay held");
+        assert_eq!(held[0].last_error.as_deref(), Some(expected_code));
+        assert_eq!(status(&outbox, peer, &rid).await.status, "queued");
+
+        let due = held[0].next_retry_at_ms;
+        outbox.step(at(NOW + due, due), &unknown, &transport).await;
+        assert!(outbox.snapshot().await.is_empty());
+        assert_eq!(status(&outbox, peer, &rid).await.status, "delivered");
+    }
+}
+
+#[test]
+fn non_retryable_errors_stay_terminal() {
+    let terminal = [
+        DmError::RecipientRejected {
+            reason: "reject_blocked".to_string(),
+        },
+        DmError::RecipientPairingDenied {
+            denial: crate::key_move::PairingDenial::BindingRevoked,
+        },
+        DmError::RecipientMachineRevoked {
+            machine: peer_machine(),
+        },
+        DmError::IdempotencyConflict("different bytes".to_string()),
+        DmError::RecipientUpgradeRequired {
+            capability: "durable_ack",
+        },
+        DmError::RecipientCapabilityUnavailable {
+            capability: "durable_ack",
+        },
+        DmError::PayloadTooLarge { len: 100, max: 50 },
+        DmError::EnvelopeConstruction("bad key".to_string()),
+    ];
+    for err in &terminal {
+        assert!(!is_retryable(err), "{err:?} must remain non-retryable");
+    }
+}
