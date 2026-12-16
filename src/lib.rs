@@ -980,6 +980,9 @@ pub struct Agent {
     /// reconcile from the cache instead.
     pub(crate) verified_cert_tx:
         std::sync::Arc<tokio::sync::broadcast::Sender<VerifiedCertificate>>,
+    /// Broadcast `(AgentId, MachineId)` when an authenticated machine binding lands or updates.
+    pub(crate) authenticated_binding_tx:
+        std::sync::Arc<tokio::sync::broadcast::Sender<(identity::AgentId, identity::MachineId)>>,
     /// ADR-0035 metering: relay/coordinator selection-skew counters.
     pub(crate) selection_skew: std::sync::Arc<SelectionSkew>,
     /// This daemon's live `(user_id, agent_certificate)` pair, served to
@@ -9732,6 +9735,48 @@ async fn evaluate_raw_direct_post_phase_a_trust(
     if matches!(
         decision,
         trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
+    ) {
+        match owner_trust
+            .is_same_owner_certified_dm_eval(
+                discovery_cache,
+                revocation_set,
+                sender,
+                machine_id,
+                verified,
+            )
+            .await
+        {
+            owner_trust::NonblockingEval::Done(true) => {
+                let fresh = {
+                    let contacts = contact_store.read().await;
+                    trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                        agent_id: sender,
+                        machine_id,
+                    })
+                };
+                if matches!(
+                    fresh,
+                    trust::TrustDecision::RejectBlocked
+                        | trust::TrustDecision::RejectMachineMismatch
+                ) {
+                    return (fresh, false);
+                }
+                decision = trust::TrustDecision::Accept;
+            }
+            owner_trust::NonblockingEval::Done(false) => {}
+            owner_trust::NonblockingEval::Busy => {
+                let non_accept_base = if base == trust::TrustDecision::Accept {
+                    trust::TrustDecision::Unknown
+                } else {
+                    base
+                };
+                return (non_accept_base, true);
+            }
+        }
+    }
+    if matches!(
+        decision,
+        trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
     ) && share_grant_gate
         .dm_allowed(contact_store, revocation_set, sender, machine_id)
         .await
@@ -9796,7 +9841,7 @@ impl Agent {
         ) {
             return (base, false);
         }
-        let decision = match self
+        let mut decision = match self
             .owner_trust
             .evaluate_pair_with_origin_eval(
                 &self.contact_store,
@@ -9817,6 +9862,45 @@ impl Agent {
                 | trust::TrustDecision::RejectBlocked
                 | trust::TrustDecision::RejectMachineMismatch
         ) {
+            return (decision, false);
+        }
+        if matches!(
+            decision,
+            trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
+        ) {
+            match self
+                .owner_trust
+                .is_same_owner_certified_dm_eval(
+                    &self.identity_discovery_cache,
+                    &self.revocation_set,
+                    agent,
+                    machine,
+                    false,
+                )
+                .await
+            {
+                owner_trust::NonblockingEval::Done(true) => {
+                    let fresh = {
+                        let contacts = self.contact_store.read().await;
+                        trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                            agent_id: agent,
+                            machine_id: machine,
+                        })
+                    };
+                    if matches!(
+                        fresh,
+                        trust::TrustDecision::RejectBlocked
+                            | trust::TrustDecision::RejectMachineMismatch
+                    ) {
+                        return (fresh, false);
+                    }
+                    decision = trust::TrustDecision::Accept;
+                }
+                owner_trust::NonblockingEval::Done(false) => {}
+                owner_trust::NonblockingEval::Busy => return (base, true),
+            }
+        }
+        if decision == trust::TrustDecision::Accept {
             return (decision, false);
         }
         match self
@@ -10922,6 +11006,9 @@ impl Agent {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             (self.identity.disclosed_user_id(), Some(renewal.clone()));
+        if self.identity.user_id().is_none() {
+            self.owner_trust.install_local_owner_cert(renewal.clone());
+        }
         tracing::info!(
             agent_id = %hex::encode(self.agent_id().as_bytes()),
             not_after = ?renewal.not_after(),
@@ -11408,6 +11495,12 @@ impl Agent {
         &self,
     ) -> tokio::sync::broadcast::Receiver<VerifiedCertificate> {
         self.verified_cert_tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_authenticated_bindings(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(identity::AgentId, identity::MachineId)> {
+        self.authenticated_binding_tx.subscribe()
     }
 
     /// Snapshot of every authenticated `(agent_id, certificate)` pair
@@ -30387,15 +30480,24 @@ impl AgentBuilder {
         let direct_messaging = std::sync::Arc::new(direct::DirectMessaging::new());
         // ADR-0074 §4: authenticated + announced binding mutations wake
         // stream reauth (DM attestation, announcements, cert-landed expiry).
+        let authenticated_binding_tx = std::sync::Arc::new(tokio::sync::broadcast::Sender::new(
+            VERIFIED_CERT_EVENT_CAPACITY,
+        ));
         let authenticated_machine_bindings = {
             let mut cache = dm_inbox::AuthenticatedMachineBindingCache::default();
             cache.set_change_notify(std::sync::Arc::clone(&stream_reauth));
+            cache.set_binding_events((*authenticated_binding_tx).clone());
             std::sync::Arc::new(tokio::sync::RwLock::new(cache))
         };
         let owner_trust = owner_trust::OwnerTrust::new(
             identity.user_id(),
             std::sync::Arc::clone(&authenticated_machine_bindings),
         );
+        if identity.user_id().is_none() {
+            if let Some(cert) = identity.agent_certificate() {
+                owner_trust.install_local_owner_cert(cert.clone());
+            }
+        }
         // ADR 0115 §2: the announced-binding store is an
         // authority store for every OwnerTrust-held reader.
         let announced_machine_bindings = {
@@ -30639,6 +30741,7 @@ impl AgentBuilder {
             verified_cert_tx: std::sync::Arc::new(tokio::sync::broadcast::Sender::new(
                 VERIFIED_CERT_EVENT_CAPACITY,
             )),
+            authenticated_binding_tx,
             dm_inflight_acks,
             recent_delivery_cache: std::sync::Arc::new(dm::RecentDeliveryCache::with_defaults()),
             capability_advert_service: tokio::sync::Mutex::new(None),
@@ -36877,6 +36980,190 @@ mod tests {
         assert_eq!(grant_out, dm_inbox::TypedRouteOutcome::RejectedPrefix);
         assert!(grant_rx.try_recv().is_err());
         assert!(generic.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_raw_direct_and_allow_decision_accept_unenrolled_same_owner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_owner = identity::UserKeypair::from_seed(&[0x41; 32]).expect("local owner");
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+        let sender = identity::AgentKeypair::generate().expect("sender");
+        let sender_machine = identity::MachineId([0x81; 32]);
+
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("m.key"))
+            .with_agent_key_path(dir.path().join("a.key"))
+            .with_agent_cert_path(dir.path().join("a.cert"))
+            .with_user_key(identity::UserKeypair::from_seed(&[0x41; 32]).expect("local owner"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .build()
+            .await
+            .expect("offline agent");
+        let devices = std::sync::Arc::new(
+            owner_sync::OwnerSyncStore::load(&dir.path().join("sync"))
+                .await
+                .expect("store"),
+        );
+        agent.install_owner_device_store(std::sync::Arc::clone(&devices));
+
+        let same_cert = identity::AgentCertificate::issue(&local_owner, &sender).expect("cert");
+        agent.identity_discovery_cache.write().await.insert(
+            sender.agent_id(),
+            DiscoveredAgent {
+                agent_id: sender.agent_id(),
+                machine_id: sender_machine,
+                user_id: Some(local_owner.user_id()),
+                addresses: Vec::new(),
+                announced_at: 100,
+                last_seen: 100,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: None,
+                cert_digest: None,
+                agent_certificate: Some(same_cert.clone()),
+                agent_public_key: sender.public_key().0.to_vec(),
+                self_name: None,
+            },
+        );
+        let share_grant_gate = share_grant::ShareGrantDmGate::new(
+            agent.owner_trust.clone(),
+            std::sync::Arc::clone(&agent.identity_discovery_cache),
+        );
+
+        // Unattested (no binding and verified=false) must NOT accept.
+        assert_eq!(
+            evaluate_raw_direct_post_phase_a_trust(
+                &agent.contact_store,
+                &agent.owner_trust,
+                &agent.identity_discovery_cache,
+                &agent.revocation_set,
+                &share_grant_gate,
+                &sender.agent_id(),
+                &sender_machine,
+                false,
+            )
+            .await,
+            (trust::TrustDecision::Unknown, false)
+        );
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
+                .await,
+            (trust::TrustDecision::Unknown, false)
+        );
+
+        // With verified transport origin -> raw direct accepts without enrollment.
+        assert_eq!(
+            evaluate_raw_direct_post_phase_a_trust(
+                &agent.contact_store,
+                &agent.owner_trust,
+                &agent.identity_discovery_cache,
+                &agent.revocation_set,
+                &share_grant_gate,
+                &sender.agent_id(),
+                &sender_machine,
+                true,
+            )
+            .await,
+            (trust::TrustDecision::Accept, false)
+        );
+
+        // With authenticated binding -> both paths accept without enrollment, and rule 5 stays false.
+        agent
+            .record_authenticated_machine_binding_for_testing(sender.agent_id(), sender_machine)
+            .await;
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
+                .await,
+            (trust::TrustDecision::Accept, false)
+        );
+        assert!(
+            !agent
+                .is_owner_trusted_pair(&sender.agent_id(), &sender_machine)
+                .await
+        );
+
+        // Blocked overrides same-owner cert.
+        agent
+            .contact_store
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), contacts::TrustLevel::Blocked);
+        assert_eq!(
+            evaluate_raw_direct_post_phase_a_trust(
+                &agent.contact_store,
+                &agent.owner_trust,
+                &agent.identity_discovery_cache,
+                &agent.revocation_set,
+                &share_grant_gate,
+                &sender.agent_id(),
+                &sender_machine,
+                true,
+            )
+            .await,
+            (trust::TrustDecision::RejectBlocked, false)
+        );
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
+                .await,
+            (trust::TrustDecision::RejectBlocked, false)
+        );
+
+        // Clear block, test tombstoned, expired, and foreign cert -> none accepted.
+        agent.contact_store.write().await.remove(&sender.agent_id());
+        devices.unenroll(&sender_machine).await.expect("tombstone");
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
+                .await,
+            (trust::TrustDecision::Unknown, false)
+        );
+
+        let clean_machine = identity::MachineId([0x82; 32]);
+        agent
+            .record_authenticated_machine_binding_for_testing(sender.agent_id(), clean_machine)
+            .await;
+        let expired_cert =
+            identity::AgentCertificate::issue_with_expiry(&local_owner, &sender, Some(1))
+                .expect("expired");
+        if let Some(entry) = agent
+            .identity_discovery_cache
+            .write()
+            .await
+            .get_mut(&sender.agent_id())
+        {
+            entry.agent_certificate = Some(expired_cert);
+        }
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &clean_machine)
+                .await,
+            (trust::TrustDecision::Unknown, false)
+        );
+
+        let foreign_cert =
+            identity::AgentCertificate::issue(&foreign_owner, &sender).expect("foreign");
+        if let Some(entry) = agent
+            .identity_discovery_cache
+            .write()
+            .await
+            .get_mut(&sender.agent_id())
+        {
+            entry.agent_certificate = Some(foreign_cert);
+        }
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &clean_machine)
+                .await,
+            (trust::TrustDecision::Unknown, false)
+        );
     }
 
     #[tokio::test]

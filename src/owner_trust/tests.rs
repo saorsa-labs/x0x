@@ -1951,3 +1951,67 @@ async fn resync_hold_fails_closed_in_is_owner_trusted_and_try_verified_sender_ow
         NonblockingEval::Done(None)
     );
 }
+
+#[tokio::test]
+async fn same_owner_autolink_rule5_intact_unenrolled_not_owner_trusted() {
+    let owner = UserKeypair::generate().expect("owner");
+    let fix = Fixture::new(&owner, Some(&owner), None, Enrollment::None).await;
+
+    assert_eq!(
+        fix.trust
+            .is_same_owner_certified_dm_eval(
+                &fix.cache,
+                &fix.revocations,
+                &fix.agent_id,
+                &fix.machine_id,
+                false,
+            )
+            .await,
+        NonblockingEval::Done(true)
+    );
+    assert!(
+        fix.trust
+            .is_cached_same_owner(
+                &fix.cache,
+                &fix.revocations,
+                &fix.agent_id,
+                &fix.machine_id,
+                false,
+            )
+            .await
+    );
+
+    assert!(
+        !fix.trust
+            .is_owner_trusted(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        "rule 5 must remain intact for exec/connect/sync/harness wake"
+    );
+    assert_eq!(
+        fix.trust
+            .is_owner_trusted_nonblocking(
+                &fix.cache,
+                &fix.revocations,
+                &fix.agent_id,
+                &fix.machine_id,
+            )
+            .await,
+        NonblockingEval::Done(false)
+    );
+    let pair = fix
+        .trust
+        .evaluate_pair(
+            &fix.contacts,
+            &fix.cache,
+            &fix.revocations,
+            &fix.agent_id,
+            &fix.machine_id,
+        )
+        .await;
+    assert!(!pair.owner_trusted);
+    assert_eq!(pair.decision, TrustDecision::Unknown);
+    assert!(matches!(
+        fix.inbound_gate().await,
+        Err(NetworkError::PeerTrustRejected { .. })
+    ));
+}

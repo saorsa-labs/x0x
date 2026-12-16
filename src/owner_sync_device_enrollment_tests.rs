@@ -1485,3 +1485,488 @@ async fn concurrent_re_enrollment_never_pairs_a_stale_writer() {
     }
     enroller.await.expect("enroller");
 }
+
+async fn offline_agent_with_optional_owner(
+    dir: &std::path::Path,
+    name: &str,
+    owner: Option<UserKeypair>,
+) -> Arc<crate::Agent> {
+    let mut builder = crate::Agent::builder()
+        .with_machine_key(dir.join(format!("{name}-machine.key")))
+        .with_agent_key_path(dir.join(format!("{name}-agent.key")))
+        .with_agent_cert_path(dir.join(format!("{name}-agent.cert")))
+        .with_contact_store_path(dir.join(format!("{name}-contacts.json")));
+    if let Some(kp) = owner {
+        builder = builder.with_user_key(kp);
+    }
+    Arc::new(builder.build().await.expect("build offline agent"))
+}
+
+fn discovered_with_cert(
+    agent: &crate::identity::AgentKeypair,
+    machine_id: MachineId,
+    cert: Option<crate::identity::AgentCertificate>,
+) -> crate::DiscoveredAgent {
+    let now = now_ms() / 1000;
+    crate::DiscoveredAgent {
+        agent_id: agent.agent_id(),
+        machine_id,
+        user_id: cert.as_ref().and_then(|c| c.user_id().ok()),
+        addresses: Vec::new(),
+        announced_at: now,
+        last_seen: now,
+        machine_public_key: Vec::new(),
+        agent_public_key: agent.public_key().0.to_vec(),
+        nat_type: None,
+        can_receive_direct: None,
+        is_relay: None,
+        is_coordinator: None,
+        reachable_via: Vec::new(),
+        relay_candidates: Vec::new(),
+        cert_not_after: cert.as_ref().and_then(|c| c.not_after()),
+        cert_digest: None,
+        agent_certificate: cert,
+        self_name: None,
+    }
+}
+
+#[tokio::test]
+async fn same_owner_autolink_auto_enrolls_machine_and_caps_ttl_at_cert_expiry() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let owner = owner_kp(0x31);
+    let agent = offline_agent_with_optional_owner(dir.path(), "local", Some(owner_kp(0x31))).await;
+    let service = OwnerSyncService::new(Arc::clone(&agent), &dir.path().join("sync"))
+        .await
+        .expect("service");
+    agent.install_owner_device_store(Arc::clone(service.store()));
+
+    let peer_agent = crate::identity::AgentKeypair::generate().expect("peer agent");
+    let peer_machine = crate::identity::MachineKeypair::generate().expect("peer machine");
+    let ttl_not_after = (now_ms() / 1000) + 3_600;
+    let cert = crate::identity::AgentCertificate::issue_with_expiry(
+        &owner,
+        &peer_agent,
+        Some(ttl_not_after),
+    )
+    .expect("issue ttl cert");
+
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            peer_agent.agent_id(),
+            peer_machine.machine_id(),
+        )
+        .await;
+    let mut limiter = ReannounceLimiter::new(OWNER_AUTO_ENROLL_MIN_INTERVAL);
+    assert!(
+        service
+            .try_auto_enroll_same_owner(peer_agent.agent_id(), Some(cert), &mut limiter)
+            .await
+    );
+    assert!(
+        service
+            .store()
+            .is_enrolled(&peer_machine.machine_id(), &owner.user_id())
+            .await
+    );
+    let enrolled = service
+        .store()
+        .enrolled_devices()
+        .await
+        .into_iter()
+        .find(|e| e.machine_id == peer_machine.machine_id().0)
+        .expect("enrolled device");
+    assert_eq!(
+        enrolled.expires_at_ms,
+        Some(ttl_not_after.saturating_mul(1000)),
+        "auto-enrollment expiry must be capped at the sender cert not_after"
+    );
+}
+
+#[tokio::test]
+async fn same_owner_autolink_live_subscriber_enrolls_on_cert_and_binding() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let owner = owner_kp(0x32);
+    let agent = offline_agent_with_optional_owner(dir.path(), "live", Some(owner_kp(0x32))).await;
+    let service = OwnerSyncService::new(Arc::clone(&agent), &dir.path().join("sync"))
+        .await
+        .expect("service");
+    agent.install_owner_device_store(Arc::clone(service.store()));
+
+    let peer_agent = crate::identity::AgentKeypair::generate().expect("peer agent");
+    let peer_machine = crate::identity::MachineKeypair::generate().expect("peer machine");
+    let cert = crate::identity::AgentCertificate::issue(&owner, &peer_agent).expect("cert");
+
+    agent
+        .insert_discovered_agent_for_testing(discovered_with_cert(
+            &peer_agent,
+            peer_machine.machine_id(),
+            Some(cert),
+        ))
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !service
+        .store()
+        .is_enrolled(&peer_machine.machine_id(), &owner.user_id())
+        .await
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background auto-enroll task must enroll machine once cert + binding land"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn same_owner_autolink_auto_enroll_guards_foreign_tombstoned_revoked_blocked_expired_unattested_local_and_rate_limit(
+) {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let owner = owner_kp(0x33);
+    let foreign_owner = owner_kp(0x34);
+    let agent = offline_agent_with_optional_owner(dir.path(), "guards", Some(owner_kp(0x33))).await;
+    let service = OwnerSyncService::new(Arc::clone(&agent), &dir.path().join("sync"))
+        .await
+        .expect("service");
+    agent.install_owner_device_store(Arc::clone(service.store()));
+    let mut limiter = ReannounceLimiter::new(OWNER_AUTO_ENROLL_MIN_INTERVAL);
+
+    // 1. Foreign cert -> no enroll.
+    let foreign_agent = crate::identity::AgentKeypair::generate().expect("foreign agent");
+    let foreign_machine = crate::identity::MachineKeypair::generate().expect("foreign machine");
+    let foreign_cert =
+        crate::identity::AgentCertificate::issue(&foreign_owner, &foreign_agent).expect("cert");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            foreign_agent.agent_id(),
+            foreign_machine.machine_id(),
+        )
+        .await;
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(foreign_agent.agent_id(), Some(foreign_cert), &mut limiter,)
+            .await
+    );
+    assert!(
+        !service
+            .store()
+            .is_enrolled(&foreign_machine.machine_id(), &owner.user_id())
+            .await
+    );
+
+    // 2. Unauthenticated discovery claim (no binding or evidence) -> no enroll.
+    let unattested_agent = crate::identity::AgentKeypair::generate().expect("unattested");
+    let unattested_machine = crate::identity::MachineKeypair::generate().expect("unattested m");
+    let unattested_cert =
+        crate::identity::AgentCertificate::issue(&owner, &unattested_agent).expect("cert");
+    agent.identity_discovery_cache().write().await.insert(
+        unattested_agent.agent_id(),
+        discovered_with_cert(
+            &unattested_agent,
+            unattested_machine.machine_id(),
+            Some(unattested_cert.clone()),
+        ),
+    );
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(
+                unattested_agent.agent_id(),
+                Some(unattested_cert),
+                &mut limiter,
+            )
+            .await
+    );
+    assert!(
+        !service
+            .store()
+            .is_enrolled(&unattested_machine.machine_id(), &owner.user_id())
+            .await
+    );
+
+    // 3. Tombstoned machine -> no re-enroll.
+    let tomb_agent = crate::identity::AgentKeypair::generate().expect("tomb agent");
+    let tomb_machine = crate::identity::MachineKeypair::generate().expect("tomb machine");
+    let tomb_cert = crate::identity::AgentCertificate::issue(&owner, &tomb_agent).expect("cert");
+    service
+        .store()
+        .unenroll(&tomb_machine.machine_id())
+        .await
+        .expect("tombstone");
+    assert!(
+        service
+            .store()
+            .has_unenroll_tombstone(&tomb_machine.machine_id())
+            .await
+    );
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            tomb_agent.agent_id(),
+            tomb_machine.machine_id(),
+        )
+        .await;
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(tomb_agent.agent_id(), Some(tomb_cert), &mut limiter)
+            .await
+    );
+    assert!(
+        !service
+            .store()
+            .is_enrolled(&tomb_machine.machine_id(), &owner.user_id())
+            .await
+    );
+
+    // 4. Expired cert -> no enroll.
+    let exp_agent = crate::identity::AgentKeypair::generate().expect("exp agent");
+    let exp_machine = crate::identity::MachineKeypair::generate().expect("exp machine");
+    let exp_cert =
+        crate::identity::AgentCertificate::issue_with_expiry(&owner, &exp_agent, Some(1))
+            .expect("expired cert");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            exp_agent.agent_id(),
+            exp_machine.machine_id(),
+        )
+        .await;
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(exp_agent.agent_id(), Some(exp_cert), &mut limiter)
+            .await
+    );
+
+    // 5. Blocked contact -> no enroll.
+    let blk_agent = crate::identity::AgentKeypair::generate().expect("blk agent");
+    let blk_machine = crate::identity::MachineKeypair::generate().expect("blk machine");
+    let blk_cert = crate::identity::AgentCertificate::issue(&owner, &blk_agent).expect("cert");
+    agent
+        .contacts()
+        .write()
+        .await
+        .set_trust(&blk_agent.agent_id(), crate::contacts::TrustLevel::Blocked);
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            blk_agent.agent_id(),
+            blk_machine.machine_id(),
+        )
+        .await;
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(blk_agent.agent_id(), Some(blk_cert), &mut limiter)
+            .await
+    );
+
+    // 6. Revoked agent, machine, binding, and resync hold -> no enroll.
+    let rev_agent = crate::identity::AgentKeypair::generate().expect("rev agent");
+    let rev_machine = crate::identity::MachineKeypair::generate().expect("rev machine");
+    let rev_cert = crate::identity::AgentCertificate::issue(&owner, &rev_agent).expect("cert");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            rev_agent.agent_id(),
+            rev_machine.machine_id(),
+        )
+        .await;
+    let rev_rec = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::Machine(rev_machine.machine_id()),
+        rev_machine.public_key(),
+        rev_machine.secret_key(),
+        now_ms() / 1000,
+        None,
+    )
+    .expect("revocation");
+    agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(rev_rec, None)
+        .expect("insert rev");
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(rev_agent.agent_id(), Some(rev_cert), &mut limiter)
+            .await
+    );
+
+    let rev_a_agent = crate::identity::AgentKeypair::generate().expect("rev_a agent");
+    let rev_a_machine = crate::identity::MachineKeypair::generate().expect("rev_a machine");
+    let rev_a_cert = crate::identity::AgentCertificate::issue(&owner, &rev_a_agent).expect("cert");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            rev_a_agent.agent_id(),
+            rev_a_machine.machine_id(),
+        )
+        .await;
+    let rev_a_rec = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::Agent(rev_a_agent.agent_id()),
+        rev_a_agent.public_key(),
+        rev_a_agent.secret_key(),
+        now_ms() / 1000,
+        None,
+    )
+    .expect("agent rev");
+    agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(rev_a_rec, None)
+        .expect("insert agent rev");
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(rev_a_agent.agent_id(), Some(rev_a_cert), &mut limiter)
+            .await
+    );
+
+    let rev_b_agent = crate::identity::AgentKeypair::generate().expect("rev_b agent");
+    let rev_b_machine = crate::identity::MachineKeypair::generate().expect("rev_b machine");
+    let rev_b_cert = crate::identity::AgentCertificate::issue(&owner, &rev_b_agent).expect("cert");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            rev_b_agent.agent_id(),
+            rev_b_machine.machine_id(),
+        )
+        .await;
+    let rev_b_rec = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::AgentMachineBinding(
+            crate::revocation::AgentMachineBinding {
+                agent: rev_b_agent.agent_id(),
+                machine: rev_b_machine.machine_id(),
+                move_epoch: 1,
+            },
+        ),
+        owner.public_key(),
+        owner.secret_key(),
+        now_ms() / 1000,
+        None,
+    )
+    .expect("binding rev");
+    agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(rev_b_rec, Some(&rev_b_cert))
+        .expect("insert binding rev");
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(rev_b_agent.agent_id(), Some(rev_b_cert), &mut limiter)
+            .await
+    );
+
+    let hold_agent = crate::identity::AgentKeypair::generate().expect("hold agent");
+    let hold_machine = crate::identity::MachineKeypair::generate().expect("hold machine");
+    let hold_cert = crate::identity::AgentCertificate::issue(&owner, &hold_agent).expect("cert");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            hold_agent.agent_id(),
+            hold_machine.machine_id(),
+        )
+        .await;
+    let saved_rev = {
+        let rev_arc = agent.revocation_set();
+        let mut guard = rev_arc.write().await;
+        std::mem::replace(
+            &mut *guard,
+            crate::revocation::RevocationSet::quarantined_carrier(
+                crate::revocation::REVOCATION_CARRIER_V1,
+            ),
+        )
+    };
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(hold_agent.agent_id(), Some(hold_cert), &mut limiter)
+            .await
+    );
+    *agent.revocation_set().write().await = saved_rev;
+
+    // 7. Local machine -> skipped.
+    let local_cert =
+        crate::identity::AgentCertificate::issue(&owner, agent.identity().agent_keypair())
+            .expect("local cert");
+    agent
+        .record_authenticated_machine_binding_for_testing(agent.agent_id(), agent.machine_id())
+        .await;
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(agent.agent_id(), Some(local_cert), &mut limiter)
+            .await
+    );
+
+    // 8. Per-machine rate limit: first attempt allowed (enrolled), second attempt on
+    // another agent sharing the same machine within interval (after manual unenroll of
+    // device row without tombstone? test directly via limiter + fresh machine).
+    let rl_agent1 = crate::identity::AgentKeypair::generate().expect("rl1");
+    let rl_agent2 = crate::identity::AgentKeypair::generate().expect("rl2");
+    let rl_machine = crate::identity::MachineKeypair::generate().expect("rl_m");
+    let rl_cert1 = crate::identity::AgentCertificate::issue(&owner, &rl_agent1).expect("c1");
+    let rl_cert2 = crate::identity::AgentCertificate::issue(&owner, &rl_agent2).expect("c2");
+    assert!(limiter.allow(&rl_machine.machine_id(), tokio::time::Instant::now()));
+    assert!(!limiter.allow(&rl_machine.machine_id(), tokio::time::Instant::now()));
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            rl_agent1.agent_id(),
+            rl_machine.machine_id(),
+        )
+        .await;
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(rl_agent1.agent_id(), Some(rl_cert1), &mut limiter)
+            .await,
+        "rate-limited machine must not auto-enroll within cooldown"
+    );
+    let _ = rl_cert2;
+
+    // 9. Already-enrolled machine -> returns false without overwriting enrolled_at_ms.
+    let ok_agent = crate::identity::AgentKeypair::generate().expect("ok_agent");
+    let ok_machine = crate::identity::MachineKeypair::generate().expect("ok_machine");
+    let ok_cert = crate::identity::AgentCertificate::issue(&owner, &ok_agent).expect("ok_cert");
+    let orig_ts = 1_700_000_000_000;
+    service
+        .store()
+        .enroll(
+            OwnerEnrollment::sign(ok_machine.machine_id(), &owner, orig_ts, None).expect("sign"),
+        )
+        .await
+        .expect("enroll");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            ok_agent.agent_id(),
+            ok_machine.machine_id(),
+        )
+        .await;
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(ok_agent.agent_id(), Some(ok_cert), &mut limiter)
+            .await
+    );
+    let kept = service
+        .store()
+        .enrolled_devices()
+        .await
+        .into_iter()
+        .find(|e| e.machine_id == ok_machine.machine_id().0)
+        .expect("kept");
+    assert_eq!(kept.enrolled_at_ms, orig_ts);
+}
+
+#[tokio::test]
+async fn same_owner_autolink_no_user_key_does_not_enroll_or_error() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let agent = offline_agent_with_optional_owner(dir.path(), "ownerless", None).await;
+    let service = OwnerSyncService::new(Arc::clone(&agent), &dir.path().join("sync"))
+        .await
+        .expect("service starts without user.key");
+    let owner = owner_kp(0x35);
+    let peer_agent = crate::identity::AgentKeypair::generate().expect("peer");
+    let peer_machine = crate::identity::MachineKeypair::generate().expect("machine");
+    let cert = crate::identity::AgentCertificate::issue(&owner, &peer_agent).expect("cert");
+    agent
+        .record_authenticated_machine_binding_for_testing(
+            peer_agent.agent_id(),
+            peer_machine.machine_id(),
+        )
+        .await;
+    let mut limiter = ReannounceLimiter::new(OWNER_AUTO_ENROLL_MIN_INTERVAL);
+    assert!(
+        !service
+            .try_auto_enroll_same_owner(peer_agent.agent_id(), Some(cert), &mut limiter)
+            .await
+    );
+    assert!(service.store().enrolled_devices().await.is_empty());
+}

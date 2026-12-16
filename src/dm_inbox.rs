@@ -510,6 +510,8 @@ pub struct AuthenticatedMachineBindingCache {
     clock: u64,
     /// ADR-0074 §4: wake open-stream reauth after a retained-machine change.
     change_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// Broadcast `(AgentId, MachineId)` whenever an authenticated binding lands or updates.
+    binding_events: Option<tokio::sync::broadcast::Sender<(AgentId, MachineId)>>,
     /// #901: roster members that had no retained binding at a roster
     /// resolve. Counts resolve-time misses, not distinct agents. Internal;
     /// the debug line in [`Self::note_roster_misses`] reports it.
@@ -572,6 +574,7 @@ impl Default for AuthenticatedMachineBindingCache {
             capacity: AUTHENTICATED_MACHINE_BINDING_CAPACITY,
             clock: 0,
             change_notify: None,
+            binding_events: None,
             roster_members_without_binding: 0,
             roster_members_evicted: 0,
             roster_miss_log_ms: 0,
@@ -638,6 +641,7 @@ impl AuthenticatedMachineBindingCache {
             capacity: capacity.max(1),
             clock: 0,
             change_notify: None,
+            binding_events: None,
             roster_members_without_binding: 0,
             roster_members_evicted: 0,
             roster_miss_log_ms: 0,
@@ -1848,6 +1852,19 @@ impl AuthenticatedMachineBindingCache {
         self.change_notify = Some(notify);
     }
 
+    pub(crate) fn set_binding_events(
+        &mut self,
+        tx: tokio::sync::broadcast::Sender<(AgentId, MachineId)>,
+    ) {
+        self.binding_events = Some(tx);
+    }
+
+    fn emit_binding_event(&self, agent_id: AgentId, machine_id: MachineId) {
+        if let Some(tx) = &self.binding_events {
+            let _ = tx.send((agent_id, machine_id));
+        }
+    }
+
     fn notify_changed(&self) {
         if let Some(notify) = &self.change_notify {
             notify.notify_one();
@@ -2037,6 +2054,7 @@ impl AuthenticatedMachineBindingCache {
             self.recency.insert((tick.0, tick.1, agent_id.0));
             if authority_changed {
                 self.notify_changed();
+                self.emit_binding_event(agent_id, machine_id);
             }
             return;
         }
@@ -2076,6 +2094,7 @@ impl AuthenticatedMachineBindingCache {
         self.recency.insert((tick.0, tick.1, agent_id.0));
         // New retained binding (and any capacity eviction above) wakes reauth.
         self.notify_changed();
+        self.emit_binding_event(agent_id, machine_id);
     }
 
     /// The retained binding for `agent_id`, without touching its recency
@@ -4517,6 +4536,51 @@ impl InboxPipeline {
             TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
         ) {
             return (decision, false);
+        }
+        if matches!(
+            decision,
+            TrustDecision::Unknown | TrustDecision::AcceptWithFlag
+        ) {
+            if let (Some(owner_trust), Some(discovery_cache)) =
+                (&self.owner_trust, &self.discovery_cache)
+            {
+                match owner_trust
+                    .is_same_owner_certified_dm_eval(
+                        discovery_cache,
+                        &self.revocation_set,
+                        sender_agent_id,
+                        sender_machine_id,
+                        origin_authenticated,
+                    )
+                    .await
+                {
+                    crate::owner_trust::NonblockingEval::Done(true) => {
+                        let fresh = {
+                            let store = self.contacts.read().await;
+                            TrustEvaluator::new(&store).evaluate(&TrustContext {
+                                agent_id: sender_agent_id,
+                                machine_id: sender_machine_id,
+                            })
+                        };
+                        if matches!(
+                            fresh,
+                            TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
+                        ) {
+                            return (fresh, false);
+                        }
+                        decision = TrustDecision::Accept;
+                    }
+                    crate::owner_trust::NonblockingEval::Done(false) => {}
+                    crate::owner_trust::NonblockingEval::Busy => {
+                        let non_accept_base = if base == TrustDecision::Accept {
+                            TrustDecision::Unknown
+                        } else {
+                            base
+                        };
+                        return (non_accept_base, true);
+                    }
+                }
+            }
         }
         if matches!(
             decision,
@@ -15964,5 +16028,548 @@ pub(crate) mod tests {
             .query(&crate::history::HistoryQuery::default())
             .expect("query")
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_first_dm_accepted_without_enrollment_v1_and_v2() {
+        let owner = crate::identity::UserKeypair::generate().expect("owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+        let (mut harness, discovery_cache, devices, dm_requests, _hist) =
+            setup_2470_harness(&owner, &sender, &sender_machine, None, true).await;
+
+        assert!(
+            !devices
+                .is_enrolled(&sender_machine.machine_id(), &owner.user_id())
+                .await,
+            "precondition: sender machine is NOT enrolled"
+        );
+        let cert = crate::identity::AgentCertificate::issue(&owner, &sender).expect("cert");
+        discovery_cache.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(cert)),
+        );
+
+        // Exhaust stranger rate limiter completely to prove same-owner cert bypasses it.
+        harness.pipeline.stranger_rate_limiter = Arc::new(
+            crate::dm_requests::DualTokenBucketLimiter::new(crate::dm_requests::RateLimitConfig {
+                per_sender_per_sec: 0.0,
+                per_sender_burst: 0.0,
+                global_per_sec: 0.0,
+                global_burst: 0.0,
+                max_senders: 4,
+            }),
+        );
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0xE1,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"first same-owner v2".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        let delivered_v2 = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("v2 delivered")
+            .expect("stream open");
+        assert_eq!(delivered_v2.payload, b"first same-owner v2");
+        assert_eq!(delivered_v2.trust_decision, Some(TrustDecision::Accept));
+
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0xE2,
+            DM_PROTOCOL_V1,
+            b"first same-owner v1".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        let delivered_v1 = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("v1 delivered")
+            .expect("stream open");
+        assert_eq!(delivered_v1.payload, b"first same-owner v1");
+        assert_eq!(delivered_v1.trust_decision, Some(TrustDecision::Accept));
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_cert_only_receiver_accepts_same_owner_dm_and_rejects_expired_local_cert(
+    ) {
+        let owner = crate::identity::UserKeypair::generate().expect("owner");
+        let local_agent = test_keypair();
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+        let (mut harness, discovery_cache, _devices, dm_requests, _hist) =
+            setup_2470_harness(&owner, &sender, &sender_machine, None, true).await;
+
+        let valid_local_cert =
+            crate::identity::AgentCertificate::issue(&owner, &local_agent).expect("local cert");
+        let cert_only_trust = crate::owner_trust::OwnerTrust::new(
+            None,
+            Arc::clone(&harness.pipeline.authenticated_machine_bindings),
+        );
+        cert_only_trust.install_local_owner_cert(valid_local_cert);
+        harness.pipeline.owner_trust = Some(cert_only_trust.clone());
+
+        let sender_cert = crate::identity::AgentCertificate::issue(&owner, &sender).expect("cert");
+        discovery_cache.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(sender_cert)),
+        );
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0xE3,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"to cert-only daemon".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        assert!(harness.receiver.try_recv().is_some());
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+
+        // Expired local agent.cert must stop accepting same-owner DMs.
+        let expired_local_cert =
+            crate::identity::AgentCertificate::issue_with_expiry(&owner, &local_agent, Some(1))
+                .expect("expired local cert");
+        cert_only_trust.install_local_owner_cert(expired_local_cert);
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0xE4,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"expired local cert".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            }
+        );
+        assert!(harness.receiver.try_recv().is_none());
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 1);
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_foreign_gated_and_blocked_tombstoned_unattested_same_owner_rejected(
+    ) {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = crate::identity::UserKeypair::generate().expect("foreign owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+
+        // 1. Foreign valid cert -> queued_pending_approval.
+        let (mut h_foreign, cache_f, _dev_f, reqs_f, _hist_f) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        let f_cert =
+            crate::identity::AgentCertificate::issue(&foreign_owner, &sender).expect("f cert");
+        cache_f.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(f_cert)),
+        );
+        let mut acks_f = watch_acks_to(&h_foreign, &sender).await;
+        send_payload(
+            &h_foreign,
+            &sender,
+            &sender_machine,
+            0xE5,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"foreign dm".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_f).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            }
+        );
+        assert!(h_foreign.receiver.try_recv().is_none());
+        assert_eq!(reqs_f.count(now_unix_ms()).expect("count"), 1);
+
+        // 2. Stranger without cert -> reject_unverified_sender.
+        let (mut h_none, _cache_n, _dev_n, reqs_n, _hist_n) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        let mut acks_n = watch_acks_to(&h_none, &sender).await;
+        send_payload(
+            &h_none,
+            &sender,
+            &sender_machine,
+            0xE6,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"no cert dm".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_n).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_REJECT_UNVERIFIED_SENDER.to_string(),
+            }
+        );
+        assert!(h_none.receiver.try_recv().is_none());
+        assert_eq!(reqs_n.count(now_unix_ms()).expect("count"), 0);
+
+        // 3. Blocked same-owner -> refused (RejectBlocked).
+        let (mut h_blk, cache_b, _dev_b, reqs_b, _hist_b) = setup_2470_harness(
+            &local_owner,
+            &sender,
+            &sender_machine,
+            Some(TrustLevel::Blocked),
+            true,
+        )
+        .await;
+        let same_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &sender).expect("same cert");
+        cache_b.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(
+                &sender,
+                sender_machine.machine_id(),
+                Some(same_cert.clone()),
+            ),
+        );
+        let mut acks_b = watch_acks_to(&h_blk, &sender).await;
+        send_payload(
+            &h_blk,
+            &sender,
+            &sender_machine,
+            0xE7,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"blocked same-owner".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_b).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: TrustDecision::RejectBlocked.to_string(),
+            }
+        );
+        assert!(h_blk.receiver.try_recv().is_none());
+        assert_eq!(reqs_b.count(now_unix_ms()).expect("count"), 0);
+
+        // 3b. Pinned-machine mismatch on same-owner contact -> refused (RejectMachineMismatch).
+        let (mut h_pin, cache_p, _dev_p, reqs_p, _hist_p) = setup_2470_harness(
+            &local_owner,
+            &sender,
+            &sender_machine,
+            Some(TrustLevel::Known),
+            true,
+        )
+        .await;
+        {
+            let mut contacts = h_pin.pipeline.contacts.write().await;
+            let pinned_machine = MachineId([0x99; 32]);
+            contacts.add_machine(
+                &sender.agent_id(),
+                crate::contacts::MachineRecord::new(pinned_machine, None),
+            );
+            assert!(contacts.pin_machine(&sender.agent_id(), &pinned_machine));
+        }
+        cache_p.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(
+                &sender,
+                sender_machine.machine_id(),
+                Some(same_cert.clone()),
+            ),
+        );
+        let mut acks_p = watch_acks_to(&h_pin, &sender).await;
+        send_payload(
+            &h_pin,
+            &sender,
+            &sender_machine,
+            0xEF,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"pinned mismatch same-owner".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_p).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: TrustDecision::RejectMachineMismatch.to_string(),
+            }
+        );
+        assert!(h_pin.receiver.try_recv().is_none());
+        assert_eq!(reqs_p.count(now_unix_ms()).expect("count"), 0);
+
+        // 4. Tombstoned same-owner machine -> not accepted.
+        let (mut h_tomb, cache_t, dev_t, _reqs_t, _hist_t) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        cache_t.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(
+                &sender,
+                sender_machine.machine_id(),
+                Some(same_cert.clone()),
+            ),
+        );
+        dev_t
+            .unenroll(&sender_machine.machine_id())
+            .await
+            .expect("tombstone");
+        let mut acks_t = watch_acks_to(&h_tomb, &sender).await;
+        send_payload(
+            &h_tomb,
+            &sender,
+            &sender_machine,
+            0xE8,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"tombstoned same-owner".to_vec(),
+        )
+        .await;
+        assert_ne!(next_ack_outcome(&mut acks_t).await, DmAckOutcome::Accepted);
+        assert!(h_tomb.receiver.try_recv().is_none());
+
+        // 5. Unattested raw claim (no binding, no attestation, no evidence) -> not accepted.
+        let (mut h_unatt, cache_u, _dev_u, _reqs_u, _hist_u) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        h_unatt
+            .pipeline
+            .authenticated_machine_bindings
+            .write()
+            .await
+            .clear_for_test();
+        cache_u.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(same_cert)),
+        );
+        let mut acks_u = watch_acks_to(&h_unatt, &sender).await;
+        send_payload(
+            &h_unatt,
+            &sender,
+            &sender_machine,
+            0xE9,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"unattested same-owner".to_vec(),
+        )
+        .await;
+        assert_ne!(next_ack_outcome(&mut acks_u).await, DmAckOutcome::Accepted);
+        assert!(h_unatt.receiver.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_revoked_and_expired_same_owner_not_accepted() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+
+        // 1. Expired same-owner cert -> refused (not accepted).
+        let (mut h_exp, cache_e, _dev_e, _reqs_e, _hist_e) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        let exp_cert =
+            crate::identity::AgentCertificate::issue_with_expiry(&local_owner, &sender, Some(1))
+                .expect("expired cert");
+        cache_e.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(exp_cert)),
+        );
+        let mut acks_e = watch_acks_to(&h_exp, &sender).await;
+        send_payload(
+            &h_exp,
+            &sender,
+            &sender_machine,
+            0xEA,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"expired cert".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_e).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_REJECT_UNVERIFIED_SENDER.to_string(),
+            }
+        );
+        assert!(h_exp.receiver.try_recv().is_none());
+
+        // 2. Revoked agent, machine, and binding -> dropped/not accepted.
+        let valid_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &sender).expect("cert");
+        for kind in 0..3u8 {
+            let (mut h_rev, cache_r, _dev_r, _reqs_r, _hist_r) =
+                setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+            cache_r.write().await.insert(
+                sender.agent_id(),
+                make_discovered_agent(
+                    &sender,
+                    sender_machine.machine_id(),
+                    Some(valid_cert.clone()),
+                ),
+            );
+            let record = match kind {
+                0 => crate::revocation::RevocationRecord::sign(
+                    crate::revocation::RevokedSubject::Agent(sender.agent_id()),
+                    sender.public_key(),
+                    sender.secret_key(),
+                    now_unix_ms() / 1000,
+                    None,
+                )
+                .expect("agent rev"),
+                1 => crate::revocation::RevocationRecord::sign(
+                    crate::revocation::RevokedSubject::Machine(sender_machine.machine_id()),
+                    sender_machine.public_key(),
+                    sender_machine.secret_key(),
+                    now_unix_ms() / 1000,
+                    None,
+                )
+                .expect("machine rev"),
+                _ => crate::revocation::RevocationRecord::sign(
+                    crate::revocation::RevokedSubject::AgentMachineBinding(
+                        crate::revocation::AgentMachineBinding {
+                            agent: sender.agent_id(),
+                            machine: sender_machine.machine_id(),
+                            move_epoch: 1,
+                        },
+                    ),
+                    local_owner.public_key(),
+                    local_owner.secret_key(),
+                    now_unix_ms() / 1000,
+                    None,
+                )
+                .expect("binding rev"),
+            };
+            h_rev
+                .pipeline
+                .revocation_set
+                .write()
+                .await
+                .verify_and_insert(record, Some(&valid_cert))
+                .expect("insert rev");
+            send_payload(
+                &h_rev,
+                &sender,
+                &sender_machine,
+                0xEB + kind,
+                DM_PROTOCOL_DURABLE_ACK,
+                b"revoked same-owner".to_vec(),
+            )
+            .await;
+            assert!(
+                h_rev.receiver.try_recv().is_none(),
+                "revocation kind {kind} must never accept"
+            );
+        }
+
+        // 3. Revocation resync hold -> dropped/not accepted.
+        let (mut h_hold, cache_h, _dev_h, _reqs_h, _hist_h) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        cache_h.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(valid_cert)),
+        );
+        *h_hold.pipeline.revocation_set.write().await =
+            crate::revocation::RevocationSet::quarantined_carrier(
+                crate::revocation::REVOCATION_CARRIER_V1,
+            );
+        send_payload(
+            &h_hold,
+            &sender,
+            &sender_machine,
+            0xED,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"resync hold same-owner".to_vec(),
+        )
+        .await;
+        assert!(h_hold.receiver.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_busy_evidence_withholds_ack_never_accepts() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+        let (mut harness, _discovery_cache, _devices, dm_requests, _hist) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+
+        let now_ms = now_unix_ms();
+        let same_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &sender).expect("cert");
+        let mut evidence_record =
+            crate::peer_evidence::record_for_test(&sender, &sender_machine, now_ms, now_ms);
+        evidence_record.certificate = Some(same_cert.to_storage_bytes().expect("cert bytes"));
+        let policy = Arc::new(crate::peer_evidence::RuntimePolicy::new(
+            harness.recipient_agent_id,
+            harness
+                .pipeline
+                .owner_trust
+                .as_ref()
+                .expect("owner_trust")
+                .clone(),
+            Arc::clone(&harness.pipeline.revocation_set),
+        ));
+        policy.set_groups(Arc::new(|_| Some(true)));
+        let evidence_store = Arc::new(
+            crate::peer_evidence::PeerEvidenceStore::open(
+                harness._tempdir.path(),
+                crate::peer_evidence::EvidenceConfig::default(),
+                policy,
+                now_ms,
+            )
+            .expect("open evidence store"),
+        );
+        evidence_store
+            .ingest(
+                evidence_record,
+                crate::peer_evidence::IngestSource::Hello,
+                now_ms,
+            )
+            .expect("ingest evidence");
+        let (evidence_runtime, ready) =
+            crate::peer_evidence::EvidenceRuntime::loading_store_for_test(evidence_store);
+        harness
+            .pipeline
+            .owner_trust
+            .as_ref()
+            .expect("owner_trust")
+            .install_evidence(&evidence_runtime);
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0xEE,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"same-owner busy".to_vec(),
+        )
+        .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), acks.recv())
+                .await
+                .is_err(),
+            "Busy evidence runtime must withhold ACK rather than accept or refuse"
+        );
+        assert!(harness.receiver.try_recv().is_none());
+        assert!(harness
+            .pipeline
+            .cache
+            .lookup(&crate::dm::DedupeKey::new(
+                *sender.agent_id().as_bytes(),
+                [0xEE; 16],
+            ))
+            .is_none());
+
+        ready.cancel();
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0xEE,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"same-owner busy".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        assert!(harness.receiver.try_recv().is_some());
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
     }
 }
