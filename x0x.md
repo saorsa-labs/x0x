@@ -60,7 +60,7 @@ These checks change nothing and do not need x0x.
    |---|---|---|
    | `Darwin` + `arm64` or `x86_64` | macOS | Yes. Autostart uses launchd. |
    | `Linux` + `x86_64` or `aarch64` (glibc) | Linux | Yes. Autostart uses a systemd user unit. |
-   | `Linux` + `WSL` | Linux under WSL2 | Yes, as Linux. Autostart works only if systemd runs in WSL (`systemctl --user status` succeeds). |
+   | `Linux` + `WSL` | Linux under WSL2 | Yes, as Linux. Autostart needs systemd in WSL (part 5). |
    | Native Windows (PowerShell, no `uname`) | Windows | No. Stop. Tell the human that this prompt covers macOS, Linux and WSL2 only. |
    | Any other result (for example musl/Alpine, 32-bit) | Not supported | No. Stop and print the result. |
 
@@ -104,6 +104,18 @@ These checks change nothing and do not need x0x.
    enrol an extra agent only if the human says yes to it in step 1. A test
    DM (step 6) needs two enrolled agents.
 
+5. Service manager (Linux and WSL only; macOS always has launchd). Run:
+
+   ```sh
+   [ "$(cat /proc/1/comm 2>/dev/null)" = systemd ] && systemctl --user show-environment >/dev/null 2>&1 && echo "systemd: yes" || echo "systemd: no"
+   ```
+
+   "systemd: no" means `systemctl` is missing, PID 1 is not systemd,
+   or `systemctl --user` does not work (for example in a container, or
+   WSL without systemd). Record **no systemd**. On such a box the installer
+   runs without `--autostart` (step 2), and the daemon does not start at
+   login. This is a limitation, not a failure.
+
 ## Step 1: Show the plan once
 
 Show the human ONE message with:
@@ -113,8 +125,10 @@ Show the human ONE message with:
 - which steps below will act and which are already done;
 - that the installer downloads `X0X_RELEASE` from GitHub, verifies its
   checksums and signatures, installs `x0x` and `x0xd` into
-  `~/.local/bin`, sets the daemon to start at login, and restarts a
-  running daemon (keys and data are kept);
+  `~/.local/bin`, starts the daemon, sets it to start at login (on a box
+  with **no systemd**: says that it will not start at login, and how to
+  start it by hand), and restarts a running daemon (keys and data are
+  kept);
 - that `x0x setup` creates an owner key at `~/.x0x/user.key` if there
   is none, enrols you (and each extra agent the human picks), adds an x0x
   hook to each enrolled agent's config file, lets the daemon start an
@@ -147,8 +161,15 @@ curl -fsSLO "$BASE/install.sh"
 curl -fsSLO "$BASE/install.sh.sha256"
 # Linux: sha256sum -c install.sh.sha256
 # macOS: shasum -a 256 -c install.sh.sha256
-sh install.sh --autostart
+sh install.sh --autostart   # macOS, or Linux with systemd
+sh install.sh               # no systemd (step 0, part 5): no autostart
 ```
+
+Run only one of the two `sh install.sh` lines. On a box with **no
+systemd**, `--autostart` fails (the installer exits 1 when
+`x0x autostart` cannot use systemd), so leave it out. Without the
+flag, the installer still installs both binaries and starts the daemon in
+the background.
 
 - If either download fails (for example HTTP 404), the release has no
   installer asset. Stop. Do not use another URL.
@@ -158,12 +179,13 @@ sh install.sh --autostart
 - The release-attached `install.sh` contains its own tag, so it installs
   `X0X_RELEASE` and no other version.
 - `--autostart` makes the installer run `x0x autostart` after the daemon
-  starts.
+  starts. Without it, the installer skips that and nothing else.
 
 After the installer finishes, `"$X0X" --version` must print the expected
 version and `"$X0X" health` must answer.
 
-Then check that autostart is active. This check changes nothing:
+Then check that autostart is active. Skip this check on a box with **no
+systemd** (see below). This check changes nothing:
 
 - macOS: `~/Library/LaunchAgents/com.saorsalabs.x0xd.plist` exists.
 - Linux: `systemctl --user is-enabled x0xd` prints `enabled`.
@@ -171,11 +193,19 @@ Then check that autostart is active. This check changes nothing:
 If the check fails, run `"$X0X" autostart` once. It uses a per-user
 launchd agent or systemd user unit and refuses to run as root. If it
 reports a hand-written x0xd job, stop and show the message to the human;
-do not pass `--repair` without their approval. Under WSL without
-systemd, skip autostart and tell the human that the daemon does not start
-by itself (they can run `"$X0X" start`). On Linux, to keep the daemon
+do not pass `--repair` without their approval. On Linux, to keep the daemon
 running after logout, the human can run `loginctl enable-linger "$USER"`
 themselves. Do not run that for them.
+
+On a box with **no systemd**, do not run `x0x autostart`. Tell the
+human:
+
+- the daemon runs now, but it does not start at login or after a restart
+  of this machine or container;
+- to start it by hand, run `~/.local/bin/x0x start`. It starts `x0xd`
+  in the background, and says "Daemon already running" if it already
+  runs. (`~/.local/bin/x0x start --foreground` keeps it in the
+  terminal instead.)
 
 ## Step 3: Create or attach the owner identity
 
@@ -188,7 +218,9 @@ The owner key proves that the agents on this computer belong to the human.
 - the daemon already has an owner: setup keeps it.
 
 Check: run `"$X0X" user-id inspect`. If it prints a user id, the key
-exists and step 4 attaches it.
+exists and step 4 attaches it. If it prints "invalid user identity file
+... No such file or directory", there is no key yet and step 4 creates
+one. That is expected, not a failure.
 
 If the human already runs x0x on another computer and wants this computer
 under the same owner, the human copies `~/.x0x/user.key` from that
@@ -217,6 +249,15 @@ agent enrolled" for the report.
    ```sh
    "$X0X" setup --dry-run AGENTS
    ```
+
+   On a fresh machine, before an owner key exists, x0x may print a line like:
+
+   ```text
+   invalid user identity file /home/<user>/.x0x/user.key ... No such file or directory
+   ```
+
+   This is expected: there is no owner key yet, and setup creates one. It is
+   not a failure. Do not stop, and do not report FAILED because of it.
 
    If it prints "Everything is in place. Nothing to change." (it may add
    that it will send one test message), skip to step 5.
@@ -380,7 +421,11 @@ Decide the result from what you recorded:
   (a confirmed send in step 6, or `test_message.delivered: true` from
   setup), and the reply with the code arrived in step 6.
 - **PARTIAL**: every step that ran succeeded, but one or more of the WORKING
-  conditions is missing.
+  conditions is missing, or the daemon is not running.
+
+No autostart on a box with **no systemd** is a limitation, not a missing
+item. It does not make the result PARTIAL if the daemon is running. Say it
+in the Autostart line.
 - **FAILED**: a step failed and you stopped.
 
 Say "installed and working" only for WORKING. Print exactly one of these
@@ -392,7 +437,7 @@ WORKING:
 x0x is installed and working.
   Version:    <x0x --version>
   Platform:   <macOS | Linux | WSL2>
-  Autostart:  <launchd | systemd user unit | not set: reason>
+  Autostart:  <launchd | systemd user unit | none: no systemd, does not start at login; start by hand with ~/.local/bin/x0x start>
   Owner key:  ~/.x0x/user.key  <created | already present>  BACK IT UP
   Agents:     <labels, wake on>
   Test DM:    <FROM> -> <TO> delivered; reply received
@@ -406,7 +451,7 @@ PARTIAL:
 ```text
 x0x is installed, but it is NOT fully working yet.
   Version:    <x0x --version>
-  Autostart:  <launchd | systemd user unit | not set: reason>
+  Autostart:  <launchd | systemd user unit | none: no systemd, does not start at login; start by hand with ~/.local/bin/x0x start>
   Owner key:  <created | already present | none>
   Agents:     <labels, or none>
 Missing:
@@ -420,6 +465,7 @@ Missing items and their next steps (list each one that applies):
 | No agent enrolled | Run this prompt from Claude Code, Antigravity, Gemini CLI or Grok CLI, or run `~/.local/bin/x0x setup --agent <name>` for one of them. Codex is not supported by `setup --agent` yet. |
 | No second agent: DM not tested | Enrol a second agent (run this prompt again and pick an extra agent in step 1), or link another computer (step 5), then run this prompt again. |
 | DM not delivered | Run `~/.local/bin/x0x harness list` and `~/.local/bin/x0x doctor`, and send the output to the x0x maintainers. |
+| Daemon not running | Run `~/.local/bin/x0x start`, then `~/.local/bin/x0x health`. On a box with no systemd, run `x0x start` again after each restart. |
 | No reply | Check that `TO` shows `auto_wake: true` in `~/.local/bin/x0x harness list`. Restart `TO` so that it loads its hook, then run this prompt again. |
 
 FAILED:
@@ -443,8 +489,8 @@ Each command below undoes one part. The human chooses what to run.
 |---|---|
 | Remove one enrolled agent and revoke its token | `~/.local/bin/x0x harness remove <label>` |
 | Remove the x0x hooks from agent config files | `~/.local/bin/x0x harness setup --remove` |
-| Stop starting the daemon at login | `~/.local/bin/x0x autostart --remove` |
-| Stop the daemon now | `~/.local/bin/x0x stop` |
+| Stop starting the daemon at login | `~/.local/bin/x0x autostart --remove` (not needed on a box with no systemd: nothing was set up) |
+| Stop the daemon now | `~/.local/bin/x0x stop` (on a box with no systemd, it stays stopped until someone runs `x0x start`) |
 | Remove a linked machine | `~/.local/bin/x0x sync revoke <machine_id>` |
 | Withdraw DM access from another user | `~/.local/bin/x0x grant revoke <grant_id>` (ids from `x0x grant list`) |
 | Remove the binaries, autostart and hooks; keep keys and data | `~/.local/bin/x0x uninstall` (asks to confirm) |
