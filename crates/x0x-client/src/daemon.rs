@@ -1,6 +1,74 @@
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
+
+/// Maximum share-grant lifetime in seconds (90 days).
+pub const MAX_SHARE_GRANT_LIFETIME_SECS: u64 = 90 * 24 * 60 * 60;
+
+/// Target principal for [`DaemonClient::issue_dm_grant`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DmGrantGrantee {
+    /// Grant DM access to every agent certified by this 64-hex user id.
+    User(String),
+    /// Grant DM access to a single 64-hex agent id.
+    Agent(String),
+}
+
+/// Options for [`DaemonClient::issue_dm_grant`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmGrantOptions {
+    /// Resolve this owner's certified, non-revoked daemons automatically
+    /// (`all_own_agents: true`). When `false`, `agents` must be non-empty and
+    /// `all_own_agents` is omitted from the request for backward compatibility
+    /// with older daemons.
+    pub all_own_agents: bool,
+    /// Explicit 64-hex agent ids to share when `all_own_agents` is `false`.
+    pub agents: Vec<String>,
+    /// Grant lifetime in seconds (default and maximum: 90 days).
+    pub ttl_secs: u64,
+    /// Extra 64-hex agent ids to deliver the grant to.
+    pub deliver_to: Vec<String>,
+    /// ADR 0079: include owner and machine names (`false` sends `"include_names": false`).
+    pub include_names: bool,
+}
+
+impl Default for DmGrantOptions {
+    fn default() -> Self {
+        Self {
+            all_own_agents: true,
+            agents: Vec::new(),
+            ttl_secs: MAX_SHARE_GRANT_LIFETIME_SECS,
+            deliver_to: Vec::new(),
+            include_names: true,
+        }
+    }
+}
+
+/// An own agent skipped during `all_own_agents` grant resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedOwnAgent {
+    pub agent_id: String,
+    pub reason: String,
+}
+
+/// Typed `POST /grants` response returned by [`DaemonClient::issue_dm_grant`].
+///
+/// Additive fields (`user_identity_consented`, `warning`, `skipped_agents`)
+/// default cleanly when talking to older `x0xd` releases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantIssueResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub grant: serde_json::Value,
+    #[serde(default)]
+    pub delivery: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub user_identity_consented: Option<bool>,
+    #[serde(default)]
+    pub warning: Option<String>,
+    #[serde(default)]
+    pub skipped_agents: Vec<SkippedOwnAgent>,
+}
 
 /// Output format for CLI responses.
 #[derive(Debug, Clone, Copy)]
@@ -746,6 +814,54 @@ impl DaemonClient {
         let resp = self.delete(path).await?;
         print_value(self.format, &resp);
         Ok(())
+    }
+
+    /// Issue a `dm` ShareGrant via `POST /grants`.
+    ///
+    /// When `options.all_own_agents` is `true`, `"all_own_agents": true` is sent
+    /// and `"agents"` is omitted. When `false`, `"agents"` is sent and
+    /// `"all_own_agents"` is omitted so older daemons with `deny_unknown_fields`
+    /// remain compatible.
+    pub async fn issue_dm_grant(
+        &self,
+        grantee: DmGrantGrantee,
+        options: DmGrantOptions,
+    ) -> Result<GrantIssueResponse> {
+        if options.all_own_agents && !options.agents.is_empty() {
+            anyhow::bail!("cannot combine explicit agents with all_own_agents: true");
+        }
+        if !options.all_own_agents && options.agents.is_empty() {
+            anyhow::bail!("agents must be non-empty when all_own_agents is false");
+        }
+        let mut body = serde_json::Map::new();
+        match grantee {
+            DmGrantGrantee::User(user) => {
+                body.insert("grantee_user".to_string(), serde_json::json!(user));
+            }
+            DmGrantGrantee::Agent(agent) => {
+                body.insert("grantee_agent".to_string(), serde_json::json!(agent));
+            }
+        }
+        if options.all_own_agents {
+            body.insert("all_own_agents".to_string(), serde_json::json!(true));
+        } else {
+            body.insert("agents".to_string(), serde_json::json!(options.agents));
+        }
+        body.insert("caps".to_string(), serde_json::json!(["dm"]));
+        body.insert("ttl_secs".to_string(), serde_json::json!(options.ttl_secs));
+        if !options.deliver_to.is_empty() {
+            body.insert(
+                "deliver_to".to_string(),
+                serde_json::json!(options.deliver_to),
+            );
+        }
+        if !options.include_names {
+            body.insert("include_names".to_string(), serde_json::json!(false));
+        }
+        let resp = self
+            .post("/grants", &serde_json::Value::Object(body))
+            .await?;
+        serde_json::from_value(resp).context("decode POST /grants response")
     }
 
     /// Get the output format.
@@ -1814,5 +1930,205 @@ mod tests {
                 "msg: {msg}"
             );
         });
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, serde_json::Value) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = socket.read(&mut chunk).await.expect("read");
+            assert!(n > 0, "unexpected EOF before headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let request_line = headers.lines().next().unwrap_or_default().to_string();
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| val.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = socket.read(&mut chunk).await.expect("read body");
+            assert!(n > 0, "unexpected EOF in body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body_bytes = &buf[header_end..header_end + content_len];
+        let body = if body_bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(body_bytes).expect("json body")
+        };
+        (request_line, body)
+    }
+
+    async fn spawn_mock_grant_server(
+        status: u16,
+        resp_body: serde_json::Value,
+    ) -> (
+        String,
+        tokio::sync::oneshot::Receiver<(String, serde_json::Value)>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let req = read_http_request(&mut socket).await;
+            let _ = tx.send(req);
+            let payload = serde_json::to_vec(&resp_body).expect("encode resp");
+            let reason = match status {
+                200 => "OK",
+                400 => "Bad Request",
+                403 => "Forbidden",
+                409 => "Conflict",
+                _ => "Error",
+            };
+            let head = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            socket.write_all(&payload).await.expect("write body");
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[tokio::test]
+    async fn daemon_client_issue_dm_grant_roundtrips_additive_fields() {
+        let user_id = "aa".repeat(32);
+        let skipped_id = "dd".repeat(32);
+        let resp_json = serde_json::json!({
+            "ok": true,
+            "grant": {"grant_id": "11".repeat(32)},
+            "delivery": [{"agent": "22".repeat(32), "delivered": true, "queued": false, "envelope": "v1"}],
+            "user_identity_consented": false,
+            "warning": "user identity is not announced",
+            "skipped_agents": [{"agent_id": skipped_id, "reason": "certificate_not_in_cache"}],
+        });
+        let (base_url, rx) = spawn_mock_grant_server(200, resp_json).await;
+        let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).expect("client");
+
+        let resp = client
+            .issue_dm_grant(
+                DmGrantGrantee::User(user_id.clone()),
+                DmGrantOptions::default(),
+            )
+            .await
+            .expect("issue_dm_grant");
+
+        let (req_line, sent_body) = rx.await.expect("req");
+        assert!(req_line.starts_with("POST /grants "), "{req_line}");
+        assert_eq!(sent_body["grantee_user"], user_id);
+        assert_eq!(sent_body["all_own_agents"], true);
+        assert!(sent_body.get("agents").is_none(), "{sent_body}");
+        assert_eq!(sent_body["caps"], serde_json::json!(["dm"]));
+        assert_eq!(sent_body["ttl_secs"], MAX_SHARE_GRANT_LIFETIME_SECS);
+        assert!(sent_body.get("include_names").is_none(), "{sent_body}");
+
+        assert!(resp.ok);
+        assert_eq!(resp.user_identity_consented, Some(false));
+        assert_eq!(
+            resp.warning.as_deref(),
+            Some("user identity is not announced")
+        );
+        assert_eq!(
+            resp.skipped_agents,
+            vec![SkippedOwnAgent {
+                agent_id: skipped_id,
+                reason: "certificate_not_in_cache".to_string(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_client_issue_dm_grant_deserializes_legacy_daemon_response_without_additive_fields(
+    ) {
+        let agent_id = "bb".repeat(32);
+        let own_agent = "ee".repeat(32);
+        let legacy_resp = serde_json::json!({
+            "ok": true,
+            "grant": {"grant_id": "33".repeat(32)},
+            "delivery": [],
+        });
+        let (base_url, rx) = spawn_mock_grant_server(200, legacy_resp).await;
+        let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).expect("client");
+
+        let resp = client
+            .issue_dm_grant(
+                DmGrantGrantee::Agent(agent_id.clone()),
+                DmGrantOptions {
+                    all_own_agents: false,
+                    agents: vec![own_agent.clone()],
+                    ttl_secs: 3600,
+                    deliver_to: vec![],
+                    include_names: false,
+                },
+            )
+            .await
+            .expect("legacy response");
+
+        let (_req_line, sent_body) = rx.await.expect("req");
+        assert_eq!(sent_body["grantee_agent"], agent_id);
+        assert_eq!(sent_body["agents"], serde_json::json!([own_agent]));
+        assert!(sent_body.get("all_own_agents").is_none(), "{sent_body}");
+        assert_eq!(sent_body["include_names"], false);
+
+        assert!(resp.ok);
+        assert_eq!(resp.user_identity_consented, None);
+        assert_eq!(resp.warning, None);
+        assert!(resp.skipped_agents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn daemon_client_issue_dm_grant_surfaces_http_and_network_errors() {
+        let user_id = "aa".repeat(32);
+        for (status, msg) in [
+            (400, "unknown field all_own_agents"),
+            (403, "durable token required"),
+            (409, "missing owner identity"),
+        ] {
+            let (base_url, _rx) =
+                spawn_mock_grant_server(status, serde_json::json!({"ok": false, "error": msg}))
+                    .await;
+            let client =
+                DaemonClient::new(None, Some(&base_url), OutputFormat::Json).expect("client");
+            let err = client
+                .issue_dm_grant(
+                    DmGrantGrantee::User(user_id.clone()),
+                    DmGrantOptions::default(),
+                )
+                .await
+                .expect_err("HTTP error must fail");
+            assert!(err.to_string().contains(msg), "status {status}: {err}");
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let dead_addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let client = DaemonClient::new(
+            None,
+            Some(&format!("http://{dead_addr}")),
+            OutputFormat::Json,
+        )
+        .expect("client");
+        let err = client
+            .issue_dm_grant(DmGrantGrantee::User(user_id), DmGrantOptions::default())
+            .await
+            .expect_err("unreachable daemon must fail");
+        assert!(!err.to_string().is_empty());
     }
 }
