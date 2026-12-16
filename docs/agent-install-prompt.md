@@ -14,7 +14,7 @@ X0X_RELEASE: v0.65.0
 
 Install only this tag, and only from its GitHub release page. Never pipe an installer from `main`, `raw.githubusercontent.com` or any other website.
 
-**Local test copy (testing only).** Step 0 part 6 checks `X0X_INSTALL_TEST_BASE_URL`. Normally it is unset: ignore this. If it holds an accepted URL (data, rule 6), state it in the step 1 plan as one line, "Download from: your local test copy at <URL> (not GitHub)", with no separate question. If the person does not know about it, stop. Step 2 checks it again (reference, "Local test copy").
+**Local test copy (testing only).** Step 0 part 6 checks `X0X_INSTALL_TEST_BASE_URL`. Normally it is unset: ignore this. If it holds an accepted URL (data, rule 6), state it in the step 1 plan as one line, "Download from: your local test copy at <URL> (not GitHub)", with no separate question. Do not stop on your own because it is set: list it in the plan and let the person's yes or no decide. If they say no, or do not recognise it, stop. Step 2 checks it again (reference, "Local test copy").
 
 ## Rules for every step
 
@@ -160,7 +160,7 @@ Build `<AGENT_FLAGS>`: `--agent <YOUR_AGENT>` plus one `--agent <name>` per extr
 
 2. Only then run `"$X0X" setup --yes --json <AGENT_FLAGS>` (JSON on stdout, progress on stderr). Never pass `--yes` earlier. Never pass `--no-auto-wake`, `--no-hooks` or `--no-test`. It does not pause for the key backup: record whether it created a key and offer the backup in the report.
 
-Record `agents` and `test_message.delivered` from the JSON. If setup added a hook, tell the person: "Please restart <assistant name> after we're done, so it picks up the change."
+Record `agents` and `test_message.delivered` from the JSON. If setup added a hook, tell the person: "Please restart <each assistant setup connected, by name> after we're done, so it picks up the change."
 
 ## Step 5: Check the agents
 
@@ -189,7 +189,7 @@ Then check for a reply: `"$X0X" harness inbox --as FROM --peek`. `<CODE>` there 
 - **PARTIAL**: every step that ran succeeded, but something is missing (no agent, no second agent, not delivered, daemon not running, another install). Wording: reference, "Partial results".
 - **FAILED**: "I couldn't finish installing x0x. This step failed: <plain step name>. The error was: <the exact error message>. Nothing important was lost. Want me to try again?" Quote the error; add no guessed cause.
 
-WORKING: "All done: x0x is installed and working, and your assistants can message each other. Please restart <assistant name> so it picks up the change." With **no systemd** add "It won't start by itself after a restart; just ask me to start it." If the installer skipped the GPG check (Linux without `gpg`), add to any result: "One extra safety check on the download couldn't run, because a tool it needs isn't installed on this computer. The basic check passed."
+WORKING: "All done: x0x is installed and working, and your assistants can message each other. Please restart <each assistant setup connected, by name, for example Claude and Grok> so it picks up the change." With **no systemd** add "It won't start by itself after a restart; just ask me to start it." If the installer skipped the GPG check (Linux without `gpg`), add to any result: "One extra safety check on the download couldn't run, because a tool it needs isn't installed on this computer. The basic check passed."
 
 If setup created an owner key, add: "I made a secret that proves these assistants are yours. Please keep a backup: if it's lost, it can't be recovered." **On macOS only**, also offer: "Want me to open its folder so you can copy it somewhere safe?" and on yes run `open -R ~/.x0x/user.key`. On Linux and WSL make no folder offer. Never print or send the key.
 
