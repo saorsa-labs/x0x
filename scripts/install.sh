@@ -771,7 +771,7 @@ if [ "$PROBE_RC" -ge 128 ]; then
     exit 1
 fi
 if [ "$PROBE_RC" -ne 0 ]; then
-    if [ -s "$PROBE_ERR" ] && grep -Eq 'version `GLIBC_|GLIBC_[0-9]|error while loading shared libraries|Error relocating|not found|cannot execute' "$PROBE_ERR" 2>/dev/null; then
+    if [ -s "$PROBE_ERR" ] && grep -Eq 'GLIBC_[0-9]|error while loading shared libraries|Error relocating|symbol not found' "$PROBE_ERR" 2>/dev/null; then
         cat "$PROBE_ERR" >&2
         echo "Error: the $PLATFORM build cannot run on this system (C library too old or missing). This is not a signature failure. Nothing was installed." >&2
         if [ "$VERIFY_BIN" = "$BIN/x0x" ]; then
