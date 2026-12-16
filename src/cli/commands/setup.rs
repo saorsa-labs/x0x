@@ -1726,6 +1726,9 @@ mod tests {
                 ("GET", "/groups") => ok(serde_json::json!({
                     "ok": true, "groups": [{ "name": "harnesses", "group_id": "g1" }],
                 })),
+                ("GET", "/groups/g1/members") => ok(serde_json::json!({
+                    "ok": true, "members": [],
+                })),
                 ("POST", "/owner/agents/issue") | ("POST", "/groups/g1/members") => {
                     ok(serde_json::json!({ "ok": true }))
                 }

@@ -5,8 +5,9 @@
 //! formatting, non-destructive harness setup, and registration with `x0xd`'s
 //! in-process wake supervisor all live inside `x0x`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -161,24 +162,154 @@ where
     }
 }
 
+fn dedup_non_empty(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if !item.is_empty() && !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Choose a harness group from the daemon's live `/groups` list:
+/// (a) a group used by an already-registered harness,
+/// (b) a group advertised by a same-owner harness in the directory,
+/// (c) the legacy name match (`harnesses`, `jarvis-harnesses`),
+/// (d) `None` (caller creates a new group).
+fn choose_harness_group(
+    daemon_groups: &[serde_json::Value],
+    registered_harness_groups: &[String],
+    directory_harness_groups: &[String],
+) -> Option<String> {
+    let live_ids: HashSet<&str> = daemon_groups
+        .iter()
+        .filter_map(|g| g["group_id"].as_str().filter(|id| !id.is_empty()))
+        .collect();
+
+    if let Some(gid) = registered_harness_groups
+        .iter()
+        .find(|gid| live_ids.contains(gid.as_str()))
+    {
+        return Some(gid.clone());
+    }
+    if let Some(gid) = directory_harness_groups
+        .iter()
+        .find(|gid| live_ids.contains(gid.as_str()))
+    {
+        return Some(gid.clone());
+    }
+    for preferred in ["harnesses", "jarvis-harnesses"] {
+        if let Some(found) = daemon_groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some(preferred))
+            .and_then(|g| g["group_id"].as_str())
+            .filter(|id| !id.is_empty())
+        {
+            return Some(found.to_string());
+        }
+    }
+    None
+}
+
+fn local_state_harness_entries(data_dir: &Path) -> Vec<HarnessLocalState> {
+    let harnesses_root = data_dir.join("harnesses");
+    let Ok(entries) = std::fs::read_dir(&harnesses_root) else {
+        return Vec::new();
+    };
+    let mut labels: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    labels.sort();
+    labels
+        .into_iter()
+        .filter_map(|label| load_local_state(data_dir, &label).ok())
+        .collect()
+}
+
+fn synced_directory_harness_groups(data_dir: &Path) -> Vec<String> {
+    let path = data_dir.join("sync").join("harness_directory_records.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(records) = parsed["records"].as_array() else {
+        return Vec::new();
+    };
+    let mut sorted: Vec<&serde_json::Value> = records.iter().collect();
+    sorted.sort_by_key(|rec| rec["key"].as_str().unwrap_or_default());
+
+    let mut groups = Vec::new();
+    for rec in sorted {
+        let dir_val = &rec["value"]["HarnessDirectory"];
+        if let Some(entries) = dir_val["entries"].as_array() {
+            for entry in entries {
+                if let Some(gid) = entry["group_id"].as_str() {
+                    groups.push(gid.to_string());
+                }
+            }
+        }
+        if let Some(gid) = dir_val["group_id"].as_str() {
+            groups.push(gid.to_string());
+        }
+    }
+    dedup_non_empty(groups)
+}
+
 async fn resolve_or_create_harness_group(
     client: &DaemonClient,
+    data_dir: &Path,
     explicit_group: Option<&str>,
 ) -> Result<String> {
     if let Some(gid) = explicit_group {
         return Ok(gid.to_string());
     }
     let listed = client.get("/groups").await?;
-    if let Some(arr) = listed["groups"].as_array() {
-        for preferred in ["harnesses", "jarvis-harnesses"] {
-            if let Some(found) = arr
-                .iter()
-                .find(|g| g["name"].as_str() == Some(preferred))
-                .and_then(|g| g["group_id"].as_str())
-            {
-                return Ok(found.to_string());
+    let daemon_groups = listed["groups"].as_array().cloned().unwrap_or_default();
+
+    let local_states = local_state_harness_entries(data_dir);
+    let mut registered_groups = Vec::new();
+    if let Ok(harnesses) = client.get("/owner/harnesses").await {
+        if let Some(arr) = harnesses["harnesses"].as_array() {
+            registered_groups.extend(
+                arr.iter()
+                    .filter_map(|h| h["group_id"].as_str().map(str::to_string)),
+            );
+        }
+    }
+    registered_groups.extend(local_states.iter().map(|s| s.group_id.clone()));
+    let registered_groups = dedup_non_empty(registered_groups);
+
+    let mut directory_groups = synced_directory_harness_groups(data_dir);
+    if directory_groups.is_empty() && !local_states.is_empty() {
+        let mut from_rider = Vec::new();
+        for st in &local_states {
+            if let Ok(mut rc) = RiderClient::open_in(
+                data_dir.to_path_buf(),
+                client.base_url().to_string(),
+                &st.label,
+            ) {
+                if let Ok(resp) = rc.get_json("/rider/directory").await {
+                    if let Some(arr) = resp["harnesses"].as_array() {
+                        from_rider.extend(
+                            arr.iter()
+                                .filter_map(|e| e["group_id"].as_str().map(str::to_string)),
+                        );
+                        break;
+                    }
+                }
             }
         }
+        directory_groups = dedup_non_empty(from_rider);
+    }
+
+    if let Some(found) = choose_harness_group(&daemon_groups, &registered_groups, &directory_groups)
+    {
+        return Ok(found);
     }
     let created = client
         .post(
@@ -316,6 +447,61 @@ async fn enrol_in_dir(
     Ok(())
 }
 
+fn is_active_group_member(members_resp: &serde_json::Value, agent_id: &str) -> bool {
+    members_resp["members"].as_array().is_some_and(|members| {
+        members.iter().any(|member| {
+            member["agent_id"].as_str() == Some(agent_id)
+                && member["state"]
+                    .as_str()
+                    .is_some_and(|state| state.eq_ignore_ascii_case("active"))
+        })
+    })
+}
+
+/// One `(family_id, representative_token_id)` pair per live prior token family
+/// belonging to `sub_agent_id`, preferring an unrotated family head.
+fn superseded_rider_tokens_to_revoke(
+    riders: &[serde_json::Value],
+    sub_agent_id: &str,
+    new_token_id: u64,
+    new_family_id: u64,
+) -> Vec<(u64, u64)> {
+    let mut by_family: BTreeMap<u64, (u64, bool)> = BTreeMap::new();
+    for row in riders {
+        if row["sub_agent_id"].as_str() != Some(sub_agent_id) {
+            continue;
+        }
+        if !row["revoked_at_unix"].is_null() {
+            continue;
+        }
+        let Some(token_id) = row["token_id"].as_u64().filter(|&id| id > 0) else {
+            continue;
+        };
+        if token_id == new_token_id {
+            continue;
+        }
+        let family_id = row["family_id"]
+            .as_u64()
+            .filter(|&f| f > 0)
+            .unwrap_or(token_id);
+        if family_id == new_family_id {
+            continue;
+        }
+        let is_head = row["rotated_at_unix"].is_null();
+        match by_family.get_mut(&family_id) {
+            Some(existing) if !existing.1 && is_head => *existing = (token_id, true),
+            Some(_) => {}
+            None => {
+                by_family.insert(family_id, (token_id, is_head));
+            }
+        }
+    }
+    by_family
+        .into_iter()
+        .map(|(family_id, (token_id, _))| (family_id, token_id))
+        .collect()
+}
+
 /// Enrol `label` and return its saved state. Prints nothing: each warning
 /// goes to `warn`.
 #[allow(clippy::too_many_arguments)]
@@ -336,6 +522,10 @@ pub(crate) async fn enrol_rider(
     warn: &mut (dyn FnMut(String) + Send),
 ) -> Result<HarnessLocalState> {
     validate_label(label)?;
+    let previous_group_id = load_local_state(data_dir, label)
+        .ok()
+        .map(|s| s.group_id)
+        .filter(|g| !g.is_empty());
     let resolved_bin = bin
         .map(str::to_string)
         .unwrap_or_else(|| default_bin_for_label(label));
@@ -352,7 +542,7 @@ pub(crate) async fn enrol_rider(
         .as_str()
         .context("GET /agent did not return agent_id")?
         .to_string();
-    let gid = resolve_or_create_harness_group(client, group_id).await?;
+    let gid = resolve_or_create_harness_group(client, data_dir, group_id).await?;
 
     let kp = load_or_generate_keypair(data_dir, label)?;
     let sub_agent_id = hex::encode(kp.agent_id().as_bytes());
@@ -370,24 +560,39 @@ pub(crate) async fn enrol_rider(
         .await
         .map_err(|e| enrol_step_error(e, "POST /owner/agents/issue", label))?;
 
-    // Admit the sub-agent to the harness group (idempotent if already present);
-    // supply a real TreeKEM KeyPackage so MlsEncrypted (`private_secure`) groups
-    // admit the sub-agent cleanly too.
-    let tk_seed =
-        *blake3::hash(format!("x0x.harness.tk|{sub_agent_id}|{gid}").as_bytes()).as_bytes();
-    let tk_kp_b64 = x0x_identity::mls_member::prepare_member(kp.agent_id(), &tk_seed)
-        .ok()
-        .map(|pm| BASE64.encode(pm.key_package_bytes()));
-    let mut member_body = serde_json::json!({
-        "agent_id": sub_agent_id,
-        "display_name": label,
-    });
-    if let Some(kp_b64) = tk_kp_b64 {
-        member_body["treekem_key_package_b64"] = serde_json::Value::String(kp_b64);
+    let already_member = match client.get(&format!("/groups/{gid}/members")).await {
+        Ok(members_resp) => is_active_group_member(&members_resp, &sub_agent_id),
+        Err(err) => {
+            warn(format!(
+                "warning: could not check members of group {gid} before admitting {label:?}: {err}"
+            ));
+            false
+        }
+    };
+    if !already_member {
+        // Supply a real TreeKEM KeyPackage so MlsEncrypted (`private_secure`)
+        // groups admit the sub-agent cleanly too.
+        let tk_seed =
+            *blake3::hash(format!("x0x.harness.tk|{sub_agent_id}|{gid}").as_bytes()).as_bytes();
+        let tk_kp_b64 = x0x_identity::mls_member::prepare_member(kp.agent_id(), &tk_seed)
+            .ok()
+            .map(|pm| BASE64.encode(pm.key_package_bytes()));
+        let mut member_body = serde_json::json!({
+            "agent_id": sub_agent_id,
+            "display_name": label,
+        });
+        if let Some(kp_b64) = tk_kp_b64 {
+            member_body["treekem_key_package_b64"] = serde_json::Value::String(kp_b64);
+        }
+        if let Err(err) = client
+            .post(&format!("/groups/{gid}/members"), &member_body)
+            .await
+        {
+            warn(format!(
+                "warning: failed to add harness {label:?} ({sub_agent_id}) to group {gid}: {err}"
+            ));
+        }
     }
-    let _ = client
-        .post(&format!("/groups/{gid}/members"), &member_body)
-        .await;
 
     let mut scopes: Vec<String> = DEFAULT_SCOPES.iter().map(|s| (*s).to_string()).collect();
     for s in extra_scopes {
@@ -467,6 +672,33 @@ pub(crate) async fn enrol_rider(
         },
     )?;
 
+    // Revoke superseded token families only after the new token is durable on disk.
+    match client.get("/owner/riders").await {
+        Ok(riders_resp) => {
+            let riders = riders_resp["riders"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for (old_family_id, old_token_id) in
+                superseded_rider_tokens_to_revoke(riders, &sub_agent_id, token_id, family_id)
+            {
+                if let Err(err) = client
+                    .delete(&format!("/owner/riders/{old_token_id}"))
+                    .await
+                {
+                    warn(format!(
+                        "warning: could not revoke superseded rider token family {old_family_id} (token {old_token_id}) for {label:?}: {err}"
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            warn(format!(
+                "warning: could not list rider tokens to revoke superseded families for {label:?}: {err}"
+            ));
+        }
+    }
+
     let mut reg_body = serde_json::json!({
         "label": label,
         "sub_agent_id": sub_agent_id,
@@ -503,6 +735,16 @@ pub(crate) async fn enrol_rider(
     if final_bin_path != state.bin_path {
         state.bin_path = final_bin_path;
         save_local_state(data_dir, &state)?;
+    }
+    if let Some(old_gid) = previous_group_id.as_deref().filter(|old| *old != gid) {
+        if let Err(err) = client
+            .delete(&format!("/groups/{old_gid}/members/{sub_agent_id}"))
+            .await
+        {
+            warn(format!(
+                "warning: could not remove harness {label:?} ({sub_agent_id}) from previous group {old_gid}: {err}"
+            ));
+        }
     }
     Ok(state)
 }
@@ -584,6 +826,8 @@ mod enrol_owner_tests {
                 200,
                 r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.into(),
             ),
+            ("GET /owner/harnesses", 200, r#"{"ok":true,"harnesses":[]}"#.into()),
+            ("GET /groups/g1/members", 200, r#"{"ok":true,"members":[]}"#.into()),
             ("POST /groups/g1/members", 200, r#"{"ok":true}"#.into()),
             ("POST /owner/agents/issue", 200, r#"{"ok":true}"#.into()),
             (
@@ -766,7 +1010,560 @@ mod enrol_owner_tests {
             foreign_wake_with_warning(&client_on, "claude", ForeignWakeProfile::TextOnly)
                 .await
                 .unwrap();
-        assert!(warn_on.is_none());
+        assert_eq!(warn_on, None);
+    }
+
+    #[tokio::test]
+    async fn resolve_or_create_harness_group_prefers_registered_then_directory_then_name_then_create(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let groups_payload = serde_json::json!({
+            "ok": true,
+            "groups": [
+                { "name": "harnesses", "group_id": "g-name" },
+                { "name": "team-room", "group_id": "g-dir" },
+                { "name": "custom-room", "group_id": "g-reg" }
+            ]
+        })
+        .to_string();
+
+        // Write a synced HarnessDirectory record advertising g-dir (and an unjoined g-other).
+        std::fs::create_dir_all(dir.path().join("sync")).unwrap();
+        std::fs::write(
+            dir.path().join("sync/harness_directory_records.json"),
+            serde_json::json!({
+                "records": [{
+                    "kind": "HarnessDirectory",
+                    "key": "remote-machine",
+                    "value": {
+                        "HarnessDirectory": {
+                            "machine_id": "remote-machine",
+                            "daemon_agent_id": DAEMON_AGENT_ID,
+                            "group_id": "g-unjoined",
+                            "entries": [
+                                { "label": "codex", "sub_agent_id": "bb".repeat(32), "group_id": "g-unjoined" },
+                                { "label": "claude", "sub_agent_id": "cc".repeat(32), "group_id": "g-dir" }
+                            ]
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // (a) Registered harness group on daemon wins over directory and name match.
+        let mock_reg = routed_server(vec![
+            ("GET /groups", 200, groups_payload.clone()),
+            (
+                "GET /owner/harnesses",
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "harnesses": [{ "label": "gemini", "group_id": "g-reg" }]
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+        let client_reg = DaemonClient::new(None, Some(&mock_reg.url), OutputFormat::Text).unwrap();
+        assert_eq!(
+            resolve_or_create_harness_group(&client_reg, dir.path(), None)
+                .await
+                .unwrap(),
+            "g-reg"
+        );
+
+        // (b) When registered harnesses list only an absent group, directory group in GET /groups wins over name match.
+        let mock_dir = routed_server(vec![
+            ("GET /groups", 200, groups_payload.clone()),
+            (
+                "GET /owner/harnesses",
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "harnesses": [{ "label": "gemini", "group_id": "g-stale-not-in-groups" }]
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+        let client_dir = DaemonClient::new(None, Some(&mock_dir.url), OutputFormat::Text).unwrap();
+        assert_eq!(
+            resolve_or_create_harness_group(&client_dir, dir.path(), None)
+                .await
+                .unwrap(),
+            "g-dir"
+        );
+
+        // (c) Without registered or directory match in GET /groups, falls back to "jarvis-harnesses" / "harnesses".
+        let empty_dir = tempfile::tempdir().unwrap();
+        let mock_name = routed_server(vec![
+            ("GET /groups", 200, groups_payload),
+            (
+                "GET /owner/harnesses",
+                200,
+                r#"{"ok":true,"harnesses":[]}"#.into(),
+            ),
+        ])
+        .await;
+        let client_name =
+            DaemonClient::new(None, Some(&mock_name.url), OutputFormat::Text).unwrap();
+        assert_eq!(
+            resolve_or_create_harness_group(&client_name, empty_dir.path(), None)
+                .await
+                .unwrap(),
+            "g-name"
+        );
+
+        // (d) Without any match in GET /groups, creates a new group via POST /groups.
+        let mock_create = routed_server(vec![
+            ("GET /groups", 200, r#"{"ok":true,"groups":[]}"#.into()),
+            (
+                "GET /owner/harnesses",
+                200,
+                r#"{"ok":true,"harnesses":[]}"#.into(),
+            ),
+            (
+                "POST /groups",
+                200,
+                r#"{"ok":true,"group_id":"g-created"}"#.into(),
+            ),
+        ])
+        .await;
+        let client_create =
+            DaemonClient::new(None, Some(&mock_create.url), OutputFormat::Text).unwrap();
+        assert_eq!(
+            resolve_or_create_harness_group(&client_create, empty_dir.path(), None)
+                .await
+                .unwrap(),
+            "g-created"
+        );
+    }
+
+    #[tokio::test]
+    async fn enrol_revokes_only_old_families_of_same_sub_agent_after_new_token_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = load_or_generate_keypair(dir.path(), "claude").unwrap();
+        let sub_id = hex::encode(kp.agent_id().as_bytes());
+        let other_sub_id = "99".repeat(32);
+
+        let riders_calls = Arc::new(Mutex::new(0usize));
+        let deleted_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let token_on_disk_at_delete = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let riders_calls_c = Arc::clone(&riders_calls);
+        let deleted_ids_c = Arc::clone(&deleted_ids);
+        let disk_check_c = Arc::clone(&token_on_disk_at_delete);
+        let seen_c = Arc::clone(&seen);
+        let data_dir_path = dir.path().to_path_buf();
+        let sub_id_c = sub_id.clone();
+
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let riders_calls = Arc::clone(&riders_calls_c);
+            let deleted_ids = Arc::clone(&deleted_ids_c);
+            let disk_check = Arc::clone(&disk_check_c);
+            let seen = Arc::clone(&seen_c);
+            let data_dir = data_dir_path.clone();
+            let sub_id = sub_id_c.clone();
+            let other_sub_id = other_sub_id.clone();
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                seen.lock().unwrap().push(format!("{method} {path}"));
+                let (status, body) = match (method.as_str(), path.as_str()) {
+                    ("GET", "/owner/riders") => {
+                        let mut n = riders_calls.lock().unwrap();
+                        *n += 1;
+                        if *n == 1 {
+                            (200, serde_json::json!({ "ok": true, "riders": [] }).to_string())
+                        } else {
+                            (
+                                200,
+                                serde_json::json!({
+                                    "ok": true,
+                                    "riders": [
+                                        // Old family 2 (has rotated predecessor 2 and active head 3): should revoke once via head 3.
+                                        {
+                                            "token_id": 2,
+                                            "family_id": 2,
+                                            "sub_agent_id": sub_id,
+                                            "rotated_at_unix": 100,
+                                            "revoked_at_unix": null
+                                        },
+                                        {
+                                            "token_id": 3,
+                                            "family_id": 2,
+                                            "sub_agent_id": sub_id,
+                                            "rotated_at_unix": null,
+                                            "revoked_at_unix": null
+                                        },
+                                        // Already-revoked old family 4: skip.
+                                        {
+                                            "token_id": 4,
+                                            "family_id": 4,
+                                            "sub_agent_id": sub_id,
+                                            "rotated_at_unix": null,
+                                            "revoked_at_unix": 200
+                                        },
+                                        // Other sub-agent's live token 5: must NEVER be revoked.
+                                        {
+                                            "token_id": 5,
+                                            "family_id": 5,
+                                            "sub_agent_id": other_sub_id,
+                                            "rotated_at_unix": null,
+                                            "revoked_at_unix": null
+                                        },
+                                        // Newly issued token 10 / family 10: must NEVER be revoked.
+                                        {
+                                            "token_id": 10,
+                                            "family_id": 10,
+                                            "sub_agent_id": sub_id,
+                                            "rotated_at_unix": null,
+                                            "revoked_at_unix": null
+                                        }
+                                    ]
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    ("GET", "/agent") => (
+                        200,
+                        format!(r#"{{"ok":true,"agent_id":"{DAEMON_AGENT_ID}"}}"#),
+                    ),
+                    ("GET", "/groups") => (
+                        200,
+                        r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.into(),
+                    ),
+                    ("GET", "/owner/harnesses") => {
+                        (200, r#"{"ok":true,"harnesses":[]}"#.into())
+                    }
+                    ("GET", "/groups/g1/members") => {
+                        (200, r#"{"ok":true,"members":[]}"#.into())
+                    }
+                    ("POST", "/groups/g1/members")
+                    | ("POST", "/owner/agents/issue")
+                    | ("POST", "/owner/harnesses") => (200, r#"{"ok":true}"#.into()),
+                    ("POST", "/owner/riders") => (
+                        200,
+                        r#"{"ok":true,"token":"new-fresh-token","token_id":10,"expires_at_unix":4102444800}"#
+                            .into(),
+                    ),
+                    ("DELETE", p) if p.starts_with("/owner/riders/") => {
+                        let tid = p.trim_start_matches("/owner/riders/").to_string();
+                        deleted_ids.lock().unwrap().push(tid);
+                        let saved_tok = load_rider_token(&data_dir, "claude").unwrap();
+                        let saved_st = load_local_state(&data_dir, "claude").unwrap();
+                        disk_check
+                            .lock()
+                            .unwrap()
+                            .push((saved_tok, saved_st.token_id));
+                        (200, r#"{"ok":true,"revoked":true}"#.into())
+                    }
+                    _ => (500, r#"{"ok":false,"error":"unexpected"}"#.into()),
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let client =
+            DaemonClient::new(None, Some(&format!("http://{addr}")), OutputFormat::Text).unwrap();
+        let mut warnings = Vec::new();
+        let state = enrol_rider(
+            &client,
+            dir.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            false,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(state.token_id, 10);
+        assert_eq!(*deleted_ids.lock().unwrap(), vec!["3".to_string()]);
+        assert_eq!(
+            *token_on_disk_at_delete.lock().unwrap(),
+            vec![("new-fresh-token".to_string(), 10)]
+        );
+        assert!(
+            warnings.iter().all(|w| !w.contains("revoke")),
+            "{warnings:?}"
+        );
+        let _ = tx.send(());
+    }
+
+    #[tokio::test]
+    async fn enrol_revoke_failure_only_warns_and_does_not_abort() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = load_or_generate_keypair(dir.path(), "claude").unwrap();
+        let sub_id = hex::encode(kp.agent_id().as_bytes());
+        let riders_calls = Arc::new(Mutex::new(0usize));
+        let riders_calls_c = Arc::clone(&riders_calls);
+
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let riders_calls = Arc::clone(&riders_calls_c);
+            let sub_id = sub_id.clone();
+            async move {
+                let (status, body) = match (req.method().as_str(), req.uri().path()) {
+                    ("GET", "/owner/riders") => {
+                        let mut n = riders_calls.lock().unwrap();
+                        *n += 1;
+                        if *n == 1 {
+                            (200, r#"{"ok":true,"riders":[]}"#.to_string())
+                        } else {
+                            (
+                                200,
+                                serde_json::json!({
+                                    "ok": true,
+                                    "riders": [{
+                                        "token_id": 2,
+                                        "family_id": 2,
+                                        "sub_agent_id": sub_id,
+                                        "rotated_at_unix": null,
+                                        "revoked_at_unix": null
+                                    }]
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    ("GET", "/agent") => (
+                        200,
+                        format!(r#"{{"ok":true,"agent_id":"{DAEMON_AGENT_ID}"}}"#),
+                    ),
+                    ("GET", "/groups") => (
+                        200,
+                        r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.into(),
+                    ),
+                    ("GET", "/owner/harnesses") => {
+                        (200, r#"{"ok":true,"harnesses":[]}"#.into())
+                    }
+                    ("GET", "/groups/g1/members") => {
+                        (200, r#"{"ok":true,"members":[]}"#.into())
+                    }
+                    ("POST", "/groups/g1/members")
+                    | ("POST", "/owner/agents/issue")
+                    | ("POST", "/owner/harnesses") => (200, r#"{"ok":true}"#.into()),
+                    ("POST", "/owner/riders") => (
+                        200,
+                        r#"{"ok":true,"token":"tok-10","token_id":10,"expires_at_unix":4102444800}"#
+                            .into(),
+                    ),
+                    ("DELETE", "/owner/riders/2") => (
+                        500,
+                        r#"{"ok":false,"error":"revocation did not persist"}"#.into(),
+                    ),
+                    _ => (500, r#"{"ok":false,"error":"unexpected"}"#.into()),
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let client =
+            DaemonClient::new(None, Some(&format!("http://{addr}")), OutputFormat::Text).unwrap();
+        let mut warnings = Vec::new();
+        let state = enrol_rider(
+            &client,
+            dir.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            false,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(state.token_id, 10);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("could not revoke superseded rider token family 2")),
+            "{warnings:?}"
+        );
+        let _ = tx.send(());
+    }
+
+    #[tokio::test]
+    async fn enrol_skips_add_member_when_active_warns_on_add_failure_and_removes_old_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = load_or_generate_keypair(dir.path(), "claude").unwrap();
+        let sub_id = hex::encode(kp.agent_id().as_bytes());
+        save_local_state(
+            dir.path(),
+            &HarnessLocalState {
+                label: "claude".to_string(),
+                sub_agent_id: sub_id.clone(),
+                daemon_agent_id: DAEMON_AGENT_ID.to_string(),
+                group_id: "g-old".to_string(),
+                token_id: 1,
+                family_id: 1,
+                refresh_seq: 0,
+                expires_at_unix: 4_102_444_800,
+                max_refresh_until: None,
+                groups: vec!["g-old".to_string()],
+                scopes: vec!["inbox:read".to_string()],
+                bin: "claude".to_string(),
+                bin_path: None,
+                cwd: None,
+            },
+        )
+        .unwrap();
+
+        // Case 1: sub_agent_id is already active in g-new -> skip POST /groups/g-new/members,
+        // and remove from g-old via DELETE /groups/g-old/members/{sub_id}.
+        let mut routes_active = healthy_routes();
+        routes_active.retain(|(k, _, _)| !k.contains("members"));
+        routes_active.push((
+            "GET /groups/g-new/members",
+            200,
+            serde_json::json!({
+                "ok": true,
+                "members": [{ "agent_id": sub_id, "state": "active" }]
+            })
+            .to_string(),
+        ));
+        let delete_old_path: &'static str =
+            Box::leak(format!("DELETE /groups/g-old/members/{sub_id}").into_boxed_str());
+        routes_active.push((delete_old_path, 200, r#"{"ok":true}"#.into()));
+
+        let mock_active = routed_server(routes_active).await;
+        let client_active =
+            DaemonClient::new(None, Some(&mock_active.url), OutputFormat::Text).unwrap();
+        let mut warnings = Vec::new();
+        enrol_rider(
+            &client_active,
+            dir.path(),
+            "claude",
+            Some("g-new"),
+            None,
+            None,
+            None,
+            30,
+            false,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .unwrap();
+
+        let seen = mock_active.seen.lock().unwrap().clone();
+        assert!(
+            !seen.iter().any(|s| s == "POST /groups/g-new/members"),
+            "must skip POST /members when already active: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|s| s == delete_old_path),
+            "must remove from old group when group changed: {seen:?}"
+        );
+        assert!(warnings.iter().all(|w| !w.contains("failed to add")));
+
+        // Case 2: not an active member and POST /groups/g-fail/members fails -> warns, does not abort.
+        let mut routes_fail = healthy_routes();
+        routes_fail.push((
+            "GET /groups/g-fail/members",
+            200,
+            r#"{"ok":true,"members":[]}"#.into(),
+        ));
+        routes_fail.push((
+            "POST /groups/g-fail/members",
+            409,
+            r#"{"ok":false,"error":"state commit apply failed"}"#.into(),
+        ));
+        let delete_prev_path: &'static str =
+            Box::leak(format!("DELETE /groups/g-new/members/{sub_id}").into_boxed_str());
+        routes_fail.push((
+            delete_prev_path,
+            404,
+            r#"{"ok":false,"error":"not found"}"#.into(),
+        ));
+
+        let mock_fail = routed_server(routes_fail).await;
+        let client_fail =
+            DaemonClient::new(None, Some(&mock_fail.url), OutputFormat::Text).unwrap();
+        let mut warnings_fail = Vec::new();
+        enrol_rider(
+            &client_fail,
+            dir.path(),
+            "claude",
+            Some("g-fail"),
+            None,
+            None,
+            None,
+            30,
+            false,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            true,
+            &mut |w| warnings_fail.push(w),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            warnings_fail
+                .iter()
+                .any(|w| w.contains("failed to add harness") && w.contains("g-fail")),
+            "{warnings_fail:?}"
+        );
+        assert!(
+            warnings_fail
+                .iter()
+                .any(|w| w.contains("could not remove harness") && w.contains("g-new")),
+            "{warnings_fail:?}"
+        );
     }
 }
 
@@ -1103,6 +1900,278 @@ pub fn resolve_target_mentions(data_dir: &Path, target: &str) -> (String, Vec<St
     (format!("@{bare}"), Vec::new())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnreachableTarget {
+    label: String,
+    sub_agent_id: String,
+    groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SendRoutePlan {
+    groups: Vec<String>,
+    unreachable: Vec<UnreachableTarget>,
+    group_unknown: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SendRouteError {
+    GroupNotGranted {
+        requested: String,
+        granted: Vec<String>,
+    },
+    UnreachableTargets {
+        targets: Vec<UnreachableTarget>,
+        granted: Vec<String>,
+        is_all: bool,
+    },
+}
+
+fn format_group_list(groups: &[String]) -> String {
+    if groups.is_empty() {
+        "none".to_string()
+    } else {
+        groups.join(", ")
+    }
+}
+
+fn format_unreachable_summary(targets: &[UnreachableTarget]) -> String {
+    targets
+        .iter()
+        .map(|t| format!("{} (group(s): {})", t.label, format_group_list(&t.groups)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn unreachable_enrol_hint(targets: &[UnreachableTarget]) -> String {
+    let sample_label = targets
+        .first()
+        .map(|t| t.label.split('@').next().unwrap_or(&t.label))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<label>");
+    let sample_group = targets
+        .first()
+        .and_then(|t| t.groups.first().map(String::as_str))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<id>");
+    format!("enrol both harnesses in one group: x0x harness enrol {sample_label} --group {sample_group}")
+}
+
+impl fmt::Display for SendRouteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GroupNotGranted { requested, granted } => write!(
+                f,
+                "rider token does not grant group {requested:?} (granted groups: {}); re-enrol with `x0x harness enrol <label> --group {requested}`",
+                format_group_list(granted),
+            ),
+            Self::UnreachableTargets {
+                targets,
+                granted,
+                is_all,
+            } => {
+                let prefix = if *is_all {
+                    "no @all target shares a granted group with this sender"
+                } else {
+                    "target is not in any group granted to this sender"
+                };
+                write!(
+                    f,
+                    "{prefix}: {}; sender token grants [{}]. Hint: {}",
+                    format_unreachable_summary(targets),
+                    format_group_list(granted),
+                    unreachable_enrol_hint(targets),
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SendRouteError {}
+
+fn directory_index(directory_rows: &[serde_json::Value]) -> HashMap<String, (String, Vec<String>)> {
+    let mut map: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    for row in directory_rows {
+        let Some(sub_id) = row["sub_agent_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(gid) = row["group_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let display_label = row["qualified_label"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| row["label"].as_str().filter(|s| !s.is_empty()))
+            .unwrap_or(sub_id)
+            .to_string();
+        let entry = map
+            .entry(sub_id.to_string())
+            .or_insert_with(|| (display_label, Vec::new()));
+        if !entry.1.iter().any(|g| g == gid) {
+            entry.1.push(gid.to_string());
+        }
+    }
+    map
+}
+
+fn order_selected_groups(
+    selected: Vec<String>,
+    own_group: &str,
+    granted_groups: &[String],
+) -> Vec<String> {
+    let set: HashSet<String> = selected.into_iter().collect();
+    let mut ordered = Vec::new();
+    if set.contains(own_group) {
+        ordered.push(own_group.to_string());
+    }
+    for g in granted_groups {
+        if set.contains(g) && !ordered.contains(g) {
+            ordered.push(g.clone());
+        }
+    }
+    ordered
+}
+
+/// Choose the group(s) a `harness send` call must post to so addressed targets
+/// can actually be woken by their daemon supervisor.
+fn choose_send_group(
+    directory_rows: &[serde_json::Value],
+    mention_ids: &[String],
+    own_group: &str,
+    granted_groups: &[String],
+    group_override: Option<&str>,
+    is_all: bool,
+    sender_sub_agent_id: Option<&str>,
+) -> std::result::Result<SendRoutePlan, SendRouteError> {
+    if let Some(requested) = group_override {
+        if granted_groups.iter().any(|g| g == requested) {
+            return Ok(SendRoutePlan {
+                groups: vec![requested.to_string()],
+                unreachable: Vec::new(),
+                group_unknown: false,
+            });
+        }
+        return Err(SendRouteError::GroupNotGranted {
+            requested: requested.to_string(),
+            granted: granted_groups.to_vec(),
+        });
+    }
+
+    let dir_map = directory_index(directory_rows);
+    let eval_ids: Vec<&String> = if is_all {
+        mention_ids
+            .iter()
+            .filter(|id| sender_sub_agent_id != Some(id.as_str()))
+            .collect()
+    } else {
+        mention_ids.iter().collect()
+    };
+
+    let mut reachable: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut unreachable: Vec<UnreachableTarget> = Vec::new();
+    let mut unknown_count = 0usize;
+
+    for id in &eval_ids {
+        let Some((label, target_groups)) = dir_map.get(id.as_str()) else {
+            unknown_count += 1;
+            continue;
+        };
+        let shared: Vec<String> = target_groups
+            .iter()
+            .filter(|g| granted_groups.iter().any(|granted| granted == *g))
+            .cloned()
+            .collect();
+        if shared.is_empty() {
+            unreachable.push(UnreachableTarget {
+                label: label.clone(),
+                sub_agent_id: (*id).clone(),
+                groups: target_groups.clone(),
+            });
+        } else {
+            reachable.push((id.as_str(), shared));
+        }
+    }
+
+    if reachable.is_empty() && unreachable.is_empty() {
+        let group_unknown = !is_all || unknown_count > 0 || dir_map.is_empty();
+        return Ok(SendRoutePlan {
+            groups: vec![own_group.to_string()],
+            unreachable: Vec::new(),
+            group_unknown,
+        });
+    }
+
+    if !is_all && !unreachable.is_empty() {
+        return Err(SendRouteError::UnreachableTargets {
+            targets: unreachable,
+            granted: granted_groups.to_vec(),
+            is_all: false,
+        });
+    }
+
+    if is_all && reachable.is_empty() {
+        return Err(SendRouteError::UnreachableTargets {
+            targets: unreachable,
+            granted: granted_groups.to_vec(),
+            is_all: true,
+        });
+    }
+
+    let own_granted = granted_groups.iter().any(|g| g == own_group);
+    let groups = if own_granted
+        && reachable
+            .iter()
+            .all(|(_, shared)| shared.iter().any(|g| g == own_group))
+    {
+        vec![own_group.to_string()]
+    } else if let Some(common) = granted_groups
+        .iter()
+        .find(|g| reachable.iter().all(|(_, shared)| shared.contains(*g)))
+    {
+        vec![common.clone()]
+    } else {
+        let picked: Vec<String> = reachable
+            .iter()
+            .filter_map(|(_, shared)| {
+                if own_granted && shared.iter().any(|g| g == own_group) {
+                    Some(own_group.to_string())
+                } else {
+                    shared.first().cloned()
+                }
+            })
+            .collect();
+        order_selected_groups(picked, own_group, granted_groups)
+    };
+
+    Ok(SendRoutePlan {
+        groups,
+        unreachable,
+        group_unknown: false,
+    })
+}
+
+fn mentions_for_group(
+    directory_rows: &[serde_json::Value],
+    all_mentions: &[String],
+    group_id: &str,
+) -> Vec<String> {
+    let dir_map = directory_index(directory_rows);
+    let filtered: Vec<String> = all_mentions
+        .iter()
+        .filter(|id| {
+            dir_map
+                .get(id.as_str())
+                .is_some_and(|(_, groups)| groups.iter().any(|g| g == group_id))
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        all_mentions.to_vec()
+    } else {
+        filtered
+    }
+}
+
 /// `x0x harness send --as <label> [--group <id>] [--auto] <target> <text...>`
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
@@ -1117,21 +2186,47 @@ pub async fn send(
 ) -> Result<()> {
     let mut rc = RiderClient::open(instance, api_override, from_label)?;
     let sent = send_as(&mut rc, group_override, auto_reply, target, message).await?;
+    for note in &sent.notes {
+        eprintln!("{note}");
+    }
+    for warning in &sent.warnings {
+        eprintln!("{warning}");
+    }
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&sent.response)?),
-        OutputFormat::Text => println!(
-            "{}",
-            sent_line(&sent.display_target, &sent.group_id, &sent.response)
-        ),
+        OutputFormat::Text => {
+            if sent.deliveries.len() <= 1 {
+                println!(
+                    "{}",
+                    sent_line(&sent.display_target, &sent.group_id, &sent.response)
+                );
+            } else {
+                for delivery in &sent.deliveries {
+                    println!(
+                        "{}",
+                        sent_line(&sent.display_target, &delivery.group_id, &delivery.response)
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
 
-/// A message a rider sent to its harness group.
+/// One group delivery produced by [`send_as`].
+pub(crate) struct SentDelivery {
+    pub(crate) group_id: String,
+    pub(crate) response: serde_json::Value,
+}
+
+/// A message a rider sent to its harness group(s).
 pub(crate) struct SentMessage {
     pub(crate) display_target: String,
     pub(crate) group_id: String,
     pub(crate) response: serde_json::Value,
+    pub(crate) deliveries: Vec<SentDelivery>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) notes: Vec<String>,
 }
 
 /// Send `message` to `target` as the rider `rc`. Prints nothing.
@@ -1143,9 +2238,6 @@ pub(crate) async fn send_as(
     message: &str,
 ) -> Result<SentMessage> {
     let from_label = rc.label().to_string();
-    let gid = group_override
-        .map(str::to_string)
-        .unwrap_or_else(|| rc.state.group_id.clone());
     let directory = rc
         .get_json("/rider/directory")
         .await
@@ -1154,27 +2246,92 @@ pub(crate) async fn send_as(
         .unwrap_or_default();
     let (display_target, mentions) =
         resolve_target_mentions_with_directory(rc.data_dir(), &directory, target);
+    let is_all = target
+        .strip_prefix('@')
+        .unwrap_or(target)
+        .eq_ignore_ascii_case("all");
+    let plan = choose_send_group(
+        &directory,
+        &mentions,
+        &rc.state.group_id,
+        &rc.state.groups,
+        group_override,
+        is_all,
+        Some(&rc.state.sub_agent_id),
+    )?;
+
+    let mut notes = Vec::new();
+    if plan.group_unknown {
+        notes.push(format!(
+            "note: group of {display_target} is unknown (not in /rider/directory); sending to own group {}",
+            rc.state.group_id
+        ));
+    }
+    let mut warnings = Vec::new();
+    if !plan.unreachable.is_empty() {
+        warnings.push(format!(
+            "warning: unreachable target(s) in {display_target} (will not wake): {}; sender token grants [{}]. Hint: {}",
+            format_unreachable_summary(&plan.unreachable),
+            format_group_list(&rc.state.groups),
+            unreachable_enrol_hint(&plan.unreachable),
+        ));
+    }
+
     let body = if auto_reply {
         format!("{from_label} → {display_target} [auto]: {message}")
     } else {
         format!("{from_label} → {display_target}: {message}")
     };
-    let payload = serde_json::json!({
-        "body": body,
-        "mentions": mentions,
-    });
-    let response = match rc.post_json(&format!("/groups/{gid}/send"), &payload).await {
-        Ok(v) => v,
-        Err(err) if err.to_string().contains("not SignedPublic") => {
-            rc.post_json(&format!("/groups/{gid}/secure/send"), &payload)
-                .await?
-        }
-        Err(err) => return Err(err),
+
+    let multi_group = plan.groups.len() > 1;
+    let mut deliveries = Vec::with_capacity(plan.groups.len());
+    for gid in &plan.groups {
+        let group_mentions = if multi_group || !plan.unreachable.is_empty() {
+            mentions_for_group(&directory, &mentions, gid)
+        } else {
+            mentions.clone()
+        };
+        let payload = serde_json::json!({
+            "body": body,
+            "mentions": group_mentions,
+        });
+        let resp = match rc.post_json(&format!("/groups/{gid}/send"), &payload).await {
+            Ok(v) => v,
+            Err(err) if err.to_string().contains("not SignedPublic") => {
+                rc.post_json(&format!("/groups/{gid}/secure/send"), &payload)
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
+        deliveries.push(SentDelivery {
+            group_id: gid.clone(),
+            response: resp,
+        });
+    }
+
+    let primary_group = deliveries[0].group_id.clone();
+    let response = if deliveries.len() == 1 {
+        deliveries[0].response.clone()
+    } else {
+        serde_json::json!({
+            "ok": true,
+            "deliveries": deliveries
+                .iter()
+                .map(|d| serde_json::json!({
+                    "group_id": d.group_id,
+                    "response": d.response,
+                }))
+                .collect::<Vec<_>>(),
+        })
     };
+
     Ok(SentMessage {
         display_target,
-        group_id: gid,
+        group_id: primary_group,
         response,
+        deliveries,
+        warnings,
+        notes,
     })
 }
 
@@ -3010,5 +4167,271 @@ mod tests {
             resolve_x0x_exe_path(Some(unrelated.as_os_str()), real_bin.clone(), None),
             real_bin
         );
+    }
+
+    #[test]
+    fn choose_send_group_routes_by_target_and_rejects_unreachable() {
+        let dir = vec![
+            serde_json::json!({ "label": "claude", "sub_agent_id": "aa".repeat(32), "group_id": "g1" }),
+            serde_json::json!({ "label": "gemini", "sub_agent_id": "bb".repeat(32), "group_id": "g2" }),
+            serde_json::json!({ "label": "codex", "sub_agent_id": "cc".repeat(32), "group_id": "g3" }),
+        ];
+
+        // Target in own group -> selects own group.
+        let plan = choose_send_group(
+            &dir,
+            &["aa".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            None,
+            false,
+            Some(&"dd".repeat(32)),
+        )
+        .unwrap();
+        assert_eq!(plan.groups, vec!["g1"]);
+        assert!(!plan.group_unknown);
+
+        // Target in another granted group -> selects that group.
+        let plan = choose_send_group(
+            &dir,
+            &["bb".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            None,
+            false,
+            Some(&"dd".repeat(32)),
+        )
+        .unwrap();
+        assert_eq!(plan.groups, vec!["g2"]);
+        assert!(!plan.group_unknown);
+
+        // Target in both own group and another granted group -> prefers own group.
+        let multi_dir = vec![
+            serde_json::json!({ "label": "gemini", "sub_agent_id": "bb".repeat(32), "group_id": "g2" }),
+            serde_json::json!({ "label": "gemini", "sub_agent_id": "bb".repeat(32), "group_id": "g1" }),
+        ];
+        let plan = choose_send_group(
+            &multi_dir,
+            &["bb".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.groups, vec!["g1"]);
+
+        // Target in no granted group -> error with enrol hint.
+        let err = choose_send_group(
+            &dir,
+            &["cc".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            None,
+            false,
+            None,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("codex") && msg.contains("g3"), "{msg}");
+        assert!(msg.contains("x0x harness enrol codex --group g3"), "{msg}");
+
+        // Explicit --group not granted -> clear error naming granted groups.
+        let err = choose_send_group(
+            &dir,
+            &["aa".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            Some("g9"),
+            false,
+            None,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("g9") && msg.contains("g1, g2"), "{msg}");
+
+        // Explicit --group granted -> wins even if target is in another group.
+        let plan = choose_send_group(
+            &dir,
+            &["aa".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            Some("g2"),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.groups, vec!["g2"]);
+
+        // Unknown target (not in directory) -> keeps own group and flags unknown.
+        let plan = choose_send_group(
+            &dir,
+            &["ee".repeat(32)],
+            "g1",
+            &["g1".into()],
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.groups, vec!["g1"]);
+        assert!(plan.group_unknown);
+
+        // @all mix: reachable targets in g1 & g2, unreachable codex in g3 -> sends to g1 & g2, warns on codex.
+        let plan = choose_send_group(
+            &dir,
+            &["aa".repeat(32), "bb".repeat(32), "cc".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.groups, vec!["g1", "g2"]);
+        assert_eq!(plan.unreachable.len(), 1);
+        assert_eq!(plan.unreachable[0].label, "codex");
+
+        // @all with only self + unreachable target -> error (never prints Sent).
+        let err = choose_send_group(
+            &dir,
+            &["aa".repeat(32), "cc".repeat(32)],
+            "g1",
+            &["g1".into()],
+            None,
+            true,
+            Some(&"aa".repeat(32)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("codex"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn send_as_routes_to_targets_group_and_names_used_group_in_sent_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: "aa".repeat(32),
+            daemon_agent_id: "00".repeat(32),
+            group_id: "g1".to_string(),
+            token_id: 1,
+            family_id: 1,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["g1".to_string(), "g2".to_string()],
+            scopes: vec!["inbox:read".to_string()],
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(dir.path(), &state).unwrap();
+        save_rider_token(dir.path(), "claude", "tok").unwrap();
+
+        let posted = std::sync::Arc::new(std::sync::Mutex::new(
+            Vec::<(String, serde_json::Value)>::new(),
+        ));
+        let posted_c = std::sync::Arc::clone(&posted);
+        let directory_body = serde_json::json!({
+            "ok": true,
+            "harnesses": [
+                { "label": "claude", "sub_agent_id": "aa".repeat(32), "group_id": "g1" },
+                { "label": "agy", "sub_agent_id": "bb".repeat(32), "group_id": "g2" },
+                { "label": "codex", "sub_agent_id": "cc".repeat(32), "group_id": "g3" }
+            ]
+        });
+
+        let app = axum::Router::new()
+            .route(
+                "/rider/directory",
+                axum::routing::get(move || {
+                    let body = directory_body.clone();
+                    async move { axum::Json(body) }
+                }),
+            )
+            .route(
+                "/groups/:gid/send",
+                axum::routing::post(
+                    move |axum::extract::Path(gid): axum::extract::Path<String>,
+                          axum::Json(body): axum::Json<serde_json::Value>| {
+                        let posted = std::sync::Arc::clone(&posted_c);
+                        async move {
+                            posted.lock().unwrap().push((gid.clone(), body));
+                            axum::Json(
+                                serde_json::json!({ "ok": true, "msg_id": format!("msg-{gid}") }),
+                            )
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let mut rc =
+            RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "claude")
+                .unwrap();
+
+        // Sends to agy in g2 (not sender's own g1), and sent_line names g2.
+        let sent = send_as(&mut rc, None, false, "agy", "hello").await.unwrap();
+        assert_eq!(sent.group_id, "g2");
+        assert_eq!(
+            sent_line(&sent.display_target, &sent.group_id, &sent.response),
+            "Sent to @agy in g2 (msg_id=msg-g2)"
+        );
+
+        // Sending to codex (g3, ungranted) fails without posting.
+        let count_before = posted.lock().unwrap().len();
+        let err = send_as(&mut rc, None, false, "codex", "hello")
+            .await
+            .err()
+            .expect("must fail for unreachable group");
+        assert!(
+            err.to_string()
+                .contains("x0x harness enrol codex --group g3"),
+            "{err}"
+        );
+        assert_eq!(posted.lock().unwrap().len(), count_before);
+
+        // Sending with ungranted --group fails cleanly without hitting /send.
+        let err = send_as(&mut rc, Some("g9"), false, "agy", "hello")
+            .await
+            .err()
+            .expect("must fail for ungranted --group");
+        assert!(err.to_string().contains("g1, g2"), "{err}");
+        assert_eq!(posted.lock().unwrap().len(), count_before);
+
+        // Unknown raw 64-hex target falls back to own group g1 with a note.
+        let sent_unknown = send_as(&mut rc, None, false, &"ee".repeat(32), "ping")
+            .await
+            .unwrap();
+        assert_eq!(sent_unknown.group_id, "g1");
+        assert!(sent_unknown.notes.iter().any(|n| n.contains("unknown")));
+
+        // @all sends to reachable g2 (for agy) and warns about unreachable codex (g3).
+        let sent_all = send_as(&mut rc, None, false, "@all", "roll call")
+            .await
+            .unwrap();
+        assert_eq!(sent_all.deliveries.len(), 1);
+        assert_eq!(sent_all.deliveries[0].group_id, "g2");
+        assert!(
+            sent_all
+                .warnings
+                .iter()
+                .any(|w| w.contains("codex") && w.contains("g3")),
+            "{:?}",
+            sent_all.warnings
+        );
+
+        let _ = tx.send(());
     }
 }

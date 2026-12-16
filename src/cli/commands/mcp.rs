@@ -10,7 +10,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use crate::cli::commands::harness::{resolve_target_mentions_with_directory, RiderClient};
+use crate::cli::commands::harness::{send_as, RiderClient};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -192,28 +192,8 @@ async fn dispatch_tool(rc: &mut RiderClient, name: &str, args: &Value) -> Result
             let message = args["message"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("missing message"))?;
-            let gid = args["group_id"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| rc.state.group_id.clone());
-            let directory = rc
-                .get_json("/rider/directory")
-                .await
-                .ok()
-                .and_then(|v| v["harnesses"].as_array().cloned())
-                .unwrap_or_default();
-            let (display_target, mentions) =
-                resolve_target_mentions_with_directory(rc.data_dir(), &directory, target);
-            let body = format!("{} → {display_target}: {message}", rc.state.label);
-            let payload = json!({ "body": body, "mentions": mentions });
-            match rc.post_json(&format!("/groups/{gid}/send"), &payload).await {
-                Ok(v) => Ok(v),
-                Err(err) if err.to_string().contains("not SignedPublic") => {
-                    rc.post_json(&format!("/groups/{gid}/secure/send"), &payload)
-                        .await
-                }
-                Err(err) => Err(err),
-            }
+            let sent = send_as(rc, args["group_id"].as_str(), false, target, message).await?;
+            Ok(sent.response)
         }
         "x0x_dm_send" => {
             let daemon_agent_id = args["daemon_agent_id"]
