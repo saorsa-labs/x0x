@@ -13472,6 +13472,12 @@ impl Agent {
         (phi > 8.0).then_some((phi, Some(age_secs.saturating_mul(1000))))
     }
 
+    /// Wake the background [`connect::OnlineReconnector`] so a pending contact
+    /// or recently queued DM peer is scanned without waiting for the next tick.
+    pub fn wake_online_reconnector(&self) {
+        self.online_reconnector_wake.notify_one();
+    }
+
     /// Like [`Self::send_direct`] with caller-provided [`dm::DmSendConfig`].
     ///
     /// # Errors
@@ -14106,6 +14112,7 @@ impl Agent {
                 }
             }
         }
+        let require_durable = config.require_durable_app_ack;
         let result = self
             .send_direct_with_config_inner_with_provenance(
                 to,
@@ -14115,6 +14122,11 @@ impl Agent {
                 bound_machine,
             )
             .await;
+        if require_durable && result.is_err() {
+            // Durable sends skip the preferred raw-QUIC live-check branch, so
+            // `observed_live_direct` stays None and never wakes R1 on its own.
+            self.online_reconnector_wake.notify_one();
+        }
         if let Some(guard) = guard.as_mut() {
             let proven = match &result {
                 Ok((receipt, _)) => {
@@ -24675,6 +24687,13 @@ impl Agent {
         let lifecycle_reconnects = std::sync::Arc::clone(&active_reconnects);
         let event_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
         let lifecycle_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
+        let event_r1_handoff = R1ReconnectHandoff {
+            contact_store: std::sync::Arc::clone(&contact_store),
+            identity_cache: std::sync::Arc::clone(&cache),
+            direct_messaging: std::sync::Arc::clone(&dm),
+            online_reconnector_wake: std::sync::Arc::clone(&event_online_wake),
+        };
+        let lifecycle_r1_handoff = event_r1_handoff.clone();
         let revocation_snapshot_gate = std::sync::Arc::clone(&self.revocation_snapshot_gate);
         let revocation_snapshot_wake = std::sync::Arc::clone(&self.revocation_snapshot_wake);
         self.spawn_tracked(async move {
@@ -24828,12 +24847,13 @@ impl Agent {
                         // security/eviction decision (final review P1).
                         network.record_disconnect_reason(peer_id, reason);
                         if reason.reconnect_eligible() {
-                            schedule_reconnect(
+                            schedule_reconnect_with_r1_handoff(
                                 std::sync::Arc::clone(&network),
                                 std::sync::Arc::clone(&machine_cache),
                                 event_token.clone(),
                                 peer_id,
                                 std::sync::Arc::clone(&active_reconnects),
+                                Some(event_r1_handoff.clone()),
                             );
                         }
                         event_online_wake.notify_one();
@@ -24901,12 +24921,13 @@ impl Agent {
                             && !lifecycle_network.take_feeler_probe_close(peer_id.0)
                         {
                             lifecycle_network.record_transport_disconnect_if_clear(peer_id.0);
-                            schedule_reconnect(
+                            schedule_reconnect_with_r1_handoff(
                                 std::sync::Arc::clone(&lifecycle_network),
                                 std::sync::Arc::clone(&lifecycle_machine_cache),
                                 lifecycle_token.clone(),
                                 peer_id.0,
                                 std::sync::Arc::clone(&lifecycle_reconnects),
+                                Some(lifecycle_r1_handoff.clone()),
                             );
                         }
                         lifecycle_online_wake.notify_one();
@@ -28186,6 +28207,109 @@ const RECONNECT_BACKOFF_DELAYS: &[std::time::Duration] = &[
 /// removes+aborts the entry, ending the cooldown immediately.
 const RECONNECT_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Outer bound on Phase 2 (`connect_cached_peer`) in [`schedule_reconnect`].
+/// Each candidate inside `connect_cached_peer` can otherwise burn the 30 s QUIC
+/// idle/connect timeout sequentially and stall `OnlineReconnector` past 200 s.
+const RECONNECT_PHASE2_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// For peers eligible for [`connect::OnlineReconnector`] (R1), hand off after
+/// this elapsed proactive-reconnect budget and hold only a short jittered
+/// cooldown (floored at [`RECONNECT_FAILURE_COOLDOWN_R1_FLOOR`]). Non-R1 peers
+/// keep the full 60 s [`RECONNECT_FAILURE_COOLDOWN`] to avoid tight hole-punch
+/// churn on dead endpoints; R1-eligible peers are already governed by R1's own
+/// exponential backoff, concurrency cap, and upload-cap pacing, and keeping a
+/// >=5 s floor prevents transport-close bursts from re-entering before R1 steps.
+const RECONNECT_R1_HANDOFF_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+const RECONNECT_R1_MAX_HOLD: std::time::Duration = std::time::Duration::from_secs(50);
+const RECONNECT_FAILURE_COOLDOWN_R1: std::time::Duration = std::time::Duration::from_secs(10);
+const RECONNECT_FAILURE_COOLDOWN_R1_FLOOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone)]
+struct R1ReconnectHandoff {
+    contact_store: std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
+    identity_cache:
+        std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>>,
+    direct_messaging: std::sync::Arc<direct::DirectMessaging>,
+    online_reconnector_wake: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl R1ReconnectHandoff {
+    async fn is_r1_eligible(&self, machine_id: identity::MachineId) -> bool {
+        let mut agent_ids: Vec<identity::AgentId> = {
+            let cache = self.identity_cache.read().await;
+            cache
+                .values()
+                .filter(|entry| entry.machine_id == machine_id)
+                .map(|entry| entry.agent_id)
+                .collect()
+        };
+        if let Some(agent_id) = self.direct_messaging.lookup_agent(&machine_id).await {
+            if !agent_ids.contains(&agent_id) {
+                agent_ids.push(agent_id);
+            }
+        }
+        if agent_ids.is_empty() {
+            return false;
+        }
+        let recent_cutoff_ms = dm::now_unix_ms().saturating_sub(
+            u64::try_from(connect::reconnector::DEFAULT_RECENT_DM_WINDOW.as_millis())
+                .unwrap_or(u64::MAX),
+        );
+        let recent_dms = self
+            .direct_messaging
+            .recent_outbound_dm_agents(recent_cutoff_ms);
+        let contacts = self.contact_store.read().await;
+        agent_ids.into_iter().any(|agent_id| {
+            if contacts.is_revoked(&agent_id) {
+                return false;
+            }
+            if let Some(contact) = contacts.get(&agent_id) {
+                if contact.trust_level == contacts::TrustLevel::Blocked {
+                    return false;
+                }
+                if matches!(
+                    contact.trust_level,
+                    contacts::TrustLevel::Known | contacts::TrustLevel::Trusted
+                ) {
+                    return true;
+                }
+            }
+            recent_dms.contains_key(&agent_id)
+        })
+    }
+}
+
+async fn bound_phase2_connect<F, T, E>(
+    fut: F,
+) -> Result<Result<T, E>, tokio::time::error::Elapsed>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    tokio::time::timeout(RECONNECT_PHASE2_DIAL_TIMEOUT, fut).await
+}
+
+fn reconnect_r1_should_handoff(elapsed: std::time::Duration, attempt: usize) -> bool {
+    attempt > 0 && elapsed >= RECONNECT_R1_HANDOFF_BUDGET
+}
+
+fn reconnect_failure_cooldown(
+    r1_eligible: bool,
+    elapsed: std::time::Duration,
+    jitter_unit: f64,
+) -> std::time::Duration {
+    if !r1_eligible {
+        return RECONNECT_FAILURE_COOLDOWN;
+    }
+    let factor = 0.8 + jitter_unit.clamp(0.0, 1.0) * 0.4;
+    let nominal = RECONNECT_FAILURE_COOLDOWN_R1.mul_f64(factor);
+    let remaining_budget = RECONNECT_R1_MAX_HOLD
+        .saturating_sub(elapsed)
+        .max(RECONNECT_FAILURE_COOLDOWN_R1_FLOOR);
+    nominal
+        .min(remaining_budget)
+        .max(RECONNECT_FAILURE_COOLDOWN_R1_FLOOR)
+}
+
 /// Whether a discovered peer's identity announcement should trigger an
 /// auto-connect dial.
 ///
@@ -28314,6 +28438,7 @@ static RECONNECT_CACHE_WAITS: std::sync::LazyLock<
 ///   task.
 /// - Is **bounded** to `RECONNECT_BACKOFF_DELAYS.len()` attempts with
 ///   exponential backoff, preventing reconnect storms.
+#[cfg(test)]
 fn schedule_reconnect(
     network: std::sync::Arc<network::NetworkNode>,
     machine_cache: std::sync::Arc<
@@ -28322,6 +28447,26 @@ fn schedule_reconnect(
     shutdown_token: tokio_util::sync::CancellationToken,
     peer_id_bytes: [u8; 32],
     active_reconnects: ReconnectTracker,
+) {
+    schedule_reconnect_with_r1_handoff(
+        network,
+        machine_cache,
+        shutdown_token,
+        peer_id_bytes,
+        active_reconnects,
+        None,
+    );
+}
+
+fn schedule_reconnect_with_r1_handoff(
+    network: std::sync::Arc<network::NetworkNode>,
+    machine_cache: std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    shutdown_token: tokio_util::sync::CancellationToken,
+    peer_id_bytes: [u8; 32],
+    active_reconnects: ReconnectTracker,
+    r1_handoff: Option<R1ReconnectHandoff>,
 ) {
     // Defense in depth: never schedule a reconnect for a peer whose redial is
     // suppressed (revocation, policy rejection, admin teardown, capacity
@@ -28347,6 +28492,7 @@ fn schedule_reconnect(
         let peer_id = ant_quic::PeerId(peer_id_bytes);
         let machine_id = identity::MachineId(peer_id_bytes);
         let prefix = network::hex_prefix(&peer_id_bytes, 4);
+        let reconnect_started = tokio::time::Instant::now();
 
         // Candidate discovery-cache addresses are refreshed on every attempt
         // (see the per-attempt read inside the loop) so a named daemon that
@@ -28359,6 +28505,20 @@ fn schedule_reconnect(
         );
 
         'attempts: for (attempt, &delay) in RECONNECT_BACKOFF_DELAYS.iter().enumerate() {
+            if let Some(ref handoff) = r1_handoff {
+                if reconnect_r1_should_handoff(reconnect_started.elapsed(), attempt)
+                    && handoff.is_r1_eligible(machine_id).await
+                {
+                    tracing::debug!(
+                        target: "x0x::connect",
+                        peer_id_prefix = %prefix,
+                        attempt,
+                        elapsed_ms = reconnect_started.elapsed().as_millis(),
+                        "handing R1-eligible peer off from proactive reconnect to OnlineReconnector",
+                    );
+                    break 'attempts;
+                }
+            }
             // A one-sided repair disconnects with Transport, which reaches
             // this scheduler. That repair already dialled (or is dialling).
             // Wait out its backoff before this ladder's first dial so the
@@ -28656,14 +28816,14 @@ fn schedule_reconnect(
                 let phase2_result = tokio::select! {
                     biased;
                     _ = attempt_cancel.cancelled() => None,
-                    result = network.connect_cached_peer(peer_id) => Some(result),
+                    result = bound_phase2_connect(network.connect_cached_peer(peer_id)) => Some(result),
                 };
                 let Some(phase2_result) = phase2_result else {
                     drop(permit);
                     continue;
                 };
                 match phase2_result {
-                    Ok(_) => {
+                    Ok(Ok(_)) => {
                         tracing::info!(
                             target: "x0x::connect",
                             peer_id_prefix = %prefix,
@@ -28672,12 +28832,20 @@ fn schedule_reconnect(
                         );
                         connected = true;
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         tracing::debug!(
                             target: "x0x::connect",
                             peer_id_prefix = %prefix,
                             error = %e,
                             "reconnect via bootstrap cache failed",
+                        );
+                    }
+                    Err(_elapsed) => {
+                        tracing::debug!(
+                            target: "x0x::connect",
+                            peer_id_prefix = %prefix,
+                            timeout_secs = RECONNECT_PHASE2_DIAL_TIMEOUT.as_secs(),
+                            "reconnect via bootstrap cache timed out",
                         );
                     }
                 }
@@ -28698,10 +28866,19 @@ fn schedule_reconnect(
         // present makes the existing single-flight guard suppress re-scheduling
         // for the window. A genuine recovery via any path (PeerConnected aborts
         // this task and removes the entry) ends the cooldown early.
+        let r1_eligible = match r1_handoff.as_ref() {
+            Some(handoff) => handoff.is_r1_eligible(machine_id).await,
+            None => false,
+        };
         if !network.is_connected(&peer_id).await {
+            let cooldown = reconnect_failure_cooldown(
+                r1_eligible,
+                reconnect_started.elapsed(),
+                rand::random::<f64>(),
+            );
             tokio::select! {
                 _ = shutdown_token.cancelled() => {}
-                _ = tokio::time::sleep(RECONNECT_FAILURE_COOLDOWN) => {}
+                _ = tokio::time::sleep(cooldown) => {}
             }
         }
 
@@ -28709,6 +28886,11 @@ fn schedule_reconnect(
         // event already aborted us and removed the entry, this is a no-op.
         if let Ok(mut t) = tracker_clone.lock() {
             t.remove(&peer_id_bytes);
+        }
+        if r1_eligible && !shutdown_token.is_cancelled() && !network.is_connected(&peer_id).await {
+            if let Some(handoff) = r1_handoff {
+                handoff.online_reconnector_wake.notify_one();
+            }
         }
     });
 

@@ -610,6 +610,7 @@ async fn queue_after_ack_timeout(
         );
         return None;
     }
+    state.agent.wake_online_reconnector();
     let (_, err_kind) = dm_error_status_code(e);
     if matches!(e, x0x::dm::DmError::Timeout { .. }) {
         body["queued_after"] = serde_json::json!("ack_timeout");
@@ -944,6 +945,9 @@ pub(in crate::server) async fn direct_send(
             ledger,
         )
         .await;
+        if queued.0 == StatusCode::ACCEPTED {
+            state.agent.wake_online_reconnector();
+        }
         if makes_contact && queued.0.is_success() {
             super::contacts::note_dm_interaction(&state, agent_id).await;
         }
