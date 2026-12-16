@@ -39,11 +39,11 @@ Only replies marked `[auto]` by the daemon count as wake replies unless `--no-op
 | Reply without `[auto]` | `live` | Excluded by default (answered by an open session). Included only with `--no-open-session`. |
 | Wake-failed notice (non-rate-limit) | `failed` | Yes, counted as a no-reply wake ping. |
 | Rate-limit notice, or sent during its retry window | `refused` | Yes, counted as a no-reply wake ping unless `--exclude-rate-limited` is passed. |
-| No reply or notice, and `--timeout` elapsed | `unanswered` | Yes, counted as a no-reply wake ping. |
-| No reply or notice, and `--timeout` not yet elapsed | `pending` | Blocks `QUOTE` and `HEADLINE` until settled. |
+| No reply or notice, and `--timeout` elapsed (or `--wait` elapsed after the last ping in `run`) | `unanswered` | Yes, counted as a no-reply wake ping. |
+| No reply or notice, and `--timeout` not yet elapsed (`analyze` only; `run` settles these as `unanswered` after `--wait`) | `pending` | Blocks `QUOTE` and `HEADLINE` until settled. |
 | Reply with `seen_at_ms < tx` | `invalid` | Dropped with a clock warning. |
 
-Each sample is classified as `same-owner` or `cross-owner` from the `same_owner` flag on the reply or notice. Pings with no reply and no known target owner stay in `unknown-owner` unless `--target` or another reply identifies the owner.
+Each sample is classified as `same-owner` or `cross-owner` from the `same_owner` flag on its reply or notice, or from another captured event authored by the ping's single mentioned target. Unanswered pings whose target has no captured event (including unanswered pings read only from `--ping-log`) stay in `unknown-owner`.
 
 ### Percentile and headline rules
 

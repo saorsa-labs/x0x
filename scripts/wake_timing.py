@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure x0x wake latency from soak pings and local harness events.
+"""Measure x0x wake timing from soak pings and local harness events.
 
 Soak message format:
     ping   [x0x-soak] seq=<n> tx=<unix_ms>
@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import datetime as dt
+import io
 import json
 import math
 import re
@@ -535,7 +537,7 @@ def build_report(
     if unknown and unknown["pings"]:
         extra_warnings.append(
             f"{unknown['pings']} pings have no reply and unknown target owner. "
-            "Pass --target with events containing a reply from that agent."
+            "Include captured events with the ping mention and an event from that target agent to classify them."
         )
     queued = sum(classes[c]["sent_before_the_earlier_reply"] for c in classes)
     if queued:
@@ -1103,15 +1105,9 @@ def run_self_test() -> int:
             "\n".join(line for line in sse.splitlines() if "seq=7 " not in line) + "\n",
             encoding="utf-8",
         )
-        # Re-test CLI analyze exit codes with synthetic files (0 with headline, 3 without).
-        with open("/dev/null", "w", encoding="utf-8") as devnull:
-            old_stdout = sys.stdout
-            sys.stdout = devnull
-            try:
-                rc_ok = main(["analyze", str(sse_file), "--now-ms", str(now), "--wake-delay-secs", "12"])
-                rc_none = main(["analyze", str(sse_file), "--now-ms", str(now), "--min-pings", "25"])
-            finally:
-                sys.stdout = old_stdout
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_ok = main(["analyze", str(sse_file), "--now-ms", str(now), "--wake-delay-secs", "12"])
+            rc_none = main(["analyze", str(sse_file), "--now-ms", str(now), "--min-pings", "25"])
         expect("analyze exit 0 with headline", rc_ok, 0)
         expect("analyze exit 3 without headline", rc_none, 3)
 
