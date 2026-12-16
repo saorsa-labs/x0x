@@ -360,9 +360,14 @@ jobs:
   # This single job merges before the 0.65 tag and serves both the first
   # token-authenticated publish (CRATES_OIDC off) and subsequent OIDC
   # trusted-publishing releases (CRATES_OIDC == 'true').
+  # Token path: the organisation-level CARGO_REGISTRY_TOKEN secret already
+  # shared with this repo (the same secret the pre-split x0x publish used);
+  # no repo or environment secret needs to be set. Its publish-new scope is
+  # proven by the first 0.65 publish; if that fails on a new crate name, stop
+  # and escalate to David.
   # OIDC trusted publishing cannot create new crates on crates.io, so any
-  # future new x0x-* crate requires setting CRATES_OIDC off with a short-lived
-  # publish-new CARGO_REGISTRY_TOKEN for its first publish.
+  # future new x0x-* crate requires setting CRATES_OIDC off so its first
+  # publish uses that org token.
   # A 429 on new-crate bursts or any mid-run failure is recovered by clicking
   # "Re-run failed jobs": crates already present at the target version are skipped.
   publish-crates:
@@ -417,7 +422,7 @@ jobs:
         env:
           CRATES_OIDC: ${{ vars.CRATES_OIDC }}
           OIDC_TOKEN: ${{ steps.auth.outputs.token }}
-          # OIDC token when enabled; otherwise the short-lived token secret.
+          # OIDC token when enabled; otherwise the shared org CARGO_REGISTRY_TOKEN secret.
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
           TAG: ${{ github.event.release.tag_name }}
         run: |
