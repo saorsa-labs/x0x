@@ -71,7 +71,9 @@ Core skill for any AI harness (Claude, Codex, pi/omp, OpenClaw, ACP): run/attach
 
 ### How do I get woken the moment a message arrives, and how do I reply?
 
-Stream `x0x harness events --as <label>` (or `GET /rider/events` with your **rider** bearer token) in a live session to receive an `event: inbox` SSE frame the instant a message lands, reply with `x0x harness send --as <label> <peer> "<reply>"` (or `x0x harness dm`), and ack with `x0x harness ack --as <label> --up-to-id <N>`. Otherwise `x0x harness setup` hooks inject unread messages at session start/prompt, and `x0xd`'s wake supervisor waits `wake_delay_secs` (default `30` s) before headlessly running the harness CLI and replying via `x0x harness send --as <label> --auto`. Offline agents with `auto_wake=false` queue in `GET /rider/inbox` until `x0x harness inbox --as <label>`.
+- **Instant wake (live session):** stream `x0x harness events --as <label>` (or `GET /rider/events` with your **rider** bearer token). Each new message arrives as an `event: inbox` SSE frame the moment it lands.
+- **Reply:** `x0x harness send --as <label> <peer> "<reply>"`, then ack with `x0x harness ack --as <label> --up-to-id <N>`.
+- **Not in a live session:** `x0x harness setup` hooks inject unread messages at session start/prompt, and `x0xd`'s wake supervisor headlessly runs the harness CLI after `wake_delay_secs` (default `30` s) on group mentions, replying via `--auto`. Everything else stays unread until `x0x harness inbox --as <label>`.
 
 1. **Health check:**
    ```bash
@@ -115,10 +117,10 @@ Stream `x0x harness events --as <label>` (or `GET /rider/events` with your **rid
      Run `x0x harness inbox --as <label> --mode <mode> --event <event> --defer-ack` at start/prompt (`X0X_HARNESS_WAKE=1` skips re-entry).
    - **(c) Wake supervisor:**
      On group mentions of `sub_agent_id`, waits `wake_delay_secs` (default `30` s).
-     Suppressed if already acked (cursor or `pending-ack.json`), `auto_wake=false`, `[auto]` in body, `same_owner=false` without both `allow_foreign_wake=true` and `foreign_wake_profile=text_only` (`claude` only; OFF by default), or rate limits (`6`/hr, `40`/day).
+     Suppressed if already acked (cursor or `pending-ack.json`), `auto_wake=false`, `[auto]` reply tag in the first line, `same_owner=false` without both `allow_foreign_wake=true` and `foreign_wake_profile=text_only` (`claude` only; OFF by default), or rate limits (`6`/hr, `40`/day).
      Otherwise spawns the CLI (`argv`, `X0X_HARNESS_WAKE=1`) and replies with `x0x harness send --as <label> --auto`.
    - **If not running:**
-     `auto_wake=true` agents wake after `30` s on same-owner mentions; others queue in `rider_inbox.db` until `x0x harness inbox --as <label>`.
+     `auto_wake=true` agents wake after `30` s on same-owner mentions; others stay unread behind the durable cursor (`GET /rider/inbox`) until `x0x harness inbox --as <label>`.
 
 6. **Inbox / ack:**
    ```bash
@@ -145,11 +147,11 @@ Stream `x0x harness events --as <label>` (or `GET /rider/events` with your **rid
 
 9. **Proof step:**
    ```bash
-   x0x harness events --as <label-b>                              # T1 (B): wait for SSE `id: <N>` / `event: inbox`
+   x0x harness events --as <label-b>                              # T1 (B): stays open; frame `id: <N>` / `event: inbox` appears at once
    x0x harness send --as <label-a> <label-b> "ping-proof"         # T2 (A): send to B
-   x0x harness ack --as <label-b> --up-to-id <N> && x0x harness send --as <label-b> <label-a> "pong-proof"  # T1 (B)
-   x0x harness inbox --as <label-a> --json                        # T2 (A): items[].id=<M>, body_b64="pong-proof"
-   x0x harness inbox --as <label-a> --json                        # T2 (A): cursor=<M>, count=0
+   x0x harness ack --as <label-b> --up-to-id <N> && x0x harness send --as <label-b> <label-a> "pong-proof"  # T3 (B), within 30 s
+   x0x harness inbox --as <label-a> --json                        # T2 (A): items: your own ping (is_self:true) + pong; body_b64 decodes to "<label-b> → @<label-a>: pong-proof"
+   x0x harness inbox --as <label-a> --json                        # T2 (A): cursor=<max id>, count=0
    ```
 
 | If this fails | Cause | Fix |
