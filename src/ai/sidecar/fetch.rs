@@ -71,7 +71,7 @@ fn evaluate_https_redirect(target_scheme: &str, previous_len: usize) -> Redirect
     RedirectDecision::Follow
 }
 
-pub(crate) fn https_only_redirect_policy() -> reqwest::redirect::Policy {
+fn https_only_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         match evaluate_https_redirect(attempt.url().scheme(), attempt.previous().len()) {
             RedirectDecision::Follow => attempt.follow(),

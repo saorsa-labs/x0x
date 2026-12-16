@@ -46,6 +46,7 @@ const MAX_ARCHIVE_ENTRIES: usize = 50_000;
 const COPY_CHUNK_SIZE: usize = 64 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_FETCH_REDIRECTS: usize = 5;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -298,6 +299,41 @@ fn derive_sig_ref(source: &str) -> String {
     format!("{source}.sig")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectDecision {
+    Follow,
+    RejectNonHttps,
+    TooManyRedirects,
+}
+
+fn evaluate_https_redirect(target_scheme: &str, previous_len: usize) -> RedirectDecision {
+    if target_scheme != "https" {
+        return RedirectDecision::RejectNonHttps;
+    }
+    if previous_len > MAX_FETCH_REDIRECTS {
+        return RedirectDecision::TooManyRedirects;
+    }
+    RedirectDecision::Follow
+}
+
+fn https_only_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match evaluate_https_redirect(attempt.url().scheme(), attempt.previous().len()) {
+            RedirectDecision::Follow => attempt.follow(),
+            RedirectDecision::RejectNonHttps => {
+                let msg = format!(
+                    "refusing redirect to non-HTTPS scheme {:?}",
+                    attempt.url().scheme()
+                );
+                attempt.error(msg)
+            }
+            RedirectDecision::TooManyRedirects => {
+                attempt.error(format!("exceeded {MAX_FETCH_REDIRECTS} redirects"))
+            }
+        }
+    })
+}
+
 async fn stage_source_file(
     source: &str,
     dest_path: &Path,
@@ -311,7 +347,7 @@ async fn stage_source_file(
             .https_only(true)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .read_timeout(DEFAULT_READ_TIMEOUT)
-            .redirect(crate::ai::sidecar::https_only_redirect_policy())
+            .redirect(https_only_redirect_policy())
             .build()
             .context("failed to build HTTPS client for plugin install")?;
 
@@ -1631,6 +1667,70 @@ mod tests {
         let err =
             validate_source_ref("http://example.com/fae.tar.gz", "plugin archive").unwrap_err();
         assert!(err.to_string().contains("https://"));
+    }
+
+    #[test]
+    fn https_redirect_policy_enforces_scheme_and_hop_cap() {
+        for hops in 1..=MAX_FETCH_REDIRECTS {
+            assert_eq!(
+                evaluate_https_redirect("https", hops),
+                RedirectDecision::Follow
+            );
+        }
+        assert_eq!(
+            evaluate_https_redirect("https", MAX_FETCH_REDIRECTS + 1),
+            RedirectDecision::TooManyRedirects
+        );
+        for scheme in ["http", "file", "ftp", "data", ""] {
+            assert_eq!(
+                evaluate_https_redirect(scheme, 1),
+                RedirectDecision::RejectNonHttps
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn https_only_redirect_policy_refuses_http_redirect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(https_only_redirect_policy())
+            .build()
+            .expect("build redirect test client");
+        let err = client
+            .get(format!("http://{addr}/redirect"))
+            .send()
+            .await
+            .expect_err("http redirect must be refused");
+
+        let mut chain = err.to_string();
+        let mut source = std::error::Error::source(&err);
+        while let Some(cause) = source {
+            chain.push_str(": ");
+            chain.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        assert!(
+            chain.contains("refusing redirect to non-HTTPS scheme"),
+            "unexpected error chain: {chain}"
+        );
+
+        server.abort();
     }
 
     #[test]
