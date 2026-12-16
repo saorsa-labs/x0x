@@ -1290,11 +1290,13 @@ async fn connect_agent(
                 .as_deref()
                 .and_then(|cli| wake_path(cli, &agent.bin));
             let mut notes = Vec::new();
+            let default_scopes = harness::scopes_with_defaults(&[]);
             harness::enrol_rider(
                 client,
                 &host.data_dir,
                 label,
                 None,
+                &[],
                 None,
                 wake_path.as_deref(),
                 None,
@@ -1302,7 +1304,7 @@ async fn connect_agent(
                 !options.no_auto_wake,
                 false,
                 ForeignWakeProfile::Off,
-                &[],
+                &default_scopes,
                 true,
                 &mut |note| notes.push(note),
             )

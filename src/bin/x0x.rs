@@ -815,6 +815,21 @@ enum HarnessSub {
         label: String,
         #[arg(long, default_value_t = 30)]
         ttl_days: u64,
+        /// Rider scopes to add to the harness's renewed token.
+        #[arg(long = "add-scope", value_name = "SCOPE")]
+        add_scopes: Vec<String>,
+        /// Rider scopes to remove from the harness's renewed token (can remove defaults).
+        #[arg(long = "remove-scope", value_name = "SCOPE")]
+        remove_scopes: Vec<String>,
+    },
+    /// Join a named group on the daemon via invite and renew the harness token with that group granted.
+    GrantGroup {
+        label: String,
+        /// Group invite link (`x0x://invite/...`).
+        #[arg(long, value_name = "LINK")]
+        invite: String,
+        #[arg(long, default_value_t = 30)]
+        ttl_days: u64,
     },
     /// Unregister a harness from x0xd's supervisor and revoke its rider token family.
     Remove { label: String },
@@ -900,6 +915,16 @@ enum HarnessSub {
         label: String,
         /// Adapter state: idle, busy, or error.
         state: String,
+    },
+    /// Query sanitized daemon connectivity, identity, and token view (`GET /rider/node`).
+    Node {
+        #[arg(long = "as", value_name = "LABEL")]
+        label: String,
+    },
+    /// List active named groups granted to this harness (`GET /rider/groups`).
+    Groups {
+        #[arg(long = "as", value_name = "LABEL")]
+        label: String,
     },
     /// Record an advisory anomaly veto pausing auto-refresh for a peer rider family.
     Veto {
@@ -3292,6 +3317,12 @@ async fn run(
             HarnessSub::Status { label, state } => {
                 return commands::harness::status(name, api, label, state, format).await;
             }
+            HarnessSub::Node { label } => {
+                return commands::harness::node(name, api, label, format).await;
+            }
+            HarnessSub::Groups { label } => {
+                return commands::harness::groups(name, api, label, format).await;
+            }
             HarnessSub::Veto {
                 from,
                 target_sub_agent_id,
@@ -3313,6 +3344,7 @@ async fn run(
             HarnessSub::Enrol { .. }
             | HarnessSub::ForeignWake { .. }
             | HarnessSub::Renew { .. }
+            | HarnessSub::GrantGroup { .. }
             | HarnessSub::Remove { .. }
             | HarnessSub::List => {}
         },
@@ -4734,9 +4766,27 @@ async fn run(
                     })?;
                 commands::harness::foreign_wake(&client, &label, parsed).await
             }
-            HarnessSub::Renew { label, ttl_days } => {
-                commands::harness::renew(&client, name, &label, ttl_days).await
+            HarnessSub::Renew {
+                label,
+                ttl_days,
+                add_scopes,
+                remove_scopes,
+            } => {
+                commands::harness::renew(
+                    &client,
+                    name,
+                    &label,
+                    ttl_days,
+                    &add_scopes,
+                    &remove_scopes,
+                )
+                .await
             }
+            HarnessSub::GrantGroup {
+                label,
+                invite,
+                ttl_days,
+            } => commands::harness::grant_group(&client, name, &label, &invite, ttl_days).await,
             HarnessSub::Remove { label } => commands::harness::remove(&client, name, &label).await,
             HarnessSub::List => commands::harness::list(&client).await,
             _ => {

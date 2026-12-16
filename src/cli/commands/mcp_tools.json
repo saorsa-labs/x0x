@@ -169,5 +169,39 @@
       "idempotentHint": false,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "x0x_status",
+    "title": "Check daemon and rider status",
+    "description": "Inspect sanitized daemon connectivity, NAT reachability, rider token expiry, granted scopes, and MCP push stream status. Returns {\"daemon_up\": false} without error when the daemon is unreachable. Requires inbox:read when the daemon is running.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Check daemon and rider status",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "x0x_group_list",
+    "title": "List granted named groups",
+    "description": "List active named groups currently granted to this harness's rider token, including group_id, name, description, kind, member_count, my_role, and is_home. Excludes withdrawn groups, invite links, policies, and secrets. Requires inbox:read.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List granted named groups",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
   }
 ]
