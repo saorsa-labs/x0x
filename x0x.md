@@ -43,66 +43,97 @@ website.
 5. Use only the commands in this file. Do not run any other x0x command
    during the install.
 6. If a step fails, stop. Do not try other commands to work around it. Go
-   to step 9 and print the failure report.
+   to step 8 and print the report.
 
-## Step 0: Detect the computer
+## Step 0: Check the computer (read-only)
 
-Run:
+These checks change nothing and do not need x0x.
 
-```sh
-uname -s; uname -m
-grep -qi microsoft /proc/version 2>/dev/null && echo WSL
-```
+1. Platform. Run:
 
-| Result | Platform | Continue? |
-|---|---|---|
-| `Darwin` + `arm64` or `x86_64` | macOS | Yes. Autostart uses launchd. |
-| `Linux` + `x86_64` or `aarch64` (glibc) | Linux | Yes. Autostart uses a systemd user unit. |
-| `Linux` + `WSL` | Linux under WSL2 | Yes, as Linux. Autostart works only if systemd runs in WSL (`systemctl --user status` succeeds). |
-| Native Windows (PowerShell, no `uname`) | Windows | No. Stop. Tell the human that this prompt covers macOS, Linux and WSL2 only. |
-| Any other result (for example musl/Alpine, 32-bit) | Not supported | No. Stop and print the result. |
+   ```sh
+   uname -s; uname -m
+   grep -qi microsoft /proc/version 2>/dev/null && echo WSL
+   ```
 
-Also record which agent CLIs are on `PATH`:
-`command -v claude agy gemini grok codex`. Record which one you are:
-`claude` (Claude Code), `antigravity` (Antigravity, command `agy`),
-`gemini` (Gemini CLI), `grok` (Grok CLI) or `codex` (Codex).
+   | Result | Platform | Continue? |
+   |---|---|---|
+   | `Darwin` + `arm64` or `x86_64` | macOS | Yes. Autostart uses launchd. |
+   | `Linux` + `x86_64` or `aarch64` (glibc) | Linux | Yes. Autostart uses a systemd user unit. |
+   | `Linux` + `WSL` | Linux under WSL2 | Yes, as Linux. Autostart works only if systemd runs in WSL (`systemctl --user status` succeeds). |
+   | Native Windows (PowerShell, no `uname`) | Windows | No. Stop. Tell the human that this prompt covers macOS, Linux and WSL2 only. |
+   | Any other result (for example musl/Alpine, 32-bit) | Not supported | No. Stop and print the result. |
+
+2. Existing install. Run:
+
+   ```sh
+   "$X0X" --version 2>/dev/null || echo "x0x: not installed"
+   ```
+
+   If x0x is installed, also run these. They change nothing:
+
+   ```sh
+   "$X0X" health 2>/dev/null || echo "daemon: not running"
+   "$X0X" setup --dry-run --agent <YOUR_AGENT> 2>/dev/null || true
+   ```
+
+   (`<YOUR_AGENT>` comes from part 3. Add one `--agent` flag for
+   each extra agent from part 4.)
+
+3. Which agent you are. Identify the program that runs you from your own
+   system prompt and identity. Do not decide it from the programs on
+   `PATH`: a CLI on `PATH` is not proof that you are that program.
+   For example, a model that runs in some other tool is not Claude Code just
+   because `claude` is installed.
+
+   | You are | Value for `x0x setup --agent` |
+   |---|---|
+   | Claude Code | `claude` |
+   | Antigravity | `antigravity` |
+   | Gemini CLI | `gemini` |
+   | Grok CLI | `grok` |
+   | Codex | none: `x0x setup --agent` does not support Codex yet |
+
+   If you cannot tell for sure, or you are not in this table, ask the
+   human: "Which program am I running in?" Do not guess. If the answer is
+   Codex or a program that is not in the table, there is no
+   `<YOUR_AGENT>`. Tell the human that setup cannot enrol you yet.
+
+4. Other agent CLIs. Run `command -v claude agy gemini grok`. Each CLI
+   that is found, other than your own, is an optional extra enrolment. You
+   enrol an extra agent only if the human says yes to it in step 1. A test
+   DM (step 6) needs two enrolled agents.
 
 ## Step 1: Show the plan once
 
-Collect the current state. These commands change nothing:
+Show the human ONE message with:
 
-```sh
-"$X0X" --version 2>/dev/null || echo "x0x: not installed"
-"$X0X" health 2>/dev/null || echo "daemon: not running"
-"$X0X" setup --dry-run 2>/dev/null || true
-```
-
-On macOS, autostart exists when
-`~/Library/LaunchAgents/com.saorsalabs.x0xd.plist` exists. On Linux,
-autostart exists when `systemctl --user is-enabled x0xd` prints
-`enabled`.
-
-Then show the human ONE message with:
-
-- the platform from step 0;
+- the platform, the installed x0x version (or "not installed"), and which
+  agent you are;
 - which steps below will act and which are already done;
 - that the installer downloads `X0X_RELEASE` from GitHub, verifies its
   checksums and signatures, installs `x0x` and `x0xd` into
-  `~/.local/bin`, and restarts a running daemon (keys and data are kept);
-- that `x0x setup` creates an owner key at `~/.x0x/user.key` if there is
-  none, enrols the agent CLIs it finds, adds an x0x hook to their config
-  files, lets the daemon start an enrolled agent in the background to answer
-  a message (wake), and sends one test message.
+  `~/.local/bin`, sets the daemon to start at login, and restarts a
+  running daemon (keys and data are kept);
+- that `x0x setup` creates an owner key at `~/.x0x/user.key` if there
+  is none, enrols you (and each extra agent the human picks), adds an x0x
+  hook to each enrolled agent's config file, lets the daemon start an
+  enrolled agent in the background to answer a message (wake), and sends
+  one test message when two agents are enrolled;
+- if x0x is already installed: the output of the `setup --dry-run` from
+  step 0. It is the detail of this plan;
+- the list of extra agent CLIs from step 0, part 4. Ask which of them to
+  enrol. Default: none.
 
 Ask: "Do you want me to continue?" Continue only on a clear yes. This one
-yes covers every step, including `x0x setup --yes` in step 5. Do not ask
-again in later steps, except where a step says the human must act.
+yes covers every step. Step 4 asks again only if the setup dry run shows a
+change that this plan did not name.
 
 ## Step 2: Install x0x from the pinned release
 
 Check: if `"$X0X" --version` prints the version of `X0X_RELEASE`
-(`v0.65.0` prints `x0x 0.65.0`) or a newer version, this step is done.
-Do not downgrade.
+(`v0.65.0` prints `x0x 0.65.0`) or a newer version, skip the download and the installer, and only do the
+autostart check at the end of this step. Do not downgrade.
 
 Otherwise download the release-attached installer and its checksum into a
 new temporary folder, verify the checksum, then run the installer:
@@ -126,39 +157,30 @@ sh install.sh --autostart
   Do not retry it with other options.
 - The release-attached `install.sh` contains its own tag, so it installs
   `X0X_RELEASE` and no other version.
-- `--autostart` makes the installer run `x0x autostart` (step 3) after the
-  daemon starts.
+- `--autostart` makes the installer run `x0x autostart` after the daemon
+  starts.
 
 After the installer finishes, `"$X0X" --version` must print the expected
 version and `"$X0X" health` must answer.
 
-## Step 3: Start the daemon at login
+Then check that autostart is active. This check changes nothing:
 
-Check: on macOS, `~/Library/LaunchAgents/com.saorsalabs.x0xd.plist` exists.
-On Linux, `systemctl --user is-enabled x0xd` prints `enabled`. If yes,
-this step is done.
+- macOS: `~/Library/LaunchAgents/com.saorsalabs.x0xd.plist` exists.
+- Linux: `systemctl --user is-enabled x0xd` prints `enabled`.
 
-Otherwise run:
+If the check fails, run `"$X0X" autostart` once. It uses a per-user
+launchd agent or systemd user unit and refuses to run as root. If it
+reports a hand-written x0xd job, stop and show the message to the human;
+do not pass `--repair` without their approval. Under WSL without
+systemd, skip autostart and tell the human that the daemon does not start
+by itself (they can run `"$X0X" start`). On Linux, to keep the daemon
+running after logout, the human can run `loginctl enable-linger "$USER"`
+themselves. Do not run that for them.
 
-```sh
-"$X0X" autostart
-```
-
-- macOS: this writes a launchd agent for the current user. It refuses to
-  run as root or under `sudo`. If it reports a hand-written x0xd job,
-  stop and show the message to the human; do not pass `--repair` without
-  their approval.
-- Linux: this writes `~/.config/systemd/user/x0xd.service` and enables
-  it. A systemd user unit starts at login. To keep it running after logout,
-  the human can run `loginctl enable-linger "$USER"` themselves. Do not
-  run that for them.
-- WSL without systemd: skip this step and tell the human that the daemon
-  will not start by itself. They can start it with `"$X0X" start`.
-
-## Step 4: Create or attach the owner identity
+## Step 3: Create or attach the owner identity
 
 The owner key proves that the agents on this computer belong to the human.
-`x0x setup` (step 5) does this step for you:
+`x0x setup` (step 4) does this step for you:
 
 - no key at `~/.x0x/user.key` and no owner in the daemon: setup creates the
   key;
@@ -166,11 +188,11 @@ The owner key proves that the agents on this computer belong to the human.
 - the daemon already has an owner: setup keeps it.
 
 Check: run `"$X0X" user-id inspect`. If it prints a user id, the key
-exists and step 5 attaches it.
+exists and step 4 attaches it.
 
 If the human already runs x0x on another computer and wants this computer
 under the same owner, the human copies `~/.x0x/user.key` from that
-computer to this one before step 5 (or re-creates it with
+computer to this one before step 4 (or re-creates it with
 `x0x user-id create --from-seed <HEX>`, if they made it from a seed).
 The human does this, not you. If they do not answer, continue: setup creates
 a new owner key.
@@ -179,49 +201,55 @@ If setup stops because the key is missing, unreadable or belongs to another
 owner, stop. Show its message to the human. Do not run the
 `--rotate-owner` command that the message names.
 
-## Step 5: Run `x0x setup` (enrol agents, wake on)
+## Step 4: Run `x0x setup` (enrol agents, wake on)
 
-Check: `"$X0X" setup --dry-run` prints "Everything is in place. Nothing to
-change." (it may add that it will send one test message). If so, the setup
-part is done; continue with step 6.
+Build the agent flags: `--agent <YOUR_AGENT>` (step 0, part 3), plus one
+`--agent <name>` for each extra agent the human picked in step 1. Below,
+`AGENTS` means these flags. Never run setup without `--agent` flags:
+without them, setup enrols every agent CLI it finds on `PATH`.
 
-Otherwise:
+If there is no `<YOUR_AGENT>` (Codex, or a program setup does not
+support) and the human picked no extra agent, skip this step. Record "no
+agent enrolled" for the report.
 
 1. Run the dry run and show its plan to the human:
 
    ```sh
-   "$X0X" setup --dry-run
+   "$X0X" setup --dry-run AGENTS
    ```
 
-   If this plan differs from the plan in step 1 (for example it changes
-   other files), show the difference and ask again. Otherwise the yes from
-   step 1 covers it.
+   If it prints "Everything is in place. Nothing to change." (it may add
+   that it will send one test message), skip to step 5.
+
+   This output is the detail of the plan from step 1. If it names a change
+   that the step-1 plan did not name (for example another file to change, a
+   daemon restart, or a new owner key when the plan said there was one),
+   show that difference and ask again. Otherwise the yes from step 1 covers
+   it.
 2. Only after the human agreed, run:
 
    ```sh
-   "$X0X" setup --yes --json
+   "$X0X" setup --yes --json AGENTS
    ```
 
    Never pass `--yes` before the human agreed to the plan. Without a
    terminal, setup refuses to change anything unless `--yes` is passed.
-3. With `--yes`, setup does not pause for the key backup. If setup created
-   an owner key, tell the human to back up `~/.x0x/user.key` now. x0x
-   cannot recover a lost owner key.
+3. With `--yes`, setup does not pause for the key backup. If setup
+   created an owner key, tell the human to back up `~/.x0x/user.key` now.
+   x0x cannot recover a lost owner key.
 
-Do not pass `--no-auto-wake`, `--no-hooks` or `--no-test`. Wake stays on.
-Setup enrols each agent CLI it finds: `claude`, `agy` (Antigravity),
-`gemini` and `grok`. If an agent is installed outside `PATH`, name it
-with `--agent <name>` (repeat the flag for more).
+Do not pass `--no-auto-wake`, `--no-hooks` or `--no-test`. Wake
+stays on.
 
-Setup succeeds when it prints "Done. ... can message each other." (in JSON:
-`"ready": true` and `"test_message": {"delivered": true, ...}`). Setup
-needs at least two agents for a test message. With one agent it prints
-"x0x needs a second agent before two can talk"; record that and continue.
+Record from the JSON output: the enrolled agents (`agents`), and
+`test_message.delivered`. Setup sends its test message only when two
+agents are enrolled. With one agent it prints "x0x needs a second agent
+before two can talk". Record that.
 
-If setup added a hook, the agents load it at their next start. Tell the
-human to restart those agents after this prompt ends.
+If setup added a hook, the agent loads it at its next start. Tell the human
+to restart that agent after this prompt ends.
 
-## Step 6: Link the owner's sibling agents
+## Step 5: Link the owner's sibling agents
 
 Sibling agents are the human's other agents.
 
@@ -232,11 +260,11 @@ Sibling agents are the human's other agents.
    ```
 
    Each enrolled agent shows a `label`, a `sub_agent_id`, the same
-   `group_id` and `auto_wake: true`. If one is missing, run step 5 again.
+   `group_id` and `auto_wake: true`. If one is missing, run step 4 again.
 
 2. Other computers. Ask the human once: "Do you run x0x on another computer
    under the same owner key?" If no, or no answer, this step is done.
-   If yes, and both computers hold the same `~/.x0x/user.key` (step 4),
+   If yes, and both computers hold the same `~/.x0x/user.key` (step 3),
    link the two machines. Each side enrols itself and the other machine.
    Get each machine id from `"$X0X" sync devices` (`this_machine_id`).
    Check first: if `"$X0X" sync devices` already lists the other machine,
@@ -301,18 +329,22 @@ Sibling agents are the human's other agents.
    daemon only. Use it only if the human asks for it, or if the grant command is
    not available.
 
-## Step 7: Send a test DM and check for a reply
+## Step 6: Send a test DM and check for a reply
 
-Pick the sender `FROM`: your own label from step 0 if setup enrolled it,
+Pick the sender `FROM`: your own label (step 0, part 3) if setup enrolled it,
 else the first label in `"$X0X" harness list`. Pick the recipient `TO`:
 another enrolled label with `auto_wake: true`. If there is no second agent,
-skip this step and record "no second agent".
+skip this step and record "no second agent: DM not tested".
 
 Make a short random code (for example `date +%s`). Then:
 
 ```sh
 "$X0X" harness send --as FROM TO "x0x install check <CODE>: please reply to FROM with this code."
 ```
+
+The send is confirmed only if the command exits with status 0 and reports
+the message as sent. Otherwise record "DM not delivered" with its output,
+and skip the reply check.
 
 If no session of `TO` reads the message, the daemon starts `TO` in the
 background to answer. Check for the reply a few times, with a pause between
@@ -326,24 +358,35 @@ The check passes when a message from `TO` contains `<CODE>`. If no reply
 comes and the human does not want to wait longer, the check fails. Record "delivered, no reply" and the output of
 `"$X0X" harness list`.
 
-## Step 8: Final check
+## Step 7: Final check
 
 Run:
 
 ```sh
 "$X0X" --version
 "$X0X" health
-"$X0X" setup --dry-run
+"$X0X" setup --dry-run AGENTS
 ```
 
 `health` must report `ok: true`, and `setup --dry-run` must report that
-everything is in place.
+everything is in place. If step 4 was skipped, leave out the setup dry
+run.
 
-## Step 9: Report to the human
+## Step 8: Report to the human
 
-Print exactly one of these two reports.
+Decide the result from what you recorded:
 
-Success:
+- **WORKING**: at least one agent is enrolled, the test DM was delivered
+  (a confirmed send in step 6, or `test_message.delivered: true` from
+  setup), and the reply with the code arrived in step 6.
+- **PARTIAL**: every step that ran succeeded, but one or more of the WORKING
+  conditions is missing.
+- **FAILED**: a step failed and you stopped.
+
+Say "installed and working" only for WORKING. Print exactly one of these
+reports.
+
+WORKING:
 
 ```text
 x0x is installed and working.
@@ -352,13 +395,34 @@ x0x is installed and working.
   Autostart:  <launchd | systemd user unit | not set: reason>
   Owner key:  ~/.x0x/user.key  <created | already present>  BACK IT UP
   Agents:     <labels, wake on>
-  Test DM:    <FROM> -> <TO> delivered; reply received in <N> s
+  Test DM:    <FROM> -> <TO> delivered; reply received
   Siblings:   <machines linked, or none>
   Grants:     <users granted DM access, or none>
 Next: restart <agents that got a new hook>. Read SKILL.md for daily use.
 ```
 
-Failure:
+PARTIAL:
+
+```text
+x0x is installed, but it is NOT fully working yet.
+  Version:    <x0x --version>
+  Autostart:  <launchd | systemd user unit | not set: reason>
+  Owner key:  <created | already present | none>
+  Agents:     <labels, or none>
+Missing:
+  - <each missing item, from the list below, with its next step>
+```
+
+Missing items and their next steps (list each one that applies):
+
+| Missing | Next step for the human |
+|---|---|
+| No agent enrolled | Run this prompt from Claude Code, Antigravity, Gemini CLI or Grok CLI, or run `~/.local/bin/x0x setup --agent <name>` for one of them. Codex is not supported by `setup --agent` yet. |
+| No second agent: DM not tested | Enrol a second agent (run this prompt again and pick an extra agent in step 1), or link another computer (step 5), then run this prompt again. |
+| DM not delivered | Run `~/.local/bin/x0x harness list` and `~/.local/bin/x0x doctor`, and send the output to the x0x maintainers. |
+| No reply | Check that `TO` shows `auto_wake: true` in `~/.local/bin/x0x harness list`. Restart `TO` so that it loads its hook, then run this prompt again. |
+
+FAILED:
 
 ```text
 x0x install FAILED at step <N>: <step name>.
