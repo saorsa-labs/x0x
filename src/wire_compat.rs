@@ -92,6 +92,18 @@ pub(crate) fn unknown_variant_count(wire_type: &str) -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
+static UNKNOWN_VARIANT_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+/// Serialize tests that inspect or mutate shared production wire-type keys
+/// in `UNKNOWN_VARIANTS` so parallel test threads cannot race on counts.
+#[cfg(test)]
+pub(crate) fn unknown_variant_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    UNKNOWN_VARIANT_TEST_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Refuse `value` if it holds an `Unknown` variant anywhere.
 ///
 /// The `Unknown` variants are `skip_serializing`, so a value that holds one

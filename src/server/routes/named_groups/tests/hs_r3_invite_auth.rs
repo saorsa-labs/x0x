@@ -80,6 +80,7 @@ async fn card_groups_for(
             display_name: Some("authority".to_string()),
             include_groups: Some(true),
             include_local_addresses: false,
+            ..Default::default()
         }),
     )
     .await
@@ -1917,6 +1918,7 @@ async fn concurrent_card_gets_share_one_minted_invite() -> Result<()> {
                 display_name: Some("authority".to_string()),
                 include_groups: Some(true),
                 include_local_addresses: false,
+                ..Default::default()
             }),
         )
         .await

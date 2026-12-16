@@ -802,7 +802,34 @@ fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> any
             ),
         }
     }
+    if msg == "recipient_rejected" {
+        if let Some(hint) = body
+            .get("reason")
+            .and_then(|r| r.as_str())
+            .and_then(recipient_gate_hint)
+        {
+            rendered.push_str(hint);
+        }
+    }
     anyhow::anyhow!(rendered)
+}
+
+/// What to do about a direct send that the recipient's DM gate did not
+/// deliver (#2496). The gate runs on the recipient, so the sender's own
+/// contact list does not change the result.
+fn recipient_gate_hint(reason: &str) -> Option<&'static str> {
+    match reason {
+        "reject_unverified_sender" => Some(
+            "\n  cause: the recipient has not set this agent to trusted, and it holds no verified owner identity for this agent\
+             \n  fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (x0x agent shows the id)\
+             \n  or:    on this side, run: x0x announce --include-user --consent   (needs a user key); the recipient then holds each send until its owner approves it",
+        ),
+        "queued_pending_approval" => Some(
+            "\n  held:  the recipient holds this message until its owner approves it; do not send it again, each send adds a copy\
+             \n  next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>",
+        ),
+        _ => None,
+    }
 }
 
 /// Print a JSON value according to the output format.
@@ -1160,6 +1187,92 @@ mod tests {
         .await;
         assert!(
             rendered.contains("check with: x0x direct receipt order-42 <agent_id>"),
+            "{rendered}"
+        );
+    }
+
+    /// #2496: the 403 body as `x0xd` builds it (`dm_error_body`) for a sender
+    /// the recipient does not trust and holds no owner certificate for. The
+    /// user must learn that the fix is on the recipient.
+    #[test]
+    fn recipient_rejected_unverified_sender_prints_the_fix() {
+        let body = serde_json::json!({
+            "ok": false,
+            "error": "recipient_rejected",
+            "reason": "reject_unverified_sender",
+            "detail": "recipient rejected: reject_unverified_sender",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::FORBIDDEN, &body).to_string(),
+            "recipient_rejected (HTTP 403, reason: reject_unverified_sender)\n  \
+             detail: recipient rejected: reject_unverified_sender\n  \
+             cause: the recipient has not set this agent to trusted, and it holds no verified owner identity for this agent\n  \
+             fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (x0x agent shows the id)\n  \
+             or:    on this side, run: x0x announce --include-user --consent   (needs a user key); the recipient then holds each send until its owner approves it"
+        );
+    }
+
+    /// #2496: a queued send is held, not lost. The user must learn not to
+    /// send it again and where it is approved.
+    #[test]
+    fn recipient_rejected_queued_says_held_and_where_to_approve() {
+        let body = serde_json::json!({
+            "ok": false,
+            "error": "recipient_rejected",
+            "reason": "queued_pending_approval",
+            "detail": "recipient rejected: queued_pending_approval",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::FORBIDDEN, &body).to_string(),
+            "recipient_rejected (HTTP 403, reason: queued_pending_approval)\n  \
+             detail: recipient rejected: queued_pending_approval\n  \
+             held:  the recipient holds this message until its owner approves it; do not send it again, each send adds a copy\n  \
+             next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>"
+        );
+    }
+
+    /// A contact-policy denial gets no remedy, and a reason alone does not
+    /// select one: the error must be `recipient_rejected`.
+    #[test]
+    fn recipient_gate_hint_is_only_for_the_two_gate_reasons() {
+        for reason in ["reject_blocked", "reject_machine_mismatch"] {
+            let body = serde_json::json!({
+                "ok": false,
+                "error": "recipient_rejected",
+                "reason": reason,
+                "detail": format!("recipient rejected: {reason}"),
+            });
+            assert_eq!(
+                error_from_body(reqwest::StatusCode::FORBIDDEN, &body).to_string(),
+                format!(
+                    "recipient_rejected (HTTP 403, reason: {reason})\n  \
+                     detail: recipient rejected: {reason}"
+                )
+            );
+        }
+        let other = serde_json::json!({
+            "ok": false,
+            "error": "forbidden",
+            "reason": "reject_unverified_sender",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::FORBIDDEN, &other).to_string(),
+            "forbidden (HTTP 403, reason: reject_unverified_sender)"
+        );
+    }
+
+    /// #2496: the hint also reaches the user through the response path the
+    /// CLI uses.
+    #[tokio::test]
+    async fn recipient_rejected_hint_through_response_body() {
+        let rendered = rendered_error(
+            403,
+            r#"{"ok":false,"error":"recipient_rejected","reason":"queued_pending_approval","detail":"recipient rejected: queued_pending_approval"}"#,
+            None,
+        )
+        .await;
+        assert!(
+            rendered.contains("next:  on the recipient, run: x0x direct requests list"),
             "{rendered}"
         );
     }

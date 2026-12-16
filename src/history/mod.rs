@@ -318,6 +318,21 @@ impl HistoryHandle {
         self.writer.record_outbound_dm(record, request_id, write);
     }
 
+    pub(crate) async fn record_outbound_dm_committed(
+        &self,
+        record: HistoryRecord,
+        request_id: [u8; 16],
+        write: OutboundDmWrite,
+    ) -> HistoryResult<Option<OutboundDmInsert>> {
+        if self.suppressed_by_policy(&record) {
+            return Ok(None);
+        }
+        self.writer
+            .record_outbound_dm_committed(record, request_id, write)
+            .await
+            .map(Some)
+    }
+
     /// Write the row of a queued send and wait for the commit (#2454). A new
     /// row is `pending`; an existing row keeps its state. `None` when the
     /// policy suppresses the row.

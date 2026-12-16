@@ -387,7 +387,7 @@ fn default_import_trust() -> String {
 }
 
 /// Request body for GET /agent/card query params.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(in crate::server) struct CardQuery {
     /// Display name to include in the card. DEPRECATED (ADR-0036): the
     /// daemon-persisted profile (`PUT /profile`) takes precedence; this
@@ -403,6 +403,13 @@ pub(in crate::server) struct CardQuery {
     /// unroutable RFC1918/loopback addresses to remote recipients.
     #[serde(default)]
     pub(in crate::server) include_local_addresses: bool,
+    /// Whether to include plain (non-group) KV store topics in the card
+    /// (default: false; group-store topics are never included).
+    #[serde(default)]
+    pub(in crate::server) include_stores: bool,
+    /// Omit dial addresses from the card (default: false).
+    #[serde(default)]
+    pub(in crate::server) no_addresses: bool,
 }
 
 /// Assemble observed and interface hints while keeping shared cards public-only.
@@ -674,7 +681,13 @@ pub(in crate::server) async fn get_agent_card(
     axum::extract::Query(query): axum::extract::Query<CardQuery>,
 ) -> impl IntoResponse {
     let agent_id = state.agent.agent_id();
-    let mut card = build_base_card(&state, query.display_name, query.include_local_addresses).await;
+    let mut card = build_base_card(
+        &state,
+        query.display_name,
+        query.include_local_addresses,
+        query.no_addresses,
+    )
+    .await;
 
     // Optionally include group invite links (#469 E3 transaction):
     // reuse-or-mint under the group's membership lock, durably persisted
@@ -862,7 +875,7 @@ pub(in crate::server) async fn get_agent_card(
         }
     }
 
-    let link = finish_signed_card(&state, &mut card).await;
+    let link = finish_signed_card(&state, &mut card, query.include_stores).await;
 
     Json(serde_json::json!({
         "ok": true,
@@ -880,6 +893,7 @@ pub(in crate::server) async fn build_base_card(
     state: &Arc<AppState>,
     display_name_fallback: Option<String>,
     include_local_addresses: bool,
+    no_addresses: bool,
 ) -> x0x::groups::card::AgentCard {
     let agent_id = state.agent.agent_id();
     let machine_id = hex::encode(state.agent.machine_id().as_bytes());
@@ -902,37 +916,56 @@ pub(in crate::server) async fn build_base_card(
 
     card.user_id = state.agent.user_id().map(|u| hex::encode(u.as_bytes()));
 
-    // Observed addresses and interface hints remain public-only by default.
-    if let Some(network) = state.agent.network() {
-        if let Some(ns) = network.node_status().await {
-            card.addresses = card_addresses(
-                ns.local_addr,
-                &ns.external_addrs,
-                x0x::collect_local_interface_addrs(ns.local_addr.port()),
-                include_local_addresses,
-            );
+    // Observed addresses and interface hints remain public-only by default,
+    // and can be omitted entirely with `no_addresses=true`.
+    if !no_addresses {
+        if let Some(network) = state.agent.network() {
+            if let Some(ns) = network.node_status().await {
+                card.addresses = card_addresses(
+                    ns.local_addr,
+                    &ns.external_addrs,
+                    x0x::collect_local_interface_addrs(ns.local_addr.port()),
+                    include_local_addresses,
+                );
+            }
         }
     }
     card
 }
 
-/// Attach the replicated-store listing, sign the card (ADR-0017) so its
-/// reachability hints and capability advertisements are tamper-evident in
-/// transit, and return the link encoding. Signing should not fail for a
-/// valid keypair; degrade to an unsigned card with a warning rather than
-/// failing the request.
+/// Optionally attach plain-store topics (group-store topics are never
+/// included), sign the card (ADR-0017) so its reachability hints and
+/// capability advertisements are tamper-evident in transit, and return the
+/// link encoding. Signing should not fail for a valid keypair; degrade to an
+/// unsigned card with a warning rather than failing the request.
 pub(in crate::server) async fn finish_signed_card(
     state: &Arc<AppState>,
     card: &mut x0x::groups::card::AgentCard,
+    include_stores: bool,
 ) -> String {
-    let stores = state.kv_stores.read().await;
-    for topic in stores.keys() {
-        card.stores.push(x0x::groups::card::CardStore {
-            name: topic.clone(),
-            topic: topic.clone(),
-        });
+    if include_stores {
+        let stores: Vec<(String, x0x::KvStoreHandle)> = {
+            let guard = state.kv_stores.read().await;
+            guard
+                .iter()
+                .map(|(topic, handle)| (topic.clone(), handle.clone()))
+                .collect()
+        };
+        let mut plain_topics = Vec::new();
+        for (topic, handle) in stores {
+            if topic.starts_with("x0x/group/") || handle.is_group_store().await {
+                continue;
+            }
+            plain_topics.push(topic);
+        }
+        plain_topics.sort();
+        for topic in plain_topics {
+            card.stores.push(x0x::groups::card::CardStore {
+                name: topic.clone(),
+                topic,
+            });
+        }
     }
-    drop(stores);
 
     if let Err(e) = card.sign(state.agent.identity().agent_keypair()) {
         tracing::warn!("failed to sign agent card: {e}");
@@ -977,16 +1010,9 @@ pub(in crate::server) async fn get_a2a_agent_card(
         }
     }
 
-    // Public stores become A2A skills.
-    {
-        let stores = state.kv_stores.read().await;
-        for topic in stores.keys() {
-            card.stores.push(x0x::groups::card::CardStore {
-                name: topic.clone(),
-                topic: topic.clone(),
-            });
-        }
-    }
+    // Issue #2430: the public A2A discovery card omits store topics by default
+    // (group-store topics are never included; plain-store topics stay off
+    // cards unless explicitly opted in).
 
     if let Err(e) = card.sign(state.agent.identity().agent_keypair()) {
         tracing::warn!("failed to sign A2A agent card: {e}");
@@ -1228,20 +1254,30 @@ pub(in crate::server) async fn import_agent_card(
     } else {
         serde_json::Value::Null
     };
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "ok": true,
-            "agent_id": card.agent_id,
-            "display_name": card.display_name,
-            "owner_label": owner_label,
-            "trust_level": format!("{effective_trust:?}"),
-            "trust_change_ignored": change_ignored,
-            "groups": card.groups.len(),
-            "stores": card.stores.len(),
-        })),
+    let released_queued_dms = super::contacts::maybe_release_queued_dms(
+        &state,
+        actor.as_ref(),
+        agent_id,
+        trust == x0x::contacts::TrustLevel::Trusted
+            && effective_trust == x0x::contacts::TrustLevel::Trusted,
     )
+    .await;
+
+    let mut body = serde_json::json!({
+        "ok": true,
+        "agent_id": card.agent_id,
+        "display_name": card.display_name,
+        "owner_label": owner_label,
+        "trust_level": format!("{effective_trust:?}"),
+        "trust_change_ignored": change_ignored,
+        "groups": card.groups.len(),
+        "stores": card.stores.len(),
+    });
+    if released_queued_dms > 0 {
+        body["released_queued_dms"] = serde_json::json!(released_queued_dms);
+    }
+
+    (StatusCode::OK, Json(body))
 }
 
 /// Maximum payload size accepted by `POST /agent/sign` / `/agent/verify`,
@@ -1885,6 +1921,10 @@ pub(in crate::server) async fn identity_revocations(
 #[cfg(test)]
 #[path = "identity_listing_tests.rs"]
 mod listing_tests;
+
+#[cfg(test)]
+#[path = "identity_card_tests.rs"]
+mod card_tests;
 
 #[cfg(test)]
 mod owner_act_tests {

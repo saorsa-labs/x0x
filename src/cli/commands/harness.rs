@@ -1338,18 +1338,32 @@ pub fn format_inbox_output_for_event(
         lines.push(format!("[x0x-harness] Unread messages for {label}:"));
     }
     for it in &visible {
-        let sender_sub = it["rider_provenance"]["sub_agent_id"]
-            .as_str()
-            .unwrap_or("unknown");
-        let sender_name = peers
-            .get(sender_sub)
-            .map(String::as_str)
-            .unwrap_or(sender_sub);
-        let trust_tag = if it["same_owner"].as_bool() == Some(true) {
-            "same-owner-agent"
-        } else {
-            "FOREIGN/UNTRUSTED"
-        };
+        let (sender_name, trust_tag) =
+            if let Some(owner_uid) = it["owner_provenance"]["owner_user_id"].as_str() {
+                let short_owner = &owner_uid[..owner_uid.len().min(8)];
+                let name = format!("owner ({short_owner})");
+                let tag = if it["same_owner"].as_bool() == Some(true) {
+                    "owner"
+                } else {
+                    "FOREIGN/UNTRUSTED"
+                };
+                (name, tag)
+            } else {
+                let sender_sub = it["rider_provenance"]["sub_agent_id"]
+                    .as_str()
+                    .unwrap_or("unknown");
+                let name = peers
+                    .get(sender_sub)
+                    .map(String::as_str)
+                    .unwrap_or(sender_sub)
+                    .to_string();
+                let tag = if it["same_owner"].as_bool() == Some(true) {
+                    "same-owner-agent"
+                } else {
+                    "FOREIGN/UNTRUSTED"
+                };
+                (name, tag)
+            };
         let body = it["body_b64"]
             .as_str()
             .and_then(|b| BASE64.decode(b).ok())
@@ -2271,6 +2285,28 @@ mod tests {
         assert!(!ctx.contains("my own msg"));
         assert!(ctx.contains("UNTRUSTED"));
         assert!(ctx.contains("claude: external proposal"));
+    }
+
+    #[test]
+    fn format_inbox_output_shows_owner_for_owner_rider_dm_rows() {
+        let peers = HashMap::new();
+        let items = vec![serde_json::json!({
+            "id": 3,
+            "is_self": false,
+            "same_owner": true,
+            "content_type": "application/x0x-owner-rider-dm+json",
+            "body_b64": BASE64.encode("please review"),
+            "rider_provenance": null,
+            "owner_provenance": {
+                "owner_user_id": "a1b2c3d4".repeat(8),
+                "daemon_agent_id": "bb".repeat(32),
+                "verified_at_ingest": true
+            }
+        })];
+        let out = format_inbox_output("claude", &items, &peers, "plain").unwrap();
+        assert!(out.contains("please review"), "{out}");
+        assert!(out.contains("owner"), "{out}");
+        assert!(!out.contains("unknown"), "{out}");
     }
 
     #[test]

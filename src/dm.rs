@@ -276,6 +276,11 @@ impl CapabilityRegistry {
     /// LightPush (`X0XLTP`) protocols. Bit 27, route-gated.
     pub const LEAF_FILTER_LIGHTPUSH_V1: u64 = 1 << 27;
 
+    /// #2469: understands `application/x0x-owner-rider-dm+json` v1 envelopes
+    /// (`x0x-owner-rider-dm-v1\0`) addressed to a local rider sub-agent.
+    /// Bit 28, the next free bit.
+    pub const OWNER_RIDER_DM_V1: u64 = 1 << 28;
+
     /// The routes supported by every receiver of this release.
     /// Route-gated bits (`grant_revocation_push_v1`,
     /// `join_request_outcome_v1`, `join_request_head_v1`, `data_read_v1`,
@@ -305,7 +310,8 @@ impl CapabilityRegistry {
                 | Self::ROSTER_ONLY_BAN_V1
                 | Self::REMOVAL_COMMIT_BINDING_V1
                 | Self::OWNER_RECOVERY_V2
-                | Self::CRYPTO_EXCLUSION_V2,
+                | Self::CRYPTO_EXCLUSION_V2
+                | Self::OWNER_RIDER_DM_V1,
         }
     }
 
@@ -413,6 +419,8 @@ impl CapabilityRegistry {
             Some((Self::DATA_READ_V1, "data_read_v1"))
         } else if payload.starts_with(crate::share_grant::data_read::DATA_WRITE_REQUEST_DM_PREFIX) {
             Some((Self::DATA_WRITE_V1, "data_write_v1"))
+        } else if payload.starts_with(OWNER_RIDER_DM_PREFIX) {
+            Some((Self::OWNER_RIDER_DM_V1, OWNER_RIDER_DM_CAPABILITY_NAME))
         } else {
             None
         }
@@ -1678,6 +1686,170 @@ pub(crate) const RECIPIENT_UNDISCOVERED: &str = "recipient_undiscovered";
 pub(crate) const PINNED_STANDIN_ADMITTED: &str =
     "in-process stand-in: admitted; no network to write to";
 
+/// Content type for #2469 owner-to-rider direct messages.
+pub const OWNER_RIDER_DM_CONTENT_TYPE: &str = "application/x0x-owner-rider-dm+json";
+/// Fixed wire prefix for #2469 owner-to-rider direct message envelopes.
+pub const OWNER_RIDER_DM_PREFIX: &[u8] = b"x0x-owner-rider-dm-v1\0";
+/// Wire version for #2469 owner-to-rider direct message envelopes.
+pub const OWNER_RIDER_DM_VERSION: u8 = 1;
+/// Capability name for [`CapabilityRegistry::OWNER_RIDER_DM_V1`].
+pub const OWNER_RIDER_DM_CAPABILITY_NAME: &str = "owner_rider_dm_v1";
+/// Refusal message when a plain `/direct/send` or WS `send_direct` crafts an owner->rider payload.
+pub const OWNER_RIDER_DM_GENERIC_SEND_REFUSAL: &str =
+    "reserved owner-rider DM payloads require target_sub_agent_id on POST /direct/send";
+
+/// Provenance block embedded in an [`OwnerRiderDmEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerRiderDmProvenance {
+    pub cert_b64: String,
+    pub owner_user_id: String,
+    pub daemon_agent_id: String,
+}
+
+/// Wire JSON body (following [`OWNER_RIDER_DM_PREFIX`]) for #2469 owner->rider DMs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerRiderDmEnvelope {
+    pub v: u8,
+    pub target_sub_agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    pub owner_provenance: OwnerRiderDmProvenance,
+}
+
+/// Verified #2469 owner->rider DM summary after certificate and binding checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedOwnerRiderDm {
+    pub target_sub_agent_id: String,
+    pub body_b64: String,
+    pub owner_user_id: String,
+    pub daemon_agent_id: String,
+    pub same_owner: bool,
+}
+
+/// Encode an [`OwnerRiderDmEnvelope`] with the fixed [`OWNER_RIDER_DM_PREFIX`].
+pub fn encode_owner_rider_dm_envelope(
+    envelope: &OwnerRiderDmEnvelope,
+) -> std::result::Result<Vec<u8>, serde_json::Error> {
+    let mut out = Vec::with_capacity(OWNER_RIDER_DM_PREFIX.len() + 256);
+    out.extend_from_slice(OWNER_RIDER_DM_PREFIX);
+    serde_json::to_writer(&mut out, envelope)?;
+    Ok(out)
+}
+
+/// Decode an [`OwnerRiderDmEnvelope`] and return the envelope alongside its normalized `body_b64`.
+pub fn decode_owner_rider_dm_envelope(
+    payload: &[u8],
+) -> std::result::Result<(OwnerRiderDmEnvelope, String), String> {
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine as _;
+
+    let rest = payload
+        .strip_prefix(OWNER_RIDER_DM_PREFIX)
+        .ok_or_else(|| "missing owner-rider DM prefix".to_string())?;
+    let env: OwnerRiderDmEnvelope =
+        serde_json::from_slice(rest).map_err(|e| format!("invalid owner-rider DM JSON: {e}"))?;
+    if env.v != OWNER_RIDER_DM_VERSION {
+        return Err(format!("unsupported owner-rider DM version {}", env.v));
+    }
+    let sub_bytes = hex::decode(&env.target_sub_agent_id)
+        .map_err(|_| "invalid target_sub_agent_id hex".to_string())?;
+    if sub_bytes.len() != 32 {
+        return Err("target_sub_agent_id must be 32 bytes".to_string());
+    }
+    let body_b64 = if let Some(b64) = env.body_b64.as_deref() {
+        BASE64
+            .decode(b64)
+            .map_err(|_| "invalid body_b64 in owner-rider DM".to_string())?;
+        b64.to_string()
+    } else if let Some(body) = env.body.as_deref() {
+        BASE64.encode(body.as_bytes())
+    } else {
+        return Err("owner-rider DM missing body_b64".to_string());
+    };
+    Ok((env, body_b64))
+}
+
+/// True when a plain send payload attempts to smuggle the reserved owner->rider prefix or content type.
+#[must_use]
+pub fn is_reserved_owner_rider_dm_payload(payload: &[u8]) -> bool {
+    if payload.starts_with(OWNER_RIDER_DM_PREFIX) {
+        return true;
+    }
+    serde_json::from_slice::<serde_json::Value>(payload)
+        .ok()
+        .and_then(|v| {
+            v.get("content_type")
+                .and_then(|ct| ct.as_str())
+                .map(|ct| ct == OWNER_RIDER_DM_CONTENT_TYPE)
+        })
+        .unwrap_or(false)
+}
+
+/// Verify an owner->rider DM envelope against the authenticated DM `author_agent`,
+/// the receiving daemon's `local_owner_user_hex`, `expected_target_sub_agent_id`, and `seen_at_secs`.
+pub fn verify_owner_rider_dm_envelope(
+    payload: &[u8],
+    expected_target_sub_agent_id: &str,
+    author_agent_hex: &str,
+    local_owner_user_hex: &str,
+    seen_at_secs: u64,
+) -> std::result::Result<VerifiedOwnerRiderDm, String> {
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine as _;
+
+    let (env, body_b64) = decode_owner_rider_dm_envelope(payload)?;
+    if !env
+        .target_sub_agent_id
+        .eq_ignore_ascii_case(expected_target_sub_agent_id)
+    {
+        return Err("owner-rider DM target_sub_agent_id mismatch".to_string());
+    }
+    let cert_bytes = BASE64
+        .decode(&env.owner_provenance.cert_b64)
+        .map_err(|_| "owner_provenance cert_b64 is invalid base64".to_string())?;
+    let cert = crate::identity::AgentCertificate::from_storage_bytes(&cert_bytes)
+        .map_err(|e| format!("owner_provenance cert decode failed: {e}"))?;
+    cert.verify()
+        .map_err(|e| format!("owner_provenance cert verification failed: {e}"))?;
+    // `AgentCertificate::verify()` is signature-only; enforce expiry against ingest wall clock.
+    if cert.is_expired(seen_at_secs) {
+        return Err("owner_provenance cert is expired".to_string());
+    }
+    let cert_agent_hex = cert
+        .agent_id()
+        .map(|id| hex::encode(id.as_bytes()))
+        .map_err(|e| format!("owner_provenance cert agent_id failed: {e}"))?;
+    if !cert_agent_hex.eq_ignore_ascii_case(author_agent_hex) {
+        return Err("owner_provenance cert agent does not match DM author_agent".to_string());
+    }
+    if !env
+        .owner_provenance
+        .daemon_agent_id
+        .eq_ignore_ascii_case(author_agent_hex)
+    {
+        return Err("owner_provenance daemon_agent_id does not match DM author_agent".to_string());
+    }
+    let cert_user_hex = cert
+        .user_id()
+        .map(|id| hex::encode(id.as_bytes()))
+        .map_err(|e| format!("owner_provenance cert user_id failed: {e}"))?;
+    if !cert_user_hex.eq_ignore_ascii_case(&env.owner_provenance.owner_user_id) {
+        return Err("owner_provenance owner_user_id does not match cert user_id".to_string());
+    }
+    if !cert_user_hex.eq_ignore_ascii_case(local_owner_user_hex) {
+        return Err("owner_provenance user_id does not match receiving daemon owner".to_string());
+    }
+    Ok(VerifiedOwnerRiderDm {
+        target_sub_agent_id: env.target_sub_agent_id,
+        body_b64,
+        owner_user_id: cert_user_hex,
+        daemon_agent_id: cert_agent_hex,
+        same_owner: true,
+    })
+}
+
 /// Backoff schedule between send attempts.
 #[derive(Debug, Clone, Copy)]
 pub enum BackoffPolicy {
@@ -2460,6 +2632,24 @@ impl DmEnvelope {
                 None => IdentityError::Serialization(format!("DM envelope decode: {e}")),
             }
         })
+    }
+
+    /// Speculatively decode a wire `DmEnvelope` without logging or counting
+    /// unknown variants in `wire_compat`.
+    ///
+    /// Use when probing raw-QUIC or unframed payloads that may legitimately be
+    /// non-envelope traffic (e.g. group/Leaf/exec/plain frames) so ordinary
+    /// traffic never emits spurious `wire_compat` upgrade warnings.
+    pub fn from_wire_bytes_quiet(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_ENVELOPE_BYTES {
+            return Err(IdentityError::Serialization(format!(
+                "DM envelope exceeds MAX_ENVELOPE_BYTES ({} > {})",
+                bytes.len(),
+                MAX_ENVELOPE_BYTES
+            )));
+        }
+        postcard::from_bytes(bytes)
+            .map_err(|e| IdentityError::Serialization(format!("DM envelope decode: {e}")))
     }
 
     /// Dedupe key for this envelope.

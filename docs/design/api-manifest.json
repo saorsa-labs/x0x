@@ -206,6 +206,18 @@
             "in": "query",
             "name": "include_local_addresses",
             "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "include_stores",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "no_addresses",
+            "required": false
           }
         ],
         "kind": "fields"
@@ -2245,6 +2257,12 @@
             "cli": "--queue-on-timeout",
             "in": "body",
             "name": "queue_on_ack_timeout_ms",
+            "required": false
+          },
+          {
+            "cli": "--to-rider",
+            "in": "body",
+            "name": "target_sub_agent_id",
             "required": false
           }
         ],

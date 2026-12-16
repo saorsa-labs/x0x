@@ -172,8 +172,11 @@ const ACCEPTED_MACHINE_STRANGER_PAIRS: usize = 4_096;
 /// When the cap is full, an unattested DM or ACK is refused only for an
 /// agent who still has a dropped or unpinned revoked pair. A sender with
 /// no such record keeps ADR 0021 policy. A contact or a protected
-/// non-contact is not refused for the cap. The pins and those records
-/// are process memory. A restart drops them.
+/// non-contact is not refused for the cap. In-memory stranger pins and
+/// dropped-pair records stay in process memory and drop on restart, while
+/// `(agent, revoked_machine)` links captured when a machine revocation arrives
+/// persist in `revoked-machine-links.bin` (#2535) within the same per-agent
+/// and share bounds.
 const STRANGER_REVOKED_PIN_CAP: usize = ACCEPTED_MACHINE_STRANGER_PAIRS / 2;
 /// Protected non-contact share of [`ACCEPTED_MACHINE_PAIR_CAPACITY`].
 /// A member of a group whose admission needs an invite or approval, or a
@@ -1216,6 +1219,38 @@ impl AuthenticatedMachineBindingCache {
         agents.extend(self.contact_peers.iter().copied());
         agents.extend(self.protected_peers.iter().copied());
         agents.into_iter().collect()
+    }
+
+    /// #2535: `(agent, is_protected)` pairs whose accepted-machine attribution
+    /// set holds `machine_id`, ordered with protected/contact peers before
+    /// strangers and newest-accepted first so caps retain the highest-priority
+    /// links when a machine revocation arrives.
+    pub(crate) fn agents_with_accepted_machine_for_revocation(
+        &self,
+        machine_id: &MachineId,
+    ) -> Vec<(AgentId, bool)> {
+        let mut out: Vec<(AgentId, bool, u64)> = self
+            .accepted_machines
+            .iter()
+            .filter(|(_, machines)| machines.contains(machine_id))
+            .map(|(&agent, _)| {
+                let protected = self.standing_of(agent) != AttributionStanding::Stranger;
+                let recency = self
+                    .pair_recency
+                    .get(&(agent.0, machine_id.0))
+                    .copied()
+                    .unwrap_or(0);
+                (agent, protected, recency)
+            })
+            .collect();
+        out.sort_unstable_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0 .0.cmp(&b.0 .0))
+        });
+        out.into_iter()
+            .map(|(agent, protected, _)| (agent, protected))
+            .collect()
     }
 
     /// Apply the installed probe to agents already in this cache.
@@ -3543,6 +3578,30 @@ pub(crate) struct InboxPipeline {
     decrypt_attempts: Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// Whether `payload` is a valid `GROUP_PREDECESSOR_RELAY_DM_PREFIX` frame:
+/// prefix, bounded V2 pubsub envelope with verified signature and sender,
+/// and inner JSON `"event": "join_request_created"`. Never calls
+/// `wire_compat::note_unknown`.
+pub(crate) fn is_valid_predecessor_relay_dm(payload: &[u8]) -> bool {
+    let Some(suffix) = payload.strip_prefix(GROUP_PREDECESSOR_RELAY_DM_PREFIX) else {
+        return false;
+    };
+    if suffix.len() > PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES || suffix.first() != Some(&2) {
+        return false;
+    }
+    let Ok(message) = crate::gossip::pubsub::decode_auto(Bytes::copy_from_slice(suffix)) else {
+        return false;
+    };
+    if !message.verified || message.sender.is_none() {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(&message.payload)
+        .ok()
+        .is_some_and(|event| {
+            event.get("event").and_then(serde_json::Value::as_str) == Some("join_request_created")
+        })
+}
+
 impl InboxPipeline {
     /// Ingest a Direct/typed payload only when it is an ACK envelope.
     ///
@@ -3555,7 +3614,7 @@ impl InboxPipeline {
         sender_public_key: Vec<u8>,
         payload: Bytes,
     ) -> bool {
-        let Ok(envelope) = DmEnvelope::from_wire_bytes(&payload) else {
+        let Ok(envelope) = DmEnvelope::from_wire_bytes_quiet(&payload) else {
             return false;
         };
         if !matches!(envelope.body, DmBody::Ack(_)) {
@@ -5701,32 +5760,14 @@ impl InboxPipeline {
     }
 
     fn typed_route_matches(route: &DmTypedPayloadRoute, payload: &[u8]) -> bool {
-        let Some(suffix) = payload.strip_prefix(route.prefix.as_slice()) else {
+        if !payload.starts_with(route.prefix.as_slice()) {
             return false;
-        };
-        if route.prefix == GROUP_PREDECESSOR_RELAY_DM_PREFIX && route.validator.is_none() {
-            if suffix.len() > PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES || suffix.first() != Some(&2) {
-                return false;
-            }
-            let Ok(message) = crate::gossip::pubsub::decode_auto(Bytes::copy_from_slice(suffix))
-            else {
-                return false;
-            };
-            if !message.verified || message.sender.is_none() {
-                return false;
-            }
-            // A direct caller can build this route without the daemon's full
-            // parser. Keep that legacy registration safe as well; production
-            // uses its own validator below and avoids duplicate verification.
-            if !serde_json::from_slice::<serde_json::Value>(&message.payload)
-                .ok()
-                .is_some_and(|event| {
-                    event.get("event").and_then(serde_json::Value::as_str)
-                        == Some("join_request_created")
-                })
-            {
-                return false;
-            }
+        }
+        if route.prefix == GROUP_PREDECESSOR_RELAY_DM_PREFIX
+            && route.validator.is_none()
+            && !is_valid_predecessor_relay_dm(payload)
+        {
+            return false;
         }
         route.validator.is_none_or(|validator| validator(payload))
     }
@@ -6023,7 +6064,8 @@ fn sender_unattested_attribution(
         || contact_machines
             .iter()
             .any(|machine| revoked.is_machine_revoked(machine))
-        || revoked.any_tombstone_machine_revoked(agent);
+        || revoked.any_tombstone_machine_revoked(agent)
+        || revoked.any_revoked_machine_link(agent);
     if !holds {
         return UnattestedAttribution::Allow;
     }
@@ -6031,6 +6073,30 @@ fn sender_unattested_attribution(
         return UnattestedAttribution::Overflow;
     }
     UnattestedAttribution::Revoked
+}
+
+#[cfg(test)]
+pub(crate) fn sender_unattested_attribution_refuses_for_testing(
+    revoked: &RevocationSet,
+    agent: &AgentId,
+    retained: Option<MachineId>,
+    claimed: MachineId,
+    contact_machines: &[MachineId],
+    accepted_machines: &[MachineId],
+    attribution_overflowed: bool,
+) -> bool {
+    matches!(
+        sender_unattested_attribution(
+            revoked,
+            agent,
+            retained,
+            claimed,
+            contact_machines,
+            accepted_machines,
+            attribution_overflowed,
+        ),
+        UnattestedAttribution::Revoked
+    )
 }
 
 /// Monotonic milliseconds since the first call in this process.
@@ -11041,6 +11107,102 @@ pub(crate) mod tests {
             sender_unattested_attribution(&revoked, &agent, None, machine_b, &[], &[], false),
             UnattestedAttribution::Allow,
             "after restart a machine known only from the previous cache is not attributed"
+        );
+    }
+
+    /// #2535: end-to-end DM inbox check for a non-contact `Dm` grant holder
+    /// observed on machines A and B, where A is revoked before restart and
+    /// `(agent, A)` is persisted in the revocation store. After restart (empty
+    /// binding cache, no contact entry), an unattested DM claiming clean machine
+    /// B is refused at the attribution gate (`incoming_dropped_revoked`) instead
+    /// of being delivered by the grant gate.
+    #[tokio::test]
+    async fn issue2535_non_contact_grant_holder_restart_refuses_unattested_clean_machine_dm() {
+        let sender = test_keypair();
+        let machine_a = MachineKeypair::generate().expect("machine A");
+        let machine_b = MachineKeypair::generate().expect("machine B");
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Phase 1: pre-restart daemon observes sender on A and B, then A is revoked.
+        {
+            let mut live_bindings = AuthenticatedMachineBindingCache::default();
+            live_bindings.record(sender.agent_id(), machine_a.machine_id(), 1);
+            live_bindings.record(sender.agent_id(), machine_b.machine_id(), 2);
+
+            let revoke_a = crate::revocation::RevocationRecord::sign(
+                crate::revocation::RevokedSubject::Machine(machine_a.machine_id()),
+                machine_a.public_key(),
+                machine_a.secret_key(),
+                now_unix_ms() / 1000,
+                Some("compromised hardware".to_string()),
+            )
+            .expect("sign machine revocation");
+            let mut revoked = RevocationSet::new();
+            revoked
+                .verify_and_insert(revoke_a, None)
+                .expect("insert machine revocation");
+            let linked =
+                live_bindings.agents_with_accepted_machine_for_revocation(&machine_a.machine_id());
+            assert!(revoked.note_revoked_machine_links(machine_a.machine_id(), linked));
+            crate::storage::save_revocation_set(&revoked, Some(dir.path()))
+                .await
+                .expect("persist revocation set and links");
+        }
+
+        // Phase 2: restarted inbox with empty binding cache and no contact for sender,
+        // but with a valid Dm share grant that would deliver if attribution allowed it.
+        let mut harness = make_inbox_harness(&sender, None, None).await;
+        harness
+            .pipeline
+            .contacts
+            .write()
+            .await
+            .remove(&sender.agent_id());
+        let reloaded = crate::storage::load_revocation_set(Some(dir.path())).await;
+        *harness.pipeline.revocation_set.write().await = reloaded;
+
+        let owner = crate::identity::UserKeypair::generate().expect("owner");
+        let now = (now_unix_ms() / 1000).max(2);
+        let store = Arc::new(crate::share_grant::ShareGrantStore::in_memory(
+            harness.recipient_agent_id,
+            Some(owner.user_id()),
+        ));
+        let grant = crate::share_grant::ShareGrant::sign(
+            &owner,
+            [0x73; 32],
+            crate::share_grant::Grantee::Agent(sender.agent_id()),
+            vec![harness.recipient_agent_id],
+            vec![crate::share_grant::ShareCap::Dm],
+            now.saturating_sub(1),
+            now.saturating_add(3_600),
+        )
+        .expect("sign Dm grant");
+        store.accept(grant, now).await.expect("store grant");
+        let owner_trust = crate::owner_trust::OwnerTrust::new(
+            Some(owner.user_id()),
+            Arc::clone(&harness.pipeline.authenticated_machine_bindings),
+        );
+        owner_trust.install_share_grant_store(store);
+        harness.pipeline.share_grant_gate = Some(crate::share_grant::ShareGrantDmGate::new(
+            owner_trust,
+            Arc::new(RwLock::new(std::collections::HashMap::new())),
+        ));
+
+        let unattested = payload_message(&harness, &sender, machine_b.machine_id(), 0x55);
+        harness
+            .pipeline
+            .handle_incoming(unattested, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+        assert_no_delivery(&mut harness.receiver).await;
+        assert_eq!(
+            harness
+                .pipeline
+                .dm
+                .diagnostics_snapshot()
+                .stats
+                .incoming_dropped_revoked,
+            1,
+            "unattested DM claiming clean machine B must be refused on revoked-machine ground"
         );
     }
 

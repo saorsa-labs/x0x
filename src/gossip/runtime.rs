@@ -5,7 +5,7 @@ use super::pubsub::{PubSubManager, SigningContext};
 use crate::error::NetworkResult;
 use crate::network::{NetworkNode, PubsubTopicPriorityResolver};
 use crate::presence::PresenceWrapper;
-use saorsa_gossip_membership::{HyParViewMembership, MembershipConfig};
+use saorsa_gossip_membership::{HyParViewMembership, Membership, MembershipConfig};
 use saorsa_gossip_transport::GossipStreamType;
 use saorsa_gossip_types::PeerId;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -983,11 +983,15 @@ impl GossipRuntime {
         ));
 
         let pubsub_refresh = Arc::clone(&self.pubsub);
+        let membership_refresh = Arc::clone(&self.membership);
         let peer_sync_handle = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 pubsub_refresh.sample_egress();
-                pubsub_refresh.refresh_topic_peers().await;
+                let active_view = membership_refresh.active_view();
+                pubsub_refresh
+                    .refresh_topic_peers_with_active_view(&active_view)
+                    .await;
             }
         });
 

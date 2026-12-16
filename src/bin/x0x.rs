@@ -694,7 +694,7 @@ enum Commands {
         /// writing it to a file.
         #[arg(long, conflicts_with = "card_file")]
         inline_card: bool,
-        /// Where to write the signed card link (default: ./x0x-invite-card.txt).
+        /// Where to write the signed card link (default: <data_dir>/x0x-invite-card.txt).
         #[arg(long, value_name = "PATH")]
         card_file: Option<PathBuf>,
     },
@@ -1160,6 +1160,13 @@ enum AgentSub {
         /// RFC1918/loopback addresses).
         #[arg(long)]
         include_local_addresses: bool,
+        /// Include plain (non-group) KV store topics in the card
+        /// (group-store topics are never included).
+        #[arg(long)]
+        include_stores: bool,
+        /// Omit dial addresses from the card.
+        #[arg(long, conflicts_with = "include_local_addresses")]
+        no_addresses: bool,
         /// Print the whole card, not just a summary and the link
         /// (`--json` always prints the whole response).
         #[arg(long, short)]
@@ -2134,6 +2141,11 @@ enum DirectSub {
         /// (`--json` always prints the whole response).
         #[arg(long, short)]
         verbose: bool,
+        /// Target rider sub-agent ID (64-hex) on the recipient daemon (#2469).
+        /// Wraps the message in an owner-certified envelope so it lands in the
+        /// target rider's inbox instead of the owner's general DM inbox.
+        #[arg(long = "to-rider", value_name = "SUB_AGENT_ID")]
+        to_rider: Option<String>,
     },
     /// List established direct connections.
     Connections,
@@ -3029,7 +3041,7 @@ async fn run(
         Commands::Routes { json } => return commands::routes(*json),
         Commands::Tree => return print_command_tree(),
         Commands::Uninstall => return uninstall().await,
-        Commands::Purge => return purge().await,
+        Commands::Purge => return purge(name).await,
         Commands::Constitution { raw, json } => {
             // Daemon-served text when reachable (source of truth); the
             // embedded copy remains the offline fallback.
@@ -3569,6 +3581,8 @@ async fn run(
                 display_name,
                 include_groups,
                 include_local_addresses,
+                include_stores,
+                no_addresses,
                 verbose,
             }) => {
                 commands::identity::card(
@@ -3576,6 +3590,8 @@ async fn run(
                     display_name.as_deref(),
                     include_groups,
                     include_local_addresses,
+                    include_stores,
+                    no_addresses,
                     verbose,
                 )
                 .await
@@ -3903,6 +3919,7 @@ async fn run(
                 ack_timeout_ms,
                 queue_on_timeout,
                 verbose,
+                to_rider,
             } => {
                 commands::direct::send(
                     &client,
@@ -3919,6 +3936,7 @@ async fn run(
                     ack_timeout_ms,
                     queue_on_timeout,
                     verbose,
+                    to_rider.as_deref(),
                 )
                 .await
             }
@@ -4668,9 +4686,7 @@ async fn run(
             } else if inline_card {
                 commands::onboard::CardDelivery::Inline
             } else {
-                commands::onboard::CardDelivery::File(
-                    card_file.unwrap_or_else(|| PathBuf::from("x0x-invite-card.txt")),
-                )
+                commands::onboard::CardDelivery::File(card_file)
             };
             commands::onboard::run(&client, json, card).await
         }
@@ -4959,6 +4975,166 @@ fn report_binary_removal_failures(failures: &[String]) -> anyhow::Result<()> {
 
 // ── Uninstall ──────────────────────────────────────────────────────────────
 
+const UNINSTALL_PROCESS_POLL_ATTEMPTS: usize = 50;
+const UNINSTALL_PROCESS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[async_trait::async_trait]
+trait UninstallHost {
+    fn data_dir(&self) -> Option<PathBuf>;
+    async fn remove_autostart(&self, instance: Option<&str>) -> anyhow::Result<()>;
+    async fn stop_instance(&self, instance: Option<&str>) -> anyhow::Result<()>;
+    fn remove_harness_hooks(&self) -> anyhow::Result<()>;
+    fn running_x0xd_pids(&self) -> anyhow::Result<Vec<u32>>;
+    async fn sleep(&self, duration: std::time::Duration);
+    fn remove_binary(&self, path: &Path) -> Result<(), String>;
+}
+
+struct RealUninstallHost {
+    x0x_path: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl UninstallHost for RealUninstallHost {
+    fn data_dir(&self) -> Option<PathBuf> {
+        dirs::data_dir()
+    }
+
+    async fn remove_autostart(&self, instance: Option<&str>) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        // Spawn the CLI binary because `autostart --remove` execs `x0xd` on Unix.
+        let mut cmd = tokio::process::Command::new(&self.x0x_path);
+        if let Some(name) = instance {
+            cmd.args(["--name", name]);
+        }
+        cmd.args(["autostart", "--remove"]);
+        let output = cmd
+            .output()
+            .await
+            .context("failed to run x0x autostart --remove")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                anyhow::bail!("x0x autostart --remove exited with {}", output.status);
+            }
+            anyhow::bail!("x0x autostart --remove failed: {detail}");
+        }
+        Ok(())
+    }
+
+    async fn stop_instance(&self, instance: Option<&str>) -> anyhow::Result<()> {
+        let client = DaemonClient::new(instance, None, OutputFormat::Text)?;
+        commands::lifecycle::stop(&client).await
+    }
+
+    fn remove_harness_hooks(&self) -> anyhow::Result<()> {
+        commands::harness::setup("all", true)
+    }
+
+    fn running_x0xd_pids(&self) -> anyhow::Result<Vec<u32>> {
+        commands::lifecycle::find_running_x0xd_pids()
+    }
+
+    async fn sleep(&self, duration: std::time::Duration) {
+        tokio::time::sleep(duration).await;
+    }
+
+    fn remove_binary(&self, path: &Path) -> Result<(), String> {
+        remove_binary_file(path, "")
+    }
+}
+
+async fn confirm_no_x0xd_running(
+    host: &(dyn UninstallHost + Sync),
+    max_polls: usize,
+    poll_interval: std::time::Duration,
+) -> anyhow::Result<()> {
+    let mut remaining = host.running_x0xd_pids()?;
+    for _ in 0..max_polls {
+        if remaining.is_empty() {
+            eprintln!("Confirmed no x0xd process remains.");
+            return Ok(());
+        }
+        host.sleep(poll_interval).await;
+        remaining = host.running_x0xd_pids()?;
+    }
+    if remaining.is_empty() {
+        eprintln!("Confirmed no x0xd process remains.");
+        return Ok(());
+    }
+    let pid_list = remaining
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::bail!(
+        "x0xd process(es) still running after stop (pid(s): {pid_list}); \
+         stop them and re-run `x0x uninstall`"
+    )
+}
+
+async fn execute_uninstall(
+    host: &(dyn UninstallHost + Sync),
+    x0x_path: &Path,
+    x0xd_path: Option<&Path>,
+    max_polls: usize,
+    poll_interval: std::time::Duration,
+) -> anyhow::Result<()> {
+    let discovered = host
+        .data_dir()
+        .map(|dir| commands::lifecycle::collect_instances(&dir))
+        .unwrap_or_default();
+
+    // Remove autostart before stopping daemons so launchd KeepAlive / systemd
+    // Restart=always cannot respawn a stopped instance. Always include the
+    // default instance so inactive autostart entries are cleaned up too.
+    let mut autostart_targets: Vec<Option<String>> = vec![None];
+    for inst in &discovered {
+        if let Some(name) = &inst.name {
+            autostart_targets.push(Some(name.clone()));
+        }
+    }
+
+    for instance in &autostart_targets {
+        let label = instance.as_deref().unwrap_or("(default)");
+        eprintln!("Removing autostart ({label})...");
+        if let Err(err) = host.remove_autostart(instance.as_deref()).await {
+            eprintln!("warning: failed to remove autostart for {label}: {err:#}");
+        }
+    }
+
+    for inst in &discovered {
+        let label = inst.name.as_deref().unwrap_or("(default)");
+        eprintln!("Stopping daemon ({label})...");
+        if let Err(err) = host.stop_instance(inst.name.as_deref()).await {
+            eprintln!("  note: stop ({label}): {err:#}");
+        }
+    }
+
+    eprintln!("Removing harness hooks...");
+    if let Err(err) = host.remove_harness_hooks() {
+        eprintln!("warning: failed to remove harness hooks: {err:#}");
+    }
+
+    confirm_no_x0xd_running(host, max_polls, poll_interval).await?;
+
+    // Remove binaries only after confirming no x0xd process remains.
+    let mut removal_failures = Vec::new();
+    if let Some(d) = x0xd_path {
+        if d.exists() {
+            if let Err(error) = host.remove_binary(d) {
+                removal_failures.push(error);
+            }
+        }
+    }
+    // Remove self last
+    if let Err(error) = host.remove_binary(x0x_path) {
+        removal_failures.push(error);
+    }
+    report_binary_removal_failures(&removal_failures)?;
+    Ok(())
+}
+
 async fn uninstall() -> anyhow::Result<()> {
     eprintln!("x0x uninstall");
     eprintln!("=============");
@@ -4968,7 +5144,9 @@ async fn uninstall() -> anyhow::Result<()> {
 
     // Find binaries
     let x0x_path = std::env::current_exe()?;
-    let x0xd_path = x0x_path.parent().map(|p| p.join("x0xd"));
+    let x0xd_path = x0x_path
+        .parent()
+        .map(|p| p.join(x0x_release::daemon_file_name()));
 
     eprintln!("Binaries to remove:");
     eprintln!("  {}", x0x_path.display());
@@ -4998,40 +5176,17 @@ async fn uninstall() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Stop daemon if running
-    eprintln!("Stopping daemon...");
-    let _ = tokio::process::Command::new(&x0x_path)
-        .arg("stop")
-        .output()
-        .await;
-
-    // Remove launchd/systemd autostart
-    eprintln!("Removing autostart...");
-    let _ = tokio::process::Command::new(&x0x_path)
-        .args(["autostart", "--remove"])
-        .output()
-        .await;
-
-    eprintln!("Removing harness hooks...");
-    let _ = tokio::process::Command::new(&x0x_path)
-        .args(["harness", "setup", "--remove"])
-        .output()
-        .await;
-
-    // Remove binaries
-    let mut removal_failures = Vec::new();
-    if let Some(ref d) = x0xd_path {
-        if d.exists() {
-            if let Err(error) = remove_binary_file(d, "") {
-                removal_failures.push(error);
-            }
-        }
-    }
-    // Remove self last
-    if let Err(error) = remove_binary_file(&x0x_path, "") {
-        removal_failures.push(error);
-    }
-    report_binary_removal_failures(&removal_failures)?;
+    let host = RealUninstallHost {
+        x0x_path: x0x_path.clone(),
+    };
+    execute_uninstall(
+        &host,
+        &x0x_path,
+        x0xd_path.as_deref(),
+        UNINSTALL_PROCESS_POLL_ATTEMPTS,
+        UNINSTALL_PROCESS_POLL_INTERVAL,
+    )
+    .await?;
 
     eprintln!();
     eprintln!("x0x uninstalled. Your data and keys are preserved.");
@@ -5041,12 +5196,20 @@ async fn uninstall() -> anyhow::Result<()> {
 
 // ── Purge ──────────────────────────────────────────────────────────────────
 
-async fn purge() -> anyhow::Result<()> {
+async fn purge(instance: Option<&str>) -> anyhow::Result<()> {
+    if let Some(name) = instance {
+        x0x::cli::validate_instance_name(name)?;
+    }
+
     eprintln!("\x1b[31;1m");
     eprintln!("  WARNING: DESTRUCTIVE OPERATION");
     eprintln!("  ==============================");
     eprintln!("\x1b[0m");
-    eprintln!("This will permanently delete:");
+    if let Some(name) = instance {
+        eprintln!("This will permanently delete named instance '{name}':");
+    } else {
+        eprintln!("This will permanently delete:");
+    }
     eprintln!();
 
     let data_dir = dirs::data_dir();
@@ -5056,8 +5219,11 @@ async fn purge() -> anyhow::Result<()> {
     // made purge miss the override and read the wrong confirmation key.
     let x0x_home = x0x_identity::storage::default_home_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join(".x0x")));
-    let paths_to_remove =
-        commands::purge::collect_purge_paths(data_dir.as_deref(), x0x_home.as_deref());
+    let paths_to_remove = commands::purge::collect_purge_paths_for(
+        data_dir.as_deref(),
+        x0x_home.as_deref(),
+        instance,
+    )?;
     for purge_path in &paths_to_remove {
         match purge_path.kind {
             commands::purge::PurgePathKind::Data => eprintln!(
@@ -5071,30 +5237,45 @@ async fn purge() -> anyhow::Result<()> {
                 "  Keys:    {} (machine.key, agent.key, agent.cert)",
                 purge_path.path.display()
             ),
-            commands::purge::PurgePathKind::LegacyInstanceKeys => {
-                eprintln!("  Instance: {} (legacy keys)", purge_path.path.display());
+            commands::purge::PurgePathKind::InstanceKeys => {
+                eprintln!("  Instance: {} (keys)", purge_path.path.display());
             }
         }
     }
-    // Binaries
     let x0x_path = std::env::current_exe()?;
     let x0xd_path = x0x_path.parent().map(|p| p.join("x0xd"));
-    eprintln!("  Binary:  {}", x0x_path.display());
-    if let Some(ref d) = x0xd_path {
-        if d.exists() {
-            eprintln!("  Binary:  {}", d.display());
+    let remove_autostart = commands::purge::should_remove_autostart(
+        instance,
+        instance.is_some_and(commands::purge::autostart_targets_instance),
+    );
+    if instance.is_none() {
+        eprintln!("  Binary:  {}", x0x_path.display());
+        if let Some(ref d) = x0xd_path {
+            if d.exists() {
+                eprintln!("  Binary:  {}", d.display());
+            }
         }
+    } else if remove_autostart {
+        eprintln!("  Autostart: single autostart job targets this instance and will be removed");
     }
 
     if paths_to_remove.is_empty() {
         eprintln!();
-        eprintln!("No data directories found. Nothing to purge.");
+        if let Some(name) = instance {
+            eprintln!("No data directories found for instance '{name}'. Nothing to purge.");
+        } else {
+            eprintln!("No data directories found. Nothing to purge.");
+        }
         return Ok(());
     }
 
     // ── Confirmation 1: Acknowledge understanding ──
     eprintln!();
-    eprintln!("\x1b[33mStep 1/3: This will destroy your agent identity and all data.\x1b[0m");
+    if let Some(name) = instance {
+        eprintln!("\x1b[33mStep 1/3: This will destroy instance '{name}' identity and all its data.\x1b[0m");
+    } else {
+        eprintln!("\x1b[33mStep 1/3: This will destroy your agent identity and all data.\x1b[0m");
+    }
     eprintln!("Your agent ID and keys cannot be recovered after deletion.");
     eprint!("Type 'I understand' to continue: ");
     let mut input = String::new();
@@ -5119,7 +5300,8 @@ async fn purge() -> anyhow::Result<()> {
     input.clear();
     eprintln!();
     eprintln!("\x1b[33mStep 3/3: Verify your agent ID.\x1b[0m");
-    let agent_id_hint = match commands::purge::agent_id_confirmation_hint(x0x_home.as_deref()) {
+    let target_keys = commands::purge::target_keys_dir(x0x_home.as_deref(), instance)?;
+    let agent_id_hint = match commands::purge::agent_id_confirmation_hint(target_keys.as_deref()) {
         Ok(hint) => hint,
         Err(error) => {
             eprintln!("Cannot verify your agent ID: {error:#}");
@@ -5137,23 +5319,50 @@ async fn purge() -> anyhow::Result<()> {
 
     // ── Execute purge ──
     eprintln!();
-    eprintln!("Stopping daemon...");
-    let _ = tokio::process::Command::new(&x0x_path)
-        .arg("stop")
-        .output()
-        .await;
+    // Unload/disable autostart BEFORE stopping the daemon so launchd/systemd
+    // KeepAlive/Restart=always cannot respawn it while directories are removed.
+    if remove_autostart {
+        eprintln!("Removing autostart...");
+        match tokio::process::Command::new(&x0x_path)
+            .args(["autostart", "--remove"])
+            .output()
+            .await
+        {
+            Ok(out) if !out.status.success() => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                eprintln!(
+                    "  Warning: `x0x autostart --remove` exited with {}: {}",
+                    out.status,
+                    stderr.trim()
+                );
+            }
+            Err(error) => {
+                eprintln!("  Warning: failed to run `x0x autostart --remove`: {error}");
+            }
+            Ok(_) => {}
+        }
+    }
 
-    eprintln!("Removing autostart...");
-    let _ = tokio::process::Command::new(&x0x_path)
-        .args(["autostart", "--remove"])
-        .output()
-        .await;
+    let stop_targets = commands::purge::collect_stop_targets(&paths_to_remove, instance)?;
+    for target in &stop_targets {
+        match target.as_deref() {
+            Some(name) => eprintln!("Stopping daemon '{name}'..."),
+            None => eprintln!("Stopping daemon..."),
+        }
+        let args = commands::purge::stop_command_args(target.as_deref());
+        let _ = tokio::process::Command::new(&x0x_path)
+            .args(&args)
+            .output()
+            .await;
+    }
 
-    eprintln!("Removing harness hooks...");
-    let _ = tokio::process::Command::new(&x0x_path)
-        .args(["harness", "setup", "--remove"])
-        .output()
-        .await;
+    if instance.is_none() {
+        eprintln!("Removing harness hooks...");
+        let _ = tokio::process::Command::new(&x0x_path)
+            .args(["harness", "setup", "--remove"])
+            .output()
+            .await;
+    }
 
     for purge_path in &paths_to_remove {
         if purge_path.path.is_dir() {
@@ -5162,6 +5371,12 @@ async fn purge() -> anyhow::Result<()> {
                 Err(e) => eprintln!("  Failed to remove {}: {}", purge_path.path.display(), e),
             }
         }
+    }
+
+    if let Some(name) = instance {
+        eprintln!();
+        eprintln!("Instance '{name}' has been purged.");
+        return Ok(());
     }
 
     // Remove binaries
@@ -5756,5 +5971,305 @@ mod tests {
             "group list description must mention Spaces: {group_list_about}"
         );
         Ok(())
+    }
+
+    struct FakeUninstallHost {
+        data_dir: Option<PathBuf>,
+        calls: std::sync::Mutex<Vec<String>>,
+        fail_stop_for: std::collections::BTreeSet<Option<String>>,
+        pid_polls: std::sync::Mutex<std::collections::VecDeque<Vec<u32>>>,
+        sleep_count: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeUninstallHost {
+        fn new(data_dir: Option<PathBuf>, pid_polls: Vec<Vec<u32>>) -> Self {
+            Self {
+                data_dir,
+                calls: std::sync::Mutex::new(Vec::new()),
+                fail_stop_for: std::collections::BTreeSet::new(),
+                pid_polls: std::sync::Mutex::new(pid_polls.into()),
+                sleep_count: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn push_call(&self, entry: String) {
+            match self.calls.lock() {
+                Ok(mut guard) => guard.push(entry),
+                Err(poisoned) => poisoned.into_inner().push(entry),
+            }
+        }
+
+        fn recorded_calls(&self) -> Vec<String> {
+            match self.calls.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl UninstallHost for FakeUninstallHost {
+        fn data_dir(&self) -> Option<PathBuf> {
+            self.data_dir.clone()
+        }
+
+        async fn remove_autostart(&self, instance: Option<&str>) -> anyhow::Result<()> {
+            self.push_call(format!(
+                "remove_autostart:{}",
+                instance.unwrap_or("(default)")
+            ));
+            Ok(())
+        }
+
+        async fn stop_instance(&self, instance: Option<&str>) -> anyhow::Result<()> {
+            self.push_call(format!("stop:{}", instance.unwrap_or("(default)")));
+            let key = instance.map(str::to_owned);
+            if self.fail_stop_for.contains(&key) {
+                anyhow::bail!("daemon not running");
+            }
+            Ok(())
+        }
+
+        fn remove_harness_hooks(&self) -> anyhow::Result<()> {
+            self.push_call("remove_harness_hooks".to_string());
+            Ok(())
+        }
+
+        fn running_x0xd_pids(&self) -> anyhow::Result<Vec<u32>> {
+            let pids: Vec<u32> = match self.pid_polls.lock() {
+                Ok(mut guard) => guard.pop_front().unwrap_or_default(),
+                Err(poisoned) => poisoned.into_inner().pop_front().unwrap_or_default(),
+            };
+            self.push_call(format!("check_pids:{pids:?}"));
+            Ok(pids)
+        }
+
+        async fn sleep(&self, _duration: std::time::Duration) {
+            self.sleep_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn remove_binary(&self, path: &Path) -> Result<(), String> {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            self.push_call(format!("remove_binary:{name}"));
+            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))
+        }
+    }
+
+    fn write_port_file(data_dir: &Path, instance: Option<&str>) -> anyhow::Result<()> {
+        let dir_name = match instance {
+            Some(n) => format!("x0x-{n}"),
+            None => "x0x".to_string(),
+        };
+        let inst_dir = data_dir.join(dir_name);
+        std::fs::create_dir_all(&inst_dir)?;
+        std::fs::write(inst_dir.join("api.port"), "127.0.0.1:12700\n")?;
+        Ok(())
+    }
+
+    fn create_dummy_binaries(bin_dir: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
+        std::fs::create_dir_all(bin_dir)?;
+        let x0x_path = bin_dir.join("x0x");
+        let x0xd_path = bin_dir.join("x0xd");
+        std::fs::write(&x0x_path, b"x0x")?;
+        std::fs::write(&x0xd_path, b"x0xd")?;
+        Ok((x0x_path, x0xd_path))
+    }
+
+    #[tokio::test]
+    async fn uninstall_stops_and_unautostarts_default_and_named_instances_and_removes_hooks(
+    ) -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let data_dir = tmp.path().join("data");
+        write_port_file(&data_dir, None)?;
+        write_port_file(&data_dir, Some("bob"))?;
+        write_port_file(&data_dir, Some("alice"))?;
+        let (x0x_path, x0xd_path) = create_dummy_binaries(&tmp.path().join("bin"))?;
+
+        // First poll sees draining PID 4242; second poll sees none.
+        let host = FakeUninstallHost::new(Some(data_dir), vec![vec![4242], vec![]]);
+        execute_uninstall(
+            &host,
+            &x0x_path,
+            Some(&x0xd_path),
+            3,
+            std::time::Duration::from_millis(1),
+        )
+        .await?;
+
+        assert_eq!(
+            host.recorded_calls(),
+            vec![
+                "remove_autostart:(default)",
+                "remove_autostart:alice",
+                "remove_autostart:bob",
+                "stop:(default)",
+                "stop:alice",
+                "stop:bob",
+                "remove_harness_hooks",
+                "check_pids:[4242]",
+                "check_pids:[]",
+                "remove_binary:x0xd",
+                "remove_binary:x0x",
+            ]
+        );
+        assert_eq!(
+            host.sleep_count.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(!x0x_path.exists());
+        assert!(!x0xd_path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uninstall_with_only_named_instance_still_cleans_default_autostart(
+    ) -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let data_dir = tmp.path().join("data");
+        write_port_file(&data_dir, Some("alice"))?;
+        let (x0x_path, x0xd_path) = create_dummy_binaries(&tmp.path().join("bin"))?;
+
+        let host = FakeUninstallHost::new(Some(data_dir), vec![vec![]]);
+        execute_uninstall(
+            &host,
+            &x0x_path,
+            Some(&x0xd_path),
+            2,
+            std::time::Duration::from_millis(1),
+        )
+        .await?;
+
+        assert_eq!(
+            host.recorded_calls(),
+            vec![
+                "remove_autostart:(default)",
+                "remove_autostart:alice",
+                "stop:alice",
+                "remove_harness_hooks",
+                "check_pids:[]",
+                "remove_binary:x0xd",
+                "remove_binary:x0x",
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uninstall_refuses_binary_removal_when_stubborn_x0xd_remains() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let data_dir = tmp.path().join("data");
+        write_port_file(&data_dir, Some("alice"))?;
+        let (x0x_path, x0xd_path) = create_dummy_binaries(&tmp.path().join("bin"))?;
+
+        let host = FakeUninstallHost::new(
+            Some(data_dir),
+            vec![vec![8888, 9999], vec![8888, 9999], vec![8888, 9999]],
+        );
+        let err = execute_uninstall(
+            &host,
+            &x0x_path,
+            Some(&x0xd_path),
+            2,
+            std::time::Duration::from_millis(1),
+        )
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected error when x0xd remains running"))?;
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains("8888") && msg.contains("9999"), "{msg}");
+        assert!(x0x_path.exists(), "x0x binary must not be removed");
+        assert!(x0xd_path.exists(), "x0xd binary must not be removed");
+        assert!(
+            !host
+                .recorded_calls()
+                .iter()
+                .any(|call| call.starts_with("remove_binary:")),
+            "remove_binary must not run when x0xd is still alive"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uninstall_continues_when_stale_instance_stop_errors() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let data_dir = tmp.path().join("data");
+        write_port_file(&data_dir, None)?;
+        write_port_file(&data_dir, Some("alice"))?;
+        let (x0x_path, x0xd_path) = create_dummy_binaries(&tmp.path().join("bin"))?;
+
+        let mut host = FakeUninstallHost::new(Some(data_dir), vec![vec![]]);
+        host.fail_stop_for.insert(None);
+        execute_uninstall(
+            &host,
+            &x0x_path,
+            Some(&x0xd_path),
+            2,
+            std::time::Duration::from_millis(1),
+        )
+        .await?;
+
+        assert_eq!(
+            host.recorded_calls(),
+            vec![
+                "remove_autostart:(default)",
+                "remove_autostart:alice",
+                "stop:(default)",
+                "stop:alice",
+                "remove_harness_hooks",
+                "check_pids:[]",
+                "remove_binary:x0xd",
+                "remove_binary:x0x",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_send_parses_to_rider_with_required_daemon_and_message() {
+        let sub = "aa".repeat(32);
+        let daemon = "bb".repeat(32);
+        let ok = Cli::try_parse_from([
+            "x0x",
+            "direct",
+            "send",
+            "--to-rider",
+            &sub,
+            &daemon,
+            "hello rider",
+        ]);
+        assert!(
+            ok.is_ok(),
+            "expected --to-rider <sub_agent_id> <daemon_agent_id> <msg> to parse: {:?}",
+            ok.err()
+        );
+        match ok.unwrap().command {
+            Commands::Direct {
+                sub:
+                    DirectSub::Send {
+                        agent_id,
+                        message,
+                        to_rider,
+                        ..
+                    },
+            } => {
+                assert_eq!(to_rider.as_deref(), Some(sub.as_str()));
+                assert_eq!(agent_id, daemon);
+                assert_eq!(message, "hello rider");
+            }
+            _ => panic!("expected DirectSub::Send"),
+        }
+
+        let missing_daemon =
+            Cli::try_parse_from(["x0x", "direct", "send", "--to-rider", &sub, "hello rider"]);
+        assert!(
+            missing_daemon.is_err(),
+            "daemon_agent_id must remain required when --to-rider is set"
+        );
     }
 }

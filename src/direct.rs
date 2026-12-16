@@ -852,7 +852,7 @@ pub(crate) struct DmBusPayloadKindsSnapshot {
 #[must_use]
 pub(crate) fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
     if payload.starts_with(crate::leaf_protocol::LEAF_FILTER_PREFIX) {
-        return match crate::leaf_protocol::LeafFilterMessage::decode(payload) {
+        return match crate::leaf_protocol::LeafFilterMessage::decode_quiet(payload) {
             Ok(crate::leaf_protocol::LeafFilterMessage::Push { .. }) => {
                 DmBusPayloadKind::LeafFilterPush
             }
@@ -946,10 +946,24 @@ pub(crate) fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
     }
 }
 
+/// Whether an outbound DM payload represents user-facing communication rather
+/// than internal protocol plumbing (Leaf push/filter, KV deltas, group control,
+/// file chunks, share grants, etc.).
+///
+/// Uses [`crate::dm_inbox::recognized_production_typed_prefix`] first so all
+/// registered typed-DM families are excluded without invoking decoders that
+/// record `wire_compat::note_unknown` on malformed prefixes.
+#[must_use]
+pub(crate) fn is_user_dm_payload(payload: &[u8]) -> bool {
+    !crate::dm_inbox::recognized_production_typed_prefix(payload)
+        && !crate::history::classify::classify_dm_content(payload).is_protocol
+}
+
 #[derive(Debug, Clone, Default)]
 struct DirectPeerDiagnosticsState {
     avg_rtt_ms: Option<u32>,
     last_send_at_ms: Option<u64>,
+    last_user_dm_ms: Option<u64>,
     last_recv_at_ms: Option<u64>,
     send_succeeded: u64,
     send_failed: u64,
@@ -1005,11 +1019,17 @@ pub struct DmDiagnosticsStats {
     pub outgoing_path_loopback: u64,
     pub outgoing_path_raw_quic: u64,
     pub outgoing_path_gossip_inbox: u64,
-    /// X0X-0070b: outgoing DMs delivered via the application-level peer relay.
+    /// Outgoing DMs sent over a transport-relayed connection (MASQUE relay,
+    /// `ant_quic::TraversalMethod::Relay`) or via the X0X-0070b
+    /// application-level peer relay (`DmPath::Relayed`).
     pub outgoing_path_relayed: u64,
     pub incoming_envelopes_total: u64,
     pub incoming_decode_failed: u64,
     pub incoming_signature_failed: u64,
+    /// Incoming DMs actually refused and dropped by inbound trust or
+    /// origin-binding gates (`RejectBlocked`, `RejectMachineMismatch`,
+    /// invalid origin attestation / binding mismatch, or `#2470`
+    /// `reject_unverified_sender`); excludes delivered DMs and queued requests.
     pub incoming_trust_rejected: u64,
     /// DMs silently dropped pre-decrypt by the stranger rate limiter.
     #[serde(default)]
@@ -1609,7 +1629,7 @@ impl DirectMessaging {
         guard
             .iter()
             .filter_map(|(&agent_id, peer)| {
-                peer.last_send_at_ms
+                peer.last_user_dm_ms
                     .filter(|&ts| ts >= min_ts_ms)
                     .map(|ts| (agent_id, ts))
             })
@@ -1617,13 +1637,21 @@ impl DirectMessaging {
     }
 
     /// Record that a logical outgoing DM was accepted for sending.
-    pub(crate) fn record_outgoing_started(&self, agent_id: AgentId, avg_rtt_ms: Option<u32>) {
+    pub(crate) fn record_outgoing_started(
+        &self,
+        agent_id: AgentId,
+        avg_rtt_ms: Option<u32>,
+        is_user_dm: bool,
+    ) {
         self.diagnostics
             .outgoing_send_total
             .fetch_add(1, Ordering::Relaxed);
         let now_ms = now_unix_ms_lossy();
         self.with_peer_diagnostics(agent_id, |peer| {
             peer.last_send_at_ms = Some(now_ms);
+            if is_user_dm {
+                peer.last_user_dm_ms = Some(now_ms);
+            }
             if let Some(rtt) = avg_rtt_ms.filter(|rtt| *rtt > 0) {
                 peer.avg_rtt_ms = Some(rtt);
             }
@@ -1632,32 +1660,55 @@ impl DirectMessaging {
 
     /// Record a successful logical outgoing DM.
     pub(crate) fn record_outgoing_succeeded(&self, agent_id: AgentId, path: DmPath) {
+        self.record_outgoing_succeeded_with_transport(agent_id, path, false);
+    }
+
+    /// Record a successful logical outgoing DM, classifying raw-QUIC sends
+    /// over a transport-relayed connection (`TraversalMethod::Relay`, e.g.
+    /// MASQUE) under `outgoing_path_relayed` and `preferred_path = "relayed"`.
+    pub(crate) fn record_outgoing_succeeded_with_transport(
+        &self,
+        agent_id: AgentId,
+        path: DmPath,
+        transport_relayed: bool,
+    ) {
         self.diagnostics
             .outgoing_send_succeeded
             .fetch_add(1, Ordering::Relaxed);
-        match path {
+        let relayed_raw =
+            transport_relayed && matches!(path, DmPath::RawQuic | DmPath::RawQuicAcked);
+        let path_label = match path {
             DmPath::Loopback => {
                 self.diagnostics
                     .outgoing_path_loopback
                     .fetch_add(1, Ordering::Relaxed);
+                dm_path_label(path)
+            }
+            DmPath::RawQuic | DmPath::RawQuicAcked if relayed_raw => {
+                self.diagnostics
+                    .outgoing_path_relayed
+                    .fetch_add(1, Ordering::Relaxed);
+                "relayed"
             }
             DmPath::RawQuic | DmPath::RawQuicAcked => {
                 self.diagnostics
                     .outgoing_path_raw_quic
                     .fetch_add(1, Ordering::Relaxed);
+                dm_path_label(path)
             }
             DmPath::GossipInbox => {
                 self.diagnostics
                     .outgoing_path_gossip_inbox
                     .fetch_add(1, Ordering::Relaxed);
+                dm_path_label(path)
             }
             DmPath::Relayed { .. } => {
                 self.diagnostics
                     .outgoing_path_relayed
                     .fetch_add(1, Ordering::Relaxed);
+                dm_path_label(path)
             }
-        }
-        let path_label = dm_path_label(path);
+        };
         self.with_peer_diagnostics(agent_id, |peer| {
             peer.send_succeeded = peer.send_succeeded.saturating_add(1);
             peer.preferred_path = Some(path_label);
@@ -2224,9 +2275,6 @@ impl DirectMessaging {
         trust_decision: Option<TrustDecision>,
         observed_origin: Option<ObservedOrigin>,
     ) -> u64 {
-        self.diagnostics
-            .incoming_envelopes_total
-            .fetch_add(1, Ordering::Relaxed);
         // N12: a sender the trust policy REJECTS (an explicitly blocked
         // contact, or a machine that fails the contact's pin) is delivered
         // to NO consumer. Every raw-prefix consumer reads this bus - SSE
@@ -2246,6 +2294,9 @@ impl DirectMessaging {
             );
             return 0;
         }
+        self.diagnostics
+            .incoming_envelopes_total
+            .fetch_add(1, Ordering::Relaxed);
         let now_ms = now_unix_ms_lossy();
         self.with_peer_diagnostics(sender_agent_id, |peer| {
             peer.last_recv_at_ms = Some(now_ms);
@@ -2572,7 +2623,7 @@ mod tests {
         let dm = DirectMessaging::new();
         let peer = AgentId([0x46; 32]);
         let peer_hex = hex::encode(peer.as_bytes());
-        dm.record_outgoing_started(peer, None);
+        dm.record_outgoing_started(peer, None, true);
         let cold = dm.diagnostics_snapshot();
         let cold_peer = cold.per_peer.get(&peer_hex).expect("peer entry");
         assert!(cold_peer.gossip_ack_ms_recent.is_empty());
@@ -3494,6 +3545,35 @@ mod tests {
     }
 
     #[test]
+    fn classify_dm_bus_payload_kind_leaf_prefix_text_is_quiet() {
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
+        let before_flt = crate::wire_compat::unknown_variant_count("LeafFilterMessage");
+        let before_ltp = crate::wire_compat::unknown_variant_count("LeafLightPushMessage");
+
+        assert_eq!(
+            classify_dm_bus_payload_kind(b"X0XFLT is how my message starts"),
+            DmBusPayloadKind::LeafFilterControl
+        );
+        assert_eq!(
+            classify_dm_bus_payload_kind(b"X0XFLT\x01\x63"),
+            DmBusPayloadKind::LeafFilterControl
+        );
+        assert_eq!(
+            classify_dm_bus_payload_kind(b"X0XLTP hello"),
+            DmBusPayloadKind::LeafLightPush
+        );
+
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafFilterMessage"),
+            before_flt
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafLightPushMessage"),
+            before_ltp
+        );
+    }
+
+    #[test]
     fn dm_bus_payload_kinds_counters_record_msgs_and_bytes() {
         let dm = DirectMessaging::new();
         dm.record_dm_bus_wire_observed(DmBusWireKind::Payload, 41_000);
@@ -3546,5 +3626,155 @@ mod tests {
                 bytes: 17_500
             }
         );
+    }
+
+    #[test]
+    fn protocol_outbound_sends_do_not_mark_recent_user_dm_peer() {
+        let leaf_push = crate::leaf_protocol::LeafFilterMessage::Push {
+            topic_id: [0xAB; 32],
+            payload: b"gossip-frame".to_vec(),
+        }
+        .encode()
+        .expect("encode leaf push");
+        assert!(!is_user_dm_payload(&leaf_push));
+        assert!(!is_user_dm_payload(b"X0XLTP\x01payload"));
+        assert!(!is_user_dm_payload(b"X0X-KV-DELTA-V1\nbody"));
+        assert!(!is_user_dm_payload(b"X0X-GROUP-PUBLIC-V1\nbody"));
+        let mut share_grant_v1 = crate::share_grant::SHARE_GRANT_DM_PREFIX.to_vec();
+        share_grant_v1.extend_from_slice(b"body");
+        assert!(!is_user_dm_payload(&share_grant_v1));
+        assert!(!is_user_dm_payload(
+            br#"{"type":"offer","group_id":"g","welcome_id":"w"}"#
+        ));
+        assert!(!is_user_dm_payload(
+            br#"{"message_type":"treekem_catchup_request","group_id":"g"}"#
+        ));
+        assert!(!is_user_dm_payload(
+            br#"{"type":"file-chunk","transfer_id":"t","sequence":0,"data":"AA=="}"#
+        ));
+
+        let unknown_before = crate::wire_compat::unknown_variant_count("LeafFilterMessage");
+        assert!(!is_user_dm_payload(b"X0XFLT bad version"));
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafFilterMessage"),
+            unknown_before,
+            "is_user_dm_payload must not increment unknown_variant_count"
+        );
+
+        assert!(is_user_dm_payload(b"hello peer"));
+        assert!(is_user_dm_payload(br#"{"text":"hi"}"#));
+        assert!(is_user_dm_payload(
+            br#"{"type":"file-offer","transfer_id":"t"}"#
+        ));
+        assert!(is_user_dm_payload(&[0x01, 0x02, 0xff]));
+
+        let dm = DirectMessaging::new();
+        let protocol_peer = AgentId([0x71; 32]);
+        let user_peer = AgentId([0x72; 32]);
+
+        dm.record_outgoing_started(protocol_peer, None, is_user_dm_payload(&leaf_push));
+        dm.record_outgoing_started(
+            protocol_peer,
+            None,
+            is_user_dm_payload(b"X0X-KV-DELTA-V1\nbody"),
+        );
+        dm.record_outgoing_started(user_peer, None, is_user_dm_payload(b"hello peer"));
+
+        let snap = dm.diagnostics_snapshot();
+        assert!(
+            snap.per_peer
+                .get(&hex::encode(protocol_peer.as_bytes()))
+                .and_then(|p| p.last_send_ms_ago)
+                .is_some(),
+            "diagnostics should still record last_send_at_ms for protocol sends"
+        );
+
+        let recent = dm.recent_outbound_dm_agents(0);
+        assert!(
+            !recent.contains_key(&protocol_peer),
+            "protocol-only outbound sends must not make peer eligible as recent DM"
+        );
+        assert!(
+            recent.contains_key(&user_peer),
+            "user outbound DM must make peer eligible as recent DM"
+        );
+    }
+
+    #[test]
+    fn outgoing_path_relayed_counts_transport_relayed_raw_quic_and_keeps_direct_separate() {
+        let dm = DirectMessaging::new();
+        let peer_a = AgentId([0x11; 32]);
+        let peer_b = AgentId([0x22; 32]);
+        let relay = AgentId([0x99; 32]);
+
+        dm.record_outgoing_succeeded_with_transport(peer_a, DmPath::RawQuic, false);
+        dm.record_outgoing_succeeded_with_transport(peer_a, DmPath::RawQuicAcked, false);
+        dm.record_outgoing_succeeded_with_transport(peer_b, DmPath::RawQuic, true);
+        dm.record_outgoing_succeeded_with_transport(peer_b, DmPath::RawQuicAcked, true);
+        dm.record_outgoing_succeeded_with_transport(peer_a, DmPath::Loopback, true);
+        dm.record_outgoing_succeeded_with_transport(peer_a, DmPath::GossipInbox, true);
+        dm.record_outgoing_succeeded(peer_b, DmPath::Relayed { via: relay });
+
+        let snap = dm.diagnostics_snapshot();
+        assert_eq!(snap.stats.outgoing_send_succeeded, 7);
+        assert_eq!(snap.stats.outgoing_path_raw_quic, 2);
+        assert_eq!(snap.stats.outgoing_path_relayed, 3);
+        assert_eq!(snap.stats.outgoing_path_loopback, 1);
+        assert_eq!(snap.stats.outgoing_path_gossip_inbox, 1);
+
+        let peer_a_hex = hex::encode(peer_a.as_bytes());
+        let peer_b_hex = hex::encode(peer_b.as_bytes());
+        assert_eq!(snap.per_peer[&peer_a_hex].preferred_path, "gossip_inbox");
+        assert_eq!(snap.per_peer[&peer_b_hex].preferred_path, "relayed");
+
+        let peer_c = AgentId([0x33; 32]);
+        dm.record_outgoing_succeeded_with_transport(peer_c, DmPath::RawQuicAcked, true);
+        let snap2 = dm.diagnostics_snapshot();
+        assert_eq!(
+            snap2.per_peer[&hex::encode(peer_c.as_bytes())].preferred_path,
+            "relayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn incoming_trust_rejected_counts_only_rejected_not_delivered_dms() {
+        let dm = DirectMessaging::new();
+        let mut rx = dm.subscribe();
+        let sender = AgentId([0x44; 32]);
+        let machine = MachineId([0x55; 32]);
+
+        for decision in [
+            Some(TrustDecision::Accept),
+            Some(TrustDecision::Unknown),
+            Some(TrustDecision::AcceptWithFlag),
+            None,
+        ] {
+            let delivered = dm
+                .handle_incoming(machine, sender, b"ok".to_vec(), true, decision, None)
+                .await;
+            assert_eq!(delivered, 1);
+            assert!(rx.try_recv().is_some());
+        }
+
+        let mid = dm.diagnostics_snapshot().stats;
+        assert_eq!(mid.incoming_envelopes_total, 4);
+        assert_eq!(mid.incoming_delivered_to_subscribe, 4);
+        assert_eq!(mid.incoming_trust_rejected, 0);
+
+        for decision in [
+            Some(TrustDecision::RejectBlocked),
+            Some(TrustDecision::RejectMachineMismatch),
+        ] {
+            let delivered = dm
+                .handle_incoming(machine, sender, b"blocked".to_vec(), true, decision, None)
+                .await;
+            assert_eq!(delivered, 0);
+            assert!(rx.try_recv().is_none());
+        }
+
+        let after = dm.diagnostics_snapshot().stats;
+        assert_eq!(after.incoming_envelopes_total, 4);
+        assert_eq!(after.incoming_delivered_to_subscribe, 4);
+        assert_eq!(after.incoming_trust_rejected, 2);
     }
 }
