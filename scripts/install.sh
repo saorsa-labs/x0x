@@ -257,6 +257,67 @@ verify_macos_codesign() {
     fi
 }
 
+TEST_BASE_URL="${X0X_INSTALL_TEST_BASE_URL:-}"
+TEST_ALLOW_PRERELEASE=false
+if [ -n "$TEST_BASE_URL" ]; then
+    NL='
+'
+    case "$TEST_BASE_URL" in
+        *"$NL"*)
+            echo "Error: X0X_INSTALL_TEST_BASE_URL must be a single-line loopback URL" >&2
+            exit 1
+            ;;
+    esac
+    # Restrict the test override to loopback HTTP(S) so a fresh Linux host
+    # without gpg cannot be pointed at a remote self-attesting origin.
+    if ! printf '%s\n' "$TEST_BASE_URL" \
+        | grep -Eq '^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'; then
+        echo "Error: X0X_INSTALL_TEST_BASE_URL must use http:// or https:// on a loopback host (127.0.0.1, localhost, or [::1]); got '$TEST_BASE_URL'" >&2
+        exit 1
+    fi
+    case "$TEST_BASE_URL" in
+        */../*|*/..)
+            echo "Error: X0X_INSTALL_TEST_BASE_URL must not contain '..' path segments" >&2
+            exit 1
+            ;;
+    esac
+    while :; do
+        case "$TEST_BASE_URL" in
+            */) TEST_BASE_URL="${TEST_BASE_URL%/}" ;;
+            *) break ;;
+        esac
+    done
+    case "${X0X_INSTALL_TEST_ALLOW_PRERELEASE:-}" in
+        ""|0)
+            TEST_ALLOW_PRERELEASE=false
+            ;;
+        1)
+            TEST_ALLOW_PRERELEASE=true
+            ;;
+        *)
+            echo "Error: X0X_INSTALL_TEST_ALLOW_PRERELEASE must be 1, 0, or unset" >&2
+            exit 1
+            ;;
+    esac
+    echo "" >&2
+    echo "################################################################" >&2
+    echo "# WARNING: TEST-ONLY OVERRIDE ACTIVE (X0X_INSTALL_TEST_BASE_URL)#" >&2
+    echo "# Fetching release assets from local URL:                      #" >&2
+    echo "#   $TEST_BASE_URL" >&2
+    echo "# Do NOT use this override for production installs.            #" >&2
+    if [ "$TEST_ALLOW_PRERELEASE" = true ]; then
+        echo "# WARNING: X0X_INSTALL_TEST_ALLOW_PRERELEASE=1 is also active. #" >&2
+        echo "# Prerelease tags and non-stable channels are allowed for this #" >&2
+        echo "# local test run. SHA-256 and signature checks remain enforced.#" >&2
+    else
+        echo "# SHA-256, manifest, and signature checks remain enforced.     #" >&2
+    fi
+    echo "################################################################" >&2
+    echo "" >&2
+elif [ -n "${X0X_INSTALL_TEST_ALLOW_PRERELEASE:-}" ]; then
+    echo "Warning: ignoring X0X_INSTALL_TEST_ALLOW_PRERELEASE because X0X_INSTALL_TEST_BASE_URL is not set." >&2
+fi
+
 # Resolve the release tag first (stamped into release-attached copies, or
 # resolved through the same API the updater uses for unstamped checkouts), and
 # download every file from that tag. This keeps the tag and the assets from
@@ -266,11 +327,17 @@ verify_macos_codesign() {
 # unauthenticated API, so this is not downgrade protection: the updater's
 # newer-version and manifest-age checks (src/upgrade/monitor.rs) are what
 # refuse an older release, and this installer does not replicate them.
+STABLE_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+PRERELEASE_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 TAG=""
 case "$PINNED_TAG" in
     @*@|"")
         echo "Resolving the latest release..."
-        fetch "https://api.github.com/repos/$REPO/releases/latest" "$TMP/latest.json"
+        if [ -n "$TEST_BASE_URL" ]; then
+            fetch "$TEST_BASE_URL/latest.json" "$TMP/latest.json"
+        else
+            fetch "https://api.github.com/repos/$REPO/releases/latest" "$TMP/latest.json"
+        fi
         TAG=$(tr -d '\n\r' < "$TMP/latest.json" | awk '{
             if (match($0, /"tag_name": *"[^"]*"/)) {
                 tag = substr($0, RSTART, RLENGTH)
@@ -282,7 +349,14 @@ case "$PINNED_TAG" in
         }')
         ;;
     *)
-        if printf '%s' "$PINNED_TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+        if [ "$TEST_ALLOW_PRERELEASE" = true ]; then
+            if printf '%s' "$PINNED_TAG" | grep -Eq "$PRERELEASE_TAG_RE"; then
+                TAG="$PINNED_TAG"
+                echo "Using release-pinned tag $TAG..."
+            else
+                verify_failed "invalid pinned release tag '$PINNED_TAG'"
+            fi
+        elif printf '%s' "$PINNED_TAG" | grep -Eq "$STABLE_TAG_RE"; then
             TAG="$PINNED_TAG"
             echo "Using release-pinned tag $TAG..."
         else
@@ -294,7 +368,16 @@ case "$TAG" in
     v?*) ;;
     *) verify_failed "could not resolve the latest release tag" ;;
 esac
-URL="https://github.com/$REPO/releases/download/$TAG"
+if [ "$TEST_ALLOW_PRERELEASE" = true ]; then
+    if ! printf '%s' "$TAG" | grep -Eq "$PRERELEASE_TAG_RE"; then
+        verify_failed "invalid release tag '$TAG'"
+    fi
+fi
+if [ -n "$TEST_BASE_URL" ]; then
+    URL="$TEST_BASE_URL"
+else
+    URL="https://github.com/$REPO/releases/download/$TAG"
+fi
 
 echo "Downloading $TAG..."
 fetch "$URL/$ARCHIVE" "$TMP/$ARCHIVE"
@@ -436,11 +519,18 @@ fi
 if [ -z "$MANIFEST_VERSION" ] || [ -z "$MANIFEST_CHANNEL" ]; then
     verify_failed "manifest is missing its version or channel field"
 fi
-case "$MANIFEST_VERSION" in
-    *-*) verify_failed "manifest version $MANIFEST_VERSION is a prerelease; the updater refuses non-stable manifests" ;;
-esac
-if [ "$MANIFEST_CHANNEL" != "stable" ]; then
-    verify_failed "manifest channel '$MANIFEST_CHANNEL' is not stable; the updater refuses non-stable manifests"
+if [ "$TEST_ALLOW_PRERELEASE" = true ]; then
+    case "$MANIFEST_CHANNEL" in
+        stable|prerelease|rc|beta|alpha) ;;
+        *) verify_failed "manifest channel '$MANIFEST_CHANNEL' is not an allowed test channel" ;;
+    esac
+else
+    case "$MANIFEST_VERSION" in
+        *-*) verify_failed "manifest version $MANIFEST_VERSION is a prerelease; the updater refuses non-stable manifests" ;;
+    esac
+    if [ "$MANIFEST_CHANNEL" != "stable" ]; then
+        verify_failed "manifest channel '$MANIFEST_CHANNEL' is not stable; the updater refuses non-stable manifests"
+    fi
 fi
 if [ "$MANIFEST_VERSION" != "${TAG#v}" ]; then
     verify_failed "manifest version $MANIFEST_VERSION ($MANIFEST_CHANNEL) does not match the resolved release tag $TAG"
