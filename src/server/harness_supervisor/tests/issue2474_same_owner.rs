@@ -62,7 +62,8 @@ impl Rig {
         entry
     }
 
-    /// An executor whose owner trust accepts `own_remote` only.
+    /// An executor whose owner trust accepts `own_remote` only, and treats
+    /// `foreign` as a trusted foreign contact when foreign wake is enabled.
     fn executor(&self) -> Arc<RecordedExecutor> {
         let executor = RecordedExecutor::default();
         executor
@@ -70,6 +71,11 @@ impl Rig {
             .lock()
             .unwrap()
             .insert(self.own_remote.clone());
+        executor
+            .trusted_foreign_senders
+            .lock()
+            .unwrap()
+            .insert(self.foreign.clone());
         Arc::new(executor)
     }
 
@@ -312,6 +318,7 @@ async fn restart_recovery_keeps_the_same_owner_verdict_and_the_senders_daemon() 
             sender_id: rig.own_rider.clone(),
             same_owner: true,
             sender_daemon_id: Some(rig.own_remote.clone()),
+            sender_user_id: None,
             attempts: 1,
             started_unix: unix_now_secs().saturating_sub(10),
         },
@@ -350,6 +357,7 @@ fn in_flight_sender_uses_the_recorded_daemon_and_old_records_mean_this_daemon() 
             sender_id: sender_id.to_string(),
             same_owner,
             sender_daemon_id: sender_daemon_id.map(str::to_string),
+            sender_user_id: None,
             attempts: 1,
             started_unix: 1,
         };

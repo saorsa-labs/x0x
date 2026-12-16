@@ -800,8 +800,10 @@ contains the same sentence as the startup error log. See
 ### Agent identity response
 
 `GET /agent` returns `agent_id`, `machine_id`, `user_id` (or `null`),
-`agent_public_key`, `kem_public_key_b64` and, when they are set, the profile
-names `human_name`, `display_name` and `machine_name`.
+`agent_public_key`, `kem_public_key_b64`, `user_identity_consented` (boolean
+indicating whether this daemon has consented to publicly announce its user
+identity), and, when they are set, the profile names `human_name`,
+`display_name` and `machine_name`.
 
 - `agent_public_key` — the agent's ML-DSA-65 public key in hex (1952 bytes,
   3904 hex characters). `agent_id` is the SHA-256 of the domain separator
@@ -1384,14 +1386,21 @@ All `/rider/*` routes require a rider bearer token in the `Authorization` header
 
 All three routes are durable-owner only (`403` for session and rider tokens).
 
-Each harness entry on `POST /owner/harnesses` (and in `GET /owner/harnesses`) accepts two cross-user wake controls, both off by default:
+Each harness entry on `POST /owner/harnesses` (and in `GET /owner/harnesses`) accepts cross-user wake controls and per-sender wake budgets:
 
-- `allow_foreign_wake` (boolean, default `false`) — master switch that allows mentions from another user's agent to trigger headless auto-wake (`x0x harness enrol <LABEL> --allow-foreign-wake`).
-- `foreign_wake_profile` (`"off"` or `"text_only"`, default `"off"`) — per-harness foreign wake profile (`x0x harness enrol <LABEL> --foreign-wake-profile <off|text-only>`, or updated after enrolment via `x0x harness foreign-wake <LABEL> <text-only|off>`).
+- `allow_foreign_wake` (boolean, defaults to `true` for `bin == "claude"` and `false` for all other harnesses on `POST /owner/harnesses` / `x0x harness enrol` / `x0x setup`; pass `--no-foreign-wake` or `"allow_foreign_wake": false` to opt out for `claude`) — master switch that allows mentions from another user's agent to trigger headless auto-wake. Existing `harnesses.json` entries that explicitly set `allow_foreign_wake: false` remain off on upgrade; however, explicitly re-running `x0x harness enrol claude` with no flags re-applies the `claude` default (`allow_foreign_wake: true`, `foreign_wake_profile: "text_only"`) unless `--no-foreign-wake` is passed (`x0x harness renew` preserves existing settings).
+- `foreign_wake_profile` (`"off"` or `"text_only"`, defaults to `"text_only"` for `bin == "claude"` and `"off"` for all other harnesses; updated via `x0x harness foreign-wake <LABEL> <text-only|off>`) — per-harness foreign wake profile.
+- `max_wakes_per_hour` (integer, default `6`, `x0x harness enrol <LABEL> --max-wakes-per-hour <N>`) — per-harness hourly cap across all wakes; overriding above default is intended for soak/test sampling only.
+- `max_wakes_per_day` (integer, default `40`, `x0x harness enrol <LABEL> --max-wakes-per-day <N>`) — per-harness daily cap across all wakes; overriding above default is intended for soak/test sampling only.
+- `max_foreign_wakes_per_sender_hour` (integer, default `2`, API-only) — per-harness, per-sender hourly cap applied to each foreign sender daemon agent and each verified foreign sender user (when known) alongside `max_wakes_per_hour` (`6`), and pre-checked at enqueue time so exhausted foreign senders cannot fill the wake queue.
+- `max_foreign_wakes_per_sender_day` (integer, default `10`, API-only) — per-harness, per-sender daily cap applied alongside `max_wakes_per_day` (`40`).
+- `foreign_sender_overrides` (optional array of `{ "sender_agent_id": "<64-hex>", "max_wakes_per_hour": <N>, "max_wakes_per_day": <N> }`, CLI `--sender-wake-budget <AGENT_ID>:<PER_HOUR>/<PER_DAY>`, repeatable; omitted when empty) — soak/test override that raises the per-sender foreign wake budget only for the named sender on that harness. `sender_agent_id` matches either a sender daemon `AgentId` or a rider `sub_agent_id`: an override naming a daemon agent ID applies to every rider on that daemon (name the rider's `sub_agent_id` to scope an override to one rider). When the sender's owner is verified, the raised limit also applies to that sender's user budget for wakes from the overridden sender, so the overridden sender can consume that user's per-harness budget while the user's other agents remain rate-limited at the default (`2/h`, `10/day`). Shipped defaults (`2/h`, `10/day` per sender; `6/h`, `40/day` per harness) are unchanged for all other senders and harnesses, the override never bypasses the grant/revocation gate, and wakes remain bounded by `max_wakes_per_hour` and `max_wakes_per_day`. Effective limits take `max(default, override)`: an override at or below the default (`2/h`, `10/day`) has no effect and `x0x harness enrol` prints a warning to stderr. All wake budget caps on `POST /owner/harnesses` (`max_wakes_per_hour`/`day`, `max_foreign_wakes_per_sender_hour`/`day`, and `foreign_sender_overrides`) must be `1..=10000` with `day >= hour`.
 
-Cross-user headless auto-wake runs only when `auto_wake`, `allow_foreign_wake`, and `foreign_wake_profile == "text_only"` are all set. Setting `text-only` while `allow_foreign_wake` is `false` prints a CLI warning because foreign wakes remain disabled.
+Cross-user headless auto-wake runs only when `auto_wake`, `allow_foreign_wake`, and `foreign_wake_profile == "text_only"` are all set, AND the sender is authorized at both enqueue time and wake time: the sender must be a `Trusted` contact or hold an active issued `ShareGrant` with `ShareCap::Dm` (grant DM access) whose `agents` set explicitly includes this harness's `sub_agent_id` (grants naming only the daemon `AgentId` never fan out to enrolled harnesses). Wake-time checks verify that the contact is not revoked/`Blocked` or machine-pin-mismatched, neither the target harness nor the sender agent/sub-agent nor machine/binding nor grant is revoked, and the daemon is not under `revocation_resync_required` (failing closed). Setting `text-only` while `allow_foreign_wake` is `false` prints a CLI warning because foreign wakes remain disabled.
 
-Only CLIs with verified tools-off flags can run foreign text-only wakes (`claude`); other CLIs fail closed without spawning and record `foreign_wake_unsupported` in `last_wake_error`. For `claude`, the supervisor runs the child in an empty `0700` temporary working directory with a scrubbed environment and passes `--safe-mode --setting-sources "" --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode plan` before `-p`. Untrusted message bodies are fenced in `<untrusted_message>...</untrusted_message>` with `<` and `>` escaped. Every foreign wake attempt or refusal emits one `x0x::harness::audit` tracing event with the harness label, sender id, profile, flags, and outcome, and never logs message bodies or replies.
+Only CLIs with verified tools-off flags can run foreign text-only wakes (`claude`); other CLIs fail closed without spawning and record `foreign_wake_unsupported` in `last_wake_error`. For `claude`, the supervisor runs the child in an empty `0700` temporary working directory with a scrubbed environment and passes `--safe-mode --setting-sources "" --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode plan` before `-p`. Untrusted message bodies are fenced in `<untrusted_message>...</untrusted_message>` with `<` and `>` escaped. Every foreign wake attempt or refusal emits one `x0x::harness::audit` tracing event with the harness label, sender id, profile, flags, and outcome, and never logs message bodies, replies, or tokens.
+
+Refusal (`refused_*`) and rate-limit (`rate_limited*`) events on `x0x::harness::audit` are rate-limited in memory: at most one event per `(harness, sender_agent_id, outcome)` key per `300` s (bounded to `1024` keys with least-recently-used eviction) and at most `60` refusal/rate-limit lines per minute globally. When repeats were suppressed since the previous emit, the next emitted audit line carries `suppressed=<N>` with the count of suppressed repeats. Successful wakes (`outcome=ok`) and non-refusal runtime failure events are never suppressed, and opt-out drops (`allow_foreign_wake` off or `foreign_wake_profile` set to `"off"` at ingress) remain silent. Soak daemons should set `RUST_LOG="warn,x0x::harness::audit=info"` rather than a global `info` level; the `log_level` config key accepts bare log levels only (`trace`, `debug`, `info`, `warn`, `error`, see `src/bin/x0xd.rs`) and cannot filter by target.
 
 ### Owner recovery of a group (ADR 0110 §4b(1))
 
@@ -4675,7 +4684,16 @@ a typed `403`.
 ```
 
 - `grantee_user` or `grantee_agent` (64-hex): set exactly one, else `400`.
-- `agents` (required, non-empty): this owner's agents to share.
+- `agents` (optional when `all_own_agents: true`, otherwise required and
+  non-empty): this owner's agents to share. When combined with
+  `all_own_agents: true`, explicit owner-certified agents (such as local
+  harness `sub_agent_id`s) are unioned with the resolved own daemons.
+- `all_own_agents` (optional boolean, default `false`): automatically include
+  this daemon plus every non-revoked own daemon whose `AgentCertificate` is in
+  the local discovery cache (excluding `CertMode::Rider` entries; cross-owner
+  rider DMs travel through their host daemons). Note: `POST /grants` sets
+  `deny_unknown_fields`, so sending `all_own_agents` to an older daemon returns
+  `400` rather than being ignored.
 - `caps` (required, non-empty): any of `"dm"`, `"exec"`, `"group_invite"`,
   `"call"`, `{"connect":{"ports":[...]}}`,
   `{"data":{"group":"<stable group id>","store":"<name>","access":"ro"|"rw"}}`.
@@ -4711,6 +4729,22 @@ a typed `403`.
 
 An install with no owner identity (user key) answers `409`.
 
+The `POST /grants` response also includes:
+
+- `user_identity_consented`: boolean indicating whether this daemon currently
+  has `include_user_identity` consent enabled.
+- `warning` (present only when `grantee_user` is set and
+  `user_identity_consented` is `false`): reminds the caller to run
+  `x0x announce --include-user --consent` on each of their daemons so peer
+  daemons can verify their certificates.
+- `skipped_agents` (present when `all_own_agents: true`): list of
+  `{"agent_id": "<64-hex>", "reason": "..."}` entries for own roster/local
+  candidates excluded from `grant.agents` (e.g. `"certificate_not_in_cache"`,
+  `"rider_excluded"`, `"revoked"`, or `"local_agent_not_certified"`).
+- `released_count` (optional integer, omitted when `0`): number of queued DM
+  requests in `dm_requests.db` released and delivered for senders newly admitted
+  by an active `dm` grant covering this daemon (durable owner token only).
+
 Each `delivery` entry in the response reports `envelope`: `"v1"` or `"v2"`
 (which payload that recipient was sent, or queued with — a failed v2
 recipient is queued with its signed names, and every outbox retry resends
@@ -4734,10 +4768,23 @@ recipient's current advert lacks the bit, so the recipient must upgrade.
 body as a literal, `@path`, a bare path, or `-` for stdin, plus the optional
 `--no-names` flag.
 
+`x0x grant dm` is the one-step cross-owner DM grant command (grant DM access):
+
+1. Both owners share their 64-hex `user_id` (`x0x agent user-id`).
+2. Each owner runs `x0x announce --include-user --consent` on each of their
+   daemons (or passes `--announce` on `x0x grant dm` for the local daemon).
+3. Each owner runs `x0x grant dm --user <PEER_USER_ID>` (or `--agent <AGENT_ID>`
+   for a user-less peer), which sends `POST /grants` with
+   `"all_own_agents": true`, `"caps": ["dm"]`, and the 90-day default TTL
+   (`7776000` s, overridable via `--ttl-secs`). Pass repeatable
+   `--harness <LABEL>` to resolve local harness labels via `GET /owner/harnesses`
+   and include their `sub_agent_id`s in `agents` so the grantee's `@mentions`
+   can wake those harnesses.
+
 | Method | Endpoint | CLI | Purpose |
 |---|---|---|---|
 | GET | `/grants` | `x0x grant list` | List share grants this install's owner issued, with status |
-| POST | `/grants` | `x0x grant issue <GRANT_JSON>` | Sign a share grant with the owner key, store it, and deliver it by durable DM |
+| POST | `/grants` | `x0x grant issue <GRANT_JSON>` / `x0x grant dm --user <id>` | Sign a share grant with the owner key, store it, and deliver it by durable DM |
 | DELETE | `/grants/:id` | `x0x grant revoke <id>` | Revoke a share grant (owner key; revocation gossiped on `x0x.revocation.v3` and pushed directly to capable recipients) |
 | GET | `/grants/received` | `x0x grant received` | List share grants that name this install as grantee |
 | GET | `/grants/data/:agent/:group/:store` | `x0x grant data keys <agent> <group> <store>` | List the keys of a store on a granted agent, read through a received `ShareCap::Data` grant (#1094). `:group` is the stable group id and `:store` the store name, as in the grant. Returns `keys` (`key`, `content_type`, `size`, `updated_at`) and `truncated`. 403 when the granted agent holds no grant that covers the read; 503 when it does not hold the store open; 424 when the agent does not advertise `data_read_v1`; 504 when no reply comes within 15 s. Durable owner token |

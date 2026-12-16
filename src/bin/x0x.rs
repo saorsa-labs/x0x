@@ -769,41 +769,57 @@ enum AiModelsSub {
     },
 }
 
+/// `x0x harness enrol` arguments (boxed inside `HarnessSub::Enrol` to keep `Commands` stack frame small).
+#[derive(clap::Args)]
+struct HarnessEnrolArgs {
+    /// Short harness label (e.g. claude, antigravity, gemini, grok).
+    label: String,
+    /// Target group id (defaults to the `harnesses` group, creating one if absent).
+    #[arg(long)]
+    group: Option<String>,
+    /// Executable name for headless wakes (defaults to `agy` for antigravity, else `<label>`).
+    #[arg(long)]
+    bin: Option<String>,
+    /// Absolute path to the harness executable (auto-resolved from PATH if omitted).
+    #[arg(long)]
+    bin_path: Option<String>,
+    /// Working directory for headless wakes.
+    #[arg(long)]
+    cwd: Option<String>,
+    /// Rider token TTL in days (default: 30, max: 90).
+    #[arg(long, default_value_t = 30)]
+    ttl_days: u64,
+    /// Disable headless auto-wake for this harness.
+    #[arg(long)]
+    no_auto_wake: bool,
+    /// Allow cross-user messages to trigger headless auto-wake (defaults ON for `claude`, OFF otherwise).
+    #[arg(long)]
+    allow_foreign_wake: bool,
+    /// Explicitly disable cross-user headless auto-wake (overrides the `claude` default).
+    #[arg(long, conflicts_with = "allow_foreign_wake")]
+    no_foreign_wake: bool,
+    /// Per-harness foreign wake profile (`off` or `text-only`; defaults to `text-only` for `claude`, `off` otherwise).
+    #[arg(long, value_name = "PROFILE")]
+    foreign_wake_profile: Option<String>,
+    /// Extra rider scopes to include in the delegation.
+    #[arg(long = "scope")]
+    scopes: Vec<String>,
+    /// Raise per-sender foreign wake budget for one sender on this harness (`<AGENT_ID>:<PER_HOUR>/<PER_DAY>`, repeatable; soak/test use, bounded by per-harness caps and never bypasses grant/revocation gate).
+    #[arg(long = "sender-wake-budget", value_name = "AGENT_ID:PER_HOUR/PER_DAY")]
+    sender_wake_budgets: Vec<String>,
+    /// Override per-harness hourly wake cap (default: 6; soak/test use).
+    #[arg(long, value_name = "N")]
+    max_wakes_per_hour: Option<usize>,
+    /// Override per-harness daily wake cap (default: 40; soak/test use).
+    #[arg(long, value_name = "N")]
+    max_wakes_per_day: Option<usize>,
+}
+
 /// `x0x harness` sub-actions.
 #[derive(Subcommand)]
 enum HarnessSub {
     /// Enrol a local AI harness (generates sub-agent key, mints v2 rider token, registers with x0xd supervisor).
-    Enrol {
-        /// Short harness label (e.g. claude, antigravity, gemini, grok).
-        label: String,
-        /// Target group id (defaults to the `harnesses` group, creating one if absent).
-        #[arg(long)]
-        group: Option<String>,
-        /// Executable name for headless wakes (defaults to `agy` for antigravity, else `<label>`).
-        #[arg(long)]
-        bin: Option<String>,
-        /// Absolute path to the harness executable (auto-resolved from PATH if omitted).
-        #[arg(long)]
-        bin_path: Option<String>,
-        /// Working directory for headless wakes.
-        #[arg(long)]
-        cwd: Option<String>,
-        /// Rider token TTL in days (default: 30, max: 90).
-        #[arg(long, default_value_t = 30)]
-        ttl_days: u64,
-        /// Disable headless auto-wake for this harness.
-        #[arg(long)]
-        no_auto_wake: bool,
-        /// Allow cross-user messages to trigger headless auto-wake (OFF by default).
-        #[arg(long)]
-        allow_foreign_wake: bool,
-        /// Per-harness foreign wake profile (`off` or `text-only`; default: `off`).
-        #[arg(long, value_name = "PROFILE", default_value = "off")]
-        foreign_wake_profile: String,
-        /// Extra rider scopes to include in the delegation.
-        #[arg(long = "scope")]
-        scopes: Vec<String>,
-    },
+    Enrol(Box<HarnessEnrolArgs>),
     /// Set a registered harness's foreign wake profile (`text-only` or `off`).
     ForeignWake {
         label: String,
@@ -1012,6 +1028,43 @@ enum GrantSub {
         grant: String,
         /// ADR 0079: withhold the owner and machine names from this grant
         /// (every recipient then gets the plain v1 payload).
+        #[arg(long)]
+        no_names: bool,
+    },
+    /// Grant another user (or single agent) DM access to all of your
+    /// certified daemons, plus any local harnesses named via `--harness`.
+    Dm {
+        /// Grantee owner user id (64 hex chars from `x0x agent user-id`).
+        #[arg(
+            long,
+            value_name = "USER_ID",
+            group = "grantee",
+            required_unless_present = "agent"
+        )]
+        user: Option<String>,
+        /// Grantee agent id (64 hex chars, for a user-less peer).
+        #[arg(
+            long,
+            value_name = "AGENT_ID",
+            group = "grantee",
+            required_unless_present = "user"
+        )]
+        agent: Option<String>,
+        /// Grant lifetime in seconds (default and maximum: 7776000, 90 days).
+        #[arg(long, value_name = "SECS")]
+        ttl_secs: Option<u64>,
+        /// More agents (64 hex chars) to deliver the grant to; repeatable.
+        #[arg(long = "deliver-to", value_name = "AGENT_ID")]
+        deliver_to: Vec<String>,
+        /// Local harness label to include in the grant so the grantee's @mentions
+        /// can wake it (resolved via `GET /owner/harnesses`); repeatable.
+        #[arg(long = "harness", value_name = "LABEL")]
+        harness: Vec<String>,
+        /// Announce user identity with explicit consent on this daemon before
+        /// issuing the grant (`POST /announce`).
+        #[arg(long)]
+        announce: bool,
+        /// ADR 0079: withhold the owner and machine names from this grant.
         #[arg(long)]
         no_names: bool,
     },
@@ -2972,6 +3025,78 @@ fn reset_sigpipe_to_default() {
     }
 }
 
+fn resolve_enrol_foreign_wake(
+    bin: &str,
+    allow_foreign_wake: bool,
+    no_foreign_wake: bool,
+    foreign_wake_profile: Option<&str>,
+) -> anyhow::Result<(bool, x0x_api::harness::ForeignWakeProfile)> {
+    let (default_allow, default_profile) = x0x_api::harness::default_foreign_wake_for_bin(bin);
+    let effective_allow = if allow_foreign_wake {
+        true
+    } else if no_foreign_wake {
+        false
+    } else {
+        default_allow
+    };
+    let effective_profile = match foreign_wake_profile {
+        Some(raw) => x0x_api::harness::ForeignWakeProfile::parse_cli(raw).ok_or_else(|| {
+            anyhow::anyhow!("invalid --foreign-wake-profile {raw:?}: expected 'off' or 'text-only'")
+        })?,
+        None if no_foreign_wake => x0x_api::harness::ForeignWakeProfile::Off,
+        None => default_profile,
+    };
+    Ok((effective_allow, effective_profile))
+}
+
+fn parse_enrol_wake_budgets(
+    raw_overrides: &[String],
+    max_wakes_per_hour: Option<usize>,
+    max_wakes_per_day: Option<usize>,
+) -> anyhow::Result<commands::harness::EnrolWakeBudgets> {
+    if max_wakes_per_hour == Some(0) {
+        anyhow::bail!("--max-wakes-per-hour must be >= 1");
+    }
+    if max_wakes_per_day == Some(0) {
+        anyhow::bail!("--max-wakes-per-day must be >= 1");
+    }
+    if max_wakes_per_hour.is_some_and(|h| h > x0x_api::harness::MAX_WAKE_BUDGET_CEILING) {
+        anyhow::bail!(
+            "--max-wakes-per-hour must be <= {}",
+            x0x_api::harness::MAX_WAKE_BUDGET_CEILING
+        );
+    }
+    if max_wakes_per_day.is_some_and(|d| d > x0x_api::harness::MAX_WAKE_BUDGET_CEILING) {
+        anyhow::bail!(
+            "--max-wakes-per-day must be <= {}",
+            x0x_api::harness::MAX_WAKE_BUDGET_CEILING
+        );
+    }
+    if let (Some(h), Some(d)) = (max_wakes_per_hour, max_wakes_per_day) {
+        if d < h {
+            anyhow::bail!("--max-wakes-per-day ({d}) must be >= --max-wakes-per-hour ({h})");
+        }
+    }
+    let mut seen_senders = std::collections::HashSet::new();
+    let mut foreign_sender_overrides = Vec::with_capacity(raw_overrides.len());
+    for raw in raw_overrides {
+        let parsed = x0x_api::harness::ForeignSenderWakeOverride::parse_cli(raw)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if !seen_senders.insert(parsed.sender_agent_id.clone()) {
+            anyhow::bail!(
+                "duplicate --sender-wake-budget for sender_agent_id {}",
+                parsed.sender_agent_id
+            );
+        }
+        foreign_sender_overrides.push(parsed);
+    }
+    Ok(commands::harness::EnrolWakeBudgets {
+        max_wakes_per_hour,
+        max_wakes_per_day,
+        foreign_sender_overrides,
+    })
+}
+
 fn main() -> ExitCode {
     if let Some(result) = x0x_release::verification_probe::run_if_requested(x0x::VERSION) {
         return match result {
@@ -4609,6 +4734,27 @@ async fn run(
             GrantSub::Issue { grant, no_names } => {
                 commands::grant::issue(&client, &grant, no_names).await
             }
+            GrantSub::Dm {
+                user,
+                agent,
+                ttl_secs,
+                deliver_to,
+                harness,
+                announce,
+                no_names,
+            } => {
+                commands::grant::dm(
+                    &client,
+                    user.as_deref(),
+                    agent.as_deref(),
+                    ttl_secs,
+                    &deliver_to,
+                    &harness,
+                    announce,
+                    no_names,
+                )
+                .await
+            }
             GrantSub::List => commands::grant::list(&client).await,
             GrantSub::Revoke { id } => commands::grant::revoke(&client, &id).await,
             GrantSub::Received => commands::grant::received(&client).await,
@@ -4691,24 +4837,38 @@ async fn run(
             commands::onboard::run(&client, json, card).await
         }
         Commands::Harness { sub } => match sub {
-            HarnessSub::Enrol {
-                label,
-                group,
-                bin,
-                bin_path,
-                cwd,
-                ttl_days,
-                no_auto_wake,
-                allow_foreign_wake,
-                foreign_wake_profile,
-                scopes,
-            } => {
-                let profile = x0x_api::harness::ForeignWakeProfile::parse_cli(&foreign_wake_profile)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "invalid --foreign-wake-profile {foreign_wake_profile:?}: expected 'off' or 'text-only'"
-                        )
-                    })?;
+            HarnessSub::Enrol(args) => {
+                let HarnessEnrolArgs {
+                    label,
+                    group,
+                    bin,
+                    bin_path,
+                    cwd,
+                    ttl_days,
+                    no_auto_wake,
+                    allow_foreign_wake,
+                    no_foreign_wake,
+                    foreign_wake_profile,
+                    scopes,
+                    sender_wake_budgets,
+                    max_wakes_per_hour,
+                    max_wakes_per_day,
+                } = *args;
+                let effective_bin = bin
+                    .as_deref()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| commands::harness::default_bin_for_label(&label));
+                let (effective_allow_foreign_wake, profile) = resolve_enrol_foreign_wake(
+                    &effective_bin,
+                    allow_foreign_wake,
+                    no_foreign_wake,
+                    foreign_wake_profile.as_deref(),
+                )?;
+                let wake_budgets = parse_enrol_wake_budgets(
+                    &sender_wake_budgets,
+                    max_wakes_per_hour,
+                    max_wakes_per_day,
+                )?;
                 commands::harness::enrol(
                     &client,
                     name,
@@ -4719,9 +4879,10 @@ async fn run(
                     cwd.as_deref(),
                     ttl_days,
                     !no_auto_wake,
-                    allow_foreign_wake,
+                    effective_allow_foreign_wake,
                     profile,
                     &scopes,
+                    &wake_budgets,
                 )
                 .await
             }
@@ -5611,6 +5772,120 @@ mod tests {
         }
     }
 
+    #[test]
+    fn resolve_enrol_foreign_wake_defaults_claude_on_and_non_claude_off() -> anyhow::Result<()> {
+        use x0x_api::harness::ForeignWakeProfile;
+
+        assert_eq!(
+            resolve_enrol_foreign_wake("claude", false, false, None)?,
+            (true, ForeignWakeProfile::TextOnly)
+        );
+        assert_eq!(
+            resolve_enrol_foreign_wake("claude", false, true, None)?,
+            (false, ForeignWakeProfile::Off)
+        );
+        assert_eq!(
+            resolve_enrol_foreign_wake("claude", false, false, Some("off"))?,
+            (true, ForeignWakeProfile::Off)
+        );
+        for bin in ["gemini", "agy", "grok", "codex", "cursor"] {
+            assert_eq!(
+                resolve_enrol_foreign_wake(bin, false, false, None)?,
+                (false, ForeignWakeProfile::Off),
+                "{bin} must default to foreign wake off"
+            );
+        }
+        assert!(resolve_enrol_foreign_wake("claude", false, false, Some("invalid")).is_err());
+
+        assert!(Cli::try_parse_from([
+            "x0x",
+            "harness",
+            "enrol",
+            "claude",
+            "--allow-foreign-wake",
+            "--no-foreign-wake",
+        ])
+        .is_err());
+        assert!(
+            Cli::try_parse_from(["x0x", "harness", "enrol", "claude", "--no-foreign-wake"]).is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn enrol_wake_budgets_cli_flags_and_validation() -> anyhow::Result<()> {
+        let sender1 = "AA".repeat(32);
+        let sender2 = "bb".repeat(32);
+        let cli = Cli::try_parse_from([
+            "x0x",
+            "harness",
+            "enrol",
+            "claude",
+            "--sender-wake-budget",
+            &format!("{sender1}:20/100"),
+            "--sender-wake-budget",
+            &format!("{sender2}:15/60"),
+            "--max-wakes-per-hour",
+            "30",
+            "--max-wakes-per-day",
+            "200",
+        ])?;
+        match cli.command {
+            Commands::Harness {
+                sub: HarnessSub::Enrol(args),
+            } => {
+                let parsed = parse_enrol_wake_budgets(
+                    &args.sender_wake_budgets,
+                    args.max_wakes_per_hour,
+                    args.max_wakes_per_day,
+                )?;
+                assert_eq!(parsed.max_wakes_per_hour, Some(30));
+                assert_eq!(parsed.max_wakes_per_day, Some(200));
+                assert_eq!(
+                    parsed.foreign_sender_overrides,
+                    vec![
+                        x0x_api::harness::ForeignSenderWakeOverride {
+                            sender_agent_id: "aa".repeat(32),
+                            max_wakes_per_hour: 20,
+                            max_wakes_per_day: 100,
+                        },
+                        x0x_api::harness::ForeignSenderWakeOverride {
+                            sender_agent_id: "bb".repeat(32),
+                            max_wakes_per_hour: 15,
+                            max_wakes_per_day: 60,
+                        },
+                    ]
+                );
+            }
+            _ => anyhow::bail!("expected HarnessSub::Enrol"),
+        }
+
+        assert!(parse_enrol_wake_budgets(&["bad".to_string()], None, None).is_err());
+        assert!(parse_enrol_wake_budgets(
+            &[
+                format!("{sender1}:5/10"),
+                format!("{}:6/12", "aa".repeat(32))
+            ],
+            None,
+            None
+        )
+        .is_err());
+        assert!(parse_enrol_wake_budgets(&[], Some(0), None).is_err());
+        assert!(parse_enrol_wake_budgets(&[], None, Some(0)).is_err());
+        assert!(parse_enrol_wake_budgets(&[], Some(10), Some(5)).is_err());
+        let ceiling = x0x_api::harness::MAX_WAKE_BUDGET_CEILING;
+        let at_ceiling = parse_enrol_wake_budgets(&[], Some(ceiling), Some(ceiling))?;
+        assert_eq!(at_ceiling.max_wakes_per_hour, Some(ceiling));
+        assert_eq!(at_ceiling.max_wakes_per_day, Some(ceiling));
+        assert!(parse_enrol_wake_budgets(&[], Some(ceiling + 1), None).is_err());
+        assert!(parse_enrol_wake_budgets(&[], None, Some(ceiling + 1)).is_err());
+        assert!(
+            parse_enrol_wake_budgets(&[format!("{sender1}:10/{}", ceiling + 1)], None, None)
+                .is_err()
+        );
+        Ok(())
+    }
+
     // #1354: `--bundle` is an optional-value flag with three parse states —
     // absent, bare (generated default name) and explicit path. Verified
     // against clap 4.6.7: `num_args = 0..=1` alone maps a bare flag to
@@ -5678,6 +5953,91 @@ mod tests {
             assert_eq!(no_names, expected);
         }
         Ok(())
+    }
+
+    #[test]
+    fn grant_dm_parses_user_and_agent_modes_and_rejects_both_or_neither() -> anyhow::Result<()> {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| -> anyhow::Result<()> {
+                let user_id = "aa".repeat(32);
+                let agent_id = "bb".repeat(32);
+                let extra = "cc".repeat(32);
+
+                let cli = Cli::try_parse_from([
+                    "x0x",
+                    "grant",
+                    "dm",
+                    "--user",
+                    &user_id,
+                    "--announce",
+                    "--ttl-secs",
+                    "3600",
+                    "--deliver-to",
+                    &extra,
+                    "--harness",
+                    "claude",
+                    "--harness",
+                    "codex",
+                    "--no-names",
+                ])?;
+                let Commands::Grant {
+                    sub:
+                        GrantSub::Dm {
+                            user,
+                            agent,
+                            ttl_secs,
+                            deliver_to,
+                            harness,
+                            announce,
+                            no_names,
+                        },
+                } = cli.command
+                else {
+                    anyhow::bail!("expected grant dm");
+                };
+                assert_eq!(user.as_deref(), Some(user_id.as_str()));
+                assert_eq!(agent, None);
+                assert_eq!(ttl_secs, Some(3600));
+                assert_eq!(deliver_to, vec![extra]);
+                assert_eq!(harness, vec!["claude", "codex"]);
+                assert!(announce);
+                assert!(no_names);
+
+                let cli = Cli::try_parse_from(["x0x", "grant", "dm", "--agent", &agent_id])?;
+                let Commands::Grant {
+                    sub:
+                        GrantSub::Dm {
+                            user,
+                            agent,
+                            ttl_secs,
+                            deliver_to,
+                            harness,
+                            announce,
+                            no_names,
+                        },
+                } = cli.command
+                else {
+                    anyhow::bail!("expected grant dm");
+                };
+                assert_eq!(user, None);
+                assert_eq!(agent.as_deref(), Some(agent_id.as_str()));
+                assert_eq!(ttl_secs, None);
+                assert!(deliver_to.is_empty());
+                assert!(harness.is_empty());
+                assert!(!announce);
+                assert!(!no_names);
+
+                assert!(Cli::try_parse_from([
+                    "x0x", "grant", "dm", "--user", &user_id, "--agent", &agent_id
+                ])
+                .is_err());
+                assert!(Cli::try_parse_from(["x0x", "grant", "dm"]).is_err());
+                Ok(())
+            })
+            .map_err(|e| anyhow::anyhow!("spawn test thread: {e}"))?
+            .join()
+            .map_err(|_| anyhow::anyhow!("test thread panicked"))?
     }
 
     #[test]
