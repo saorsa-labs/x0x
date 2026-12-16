@@ -739,6 +739,31 @@ fn write_atomic_file(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
+enum AdapterPathError {
+    Invalid(String),
+    NotCovered(String),
+}
+
+fn verify_relative_adapter_path(
+    raw: &str,
+    manifest: &PluginWeightManifest,
+    install_dir: &Path,
+) -> std::result::Result<PathBuf, AdapterPathError> {
+    let trimmed = raw.strip_prefix("./").unwrap_or(raw).trim_end_matches('/');
+    validate_weight_relative_path(trimmed).map_err(|e| AdapterPathError::Invalid(e.to_string()))?;
+
+    let prefix = format!("{trimmed}/");
+    let covered = manifest
+        .files
+        .iter()
+        .any(|entry| entry.path == trimmed || entry.path.starts_with(&prefix));
+    if !covered {
+        return Err(AdapterPathError::NotCovered(trimmed.to_string()));
+    }
+
+    Ok(install_dir.join(trimmed))
+}
+
 /// Resolve a user-supplied `--adapter` path strictly as a relative POSIX path inside
 /// the verified [`PluginWeightManifest`], returning the installed path under `install_dir`.
 fn resolve_verified_adapter_path(
@@ -749,25 +774,62 @@ fn resolve_verified_adapter_path(
     let raw = adapter
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("--adapter path is not valid UTF-8"))?;
-    let trimmed = raw.strip_prefix("./").unwrap_or(raw).trim_end_matches('/');
-    validate_weight_relative_path(trimmed).map_err(|e| {
-        anyhow::anyhow!(
-            "invalid --adapter path (must be relative to verified plugin directory): {e}"
-        )
-    })?;
-
-    let prefix = format!("{trimmed}/");
-    let covered = manifest
-        .files
-        .iter()
-        .any(|entry| entry.path == trimmed || entry.path.starts_with(&prefix));
-    if !covered {
-        anyhow::bail!(
+    verify_relative_adapter_path(raw, manifest, install_dir).map_err(|err| match err {
+        AdapterPathError::Invalid(reason) => anyhow::anyhow!(
+            "invalid --adapter path (must be relative to verified plugin directory): {reason}"
+        ),
+        AdapterPathError::NotCovered(trimmed) => anyhow::anyhow!(
             "--adapter `{trimmed}` is not covered by any entry in the signed weights.manifest.json"
-        );
-    }
+        ),
+    })
+}
 
-    Ok(install_dir.join(trimmed))
+fn canonicalize_path_with_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = path;
+    let mut suffix = Vec::new();
+    loop {
+        if let Ok(mut canonical) = fs::canonicalize(cur) {
+            for seg in suffix.into_iter().rev() {
+                canonical.push(seg);
+            }
+            return Some(canonical);
+        }
+        match fs::symlink_metadata(cur) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let name = cur.file_name()?;
+                suffix.push(name);
+                cur = cur.parent()?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn relative_components_to_posix(rel: &Path, existing: &Path, cfg_path: &Path) -> Result<String> {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "existing adapter_path `{}` in {} is not valid UTF-8",
+                        existing.display(),
+                        cfg_path.display()
+                    )
+                })?;
+                parts.push(s);
+            }
+            _ => {
+                anyhow::bail!(
+                    "existing adapter_path `{}` in {} is invalid (contains non-normal path components); pass --adapter <relative-path> or remove adapter_path from {}",
+                    existing.display(),
+                    cfg_path.display(),
+                    cfg_path.display()
+                );
+            }
+        }
+    }
+    Ok(parts.join("/"))
 }
 
 fn resolve_existing_adapter_path(
@@ -776,66 +838,86 @@ fn resolve_existing_adapter_path(
     install_dir: &Path,
     cfg_path: &Path,
 ) -> Result<PathBuf> {
-    let rel_posix = match existing.strip_prefix(install_dir) {
-        Ok(rel) => {
-            let mut parts = Vec::new();
-            for comp in rel.components() {
-                match comp {
-                    Component::Normal(seg) => {
-                        let s = seg.to_str().ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "existing adapter_path `{}` in {} is not valid UTF-8",
-                                existing.display(),
-                                cfg_path.display()
-                            )
-                        })?;
-                        parts.push(s);
-                    }
-                    _ => {
-                        anyhow::bail!(
-                            "existing adapter_path `{}` in {} contains non-normal path components; pass --adapter <relative-path> or remove adapter_path from {}",
-                            existing.display(),
-                            cfg_path.display(),
-                            cfg_path.display()
-                        );
-                    }
-                }
-            }
-            parts.join("/")
-        }
-        Err(_) => {
-            if existing.is_absolute() {
-                anyhow::bail!(
+    if existing
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        anyhow::bail!(
+            "existing adapter_path `{}` in {} is invalid (path cannot contain '..' traversal segments); pass --adapter <relative-path> or remove adapter_path from {}",
+            existing.display(),
+            cfg_path.display(),
+            cfg_path.display()
+        );
+    }
+
+    let rel_posix = if existing.is_absolute() {
+        let abs_install_dir = if install_dir.is_absolute() {
+            install_dir.to_path_buf()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(install_dir)
+        } else {
+            install_dir.to_path_buf()
+        };
+        let canonical_install_dir = canonicalize_path_with_existing_ancestor(&abs_install_dir)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "existing adapter_path `{}` in {} is invalid (cannot resolve install directory {}); pass --adapter <relative-path> or remove adapter_path from {}",
+                    existing.display(),
+                    cfg_path.display(),
+                    install_dir.display(),
+                    cfg_path.display()
+                )
+            })?;
+        let canonical_existing = canonicalize_path_with_existing_ancestor(existing).ok_or_else(|| {
+            anyhow::anyhow!(
+                "existing adapter_path `{}` in {} is invalid (cannot resolve path under {}); pass --adapter <relative-path> or remove adapter_path from {}",
+                existing.display(),
+                cfg_path.display(),
+                install_dir.display(),
+                cfg_path.display()
+            )
+        })?;
+        let rel = canonical_existing
+            .strip_prefix(&canonical_install_dir)
+            .map_err(|_| {
+                anyhow::anyhow!(
                     "existing adapter_path `{}` in {} is outside {}; pass --adapter <relative-path> or remove adapter_path from {}",
                     existing.display(),
                     cfg_path.display(),
                     install_dir.display(),
                     cfg_path.display()
-                );
-            }
-            existing
-                .to_str()
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "existing adapter_path `{}` in {} is not valid UTF-8",
-                        existing.display(),
-                        cfg_path.display()
-                    )
-                })?
-                .to_string()
-        }
+                )
+            })?;
+        relative_components_to_posix(rel, existing, cfg_path)?
+    } else if let Ok(rel) = existing.strip_prefix(install_dir) {
+        relative_components_to_posix(rel, existing, cfg_path)?
+    } else {
+        existing
+            .to_str()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "existing adapter_path `{}` in {} is not valid UTF-8",
+                    existing.display(),
+                    cfg_path.display()
+                )
+            })?
+            .to_string()
     };
 
-    resolve_verified_adapter_path(Path::new(&rel_posix), manifest, install_dir).with_context(
-        || {
-            format!(
-                "existing adapter_path `{}` in {} is not covered by the signed weights.manifest.json; pass --adapter <relative-path> or remove adapter_path from {}",
-                existing.display(),
-                cfg_path.display(),
-                cfg_path.display()
-            )
-        },
-    )
+    verify_relative_adapter_path(&rel_posix, manifest, install_dir).map_err(|err| match err {
+        AdapterPathError::Invalid(reason) => anyhow::anyhow!(
+            "existing adapter_path `{}` in {} is invalid ({reason}); pass --adapter <relative-path> or remove adapter_path from {}",
+            existing.display(),
+            cfg_path.display(),
+            cfg_path.display()
+        ),
+        AdapterPathError::NotCovered(_) => anyhow::anyhow!(
+            "existing adapter_path `{}` in {} is not covered by the signed weights.manifest.json; pass --adapter <relative-path> or remove adapter_path from {}",
+            existing.display(),
+            cfg_path.display(),
+            cfg_path.display()
+        ),
+    })
 }
 
 /// Stream-copy verified weight files from `weights_root` into `extract_dir` so the
@@ -1606,6 +1688,211 @@ mod tests {
         assert_eq!(
             fs::read(backup_dir.join("prior.txt")).expect("backup must survive guard drop"),
             b"prior-install"
+        );
+    }
+
+    #[test]
+    fn resolve_existing_adapter_path_distinguishes_invalid_outside_and_uncovered() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let install_dir = scratch.path().join("plugins/fae");
+        fs::create_dir_all(install_dir.join("weights")).expect("create weights dir");
+        let cfg_path = scratch.path().join("plugins/fae.toml");
+        let manifest = PluginWeightManifest {
+            schema_version: PLUGIN_WEIGHT_MANIFEST_SCHEMA,
+            plugin_id: "fae".to_string(),
+            plugin_version: "0.1.0".to_string(),
+            model_id: DEFAULT_FAE_MODEL.to_string(),
+            model_revision: None,
+            artifact_sha256: None,
+            files: vec![WeightFileEntry {
+                path: "weights/adapter.safetensors".to_string(),
+                sha256: "0".repeat(64),
+                size_bytes: 16,
+            }],
+        };
+
+        let ok = resolve_existing_adapter_path(
+            Path::new("weights/adapter.safetensors"),
+            &manifest,
+            &install_dir,
+            &cfg_path,
+        )
+        .expect("relative manifest entry resolves");
+        assert_eq!(ok, install_dir.join("weights/adapter.safetensors"));
+
+        for bad in [
+            Path::new("../escape.safetensors").to_path_buf(),
+            Path::new("").to_path_buf(),
+            install_dir.join("weights/../weights/adapter.safetensors"),
+            install_dir.join("weights/../../outside.safetensors"),
+        ] {
+            let msg = resolve_existing_adapter_path(&bad, &manifest, &install_dir, &cfg_path)
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains("is invalid"), "unexpected error: {msg}");
+            assert!(
+                !msg.contains("not covered by the signed weights.manifest.json"),
+                "unexpected error: {msg}"
+            );
+        }
+
+        let uncovered = resolve_existing_adapter_path(
+            Path::new("weights/other.safetensors"),
+            &manifest,
+            &install_dir,
+            &cfg_path,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            uncovered.contains("not covered by the signed weights.manifest.json"),
+            "unexpected error: {uncovered}"
+        );
+        assert!(
+            !uncovered.contains("is invalid"),
+            "unexpected error: {uncovered}"
+        );
+
+        let outside = resolve_existing_adapter_path(
+            Path::new("/tmp/outside-adapter.safetensors"),
+            &manifest,
+            &install_dir,
+            &cfg_path,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            outside.contains("is outside"),
+            "unexpected error: {outside}"
+        );
+        assert!(
+            !outside.contains("not covered by the signed weights.manifest.json"),
+            "unexpected error: {outside}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_existing_adapter_path_handles_symlinked_home_and_rejects_escapes() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let real_home = scratch.path().join("real_home");
+        let link_home = scratch.path().join("link_home");
+        let real_install = real_home.join("plugins/fae");
+        let link_install = link_home.join("plugins/fae");
+        fs::create_dir_all(real_install.join("weights")).expect("create real weights dir");
+        fs::write(real_install.join("weights/adapter.safetensors"), b"adapter")
+            .expect("write adapter");
+        std::os::unix::fs::symlink(&real_home, &link_home).expect("symlink home");
+
+        let outside_file = scratch.path().join("outside.safetensors");
+        fs::write(&outside_file, b"outside").expect("write outside");
+        std::os::unix::fs::symlink(
+            &outside_file,
+            real_install.join("weights/escape.safetensors"),
+        )
+        .expect("symlink escape");
+        std::os::unix::fs::symlink(
+            scratch.path().join("missing-outside.safetensors"),
+            real_install.join("weights/dangling.safetensors"),
+        )
+        .expect("dangling symlink");
+
+        let cfg_path = real_home.join("plugins/fae.toml");
+        let manifest = PluginWeightManifest {
+            schema_version: PLUGIN_WEIGHT_MANIFEST_SCHEMA,
+            plugin_id: "fae".to_string(),
+            plugin_version: "0.1.0".to_string(),
+            model_id: DEFAULT_FAE_MODEL.to_string(),
+            model_revision: None,
+            artifact_sha256: None,
+            files: vec![
+                WeightFileEntry {
+                    path: "weights/adapter.safetensors".to_string(),
+                    sha256: "0".repeat(64),
+                    size_bytes: 7,
+                },
+                WeightFileEntry {
+                    path: "weights/future.safetensors".to_string(),
+                    sha256: "1".repeat(64),
+                    size_bytes: 7,
+                },
+                WeightFileEntry {
+                    path: "weights/escape.safetensors".to_string(),
+                    sha256: "2".repeat(64),
+                    size_bytes: 7,
+                },
+                WeightFileEntry {
+                    path: "weights/dangling.safetensors".to_string(),
+                    sha256: "3".repeat(64),
+                    size_bytes: 7,
+                },
+            ],
+        };
+
+        let resolved_from_link = resolve_existing_adapter_path(
+            &link_install.join("weights/adapter.safetensors"),
+            &manifest,
+            &real_install,
+            &cfg_path,
+        )
+        .expect("symlinked existing adapter path resolves");
+        assert_eq!(
+            resolved_from_link,
+            real_install.join("weights/adapter.safetensors")
+        );
+
+        let resolved_with_link_install = resolve_existing_adapter_path(
+            &real_install.join("weights/adapter.safetensors"),
+            &manifest,
+            &link_install,
+            &cfg_path,
+        )
+        .expect("canonical existing adapter path resolves under symlinked install_dir");
+        assert_eq!(
+            resolved_with_link_install,
+            link_install.join("weights/adapter.safetensors")
+        );
+
+        let resolved_future = resolve_existing_adapter_path(
+            &link_install.join("weights/future.safetensors"),
+            &manifest,
+            &real_install,
+            &cfg_path,
+        )
+        .expect("non-existent leaf under symlinked parent resolves");
+        assert_eq!(
+            resolved_future,
+            real_install.join("weights/future.safetensors")
+        );
+
+        let escape_msg = resolve_existing_adapter_path(
+            &real_install.join("weights/escape.safetensors"),
+            &manifest,
+            &real_install,
+            &cfg_path,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            escape_msg.contains("is outside"),
+            "unexpected error: {escape_msg}"
+        );
+
+        let dangling_msg = resolve_existing_adapter_path(
+            &real_install.join("weights/dangling.safetensors"),
+            &manifest,
+            &real_install,
+            &cfg_path,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            dangling_msg.contains("is invalid"),
+            "unexpected error: {dangling_msg}"
+        );
+        assert!(
+            !dangling_msg.contains("not covered"),
+            "unexpected error: {dangling_msg}"
         );
     }
 }

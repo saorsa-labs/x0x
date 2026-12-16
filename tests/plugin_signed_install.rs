@@ -748,11 +748,15 @@ async fn model_pinning_and_adapter_verification_enforced() {
     // Absolute --adapter path rejected.
     let mut abs_adapter = make_opts(&fixture.archive_path, None, None, None, None);
     abs_adapter.adapter = Some(Path::new("/tmp/evil-adapter.safetensors"));
+    let err = install_with_key(home.path(), &abs_adapter, OutputFormat::Text, &pk)
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
     assert!(
-        install_with_key(home.path(), &abs_adapter, OutputFormat::Text, &pk)
-            .await
-            .is_err()
+        msg.contains("invalid --adapter path") && msg.contains("must be relative"),
+        "unexpected error: {msg}"
     );
+    assert!(!msg.contains("not covered"), "unexpected error: {msg}");
 
     // Relative --adapter inside signed manifest succeeds and resolves under install_dir.
     let mut good_adapter = make_opts(&fixture.archive_path, None, None, None, None);
@@ -1001,7 +1005,11 @@ async fn post_swap_lock_write_failure_on_fresh_install_removes_install_dir_and_f
     )
     .await
     .unwrap_err();
-    assert!(!err.to_string().is_empty());
+    let msg = err.to_string();
+    assert!(
+        msg.contains("failed to create") && msg.contains(&blocking_lock_tmp.display().to_string()),
+        "unexpected error: {msg}"
+    );
     assert!(!fae_dir(home.path()).exists());
     assert!(!fae_config_path(home.path()).exists());
     assert!(!plugins_lock_path(home.path()).exists());
@@ -1068,9 +1076,14 @@ async fn reinstall_without_adapter_preserves_verified_adapter_and_rejects_unveri
     )
     .await
     .unwrap_err();
+    let uncovered_msg = err.to_string();
     assert!(
-        err.to_string().contains("not covered"),
-        "unexpected error: {err}"
+        uncovered_msg.contains("not covered by the signed weights.manifest.json"),
+        "unexpected error: {uncovered_msg}"
+    );
+    assert!(
+        !uncovered_msg.contains("is invalid"),
+        "unexpected error: {uncovered_msg}"
     );
     let lock_after_reject =
         read_plugins_lock(&plugins_lock_path(home.path())).expect("read lock after reject");
@@ -1115,14 +1128,47 @@ async fn reinstall_without_adapter_preserves_verified_adapter_and_rejects_unveri
     )
     .await
     .unwrap_err();
+    let outside_msg = err.to_string();
     assert!(
-        err.to_string().contains("outside"),
-        "unexpected error: {err}"
+        outside_msg.contains("is outside"),
+        "unexpected error: {outside_msg}"
+    );
+    assert!(
+        !outside_msg.contains("not covered"),
+        "unexpected error: {outside_msg}"
     );
     let lock_after_outside =
         read_plugins_lock(&plugins_lock_path(home.path())).expect("read lock after outside");
     assert_eq!(
         lock_after_outside.plugins["fae"].adapter_path.as_ref(),
+        Some(&expected_v040_adapter)
+    );
+
+    let mut invalid_cfg = cfg_v040.clone();
+    invalid_cfg.adapter_path = Some(PathBuf::from("../outside-adapter.safetensors"));
+    fs::write(&cfg_path, render_fae_toml(&invalid_cfg, home.path()))
+        .expect("write invalid adapter fae.toml");
+    let err = install_with_key(
+        home.path(),
+        &make_opts(&v040.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .unwrap_err();
+    let invalid_msg = err.to_string();
+    assert!(
+        invalid_msg.contains("is invalid"),
+        "unexpected error: {invalid_msg}"
+    );
+    assert!(
+        !invalid_msg.contains("not covered"),
+        "unexpected error: {invalid_msg}"
+    );
+    let lock_after_invalid =
+        read_plugins_lock(&plugins_lock_path(home.path())).expect("read lock after invalid");
+    assert_eq!(
+        lock_after_invalid.plugins["fae"].adapter_path.as_ref(),
         Some(&expected_v040_adapter)
     );
 
@@ -1146,4 +1192,59 @@ async fn reinstall_without_adapter_preserves_verified_adapter_and_rejects_unveri
     let lock_cleared =
         read_plugins_lock(&plugins_lock_path(home.path())).expect("read cleared lock");
     assert_eq!(lock_cleared.plugins["fae"].adapter_path, None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reinstall_accepts_symlinked_home_adapter_path_and_rejects_outside_path() {
+    let (pk, sk) = generate_keypair();
+    let v020 = SignedBundleFixture::create_with_version(&sk, "0.2.0");
+    let v030 = SignedBundleFixture::create_with_version(&sk, "0.3.0");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let real_home = scratch.path().join("real_home");
+    let link_home = scratch.path().join("link_home");
+    fs::create_dir_all(&real_home).expect("create real home");
+    std::os::unix::fs::symlink(&real_home, &link_home).expect("symlink home");
+
+    let mut initial_opts = make_opts(&v020.archive_path, None, None, None, None);
+    initial_opts.adapter = Some(Path::new("weights/adapter_model.safetensors"));
+    install_with_key(&real_home, &initial_opts, OutputFormat::Text, &pk)
+        .await
+        .expect("initial install via real_home succeeds");
+
+    install_with_key(
+        &link_home,
+        &make_opts(&v030.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .expect("reinstall via symlinked home preserves verified adapter");
+
+    let expected_link_adapter = fae_dir(&link_home).join("weights/adapter_model.safetensors");
+    let cfg_v030: FaePluginConfig = toml::from_str(
+        &fs::read_to_string(fae_config_path(&link_home)).expect("read v030 fae.toml"),
+    )
+    .expect("parse v030 fae.toml");
+    assert_eq!(cfg_v030.adapter_path.as_ref(), Some(&expected_link_adapter));
+
+    let mut outside_cfg = cfg_v030;
+    outside_cfg.adapter_path = Some(PathBuf::from("/tmp/outside-adapter.safetensors"));
+    fs::write(
+        fae_config_path(&link_home),
+        render_fae_toml(&outside_cfg, &link_home),
+    )
+    .expect("write outside adapter fae.toml");
+
+    let err = install_with_key(
+        &link_home,
+        &make_opts(&v030.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("is outside"), "unexpected error: {msg}");
+    assert!(!msg.contains("not covered"), "unexpected error: {msg}");
 }
