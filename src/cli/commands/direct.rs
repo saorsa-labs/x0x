@@ -35,21 +35,27 @@ pub fn parse_queue_on_timeout(raw: &str) -> std::result::Result<u64, String> {
         .ok_or_else(|| format!("'{raw}' is too large"))
 }
 
-/// #2378: the stderr notice for a 202 that queued a send after its ACK
-/// timed out. Verbose text output only (short text mode already reports
-/// `pending: queued` and the receipt command; `--format json` prints the
-/// body alone).
+/// #2378: the stderr notice for a 202 that queued a send after its initial
+/// attempt failed (either `ack_timeout` or another retryable error). Verbose
+/// text output only (short text mode already reports `pending: queued` and the
+/// receipt command; `--format json` prints the body alone).
 fn queued_after_timeout_notice(resp: &serde_json::Value) -> Option<String> {
-    if resp["outcome"] != "queued" || resp["queued_after"] != "ack_timeout" {
+    if resp["outcome"] != "queued" {
         return None;
     }
+    let queued_after = resp["queued_after"].as_str().filter(|s| !s.is_empty())?;
     let logical_id = resp["logical_id"].as_str()?;
     let agent_id = resp["agent_id"].as_str()?;
     let until = resp["deliver_until_ms"]
         .as_u64()
         .map_or_else(String::new, |ms| format!(" until {ms} (unix ms)"));
+    let cause = if queued_after == "ack_timeout" {
+        "no ACK in the send window (ack_timeout)".to_string()
+    } else {
+        format!("initial attempt failed ({queued_after})")
+    };
     Some(format!(
-        "QUEUED, not delivered: no ACK in the send window; the daemon keeps retrying{until}.\n  \
+        "QUEUED, not delivered: {cause}; the daemon keeps retrying{until}.\n  \
          receipt: x0x direct receipt {logical_id} {agent_id}"
     ))
 }
@@ -859,28 +865,39 @@ mod tests {
     }
 
     /// WHY: #2378 a queued-after-timeout 202 exits 0, so the text must say
-    /// the message is queued, not delivered, and name the receipt command.
+    /// the message is queued, not delivered, render the reason, and name the
+    /// receipt command.
     #[test]
     fn queued_after_timeout_notice_says_queued_and_names_the_receipt() {
         let agent = "aa".repeat(32);
-        let notice = queued_after_timeout_notice(&serde_json::json!({
-            "ok": true,
-            "outcome": "queued",
-            "queued_after": "ack_timeout",
-            "logical_id": "auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10",
-            "agent_id": agent,
-            "deliver_until_ms": 1_800_000_900_000u64,
-        }))
-        .unwrap();
-        assert!(notice.starts_with("QUEUED, not delivered"), "{notice}");
-        assert!(
-            notice.contains(&format!(
-                "x0x direct receipt auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10 {agent}"
-            )),
-            "{notice}"
-        );
+        for (reason, expected_cause) in [
+            ("ack_timeout", "no ACK in the send window (ack_timeout)"),
+            (
+                "peer_likely_offline",
+                "initial attempt failed (peer_likely_offline)",
+            ),
+        ] {
+            let notice = queued_after_timeout_notice(&serde_json::json!({
+                "ok": true,
+                "outcome": "queued",
+                "queued_after": reason,
+                "logical_id": "auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10",
+                "agent_id": agent,
+                "deliver_until_ms": 1_800_000_900_000u64,
+            }))
+            .unwrap();
+            assert!(notice.starts_with("QUEUED, not delivered"), "{notice}");
+            assert!(notice.contains(expected_cause), "{notice}");
+            assert!(
+                notice.contains(&format!(
+                    "x0x direct receipt auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10 {agent}"
+                )),
+                "{notice}"
+            );
+        }
         for other in [
             serde_json::json!({"ok": true, "outcome": "queued", "logical_id": "a", "agent_id": agent}),
+            serde_json::json!({"ok": true, "outcome": "queued", "queued_after": "", "logical_id": "a", "agent_id": agent}),
             serde_json::json!({"ok": true, "path": "gossip_inbox", "logical_id": "a"}),
             serde_json::json!({"ok": false, "error": "timeout", "outcome": "ack_unknown"}),
         ] {
