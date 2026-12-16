@@ -123,12 +123,14 @@ Rider tokens are **deny-by-default**: every route not listed returns **403** bef
 |---|---|
 | `POST /groups/:id/send`, `POST /groups/:id/secure/send`, `POST /groups/:id/secure/encrypt` — granted groups | `/groups/:id/secure/decrypt`, `/agent/sign`, `/exec/*` |
 | `/rider/inbox`, `/rider/inbox/ack`, `/rider/events`, `/rider/directory`, `/rider/status`, `/rider/refresh`, `/rider/veto` (`inbox:read`) | `/owner/*`, `/identity/*`, `/sync/*`, `/shutdown` |
-| `/rider/dm/send` (`dm:send`; target must be `trusted`, same-owner or a `Dm` grant holder), group-scoped `/task-lists/:id/tasks*` (`tasks:read`/`tasks:write`) | `/files/*`, unscoped task lists, owner DMs, admin/diagnostics |
+| `/rider/dm/send` (`dm:send`; `trusted`, same-owner, or active issued/received `Dm` grant), scoped `/task-lists/:id/tasks*` (`tasks:read`/`tasks:write`) | `/files/*`, unscoped task lists, owner DMs, admin/diagnostics |
 | `/v1/*` (`infer:use`; 503 `inference_disabled` with no backend) | `/v1/*` without `infer:use` |
 
-Riders auto-refresh via `POST /rider/refresh` with fresh ML-DSA-65 v2 PoP signatures within immutable family ceilings; rotated-token reuse revokes the family (run `x0x harness renew <label>` to recover after a dropped refresh response), and peer riders can pause auto-refresh via `POST /rider/veto` (owner clears with `x0x owner riders clear-vetoes <id>`).
+DM wake triggers, defaults, and setup: [harness DM wake guide](https://github.com/saorsa-labs/x0x/blob/main/docs/harness-dm-wake.md).
 
-Rider sends are signed by the daemon's key but carry a provenance envelope **inside the signed bytes** (sub_agent_id, token id/hash, scope, and the sub-agent-signed delegation capability, ~10 KB) — receivers verify the embedded owner certificate and capability signature, then enforce policy against the **sub-agent**. A daemon can only speak for sub-agents that explicitly authorized it. For Home (`MlsEncrypted`/TreeKEM) the sub-agent must also hold a roster role; TreeKEM member adds need a `treekem_key_package_b64` from the target (an ACP-attached instance provides one).
+Riders auto-refresh via `POST /rider/refresh` (ML-DSA-65 v2 PoP) within family ceilings; token reuse revokes the family (`x0x harness renew <label>` recovers a dropped refresh), and peers can pause refresh via `POST /rider/veto` (owner clears with `x0x owner riders clear-vetoes <id>`).
+
+Rider sends are daemon-signed with a provenance envelope **inside the signed bytes** (`sub_agent_id`, token id/hash, scope, sub-agent-signed delegation, ~10 KB) — receivers verify the owner certificate and capability signature, then enforce policy against the **sub-agent**. Home (`MlsEncrypted`/TreeKEM) also requires a roster role; TreeKEM member adds need `treekem_key_package_b64` from an ACP-attached instance.
 
 **Lifecycle:** revoke a token (`DELETE /owner/riders/:id`) → it fails on the next request, no restart. Revoke the sub-agent (`DELETE /owner/agents/:id`, ADR-0018 issuer revocation) → its tokens die too and the roster shows `revoked: true`.
 
