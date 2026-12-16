@@ -1602,7 +1602,7 @@ fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Repo
                  prompt.{}",
                 if wakes {
                     format!(
-                        " If no session of {to} reads it within about 30 seconds, the \
+                        " If no session of {to} reads it within about 5 seconds, the \
                          daemon starts {to} in the background to answer."
                     )
                 } else {
@@ -2064,6 +2064,7 @@ mod tests {
             "Done. claude and gemini can message each other.",
             "Restart Claude Code and Gemini CLI. They load the hook at start.",
             "x0x harness send --as claude gemini",
+            "If no session of gemini reads it within about 5 seconds,",
             "the daemon starts gemini in the background to answer.",
         ] {
             assert!(out.contains(line), "missing {line:?} in:\n{out}");
