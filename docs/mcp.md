@@ -21,24 +21,16 @@ daemon, run `x0x harness enrol <label>`.
 
 ## Install x0x
 
-Install `x0x` and `x0xd` in one of two ways:
+Install `x0x` and `x0xd` with the tagged GitHub release installer (from x0x 0.65):
 
-1. **Tagged GitHub release installer** (from x0x 0.65):
+```bash
+curl -sfLO https://github.com/saorsa-labs/x0x/releases/download/vX.Y.Z/install.sh
+curl -sfLO https://github.com/saorsa-labs/x0x/releases/download/vX.Y.Z/install.sh.sha256
+shasum -a 256 -c install.sh.sha256 && sh install.sh
+```
 
-   ```bash
-   curl -sfLO https://github.com/saorsa-labs/x0x/releases/download/vX.Y.Z/install.sh
-   curl -sfLO https://github.com/saorsa-labs/x0x/releases/download/vX.Y.Z/install.sh.sha256
-   shasum -a 256 -c install.sh.sha256 && sh install.sh
-   ```
-
-   Replace `vX.Y.Z` with the release tag. On Linux without `shasum`, verify with
-   `sha256sum -c install.sh.sha256`.
-
-2. **Homebrew** (from x0x 0.65):
-
-   ```bash
-   brew install saorsa-labs/tap/x0x
-   ```
+Replace `vX.Y.Z` with the release tag. On Linux without `shasum`, verify with
+`sha256sum -c install.sh.sha256`.
 
 ## Client configuration
 
