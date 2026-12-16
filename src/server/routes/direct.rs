@@ -919,6 +919,7 @@ pub(in crate::server) async fn direct_send(
             payload: payload.clone(),
             options: direct_send_options(&req),
         });
+    let payload_len = payload.len();
     let result = state
         .agent
         .send_direct_with_config_with_provenance(&agent_id, payload, send_config)
@@ -1046,6 +1047,7 @@ pub(in crate::server) async fn direct_send(
                 logical_id.as_deref(),
                 agent_id,
                 ack_window_ms,
+                payload_len,
             )
         }
     }
@@ -1058,10 +1060,11 @@ fn direct_send_error_response(
     logical_id: Option<&str>,
     recipient: x0x::identity::AgentId,
     ack_window_ms: u64,
+    payload_len: usize,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let (status, err_kind) = dm_error_status_code(e);
     tracing::error!("direct_send failed ({err_kind}): {e}");
-    let mut body = dm_error_body(err_kind, e);
+    let mut body = dm_error_body_for_payload(err_kind, e, payload_len);
     if matches!(e, x0x::dm::DmError::Timeout { .. }) {
         let snap = state.agent.direct_messaging().diagnostics_snapshot();
         attach_recipient_ack_diagnostics(
@@ -1386,7 +1389,35 @@ async fn cancel_queued_send(
     }
 }
 
+fn recipient_rejected_hint(reason: &str, payload_len: usize) -> Option<&'static str> {
+    match reason {
+        x0x::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL => Some(
+            "the recipient holds this message pending their approval; do not resend (a resend queues a second copy)",
+        ),
+        x0x::dm_inbox::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER => {
+            if payload_len > x0x::dm_requests::MAX_REQUEST_PAYLOAD_BYTES {
+                Some(
+                    "this message was NOT held; a first message above 64 KiB is refused until the sender is trusted (have the recipient trust the sender or grant dm)",
+                )
+            } else {
+                Some(
+                    "this message was NOT held; the sender must announce its owner certificate first (x0x announce --include-user --consent) or the recipient must trust the sender or grant dm",
+                )
+            }
+        }
+        _ => None,
+    }
+}
+
 fn dm_error_body(err_kind: &str, e: &x0x::dm::DmError) -> serde_json::Value {
+    dm_error_body_for_payload(err_kind, e, 0)
+}
+
+fn dm_error_body_for_payload(
+    err_kind: &str,
+    e: &x0x::dm::DmError,
+    payload_len: usize,
+) -> serde_json::Value {
     let mut body = serde_json::json!({
         "ok": false,
         "error": err_kind,
@@ -1394,6 +1425,9 @@ fn dm_error_body(err_kind: &str, e: &x0x::dm::DmError) -> serde_json::Value {
     });
     if let x0x::dm::DmError::RecipientRejected { reason } = e {
         body["reason"] = serde_json::json!(reason);
+        if let Some(hint) = recipient_rejected_hint(reason, payload_len) {
+            body["hint"] = serde_json::json!(hint);
+        }
     }
     if let x0x::dm::DmError::Timeout { reason, stages, .. } = e {
         body["reason"] = serde_json::json!(reason.as_str());
@@ -3091,6 +3125,7 @@ mod tests {
             Some("order-2315"),
             refused_peer,
             24_000,
+            64,
         );
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(timeout_body["ok"], false);
@@ -3410,7 +3445,8 @@ mod tests {
         assert_eq!(blocked_accept.status(), StatusCode::CONFLICT);
         assert!(live_rx.try_recv().is_none());
 
-        // 5. Sender-side HTTP 403 `recipient_rejected` carries the exact reason string.
+        // 5. Sender-side HTTP 403 `recipient_rejected` carries the exact reason string
+        // and actionable `hint` only for the two DM-gate reasons.
         let queued_err = x0x::dm::DmError::RecipientRejected {
             reason: x0x::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
         };
@@ -3421,10 +3457,78 @@ mod tests {
             Some("logical-2470"),
             sender_kp.agent_id(),
             24_000,
+            64,
         );
         assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(err_body["ok"], false);
         assert_eq!(err_body["error"], "recipient_rejected");
         assert_eq!(err_body["reason"], "queued_pending_approval");
+        assert!(err_body["detail"].as_str().is_some());
+        let queued_hint = err_body["hint"].as_str().expect("queued hint");
+        assert!(queued_hint.contains("holds this message"), "{queued_hint}");
+        assert!(queued_hint.contains("do not resend"), "{queued_hint}");
+        assert!(queued_hint.contains("second copy"), "{queued_hint}");
+
+        let unverified_err = x0x::dm::DmError::RecipientRejected {
+            reason: x0x::dm_inbox::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER.to_string(),
+        };
+        let (status, Json(unverified_body)) = direct_send_error_response(
+            &state,
+            &unverified_err,
+            true,
+            Some("logical-2470-unverified"),
+            sender_kp.agent_id(),
+            24_000,
+            64,
+        );
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(unverified_body["error"], "recipient_rejected");
+        assert_eq!(unverified_body["reason"], "reject_unverified_sender");
+        let unverified_hint = unverified_body["hint"].as_str().expect("unverified hint");
+        assert!(unverified_hint.contains("NOT held"), "{unverified_hint}");
+        assert!(
+            unverified_hint.contains("x0x announce --include-user --consent"),
+            "{unverified_hint}"
+        );
+        assert!(unverified_hint.contains("trust"), "{unverified_hint}");
+        assert!(unverified_hint.contains("grant dm"), "{unverified_hint}");
+
+        let (status, Json(oversized_body)) = direct_send_error_response(
+            &state,
+            &unverified_err,
+            true,
+            Some("logical-2470-oversized"),
+            sender_kp.agent_id(),
+            24_000,
+            x0x::dm_requests::MAX_REQUEST_PAYLOAD_BYTES + 1,
+        );
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(oversized_body["reason"], "reject_unverified_sender");
+        let oversized_hint = oversized_body["hint"].as_str().expect("oversized hint");
+        assert!(oversized_hint.contains("NOT held"), "{oversized_hint}");
+        assert!(oversized_hint.contains("64 KiB"), "{oversized_hint}");
+        assert!(oversized_hint.contains("trusted"), "{oversized_hint}");
+
+        for other_reason in ["reject_blocked", "reject_machine_mismatch"] {
+            let other_err = x0x::dm::DmError::RecipientRejected {
+                reason: other_reason.to_string(),
+            };
+            let (status, Json(other_body)) = direct_send_error_response(
+                &state,
+                &other_err,
+                true,
+                None,
+                sender_kp.agent_id(),
+                24_000,
+                64,
+            );
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(other_body["reason"], other_reason);
+            assert!(
+                other_body.get("hint").is_none(),
+                "unexpected hint for {other_reason}: {other_body}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4098,6 +4202,7 @@ mod tests {
             Some("auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10"),
             peer,
             window,
+            64,
         );
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
         let mut legacy = dm_error_body("timeout", &err);
@@ -4129,13 +4234,14 @@ mod tests {
             }),
         );
         let (_, Json(body)) =
-            direct_send_error_response(&state, &cut, true, Some("order-1"), peer, window);
+            direct_send_error_response(&state, &cut, true, Some("order-1"), peer, window, 64);
         assert_eq!(body["agent_id"], peer_hex);
         for key in ["ack_window_ms", "attempts", "path"] {
             assert!(body.get(key).is_none(), "{key} must be omitted: {body}");
         }
 
-        let (_, Json(body)) = direct_send_error_response(&state, &err, false, None, peer, window);
+        let (_, Json(body)) =
+            direct_send_error_response(&state, &err, false, None, peer, window, 64);
         for key in [
             "outcome",
             "logical_id",

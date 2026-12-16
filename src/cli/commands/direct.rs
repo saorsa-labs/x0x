@@ -1057,6 +1057,65 @@ mod tests {
         assert!(result.is_ok(), "connections should succeed: {:?}", result);
     }
     #[tokio::test]
+    async fn direct_send_prints_recipient_rejected_hints() {
+        let cases = [
+            (
+                "queued_pending_approval",
+                Some(
+                    "the recipient holds this message pending their approval; do not resend (a resend queues a second copy)",
+                ),
+                vec!["holds this message", "do not resend", "second copy"],
+            ),
+            (
+                "reject_unverified_sender",
+                Some(
+                    "this message was NOT held; the sender must announce its owner certificate first (x0x announce --include-user --consent) or the recipient must trust the sender or grant dm",
+                ),
+                vec!["NOT held", "x0x announce --include-user --consent"],
+            ),
+            (
+                "reject_unverified_sender",
+                Some(
+                    "this message was NOT held; a first message above 64 KiB is refused until the sender is trusted (have the recipient trust the sender or grant dm)",
+                ),
+                vec!["NOT held", "64 KiB"],
+            ),
+            ("reject_blocked", None, vec![]),
+        ];
+
+        for (reason, hint, expected_fragments) in cases {
+            let mut body = serde_json::json!({
+                "ok": false,
+                "error": "recipient_rejected",
+                "reason": reason,
+                "detail": format!("recipient rejected: {reason}"),
+            });
+            if let Some(hint_text) = hint {
+                body["hint"] = serde_json::json!(hint_text);
+            }
+            let (url, _shutdown) =
+                crate::cli::commands::test_support::start_mock_server_with_status(403, body).await;
+            let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).unwrap();
+            let err = send(
+                &client, PEER, "hello", None, None, None, false, false, true, None, None, None,
+                None, false, None,
+            )
+            .await
+            .expect_err("403 recipient_rejected must error");
+            let msg = err.to_string();
+            for fragment in expected_fragments {
+                assert!(
+                    msg.contains(fragment),
+                    "reason={reason} missing {fragment:?} in {msg}"
+                );
+            }
+            if hint.is_none() {
+                assert!(!msg.contains("hint:"), "unexpected hint in {msg}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn events_returns_mock_response() {
         let mock_resp = serde_json::json!({"status": "ok"});
         let (url, _shutdown) = start_mock_server(mock_resp).await;

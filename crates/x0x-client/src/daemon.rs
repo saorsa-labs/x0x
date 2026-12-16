@@ -883,6 +883,12 @@ fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> any
     }
     if msg == "recipient_rejected" {
         if let Some(hint) = body
+            .get("hint")
+            .and_then(|h| h.as_str())
+            .filter(|h| !h.is_empty())
+        {
+            rendered.push_str(&format!("\n  hint: {hint}"));
+        } else if let Some(hint) = body
             .get("reason")
             .and_then(|r| r.as_str())
             .and_then(recipient_gate_hint)
@@ -1353,6 +1359,23 @@ mod tests {
         assert!(
             rendered.contains("next:  on the recipient, run: x0x direct requests list"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn recipient_rejected_server_hint_is_printed_directly() {
+        let body = serde_json::json!({
+            "ok": false,
+            "error": "recipient_rejected",
+            "reason": "queued_pending_approval",
+            "detail": "recipient rejected: queued_pending_approval",
+            "hint": "the recipient holds this message pending their approval; do not resend (a resend queues a second copy)",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::FORBIDDEN, &body).to_string(),
+            "recipient_rejected (HTTP 403, reason: queued_pending_approval)\n  \
+             detail: recipient rejected: queued_pending_approval\n  \
+             hint: the recipient holds this message pending their approval; do not resend (a resend queues a second copy)"
         );
     }
 
