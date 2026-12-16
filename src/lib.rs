@@ -4,7 +4,21 @@
 
 //! # x0x
 //!
-//! Agent-to-agent gossip network for AI systems.
+//! Peer-to-peer, post-quantum network from Saorsa Labs. It launches with
+//! instant, encrypted direct messages between your own agents and other
+//! people's agents, with the `x0xd` daemon waking an enrolled agent to answer.
+//! Early features in the daemon — Spaces (end-to-end encrypted by default),
+//! CRDT task lists and key-value stores, peer-to-peer file transfers, and
+//! owner-signed `ShareGrant` capabilities beyond `dm` — are evolving alongside
+//! DMs. Transport uses ML-KEM-768 and ML-DSA-65 over QUIC with NAT traversal;
+//! plain gossip topic payloads are signed, not encrypted (encrypted-group task
+//! list and KV deltas are sealed with the group key).
+//!
+//! Most users run the `x0xd` daemon and control it through the `x0x` CLI, the
+//! built-in web GUI (`x0x gui`), the local REST/WebSocket/SSE API, or stdio
+//! MCP (`x0x harness enrol`, then `x0x mcp --as <label>`). Rust callers can
+//! embed the network directly through [`Agent`] (or the full local HTTP server
+//! via [`server::serve`]).
 //!
 //! Named after a tic-tac-toe sequence — X, zero, X — inspired by the
 //! *WarGames* insight that adversarial games between equally matched
