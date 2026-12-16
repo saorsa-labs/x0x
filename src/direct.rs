@@ -1622,10 +1622,10 @@ impl DirectMessaging {
         }
     }
 
-    pub(crate) fn recent_outbound_dm_agents(&self, min_ts_ms: u64) -> HashMap<AgentId, u64> {
-        let Ok(guard) = self.peer_diagnostics.lock() else {
-            return HashMap::new();
-        };
+    fn collect_recent_outbound_dms(
+        guard: &HashMap<AgentId, DirectPeerDiagnosticsState>,
+        min_ts_ms: u64,
+    ) -> HashMap<AgentId, u64> {
         guard
             .iter()
             .filter_map(|(&agent_id, peer)| {
@@ -1634,6 +1634,21 @@ impl DirectMessaging {
                     .map(|ts| (agent_id, ts))
             })
             .collect()
+    }
+
+    pub(crate) fn recent_outbound_dm_agents(&self, min_ts_ms: u64) -> HashMap<AgentId, u64> {
+        let Ok(guard) = self.peer_diagnostics.lock() else {
+            return HashMap::new();
+        };
+        Self::collect_recent_outbound_dms(&guard, min_ts_ms)
+    }
+
+    pub(crate) fn try_recent_outbound_dm_agents(
+        &self,
+        min_ts_ms: u64,
+    ) -> Option<HashMap<AgentId, u64>> {
+        let guard = self.peer_diagnostics.try_lock().ok()?;
+        Some(Self::collect_recent_outbound_dms(&guard, min_ts_ms))
     }
 
     /// Record that a logical outgoing DM was accepted for sending.
