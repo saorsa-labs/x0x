@@ -519,14 +519,14 @@ pub(in crate::server) async fn file_send_handler(
             if !sha256.eq_ignore_ascii_case(&actual_sha) {
                 return bad_request("data_b64 sha256 mismatch");
             }
-            if let Err(e) = tokio::fs::create_dir_all(&state.transfers_dir).await {
+            if let Err(e) = crate::fs_private::ensure_private_dir(&state.transfers_dir) {
                 return api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("failed to create transfer spool: {e}"),
                 );
             }
             let spool_path = state.transfers_dir.join(format!("{transfer_id}.send"));
-            if let Err(e) = tokio::fs::write(&spool_path, data).await {
+            if let Err(e) = write_transfer_spool_file(&spool_path, &data).await {
                 return api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("failed to spool upload: {e}"),
@@ -965,6 +965,14 @@ fn safe_file_transfer_part_path(
         return Err(format!("invalid file transfer id: {transfer_id}"));
     }
     Ok(transfers_dir.join(format!("{transfer_id}.part")))
+}
+
+async fn write_transfer_spool_file(spool_path: &FsPath, data: &[u8]) -> std::io::Result<()> {
+    crate::fs_private::write_private_file_async(spool_path, data).await
+}
+
+async fn open_transfer_part_file(part_path: &FsPath) -> std::io::Result<tokio::fs::File> {
+    crate::fs_private::open_private_append_async(part_path).await
 }
 
 /// Handle an incoming accept — start streaming chunks to the receiver.
@@ -1469,10 +1477,7 @@ async fn apply_ready_file_chunks(
     use tokio::io::AsyncWriteExt;
 
     let part_path = safe_file_transfer_part_path(&state.transfers_dir, transfer_id)?;
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&part_path)
+    let mut file = open_transfer_part_file(&part_path)
         .await
         .map_err(|e| format!("Cannot write chunk: {e}"))?;
 
@@ -1644,6 +1649,7 @@ async fn finalize_received_transfer(
         }
         return;
     }
+    crate::fs_private::ensure_private_file(&final_path);
 
     {
         let mut transfers = state.file_transfers.write().await;
@@ -2520,6 +2526,87 @@ mod tests {
             transfer.status,
             x0x::files::TransferStatus::Rejected,
             "the local rejection stays"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transfer_dir_spool_part_and_final_files_have_private_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transfers_dir = dir.path().join("transfers");
+        crate::fs_private::ensure_private_dir(&transfers_dir).expect("create transfers dir");
+        assert_eq!(
+            std::fs::symlink_metadata(&transfers_dir)
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let spool_path = transfers_dir.join("tx1.send");
+        write_transfer_spool_file(&spool_path, b"payload")
+            .await
+            .expect("write spool");
+        assert_eq!(
+            std::fs::symlink_metadata(&spool_path)
+                .expect("spool meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let part_path = transfers_dir.join("tx2.part");
+        let mut part_file = open_transfer_part_file(&part_path)
+            .await
+            .expect("open part");
+        part_file.write_all(b"chunk").await.expect("write part");
+        part_file.flush().await.expect("flush part");
+        drop(part_file);
+        assert_eq!(
+            std::fs::symlink_metadata(&part_path)
+                .expect("part meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let final_path = transfers_dir.join("tx2-received.bin");
+        tokio::fs::rename(&part_path, &final_path)
+            .await
+            .expect("rename part to final");
+        crate::fs_private::ensure_private_file(&final_path);
+        assert_eq!(
+            std::fs::symlink_metadata(&final_path)
+                .expect("final meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Pre-existing 0644 .part file is also tightened on finalize.
+        let legacy_part = transfers_dir.join("tx3.part");
+        std::fs::write(&legacy_part, b"legacy").expect("write legacy part");
+        std::fs::set_permissions(&legacy_part, std::fs::Permissions::from_mode(0o644))
+            .expect("set 0644");
+        let legacy_final = transfers_dir.join("tx3-received.bin");
+        tokio::fs::rename(&legacy_part, &legacy_final)
+            .await
+            .expect("rename legacy part");
+        crate::fs_private::ensure_private_file(&legacy_final);
+        assert_eq!(
+            std::fs::symlink_metadata(&legacy_final)
+                .expect("legacy final meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
         );
     }
 }

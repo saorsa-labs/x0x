@@ -272,7 +272,11 @@ pub(crate) async fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Resu
     let written = async {
         #[cfg(not(test))]
         use tokio::io::AsyncWriteExt as _;
-        let mut file = crate::w3h_inline::fs::File::create(&tmp).await?;
+        let mut options = crate::w3h_inline::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&tmp).await?;
         file.write_all(bytes).await?;
         file.sync_all().await?;
         rename_file(&tmp, path).await

@@ -6,6 +6,7 @@ use super::protocol::{DenialReason, ExecRequestId, WarningKind};
 use crate::identity::{AgentId, MachineId};
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -17,6 +18,7 @@ pub struct ExecAudit {
     path: Option<PathBuf>,
     diagnostics: Arc<ExecDiagnostics>,
     tasklist_id: Option<String>,
+    mode_tightened: Arc<AtomicBool>,
 }
 
 impl ExecAudit {
@@ -28,11 +30,13 @@ impl ExecAudit {
                 path: Some(acl.audit_log_path.clone()),
                 diagnostics,
                 tasklist_id: acl.audit_tasklist_id.clone(),
+                mode_tightened: Arc::new(AtomicBool::new(false)),
             },
             ExecPolicy::Disabled { .. } => Self {
                 path: None,
                 diagnostics,
                 tasklist_id: None,
+                mode_tightened: Arc::new(AtomicBool::new(false)),
             },
         }
     }
@@ -134,10 +138,17 @@ impl ExecAudit {
             return;
         };
         if let Some(parent) = path.parent() {
-            if let Err(e) = tokio::fs::create_dir_all(parent).await {
-                tracing::warn!(path = %parent.display(), error = %e, "failed to create exec audit directory");
-                self.diagnostics.record_audit_failure();
-                return;
+            if !parent.as_os_str().is_empty()
+                && matches!(
+                    std::fs::symlink_metadata(parent),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+            {
+                if let Err(e) = crate::fs_private::ensure_private_dir(parent) {
+                    tracing::warn!(path = %parent.display(), error = %e, "failed to create exec audit directory");
+                    self.diagnostics.record_audit_failure();
+                    return;
+                }
             }
         }
         let line = match serde_json::to_vec(event) {
@@ -151,12 +162,7 @@ impl ExecAudit {
                 return;
             }
         };
-        let mut file = match tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .await
-        {
+        let mut file = match crate::fs_private::open_private_append_async(path).await {
             Ok(file) => file,
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "failed to open exec audit log");
@@ -164,6 +170,9 @@ impl ExecAudit {
                 return;
             }
         };
+        if !self.mode_tightened.swap(true, Ordering::Relaxed) {
+            crate::fs_private::ensure_private_file(path);
+        }
         if let Err(e) = file.write_all(&line).await {
             tracing::warn!(path = %path.display(), error = %e, "failed to write exec audit log");
             self.diagnostics.record_audit_failure();
@@ -319,6 +328,18 @@ mod tests {
 
         let audit_path = dir.path().join("audit.jsonl");
         assert!(audit_path.exists(), "audit file should exist");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::symlink_metadata(&audit_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         let content = tokio::fs::read_to_string(&audit_path).await.unwrap();
         assert!(content.contains("request"), "should contain request event");
         assert!(content.contains("ls"), "should contain argv");
@@ -406,6 +427,26 @@ mod tests {
 
         let audit_path = nested.join("audit.jsonl");
         assert!(audit_path.exists(), "nested audit file should exist");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::symlink_metadata(&nested)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(&audit_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
     }
 
     #[tokio::test]
@@ -437,6 +478,51 @@ mod tests {
         for (i, line) in lines.iter().enumerate().take(5) {
             assert!(line.contains(&format!("cmd-{i}")));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn existing_audit_file_is_tightened_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        std::fs::write(&audit_path, b"").unwrap();
+        std::fs::set_permissions(&audit_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let policy = enabled_policy(dir.path().to_path_buf());
+        let diagnostics = Arc::new(ExecDiagnostics::new(policy.summary()));
+        let audit = ExecAudit::new(&policy, diagnostics);
+
+        audit
+            .request(
+                test_request_id(),
+                test_agent_id(),
+                test_machine_id(),
+                &["echo".to_string()],
+                None,
+                0,
+                1000,
+            )
+            .await;
+
+        assert_eq!(
+            std::fs::symlink_metadata(&audit_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(dir.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
     }
 
     #[test]
