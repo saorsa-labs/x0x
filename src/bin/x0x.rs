@@ -769,44 +769,57 @@ enum AiModelsSub {
     },
 }
 
+/// `x0x harness enrol` arguments (boxed inside `HarnessSub::Enrol` to keep `Commands` stack frame small).
+#[derive(clap::Args)]
+struct HarnessEnrolArgs {
+    /// Short harness label (e.g. claude, antigravity, gemini, grok).
+    label: String,
+    /// Target group id (defaults to the `harnesses` group, creating one if absent).
+    #[arg(long)]
+    group: Option<String>,
+    /// Executable name for headless wakes (defaults to `agy` for antigravity, else `<label>`).
+    #[arg(long)]
+    bin: Option<String>,
+    /// Absolute path to the harness executable (auto-resolved from PATH if omitted).
+    #[arg(long)]
+    bin_path: Option<String>,
+    /// Working directory for headless wakes.
+    #[arg(long)]
+    cwd: Option<String>,
+    /// Rider token TTL in days (default: 30, max: 90).
+    #[arg(long, default_value_t = 30)]
+    ttl_days: u64,
+    /// Disable headless auto-wake for this harness.
+    #[arg(long)]
+    no_auto_wake: bool,
+    /// Allow cross-user messages to trigger headless auto-wake (defaults ON for `claude`, OFF otherwise).
+    #[arg(long)]
+    allow_foreign_wake: bool,
+    /// Explicitly disable cross-user headless auto-wake (overrides the `claude` default).
+    #[arg(long, conflicts_with = "allow_foreign_wake")]
+    no_foreign_wake: bool,
+    /// Per-harness foreign wake profile (`off` or `text-only`; defaults to `text-only` for `claude`, `off` otherwise).
+    #[arg(long, value_name = "PROFILE")]
+    foreign_wake_profile: Option<String>,
+    /// Extra rider scopes to include in the delegation.
+    #[arg(long = "scope")]
+    scopes: Vec<String>,
+    /// Raise per-sender foreign wake budget for one sender on this harness (`<AGENT_ID>:<PER_HOUR>/<PER_DAY>`, repeatable; soak/test use, bounded by per-harness caps and never bypasses grant/revocation gate).
+    #[arg(long = "sender-wake-budget", value_name = "AGENT_ID:PER_HOUR/PER_DAY")]
+    sender_wake_budgets: Vec<String>,
+    /// Override per-harness hourly wake cap (default: 6; soak/test use).
+    #[arg(long, value_name = "N")]
+    max_wakes_per_hour: Option<usize>,
+    /// Override per-harness daily wake cap (default: 40; soak/test use).
+    #[arg(long, value_name = "N")]
+    max_wakes_per_day: Option<usize>,
+}
+
 /// `x0x harness` sub-actions.
 #[derive(Subcommand)]
 enum HarnessSub {
     /// Enrol a local AI harness (generates sub-agent key, mints v2 rider token, registers with x0xd supervisor).
-    Enrol {
-        /// Short harness label (e.g. claude, antigravity, gemini, grok).
-        label: String,
-        /// Target group id (defaults to the `harnesses` group, creating one if absent).
-        #[arg(long)]
-        group: Option<String>,
-        /// Executable name for headless wakes (defaults to `agy` for antigravity, else `<label>`).
-        #[arg(long)]
-        bin: Option<String>,
-        /// Absolute path to the harness executable (auto-resolved from PATH if omitted).
-        #[arg(long)]
-        bin_path: Option<String>,
-        /// Working directory for headless wakes.
-        #[arg(long)]
-        cwd: Option<String>,
-        /// Rider token TTL in days (default: 30, max: 90).
-        #[arg(long, default_value_t = 30)]
-        ttl_days: u64,
-        /// Disable headless auto-wake for this harness.
-        #[arg(long)]
-        no_auto_wake: bool,
-        /// Allow cross-user messages to trigger headless auto-wake (defaults ON for `claude`, OFF otherwise).
-        #[arg(long)]
-        allow_foreign_wake: bool,
-        /// Explicitly disable cross-user headless auto-wake (overrides the `claude` default).
-        #[arg(long, conflicts_with = "allow_foreign_wake")]
-        no_foreign_wake: bool,
-        /// Per-harness foreign wake profile (`off` or `text-only`; defaults to `text-only` for `claude`, `off` otherwise).
-        #[arg(long, value_name = "PROFILE")]
-        foreign_wake_profile: Option<String>,
-        /// Extra rider scopes to include in the delegation.
-        #[arg(long = "scope")]
-        scopes: Vec<String>,
-    },
+    Enrol(Box<HarnessEnrolArgs>),
     /// Set a registered harness's foreign wake profile (`text-only` or `off`).
     ForeignWake {
         label: String,
@@ -3036,6 +3049,42 @@ fn resolve_enrol_foreign_wake(
     Ok((effective_allow, effective_profile))
 }
 
+fn parse_enrol_wake_budgets(
+    raw_overrides: &[String],
+    max_wakes_per_hour: Option<usize>,
+    max_wakes_per_day: Option<usize>,
+) -> anyhow::Result<commands::harness::EnrolWakeBudgets> {
+    if max_wakes_per_hour == Some(0) {
+        anyhow::bail!("--max-wakes-per-hour must be >= 1");
+    }
+    if max_wakes_per_day == Some(0) {
+        anyhow::bail!("--max-wakes-per-day must be >= 1");
+    }
+    if let (Some(h), Some(d)) = (max_wakes_per_hour, max_wakes_per_day) {
+        if d < h {
+            anyhow::bail!("--max-wakes-per-day ({d}) must be >= --max-wakes-per-hour ({h})");
+        }
+    }
+    let mut seen_senders = std::collections::HashSet::new();
+    let mut foreign_sender_overrides = Vec::with_capacity(raw_overrides.len());
+    for raw in raw_overrides {
+        let parsed = x0x_api::harness::ForeignSenderWakeOverride::parse_cli(raw)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if !seen_senders.insert(parsed.sender_agent_id.clone()) {
+            anyhow::bail!(
+                "duplicate --sender-wake-budget for sender_agent_id {}",
+                parsed.sender_agent_id
+            );
+        }
+        foreign_sender_overrides.push(parsed);
+    }
+    Ok(commands::harness::EnrolWakeBudgets {
+        max_wakes_per_hour,
+        max_wakes_per_day,
+        foreign_sender_overrides,
+    })
+}
+
 fn main() -> ExitCode {
     if let Some(result) = x0x_release::verification_probe::run_if_requested(x0x::VERSION) {
         return match result {
@@ -4776,19 +4825,23 @@ async fn run(
             commands::onboard::run(&client, json, card).await
         }
         Commands::Harness { sub } => match sub {
-            HarnessSub::Enrol {
-                label,
-                group,
-                bin,
-                bin_path,
-                cwd,
-                ttl_days,
-                no_auto_wake,
-                allow_foreign_wake,
-                no_foreign_wake,
-                foreign_wake_profile,
-                scopes,
-            } => {
+            HarnessSub::Enrol(args) => {
+                let HarnessEnrolArgs {
+                    label,
+                    group,
+                    bin,
+                    bin_path,
+                    cwd,
+                    ttl_days,
+                    no_auto_wake,
+                    allow_foreign_wake,
+                    no_foreign_wake,
+                    foreign_wake_profile,
+                    scopes,
+                    sender_wake_budgets,
+                    max_wakes_per_hour,
+                    max_wakes_per_day,
+                } = *args;
                 let effective_bin = bin
                     .as_deref()
                     .map(str::to_string)
@@ -4798,6 +4851,11 @@ async fn run(
                     allow_foreign_wake,
                     no_foreign_wake,
                     foreign_wake_profile.as_deref(),
+                )?;
+                let wake_budgets = parse_enrol_wake_budgets(
+                    &sender_wake_budgets,
+                    max_wakes_per_hour,
+                    max_wakes_per_day,
                 )?;
                 commands::harness::enrol(
                     &client,
@@ -4812,6 +4870,7 @@ async fn run(
                     effective_allow_foreign_wake,
                     profile,
                     &scopes,
+                    &wake_budgets,
                 )
                 .await
             }
@@ -5738,6 +5797,70 @@ mod tests {
         assert!(
             Cli::try_parse_from(["x0x", "harness", "enrol", "claude", "--no-foreign-wake"]).is_ok()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn enrol_wake_budgets_cli_flags_and_validation() -> anyhow::Result<()> {
+        let sender1 = "AA".repeat(32);
+        let sender2 = "bb".repeat(32);
+        let cli = Cli::try_parse_from([
+            "x0x",
+            "harness",
+            "enrol",
+            "claude",
+            "--sender-wake-budget",
+            &format!("{sender1}:20/100"),
+            "--sender-wake-budget",
+            &format!("{sender2}:15/60"),
+            "--max-wakes-per-hour",
+            "30",
+            "--max-wakes-per-day",
+            "200",
+        ])?;
+        match cli.command {
+            Commands::Harness {
+                sub: HarnessSub::Enrol(args),
+            } => {
+                let parsed = parse_enrol_wake_budgets(
+                    &args.sender_wake_budgets,
+                    args.max_wakes_per_hour,
+                    args.max_wakes_per_day,
+                )?;
+                assert_eq!(parsed.max_wakes_per_hour, Some(30));
+                assert_eq!(parsed.max_wakes_per_day, Some(200));
+                assert_eq!(
+                    parsed.foreign_sender_overrides,
+                    vec![
+                        x0x_api::harness::ForeignSenderWakeOverride {
+                            sender_agent_id: "aa".repeat(32),
+                            max_wakes_per_hour: 20,
+                            max_wakes_per_day: 100,
+                        },
+                        x0x_api::harness::ForeignSenderWakeOverride {
+                            sender_agent_id: "bb".repeat(32),
+                            max_wakes_per_hour: 15,
+                            max_wakes_per_day: 60,
+                        },
+                    ]
+                );
+            }
+            _ => anyhow::bail!("expected HarnessSub::Enrol"),
+        }
+
+        assert!(parse_enrol_wake_budgets(&["bad".to_string()], None, None).is_err());
+        assert!(parse_enrol_wake_budgets(
+            &[
+                format!("{sender1}:5/10"),
+                format!("{}:6/12", "aa".repeat(32))
+            ],
+            None,
+            None
+        )
+        .is_err());
+        assert!(parse_enrol_wake_budgets(&[], Some(0), None).is_err());
+        assert!(parse_enrol_wake_budgets(&[], None, Some(0)).is_err());
+        assert!(parse_enrol_wake_budgets(&[], Some(10), Some(5)).is_err());
         Ok(())
     }
 

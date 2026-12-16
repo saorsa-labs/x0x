@@ -1671,6 +1671,7 @@ pub(crate) async fn evaluate_grant_access_for_agent_with_evidence(
     let live: Vec<ShareGrant> = {
         let revoked = revocation_set.read().await;
         if revoked.revocation_resync_required()
+            || revoked.is_agent_revoked(&target_agent)
             || revoked.is_agent_revoked(requester_agent)
             || revoked.is_machine_revoked(requester_machine)
             || revoked.is_binding_revoked(requester_agent, requester_machine)
@@ -2292,18 +2293,30 @@ impl crate::Agent {
     /// `owner`), has a cached valid certificate chaining to `owner`, or has an
     /// active certificate issued by this owner in the local issuance journal.
     async fn agent_is_certified_by(&self, agent: &AgentId, owner: &UserId) -> bool {
-        if self
+        {
+            let revoked = self.revocation_set.read().await;
+            if revoked.revocation_resync_required() || revoked.is_agent_revoked(agent) {
+                return false;
+            }
+        }
+        let certified = if self
             .agent_is_certified_locally_or_in_cache(agent, owner)
             .await
         {
-            return true;
+            true
+        } else {
+            let now = unix_now_secs();
+            self.owner_journal_certificate_for(agent)
+                .await
+                .is_some_and(|cert| {
+                    crate::owner_trust::certificate_chains_to_owner(owner, agent, &cert, false, now)
+                })
+        };
+        if !certified {
+            return false;
         }
-        let now = unix_now_secs();
-        self.owner_journal_certificate_for(agent)
-            .await
-            .is_some_and(|cert| {
-                crate::owner_trust::certificate_chains_to_owner(owner, agent, &cert, false, now)
-            })
+        let revoked = self.revocation_set.read().await;
+        !revoked.revocation_resync_required() && !revoked.is_agent_revoked(agent)
     }
 
     /// Resolve this owner's certified, non-revoked daemon agents for

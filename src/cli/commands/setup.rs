@@ -1305,6 +1305,7 @@ async fn connect_agent(
                 allow_foreign_wake,
                 foreign_wake_profile,
                 &[],
+                &harness::EnrolWakeBudgets::default(),
                 true,
                 &mut |note| notes.push(note),
             )

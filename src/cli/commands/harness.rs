@@ -16,7 +16,9 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{DaemonClient, OutputFormat};
-use x0x_api::harness::{harness_bin_name_matches, is_executable_file, ForeignWakeProfile};
+use x0x_api::harness::{
+    harness_bin_name_matches, is_executable_file, ForeignSenderWakeOverride, ForeignWakeProfile,
+};
 pub use x0x_client::rider::{
     harness_dir, load_local_state, load_rider_token, resolve_daemon_base_url, resolve_data_dir,
     HarnessLocalState, RiderClient,
@@ -234,6 +236,14 @@ fn enrol_step_error(err: anyhow::Error, step: &'static str, label: &str) -> anyh
     }
 }
 
+/// Optional wake-budget overrides forwarded to `POST /owner/harnesses` (soak/test use).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnrolWakeBudgets {
+    pub max_wakes_per_hour: Option<usize>,
+    pub max_wakes_per_day: Option<usize>,
+    pub foreign_sender_overrides: Vec<ForeignSenderWakeOverride>,
+}
+
 /// `x0x harness enrol <label>` — one-command enrollment using the owner token.
 #[allow(clippy::too_many_arguments)]
 pub async fn enrol(
@@ -249,6 +259,7 @@ pub async fn enrol(
     allow_foreign_wake: bool,
     foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
+    wake_budgets: &EnrolWakeBudgets,
 ) -> Result<()> {
     let data_dir = resolve_data_dir(instance)?;
     enrol_in_dir(
@@ -264,6 +275,7 @@ pub async fn enrol(
         allow_foreign_wake,
         foreign_wake_profile,
         extra_scopes,
+        wake_budgets,
         bin_path.is_none(),
     )
     .await
@@ -283,6 +295,7 @@ async fn enrol_in_dir(
     allow_foreign_wake: bool,
     foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
+    wake_budgets: &EnrolWakeBudgets,
     allow_drop_bin_path: bool,
 ) -> Result<()> {
     let state = enrol_rider(
@@ -298,6 +311,7 @@ async fn enrol_in_dir(
         allow_foreign_wake,
         foreign_wake_profile,
         extra_scopes,
+        wake_budgets,
         allow_drop_bin_path,
         &mut |warning| eprintln!("{warning}"),
     )
@@ -332,6 +346,7 @@ pub(crate) async fn enrol_rider(
     allow_foreign_wake: bool,
     foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
+    wake_budgets: &EnrolWakeBudgets,
     allow_drop_bin_path: bool,
     warn: &mut (dyn FnMut(String) + Send),
 ) -> Result<HarnessLocalState> {
@@ -480,6 +495,16 @@ pub(crate) async fn enrol_rider(
     if let Some(ref bp) = resolved_bin_path {
         reg_body["bin_path"] = serde_json::Value::String(bp.clone());
     }
+    if let Some(max_hour) = wake_budgets.max_wakes_per_hour {
+        reg_body["max_wakes_per_hour"] = serde_json::json!(max_hour);
+    }
+    if let Some(max_day) = wake_budgets.max_wakes_per_day {
+        reg_body["max_wakes_per_day"] = serde_json::json!(max_day);
+    }
+    if !wake_budgets.foreign_sender_overrides.is_empty() {
+        reg_body["foreign_sender_overrides"] =
+            serde_json::to_value(&wake_budgets.foreign_sender_overrides)?;
+    }
     let (final_bin_path, reg_warning) =
         register_harness_with_fallback(reg_body, allow_drop_bin_path, |body| async move {
             client.post("/owner/harnesses", &body).await
@@ -622,6 +647,7 @@ mod enrol_owner_tests {
             false,
             ForeignWakeProfile::Off,
             &[],
+            &EnrolWakeBudgets::default(),
             true,
         )
         .await
@@ -768,6 +794,185 @@ mod enrol_owner_tests {
                 .unwrap();
         assert!(warn_on.is_none());
     }
+
+    #[tokio::test]
+    async fn enrol_posts_wake_budgets_only_when_set_and_renew_preserves_them() {
+        let sender_hex = "cd".repeat(32);
+        let posted_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&posted_bodies);
+        let list_payload = serde_json::json!({
+            "ok": true,
+            "harnesses": [{
+                "label": "claude",
+                "sub_agent_id": DAEMON_AGENT_ID,
+                "group_id": "g1",
+                "bin": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "text_only",
+                "max_wakes_per_hour": 30,
+                "max_wakes_per_day": 200,
+                "foreign_sender_overrides": [{
+                    "sender_agent_id": sender_hex,
+                    "max_wakes_per_hour": 20,
+                    "max_wakes_per_day": 100
+                }]
+            }]
+        });
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let captured = Arc::clone(&captured);
+            let list_payload = list_payload.clone();
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                if key == "POST /owner/harnesses" {
+                    let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                    captured.lock().unwrap().push(parsed);
+                }
+                let (status, body) = match key.as_str() {
+                    "GET /owner/riders" => (200, r#"{"ok":true,"riders":[]}"#.to_string()),
+                    "GET /agent" => (200, format!(r#"{{"ok":true,"agent_id":"{DAEMON_AGENT_ID}"}}"#)),
+                    "GET /groups" => (200, r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.to_string()),
+                    "POST /groups/g1/members" | "POST /owner/agents/issue" | "POST /owner/harnesses" => {
+                        (200, r#"{"ok":true}"#.to_string())
+                    }
+                    "POST /owner/riders" => (
+                        200,
+                        r#"{"ok":true,"token":"rider-token","token_id":7,"family_id":7,"expires_at_unix":4102444800}"#.to_string(),
+                    ),
+                    "GET /owner/harnesses" => (200, list_payload.to_string()),
+                    _ => (500, r#"{"ok":false,"error":"unexpected"}"#.to_string()),
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+        let url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+
+        // 1. Default budgets: omitted from POST /owner/harnesses.
+        let dir_default = tempfile::tempdir().unwrap();
+        enrol_in_dir(
+            &client,
+            dir_default.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &EnrolWakeBudgets::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        // 2. Custom budgets + per-sender override: included in POST /owner/harnesses.
+        let dir_custom = tempfile::tempdir().unwrap();
+        let budgets = EnrolWakeBudgets {
+            max_wakes_per_hour: Some(30),
+            max_wakes_per_day: Some(200),
+            foreign_sender_overrides: vec![ForeignSenderWakeOverride {
+                sender_agent_id: sender_hex.clone(),
+                max_wakes_per_hour: 20,
+                max_wakes_per_day: 100,
+            }],
+        };
+        enrol_in_dir(
+            &client,
+            dir_custom.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &budgets,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // 3. renew_in-like flow: GET /owner/harnesses preserves overrides and caps on re-enrol.
+        let listed = client.get("/owner/harnesses").await.unwrap();
+        let h = &listed["harnesses"][0];
+        let preserved = EnrolWakeBudgets {
+            max_wakes_per_hour: h["max_wakes_per_hour"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok()),
+            max_wakes_per_day: h["max_wakes_per_day"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok()),
+            foreign_sender_overrides: serde_json::from_value(h["foreign_sender_overrides"].clone())
+                .unwrap(),
+        };
+        enrol_in_dir(
+            &client,
+            dir_custom.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &preserved,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let bodies = posted_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[0].get("max_wakes_per_hour").is_none());
+        assert!(bodies[0].get("max_wakes_per_day").is_none());
+        assert!(bodies[0].get("foreign_sender_overrides").is_none());
+
+        for idx in [1, 2] {
+            assert_eq!(bodies[idx]["max_wakes_per_hour"], 30);
+            assert_eq!(bodies[idx]["max_wakes_per_day"], 200);
+            assert_eq!(
+                bodies[idx]["foreign_sender_overrides"][0]["sender_agent_id"],
+                sender_hex
+            );
+            assert_eq!(
+                bodies[idx]["foreign_sender_overrides"][0]["max_wakes_per_hour"],
+                20
+            );
+            assert_eq!(
+                bodies[idx]["foreign_sender_overrides"][0]["max_wakes_per_day"],
+                100
+            );
+        }
+        let _ = tx.send(());
+    }
 }
 
 /// `x0x harness renew <label>` — owner-signed renewal when revoked or envelope exhausted.
@@ -782,31 +987,59 @@ pub async fn renew(
     validate_label(label)?;
     let data_dir = resolve_data_dir(instance)?;
     let prev = load_local_state(&data_dir, label)?;
-    let (auto_wake, allow_foreign_wake, foreign_wake_profile, existing_bin_path) = client
-        .get("/owner/harnesses")
-        .await
-        .ok()
-        .and_then(|v| {
-            v["harnesses"].as_array().and_then(|arr| {
-                arr.iter()
-                    .find(|h| h["label"].as_str() == Some(label))
-                    .map(|h| {
-                        let profile = h
-                            .get("foreign_wake_profile")
-                            .and_then(|p| {
-                                serde_json::from_value::<ForeignWakeProfile>(p.clone()).ok()
-                            })
-                            .unwrap_or_default();
-                        (
-                            h["auto_wake"].as_bool().unwrap_or(false),
-                            h["allow_foreign_wake"].as_bool().unwrap_or(false),
-                            profile,
-                            h["bin_path"].as_str().map(str::to_string),
-                        )
-                    })
+    let (auto_wake, allow_foreign_wake, foreign_wake_profile, existing_bin_path, wake_budgets) =
+        client
+            .get("/owner/harnesses")
+            .await
+            .ok()
+            .and_then(|v| {
+                v["harnesses"].as_array().and_then(|arr| {
+                    arr.iter()
+                        .find(|h| h["label"].as_str() == Some(label))
+                        .map(|h| {
+                            let profile = h
+                                .get("foreign_wake_profile")
+                                .and_then(|p| {
+                                    serde_json::from_value::<ForeignWakeProfile>(p.clone()).ok()
+                                })
+                                .unwrap_or_default();
+                            let overrides = h
+                                .get("foreign_sender_overrides")
+                                .and_then(|v| {
+                                    serde_json::from_value::<Vec<ForeignSenderWakeOverride>>(
+                                        v.clone(),
+                                    )
+                                    .ok()
+                                })
+                                .unwrap_or_default();
+                            let budgets = EnrolWakeBudgets {
+                                max_wakes_per_hour: h["max_wakes_per_hour"]
+                                    .as_u64()
+                                    .and_then(|n| usize::try_from(n).ok()),
+                                max_wakes_per_day: h["max_wakes_per_day"]
+                                    .as_u64()
+                                    .and_then(|n| usize::try_from(n).ok()),
+                                foreign_sender_overrides: overrides,
+                            };
+                            (
+                                h["auto_wake"].as_bool().unwrap_or(false),
+                                h["allow_foreign_wake"].as_bool().unwrap_or(false),
+                                profile,
+                                h["bin_path"].as_str().map(str::to_string),
+                                budgets,
+                            )
+                        })
+                })
             })
-        })
-        .unwrap_or((false, false, ForeignWakeProfile::Off, None));
+            .unwrap_or_else(|| {
+                (
+                    false,
+                    false,
+                    ForeignWakeProfile::Off,
+                    None,
+                    EnrolWakeBudgets::default(),
+                )
+            });
     let carry_bin_path = existing_bin_path
         .or(prev.bin_path)
         .filter(|p| is_executable_file(Path::new(p)));
@@ -823,6 +1056,7 @@ pub async fn renew(
         allow_foreign_wake,
         foreign_wake_profile,
         &prev.scopes,
+        &wake_budgets,
         true,
     )
     .await?;

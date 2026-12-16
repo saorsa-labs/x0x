@@ -2048,18 +2048,21 @@ mod tests {
                                 || req.contains("Authorization: Bearer sdk-test-token"),
                             "{req}"
                         );
+                        assert!(req.contains("max_wakes_per_hour"), "{req}");
+                        assert!(req.contains("max_wakes_per_day"), "{req}");
                         assert!(req.contains("max_foreign_wakes_per_sender_hour"), "{req}");
                         assert!(req.contains("max_foreign_wakes_per_sender_day"), "{req}");
+                        assert!(req.contains("foreign_sender_overrides"), "{req}");
                         (
                             "200 OK",
-                            r#"{"ok":true,"harness":{"label":"claude","allow_foreign_wake":true,"foreign_wake_profile":"text_only","max_foreign_wakes_per_sender_hour":2,"max_foreign_wakes_per_sender_day":10}}"#,
+                            r#"{"ok":true,"harness":{"label":"claude","allow_foreign_wake":true,"foreign_wake_profile":"text_only","max_wakes_per_hour":30,"max_wakes_per_day":200,"max_foreign_wakes_per_sender_hour":2,"max_foreign_wakes_per_sender_day":10,"foreign_sender_overrides":[{"sender_agent_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","max_wakes_per_hour":20,"max_wakes_per_day":100}]}}"#,
                         )
                     }
                     1 => {
                         assert!(req.starts_with("GET /owner/harnesses "), "{req}");
                         (
                             "200 OK",
-                            r#"{"ok":true,"harnesses":[{"label":"claude","allow_foreign_wake":true,"foreign_wake_profile":"text_only","max_foreign_wakes_per_sender_hour":2,"max_foreign_wakes_per_sender_day":10}]}"#,
+                            r#"{"ok":true,"harnesses":[{"label":"claude","allow_foreign_wake":true,"foreign_wake_profile":"text_only","max_wakes_per_hour":30,"max_wakes_per_day":200,"max_foreign_wakes_per_sender_hour":2,"max_foreign_wakes_per_sender_day":10,"foreign_sender_overrides":[{"sender_agent_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","max_wakes_per_hour":20,"max_wakes_per_day":100}]}]}"#,
                         )
                     }
                     2 => {
@@ -2102,8 +2105,15 @@ mod tests {
                     "sub_agent_id": "aa".repeat(32),
                     "group_id": "g1",
                     "bin": "claude",
+                    "max_wakes_per_hour": 30,
+                    "max_wakes_per_day": 200,
                     "max_foreign_wakes_per_sender_hour": 2,
                     "max_foreign_wakes_per_sender_day": 10,
+                    "foreign_sender_overrides": [{
+                        "sender_agent_id": "bb".repeat(32),
+                        "max_wakes_per_hour": 20,
+                        "max_wakes_per_day": 100,
+                    }],
                 }),
             )
             .await
@@ -2111,8 +2121,14 @@ mod tests {
         assert_eq!(post_resp["ok"], true);
         assert_eq!(post_resp["harness"]["allow_foreign_wake"], true);
         assert_eq!(post_resp["harness"]["foreign_wake_profile"], "text_only");
+        assert_eq!(post_resp["harness"]["max_wakes_per_hour"], 30);
+        assert_eq!(post_resp["harness"]["max_wakes_per_day"], 200);
         assert_eq!(post_resp["harness"]["max_foreign_wakes_per_sender_hour"], 2);
         assert_eq!(post_resp["harness"]["max_foreign_wakes_per_sender_day"], 10);
+        assert_eq!(
+            post_resp["harness"]["foreign_sender_overrides"][0]["max_wakes_per_hour"],
+            20
+        );
 
         let list_resp = client
             .get("/owner/harnesses")
@@ -2122,6 +2138,10 @@ mod tests {
         assert_eq!(
             list_resp["harnesses"][0]["max_foreign_wakes_per_sender_day"],
             10
+        );
+        assert_eq!(
+            list_resp["harnesses"][0]["foreign_sender_overrides"][0]["max_wakes_per_day"],
+            100
         );
 
         let err_403 = client
