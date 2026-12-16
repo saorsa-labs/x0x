@@ -4425,3 +4425,79 @@ async fn first_post_wake_failure_bounds_retry_delay_and_resumes_schedule_if_foll
         "expected step-7 backoff ~900s after scheduled follow-up fails, got {step7_delta}"
     );
 }
+
+#[tokio::test]
+async fn flapping_peer_rearms_wake_followup_cap_after_non_woken_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    outbox
+        .enqueue(
+            obligation("wake-flap-1", peer, NOW + 20_000_000),
+            no_record(),
+        )
+        .await;
+
+    let transport = ScriptedTransport::with((0..10).map(|_| Err(timeout())).collect());
+    let mut mono = 0u64;
+    for _ in 0..5 {
+        outbox
+            .step(at(NOW + mono, mono), &unknown, &transport)
+            .await;
+        mono = outbox.snapshot().await[0].next_retry_at_ms;
+    }
+    assert_eq!(transport.calls(), 5);
+    assert_eq!(outbox.snapshot().await[0].retry_count, 5);
+
+    // First wake: post-wake failure bounds the follow-up gap to <= 15s.
+    let wake1_t = mono.saturating_sub(50_000);
+    assert!(
+        outbox
+            .nudge_recipient(&peer, at(NOW + wake1_t, wake1_t))
+            .await
+    );
+    outbox
+        .step(at(NOW + wake1_t, wake1_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 6);
+    let after_wake1 = outbox.snapshot().await;
+    assert_eq!(after_wake1[0].retry_count, 6);
+    let capped_delta1 = after_wake1[0].next_retry_at_ms - wake1_t;
+    assert!(
+        capped_delta1 > 0 && capped_delta1 <= DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS,
+        "expected first capped follow-up <= {DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS}ms, got {capped_delta1}"
+    );
+
+    // Scheduled (non-woken) follow-up fails: full step-7 backoff resumes.
+    let followup1_t = after_wake1[0].next_retry_at_ms;
+    outbox
+        .step(at(NOW + followup1_t, followup1_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 7);
+    let after_followup1 = outbox.snapshot().await;
+    assert_eq!(after_followup1[0].retry_count, 7);
+    let step7_delta = after_followup1[0].next_retry_at_ms - followup1_t;
+    assert!(
+        (720_000..=1_080_000).contains(&step7_delta),
+        "expected step-7 backoff ~900s after scheduled follow-up fails, got {step7_delta}"
+    );
+
+    // Peer drops and returns: second wake's first post-wake failure is capped again.
+    let wake2_t = after_followup1[0].next_retry_at_ms.saturating_sub(50_000);
+    assert!(
+        outbox
+            .nudge_recipient(&peer, at(NOW + wake2_t, wake2_t))
+            .await
+    );
+    outbox
+        .step(at(NOW + wake2_t, wake2_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 8);
+    let after_wake2 = outbox.snapshot().await;
+    assert_eq!(after_wake2[0].retry_count, 8);
+    let capped_delta2 = after_wake2[0].next_retry_at_ms - wake2_t;
+    assert!(
+        capped_delta2 > 0 && capped_delta2 <= DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS,
+        "expected second-cycle post-wake follow-up <= {DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS}ms, got {capped_delta2}"
+    );
+}
