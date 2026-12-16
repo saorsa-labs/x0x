@@ -39,7 +39,38 @@ def write_executable(path: Path, contents: str) -> None:
     path.chmod(0o755)
 
 
-def fake_uname(path: Path, os_name: str = "Linux", arch: str = "x86_64") -> None:
+def fake_getconf(path: Path, glibc_version: str) -> None:
+    write_executable(
+        path / "getconf",
+        f"""#!/usr/bin/env sh
+case "$1" in
+    GNU_LIBC_VERSION) echo "glibc {glibc_version}" ;;
+    *) exit 1 ;;
+esac
+""",
+    )
+
+
+def fake_ldd(
+    path: Path, output: str, exit_code: int = 0, *, to_stderr: bool = False
+) -> None:
+    redir = " >&2" if to_stderr else ""
+    escaped = output.replace("'", "'\"'\"'")
+    write_executable(
+        path / "ldd",
+        f"""#!/usr/bin/env sh
+printf '%s'{redir} '{escaped}'
+exit {exit_code}
+""",
+    )
+
+
+def fake_uname(
+    path: Path,
+    os_name: str = "Linux",
+    arch: str = "x86_64",
+    glibc: str | None = "2.39",
+) -> None:
     write_executable(
         path / "uname",
         f"""#!/usr/bin/env sh
@@ -50,6 +81,8 @@ case "$1" in
 esac
 """,
     )
+    if os_name == "Linux" and glibc is not None:
+        fake_getconf(path, glibc)
 
 
 def fake_x0x(path: Path, extra_env: dict[str, str] | None = None) -> None:
@@ -1360,6 +1393,294 @@ exit 1
                 self.assertNotEqual(result.returncode, 0, output)
                 self.assertIn(f"invalid pinned release tag '{bad_tag}'", output)
                 self.assertFalse(fetched.exists())
+
+
+class InstallShellLibcAndAutostartTests(unittest.TestCase):
+    """Regression tests for Linux libc selection, loader-error probe handling,
+    and non-fatal autostart fallback in scripts/install.sh."""
+
+    def _run_install_with_env(
+        self,
+        tmp: Path,
+        *,
+        platform: str,
+        target_triple: str,
+        args: list[str] | None = None,
+        os_name: str = "Linux",
+        arch: str = "x86_64",
+        glibc: str | None = "2.39",
+        ldd_output: tuple[str, int, bool] | None = None,
+        probe_script: str | None = None,
+        installed_x0x_script: str | None = None,
+        autostart_rc: int = 0,
+    ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+        fake_bin = tmp / "fake-bin"
+        archive_dir = tmp / "archive" / f"x0x-{platform}"
+        home = tmp / "home"
+        files_dir = tmp / "files"
+        archive = tmp / f"x0x-{platform}.tar.gz"
+        fetched = tmp / "fetched.log"
+
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        home.mkdir(parents=True, exist_ok=True)
+        files_dir.mkdir(parents=True, exist_ok=True)
+
+        fake_uname(fake_bin, os_name=os_name, arch=arch, glibc=glibc)
+        if ldd_output is not None:
+            text, code, to_stderr = ldd_output
+            fake_ldd(fake_bin, text, exit_code=code, to_stderr=to_stderr)
+        write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+
+        if installed_x0x_script is not None:
+            install_bin = home / ".local" / "bin"
+            install_bin.mkdir(parents=True, exist_ok=True)
+            write_executable(install_bin / "x0x", installed_x0x_script)
+
+        if probe_script is None:
+            x0x_body = f"""#!/usr/bin/env sh
+if [ "$1" = "--verify-release-manifest" ]; then
+    exit 0
+fi
+for arg do
+    if [ "$arg" = "autostart" ]; then
+        if [ {autostart_rc} -ne 0 ]; then
+            echo "Error: systemctl --user unavailable" >&2
+        fi
+        exit {autostart_rc}
+    fi
+done
+exit 0
+"""
+        else:
+            x0x_body = probe_script
+
+        write_executable(archive_dir / "x0x", x0x_body)
+        write_executable(
+            archive_dir / "x0xd",
+            """#!/usr/bin/env sh
+NAME=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --name) shift; NAME="$1" ;;
+    esac
+    shift
+done
+DIR="${XDG_DATA_HOME:-$HOME/.local/share}/x0x${NAME:+-$NAME}"
+mkdir -p "$DIR"
+printf '%s\\n' "127.0.0.1:65535" > "$DIR/api.port"
+printf '%s' "test-token" > "$DIR/api-token"
+""",
+        )
+
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(archive_dir / "x0xd", arcname=f"x0x-{platform}/x0xd")
+            tar.add(archive_dir / "x0x", arcname=f"x0x-{platform}/x0x")
+
+        for name, data in signed_release_files(archive, target_triple=target_triple).items():
+            (files_dir / name).write_bytes(data)
+
+        write_executable(
+            fake_bin / "curl",
+            f"""#!/usr/bin/env sh
+OUT=""
+URL=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) shift; OUT="$1" ;;
+        http*) URL="$1" ;;
+    esac
+    shift
+done
+printf '%s\\n' "$URL" >> "{fetched}"
+if [ -n "$OUT" ]; then
+    case "$URL" in
+        *api.github.com/repos/*releases/latest) cat "{files_dir / 'latest.json'}" > "$OUT"; exit 0 ;;
+        *release-manifest.json.sig) cat "{files_dir / 'release-manifest.json.sig'}" > "$OUT"; exit 0 ;;
+        *release-manifest.json) cat "{files_dir / 'release-manifest.json'}" > "$OUT"; exit 0 ;;
+        *.sha256) cat "{files_dir / (archive.name + '.sha256')}" > "$OUT"; exit 0 ;;
+        *x0x-{platform}.tar.gz) cat "{archive}" > "$OUT"; exit 0 ;;
+        *) exit 22 ;;
+    esac
+fi
+case "$URL" in
+    */health) printf '%s\\n' '{{"ok":true,"version":"0.48.0","peers":0}}' ;;
+    */introduction) printf '%s\\n' '{{"agent_id":"abc123","identity_words":"one two three four"}}' ;;
+    *) exit 1 ;;
+esac
+""",
+        )
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "HOME": str(home),
+                "XDG_DATA_HOME": str(tmp / "data"),
+                "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+                "TMPDIR": str(tmp),
+                "SHELL": "/bin/bash",
+            }
+        )
+        result = subprocess.run(
+            ["sh", str(INSTALL_SH), *(args or [])],
+            cwd=ROOT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        return result, home, fetched
+
+    def test_x64_old_glibc_selects_musl_asset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, home, fetched = self._run_install_with_env(
+                Path(tmpdir),
+                platform="linux-x64-musl",
+                target_triple="x86_64-unknown-linux-musl",
+                args=["--no-start"],
+                glibc="2.36",
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("Platform: linux-x64-musl", result.stdout)
+            self.assertIn("detected glibc 2.36 (< 2.39)", result.stderr)
+            self.assertIn("x0x-linux-x64-musl.tar.gz", fetched.read_text(encoding="utf-8"))
+            self.assertTrue((home / ".local" / "bin" / "x0x").is_file())
+
+    def test_x64_glibc_239_selects_gnu_asset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, home, fetched = self._run_install_with_env(
+                Path(tmpdir),
+                platform="linux-x64-gnu",
+                target_triple="x86_64-unknown-linux-gnu",
+                args=["--no-start"],
+                glibc="2.39",
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("Platform: linux-x64-gnu", result.stdout)
+            self.assertIn("x0x-linux-x64-gnu.tar.gz", fetched.read_text(encoding="utf-8"))
+            self.assertTrue((home / ".local" / "bin" / "x0x").is_file())
+
+    def test_x64_musl_ldd_selects_musl_asset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, home, fetched = self._run_install_with_env(
+                Path(tmpdir),
+                platform="linux-x64-musl",
+                target_triple="x86_64-unknown-linux-musl",
+                args=["--no-start"],
+                glibc=None,
+                ldd_output=("musl libc (x86_64)\nVersion 1.2.5\n", 1, True),
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("Platform: linux-x64-musl", result.stdout)
+            self.assertIn("detected musl libc", result.stderr)
+            self.assertIn("x0x-linux-x64-musl.tar.gz", fetched.read_text(encoding="utf-8"))
+            self.assertTrue((home / ".local" / "bin" / "x0x").is_file())
+
+    def test_aarch64_non_glibc_or_old_glibc_refuses_without_download(self) -> None:
+        cases = (
+            ("musl", None, ("musl libc (aarch64)\nVersion 1.2.5\n", 1, True), "found: musl"),
+            ("old_glibc", "2.17", None, "found: glibc 2.17"),
+            ("unknown", None, None, "found: unknown C library"),
+        )
+        for name, glibc, ldd_out, detail in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmpdir:
+                result, home, fetched = self._run_install_with_env(
+                    Path(tmpdir),
+                    platform="linux-arm64-gnu",
+                    target_triple="aarch64-unknown-linux-gnu",
+                    args=["--no-start"],
+                    arch="aarch64",
+                    glibc=glibc,
+                    ldd_output=ldd_out,
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("requires glibc 2.18 or newer", result.stderr)
+                self.assertIn(detail, result.stderr)
+                self.assertIn("no aarch64 musl build", result.stderr)
+                self.assertIn("Nothing was installed.", result.stderr)
+                self.assertFalse(fetched.exists())
+                self.assertFalse((home / ".local" / "bin").exists())
+
+    def test_probe_loader_error_reports_libc_mismatch_not_tampering(self) -> None:
+        loader_probe = (
+            "#!/usr/bin/env sh\n"
+            "cat >&2 <<'EOF'\n"
+            "x0x: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.39' not found (required by x0x)\n"
+            "EOF\n"
+            "exit 1\n"
+        )
+        for mode in ("fallback", "installed"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmpdir:
+                result, home, _fetched = self._run_install_with_env(
+                    Path(tmpdir),
+                    platform="linux-x64-gnu",
+                    target_triple="x86_64-unknown-linux-gnu",
+                    args=["--no-start"],
+                    glibc="2.39",
+                    probe_script=loader_probe if mode == "fallback" else None,
+                    installed_x0x_script=loader_probe if mode == "installed" else None,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, output)
+                self.assertIn("version `GLIBC_2.39' not found", result.stderr)
+                self.assertIn(
+                    "the linux-x64-gnu build cannot run on this system (C library too old or missing). This is not a signature failure. Nothing was installed.",
+                    result.stderr,
+                )
+                self.assertNotIn("tampered", output)
+                self.assertNotIn("failed ML-DSA", output)
+                self.assertNotIn("ML-DSA-65", output)
+                self.assertNotIn("VERIFICATION FAILED", output)
+                if mode == "fallback":
+                    self.assertFalse((home / ".local" / "bin" / "x0x").exists())
+                else:
+                    self.assertEqual(
+                        (home / ".local" / "bin" / "x0x").read_text(encoding="utf-8"),
+                        loader_probe,
+                    )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_sig_probe = (
+                "#!/usr/bin/env sh\n"
+                "echo 'signature is invalid for this binary' >&2\n"
+                "exit 1\n"
+            )
+            result, _home, _fetched = self._run_install_with_env(
+                Path(tmpdir),
+                platform="linux-x64-gnu",
+                target_triple="x86_64-unknown-linux-gnu",
+                args=["--no-start"],
+                glibc="2.39",
+                probe_script=bad_sig_probe,
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn("VERIFICATION FAILED", result.stderr)
+            self.assertIn("failed ML-DSA signature verification", result.stderr)
+            self.assertIn("tampered", result.stderr)
+
+    def test_autostart_failure_warns_and_exits_zero_with_summary(self) -> None:
+        for extra_args in ([], ["--name", "alice"]):
+            with self.subTest(args=extra_args), tempfile.TemporaryDirectory() as tmpdir:
+                result, _home, _fetched = self._run_install_with_env(
+                    Path(tmpdir),
+                    platform="linux-x64-gnu",
+                    target_triple="x86_64-unknown-linux-gnu",
+                    args=[*extra_args, "--autostart"],
+                    glibc="2.39",
+                    autostart_rc=1,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("Warning: could not configure autostart on boot (exit 1).", result.stderr)
+                self.assertIn("will not start on boot", result.stderr)
+                self.assertIn("Try:", result.stdout)
+                self.assertIn("x0x is not on your PATH yet.", result.stdout)
 
 
 if __name__ == "__main__":

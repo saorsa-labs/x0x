@@ -10,7 +10,9 @@
 #   sh install.sh --no-start                          # install; do not start the daemon
 #
 # What it does:
-#   1. Detects platform (Linux/macOS, x64/arm64)
+#   1. Detects platform (Linux/macOS, x64/arm64; Linux x64 hosts older than
+#      glibc 2.39 — Debian 12, Ubuntu 22.04, RHEL 9, Alpine — get the static
+#      musl build; Linux aarch64 requires glibc 2.18+)
 #   2. Downloads latest release from GitHub
 #   3. Verifies its SHA-256, the sidecar checksum, the signed ML-DSA-65
 #      release manifest, whose version and channel must match the resolved
@@ -138,14 +140,109 @@ fi
 
 # ── Detect platform ──────────────────────────────────────────────────────────
 
+# Keep in step with .github/workflows/release.yml's linux-x64-gnu runner.
+GNU_X64_GLIBC_FLOOR="2.39"
+
+# Detect Linux libc before downloading.
+# Sets LIBC_KIND to "glibc", "musl", or "unknown", and GLIBC_VER to "MAJOR.MINOR" when glibc.
+detect_linux_libc() {
+    LIBC_KIND="unknown"
+    GLIBC_VER=""
+    if command -v getconf >/dev/null 2>&1; then
+        GC_OUT=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+        case "$GC_OUT" in
+            glibc\ [0-9]*.[0-9]*)
+                LIBC_KIND="glibc"
+                GLIBC_VER=$(printf '%s\n' "$GC_OUT" | awk '{print $2}')
+                return 0
+                ;;
+        esac
+    fi
+    if command -v ldd >/dev/null 2>&1; then
+        # musl `ldd --version` writes to stderr and exits 1; keep `|| true` for `set -e`.
+        LDD_OUT=$(ldd --version 2>&1 || true)
+        case "$LDD_OUT" in
+            *musl*)
+                LIBC_KIND="musl"
+                return 0
+                ;;
+            *GLIBC*|*"GNU libc"*|*glibc*)
+                GLIBC_VER=$(printf '%s\n' "$LDD_OUT" | awk 'NR==1 {print $NF}')
+                case "$GLIBC_VER" in
+                    [0-9]*.[0-9]*)
+                        LIBC_KIND="glibc"
+                        return 0
+                        ;;
+                    *)
+                        GLIBC_VER=""
+                        ;;
+                esac
+                ;;
+        esac
+    fi
+    for p in /lib/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
+        if [ -e "$p" ]; then
+            LIBC_KIND="musl"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# Return 0 iff version $1 >= $2 (compares MAJOR.MINOR).
+version_ge() {
+    case "$1:$2" in
+        [0-9]*.[0-9]*:[0-9]*.[0-9]*) ;;
+        *) return 1 ;;
+    esac
+    CUR_MAJ="${1%%.*}"
+    CUR_REST="${1#*.}"
+    CUR_MIN="${CUR_REST%%.*}"
+    MIN_MAJ="${2%%.*}"
+    MIN_REST="${2#*.}"
+    MIN_MIN="${MIN_REST%%.*}"
+    [ -n "$CUR_MAJ" ] && [ -n "$CUR_MIN" ] && [ -n "$MIN_MAJ" ] && [ -n "$MIN_MIN" ] || return 1
+    case "$CUR_MAJ$CUR_MIN$MIN_MAJ$MIN_MIN" in
+        *[!0-9]*) return 1 ;;
+    esac
+    [ "$CUR_MAJ" -gt "$MIN_MAJ" ] || { [ "$CUR_MAJ" -eq "$MIN_MAJ" ] && [ "$CUR_MIN" -ge "$MIN_MIN" ]; }
+}
+
 OS=$(uname -s)
 ARCH=$(uname -m)
 TARGET_TRIPLE=""
 case "$OS" in
     Linux)
+        detect_linux_libc
         case "$ARCH" in
-            x86_64)  PLATFORM="linux-x64-gnu"; TARGET_TRIPLE="x86_64-unknown-linux-gnu" ;;
-            aarch64) PLATFORM="linux-arm64-gnu"; TARGET_TRIPLE="aarch64-unknown-linux-gnu" ;;
+            x86_64)
+                if [ "$LIBC_KIND" = "glibc" ] && version_ge "$GLIBC_VER" "$GNU_X64_GLIBC_FLOOR"; then
+                    PLATFORM="linux-x64-gnu"; TARGET_TRIPLE="x86_64-unknown-linux-gnu"
+                else
+                    PLATFORM="linux-x64-musl"; TARGET_TRIPLE="x86_64-unknown-linux-musl"
+                    if [ "$LIBC_KIND" = "glibc" ]; then
+                        echo "Note: detected glibc $GLIBC_VER (< $GNU_X64_GLIBC_FLOOR); using static linux-x64-musl build." >&2
+                    elif [ "$LIBC_KIND" = "musl" ]; then
+                        echo "Note: detected musl libc; using static linux-x64-musl build." >&2
+                    else
+                        echo "Note: could not confirm glibc >= $GNU_X64_GLIBC_FLOOR; using static linux-x64-musl build." >&2
+                    fi
+                fi
+                ;;
+            aarch64)
+                if [ "$LIBC_KIND" != "glibc" ] || ! version_ge "$GLIBC_VER" "2.18"; then
+                    if [ "$LIBC_KIND" = "glibc" ]; then
+                        FOUND_LIBC="glibc $GLIBC_VER"
+                    elif [ "$LIBC_KIND" = "musl" ]; then
+                        FOUND_LIBC="musl"
+                    else
+                        FOUND_LIBC="unknown C library"
+                    fi
+                    echo "Error: x0x on aarch64 Linux requires glibc 2.18 or newer (found: $FOUND_LIBC). There is no aarch64 musl build. Nothing was installed." >&2
+                    exit 1
+                fi
+                PLATFORM="linux-arm64-gnu"; TARGET_TRIPLE="aarch64-unknown-linux-gnu"
+                ;;
             *) echo "Unsupported: $OS $ARCH"; exit 1 ;;
         esac ;;
     Darwin)
@@ -529,11 +626,13 @@ verify_archive_binaries() {
 # the release binary on a fallback.
 MANIFEST="$TMP/release-manifest.json"
 MANIFEST_SIG="$TMP/release-manifest.json.sig"
+PROBE_ERR="$TMP/probe.err"
+: > "$PROBE_ERR"
 VERIFY_BIN=""
 CODESIGN_X0X_VERIFIED=false
 PROBE_RC=0
 if [ -x "$BIN/x0x" ]; then
-    "$BIN/x0x" --verify-release-manifest "$MANIFEST" "$MANIFEST_SIG" >/dev/null 2>&1 || PROBE_RC=$?
+    "$BIN/x0x" --verify-release-manifest "$MANIFEST" "$MANIFEST_SIG" >/dev/null 2>"$PROBE_ERR" || PROBE_RC=$?
     if [ "$PROBE_RC" -ne 2 ]; then
         VERIFY_BIN="$BIN/x0x"
     fi
@@ -555,9 +654,11 @@ if [ -z "$VERIFY_BIN" ]; then
     CODESIGN_X0X_VERIFIED=true
     VERIFY_BIN="$PROBE"
     PROBE_RC=0
-    "$VERIFY_BIN" --verify-release-manifest "$MANIFEST" "$MANIFEST_SIG" || PROBE_RC=$?
+    : > "$PROBE_ERR"
+    "$VERIFY_BIN" --verify-release-manifest "$MANIFEST" "$MANIFEST_SIG" 2>"$PROBE_ERR" || PROBE_RC=$?
 fi
 if [ "$PROBE_RC" -eq 126 ] || [ "$PROBE_RC" -eq 127 ]; then
+    [ -s "$PROBE_ERR" ] && cat "$PROBE_ERR" >&2
     echo "Error: cannot execute $VERIFY_BIN to verify the release (noexec mount or bad interpreter?); nothing installed." >&2
     if [ "$VERIFY_BIN" = "$BIN/x0x" ]; then
         echo "The installed x0x is unusable. Remove $BIN/x0x and re-run to repair the install." >&2
@@ -565,6 +666,7 @@ if [ "$PROBE_RC" -eq 126 ] || [ "$PROBE_RC" -eq 127 ]; then
     exit 1
 fi
 if [ "$PROBE_RC" -ge 128 ]; then
+    [ -s "$PROBE_ERR" ] && cat "$PROBE_ERR" >&2
     echo "Error: the verifier $VERIFY_BIN was killed by signal $((PROBE_RC - 128)); nothing installed." >&2
     if [ "$VERIFY_BIN" = "$BIN/x0x" ]; then
         echo "The installed x0x did not survive its own verification run (wrong architecture, bad code signature). Remove $BIN/x0x and re-run to repair the install." >&2
@@ -572,6 +674,15 @@ if [ "$PROBE_RC" -ge 128 ]; then
     exit 1
 fi
 if [ "$PROBE_RC" -ne 0 ]; then
+    if [ -s "$PROBE_ERR" ] && grep -Eq 'version `GLIBC_|GLIBC_[0-9]|error while loading shared libraries|Error relocating|not found|cannot execute' "$PROBE_ERR" 2>/dev/null; then
+        cat "$PROBE_ERR" >&2
+        echo "Error: the $PLATFORM build cannot run on this system (C library too old or missing). This is not a signature failure. Nothing was installed." >&2
+        if [ "$VERIFY_BIN" = "$BIN/x0x" ]; then
+            echo "The installed x0x is unusable. Remove $BIN/x0x and re-run to repair the install." >&2
+        fi
+        exit 1
+    fi
+    [ -s "$PROBE_ERR" ] && cat "$PROBE_ERR" >&2
     verify_failed "release-manifest.json failed ML-DSA signature verification"
 fi
 if [ "$VERIFY_BIN" = "$BIN/x0x" ]; then
@@ -828,10 +939,23 @@ echo "  Details:  $CLI_HINT health   and   $CLI_HINT agent"
 
 if [ "$AUTOSTART" = true ]; then
     echo ""
+    AUTOSTART_RC=0
     if [ -n "$NAME" ]; then
-        "$XOX" --name "$NAME" autostart
+        "$XOX" --name "$NAME" autostart || AUTOSTART_RC=$?
     else
-        "$XOX" autostart
+        "$XOX" autostart || AUTOSTART_RC=$?
+    fi
+    if [ "$AUTOSTART_RC" -ne 0 ]; then
+        echo "Warning: could not configure autostart on boot (exit $AUTOSTART_RC)." >&2
+        if [ "$OS" = "Linux" ]; then
+            echo "  Linux --autostart requires a running systemd user session (not available in most containers or WSL without systemd)." >&2
+        fi
+        echo "  x0x is installed and running now, but it will not start on boot. To start it manually, run:" >&2
+        if [ -n "$NAME" ]; then
+            echo "    $XOXD --name $NAME   (or: $CLI_HINT start)" >&2
+        else
+            echo "    $XOXD   (or: $CLI_HINT start)" >&2
+        fi
     fi
 fi
 
