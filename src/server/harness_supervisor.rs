@@ -46,6 +46,13 @@ const WAKE_TIMEOUT_SECS: u64 = 600;
 const AUTO_REPLY_SEND_TIMEOUT_SECS: u64 = 300;
 const IN_FLIGHT_RECORD_MAX_AGE_SECS: u64 = WAKE_TIMEOUT_SECS + AUTO_REPLY_SEND_TIMEOUT_SECS;
 const FAILURE_NOTICE_COOLDOWN_SECS: u64 = 60;
+/// Per-(harness, sender_agent_id, outcome) suppression window for refusal and rate-limit events on `x0x::harness::audit`.
+const FOREIGN_WAKE_AUDIT_WINDOW_SECS: u64 = 300;
+/// Maximum number of distinct `(harness, sender_agent_id, outcome)` keys tracked before evicting the least-recently-used key.
+const FOREIGN_WAKE_AUDIT_MAX_KEYS: usize = 1024;
+/// Global cap on refusal and rate-limit `x0x::harness::audit` lines emitted per minute across all keys.
+const FOREIGN_WAKE_AUDIT_GLOBAL_CAP_PER_MIN: usize = 60;
+const FOREIGN_WAKE_AUDIT_GLOBAL_WINDOW_SECS: u64 = 60;
 const CATCHUP_MAX_AGE_MS: i64 = 15 * 60 * 1_000;
 const HISTORY_QUERY_PAGE_SIZE: usize = 50;
 const HARNESS_WAKE_QUEUE_CAPACITY: usize = 32;
@@ -488,26 +495,72 @@ where
     vars
 }
 
-fn emit_foreign_wake_audit(
+fn is_rate_limited_audit_outcome(outcome: &str) -> bool {
+    outcome.starts_with("refused_") || outcome.starts_with("rate_limited")
+}
+
+fn emit_foreign_wake_audit_event(
     harness_label: &str,
     sender_agent_id: &str,
     profile: ForeignWakeProfile,
     tools_off_flags: &[&str],
     outcome: &str,
+    suppressed: u64,
 ) {
     let flags_rendered = tools_off_flags
         .iter()
         .map(|f| if f.is_empty() { "\"\"" } else { *f })
         .collect::<Vec<_>>()
         .join(" ");
-    tracing::info!(
-        target: "x0x::harness::audit",
-        harness = %harness_label,
-        sender_agent_id = %sender_agent_id,
-        profile = %profile.as_str(),
-        tools_off_flags = %flags_rendered,
-        outcome = %outcome,
-        "foreign harness wake"
+    if suppressed > 0 {
+        tracing::info!(
+            target: "x0x::harness::audit",
+            harness = %harness_label,
+            sender_agent_id = %sender_agent_id,
+            profile = %profile.as_str(),
+            tools_off_flags = %flags_rendered,
+            outcome = %outcome,
+            suppressed,
+            "foreign harness wake"
+        );
+    } else {
+        tracing::info!(
+            target: "x0x::harness::audit",
+            harness = %harness_label,
+            sender_agent_id = %sender_agent_id,
+            profile = %profile.as_str(),
+            tools_off_flags = %flags_rendered,
+            outcome = %outcome,
+            "foreign harness wake"
+        );
+    }
+}
+
+async fn emit_foreign_wake_audit(
+    registry: &Arc<Mutex<HarnessRegistry>>,
+    harness_label: &str,
+    sender_agent_id: &str,
+    profile: ForeignWakeProfile,
+    tools_off_flags: &[&str],
+    outcome: &str,
+    now_unix: u64,
+) {
+    let suppressed = if is_rate_limited_audit_outcome(outcome) {
+        let mut reg = registry.lock().await;
+        match reg.check_foreign_wake_audit(harness_label, sender_agent_id, outcome, now_unix) {
+            Some(suppressed) => suppressed,
+            None => return,
+        }
+    } else {
+        0
+    };
+    emit_foreign_wake_audit_event(
+        harness_label,
+        sender_agent_id,
+        profile,
+        tools_off_flags,
+        outcome,
+        suppressed,
     );
 }
 
@@ -1219,6 +1272,7 @@ pub(super) struct HarnessRegistry {
     last_wake_errors: HashMap<String, String>,
     last_failure_notices: HashMap<(String, WakeFailureKind), u64>,
     last_retry_notices: HashMap<String, u64>,
+    foreign_wake_audit_limiter: ForeignWakeAuditLimiter,
 }
 
 impl HarnessRegistry {
@@ -1243,6 +1297,7 @@ impl HarnessRegistry {
             last_wake_errors: HashMap::new(),
             last_failure_notices: HashMap::new(),
             last_retry_notices: HashMap::new(),
+            foreign_wake_audit_limiter: ForeignWakeAuditLimiter::default(),
         }
     }
 
@@ -1392,6 +1447,7 @@ impl HarnessRegistry {
         self.last_wake_errors.remove(label);
         self.last_failure_notices.retain(|(l, _), _| l != label);
         self.last_retry_notices.remove(label);
+        self.foreign_wake_audit_limiter.remove_harness(label);
         self.foreign_sender_agent_wake_timestamps.remove(label);
         self.foreign_sender_user_wake_timestamps.remove(label);
         let before = self.in_flight.len();
@@ -1453,6 +1509,22 @@ impl HarnessRegistry {
         }
         self.last_retry_notices.insert(label.to_string(), now_unix);
         true
+    }
+
+    fn check_foreign_wake_audit(
+        &mut self,
+        harness_label: &str,
+        sender_agent_id: &str,
+        outcome: &str,
+        now_unix: u64,
+    ) -> Option<u64> {
+        self.foreign_wake_audit_limiter
+            .check(harness_label, sender_agent_id, outcome, now_unix)
+    }
+
+    #[cfg(test)]
+    fn set_foreign_wake_audit_limiter(&mut self, limiter: ForeignWakeAuditLimiter) {
+        self.foreign_wake_audit_limiter = limiter;
     }
 
     #[cfg(test)]
@@ -2008,6 +2080,140 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedKeySet<K> {
             }
         }
         true
+    }
+}
+
+type ForeignWakeAuditKey = (String, String, String);
+
+struct ForeignWakeAuditEntry {
+    last_emitted_unix: u64,
+    suppressed: u64,
+}
+
+struct ForeignWakeAuditLimiter {
+    window_secs: u64,
+    max_keys: usize,
+    global_cap_per_min: usize,
+    global_window_secs: u64,
+    entries: HashMap<ForeignWakeAuditKey, ForeignWakeAuditEntry>,
+    order: VecDeque<ForeignWakeAuditKey>,
+    global_emits: VecDeque<u64>,
+    global_suppressed: u64,
+}
+
+impl Default for ForeignWakeAuditLimiter {
+    fn default() -> Self {
+        Self::new(
+            FOREIGN_WAKE_AUDIT_WINDOW_SECS,
+            FOREIGN_WAKE_AUDIT_MAX_KEYS,
+            FOREIGN_WAKE_AUDIT_GLOBAL_CAP_PER_MIN,
+            FOREIGN_WAKE_AUDIT_GLOBAL_WINDOW_SECS,
+        )
+    }
+}
+
+impl ForeignWakeAuditLimiter {
+    fn new(
+        window_secs: u64,
+        max_keys: usize,
+        global_cap_per_min: usize,
+        global_window_secs: u64,
+    ) -> Self {
+        Self {
+            window_secs,
+            max_keys,
+            global_cap_per_min,
+            global_window_secs,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            global_emits: VecDeque::new(),
+            global_suppressed: 0,
+        }
+    }
+
+    fn touch_order(&mut self, key: &ForeignWakeAuditKey) {
+        if self.order.back() == Some(key) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().rposition(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+    }
+
+    fn prune_global(&mut self, now_unix: u64) {
+        while let Some(&oldest) = self.global_emits.front() {
+            if now_unix.saturating_sub(oldest) >= self.global_window_secs {
+                self.global_emits.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn check(
+        &mut self,
+        harness_label: &str,
+        sender_agent_id: &str,
+        outcome: &str,
+        now_unix: u64,
+    ) -> Option<u64> {
+        let key = (
+            harness_label.to_string(),
+            sender_agent_id.to_string(),
+            outcome.to_string(),
+        );
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if now_unix.saturating_sub(entry.last_emitted_unix) < self.window_secs {
+                entry.suppressed = entry.suppressed.saturating_add(1);
+                self.touch_order(&key);
+                return None;
+            }
+        }
+
+        self.prune_global(now_unix);
+        if self.global_emits.len() >= self.global_cap_per_min {
+            self.global_suppressed = self.global_suppressed.saturating_add(1);
+            // Do not insert unseen keys while globally capped so a flood cannot evict tracked keys.
+            if self.entries.contains_key(&key) {
+                self.touch_order(&key);
+            }
+            return None;
+        }
+
+        let global_carried = std::mem::take(&mut self.global_suppressed);
+        let suppressed = if let Some(entry) = self.entries.get_mut(&key) {
+            let carried = entry.suppressed.saturating_add(global_carried);
+            entry.last_emitted_unix = now_unix;
+            entry.suppressed = 0;
+            self.touch_order(&key);
+            carried
+        } else {
+            if self.max_keys > 0 {
+                self.entries.insert(
+                    key.clone(),
+                    ForeignWakeAuditEntry {
+                        last_emitted_unix: now_unix,
+                        suppressed: 0,
+                    },
+                );
+                self.order.push_back(key);
+                while self.order.len() > self.max_keys {
+                    if let Some(oldest) = self.order.pop_front() {
+                        self.entries.remove(&oldest);
+                    }
+                }
+            }
+            global_carried
+        };
+
+        self.global_emits.push_back(now_unix);
+        Some(suppressed)
+    }
+
+    fn remove_harness(&mut self, harness_label: &str) {
+        self.entries.retain(|(h, _, _), _| h != harness_label);
+        self.order.retain(|(h, _, _)| h != harness_label);
     }
 }
 
@@ -3193,12 +3399,15 @@ async fn run_harness_worker(
                     ForeignWakeDecision::Allow { sender_user_id } => Some(sender_user_id),
                     ForeignWakeDecision::Deny { reason } => {
                         emit_foreign_wake_audit(
+                            &registry,
                             &current_entry.label,
                             job.sender.full_id(),
                             current_entry.foreign_wake_profile,
                             &[],
                             reason,
-                        );
+                            unix_now_secs(),
+                        )
+                        .await;
                         break false;
                     }
                 }
@@ -3242,12 +3451,15 @@ async fn run_harness_worker(
                     if !job.sender.same_owner {
                         let reason = rate_limit_audit_reason(exceeded.scope);
                         emit_foreign_wake_audit(
+                            &registry,
                             &active_entry.label,
                             job.sender.full_id(),
                             active_entry.foreign_wake_profile,
                             &[],
                             reason,
-                        );
+                            now_unix,
+                        )
+                        .await;
                     }
                     if exceeded.scope == RateLimitScope::Harness {
                         report_wake_failure(
@@ -3526,12 +3738,15 @@ async fn recover_in_flight_wakes(
                             };
                             if let Err(exceeded) = budget_res {
                                 emit_foreign_wake_audit(
+                                    &ctx.registry,
                                     &entry.label,
                                     sender.full_id(),
                                     entry.foreign_wake_profile,
                                     &[],
                                     rate_limit_audit_reason(exceeded.scope),
-                                );
+                                    now_unix,
+                                )
+                                .await;
                                 let _ = clear_in_flight_unlocked(
                                     &ctx.registry,
                                     rec.row_id,
@@ -3545,12 +3760,15 @@ async fn recover_in_flight_wakes(
                         }
                         ForeignWakeDecision::Deny { reason } => {
                             emit_foreign_wake_audit(
+                                &ctx.registry,
                                 &entry.label,
                                 sender.full_id(),
                                 entry.foreign_wake_profile,
                                 &[],
                                 reason,
-                            );
+                                now_unix,
+                            )
+                            .await;
                             let _ = clear_in_flight_unlocked(
                                 &ctx.registry,
                                 rec.row_id,
@@ -3886,12 +4104,15 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
             let key = foreign_auth_key(item.entry_idx, &item.sender);
             if let Some(&exceeded) = pre_budget_denied.get(&key) {
                 emit_foreign_wake_audit(
+                    &ctx.registry,
                     &entry.label,
                     item.sender.full_id(),
                     entry.foreign_wake_profile,
                     &[],
                     rate_limit_audit_reason(exceeded.scope),
-                );
+                    now_unix,
+                )
+                .await;
                 tracing::warn!(
                     harness = %entry.label,
                     sender = %item.sender.full_id(),
@@ -3905,22 +4126,28 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                 Some(ForeignWakeDecision::Allow { sender_user_id }) => sender_user_id.clone(),
                 Some(ForeignWakeDecision::Deny { reason }) => {
                     emit_foreign_wake_audit(
+                        &ctx.registry,
                         &entry.label,
                         item.sender.full_id(),
                         entry.foreign_wake_profile,
                         &[],
                         reason,
-                    );
+                        now_unix,
+                    )
+                    .await;
                     continue;
                 }
                 None => {
                     emit_foreign_wake_audit(
+                        &ctx.registry,
                         &entry.label,
                         item.sender.full_id(),
                         entry.foreign_wake_profile,
                         &[],
                         "refused_evidence_busy",
-                    );
+                        now_unix,
+                    )
+                    .await;
                     continue;
                 }
             };
@@ -3950,12 +4177,15 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
             };
             if let Err(exceeded) = budget_res {
                 emit_foreign_wake_audit(
+                    &ctx.registry,
                     &entry.label,
                     item.sender.full_id(),
                     entry.foreign_wake_profile,
                     &[],
                     rate_limit_audit_reason(exceeded.scope),
-                );
+                    now_unix,
+                )
+                .await;
                 tracing::warn!(
                     harness = %entry.label,
                     sender = %item.sender.full_id(),
@@ -4530,12 +4760,15 @@ where
 {
     if !sender.same_owner && !entry.allows_foreign_wake() {
         emit_foreign_wake_audit(
+            registry,
             &entry.label,
             sender.full_id(),
             entry.foreign_wake_profile,
             &[],
             "refused_profile_off",
-        );
+            now_unix,
+        )
+        .await;
         let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
         return false;
     }
@@ -4546,12 +4779,15 @@ where
                 entry.bin
             );
             emit_foreign_wake_audit(
+                registry,
                 &entry.label,
                 sender.full_id(),
                 entry.foreign_wake_profile,
                 &[],
                 "refused_unsupported_cli",
-            );
+                now_unix,
+            )
+            .await;
             report_wake_failure_with(
                 registry,
                 &entry.label,
@@ -4581,12 +4817,15 @@ where
                     entry.bin
                 );
                 emit_foreign_wake_audit(
+                    registry,
                     &entry.label,
                     sender.full_id(),
                     entry.foreign_wake_profile,
                     &[],
                     "refused_unsupported_cli",
-                );
+                    now_unix,
+                )
+                .await;
                 report_wake_failure_with(
                     registry,
                     &entry.label,
@@ -4617,12 +4856,15 @@ where
         Err(searched_dirs) => {
             if let Some(spec) = foreign_spec {
                 emit_foreign_wake_audit(
+                    registry,
                     &entry.label,
                     sender.full_id(),
                     entry.foreign_wake_profile,
                     spec.tools_off_flags,
                     "binary_not_found",
-                );
+                    now_unix,
+                )
+                .await;
             }
             let searched = format!(
                 "bin={:?}, searched={}",
@@ -4651,12 +4893,15 @@ where
             Ok(dir) => Some(dir),
             Err(err) => {
                 emit_foreign_wake_audit(
+                    registry,
                     &entry.label,
                     sender.full_id(),
                     entry.foreign_wake_profile,
                     spec.tools_off_flags,
                     "temp_dir_error",
-                );
+                    now_unix,
+                )
+                .await;
                 let extra = format!("temp_dir_error={err}");
                 report_wake_failure_with(
                     registry,
@@ -4732,12 +4977,15 @@ where
         HarnessChildOutcome::ShutdownInterrupted => {
             if let Some(spec) = foreign_spec {
                 emit_foreign_wake_audit(
+                    registry,
                     &entry.label,
                     sender.full_id(),
                     entry.foreign_wake_profile,
                     spec.tools_off_flags,
                     "shutdown_interrupted",
-                );
+                    now_unix,
+                )
+                .await;
             }
             tracing::error!(
                 harness = %entry.label,
@@ -4755,12 +5003,15 @@ where
         } => {
             if let Some(spec) = foreign_spec {
                 emit_foreign_wake_audit(
+                    registry,
                     &entry.label,
                     sender.full_id(),
                     entry.foreign_wake_profile,
                     spec.tools_off_flags,
                     kind.as_str(),
-                );
+                    now_unix,
+                )
+                .await;
             }
             let extra = match (kind, spawn_error) {
                 (WakeFailureKind::SpawnError, Some(err)) => {
@@ -4799,23 +5050,29 @@ where
     if sent {
         if let Some(spec) = foreign_spec {
             emit_foreign_wake_audit(
+                registry,
                 &entry.label,
                 sender.full_id(),
                 entry.foreign_wake_profile,
                 spec.tools_off_flags,
                 "ok",
-            );
+                now_unix,
+            )
+            .await;
         }
         let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
     } else if *shutdown_rx.borrow() {
         if let Some(spec) = foreign_spec {
             emit_foreign_wake_audit(
+                registry,
                 &entry.label,
                 sender.full_id(),
                 entry.foreign_wake_profile,
                 spec.tools_off_flags,
                 "shutdown_interrupted",
-            );
+                now_unix,
+            )
+            .await;
         }
         tracing::error!(
             harness = %entry.label,
@@ -4826,12 +5083,15 @@ where
     } else {
         if let Some(spec) = foreign_spec {
             emit_foreign_wake_audit(
+                registry,
                 &entry.label,
                 sender.full_id(),
                 entry.foreign_wake_profile,
                 spec.tools_off_flags,
                 "reply_send_failed",
-            );
+                now_unix,
+            )
+            .await;
         }
         let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
         report_wake_failure_with(
@@ -10027,6 +10287,11 @@ mod tests {
                 .insert(field.name().to_string(), value.to_string());
         }
 
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.fields
+                .insert(field.name().to_string(), value.to_string());
+        }
+
         fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
             self.fields
                 .insert(field.name().to_string(), format!("{value:?}"));
@@ -10706,6 +10971,645 @@ mod tests {
         );
         assert_eq!(meta["HAS_CARGO_MANIFEST"], "1");
         assert!(capture.events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn foreign_wake_audit_repeated_denies_suppressed_and_carry_count_after_window() {
+        use tracing_subscriber::prelude::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capture = AuditEventCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let reg = Arc::new(Mutex::new(
+                    HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await,
+                ));
+                let sender_a = "ab".repeat(32);
+                for (outcome, base_ts) in [
+                    ("refused_untrusted_sender", 1_000_u64),
+                    ("rate_limited_sender_agent", 2_000_u64),
+                ] {
+                    emit_foreign_wake_audit(
+                        &reg,
+                        "claude",
+                        &sender_a,
+                        ForeignWakeProfile::TextOnly,
+                        &[],
+                        outcome,
+                        base_ts,
+                    )
+                    .await;
+                    emit_foreign_wake_audit(
+                        &reg,
+                        "claude",
+                        &sender_a,
+                        ForeignWakeProfile::TextOnly,
+                        &[],
+                        outcome,
+                        base_ts + 10,
+                    )
+                    .await;
+                    emit_foreign_wake_audit(
+                        &reg,
+                        "claude",
+                        &sender_a,
+                        ForeignWakeProfile::TextOnly,
+                        &[],
+                        outcome,
+                        base_ts + FOREIGN_WAKE_AUDIT_WINDOW_SECS - 1,
+                    )
+                    .await;
+                    emit_foreign_wake_audit(
+                        &reg,
+                        "claude",
+                        &sender_a,
+                        ForeignWakeProfile::TextOnly,
+                        &[],
+                        outcome,
+                        base_ts + FOREIGN_WAKE_AUDIT_WINDOW_SECS,
+                    )
+                    .await;
+                    emit_foreign_wake_audit(
+                        &reg,
+                        "claude",
+                        &sender_a,
+                        ForeignWakeProfile::TextOnly,
+                        &[],
+                        outcome,
+                        base_ts + FOREIGN_WAKE_AUDIT_WINDOW_SECS * 2,
+                    )
+                    .await;
+                }
+            })
+        });
+
+        let events = capture.events.lock().unwrap();
+        assert_eq!(events.len(), 6);
+
+        assert_eq!(
+            events[0].get("outcome").map(String::as_str),
+            Some("refused_untrusted_sender")
+        );
+        assert_eq!(events[0].get("suppressed"), None);
+
+        assert_eq!(
+            events[1].get("outcome").map(String::as_str),
+            Some("refused_untrusted_sender")
+        );
+        assert_eq!(events[1].get("suppressed").map(String::as_str), Some("2"));
+
+        assert_eq!(
+            events[2].get("outcome").map(String::as_str),
+            Some("refused_untrusted_sender")
+        );
+        assert_eq!(events[2].get("suppressed"), None);
+
+        assert_eq!(
+            events[3].get("outcome").map(String::as_str),
+            Some("rate_limited_sender_agent")
+        );
+        assert_eq!(events[3].get("suppressed"), None);
+
+        assert_eq!(
+            events[4].get("outcome").map(String::as_str),
+            Some("rate_limited_sender_agent")
+        );
+        assert_eq!(events[4].get("suppressed").map(String::as_str), Some("2"));
+
+        assert_eq!(
+            events[5].get("outcome").map(String::as_str),
+            Some("rate_limited_sender_agent")
+        );
+        assert_eq!(events[5].get("suppressed"), None);
+    }
+
+    #[test]
+    fn foreign_wake_audit_distinct_sender_outcome_harness_each_log() {
+        use tracing_subscriber::prelude::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capture = AuditEventCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let sender1 = "11".repeat(32);
+        let sender2 = "22".repeat(32);
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let reg = Arc::new(Mutex::new(
+                    HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await,
+                ));
+                let combos = [
+                    ("claude", sender1.as_str(), "refused_untrusted_sender"),
+                    ("claude", sender2.as_str(), "refused_untrusted_sender"),
+                    ("claude", sender1.as_str(), "refused_sender_revoked"),
+                    ("claude-2", sender1.as_str(), "refused_untrusted_sender"),
+                ];
+                for &(harness, sender, outcome) in &combos {
+                    emit_foreign_wake_audit(
+                        &reg,
+                        harness,
+                        sender,
+                        ForeignWakeProfile::TextOnly,
+                        &[],
+                        outcome,
+                        5_000,
+                    )
+                    .await;
+                    emit_foreign_wake_audit(
+                        &reg,
+                        harness,
+                        sender,
+                        ForeignWakeProfile::TextOnly,
+                        &[],
+                        outcome,
+                        5_010,
+                    )
+                    .await;
+                }
+            })
+        });
+
+        let events = capture.events.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].get("harness").map(String::as_str), Some("claude"));
+        assert_eq!(
+            events[0].get("sender_agent_id").map(String::as_str),
+            Some(sender1.as_str())
+        );
+        assert_eq!(
+            events[0].get("outcome").map(String::as_str),
+            Some("refused_untrusted_sender")
+        );
+
+        assert_eq!(
+            events[1].get("sender_agent_id").map(String::as_str),
+            Some(sender2.as_str())
+        );
+        assert_eq!(
+            events[2].get("outcome").map(String::as_str),
+            Some("refused_sender_revoked")
+        );
+        assert_eq!(
+            events[3].get("harness").map(String::as_str),
+            Some("claude-2")
+        );
+    }
+
+    #[test]
+    fn foreign_wake_audit_lru_eviction_when_full() {
+        use tracing_subscriber::prelude::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capture = AuditEventCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let s0 = "a0".repeat(32);
+        let s1 = "a1".repeat(32);
+        let s2 = "a2".repeat(32);
+        let s3 = "a3".repeat(32);
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let reg = Arc::new(Mutex::new(
+                    HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await,
+                ));
+                reg.lock()
+                    .await
+                    .set_foreign_wake_audit_limiter(ForeignWakeAuditLimiter::new(
+                        FOREIGN_WAKE_AUDIT_WINDOW_SECS,
+                        3,
+                        FOREIGN_WAKE_AUDIT_GLOBAL_CAP_PER_MIN,
+                        FOREIGN_WAKE_AUDIT_GLOBAL_WINDOW_SECS,
+                    ));
+
+                for sender in [&s0, &s1, &s2] {
+                    emit_foreign_wake_audit(
+                        &reg,
+                        "claude",
+                        sender,
+                        ForeignWakeProfile::TextOnly,
+                        &[],
+                        "refused_untrusted_sender",
+                        1_000,
+                    )
+                    .await;
+                }
+                emit_foreign_wake_audit(
+                    &reg,
+                    "claude",
+                    &s0,
+                    ForeignWakeProfile::TextOnly,
+                    &[],
+                    "refused_untrusted_sender",
+                    1_005,
+                )
+                .await;
+                emit_foreign_wake_audit(
+                    &reg,
+                    "claude",
+                    &s3,
+                    ForeignWakeProfile::TextOnly,
+                    &[],
+                    "refused_untrusted_sender",
+                    1_010,
+                )
+                .await;
+                emit_foreign_wake_audit(
+                    &reg,
+                    "claude",
+                    &s0,
+                    ForeignWakeProfile::TextOnly,
+                    &[],
+                    "refused_untrusted_sender",
+                    1_015,
+                )
+                .await;
+                emit_foreign_wake_audit(
+                    &reg,
+                    "claude",
+                    &s1,
+                    ForeignWakeProfile::TextOnly,
+                    &[],
+                    "refused_untrusted_sender",
+                    1_015,
+                )
+                .await;
+
+                let mut full_limiter = ForeignWakeAuditLimiter::default();
+                for i in 0..FOREIGN_WAKE_AUDIT_MAX_KEYS {
+                    let ts = 10_000 + u64::try_from(i / 60).unwrap() * 60;
+                    assert_eq!(
+                        full_limiter.check(
+                            "claude",
+                            &format!("sender-{i:04}"),
+                            "refused_untrusted_sender",
+                            ts
+                        ),
+                        Some(0)
+                    );
+                }
+                assert_eq!(full_limiter.entries.len(), FOREIGN_WAKE_AUDIT_MAX_KEYS);
+                assert_eq!(full_limiter.order.len(), FOREIGN_WAKE_AUDIT_MAX_KEYS);
+                let final_ts =
+                    10_000 + u64::try_from(FOREIGN_WAKE_AUDIT_MAX_KEYS / 60 + 1).unwrap() * 60;
+                assert_eq!(
+                    full_limiter.check(
+                        "claude",
+                        "sender-0000",
+                        "refused_untrusted_sender",
+                        final_ts
+                    ),
+                    Some(0)
+                );
+                assert_eq!(
+                    full_limiter.check(
+                        "claude",
+                        "sender-0000",
+                        "refused_untrusted_sender",
+                        final_ts + 1
+                    ),
+                    None
+                );
+                assert_eq!(
+                    full_limiter.check(
+                        "claude",
+                        "sender-1024",
+                        "refused_untrusted_sender",
+                        final_ts + 2
+                    ),
+                    Some(0)
+                );
+                assert_eq!(full_limiter.entries.len(), FOREIGN_WAKE_AUDIT_MAX_KEYS);
+                assert_eq!(full_limiter.order.len(), FOREIGN_WAKE_AUDIT_MAX_KEYS);
+                assert!(!full_limiter.entries.contains_key(&(
+                    "claude".to_string(),
+                    "sender-0001".to_string(),
+                    "refused_untrusted_sender".to_string(),
+                )));
+                assert!(full_limiter.entries.contains_key(&(
+                    "claude".to_string(),
+                    "sender-0000".to_string(),
+                    "refused_untrusted_sender".to_string(),
+                )));
+                assert!(full_limiter.entries.contains_key(&(
+                    "claude".to_string(),
+                    "sender-1024".to_string(),
+                    "refused_untrusted_sender".to_string(),
+                )));
+            })
+        });
+
+        let events = capture.events.lock().unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(
+            events[0].get("sender_agent_id").map(String::as_str),
+            Some(s0.as_str())
+        );
+        assert_eq!(
+            events[1].get("sender_agent_id").map(String::as_str),
+            Some(s1.as_str())
+        );
+        assert_eq!(
+            events[2].get("sender_agent_id").map(String::as_str),
+            Some(s2.as_str())
+        );
+        assert_eq!(
+            events[3].get("sender_agent_id").map(String::as_str),
+            Some(s3.as_str())
+        );
+        assert_eq!(
+            events[4].get("sender_agent_id").map(String::as_str),
+            Some(s1.as_str())
+        );
+    }
+
+    #[test]
+    fn foreign_wake_audit_global_cap_limits_to_60_per_minute_and_counts_excess() {
+        use tracing_subscriber::prelude::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capture = AuditEventCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let reg = Arc::new(Mutex::new(
+                    HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await,
+                ));
+                for i in 0..FOREIGN_WAKE_AUDIT_GLOBAL_CAP_PER_MIN {
+                    emit_foreign_wake_audit(
+                        &reg,
+                        "claude",
+                        &format!("sender-{i:04}"),
+                        ForeignWakeProfile::TextOnly,
+                        &[],
+                        "refused_untrusted_sender",
+                        2_000,
+                    )
+                    .await;
+                }
+                for i in 0..5 {
+                    emit_foreign_wake_audit(
+                        &reg,
+                        "claude",
+                        &format!("overflow-{i:04}"),
+                        ForeignWakeProfile::TextOnly,
+                        &[],
+                        "refused_untrusted_sender",
+                        2_059,
+                    )
+                    .await;
+                }
+                emit_foreign_wake_audit(
+                    &reg,
+                    "claude",
+                    "ok-sender",
+                    ForeignWakeProfile::TextOnly,
+                    &[],
+                    "ok",
+                    2_059,
+                )
+                .await;
+                emit_foreign_wake_audit(
+                    &reg,
+                    "claude",
+                    "after-window-0",
+                    ForeignWakeProfile::TextOnly,
+                    &[],
+                    "refused_untrusted_sender",
+                    2_060,
+                )
+                .await;
+                emit_foreign_wake_audit(
+                    &reg,
+                    "claude",
+                    "after-window-1",
+                    ForeignWakeProfile::TextOnly,
+                    &[],
+                    "refused_untrusted_sender",
+                    2_061,
+                )
+                .await;
+            })
+        });
+
+        let events = capture.events.lock().unwrap();
+        assert_eq!(events.len(), FOREIGN_WAKE_AUDIT_GLOBAL_CAP_PER_MIN + 3);
+        assert_eq!(
+            events[FOREIGN_WAKE_AUDIT_GLOBAL_CAP_PER_MIN]
+                .get("outcome")
+                .map(String::as_str),
+            Some("ok")
+        );
+        assert_eq!(
+            events[FOREIGN_WAKE_AUDIT_GLOBAL_CAP_PER_MIN].get("suppressed"),
+            None
+        );
+
+        let next_refusal = &events[FOREIGN_WAKE_AUDIT_GLOBAL_CAP_PER_MIN + 1];
+        assert_eq!(
+            next_refusal.get("sender_agent_id").map(String::as_str),
+            Some("after-window-0")
+        );
+        assert_eq!(
+            next_refusal.get("suppressed").map(String::as_str),
+            Some("5")
+        );
+
+        let following_refusal = &events[FOREIGN_WAKE_AUDIT_GLOBAL_CAP_PER_MIN + 2];
+        assert_eq!(
+            following_refusal.get("sender_agent_id").map(String::as_str),
+            Some("after-window-1")
+        );
+        assert_eq!(following_refusal.get("suppressed"), None);
+    }
+
+    #[test]
+    fn foreign_wake_audit_ok_and_non_refusal_outcomes_never_suppressed() {
+        use tracing_subscriber::prelude::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capture = AuditEventCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let sender = "cc".repeat(32);
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let reg = Arc::new(Mutex::new(
+                    HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await,
+                ));
+                for _ in 0..70 {
+                    emit_foreign_wake_audit(
+                        &reg,
+                        "claude",
+                        &sender,
+                        ForeignWakeProfile::TextOnly,
+                        &[],
+                        "ok",
+                        3_000,
+                    )
+                    .await;
+                }
+                for outcome in [
+                    "binary_not_found",
+                    "binary_not_found",
+                    "timeout",
+                    "timeout",
+                    "reply_send_failed",
+                    "reply_send_failed",
+                    "shutdown_interrupted",
+                    "shutdown_interrupted",
+                ] {
+                    emit_foreign_wake_audit(
+                        &reg,
+                        "claude",
+                        &sender,
+                        ForeignWakeProfile::TextOnly,
+                        &[],
+                        outcome,
+                        3_000,
+                    )
+                    .await;
+                }
+                emit_foreign_wake_audit(
+                    &reg,
+                    "claude",
+                    &sender,
+                    ForeignWakeProfile::TextOnly,
+                    &[],
+                    "refused_untrusted_sender",
+                    3_000,
+                )
+                .await;
+            })
+        });
+
+        let events = capture.events.lock().unwrap();
+        assert_eq!(events.len(), 79);
+        assert!(events.iter().all(|e| e.get("suppressed").is_none()));
+        assert_eq!(
+            events[78].get("outcome").map(String::as_str),
+            Some("refused_untrusted_sender")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_wake_audit_end_to_end_repeated_refusal_and_no_secret_leak() {
+        use tracing_subscriber::prelude::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let secret_body = "SECRET_BODY_DO_NOT_LOG_4411";
+        let secret_token = "SECRET_TOKEN_DO_NOT_LOG_8822";
+        let sender_hex = "cd".repeat(32);
+        let foreign_sender = WakeSender {
+            label: format!("sender-{secret_token}"),
+            reply_target: sender_hex.clone(),
+            same_owner: false,
+            daemon_agent_id: "ef".repeat(32),
+            sub_agent_id: Some(sender_hex.clone()),
+        };
+
+        let capture = AuditEventCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let reg = Arc::new(Mutex::new(
+                    HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await,
+                ));
+                let entry = LocalHarnessEntry {
+                    label: "grok".to_string(),
+                    sub_agent_id: "aa".repeat(32),
+                    group_id: "g1".to_string(),
+                    bin: "grok".to_string(),
+                    bin_path: None,
+                    cwd: None,
+                    auto_wake: true,
+                    allow_foreign_wake: true,
+                    foreign_wake_profile: ForeignWakeProfile::TextOnly,
+                    wake_delay_secs: 0,
+                    max_wakes_per_hour: 6,
+                    max_wakes_per_day: 40,
+                    max_foreign_wakes_per_sender_hour: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+                    max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
+                    foreign_sender_overrides: Vec::new(),
+                };
+                reg.lock().await.upsert(entry.clone()).await.unwrap();
+                let (_tx, mut rx) = tokio::sync::watch::channel(false);
+                for ts in [
+                    2_000_u64,
+                    2_010,
+                    2_020,
+                    2_000 + FOREIGN_WAKE_AUDIT_WINDOW_SECS,
+                ] {
+                    let sent = execute_headless_wake_with(
+                        &reg,
+                        &entry,
+                        &foreign_sender,
+                        1,
+                        1,
+                        secret_body,
+                        Some(bin_dir.path().as_os_str()),
+                        &[],
+                        ts,
+                        &mut rx,
+                        |_| async { None },
+                        |_| async {},
+                        |_, _, _| async { panic!("unsupported CLI must not send reply") },
+                    )
+                    .await;
+                    assert!(!sent);
+                }
+            })
+        });
+
+        let events = capture.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0].get("outcome").map(String::as_str),
+            Some("refused_unsupported_cli")
+        );
+        assert_eq!(events[0].get("suppressed"), None);
+        assert_eq!(
+            events[1].get("outcome").map(String::as_str),
+            Some("refused_unsupported_cli")
+        );
+        assert_eq!(events[1].get("suppressed").map(String::as_str), Some("2"));
+        for ev in events.iter() {
+            let serialized = format!("{ev:?}");
+            assert!(!serialized.contains(secret_body));
+            assert!(!serialized.contains(secret_token));
+        }
     }
 
     #[cfg(unix)]

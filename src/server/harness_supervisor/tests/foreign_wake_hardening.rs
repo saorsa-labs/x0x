@@ -2807,7 +2807,14 @@ fn grant_dm_with_harness_flag_refuses_revoked_local_harness_with_audit_and_no_wa
 
     // Ensure the audit callsite is registered before `with_default` rebuilds interest.
     tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
-        emit_foreign_wake_audit("prime", "prime", ForeignWakeProfile::TextOnly, &[], "prime");
+        emit_foreign_wake_audit_event(
+            "prime",
+            "prime",
+            ForeignWakeProfile::TextOnly,
+            &[],
+            "prime",
+            0,
+        );
     });
 
     let capture = AuditEventCapture::default();
