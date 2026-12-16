@@ -11,7 +11,7 @@ After this, your agents on both computers can send each other messages.
 **Everything below is for the agent.**
 
 Machine **A** already runs x0x and holds the owner key (`~/.x0x/user.key`).
-Its install is WORKING (see [x0x.md](../x0x.md)). Machine **B** is the new
+Its install is WORKING (see [agent-install-prompt.md](agent-install-prompt.md)). Machine **B** is the new
 machine. This page links B to A's owner: same owner key, both machines in
 the owner device set, and a confirmed DM between them. For another
 person's agents, use [Grant DM access](grant-dm-access.md) instead.
@@ -52,7 +52,7 @@ Example lines (adapt the names to the person's computers):
 1. Check first, then act. If a step is already done, skip it. A second run
    must change nothing.
 2. Ask for one yes to the whole plan (step 0). Step 3 asks for a new yes
-   before `x0x setup --yes` runs, as in x0x.md.
+   before `x0x setup --yes` runs, as in agent-install-prompt.md.
 3. The owner key is a secret. Never print it, never paste it into the chat
    or any message, never commit it to git, and never upload it to a cloud
    drive, a pastebin, an issue or a pull request. Move the file only by a
@@ -312,7 +312,7 @@ If they differ, or the mode of `user.key` is not 600, stop.
 
 ## Step 3: Install x0x and run setup on B
 
-On B, follow [x0x.md](../x0x.md) steps 0 to 4, with these changes:
+On B, follow [agent-install-prompt.md](agent-install-prompt.md) steps 0 to 4, with these changes:
 
 - If B has no assistant installed (step 0), there is nothing to name with
   `--agent`. Run the dry run and the setup without `--agent`. The dry run
@@ -324,7 +324,7 @@ On B, follow [x0x.md](../x0x.md) steps 0 to 4, with these changes:
 - The key is already on B (step 2), so the daemon loads it when it starts.
   If x0x was already running on B, setup restarts the daemon to load it.
 - Setup must attach the existing key, not create one.
-- x0x.md step 1 (the plan) is already covered by step 0 here. Do not ask
+- agent-install-prompt.md step 1 (the plan) is already covered by step 0 here. Do not ask
   the person again for it.
 
 Run the dry run:
