@@ -33,9 +33,9 @@ use super::routes::public_group_bootstrap_outbox::PublicGroupBootstrapObligation
 use super::routes::{
     ExpectedJoinResultInviter, FileChunkAckSlot, JoinRefusalSignLimiter, LastJoinOutcome,
     ListenerRegistration, NamedGroupMetadataEvent, ParkedRoleUpdate, PendingCausalApproval,
-    PendingJoinAttempt, PendingJoinRefusal, PendingJoinResult, PendingTreeKemMetadataEvent,
-    PendingWelcome, PendingWelcomeReceive, PredecessorRelayObligation, RestSubscription,
-    SelfPublishedReleaseManifests, WelcomeFetchWaiter,
+    PendingChunkAckQueue, PendingJoinAttempt, PendingJoinRefusal, PendingJoinResult,
+    PendingTreeKemMetadataEvent, PendingWelcome, PendingWelcomeReceive, PredecessorRelayObligation,
+    RestSubscription, SelfPublishedReleaseManifests, WelcomeFetchWaiter,
 };
 use super::sse::SseEvent;
 use super::ws::{SharedTopicState, WsOutboundStats, WsSession};
@@ -1759,10 +1759,17 @@ pub(super) struct AppState {
     /// in-flight window. Removed when the transfer terminates. See
     /// `FILE_CHUNK_WINDOW` and `FileChunkAckSlot`.
     pub(super) file_chunk_acks: RwLock<HashMap<String, Arc<FileChunkAckSlot>>>,
-    /// Bounds concurrent detached outbound file chunk/control ACK sends so
+    /// Bounds concurrent detached outbound file chunk ACK sends so
     /// `file_transfer_listener` never blocks on slow reverse delivery while
     /// avoiding unbounded detached task growth.
     pub(super) file_ack_permits: Arc<tokio::sync::Semaphore>,
+    /// Bounds concurrent detached outbound file control ACK sends separately
+    /// from `file_ack_permits` so heavy chunk ACK traffic cannot starve
+    /// offer/accept/reject confirmations.
+    pub(super) file_control_ack_permits: Arc<tokio::sync::Semaphore>,
+    /// Highest pending chunk ACK per transfer waiting for an outbound permit,
+    /// drained when an in-flight chunk ACK task completes.
+    pub(super) pending_file_chunk_acks: StdMutex<PendingChunkAckQueue>,
     /// Directory for received file data.
     pub(super) transfers_dir: PathBuf,
     /// Channel to trigger graceful shutdown from the /shutdown endpoint.
