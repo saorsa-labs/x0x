@@ -5575,12 +5575,16 @@ Connect-ACL policy summary, stream allow/deny counters, and background online-pe
       }
     },
     "peers_tracked": 0,
-    "in_flight": 0
+    "in_flight": 0,
+    "bounded_redial": {
+      "attempts": 0,
+      "successes": 0
+    }
   }
 }
 ```
 
-The `reconnect` block reports bounded background reconnector activity for transport-dropped contacts and recent outbound DM peers:
+The `reconnect` block reports bounded background reconnector activity for transport-dropped contacts and recent outbound DM peers, plus immediate post-disconnect bounded redial counters:
 
 | Field | Meaning |
 |---|---|
@@ -5591,6 +5595,8 @@ The `reconnect` block reports bounded background reconnector activity for transp
 | `path_used.established` | Success counts by established transport path (`direct`, `hole_punch`, `relay`, or `coordinated`). |
 | `peers_tracked` | Disconnected peers currently tracked in the backoff table. |
 | `in_flight` | Redial attempts currently executing. |
+| `bounded_redial.attempts` | Total outbound dials started by the immediate post-disconnect bounded redial (`schedule_reconnect`). Does not add to `reconnect.attempts`. |
+| `bounded_redial.successes` | Total bounded-redial dials that re-established a connection, including a dial still in progress when the peer connected. Does not add to `reconnect.successes`. |
 
 See `docs/connect-acl.md` for full documentation including the `denial_breakdown` key reference.
 

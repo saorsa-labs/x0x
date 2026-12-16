@@ -14474,6 +14474,7 @@ mod tests {
                                 listen_token.clone(),
                                 peer_id,
                                 Arc::clone(&listener_tracker),
+                                Arc::new(crate::connect::ReconnectDiagnostics::new()),
                             );
                         }
                         Ok(_) => {}
@@ -14667,6 +14668,7 @@ mod tests {
             token.clone(),
             peer,
             tracker,
+            Arc::new(crate::connect::ReconnectDiagnostics::new()),
         );
         if claim_during_wait {
             let mut reached_cache = false;

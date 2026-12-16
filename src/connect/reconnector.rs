@@ -127,6 +127,13 @@ pub struct ReconnectPathCounts {
     pub established: ReconnectEstablishedPaths,
 }
 
+/// Bounded-redial (`schedule_reconnect`) dial counters exposed in `/diagnostics/connect`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BoundedRedialCounts {
+    pub attempts: u64,
+    pub successes: u64,
+}
+
 /// Serializable diagnostics snapshot for the background online reconnector.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ReconnectDiagnosticsSnapshot {
@@ -136,6 +143,7 @@ pub struct ReconnectDiagnosticsSnapshot {
     pub path_used: ReconnectPathCounts,
     pub peers_tracked: usize,
     pub in_flight: usize,
+    pub bounded_redial: BoundedRedialCounts,
 }
 
 /// Atomic counters shared between the background reconnector and `/diagnostics/connect`.
@@ -152,6 +160,8 @@ pub struct ReconnectDiagnostics {
     established_coordinated: AtomicU64,
     peers_tracked: AtomicUsize,
     in_flight: AtomicUsize,
+    bounded_redial_attempts: AtomicU64,
+    bounded_redial_successes: AtomicU64,
 }
 
 impl ReconnectDiagnostics {
@@ -202,6 +212,15 @@ impl ReconnectDiagnostics {
         self.in_flight.store(count, Ordering::Relaxed);
     }
 
+    pub fn record_bounded_redial_attempt(&self) {
+        self.bounded_redial_attempts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_bounded_redial_success(&self) {
+        self.bounded_redial_successes
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> ReconnectDiagnosticsSnapshot {
         ReconnectDiagnosticsSnapshot {
@@ -222,6 +241,10 @@ impl ReconnectDiagnostics {
             },
             peers_tracked: self.peers_tracked.load(Ordering::Relaxed),
             in_flight: self.in_flight.load(Ordering::Relaxed),
+            bounded_redial: BoundedRedialCounts {
+                attempts: self.bounded_redial_attempts.load(Ordering::Relaxed),
+                successes: self.bounded_redial_successes.load(Ordering::Relaxed),
+            },
         }
     }
 }

@@ -24633,6 +24633,10 @@ impl Agent {
         let lifecycle_reconnects = std::sync::Arc::clone(&active_reconnects);
         let event_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
         let lifecycle_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
+        let event_reconnect_diagnostics =
+            std::sync::Arc::clone(&self.online_reconnector_diagnostics);
+        let lifecycle_reconnect_diagnostics =
+            std::sync::Arc::clone(&self.online_reconnector_diagnostics);
         let revocation_snapshot_gate = std::sync::Arc::clone(&self.revocation_snapshot_gate);
         let revocation_snapshot_wake = std::sync::Arc::clone(&self.revocation_snapshot_wake);
         self.spawn_tracked(async move {
@@ -24792,6 +24796,7 @@ impl Agent {
                                 event_token.clone(),
                                 peer_id,
                                 std::sync::Arc::clone(&active_reconnects),
+                                std::sync::Arc::clone(&event_reconnect_diagnostics),
                             );
                         }
                         event_online_wake.notify_one();
@@ -24865,6 +24870,7 @@ impl Agent {
                                 lifecycle_token.clone(),
                                 peer_id.0,
                                 std::sync::Arc::clone(&lifecycle_reconnects),
+                                std::sync::Arc::clone(&lifecycle_reconnect_diagnostics),
                             );
                         }
                         lifecycle_online_wake.notify_one();
@@ -28218,6 +28224,40 @@ type ReconnectTracker = std::sync::Arc<
     std::sync::Mutex<std::collections::HashMap<[u8; 32], tokio::task::JoinHandle<()>>>,
 >;
 
+/// Counts one bounded-redial dial for `/diagnostics/connect`.
+struct BoundedRedialDial {
+    diagnostics: std::sync::Arc<connect::ReconnectDiagnostics>,
+    pending: bool,
+}
+
+impl BoundedRedialDial {
+    fn start(diagnostics: &std::sync::Arc<connect::ReconnectDiagnostics>) -> Self {
+        diagnostics.record_bounded_redial_attempt();
+        Self {
+            diagnostics: std::sync::Arc::clone(diagnostics),
+            pending: true,
+        }
+    }
+
+    fn finish(mut self, succeeded: bool) {
+        self.pending = false;
+        if succeeded {
+            self.diagnostics.record_bounded_redial_success();
+        }
+    }
+}
+
+impl Drop for BoundedRedialDial {
+    fn drop(&mut self) {
+        // The PeerConnected handler aborts the redial task when the peer
+        // connects, which usually happens while this dial's future is still
+        // pending, so an unfinished dial means the connection came back.
+        if self.pending {
+            self.diagnostics.record_bounded_redial_success();
+        }
+    }
+}
+
 /// Test-only observation seam for the #510 between-phases guard in
 /// [`schedule_reconnect`]: records, per peer id, how many reconnect attempts
 /// actually reached the Phase 2 bootstrap-cache dial. Tests assert the count
@@ -28280,6 +28320,7 @@ fn schedule_reconnect(
     shutdown_token: tokio_util::sync::CancellationToken,
     peer_id_bytes: [u8; 32],
     active_reconnects: ReconnectTracker,
+    diagnostics: std::sync::Arc<connect::ReconnectDiagnostics>,
 ) {
     // Defense in depth: never schedule a reconnect for a peer whose redial is
     // suppressed (revocation, policy rejection, admin teardown, capacity
@@ -28505,6 +28546,7 @@ fn schedule_reconnect(
                         *phase1_dials.entry(peer_id_bytes).or_insert(0) += 1;
                     }
                 }
+                let dial = BoundedRedialDial::start(&diagnostics);
                 let dial_result = tokio::select! {
                     biased;
                     _ = attempt_cancel.cancelled() => None,
@@ -28514,9 +28556,11 @@ fn schedule_reconnect(
                     ) => Some(result),
                 };
                 let Some(dial_result) = dial_result else {
+                    dial.finish(false);
                     repair_claimed = true;
                     break;
                 };
+                dial.finish(matches!(&dial_result, Ok(Ok((_, p))) if *p == peer_id));
                 match dial_result {
                     Ok(Ok((_, connected_peer))) if connected_peer == peer_id => {
                         tracing::info!(
@@ -28611,15 +28655,18 @@ fn schedule_reconnect(
                         *phase2_dials.entry(peer_id_bytes).or_insert(0) += 1;
                     }
                 }
+                let dial = BoundedRedialDial::start(&diagnostics);
                 let phase2_result = tokio::select! {
                     biased;
                     _ = attempt_cancel.cancelled() => None,
                     result = network.connect_cached_peer(peer_id) => Some(result),
                 };
                 let Some(phase2_result) = phase2_result else {
+                    dial.finish(false);
                     drop(permit);
                     continue;
                 };
+                dial.finish(phase2_result.is_ok());
                 match phase2_result {
                     Ok(_) => {
                         tracing::info!(
@@ -42189,6 +42236,11 @@ mod tests {
         let bob_addr = normalize_loopback_addr(bob_network.bound_addr().await.expect("bob bound"));
         let alice_network = alice.network().expect("alice network");
         let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let redial_diagnostics = alice.reconnect_diagnostics();
+        assert_eq!(
+            redial_diagnostics.snapshot().bounded_redial,
+            connect::BoundedRedialCounts::default()
+        );
 
         // Phase 1: connect alice → bob.
         let connected_peer = alice_network
@@ -42273,6 +42325,11 @@ mod tests {
             "alice should have proactively reconnected to bob \
              within the backoff window"
         );
+        let counters = redial_diagnostics.snapshot();
+        assert_eq!(counters.bounded_redial.successes, 1, "{counters:?}");
+        assert!(counters.bounded_redial.attempts >= 1, "{counters:?}");
+        assert_eq!(counters.attempts, 0, "{counters:?}");
+        assert_eq!(counters.successes, 0, "{counters:?}");
 
         // Phase 4: verify a subsequent DM succeeds over the recovered
         // connection. Mark connected (the PeerConnected handler does this
@@ -42815,6 +42872,7 @@ mod tests {
                 alice.shutdown_token.clone(),
                 bob_id,
                 std::sync::Arc::clone(&fresh_tracker),
+                alice.reconnect_diagnostics(),
             );
 
             // Teeth: the final six-second no-redial guard. With suppression
@@ -42998,6 +43056,7 @@ mod tests {
             alice.shutdown_token.clone(),
             bob_id,
             std::sync::Arc::clone(&tracker),
+            alice.reconnect_diagnostics(),
         );
 
         // Proof the attempt is past the top-of-attempt `is_connected` check
@@ -43178,6 +43237,7 @@ mod tests {
             alice.shutdown_token.clone(),
             bob_id,
             std::sync::Arc::clone(&tracker),
+            alice.reconnect_diagnostics(),
         );
 
         let reconnect_deadline = tokio::time::Instant::now()
