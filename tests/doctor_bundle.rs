@@ -308,7 +308,13 @@ fn assert_bundle_shape(label: &str, bytes: &[u8]) {
         doctor["ok"].is_boolean(),
         "{label}: doctor.ok must be a bool"
     );
-    for check in ["connectivity", "key_health", "store_integrity", "upgrade"] {
+    for check in [
+        "connectivity",
+        "key_health",
+        "store_integrity",
+        "upgrade",
+        "secret_files",
+    ] {
         assert!(
             doctor[check]["status"].is_string(),
             "{label}: doctor.{check}.status must be a string — got {}",
