@@ -1118,3 +1118,103 @@ async fn member_role_updated_before_member_added_parks_and_applies_via_gossip_wi
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn pre_welcome_non_member_does_not_queue_out_of_order_state_only_events_or_request_catchup(
+) -> anyhow::Result<()> {
+    let (authority, _auth_dir) = secure_endpoint_test_state().await?;
+    let (joiner, _join_dir) = secure_endpoint_test_state().await?;
+    authority
+        .named_group_test_recorders
+        .metadata_publish_force_ok
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let authority_id = authority.agent.agent_id();
+    let joiner_hex = hex::encode(joiner.agent.agent_id().as_bytes());
+    let peer_member_hex = hex::encode(AgentKeypair::generate()?.agent_id().as_bytes());
+
+    let base =
+        make_base_treekem_group(&authority, &[(&peer_member_hex, GroupRole::Member)]).await?;
+    assert!(!base.has_active_member(&joiner_hex));
+    let base_rev = base.state_revision;
+    let key = install_treekem_group_with_tree(&authority, base.clone()).await?;
+
+    joiner
+        .named_groups
+        .write()
+        .await
+        .insert(key.clone(), base.clone());
+    anyhow::ensure!(
+        matches!(
+            save_named_groups_checked(&joiner).await?,
+            AtomicWriteOutcome::Durable
+        ),
+        "pre-Welcome stub persisted durably"
+    );
+
+    let rename_1 = apply_rename_on_authority(&authority, &key, "rename-1").await?;
+    let rename_2 = apply_rename_on_authority(&authority, &key, "rename-2").await?;
+
+    assert!(
+        treekem_state_frontier_gap_reason(&base, &rename_2, &joiner_hex, None).is_none(),
+        "pre-Welcome non-member must not report a queueable gap for state-only events (epoch None)"
+    );
+    assert!(
+        treekem_state_frontier_gap_reason(&base, &rename_2, &joiner_hex, Some(1)).is_none(),
+        "pre-Welcome non-member must not report a queueable gap for state-only events (epoch Some(1))"
+    );
+
+    let mut queue = VecDeque::new();
+    assert!(
+        admit_treekem_pending_event(
+            &key,
+            &base,
+            &mut queue,
+            &rename_2,
+            authority_id,
+            &joiner_hex
+        )
+        .is_none(),
+        "admit_treekem_pending_event must reject state-only events on pre-Welcome non-members"
+    );
+    assert!(queue.is_empty());
+
+    let applied_2 =
+        apply_named_group_metadata_event(&joiner, rename_2, authority_id, true, None).await;
+    assert!(!applied_2.accepted, "r+2 cannot apply before r+1");
+    assert!(
+        joiner
+            .treekem_pending_events
+            .read()
+            .await
+            .get(&key)
+            .is_none_or(VecDeque::is_empty),
+        "pre-Welcome joiner must not queue out-of-order gossip state-only events"
+    );
+    assert!(
+        joiner.treekem_catchup_throttle.read().await.is_empty(),
+        "pre-Welcome joiner must not request catch-up for out-of-order gossip state-only events"
+    );
+
+    let applied_1 =
+        apply_named_group_metadata_event(&joiner, rename_1, authority_id, true, None).await;
+    assert!(
+        applied_1.accepted,
+        "in-order r+1 state-only event must apply"
+    );
+
+    let joiner_head = joiner
+        .named_groups
+        .read()
+        .await
+        .get(&key)
+        .cloned()
+        .expect("joiner group");
+    assert_eq!(
+        joiner_head.state_revision,
+        base_rev + 1,
+        "joiner must advance only to r+1 and not replay buffered r+2"
+    );
+    assert_eq!(joiner_head.name, "rename-1");
+    Ok(())
+}
