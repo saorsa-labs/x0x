@@ -15,5 +15,7 @@ pub use daemon::{
 pub use rider::{
     harness_dir, load_local_state, load_or_generate_keypair, load_rider_token,
     resolve_daemon_base_url, resolve_data_dir, save_local_state, save_rider_token, validate_label,
-    write_secret_file, HarnessLocalState, RiderClient,
+    write_secret_file, AuthRecoveryAction, EventStreamError, HarnessLocalState, RiderAuthSnapshot,
+    RiderClient, RiderHttpStatusError, RiderStreamConnector, STREAM_CONNECT_TIMEOUT,
+    STREAM_READ_TIMEOUT,
 };
