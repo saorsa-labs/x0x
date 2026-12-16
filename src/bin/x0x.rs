@@ -2171,7 +2171,7 @@ enum DirectSub {
         /// Recipient agent ID (hex).
         agent_id: String,
     },
-    /// Stream incoming direct messages and pending DM requests (grant DM access with `x0x direct requests accept`).
+    /// Stream incoming direct messages and pending DM requests (grant DM access with `x0x direct requests accept`; add `--trust-sender false` for one-off accept).
     Events {
         /// Replay the N most recent stored DM rows and pending DM requests before the `live`
         /// marker (ADR-0023 §7 backfill).

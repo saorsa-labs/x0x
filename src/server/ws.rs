@@ -419,6 +419,9 @@ enum WsOutbound {
     /// New pending group join request for a group this daemon administers.
     #[serde(rename = "group.join_request")]
     GroupJoinRequest { data: serde_json::Value },
+    /// Lagged request-stream notification asking the client to reconcile via REST.
+    #[serde(rename = "resync")]
+    Resync { stream: String },
 }
 
 /// Client → Server WebSocket command.
@@ -1370,8 +1373,12 @@ fn spawn_navigation_forwarder(
                         }
                         _ => continue,
                     };
-                    if !feed_critical(&call_tx, out, &call_stats, &call_slow_close, &call_counted)
-                    {
+                    let kept = if matches!(out, WsOutbound::GroupJoinRequest { .. }) {
+                        feed_droppable(&call_tx, out, &call_stats)
+                    } else {
+                        feed_critical(&call_tx, out, &call_stats, &call_slow_close, &call_counted)
+                    };
+                    if !kept {
                         break;
                     }
                 }
@@ -1381,17 +1388,25 @@ fn spawn_navigation_forwarder(
                             let out = WsOutbound::DirectRequest {
                                 data: serde_json::to_value(&summary).unwrap_or_default(),
                             };
-                            if !feed_critical(
+                            if !feed_droppable(&call_tx, out, &call_stats) {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                "[6/6 x0xd] WS navigation forwarder lagged behind dm_requests stream"
+                            );
+                            if !feed_droppable(
                                 &call_tx,
-                                out,
+                                WsOutbound::Resync {
+                                    stream: super::sse::DIRECT_REQUEST_EVENT.to_string(),
+                                },
                                 &call_stats,
-                                &call_slow_close,
-                                &call_counted,
                             ) {
                                 break;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => {
                             dm_req_open = false;
                         }
@@ -1857,11 +1872,26 @@ async fn handle_ws_connection(
                                 let out = WsOutbound::DirectRequest {
                                     data: serde_json::to_value(&summary).unwrap_or_default(),
                                 };
-                                if !feed_critical(&tx, out, &dm_stats, &dm_slow_close, &dm_counted) {
+                                if !feed_droppable(&tx, out, &dm_stats) {
                                     break;
                                 }
                             }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    skipped,
+                                    session_id = %sid,
+                                    "[6/6 x0xd] direct WS forwarder lagged behind dm_requests stream"
+                                );
+                                if !feed_droppable(
+                                    &tx,
+                                    WsOutbound::Resync {
+                                        stream: super::sse::DIRECT_REQUEST_EVENT.to_string(),
+                                    },
+                                    &dm_stats,
+                                ) {
+                                    break;
+                                }
+                            }
                             Err(broadcast::error::RecvError::Closed) => {
                                 dm_req_open = false;
                             }
@@ -6605,5 +6635,266 @@ mod tests {
 
         let _ = shutdown.send(());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn stranger_direct_and_join_requests_do_not_close_ws_on_full_queue() -> anyhow::Result<()>
+    {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let (call_tx, mut call_rx) = mpsc::channel(1);
+        call_tx.try_send(WsOutbound::Pong).unwrap();
+
+        let stats = Arc::new(WsOutboundStats::default());
+        let slow_close = tokio_util::sync::CancellationToken::new();
+        let counted = Arc::new(AtomicBool::new(false));
+        let show_visible = Arc::new(AtomicBool::new(false));
+        let seen_join = Arc::new(std::sync::Mutex::new(HashSet::new()));
+
+        let forwarder = spawn_navigation_forwarder(
+            &state,
+            state.broadcast_tx.subscribe(),
+            Some(state.dm_requests.subscribe()),
+            call_tx,
+            Arc::clone(&stats),
+            slow_close.clone(),
+            counted,
+            show_visible,
+            true,
+            seen_join,
+        )
+        .expect("spawn navigation forwarder");
+
+        let now_ms = crate::dm::now_unix_ms();
+        let crate::dm_requests::EnqueueOutcome::Inserted(_) = state
+            .dm_requests
+            .enqueue_async(ws_sample_dm_request(0x91, 1, now_ms), now_ms)
+            .await
+            .map_err(anyhow::Error::msg)?
+        else {
+            anyhow::bail!("expected Inserted");
+        };
+        state
+            .broadcast_tx
+            .send(super::super::sse::SseEvent {
+                event_type: super::super::sse::GROUP_JOIN_REQUEST_EVENT.to_string(),
+                data: serde_json::json!({
+                    "request_id": "jr-drop-1",
+                    "group_id": "gg".repeat(32),
+                    "requester_agent_id": "aa".repeat(32),
+                }),
+            })
+            .expect("broadcast");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while stats.ws_outbound_dropped.load(Ordering::Relaxed) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for request drops on full queue"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(
+            !slow_close.is_cancelled(),
+            "stranger requests must not trigger WS 1013 slow-consumer close"
+        );
+        assert_eq!(stats.ws_slow_consumer_closes.load(Ordering::Relaxed), 0);
+
+        // Drain the full queue and verify the forwarder stayed alive for later frames.
+        assert!(matches!(call_rx.recv().await, Some(WsOutbound::Pong)));
+        let crate::dm_requests::EnqueueOutcome::Inserted(after_id) = state
+            .dm_requests
+            .enqueue_async(ws_sample_dm_request(0x92, 1, now_ms + 1), now_ms + 1)
+            .await
+            .map_err(anyhow::Error::msg)?
+        else {
+            anyhow::bail!("expected Inserted");
+        };
+        let frame = tokio::time::timeout(Duration::from_secs(2), call_rx.recv())
+            .await?
+            .expect("forwarder still alive");
+        match frame {
+            WsOutbound::DirectRequest { data } => assert_eq!(data["id"], after_id),
+            other => anyhow::bail!("expected DirectRequest after draining, got {other:?}"),
+        }
+
+        forwarder.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_lagged_dm_requests_emits_resync_frame() -> anyhow::Result<()> {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), true).await;
+
+        let (mut ws_direct, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws/direct")).await?;
+        assert_eq!(next_ws_json(&mut ws_direct).await["type"], "connected");
+        let (mut ws_general, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+        assert_eq!(next_ws_json(&mut ws_general).await["type"], "connected");
+
+        for i in 0..270u16 {
+            state
+                .dm_requests
+                .notify_inserted_for_test(crate::dm_requests::DmRequestSummary {
+                    id: format!("ws-lag-{i:04}"),
+                    request_id: format!("{i:032x}"),
+                    sender_agent_id: "aa".repeat(32),
+                    sender_machine_id: "bb".repeat(32),
+                    sender_user_id: "cc".repeat(32),
+                    origin_authenticated: true,
+                    content_type: "text/plain".to_string(),
+                    payload_bytes: 4,
+                    preview: Some("lag".to_string()),
+                    received_at_ms: 1_700_000_000_000 + u64::from(i),
+                    expires_at_ms: 1_700_604_800_000,
+                    protocol_version: 1,
+                });
+        }
+
+        let resync_direct = loop {
+            let val = next_ws_json(&mut ws_direct).await;
+            if val["type"] == "resync" {
+                break val;
+            }
+        };
+        assert_eq!(resync_direct["stream"], "direct.request");
+
+        let resync_general = loop {
+            let val = next_ws_json(&mut ws_general).await;
+            if val["type"] == "resync" {
+                break val;
+            }
+        };
+        assert_eq!(resync_general["stream"], "direct.request");
+
+        let _ = shutdown.send(());
+        Ok(())
+    }
+
+    #[test]
+    fn ws_session_token_hides_home_join_request_and_subscribe_backfill_replays_public_join_request(
+    ) -> anyhow::Result<()> {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(16 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .expect("build tokio runtime");
+                rt.block_on(async {
+                    use futures_util::SinkExt as _;
+                    let (state, _dir) = isolated_ws_test_state().await;
+                    let home_gid = super::super::sse::tests::install_request_access_group(
+                        &state,
+                        b"ws-home-join",
+                        "home-grp",
+                        true,
+                    )
+                    .await;
+                    let pub_gid = super::super::sse::tests::install_request_access_group(
+                        &state,
+                        b"ws-pub-join",
+                        "pub-grp",
+                        false,
+                    )
+                    .await;
+
+                    let home_req_id = super::super::sse::tests::apply_join_request(
+                        &state,
+                        &home_gid,
+                        Some("home-secret"),
+                    )
+                    .await;
+                    let pub_req_id = super::super::sse::tests::apply_join_request(
+                        &state,
+                        &pub_gid,
+                        Some("pub-hello"),
+                    )
+                    .await;
+
+                    let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), false).await;
+                    let (mut ws, _) =
+                        tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+                    assert_eq!(next_ws_json(&mut ws).await["type"], "connected");
+
+                    let pub_topic = crate::groups::public_topic_for(&pub_gid);
+                    let home_topic = crate::groups::public_topic_for(&home_gid);
+                    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                        serde_json::json!({
+                            "type": "subscribe",
+                            "topics": [pub_topic, home_topic],
+                            "backfill": { "limit": 10 },
+                        })
+                        .to_string(),
+                    ))
+                    .await?;
+
+                    let mut saw_pub_join = false;
+                    let mut live_topics = Vec::new();
+                    while live_topics.len() < 2 {
+                        let frame = next_ws_json(&mut ws).await;
+                        match frame["type"].as_str() {
+                            Some("group.join_request") => {
+                                assert_ne!(
+                                    frame["data"]["request_id"], home_req_id,
+                                    "session token must not backfill Home/OwnerCertified join request"
+                                );
+                                if frame["data"]["request_id"] == pub_req_id {
+                                    assert!(!saw_pub_join, "duplicate public join request");
+                                    saw_pub_join = true;
+                                }
+                            }
+                            Some("live") => {
+                                live_topics
+                                    .push(frame["topic"].as_str().unwrap_or("").to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert!(
+                        saw_pub_join,
+                        "expected public group.join_request in subscribe backfill"
+                    );
+
+                    // Live Home join request is also hidden from the session-token WS, while
+                    // a live public join request is delivered.
+                    let home_live_id = super::super::sse::tests::apply_join_request(
+                        &state,
+                        &home_gid,
+                        Some("home-live"),
+                    )
+                    .await;
+                    let pub_live_id = super::super::sse::tests::apply_join_request(
+                        &state,
+                        &pub_gid,
+                        Some("pub-live"),
+                    )
+                    .await;
+
+                    let live_frame = loop {
+                        let frame = next_ws_json(&mut ws).await;
+                        if frame["type"] == "group.join_request" {
+                            assert_ne!(
+                                frame["data"]["request_id"], home_live_id,
+                                "session token must not receive live Home join request"
+                            );
+                            if frame["data"]["request_id"] == pub_live_id {
+                                break frame;
+                            }
+                        }
+                    };
+                    assert_eq!(live_frame["data"]["group_id"], pub_gid);
+
+                    let _ = shutdown.send(());
+                    Ok(())
+                })
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread")
     }
 }

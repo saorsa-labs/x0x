@@ -2,7 +2,9 @@
 //!
 //! Stored separately from `history.db` (`0600`, WAL, `synchronous = FULL`) so
 //! `history.db` stays at schema v4 and unaccepted stranger payloads never enter
-//! DM history, SSE/WS streams, webhooks, rider inboxes, or harness wake.
+//! DM history, granted DM events, webhooks, rider inboxes, or harness wake
+//! (metadata + bounded preview notices are pushed as `direct.request` events
+//! on owner SSE/WS streams).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -489,6 +491,11 @@ impl DmRequestsStore {
     #[cfg(test)]
     pub fn set_fail_writes_for_test(&self, fail: bool) {
         self.fail_writes.store(fail, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn notify_inserted_for_test(&self, summary: DmRequestSummary) {
+        let _ = self.inserted_tx.send(summary);
     }
 
     /// Persist a pending DM request inside an atomic transaction.

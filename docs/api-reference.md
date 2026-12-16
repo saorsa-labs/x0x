@@ -1354,9 +1354,9 @@ A token minted with no `scopes` lists `"scopes": []`.
 
 | Method | Endpoint | Scope | Purpose |
 |---|---|---|---|
-| GET | `/rider/inbox` | `inbox:read` (plus `dm:read` for rider DM rows) | Read durable per-rider inbox rows within granted groups and rider DMs |
+| GET | `/rider/inbox` | `inbox:read` (plus `dm:read` for rider DM rows) | Read durable per-rider inbox rows within granted groups and rider DMs (`limit` `1..=100`, default `50`) |
 | POST | `/rider/inbox/ack` | `inbox:read` (plus `dm:read` for rider DM rows) | Monotonically advance `cursor` (`up_to_id`) or ack specific `msg_ids` |
-| GET | `/rider/events` | `inbox:read` (plus `dm:read` for rider DM rows) | Scoped SSE stream of inbox rows (`high_water` advances past `Unverified` rows; holds back on `Busy` or a `revocation_resync_required()` hold) |
+| GET | `/rider/events` | `inbox:read` (plus `dm:read` for rider DM rows) | Scoped SSE stream of inbox rows (`high_water` advances past `Unverified` rows while tracking them for late cert arrival; holds back on `Busy` or `revocation_resync_required()`; SSE `id:` values are not monotonic) |
 | GET | `/rider/directory` | `inbox:read` | List local and same-owner harnesses |
 | POST | `/rider/status` | `inbox:read` | Self-report rider state (`idle \| busy \| error`) |
 | POST | `/rider/refresh` | `inbox:read` | Rotate bearer token with fresh `x0x.rider-delegation.v2` PoP |
@@ -1365,8 +1365,8 @@ A token minted with no `scopes` lists `"scopes": []`.
 
 All `/rider/*` routes require a rider bearer token in the `Authorization` header (never `?token=`) and refuse owner/session tokens with `403`.
 
-- **`GET /rider/inbox` and `POST /rider/inbox/ack`:** Rider DMs require `dm:read` in addition to `inbox:read` and are visible only when the sending rider's certificate `UserId` matches the sending daemon's verified owner and the row passes revocation/delivery-gate checks. `POST /rider/inbox/ack` clamps `up_to_id` (`latest_visible_id_for_rider`) using the same owner, revocation, and delivery-gate filters and stops before any `Busy` or resync-held row so `up_to_id: u64::MAX` cannot probe hidden row ids.
-- **`GET /rider/events`:** Advances `high_water` past `Unverified` rows (rows whose sending daemon lacks a verified owner certificate yet), while holding back on `Busy` evidence or an active `revocation_resync_required()` hold. If a daemon's missing certificate arrives later, the row appears on `GET /rider/inbox` (cursor-based, unless acked past) and on newly opened `/rider/events` streams, not on an already-open live stream; rows withheld during `Busy` evidence or a resync hold are delivered on the open live stream once the hold clears.
+- **`GET /rider/inbox` and `POST /rider/inbox/ack`:** Rider DMs require `dm:read` in addition to `inbox:read` and are visible only when the sending rider's certificate `UserId` matches the sending daemon's verified owner and the row passes revocation/delivery-gate checks. `limit` accepts `1..=100` (default `50`); the `x0x mcp` `x0x_inbox` tool aligns its JSON schema `limit` maximum from `200` to `100` to match the server cap (strict JSON-schema clients reject `101..=200` locally, whereas the server already clamped to `100`). `POST /rider/inbox/ack` clamps `up_to_id` (`latest_visible_id_for_rider`) using the same owner, revocation, and delivery-gate filters and stops before any `Busy` or resync-held row so `up_to_id: u64::MAX` cannot probe hidden row ids.
+- **`GET /rider/events`:** Advances `high_water` past `Unverified` rows (rows whose sending daemon lacks a verified owner certificate yet) so later verified rows are never head-of-line blocked, while tracking up to `256` deferred rows per stream (aged out after 10 minutes or grant expiry) and re-evaluating them on a matching `VerifiedCertificate` event or a 30-second fallback tick so late-verified rows still appear on the open stream. Rows withheld during `Busy` evidence or an active `revocation_resync_required()` hold keep `high_water` behind them and deliver once the hold clears. Because late-verified deferred rows keep their original history row id when emitted after newer rows, clients **must not** assume SSE `id:` values on `/rider/events` are monotonic.
 - **`POST /rider/dm/send`:** Verifies `dm:send` scope and the rider's delegation capability, then enforces the owner's DM allow policy (`require_owner_allows_dm`) and binds delivery to the admitted target machine when one is named (`send_direct_bound_to_machine`). Typed refusal responses:
   - `403` `"reason": "delegation_dm_denied"` — rider delegation does not authorize `dm:send` (or is expired/invalid)
   - `403` `"reason": "target_blocked"` — target daemon is `Blocked` or revoked (agent, contact, machine, or agent-machine binding)
@@ -1951,7 +1951,7 @@ Optional transport tuning under `[network]` in the daemon TOML (`max_upload_mbps
 | POST | `/publish` | `x0x publish <topic> <payload>` | Publish a base64 payload to a topic |
 | POST | `/subscribe` | `x0x subscribe <topic>` | Create a topic subscription |
 | DELETE | `/subscribe/:id` | `x0x unsubscribe <id>` | Remove a subscription |
-| GET | `/events` | `x0x events` | SSE stream of subscribed messages |
+| GET | `/events` | `x0x events [--backfill <N>]` | SSE stream of subscribed gossip messages, live pending DM requests (`direct.request`), and live group join requests (`group.join_request`). Owner-only (riders rejected `403`) |
 
 ### Publish request body
 
@@ -1980,6 +1980,13 @@ Each gossip message arrives as an envelope with the fields nested under
   }
 }
 ```
+
+`/events` also pushes owner-only request notifications and supports `?backfill=N` (`x0x events --backfill <N>`):
+
+- `event: direct.request` — `{"type":"direct.request","data":{...}}` carrying a `DmRequestSummary` whenever a pending DM request is stored in `dm_requests.db`.
+- `event: group.join_request` — `{"type":"group.join_request","data":{"request_id", "group_id", "group_name", "requester_agent_id", "requester_user_id", "requested_role", "message", "created_at", "status"}}` for groups this daemon administers. Home and `OwnerCertified` group join requests require the **durable owner token** and are hidden from browser session tokens.
+- `?backfill=N` replays up to `N` oldest-first pending `direct.request` and `group.join_request` events, deduplicating against live taps, and then emits `event: live` (`{"type":"live","data":{}}`) before switching to live events.
+- `event: resync` — `{"type":"resync","stream":"direct.request"}` when the `dm_requests` broadcast receiver lags; clients should reconcile via `GET /direct/requests`.
 
 ### `local:` topics (same-daemon IPC)
 
@@ -2130,7 +2137,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 | DELETE | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct cancel <logical_id> <agent_id>` | Cancel a [queued send](#queued-durable-send-1109) that is still held. 200 with `status: "cancelled"`; 404 `not_queued` when none is held; 503 `outbox_not_durable` when the cancel cannot be recorded (the send stays held); 409 `send_in_flight` while an attempt is in flight (it cannot be recalled; retry after it ends) |
 | GET | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct receipt <logical_id> <agent_id>` | Outcome of a durable send made under `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or `unknown`, and for a queued send also `queued`, `expired` or `failed` (#1109). See [Durable send receipts](#durable-send-receipts-1109) |
 | GET | `/history/message/:msg_id` | `x0x history message` | Point lookup of one durable history row by exposed `msg_id` (64 hex; canonical group ids need `?scope=`); 404 when absent, 400 on malformed id. Same record shape as `/history` (issue #319) |
-| GET | `/direct/events` | `x0x direct events [--backfill <N>] [--include-protocol]` | SSE stream of direct messages; omits daemon-internal protocol frames by default (`?include_protocol=true` opts in) and includes `content_type`. `?backfill=N` requests up to N stored `dm:` rows as `history_direct_message` events before a `live` marker and live frames (ADR-0023 §7). The attempt is best-effort; reconcile through [`/history`](#durable-history-adr-0023) |
+| GET | `/direct/events` | `x0x direct events [--backfill <N>] [--include-protocol]` | SSE stream of direct messages and pending DM requests (`direct.request`, owner-only; riders rejected `403`). Omits daemon-internal protocol frames by default (`?include_protocol=true` opts in) and includes `content_type`. `direct.request` data objects carry `"type": "direct.request"` alongside `DmRequestSummary` fields so JSON consumers (`x0x direct events --json`) can distinguish them from `direct_message`. `?backfill=N` replays up to `N` stored `dm:` rows as `history_direct_message` events and up to `N` pending `direct.request` events before `event: live` (`{}`) and live frames (ADR-0023 §7); lagged `dm_requests` receivers emit `event: resync` (`{"type":"resync","stream":"direct.request"}`). Reconcile missed DMs through [`/history`](#durable-history-adr-0023) and pending requests through `GET /direct/requests` |
 | GET | `/direct/requests` | `x0x direct requests list [--sender-agent-id <HEX>] [--sender-user-id <HEX>] [--limit <N>]` | List pending inbound DM requests from cert-verified non-trusted senders (owner-only; riders rejected 403). Optional filters `sender_agent_id` (64 hex), `sender_user_id` (64 hex), and `limit` (1–512, default 100). |
 | POST | `/direct/requests/:id/accept` | `x0x direct requests accept <id> [--trust-sender <BOOL>] [--accept-all-from-sender]` | Approve a pending DM request (32-hex `id`; durable owner token required). Optional JSON body `{"trust_sender": true, "accept_all_from_sender": false}` (`trust_sender` defaults to `true`). Commits accepted rows to `history.db`, promotes the sender to `Trusted` when `trust_sender` is `true`, and fans out to live DM subscribers. Returns 403 for revoked senders/machines, 409 for blocked senders with `trust_sender: false`, 404 when absent or expired. Under `accept_all_from_sender: true`, a partial batch where some rows commit and a later row is revoked or fails storage returns 403 or 500 with `accepted_count > 0`, `accepted_ids`, and `failed` (each entry includes `"restored": true\|false`); clients should inspect `accepted_ids` and `failed` rather than only the HTTP status code. Restored revoked rows remain listed in `GET /direct/requests` until deleted with `DELETE /direct/requests/:id` or expired (7-day TTL). |
 | DELETE | `/direct/requests/:id` | `x0x direct requests drop <id> [--block-sender]` | Drop a pending DM request without writing to history or delivering to subscribers (32-hex `id`; durable owner token required). Optional JSON body `{"block_sender": false}`; when `true`, sets the sender to `Blocked` and purges remaining queued requests from that sender. |
@@ -4948,6 +4955,11 @@ Server → client (complete outbound frame set):
 {"type":"subscribed","topics":["topic-a","topic-b"]}
 {"type":"unsubscribed","topics":["topic-a"]}
 {"type":"mention","topic":"…","group_id":"…","msg_id":"…","author_agent_id":"hex64...","reason":"mention","mentions":["hex64..."],"timestamp":1788091402064}
+{"type":"system.health_verdict","data":{...}}
+{"type":"system.upgrade_state","data":{...}}
+{"type":"direct.request","data":{...}}
+{"type":"group.join_request","data":{...}}
+{"type":"resync","stream":"direct.request"}
 {"type":"pong"}
 {"type":"error","message":"..."}
 ```
@@ -4959,6 +4971,9 @@ Server → client (complete outbound frame set):
 | `connected` | `session_id`, `agent_id` | Session registered (`/ws` and `/ws/direct`) |
 | `message` | `topic`, `payload` (base64), `origin?`, `transport_msg_id?` | Gossip arrives on a subscribed topic. Home/delegation group traffic arrives here as opaque base64 — decode `GroupPublicMessage` payloads yourself. `transport_msg_id` is the validated legacy v2 gossip `MessageHeader.msg_id` (64 lowercase hex) when x0x bound that id to this delivery. The key is absent when the metadata is absent. A key-cache v3 frame does not supply it: x0x cannot check that header, so a live frame between 0.47.x or 0.48.0 peers usually omits the key. It is not `HistoryRecord.msg_id` and not the ADR 0029 application `msg_id` |
 | `direct_message` | `sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?` | DM arrives (`/ws/direct` only; protocol frames omitted by default unless `?include_protocol=true`; `?backfill=N` requests best-effort history rows first) |
+| `direct.request` | `data` (`DmRequestSummary`) | Pending DM request stored in `dm_requests.db` (owner-only `/ws` and `/ws/direct`; `/ws/direct?backfill=N` also replays up to `N` pending requests before `live` and deduplicates live overlaps) |
+| `group.join_request` | `data` (`request_id`, `group_id`, `group_name`, `requester_agent_id`, `requester_user_id`, `requested_role`, `message`, `created_at`, `status`) | Pending join request for an administered group (`/ws` and `/ws/direct`; `subscribe` with `backfill` also replays pending join requests for that group's topic before `live`). Home and `OwnerCertified` group requests are visible only to the durable owner token |
+| `resync` | `stream` (`"direct.request"`) | The `dm_requests` broadcast receiver lagged; reconcile via `GET /direct/requests` |
 | `live` | `topic` (`"direct"` on `/ws/direct?backfill=N`) | A requested best-effort backfill attempt has transitioned to live frames (ADR-0023); this does not confirm that history existed, its query succeeded, or every replay row reached the client |
 | `subscribed` / `unsubscribed` | `topics[]` | After the corresponding client command |
 | `mention` | `topic`, `group_id`, `msg_id`, `author_agent_id`, `reason` (`"mention"` \| `"delegation"`), `mentions[]` (omitted when empty), `timestamp` | An ingested, validated group message names the local agent (ADR-0040). **Emitted only on the group's shared topic channel — the session must be subscribed to the group's topic; an unsubscribed `/ws` session gets nothing (routing still happens daemon-side).** A delegation carrier directed at the local agent produces the same frame with `reason: "delegation"` — there is no separate `delegation` event type |
@@ -5035,9 +5050,8 @@ Each WebSocket session has one bounded outbound queue (1024 frames) between
 the daemon's feeders and the socket writer; it is the daemon's only memory
 bound against a local client that stops reading. When that queue is full:
 
-- **topic / control / error frames are dropped** (best-effort — topic data is
-  re-obtainable via gossip and history), counted in `ws_outbound_dropped`;
-- **direct-message and keepalive frames close the session** with close code
+- **topic / control / error / request / resync frames are dropped** (`direct.request`, `group.join_request`, `resync` — best-effort; topic data is re-obtainable via gossip and history, and pending requests are durable and re-obtainable via `GET /direct/requests`, `GET /groups/:id/requests`, or `?backfill=N`), counted in `ws_outbound_dropped`; a stranger-induced request flood cannot trigger slow-consumer close;
+- **granted direct-message and keepalive frames close the session** with close code
   `1013` ("Try Again Later"), counted in `ws_slow_consumer_closes`. A 30 s
   keepalive pinger feeds this path unconditionally, so a stalled reader is
   detected within roughly one interval of saturation regardless of topic
@@ -5062,9 +5076,7 @@ and teardown — this is pinned end-to-end by the ignored integration tests
 
 #### Reconnect and replay
 
-SSE events carry no event IDs and the server does not
-consume `Last-Event-ID`; `/events` and `/peers/events` may drop lagged broadcast
-items without a replay cursor. A new `/presence/events` connection begins from
+SSE events on `/events`, `/direct/events`, `/presence/events`, and `/peers/events` carry no event IDs and do not consume `Last-Event-ID`; `/events` and `/direct/events` emit `event: resync` (`{"type":"resync","stream":"direct.request"}`) if their `dm_requests` receiver lags (use `?backfill=N` or `GET /direct/requests` to reconcile). By contrast, `/rider/events` emits history-row `id:` fields and accepts `?after_id=`, though those `id:` values are not guaranteed monotonic when deferred `Unverified` rows verify late. A new `/presence/events` connection begins from
 an empty local comparison map, so currently discovered agents may be emitted as
 `online` state again. Treat presence events as state updates, not an exact
 transition log.

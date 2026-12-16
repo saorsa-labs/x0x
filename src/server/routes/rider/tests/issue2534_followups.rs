@@ -1497,3 +1497,248 @@ async fn pinned_contact_after_restart_uses_evidence_store() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["reason"], "trust_evidence_busy");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reevaluate_pending_unverified_keeps_row_on_resync_hold() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let user_b = UserKeypair::generate().unwrap();
+    let unannounced = local.trusted_daemon(None).await;
+
+    let (payload, _) = rider_dm_from(&unannounced, &user_b, &rider.sub_hex, "resync-hold-row");
+    local.deliver(&unannounced, payload).await;
+
+    let (rows, _, _, _, deferred) =
+        visible_rows_for_rider_with_deferred(&local.state, &rider.record, 0, 100, None)
+            .await
+            .unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(deferred.len(), 1);
+    let mut pending = BTreeMap::new();
+    insert_pending_unverified(&mut pending, deferred);
+
+    // Announce the cert so re-evaluation reaches the delivery gate, then hold resync.
+    local.announce(&unannounced, Some(&user_b)).await;
+    let saved_set = local.state.agent.revocation_set().read().await.clone();
+    *local.state.agent.revocation_set().write().await =
+        x0x::revocation::RevocationSet::quarantined_carrier(
+            crate::revocation::REVOCATION_CARRIER_V1,
+        );
+    assert_eq!(
+        crate::server::delivery_gate::history_record_delivery_decision(
+            &local.state,
+            &pending.values().next().unwrap().row.record,
+        )
+        .await,
+        crate::server::delivery_gate::DeliveryDecision::ResyncHold
+    );
+
+    let ready_while_held =
+        reevaluate_pending_unverified(&local.state, &rider.record, &mut pending, None).await;
+    assert!(ready_while_held.is_empty());
+    assert_eq!(
+        pending.len(),
+        1,
+        "row must remain pending rather than be dropped on resync hold"
+    );
+
+    // Once the resync hold clears, the row is emitted and removed from pending.
+    *local.state.agent.revocation_set().write().await = saved_set;
+    let ready_after =
+        reevaluate_pending_unverified(&local.state, &rider.record, &mut pending, None).await;
+    assert_eq!(ready_after.len(), 1);
+    assert!(pending.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_unverified_eviction_expiry_and_midstream_revocations() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let user_b = UserKeypair::generate().unwrap();
+    let unannounced = local.trusted_daemon(None).await;
+
+    let (payload, sender_sub) = rider_dm_from(
+        &unannounced,
+        &user_b,
+        &rider.sub_hex,
+        "revoked-while-deferred",
+    );
+    local.deliver(&unannounced, payload).await;
+    let (_, _, _, _, deferred) =
+        visible_rows_for_rider_with_deferred(&local.state, &rider.record, 0, 100, None)
+            .await
+            .unwrap();
+    assert_eq!(deferred.len(), 1);
+    let template = deferred[0].clone();
+
+    // 1. >256 eviction keeps the newest MAX_PENDING_UNVERIFIED_ROWS entries.
+    let mut cap_pending = BTreeMap::new();
+    let total = MAX_PENDING_UNVERIFIED_ROWS + 5;
+    let mut batch = Vec::with_capacity(total);
+    for i in 1..=total {
+        let mut entry = template.clone();
+        entry.row.id = i as i64;
+        batch.push(entry);
+    }
+    insert_pending_unverified(&mut cap_pending, batch);
+    assert_eq!(cap_pending.len(), MAX_PENDING_UNVERIFIED_ROWS);
+    assert_eq!(
+        *cap_pending.keys().next().unwrap(),
+        6,
+        "oldest 5 entries should be evicted"
+    );
+    assert_eq!(*cap_pending.keys().last().unwrap(), total as u64);
+
+    // 2. Age-out at PENDING_UNVERIFIED_MAX_AGE drops stale rows.
+    let mut aged_pending = BTreeMap::new();
+    aged_pending.insert(row_id_u64(template.row.id), template.clone());
+    let ready_aged = reevaluate_pending_unverified_at(
+        &local.state,
+        &rider.record,
+        &mut aged_pending,
+        None,
+        template.deferred_at + PENDING_UNVERIFIED_MAX_AGE,
+        unix_now_secs(),
+        PENDING_UNVERIFIED_MAX_AGE,
+    )
+    .await;
+    assert!(ready_aged.is_empty());
+    assert!(aged_pending.is_empty(), "aged-out row must be evicted");
+
+    // 3. Grant TTL expiry clears pending rows.
+    let mut ttl_pending = BTreeMap::new();
+    ttl_pending.insert(row_id_u64(template.row.id), template.clone());
+    let ready_ttl = reevaluate_pending_unverified_at(
+        &local.state,
+        &rider.record,
+        &mut ttl_pending,
+        None,
+        template.deferred_at,
+        rider.record.expires_at,
+        PENDING_UNVERIFIED_MAX_AGE,
+    )
+    .await;
+    assert!(ready_ttl.is_empty());
+    assert!(ttl_pending.is_empty(), "expired grant must clear pending");
+
+    // 4. Mid-stream `dm:read` scope revocation clears pending rows.
+    let mut scope_pending = BTreeMap::new();
+    scope_pending.insert(row_id_u64(template.row.id), template.clone());
+    let mut without_dm_read = rider.record.clone();
+    without_dm_read.scopes = vec!["inbox:read".to_string()];
+    let ready_scope =
+        reevaluate_pending_unverified(&local.state, &without_dm_read, &mut scope_pending, None)
+            .await;
+    assert!(ready_scope.is_empty());
+    assert!(
+        scope_pending.is_empty(),
+        "removing dm:read must clear pending"
+    );
+
+    // 5. Mid-stream sender sub-agent revocation while deferred drops the row
+    //    even after the sending daemon's certificate lands.
+    let mut rev_pending = BTreeMap::new();
+    rev_pending.insert(row_id_u64(template.row.id), template);
+    let sub_rev = x0x::revocation::RevocationRecord::sign(
+        x0x::revocation::RevokedSubject::Agent(sender_sub.agent_id()),
+        sender_sub.public_key(),
+        sender_sub.secret_key(),
+        unix_now_secs(),
+        Some("sub-revoked".to_string()),
+    )
+    .unwrap();
+    assert!(local
+        .state
+        .agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(sub_rev, None)
+        .unwrap());
+    local.announce(&unannounced, Some(&user_b)).await;
+    let ready_rev =
+        reevaluate_pending_unverified(&local.state, &rider.record, &mut rev_pending, None).await;
+    assert!(ready_rev.is_empty());
+    assert!(
+        rev_pending.is_empty(),
+        "revoked sender must drop deferred row"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_rider_sse_ignores_unrelated_verified_certificates() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let user_b = UserKeypair::generate().unwrap();
+    let sender_a = local.trusted_daemon(None).await;
+    let unrelated_b = Remote::new();
+
+    let (payload, _) = rider_dm_from(&sender_a, &user_b, &rider.sub_hex, "arrived-from-a");
+    local.deliver(&sender_a, payload).await;
+
+    let resp = rider_events_sse(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Query(RiderEventsParams { after_id: None }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+
+    use futures::StreamExt as _;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), stream.next())
+            .await
+            .is_err(),
+        "deferred row must wait for sender_a cert"
+    );
+
+    // Upsert a verified cert for unrelated agent B: SSE must ignore it and emit nothing.
+    let cert_b = AgentCertificate::issue(&user_b, &unrelated_b.daemon).unwrap();
+    let mut seen_b =
+        crate::discovered_agent_fixture(0, unix_now_secs(), &[], Some(user_b.user_id()));
+    seen_b.agent_id = unrelated_b.id();
+    seen_b.machine_id = unrelated_b.machine;
+    seen_b.agent_public_key = unrelated_b.daemon.public_key().as_bytes().to_vec();
+    seen_b.agent_certificate = Some(cert_b);
+    assert!(
+        local
+            .state
+            .agent
+            .upsert_discovered_agent_for_test(seen_b)
+            .await
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), stream.next())
+            .await
+            .is_err(),
+        "unrelated verified certificate must not emit or disturb deferred row"
+    );
+
+    // Now upsert sender_a's verified cert: deferred row arrives immediately.
+    let cert_a = AgentCertificate::issue(&user_b, &sender_a.daemon).unwrap();
+    let mut seen_a =
+        crate::discovered_agent_fixture(0, unix_now_secs(), &[], Some(user_b.user_id()));
+    seen_a.agent_id = sender_a.id();
+    seen_a.machine_id = sender_a.machine;
+    seen_a.agent_public_key = sender_a.daemon.public_key().as_bytes().to_vec();
+    seen_a.agent_certificate = Some(cert_a);
+    assert!(
+        local
+            .state
+            .agent
+            .upsert_discovered_agent_for_test(seen_a)
+            .await
+    );
+
+    let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&chunk);
+    assert!(
+        text.contains(&BASE64.encode(b"arrived-from-a")),
+        "matching verified certificate must deliver deferred row: {text}"
+    );
+}

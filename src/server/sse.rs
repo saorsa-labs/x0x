@@ -21,6 +21,28 @@ use super::state::AppState;
 
 pub(in crate::server) const DIRECT_REQUEST_EVENT: &str = "direct.request";
 pub(in crate::server) const GROUP_JOIN_REQUEST_EVENT: &str = "group.join_request";
+pub(in crate::server) const RESYNC_EVENT: &str = "resync";
+
+fn direct_request_sse_data(summary: &crate::dm_requests::DmRequestSummary) -> String {
+    let mut val = serde_json::to_value(summary).unwrap_or_default();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "type".to_string(),
+            serde_json::Value::String(DIRECT_REQUEST_EVENT.to_string()),
+        );
+    }
+    val.to_string()
+}
+
+fn direct_request_resync_sse_event() -> Event {
+    let payload = serde_json::json!({
+        "type": RESYNC_EVENT,
+        "stream": DIRECT_REQUEST_EVENT,
+    });
+    Event::default()
+        .event(RESYNC_EVENT)
+        .data(payload.to_string())
+}
 
 /// SSE event broadcast to connected clients.
 #[derive(Debug, Clone, Serialize)]
@@ -246,6 +268,7 @@ pub(super) async fn events_sse(
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] SSE client lagged behind dm_requests stream");
+                            yield Ok(direct_request_resync_sse_event());
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             dm_req_open = false;
@@ -508,7 +531,7 @@ pub(super) async fn direct_events_sse(
         }
         for summary in backfill_dm_requests {
             seen_dm_request_ids.insert(summary.id.clone());
-            let data = serde_json::to_string(&summary).unwrap_or_default();
+            let data = direct_request_sse_data(&summary);
             yield Ok(Event::default().event(DIRECT_REQUEST_EVENT).data(data));
         }
         if emit_marker {
@@ -557,11 +580,12 @@ pub(super) async fn direct_events_sse(
                             if seen_dm_request_ids.remove(&summary.id) {
                                 continue;
                             }
-                            let data = serde_json::to_string(&summary).unwrap_or_default();
+                            let data = direct_request_sse_data(&summary);
                             yield Ok(Event::default().event(DIRECT_REQUEST_EVENT).data(data));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] direct SSE client lagged behind dm_requests stream");
+                            yield Ok(direct_request_resync_sse_event());
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             dm_req_open = false;
@@ -627,7 +651,7 @@ pub(super) async fn peer_events_handler(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::connectivity::ObservedOrigin;
     use crate::direct::DirectMessage;
@@ -844,7 +868,7 @@ mod tests {
         }
     }
 
-    async fn install_request_access_group(
+    pub(in crate::server) async fn install_request_access_group(
         state: &Arc<AppState>,
         tag: &[u8],
         name: &str,
@@ -883,7 +907,7 @@ mod tests {
         stable_gid
     }
 
-    async fn apply_join_request(
+    pub(in crate::server) async fn apply_join_request(
         state: &Arc<AppState>,
         group_id: &str,
         message: Option<&str>,
@@ -1215,6 +1239,126 @@ mod tests {
             assert!(
                 !after_resolve.contains(&dm_id),
                 "resolved request must not replay on reconnect: {after_resolve}"
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn direct_events_sse_includes_type_discriminator_for_live_and_backfill_requests() {
+        let (state, _dir) = isolated_test_state().await;
+        let now_ms = crate::dm::now_unix_ms();
+
+        let crate::dm_requests::EnqueueOutcome::Inserted(backfill_id) = state
+            .dm_requests
+            .enqueue_async(sample_dm_request(0x61, 1, now_ms), now_ms)
+            .await
+            .expect("enqueue backfill")
+        else {
+            panic!("expected Inserted");
+        };
+
+        let sse = direct_events_sse(
+            State(Arc::clone(&state)),
+            axum::extract::Query(DirectEventsParams {
+                backfill: Some(10),
+                include_protocol: false,
+            }),
+        )
+        .await;
+        let mut stream = axum::response::IntoResponse::into_response(sse)
+            .into_body()
+            .into_data_stream();
+
+        let backfill_text = read_sse_until(&mut stream, "event: live").await;
+        let backfill_data_line = backfill_text
+            .lines()
+            .find(|line| line.starts_with("data: ") && line.contains(&backfill_id))
+            .expect("backfill direct.request data line");
+        let backfill_json: serde_json::Value =
+            serde_json::from_str(backfill_data_line.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(backfill_json["type"], "direct.request");
+        assert_eq!(backfill_json["id"], backfill_id);
+        assert_eq!(backfill_json["preview"], "hello-req-97-1");
+
+        let crate::dm_requests::EnqueueOutcome::Inserted(live_id) = state
+            .dm_requests
+            .enqueue_async(sample_dm_request(0x62, 1, now_ms + 1), now_ms + 1)
+            .await
+            .expect("enqueue live")
+        else {
+            panic!("expected Inserted");
+        };
+        let live_text = read_sse_until(&mut stream, &live_id).await;
+        let live_data_line = live_text
+            .lines()
+            .find(|line| line.starts_with("data: ") && line.contains(&live_id))
+            .expect("live direct.request data line");
+        let live_json: serde_json::Value =
+            serde_json::from_str(live_data_line.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(live_json["type"], "direct.request");
+        assert_eq!(live_json["id"], live_id);
+        assert_eq!(live_json["preview"], "hello-req-98-1");
+    }
+
+    #[test]
+    fn sse_lagged_dm_requests_emits_resync_frame() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+
+            let events_resp = axum::response::IntoResponse::into_response(
+                events_sse(
+                    State(Arc::clone(&state)),
+                    Some(axum::extract::Extension(
+                        crate::server::rider_auth::ActorContext::Owner { durable: true },
+                    )),
+                    axum::extract::Query(EventsParams::default()),
+                )
+                .await,
+            );
+            let mut events_stream = events_resp.into_body().into_data_stream();
+
+            let direct_resp = axum::response::IntoResponse::into_response(
+                direct_events_sse(
+                    State(Arc::clone(&state)),
+                    axum::extract::Query(DirectEventsParams {
+                        backfill: None,
+                        include_protocol: false,
+                    }),
+                )
+                .await,
+            );
+            let mut direct_stream = direct_resp.into_body().into_data_stream();
+
+            for i in 0..270u16 {
+                state
+                    .dm_requests
+                    .notify_inserted_for_test(crate::dm_requests::DmRequestSummary {
+                        id: format!("lag-{i:04}"),
+                        request_id: format!("{i:032x}"),
+                        sender_agent_id: "aa".repeat(32),
+                        sender_machine_id: "bb".repeat(32),
+                        sender_user_id: "cc".repeat(32),
+                        origin_authenticated: true,
+                        content_type: "text/plain".to_string(),
+                        payload_bytes: 4,
+                        preview: Some("lag".to_string()),
+                        received_at_ms: 1_700_000_000_000 + u64::from(i),
+                        expires_at_ms: 1_700_604_800_000,
+                        protocol_version: 1,
+                    });
+            }
+
+            let events_text = read_sse_until(&mut events_stream, "event: resync").await;
+            assert!(
+                events_text.contains("\"type\":\"resync\"")
+                    && events_text.contains("\"stream\":\"direct.request\""),
+                "{events_text}"
+            );
+            let direct_text = read_sse_until(&mut direct_stream, "event: resync").await;
+            assert!(
+                direct_text.contains("\"type\":\"resync\"")
+                    && direct_text.contains("\"stream\":\"direct.request\""),
+                "{direct_text}"
             );
         });
     }
