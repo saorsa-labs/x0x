@@ -953,6 +953,9 @@ pub struct Agent {
     /// concurrent strict sends to one recipient publish a single targeted
     /// request between them.
     capability_refreshes: std::sync::Arc<CapabilityRefreshRegistry>,
+    /// Distinct agents whose capability advert `connect_to_agent` asked for
+    /// in the last [`CONNECT_ADVERT_REFRESH_WINDOW`].
+    connect_advert_refreshes: ConnectAdvertRefreshLimiter,
     /// Watch channel that carries this agent's *outgoing* DM capabilities.
     /// `join_network` spawns the advert service with a placeholder (empty
     /// KEM pubkey). `start_dm_inbox` upgrades via this sender to trigger
@@ -1926,6 +1929,45 @@ const CONNECT_TO_AGENT_OVERALL_BUDGET: std::time::Duration = std::time::Duration
 /// Dial cap of [`Agent::connect_from_capability_advert`], for a machine that
 /// is not connected yet.
 const CAPABILITY_ADVERT_DIAL_CAP: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Most distinct agents whose capability advert `connect_to_agent` asks for
+/// per [`CONNECT_ADVERT_REFRESH_WINDOW`]. The per-agent refresh cooldown does
+/// not bound a caller that names a new agent id on every call; each request
+/// is a broadcast.
+const CONNECT_ADVERT_REFRESH_LIMIT: usize = 8;
+
+/// Window of [`CONNECT_ADVERT_REFRESH_LIMIT`].
+const CONNECT_ADVERT_REFRESH_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Sliding-window bound on the distinct agents that `connect_to_agent` asks
+/// for a capability advert. A repeat request for an agent already in the
+/// window is admitted: the refresh registry joins or cools it down.
+#[derive(Debug, Default)]
+struct ConnectAdvertRefreshLimiter {
+    recent: std::sync::Mutex<std::collections::VecDeque<([u8; 32], tokio::time::Instant)>>,
+}
+
+impl ConnectAdvertRefreshLimiter {
+    fn admit(&self, agent_id: &identity::AgentId) -> bool {
+        let Ok(mut recent) = self.recent.lock() else {
+            return false;
+        };
+        while recent
+            .front()
+            .is_some_and(|(_, at)| at.elapsed() >= CONNECT_ADVERT_REFRESH_WINDOW)
+        {
+            recent.pop_front();
+        }
+        if recent.iter().any(|(id, _)| *id == agent_id.0) {
+            return true;
+        }
+        if recent.len() >= CONNECT_ADVERT_REFRESH_LIMIT {
+            return false;
+        }
+        recent.push_back((agent_id.0, tokio::time::Instant::now()));
+        true
+    }
+}
 
 /// Time kept back for the coordinated dial (Step 5): earlier stages must not
 /// starve the only stage that can hole-punch or relay.
@@ -11496,7 +11538,14 @@ impl Agent {
     ///    the network layer's NAT traversal.
     /// 3. **Unreachable** — no address succeeded.
     /// 4. **NotFound** — the agent is not in the discovery cache, and no
-    ///    signed capability advert names its machine.
+    ///    signed capability advert names its machine. A refused advert
+    ///    (revoked agent or machine, denied pairing, blocked contact or
+    ///    machine mismatch) and an advert request over the distinct-agent
+    ///    limit ([`CONNECT_ADVERT_REFRESH_LIMIT`]) also answer `NotFound`.
+    ///
+    /// On the advert path, `AlreadyConnected` means the advert's machine is
+    /// connected. A stale advert can name a machine that no longer hosts
+    /// the agent.
     ///
     /// # Errors
     ///
@@ -11550,31 +11599,36 @@ impl Agent {
         let deadline = std::time::Instant::now() + budget;
         let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
         let agent_prefix = network::hex_prefix(&agent_id.0, 4);
-        let mut binding = self.capability_store.lookup_binding(agent_id);
-        if binding.is_none() {
-            let refresh_budget = remaining();
-            if refresh_budget.is_zero() {
-                return None;
+        let binding = match self.capability_store.lookup_binding(agent_id) {
+            Some(binding) => binding,
+            None => {
+                let refresh_budget = remaining();
+                if refresh_budget.is_zero() || !self.connect_advert_refreshes.admit(agent_id) {
+                    return None;
+                }
+                // The timeout drops only this wait. The flight's spawned
+                // worker owns the registry guard and removes its entry when
+                // it ends.
+                let timed_out = tokio::time::timeout(
+                    refresh_budget,
+                    self.refresh_strict_dm_capability(*agent_id, None, false),
+                )
+                .await
+                .is_err();
+                let Some(binding) = self.capability_store.lookup_binding(agent_id) else {
+                    tracing::debug!(
+                        target: "x0x::connect",
+                        stage = "connect_to_agent",
+                        %agent_prefix,
+                        timed_out,
+                        "capability advert refresh produced no binding"
+                    );
+                    return None;
+                };
+                binding
             }
-            let timed_out = tokio::time::timeout(
-                refresh_budget,
-                self.refresh_strict_dm_capability(*agent_id, None, false),
-            )
-            .await
-            .is_err();
-            binding = self.capability_store.lookup_binding(agent_id);
-            if binding.is_none() {
-                tracing::debug!(
-                    target: "x0x::connect",
-                    stage = "connect_to_agent",
-                    %agent_prefix,
-                    timed_out,
-                    "capability advert refresh produced no binding"
-                );
-                return None;
-            }
-        }
-        let machine_id = binding?.machine_id;
+        };
+        let machine_id = binding.machine_id;
         if machine_id.0 == [0u8; 32] || machine_id == self.machine_id() {
             return None;
         }
@@ -11596,6 +11650,8 @@ impl Agent {
                 agent_id,
                 machine_id: &machine_id,
             }) {
+                // `Unknown` is allowed on purpose: connect by agent id
+                // reaches strangers, as the discovery path does.
                 trust::TrustDecision::Accept
                 | trust::TrustDecision::AcceptWithFlag
                 | trust::TrustDecision::Unknown => {}
@@ -30781,6 +30837,7 @@ impl AgentBuilder {
             kv_changes: tokio::sync::broadcast::channel(CHANGE_CHANNEL_CAPACITY).0,
             task_changes: tokio::sync::broadcast::channel(CHANGE_CHANNEL_CAPACITY).0,
             capability_refreshes: std::sync::Arc::new(CapabilityRefreshRegistry::default()),
+            connect_advert_refreshes: ConnectAdvertRefreshLimiter::default(),
             #[cfg(test)]
             capability_convergence_observer: std::sync::Mutex::new(None),
             dm_capabilities_tx: std::sync::Arc::new({
@@ -54017,6 +54074,80 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+
+        let _ = alice.shutdown().await;
+    }
+
+    /// A caller that names a new agent id on every call gets at most
+    /// `CONNECT_ADVERT_REFRESH_LIMIT` advert requests per window. Past the
+    /// limit a new id answers `NotFound` at once and sends no request, while
+    /// an id already asked for and an id whose advert is held still connect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connect_advert_requests_for_distinct_unknown_agents_are_bounded() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let in_flight = |agent: &identity::AgentId| {
+            alice.capability_refreshes.state.lock().is_ok_and(|state| {
+                state
+                    .inflight
+                    .keys()
+                    .any(|(recipient, _)| *recipient == *agent.as_bytes())
+            })
+        };
+        let short = std::time::Duration::from_millis(150);
+
+        let admitted: Vec<identity::AgentId> = (0..CONNECT_ADVERT_REFRESH_LIMIT)
+            .map(|i| identity::AgentId([0x90 + u8::try_from(i).expect("small limit"); 32]))
+            .collect();
+        for agent in &admitted {
+            assert!(alice
+                .connect_from_capability_advert(agent, short)
+                .await
+                .is_none());
+            assert!(in_flight(agent), "an admitted id must send its request");
+        }
+
+        let over_limit = identity::AgentId([0xa0; 32]);
+        let start = std::time::Instant::now();
+        assert_eq!(
+            alice
+                .connect_to_agent(&over_limit)
+                .await
+                .expect("connect_to_agent"),
+            connectivity::ConnectOutcome::NotFound
+        );
+        assert!(
+            start.elapsed() < short,
+            "an id over the limit must answer without waiting on a refresh"
+        );
+        assert!(
+            !in_flight(&over_limit),
+            "an id over the limit must send no request"
+        );
+
+        // An id already in the window is not refused by the limit.
+        let start = std::time::Instant::now();
+        assert!(alice
+            .connect_from_capability_advert(&admitted[0], short)
+            .await
+            .is_none());
+        assert!(start.elapsed() >= std::time::Duration::from_millis(140));
+
+        // An agent whose advert is held needs no request and still connects.
+        let held = identity::AgentId([0xa1; 32]);
+        assert!(alice.capability_store.insert(
+            held,
+            identity::MachineId([0xb1; 32]),
+            dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]),
+            dm::now_unix_ms(),
+        ));
+        assert_eq!(
+            alice
+                .connect_to_agent(&held)
+                .await
+                .expect("connect_to_agent"),
+            connectivity::ConnectOutcome::Unreachable
+        );
 
         let _ = alice.shutdown().await;
     }
