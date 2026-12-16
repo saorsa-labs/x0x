@@ -255,9 +255,25 @@ impl Local {
     /// The refusal of `require_owner_allows_dm` for `remote`: its status and
     /// reason. `None` when the policy admits the target.
     async fn refusal(&self, remote: &Remote) -> Option<(StatusCode, String)> {
-        let resp = require_owner_allows_dm(&self.state, &remote.id())
+        self.refusal_with_policy(remote, None, RECEIVED_DM_GRANT_ALLOWS_OUTBOUND)
             .await
-            .err()?;
+    }
+
+    /// The refusal of `require_owner_allows_dm_with_policy` for `(remote, target_sub)`.
+    async fn refusal_with_policy(
+        &self,
+        remote: &Remote,
+        target_sub: Option<&AgentId>,
+        allow_received_grant: bool,
+    ) -> Option<(StatusCode, String)> {
+        let resp = require_owner_allows_dm_with_policy(
+            &self.state,
+            &remote.id(),
+            target_sub,
+            allow_received_grant,
+        )
+        .await
+        .err()?;
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -834,7 +850,7 @@ async fn owner_allow_policy_admits_trusted_same_owner_and_dm_grant_targets() {
     let not_allowed = Some((StatusCode::FORBIDDEN, "target_not_allowed".to_string()));
 
     assert!(
-        require_owner_allows_dm(&local.state, &local.state.agent.agent_id())
+        require_owner_allows_dm(&local.state, &local.state.agent.agent_id(), None)
             .await
             .is_ok(),
         "riders on one daemon reach each other"
@@ -1336,7 +1352,7 @@ async fn revoked_target_and_resync_hold_are_refused_outbound() {
         );
     assert_eq!(local.refusal(&trusted).await, busy);
     assert_eq!(local.refusal(&same_owner).await, busy);
-    let self_err = require_owner_allows_dm(&local.state, &local.state.agent.agent_id())
+    let self_err = require_owner_allows_dm(&local.state, &local.state.agent.agent_id(), None)
         .await
         .expect_err("resync hold must refuse self send");
     assert_eq!(self_err.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1345,4 +1361,793 @@ async fn revoked_target_and_resync_hold_are_refused_outbound() {
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["reason"], "trust_evidence_busy");
+}
+
+#[test]
+fn received_dm_grant_admits_target_pure_matrix() {
+    let local_owner = UserKeypair::generate().unwrap();
+    let local_agent = AgentKeypair::generate().unwrap().agent_id();
+    let grantor = UserKeypair::generate().unwrap();
+    let other_grantor = UserKeypair::generate().unwrap();
+    let target_daemon = AgentKeypair::generate().unwrap().agent_id();
+    let other_daemon = AgentKeypair::generate().unwrap().agent_id();
+    let target_sub = AgentKeypair::generate().unwrap().agent_id();
+    let other_sub = AgentKeypair::generate().unwrap().agent_id();
+    let now = 1_770_000_000u64;
+
+    let user_grant = x0x::share_grant::ShareGrant::sign(
+        &grantor,
+        [0x11; 32],
+        x0x::share_grant::Grantee::User(local_owner.user_id()),
+        vec![other_daemon, target_daemon, target_sub],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now - 10,
+        now + 3_600,
+    )
+    .unwrap();
+    let agent_grant = x0x::share_grant::ShareGrant::sign(
+        &grantor,
+        [0x12; 32],
+        x0x::share_grant::Grantee::Agent(local_agent),
+        vec![target_daemon, target_sub],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now - 10,
+        now + 3_600,
+    )
+    .unwrap();
+    let exec_grant = x0x::share_grant::ShareGrant::sign(
+        &grantor,
+        [0x13; 32],
+        x0x::share_grant::Grantee::User(local_owner.user_id()),
+        vec![target_daemon, target_sub],
+        vec![x0x::share_grant::ShareCap::Exec],
+        now - 10,
+        now + 3_600,
+    )
+    .unwrap();
+    let daemon_only_grant = x0x::share_grant::ShareGrant::sign(
+        &grantor,
+        [0x14; 32],
+        x0x::share_grant::Grantee::User(local_owner.user_id()),
+        vec![target_daemon],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now - 10,
+        now + 3_600,
+    )
+    .unwrap();
+
+    let clean = x0x::revocation::RevocationSet::default();
+
+    // Flag true admits both User and Agent grantee forms covering daemon + sub-agent.
+    assert!(received_dm_grant_admits_target(
+        true,
+        std::slice::from_ref(&user_grant),
+        Some(local_owner.user_id()),
+        local_agent,
+        grantor.user_id(),
+        &target_daemon,
+        Some(&target_sub),
+        &clean,
+        now,
+    ));
+    assert!(received_dm_grant_admits_target(
+        true,
+        std::slice::from_ref(&agent_grant),
+        None,
+        local_agent,
+        grantor.user_id(),
+        &target_daemon,
+        Some(&target_sub),
+        &clean,
+        now,
+    ));
+
+    // Flag false restores issued-only behaviour.
+    assert!(!received_dm_grant_admits_target(
+        false,
+        std::slice::from_ref(&user_grant),
+        Some(local_owner.user_id()),
+        local_agent,
+        grantor.user_id(),
+        &target_daemon,
+        Some(&target_sub),
+        &clean,
+        now,
+    ));
+
+    // Window boundaries, clock zero, wrong grantor, wrong scope, non-Dm cap.
+    assert!(!received_dm_grant_admits_target(
+        true,
+        std::slice::from_ref(&user_grant),
+        Some(local_owner.user_id()),
+        local_agent,
+        grantor.user_id(),
+        &target_daemon,
+        Some(&target_sub),
+        &clean,
+        now + 3_600,
+    ));
+    assert!(!received_dm_grant_admits_target(
+        true,
+        std::slice::from_ref(&user_grant),
+        Some(local_owner.user_id()),
+        local_agent,
+        grantor.user_id(),
+        &target_daemon,
+        Some(&target_sub),
+        &clean,
+        now - 11,
+    ));
+    assert!(!received_dm_grant_admits_target(
+        true,
+        std::slice::from_ref(&user_grant),
+        Some(local_owner.user_id()),
+        local_agent,
+        grantor.user_id(),
+        &target_daemon,
+        Some(&target_sub),
+        &clean,
+        0,
+    ));
+    assert!(!received_dm_grant_admits_target(
+        true,
+        std::slice::from_ref(&user_grant),
+        Some(local_owner.user_id()),
+        local_agent,
+        other_grantor.user_id(),
+        &target_daemon,
+        Some(&target_sub),
+        &clean,
+        now,
+    ));
+    assert!(!received_dm_grant_admits_target(
+        true,
+        std::slice::from_ref(&user_grant),
+        Some(local_owner.user_id()),
+        local_agent,
+        grantor.user_id(),
+        &target_daemon,
+        Some(&other_sub),
+        &clean,
+        now,
+    ));
+    assert!(!received_dm_grant_admits_target(
+        true,
+        std::slice::from_ref(&daemon_only_grant),
+        Some(local_owner.user_id()),
+        local_agent,
+        grantor.user_id(),
+        &target_daemon,
+        Some(&target_sub),
+        &clean,
+        now,
+    ));
+    assert!(!received_dm_grant_admits_target(
+        true,
+        &[exec_grant],
+        Some(local_owner.user_id()),
+        local_agent,
+        grantor.user_id(),
+        &target_daemon,
+        Some(&target_sub),
+        &clean,
+        now,
+    ));
+
+    // Revoked grant denies.
+    let mut grant_revoked = x0x::revocation::RevocationSet::default();
+    let rec = x0x::revocation::RevocationRecord::sign(
+        x0x::revocation::RevokedSubject::ShareGrant(x0x::revocation::ShareGrantRevocation {
+            grant_id: user_grant.grant_id,
+            owner: grantor.user_id(),
+            grant_expiry: user_grant.expiry,
+        }),
+        grantor.public_key(),
+        grantor.secret_key(),
+        now,
+        None,
+    )
+    .unwrap();
+    assert!(grant_revoked.verify_and_insert(rec, None).unwrap());
+    assert!(!received_dm_grant_admits_target(
+        true,
+        std::slice::from_ref(&user_grant),
+        Some(local_owner.user_id()),
+        local_agent,
+        grantor.user_id(),
+        &target_daemon,
+        Some(&target_sub),
+        &grant_revoked,
+        now,
+    ));
+
+    // Revocation resync hold denies.
+    let resync = x0x::revocation::RevocationSet::quarantined_carrier(
+        crate::revocation::REVOCATION_CARRIER_V1,
+    );
+    assert!(!received_dm_grant_admits_target(
+        true,
+        &[user_grant],
+        Some(local_owner.user_id()),
+        local_agent,
+        grantor.user_id(),
+        &target_daemon,
+        Some(&target_sub),
+        &resync,
+        now,
+    ));
+}
+
+#[tokio::test]
+async fn received_dm_grant_admits_outbound_rider_dm_and_leaves_inbound_unchanged() {
+    let local = Local::new().await;
+    let evidence_store = local.start_evidence().await;
+    let grantor_user = UserKeypair::generate().unwrap();
+    let grantor_agent_grantee_owner = UserKeypair::generate().unwrap();
+    let not_allowed = Some((StatusCode::FORBIDDEN, "target_not_allowed".to_string()));
+
+    let grantor_daemon = Remote::new();
+    local.announce(&grantor_daemon, Some(&grantor_user)).await;
+    local.bind(&grantor_daemon).await;
+    let target_sub = AgentKeypair::generate().unwrap().agent_id();
+
+    let agent_grantor_daemon = Remote::new();
+    local
+        .announce(&agent_grantor_daemon, Some(&grantor_agent_grantee_owner))
+        .await;
+    local.bind(&agent_grantor_daemon).await;
+
+    let evidence_daemon = Remote::new();
+    Local::retain(&evidence_store, &evidence_daemon, &grantor_user);
+
+    let known_grantor = Remote::new();
+    local.announce(&known_grantor, Some(&grantor_user)).await;
+    local.bind(&known_grantor).await;
+    local
+        .set_trust(&known_grantor, x0x::contacts::TrustLevel::Known)
+        .await;
+
+    let issued_holder = Remote::new();
+    local.announce(&issued_holder, Some(&grantor_user)).await;
+    local.bind(&issued_holder).await;
+
+    let now = unix_now_secs();
+    let grants = x0x::share_grant::ShareGrantStore::in_memory(
+        local.state.agent.agent_id(),
+        Some(local.owner.user_id()),
+    );
+
+    let user_received = x0x::share_grant::ShareGrant::sign(
+        &grantor_user,
+        [0x71; 32],
+        x0x::share_grant::Grantee::User(local.owner.user_id()),
+        vec![
+            grantor_daemon.id(),
+            evidence_daemon.id(),
+            known_grantor.id(),
+            target_sub,
+        ],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .unwrap();
+    let agent_received = x0x::share_grant::ShareGrant::sign(
+        &grantor_agent_grantee_owner,
+        [0x72; 32],
+        x0x::share_grant::Grantee::Agent(local.state.agent.agent_id()),
+        vec![agent_grantor_daemon.id(), target_sub],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .unwrap();
+    let issued = x0x::share_grant::ShareGrant::sign(
+        &local.owner,
+        [0x73; 32],
+        x0x::share_grant::Grantee::Agent(issued_holder.id()),
+        vec![local.state.agent.agent_id()],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .unwrap();
+
+    grants.accept(user_received, now).await.unwrap();
+    grants.accept(agent_received, now).await.unwrap();
+    grants.accept(issued, now).await.unwrap();
+    local
+        .state
+        .agent
+        .owner_trust()
+        .install_share_grant_store(Arc::new(grants));
+
+    // Received User and Agent grants admit outbound rider DM to the covered daemon + sub-agent.
+    assert_eq!(
+        require_owner_allows_dm(&local.state, &grantor_daemon.id(), Some(&target_sub))
+            .await
+            .unwrap(),
+        Some(grantor_daemon.machine)
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&agent_grantor_daemon, Some(&target_sub), true)
+            .await,
+        None
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&evidence_daemon, Some(&target_sub), true)
+            .await,
+        None,
+        "retained evidence certificate and machine admit on received grant after restart"
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&known_grantor, Some(&target_sub), true)
+            .await,
+        None,
+        "Known contact plus received grant admits outbound rider DM"
+    );
+
+    // Flag = false restores issued-only behaviour.
+    assert_eq!(
+        local
+            .refusal_with_policy(&grantor_daemon, Some(&target_sub), false)
+            .await,
+        not_allowed
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&agent_grantor_daemon, Some(&target_sub), false)
+            .await,
+        not_allowed
+    );
+
+    // Issued grant behaviour is unchanged for both flag values.
+    assert_eq!(
+        local.refusal_with_policy(&issued_holder, None, true).await,
+        None
+    );
+    assert_eq!(
+        local.refusal_with_policy(&issued_holder, None, false).await,
+        None
+    );
+
+    // End-to-end POST /rider/dm/send forwards target_sub_agent_id into policy:
+    // granted sub-agent clears the 403 policy gate (reaching delivery -> 502 with
+    // no live peer), while an ungranted sub-agent on the same daemon is 403.
+    let rider = local.rider().await;
+    let ungranted_sub = AgentKeypair::generate().unwrap().agent_id();
+    let (status, body) = local
+        .send(
+            &rider,
+            &grantor_daemon.hex(),
+            &hex::encode(target_sub.as_bytes()),
+            "hello grantor",
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let (status, body) = local
+        .send(
+            &rider,
+            &grantor_daemon.hex(),
+            &hex::encode(ungranted_sub.as_bytes()),
+            "must not leave",
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["reason"], "target_not_allowed", "{body}");
+
+    // Inbound DM acceptance is unchanged: received grants do not promote inbound DMs.
+    let (inbound_decision, busy) = local
+        .state
+        .agent
+        .dm_allow_decision(&grantor_daemon.id(), &grantor_daemon.machine, true)
+        .await;
+    assert!(!busy);
+    assert_eq!(inbound_decision, x0x::trust::TrustDecision::Unknown);
+}
+
+#[tokio::test]
+async fn received_dm_grant_denies_invalid_scoped_revoked_blocked_and_unverified_targets() {
+    let local = Local::new().await;
+    let grantor_user = UserKeypair::generate().unwrap();
+    let other_user = UserKeypair::generate().unwrap();
+    let not_allowed = Some((StatusCode::FORBIDDEN, "target_not_allowed".to_string()));
+    let blocked = Some((StatusCode::FORBIDDEN, "target_blocked".to_string()));
+    let busy = Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "trust_evidence_busy".to_string(),
+    ));
+    let mismatch = Some((StatusCode::FORBIDDEN, "target_machine_mismatch".to_string()));
+
+    let allowed_sub = AgentKeypair::generate().unwrap().agent_id();
+    let other_sub = AgentKeypair::generate().unwrap().agent_id();
+
+    let daemon_active = Remote::new();
+    local.announce(&daemon_active, Some(&grantor_user)).await;
+    local.bind(&daemon_active).await;
+
+    let daemon_expired = Remote::new();
+    local.announce(&daemon_expired, Some(&grantor_user)).await;
+    local.bind(&daemon_expired).await;
+
+    let daemon_future = Remote::new();
+    local.announce(&daemon_future, Some(&grantor_user)).await;
+    local.bind(&daemon_future).await;
+
+    let daemon_revoked_grant = Remote::new();
+    local
+        .announce(&daemon_revoked_grant, Some(&grantor_user))
+        .await;
+    local.bind(&daemon_revoked_grant).await;
+
+    let daemon_exec_only = Remote::new();
+    local.announce(&daemon_exec_only, Some(&grantor_user)).await;
+    local.bind(&daemon_exec_only).await;
+
+    let daemon_only_scope = Remote::new();
+    local
+        .announce(&daemon_only_scope, Some(&grantor_user))
+        .await;
+    local.bind(&daemon_only_scope).await;
+
+    let sub_only_daemon = Remote::new();
+    local.announce(&sub_only_daemon, Some(&grantor_user)).await;
+    local.bind(&sub_only_daemon).await;
+
+    let wrong_grantor_daemon = Remote::new();
+    local
+        .announce(&wrong_grantor_daemon, Some(&other_user))
+        .await;
+    local.bind(&wrong_grantor_daemon).await;
+
+    let unverified_claim_daemon = Remote::new();
+    {
+        let mut seen =
+            crate::discovered_agent_fixture(0, unix_now_secs(), &[], Some(grantor_user.user_id()));
+        seen.agent_id = unverified_claim_daemon.id();
+        seen.machine_id = unverified_claim_daemon.machine;
+        seen.agent_public_key = unverified_claim_daemon
+            .daemon
+            .public_key()
+            .as_bytes()
+            .to_vec();
+        seen.agent_certificate = None;
+        local
+            .state
+            .agent
+            .identity_discovery_cache()
+            .write()
+            .await
+            .insert(unverified_claim_daemon.id(), seen);
+    }
+    local.bind(&unverified_claim_daemon).await;
+
+    let unbound_daemon = Remote::new();
+    local.announce(&unbound_daemon, Some(&grantor_user)).await;
+
+    let blocked_daemon = Remote::new();
+    local.announce(&blocked_daemon, Some(&grantor_user)).await;
+    local.bind(&blocked_daemon).await;
+    local
+        .set_trust(&blocked_daemon, x0x::contacts::TrustLevel::Blocked)
+        .await;
+
+    let blocked_sub_daemon = Remote::new();
+    local
+        .announce(&blocked_sub_daemon, Some(&grantor_user))
+        .await;
+    local.bind(&blocked_sub_daemon).await;
+    let blocked_sub = AgentKeypair::generate().unwrap().agent_id();
+    local
+        .state
+        .contacts
+        .write()
+        .await
+        .set_trust(&blocked_sub, x0x::contacts::TrustLevel::Blocked);
+
+    let pinned_mismatch_daemon = Remote::new();
+    local
+        .announce(&pinned_mismatch_daemon, Some(&grantor_user))
+        .await;
+    local.bind(&pinned_mismatch_daemon).await;
+    {
+        let mut contacts = local.state.contacts.write().await;
+        contacts.add(x0x::contacts::Contact {
+            agent_id: pinned_mismatch_daemon.id(),
+            trust_level: x0x::contacts::TrustLevel::Trusted,
+            label: None,
+            added_at: unix_now_secs(),
+            last_seen: None,
+            identity_type: x0x::contacts::IdentityType::Pinned,
+            machines: vec![x0x::contacts::MachineRecord {
+                machine_id: MachineId([0x88; 32]),
+                label: None,
+                first_seen: 0,
+                last_seen: 0,
+                pinned: true,
+            }],
+            dm_capabilities: None,
+        });
+    }
+
+    let revoked_sub = AgentKeypair::generate().unwrap();
+    let revoked_sub_daemon = Remote::new();
+    local
+        .announce(&revoked_sub_daemon, Some(&grantor_user))
+        .await;
+    local.bind(&revoked_sub_daemon).await;
+
+    let now = unix_now_secs();
+    let past = now.saturating_sub(1_000);
+    let grants = x0x::share_grant::ShareGrantStore::in_memory(
+        local.state.agent.agent_id(),
+        Some(local.owner.user_id()),
+    );
+
+    let active_grant = x0x::share_grant::ShareGrant::sign(
+        &grantor_user,
+        [0x81; 32],
+        x0x::share_grant::Grantee::User(local.owner.user_id()),
+        vec![
+            daemon_active.id(),
+            unverified_claim_daemon.id(),
+            unbound_daemon.id(),
+            blocked_daemon.id(),
+            blocked_sub_daemon.id(),
+            pinned_mismatch_daemon.id(),
+            revoked_sub_daemon.id(),
+            allowed_sub,
+            blocked_sub,
+            revoked_sub.agent_id(),
+        ],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .unwrap();
+    let expired_grant = x0x::share_grant::ShareGrant::sign(
+        &grantor_user,
+        [0x82; 32],
+        x0x::share_grant::Grantee::User(local.owner.user_id()),
+        vec![daemon_expired.id(), allowed_sub],
+        vec![x0x::share_grant::ShareCap::Dm],
+        past.saturating_sub(100),
+        past + 10,
+    )
+    .unwrap();
+    let future_grant = x0x::share_grant::ShareGrant::sign(
+        &grantor_user,
+        [0x83; 32],
+        x0x::share_grant::Grantee::User(local.owner.user_id()),
+        vec![daemon_future.id(), allowed_sub],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now + 60,
+        now + 3_600,
+    )
+    .unwrap();
+    let revoked_grant = x0x::share_grant::ShareGrant::sign(
+        &grantor_user,
+        [0x84; 32],
+        x0x::share_grant::Grantee::User(local.owner.user_id()),
+        vec![daemon_revoked_grant.id(), allowed_sub],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .unwrap();
+    let exec_only_grant = x0x::share_grant::ShareGrant::sign(
+        &grantor_user,
+        [0x85; 32],
+        x0x::share_grant::Grantee::User(local.owner.user_id()),
+        vec![daemon_exec_only.id(), allowed_sub],
+        vec![x0x::share_grant::ShareCap::Exec],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .unwrap();
+    let daemon_only_grant = x0x::share_grant::ShareGrant::sign(
+        &grantor_user,
+        [0x86; 32],
+        x0x::share_grant::Grantee::User(local.owner.user_id()),
+        vec![daemon_only_scope.id()],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .unwrap();
+    let sub_only_grant = x0x::share_grant::ShareGrant::sign(
+        &grantor_user,
+        [0x87; 32],
+        x0x::share_grant::Grantee::User(local.owner.user_id()),
+        vec![allowed_sub],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .unwrap();
+
+    grants.accept(active_grant, now).await.unwrap();
+    grants.accept(expired_grant, past).await.unwrap();
+    grants.accept(future_grant, now).await.unwrap();
+    grants.accept(revoked_grant.clone(), now).await.unwrap();
+    grants.accept(exec_only_grant, now).await.unwrap();
+    grants.accept(daemon_only_grant, now).await.unwrap();
+    grants.accept(sub_only_grant, now).await.unwrap();
+    local
+        .state
+        .agent
+        .owner_trust()
+        .install_share_grant_store(Arc::new(grants));
+
+    let grant_rev_rec = x0x::revocation::RevocationRecord::sign(
+        x0x::revocation::RevokedSubject::ShareGrant(x0x::revocation::ShareGrantRevocation {
+            grant_id: revoked_grant.grant_id,
+            owner: grantor_user.user_id(),
+            grant_expiry: revoked_grant.expiry,
+        }),
+        grantor_user.public_key(),
+        grantor_user.secret_key(),
+        now,
+        None,
+    )
+    .unwrap();
+    assert!(local
+        .state
+        .agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(grant_rev_rec, None)
+        .unwrap());
+
+    assert_eq!(
+        local
+            .refusal_with_policy(&daemon_active, Some(&allowed_sub), true)
+            .await,
+        None
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&daemon_active, Some(&other_sub), true)
+            .await,
+        not_allowed,
+        "wrong sub-agent not listed in grant.agents must deny"
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&daemon_expired, Some(&allowed_sub), true)
+            .await,
+        not_allowed
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&daemon_future, Some(&allowed_sub), true)
+            .await,
+        not_allowed
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&daemon_revoked_grant, Some(&allowed_sub), true)
+            .await,
+        not_allowed
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&daemon_exec_only, Some(&allowed_sub), true)
+            .await,
+        not_allowed
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&daemon_only_scope, Some(&allowed_sub), true)
+            .await,
+        not_allowed
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&sub_only_daemon, Some(&allowed_sub), true)
+            .await,
+        not_allowed
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&wrong_grantor_daemon, Some(&allowed_sub), true)
+            .await,
+        not_allowed
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&unverified_claim_daemon, Some(&allowed_sub), true)
+            .await,
+        not_allowed,
+        "unverified user_id claim without a valid certificate must deny"
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&unbound_daemon, Some(&allowed_sub), true)
+            .await,
+        not_allowed,
+        "announce-only target without authenticated binding or evidence must deny"
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&blocked_daemon, Some(&allowed_sub), true)
+            .await,
+        blocked
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&blocked_sub_daemon, Some(&blocked_sub), true)
+            .await,
+        blocked
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&pinned_mismatch_daemon, Some(&allowed_sub), true)
+            .await,
+        mismatch
+    );
+
+    // Revoked sub-agent denies with target_blocked.
+    let revoked_sub_rec = x0x::revocation::RevocationRecord::sign(
+        x0x::revocation::RevokedSubject::Agent(revoked_sub.agent_id()),
+        revoked_sub.public_key(),
+        revoked_sub.secret_key(),
+        now,
+        None,
+    )
+    .unwrap();
+    assert!(local
+        .state
+        .agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(revoked_sub_rec, None)
+        .unwrap());
+    assert_eq!(
+        local
+            .refusal_with_policy(&revoked_sub_daemon, Some(&revoked_sub.agent_id()), true)
+            .await,
+        blocked
+    );
+
+    // Revoked target daemon denies with target_blocked even with active grant.
+    let daemon_rev_rec = x0x::revocation::RevocationRecord::sign(
+        x0x::revocation::RevokedSubject::Agent(daemon_active.id()),
+        daemon_active.daemon.public_key(),
+        daemon_active.daemon.secret_key(),
+        now,
+        None,
+    )
+    .unwrap();
+    assert!(local
+        .state
+        .agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(daemon_rev_rec, None)
+        .unwrap());
+    assert_eq!(
+        local
+            .refusal_with_policy(&daemon_active, Some(&allowed_sub), true)
+            .await,
+        blocked
+    );
+
+    // Revocation resync hold denies with 503 trust_evidence_busy.
+    *local.state.agent.revocation_set().write().await =
+        x0x::revocation::RevocationSet::quarantined_carrier(
+            crate::revocation::REVOCATION_CARRIER_V1,
+        );
+    assert_eq!(
+        local
+            .refusal_with_policy(&revoked_sub_daemon, Some(&allowed_sub), true)
+            .await,
+        busy
+    );
 }
