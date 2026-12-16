@@ -137,13 +137,16 @@ pub(in crate::server) struct DirectSendRequest {
     /// owns its attempt budget.
     #[serde(default)]
     pub(in crate::server) ack_timeout_ms: Option<u64>,
-    /// #2378, opt-in: when this durable synchronous send fails with a
-    /// retryable error (a timeout, offline/disconnected peer, undiscovered
-    /// recipient, or transient sender connectivity/publish fault), queue it
-    /// under the same `logical_id` until now plus this many ms (at most 24 h)
-    /// and answer 202 `outcome: "queued"` instead of the error. 0 or absent:
-    /// off. Refused with `require_durable_app_ack: false` and with
-    /// `deliver_until_ms`.
+    /// Durable sends (`require_durable_app_ack` true/omitted) without
+    /// `deliver_until_ms` default to [`DIRECT_SEND_MAX_HORIZON_MS`] (24 h):
+    /// when the synchronous send fails with any error accepted by
+    /// `direct_outbox::is_retryable`, the daemon queues it under the same
+    /// `logical_id` and answers 202 `outcome: "queued"`. Pass `0` to opt out
+    /// (preserving the synchronous error), or a positive ms value (clamped to
+    /// 24 h) to override the horizon. Non-durable sends and internal protocol
+    /// payloads stay unqueued unless explicitly opted in (and explicit non-zero
+    /// values are refused with `require_durable_app_ack: false` or
+    /// `deliver_until_ms`).
     #[serde(default)]
     pub(in crate::server) queue_on_ack_timeout_ms: Option<u64>,
     /// #2469: optional target rider sub-agent ID (64-hex). When set, wraps
@@ -421,7 +424,7 @@ fn direct_send_config_for_request(
         }
         config.timeout_per_attempt = x0x::dm::direct_send_ack_timeout(ack_timeout_ms);
     }
-    if queue_on_ack_timeout_horizon_ms(req).is_some() {
+    if explicit_queue_on_ack_timeout_horizon_ms(req).is_some() {
         if !config.require_durable_app_ack {
             return Err(DirectSendRequestRejection {
                 status: StatusCode::BAD_REQUEST,
@@ -502,12 +505,44 @@ fn configured_ack_window_ms(config: &x0x::dm::DmSendConfig) -> u64 {
     u64::try_from(config.ack_window().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// #2378: the queue horizon `queue_on_ack_timeout_ms` asks for, clamped to
-/// [`DIRECT_SEND_MAX_HORIZON_MS`]; `None` when the field is absent or 0.
-fn queue_on_ack_timeout_horizon_ms(req: &DirectSendRequest) -> Option<u64> {
+/// Explicit positive queue horizon requested via `queue_on_ack_timeout_ms`,
+/// clamped to [`DIRECT_SEND_MAX_HORIZON_MS`]; `None` when absent or 0.
+///
+/// Validation uses this instead of the implicit default so `require_durable_app_ack: false`
+/// and `deliver_until_ms` requests without an explicit non-zero override stay valid.
+fn explicit_queue_on_ack_timeout_horizon_ms(req: &DirectSendRequest) -> Option<u64> {
     req.queue_on_ack_timeout_ms
         .filter(|ms| *ms > 0)
         .map(|ms| ms.min(DIRECT_SEND_MAX_HORIZON_MS))
+}
+
+/// Internal protocol frames (exec frames and daemon control/plumbing families
+/// classified by `classify_dm_content`) carry their own retry or time bounds and
+/// must not be silently deferred up to 24 h by default queueing.
+fn is_internal_protocol_payload(payload: &[u8]) -> bool {
+    payload.starts_with(x0x::exec::EXEC_DM_PREFIX)
+        || x0x::history::classify::classify_dm_content(payload).is_protocol
+}
+
+/// Effective queue horizon after a retryable synchronous failure:
+/// - non-durable sends and `deliver_until_ms` sends never auto-queue here;
+/// - explicit `0` opts out;
+/// - explicit positive values override (clamped to 24 h);
+/// - omitted defaults to 24 h (`DIRECT_SEND_MAX_HORIZON_MS`) for user DMs and
+///   `None` for internal protocol frames.
+fn effective_queue_on_ack_timeout_horizon_ms(
+    req: &DirectSendRequest,
+    durable: bool,
+    is_internal_protocol: bool,
+) -> Option<u64> {
+    if !durable || req.deliver_until_ms.is_some() {
+        return None;
+    }
+    match req.queue_on_ack_timeout_ms {
+        Some(0) => None,
+        Some(ms) => Some(ms.min(DIRECT_SEND_MAX_HORIZON_MS)),
+        None => (!is_internal_protocol).then_some(DIRECT_SEND_MAX_HORIZON_MS),
+    }
 }
 
 /// #2378: what an opted-in send keeps to queue itself after an ACK timeout.
@@ -812,6 +847,8 @@ pub(in crate::server) async fn direct_send(
     // #2384: a message makes its recipient a contact. An exec frame is not
     // a message.
     let makes_contact = !payload.starts_with(x0x::exec::EXEC_DM_PREFIX);
+    let is_internal_protocol =
+        req.target_sub_agent_id.is_none() && is_internal_protocol_payload(&payload);
 
     if req.target_sub_agent_id.is_none() && x0x::dm::is_reserved_owner_rider_dm_payload(&payload) {
         return (
@@ -914,11 +951,13 @@ pub(in crate::server) async fn direct_send(
     }
 
     let queue_on_timeout =
-        queue_on_ack_timeout_horizon_ms(&req).map(|horizon_ms| QueueOnAckTimeout {
-            horizon_ms,
-            payload: payload.clone(),
-            options: direct_send_options(&req),
-        });
+        effective_queue_on_ack_timeout_horizon_ms(&req, durable, is_internal_protocol).map(
+            |horizon_ms| QueueOnAckTimeout {
+                horizon_ms,
+                payload: payload.clone(),
+                options: direct_send_options(&req),
+            },
+        );
     let result = state
         .agent
         .send_direct_with_config_with_provenance(&agent_id, payload, send_config)
@@ -4350,7 +4389,7 @@ mod tests {
     /// what it says (non-durable, or a send `deliver_until_ms` already queues).
     #[test]
     fn issue2378_queue_on_ack_timeout_validation_and_horizon_clamp() {
-        let horizon = |extra| queue_on_ack_timeout_horizon_ms(&durable_request(extra));
+        let horizon = |extra| explicit_queue_on_ack_timeout_horizon_ms(&durable_request(extra));
         assert_eq!(horizon(serde_json::json!({})), None);
         assert_eq!(
             horizon(serde_json::json!({"queue_on_ack_timeout_ms": 0})),
