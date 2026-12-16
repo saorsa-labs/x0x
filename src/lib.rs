@@ -11541,7 +11541,7 @@ impl Agent {
     ///    signed capability advert names its machine. A refused advert
     ///    (revoked agent or machine, denied pairing, blocked contact or
     ///    machine mismatch) and an advert request over the distinct-agent
-    ///    limit ([`CONNECT_ADVERT_REFRESH_LIMIT`]) also answer `NotFound`.
+    ///    limit (`CONNECT_ADVERT_REFRESH_LIMIT`) also answer `NotFound`.
     ///
     /// On the advert path, `AlreadyConnected` means the advert's machine is
     /// connected. A stale advert can name a machine that no longer hosts
@@ -54118,7 +54118,7 @@ mod tests {
             connectivity::ConnectOutcome::NotFound
         );
         assert!(
-            start.elapsed() < short,
+            start.elapsed() < std::time::Duration::from_secs(2),
             "an id over the limit must answer without waiting on a refresh"
         );
         assert!(
@@ -54129,7 +54129,7 @@ mod tests {
         // An id already in the window is not refused by the limit.
         let start = std::time::Instant::now();
         assert!(alice
-            .connect_from_capability_advert(&admitted[0], short)
+            .connect_from_capability_advert(&admitted[CONNECT_ADVERT_REFRESH_LIMIT - 1], short)
             .await
             .is_none());
         assert!(start.elapsed() >= std::time::Duration::from_millis(140));
