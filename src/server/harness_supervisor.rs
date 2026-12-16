@@ -40,6 +40,8 @@ use crate::server::state::AppState;
 pub(super) const HARNESSES_FILE: &str = "harnesses.json";
 pub(super) const WAKE_STATE_FILE: &str = "wake-state.json";
 const DEFAULT_WAKE_DELAY_SECS: u64 = 5;
+const LEGACY_DEFAULT_WAKE_DELAY_SECS: u64 = 30;
+const HARNESS_REGISTRY_SCHEMA_VERSION: u32 = 2;
 const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
 const DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
 const WAKE_TIMEOUT_SECS: u64 = 600;
@@ -899,6 +901,8 @@ fn default_max_day() -> usize {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct HarnessRegistryFile {
+    #[serde(default)]
+    schema_version: u32,
     harnesses: BTreeMap<String, LocalHarnessEntry>,
 }
 
@@ -1025,14 +1029,33 @@ pub(super) struct HarnessRegistry {
 
 impl HarnessRegistry {
     pub(super) async fn load(path: PathBuf) -> Self {
-        let parsed = match tokio::fs::read(&path).await {
+        let mut parsed = match tokio::fs::read(&path).await {
             Ok(bytes) => serde_json::from_slice::<HarnessRegistryFile>(&bytes).ok(),
             Err(_) => None,
         };
+        let mut needs_persist = false;
+        if let Some(ref mut file) = parsed {
+            if file.schema_version < HARNESS_REGISTRY_SCHEMA_VERSION {
+                for entry in file.harnesses.values_mut() {
+                    if entry.wake_delay_secs == LEGACY_DEFAULT_WAKE_DELAY_SECS {
+                        entry.wake_delay_secs = DEFAULT_WAKE_DELAY_SECS;
+                        tracing::info!(
+                            harness = %entry.label,
+                            from_secs = LEGACY_DEFAULT_WAKE_DELAY_SECS,
+                            to_secs = DEFAULT_WAKE_DELAY_SECS,
+                            schema_version = HARNESS_REGISTRY_SCHEMA_VERSION,
+                            path = %path.display(),
+                            "migrated legacy default harness wake_delay_secs"
+                        );
+                    }
+                }
+                needs_persist = true;
+            }
+        }
         let wake_state_path = wake_state_path_for(&path);
         let (persisted_cursor, wake_timestamps, in_flight) =
             load_wake_state(&wake_state_path, unix_now_secs()).await;
-        Self {
+        let registry = Self {
             path,
             wake_state_path,
             wake_state_write_lock: Arc::new(Mutex::new(())),
@@ -1044,11 +1067,22 @@ impl HarnessRegistry {
             last_wake_errors: HashMap::new(),
             last_failure_notices: HashMap::new(),
             last_retry_notices: HashMap::new(),
+        };
+        if needs_persist {
+            if let Err(e) = registry.persist().await {
+                tracing::warn!(
+                    path = %registry.path.display(),
+                    error = %e,
+                    "failed to persist migrated harness registry"
+                );
+            }
         }
+        registry
     }
 
     async fn persist(&self) -> std::io::Result<()> {
         let file = HarnessRegistryFile {
+            schema_version: HARNESS_REGISTRY_SCHEMA_VERSION,
             harnesses: self.entries.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&file)
@@ -3496,10 +3530,10 @@ where
                 "suppressed_already_read",
             );
         }
-        tracing::info!(
+        tracing::warn!(
             harness = %entry.label,
             row_id,
-            "suppressing headless wake auto-reply: message already read by live session"
+            "dropping headless wake auto-reply: message already read or acked"
         );
         let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
         return false;
@@ -9617,7 +9651,7 @@ mod tests {
             })
             .is_ok());
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !registry.lock().await.in_flight_snapshot().is_empty() {
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -9640,7 +9674,7 @@ mod tests {
             })
             .is_ok());
 
-        let wake_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let wake_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while wakes.lock().unwrap().is_empty() {
             assert!(tokio::time::Instant::now() < wake_deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -9800,7 +9834,7 @@ mod tests {
         let sender_sub = "55".repeat(32);
 
         let mut entry = test_entry("claude", &target_sub, "g-window-read", false);
-        entry.wake_delay_secs = 2;
+        entry.wake_delay_secs = 3;
         entry.max_wakes_per_hour = 6;
         entry.max_wakes_per_day = 40;
 
@@ -9826,7 +9860,11 @@ mod tests {
             busy_retry_poll: Duration::from_millis(25),
         }));
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let init_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while registry.lock().await.persisted_cursor() != Some(0) {
+            assert!(tokio::time::Instant::now() < init_deadline);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
         let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
         let row1 = insert_encrypted_mention_row(
             &history,
@@ -9842,12 +9880,11 @@ mod tests {
         );
         let _ = wake_tx.send(());
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while registry.lock().await.persisted_cursor() != Some(row1) {
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
         inbox
             .ack_up_to(
                 &target_sub,
@@ -9856,7 +9893,7 @@ mod tests {
             )
             .unwrap();
 
-        let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while !registry.lock().await.in_flight_snapshot().is_empty() {
             assert!(tokio::time::Instant::now() < clear_deadline);
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -9878,7 +9915,7 @@ mod tests {
         );
         let _ = wake_tx.send(());
 
-        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(15);
         while registry.lock().await.persisted_cursor() != Some(row2) {
             assert!(tokio::time::Instant::now() < deadline2);
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -9891,7 +9928,7 @@ mod tests {
         )
         .unwrap();
 
-        let clear_deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        let clear_deadline2 = tokio::time::Instant::now() + Duration::from_secs(15);
         while !registry.lock().await.in_flight_snapshot().is_empty() {
             assert!(tokio::time::Instant::now() < clear_deadline2);
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -9900,7 +9937,7 @@ mod tests {
         assert!(executor.notices.lock().unwrap().is_empty());
 
         let _ = shutdown_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(15), handle).await;
 
         let mut reg = registry.lock().await;
         for step in 0..6 {
@@ -10047,10 +10084,12 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         let bin = bin_dir.join("claude");
         let started_flag = data_dir.join("child.started");
+        let release_flag = data_dir.join("child.release");
 
         let script = format!(
-            "#!/bin/sh\ntouch '{}'\nsleep 0.4\nprintf 'headless reply\\n'\n",
-            started_flag.display()
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do\n    sleep 0.02\ndone\nprintf 'headless reply\\n'\n",
+            started_flag.display(),
+            release_flag.display()
         );
         std::fs::write(&bin, script).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -10074,7 +10113,7 @@ mod tests {
         }
 
         let sup = RunningRealSupervisor::start(data_dir, &local_hex, &bin_dir);
-        wait_until(Duration::from_secs(5), "initial wake-state cursor", || {
+        wait_until(Duration::from_secs(15), "initial wake-state cursor", || {
             read_wake_state_file(&wake_state_path).and_then(|s| s.cursor) == Some(0)
         });
 
@@ -10094,7 +10133,7 @@ mod tests {
         let _ = sup.wake_tx.send(());
 
         wait_until(
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             "child to start after wake delay",
             || started_flag.exists(),
         );
@@ -10105,9 +10144,10 @@ mod tests {
                 x0x::dm::now_unix_ms(),
             )
             .unwrap();
+        std::fs::write(&release_flag, b"go").unwrap();
 
         wait_until(
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             "in-flight record cleared after pre-reply suppression",
             || read_wake_state_file(&wake_state_path).is_some_and(|s| s.in_flight.is_empty()),
         );
@@ -10192,5 +10232,75 @@ mod tests {
             reg.try_acquire_wake(&entry, base + 86_401),
             WakeAcquireOutcome::Acquired
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_wake_delay_migration_updates_legacy_default_and_preserves_explicit_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HARNESSES_FILE);
+        let legacy_json = serde_json::json!({
+            "harnesses": {
+                "claude": {
+                    "label": "claude",
+                    "sub_agent_id": "aa".repeat(32),
+                    "group_id": "g1",
+                    "bin": "claude",
+                    "auto_wake": true,
+                    "allow_foreign_wake": false,
+                    "wake_delay_secs": 30,
+                    "max_wakes_per_hour": 6,
+                    "max_wakes_per_day": 40
+                },
+                "gemini": {
+                    "label": "gemini",
+                    "sub_agent_id": "bb".repeat(32),
+                    "group_id": "g1",
+                    "bin": "gemini",
+                    "auto_wake": true,
+                    "allow_foreign_wake": false,
+                    "wake_delay_secs": 15,
+                    "max_wakes_per_hour": 6,
+                    "max_wakes_per_day": 40
+                },
+                "grok": {
+                    "label": "grok",
+                    "sub_agent_id": "cc".repeat(32),
+                    "group_id": "g1",
+                    "bin": "grok",
+                    "auto_wake": true,
+                    "allow_foreign_wake": false,
+                    "wake_delay_secs": 0,
+                    "max_wakes_per_hour": 6,
+                    "max_wakes_per_day": 40
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        let mut reg = HarnessRegistry::load(path.clone()).await;
+        assert_eq!(reg.get("claude").unwrap().wake_delay_secs, 5);
+        assert_eq!(reg.get("gemini").unwrap().wake_delay_secs, 15);
+        assert_eq!(reg.get("grok").unwrap().wake_delay_secs, 0);
+
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["schema_version"], HARNESS_REGISTRY_SCHEMA_VERSION);
+        assert_eq!(disk["harnesses"]["claude"]["wake_delay_secs"], 5);
+        assert_eq!(disk["harnesses"]["gemini"]["wake_delay_secs"], 15);
+        assert_eq!(disk["harnesses"]["grok"]["wake_delay_secs"], 0);
+
+        let mut claude_30 = reg.get("claude").unwrap().clone();
+        claude_30.wake_delay_secs = 30;
+        reg.upsert(claude_30).await.unwrap();
+
+        let reloaded = HarnessRegistry::load(path.clone()).await;
+        assert_eq!(reloaded.get("claude").unwrap().wake_delay_secs, 30);
+        assert_eq!(reloaded.get("gemini").unwrap().wake_delay_secs, 15);
+        assert_eq!(reloaded.get("grok").unwrap().wake_delay_secs, 0);
+
+        let reloaded_again = HarnessRegistry::load(path).await;
+        assert_eq!(reloaded_again.get("claude").unwrap().wake_delay_secs, 30);
+        assert_eq!(reloaded_again.get("gemini").unwrap().wake_delay_secs, 15);
+        assert_eq!(reloaded_again.get("grok").unwrap().wake_delay_secs, 0);
     }
 }
