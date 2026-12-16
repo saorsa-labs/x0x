@@ -545,19 +545,21 @@ fn effective_queue_on_ack_timeout_horizon_ms(
     }
 }
 
-/// #2378: what an opted-in send keeps to queue itself after an ACK timeout.
+/// #2378: what a queued-on-failure send keeps to enqueue itself after a
+/// retryable failure.
 struct QueueOnAckTimeout {
     horizon_ms: u64,
     payload: Vec<u8>,
     options: DirectSendOptions,
+    makes_contact: bool,
 }
 
-/// #2378: queue an opted-in durable send that failed with a retryable error
-/// under the same `logical_id` and request id, and answer 202
-/// `outcome: "queued"` with `queued_after` (`"ack_timeout"` plus any present
-/// timeout stage timers, or the route's error code for other retryable
-/// errors). `None` keeps the original error response: the send was not opted
-/// in, `e` is not retryable, or the outbox refused.
+/// #2378: queue a durable send that failed with a retryable error under the
+/// same `logical_id` and request id, and answer 202 `outcome: "queued"` with
+/// `queued_after` (`"ack_timeout"` plus any present timeout stage timers, or
+/// the route's error code for other retryable errors). `None` keeps the
+/// original error response: queueing was disabled/inapplicable, `e` is not
+/// retryable, or the outbox refused.
 async fn queue_after_ack_timeout(
     state: &AppState,
     e: &x0x::dm::DmError,
@@ -590,9 +592,15 @@ async fn queue_after_ack_timeout(
         queue_direct_send(&state.direct_send_outbox, obligation, ledger).await;
     if status != StatusCode::ACCEPTED {
         if let Some((msg_id, created)) = history_row {
+            let is_in_flight = body.get("error").and_then(|v| v.as_str()) == Some("send_in_flight");
             if created {
                 state.agent.remove_queued_dm(msg_id);
-            } else if status != StatusCode::CONFLICT {
+            } else if !is_in_flight {
+                // `mirror_dm_delivery_for_row` targets `msg_id` (bound to
+                // `request_id` + payload), so an `idempotency_conflict` rollback
+                // settles only this conflicting send's row without corrupting the
+                // earlier send's row. Only `send_in_flight` skips rollback because
+                // the live attempt owns this exact `(request_id, payload)` row.
                 let fallback_state = if matches!(e, x0x::dm::DmError::Timeout { .. }) {
                     x0x::history::DmDeliveryState::AckUnknown
                 } else {
@@ -610,8 +618,11 @@ async fn queue_after_ack_timeout(
         );
         return None;
     }
-    state.agent.wake_online_reconnector();
     let (_, err_kind) = dm_error_status_code(e);
+    if queue.makes_contact && err_kind != "recipient_key_unavailable" {
+        super::contacts::note_dm_interaction(state, recipient).await;
+    }
+    state.agent.wake_online_reconnector();
     if matches!(e, x0x::dm::DmError::Timeout { .. }) {
         body["queued_after"] = serde_json::json!("ack_timeout");
         let timeout_body = dm_error_body(err_kind, e);
@@ -945,11 +956,11 @@ pub(in crate::server) async fn direct_send(
             ledger,
         )
         .await;
-        if queued.0 == StatusCode::ACCEPTED {
-            state.agent.wake_online_reconnector();
-        }
         if makes_contact && queued.0.is_success() {
             super::contacts::note_dm_interaction(&state, agent_id).await;
+        }
+        if queued.0 == StatusCode::ACCEPTED {
+            state.agent.wake_online_reconnector();
         }
         return queued;
     }
@@ -960,6 +971,7 @@ pub(in crate::server) async fn direct_send(
                 horizon_ms,
                 payload: payload.clone(),
                 options: direct_send_options(&req),
+                makes_contact,
             },
         );
     let result = state
@@ -1077,9 +1089,6 @@ pub(in crate::server) async fn direct_send(
             )
             .await
             {
-                if makes_contact && queued.0.is_success() {
-                    super::contacts::note_dm_interaction(&state, agent_id).await;
-                }
                 return queued;
             }
             direct_send_error_response(
@@ -2487,9 +2496,7 @@ mod tests {
                 logical_id: None,
                 deliver_until_ms: None,
                 ack_timeout_ms: None,
-                // Opt out of default 24 h queueing so the 409 refusal path is
-                // exercised synchronously before checking `/diagnostics/dm`.
-                queue_on_ack_timeout_ms: Some(0),
+                queue_on_ack_timeout_ms: None,
                 target_sub_agent_id: None,
             }),
         )
@@ -2581,9 +2588,7 @@ mod tests {
                 logical_id: None,
                 deliver_until_ms: None,
                 ack_timeout_ms: None,
-                // Opt out of default 24 h queueing so the 409 refusal path is
-                // exercised synchronously before checking `/diagnostics/dm`.
-                queue_on_ack_timeout_ms: Some(0),
+                queue_on_ack_timeout_ms: None,
                 target_sub_agent_id: None,
             }),
         )
@@ -4539,6 +4544,7 @@ mod tests {
             horizon_ms,
             payload: b"hello".to_vec(),
             options: DirectSendOptions::default(),
+            makes_contact: true,
         })
     }
 
@@ -5137,7 +5143,126 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_send_opt_in_queue_notes_dm_interaction_while_default_does_not() {
+    async fn queue_on_ack_timeout_conflict_refusal_rolls_back_pending_row() {
+        use x0x::history::DmDeliveryState;
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let history = state.agent.history().expect("history").clone();
+        let me = state.agent.agent_id();
+        let peer = test_agent_id(14);
+
+        let state_of = |rid: [u8; 16], payload: &[u8]| {
+            let msg_id = x0x::history::HistoryRecord::compute_local_send_msg_id(&rid, payload);
+            history
+                .store()
+                .dm_delivery_states(&[msg_id])
+                .expect("states")
+                .get(&msg_id)
+                .copied()
+        };
+
+        let lid = "hist-conflict-rollback";
+        let rid = x0x::dm::DmLogicalId::parse(lid)
+            .expect("valid")
+            .request_id(me, peer);
+        let original = b"original";
+        let different = b"different";
+
+        // `(logical_id, original)` exists in the outbox without a history row
+        // (e.g. history disabled earlier, pruned, or ephemeral).
+        let ob = queued_obligation(
+            lid,
+            DirectSendOptions::default(),
+            peer,
+            original.to_vec(),
+            (now_unix_ms() + 60_000, rid),
+            now_unix_ms(),
+        );
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(ob, no_ledger_record())
+                .await,
+            EnqueueOutcome::Queued
+        );
+
+        let timeout_row = state
+            .agent
+            .record_requeued_dm(&peer, different, rid)
+            .await
+            .expect("conflicting row exists");
+        assert!(
+            timeout_row.1,
+            "first record for conflicting payload creates its own row"
+        );
+        assert_eq!(state_of(rid, different), Some(DmDeliveryState::Pending));
+
+        let refused_timeout = queue_after_ack_timeout(
+            &state,
+            &published_timeout(24_000),
+            Some(QueueOnAckTimeout {
+                horizon_ms: 60_000,
+                payload: different.to_vec(),
+                options: DirectSendOptions::default(),
+                makes_contact: true,
+            }),
+            Some(lid),
+            Some(rid),
+            peer,
+        )
+        .await;
+        assert!(refused_timeout.is_none());
+
+        let _ = state
+            .agent
+            .record_requeued_dm(&peer, b"barrier-conflict-1", [0xe1; 16])
+            .await;
+        assert_eq!(
+            state_of(rid, different),
+            Some(DmDeliveryState::AckUnknown),
+            "conflicting send row must roll back from Pending to AckUnknown on timeout"
+        );
+
+        // Re-set the conflicting row to Pending and verify a non-timeout retryable
+        // error rolls it back to Failed.
+        assert!(state
+            .agent
+            .record_requeued_dm(&peer, different, rid)
+            .await
+            .is_some());
+        assert_eq!(state_of(rid, different), Some(DmDeliveryState::Pending));
+        let refused_publish = queue_after_ack_timeout(
+            &state,
+            &x0x::dm::DmError::PublishFailed("net".to_string()),
+            Some(QueueOnAckTimeout {
+                horizon_ms: 60_000,
+                payload: different.to_vec(),
+                options: DirectSendOptions::default(),
+                makes_contact: true,
+            }),
+            Some(lid),
+            Some(rid),
+            peer,
+        )
+        .await;
+        assert!(refused_publish.is_none());
+
+        let _ = state
+            .agent
+            .record_requeued_dm(&peer, b"barrier-conflict-2", [0xe2; 16])
+            .await;
+        assert_eq!(
+            state_of(rid, different),
+            Some(DmDeliveryState::Failed),
+            "conflicting send row must roll back from Pending to Failed on non-timeout error"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_send_default_queue_skips_contact_for_unknown_key_and_notes_known_peer() {
         use base64::Engine as _;
 
         let (state, _dir) =
@@ -5232,7 +5357,9 @@ mod tests {
         assert_eq!(body["error"], "recipient_key_unavailable");
         assert!(!state.contacts.read().await.contains(&unqueued_peer));
 
-        // 2. Default (omitted `queue_on_ack_timeout_ms`) queues for 24 h and notes DM interaction.
+        // 2. Default (omitted `queue_on_ack_timeout_ms`) to an unknown/typo'd
+        //    agent_id (`recipient_key_unavailable`) queues for 24 h WITHOUT
+        //    adding a contact entry.
         let before_default = now_unix_ms();
         let (status, body) = send(queued_peer, None).await;
         let after_default = now_unix_ms();
@@ -5250,9 +5377,37 @@ mod tests {
                 .contains(&until),
             "default horizon must be 24 h: {body}"
         );
-        assert!(state.contacts.read().await.has_interaction(&queued_peer));
+        assert!(
+            !state.contacts.read().await.contains(&queued_peer),
+            "queued recipient_key_unavailable must not create a contact entry"
+        );
 
-        // 3. Explicit override (`60_000`) queues with the requested 60 s horizon.
+        // 3. Default (omitted `queue_on_ack_timeout_ms`) to a peer with known
+        //    capabilities whose send fails with a retryable error other than
+        //    `recipient_key_unavailable` queues AND notes DM interaction.
+        let known_key_peer = x0x::identity::AgentKeypair::generate()
+            .expect("peer keygen")
+            .agent_id();
+        let known_kem = x0x::groups::kem_envelope::AgentKemKeypair::generate().expect("kem");
+        state.agent.capability_store().insert(
+            known_key_peer,
+            x0x::identity::MachineId([0x77; 32]),
+            x0x::dm::DmCapabilities::v3_durable_gossip_ready(known_kem.public_bytes),
+            now_unix_ms(),
+        );
+        let (status, body) = send(known_key_peer, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+        assert_eq!(body["outcome"], "queued", "body: {body}");
+        assert_ne!(
+            body["queued_after"], "recipient_key_unavailable",
+            "body: {body}"
+        );
+        assert!(
+            state.contacts.read().await.has_interaction(&known_key_peer),
+            "queued send to known-key peer must note DM interaction"
+        );
+
+        // 4. Explicit override (`60_000`) queues with the requested 60 s horizon.
         let override_peer = x0x::identity::AgentKeypair::generate()
             .expect("peer keygen")
             .agent_id();
@@ -5267,7 +5422,7 @@ mod tests {
             "override horizon must be 60 s: {body}"
         );
 
-        // 4. Non-retryable 403 error is never queued (even under default) and does not note interaction.
+        // 5. Non-retryable 403 error is never queued (even under default) and does not note interaction.
         let (status, body) = send(non_retryable_peer.agent_id(), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["error"], "recipient_pairing_denied");
