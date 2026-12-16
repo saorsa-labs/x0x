@@ -214,7 +214,8 @@ fetch() {
             if [ -n "${TEST_BASE_URL:-}" ]; then
                 # Refuse redirects under the loopback override so a local
                 # listener cannot bounce fetches to a remote origin.
-                curl -sfL --proto-redir -all --max-redirs 0 "$1" -o "$2" && return 0
+                # Only --max-redirs 0: curl 8.18 rejects "--proto-redir -all".
+                curl -sfL --max-redirs 0 "$1" -o "$2" && return 0
             elif [ -n "$AUTH" ]; then
                 curl -sfL -H "$AUTH" "$1" -o "$2" && return 0
             else

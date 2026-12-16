@@ -1983,5 +1983,34 @@ exit "$rc"
                         self.assertNotIn("--max-redirect=0", line)
 
 
+    def test_override_curl_uses_only_max_redirs_zero(self) -> None:
+        """Under the override curl gets --max-redirs 0 and never --proto-redir
+        (curl 8.18 rejects "--proto-redir -all", seen on Ubuntu 26.04)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin = tmp / "fake-bin"
+            home = tmp / "home"
+            fake_bin.mkdir()
+            home.mkdir()
+            fake_uname(fake_bin)
+            write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+            curl_log = tmp / "curl.log"
+            write_executable(
+                fake_bin / "curl",
+                f'#!/usr/bin/env sh\nprintf "%s\\n" "$*" >> "{curl_log}"\nexit 1\n',
+            )
+            result = self._run(
+                tmp,
+                fake_bin,
+                home,
+                extra_env={"X0X_INSTALL_TEST_BASE_URL": "http://127.0.0.1:8123"},
+            )
+            self.assertNotEqual(result.returncode, 0)
+            curl_lines = curl_log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(curl_lines)
+            for line in curl_lines:
+                self.assertIn("--max-redirs 0", line)
+                self.assertNotIn("--proto-redir", line)
+
 if __name__ == "__main__":
     unittest.main()
