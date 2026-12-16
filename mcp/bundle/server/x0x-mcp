@@ -5,16 +5,16 @@ set -eu
 LABEL="${1:-claude}"
 
 if [ -n "${X0X_BIN:-}" ]; then
-    if [ -x "$X0X_BIN" ]; then
+    if [ -f "$X0X_BIN" ] && [ -x "$X0X_BIN" ]; then
         X0X="$X0X_BIN"
     else
         printf 'x0x binary at X0X_BIN=%s is missing or not executable.\n' "$X0X_BIN" >&2
         exit 127
     fi
-elif [ -x "${HOME:-}/.local/bin/x0x" ]; then
+elif [ -n "${HOME:-}" ] && [ -f "$HOME/.local/bin/x0x" ] && [ -x "$HOME/.local/bin/x0x" ]; then
     X0X="$HOME/.local/bin/x0x"
-elif command -v x0x >/dev/null 2>&1; then
-    X0X="$(command -v x0x)"
+elif X0X="$(command -v x0x 2>/dev/null)" && [ -f "$X0X" ] && [ -x "$X0X" ]; then
+    :
 else
     cat >&2 <<'MSG'
 x0x is not installed on this computer, so the x0x MCP server cannot start.

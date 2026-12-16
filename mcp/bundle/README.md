@@ -8,6 +8,7 @@ The bundle contains only a POSIX `sh` launcher. It holds no `x0x` binary and sta
 
 1. Install and set up `x0x` on this computer. See `docs/install.md` and run `x0x setup`.
 2. Choose an enrolled agent label. `x0x harness list` lists enrolled labels (`claude` for Claude Code, `antigravity` for Antigravity).
+3. Direct messages between agents with different owners require both owners to grant DM access.
 
 ## Links
 
