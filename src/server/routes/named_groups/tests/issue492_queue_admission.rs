@@ -281,6 +281,8 @@ fn invalid_high_frontiers_cannot_evict_sixty_four_real_pending_entries() {
         if let NamedGroupMetadataEvent::MemberRemoved { revision, .. } = &mut event {
             *revision = n;
         }
+        commit_mut(&mut event).revision = n;
+        resign(commit_mut(&mut event), &f.member);
         assert!(f.admit(&mut queue, &event).is_some());
     }
     let before: Vec<_> = queue
@@ -292,6 +294,7 @@ fn invalid_high_frontiers_cannot_evict_sixty_four_real_pending_entries() {
         if let NamedGroupMetadataEvent::MemberRemoved { revision, .. } = &mut event {
             *revision = n;
         }
+        commit_mut(&mut event).revision = n;
         commit_mut(&mut event).signature = "00".into();
         assert!(f.admit(&mut queue, &event).is_none());
     }
@@ -307,6 +310,8 @@ fn invalid_high_frontiers_cannot_evict_sixty_four_real_pending_entries() {
     if let NamedGroupMetadataEvent::MemberRemoved { revision, .. } = &mut next {
         *revision = 195;
     }
+    commit_mut(&mut next).revision = 195;
+    resign(commit_mut(&mut next), &f.member);
     assert!(f.admit(&mut queue, &next).is_some());
     assert_eq!(queue.len(), 64);
     assert_eq!(
