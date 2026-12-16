@@ -88,6 +88,12 @@ fn gui_idle_timeout_from(args: &[OsString], env: Option<OsString>) -> Result<Opt
     Ok(Some(minutes))
 }
 
+fn apply_show_parked_env(config: &mut DaemonConfig, env: Option<&std::ffi::OsStr>) {
+    if let Some(show_parked) = x0x::server::config::parse_show_parked_env(env) {
+        config.show_parked = show_parked;
+    }
+}
+
 /// First `--name value` or `--name=value` on `args`.
 ///
 /// An empty value is the same error as a missing value. `x0xd` and the CLI
@@ -332,6 +338,7 @@ async fn run_daemon() -> anyhow::Result<()> {
         Some(path) => load_config(path).await?,
         None => (DaemonConfig::default(), Vec::new()),
     };
+    apply_show_parked_env(&mut config, std::env::var_os("X0X_SHOW_PARKED").as_deref());
 
     let (instance_name, effective_connect_acl_path) = resolve_instance_startup(
         cli_instance_name,
@@ -1151,6 +1158,23 @@ mod tests {
         assert!(
             super::gui_idle_timeout_from(&args(&["x0xd"]), Some(OsString::from("1h"))).is_err()
         );
+    }
+
+    #[test]
+    fn show_parked_env_overrides_config_and_ignores_garbage() {
+        use std::ffi::OsStr;
+
+        let mut cfg = x0x::server::DaemonConfig::default();
+        assert!(!cfg.show_parked);
+
+        super::apply_show_parked_env(&mut cfg, Some(OsStr::new("1")));
+        assert!(cfg.show_parked);
+
+        super::apply_show_parked_env(&mut cfg, Some(OsStr::new("garbage")));
+        assert!(cfg.show_parked);
+
+        super::apply_show_parked_env(&mut cfg, Some(OsStr::new("0")));
+        assert!(!cfg.show_parked);
     }
 
     #[cfg(unix)]
