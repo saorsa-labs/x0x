@@ -3152,24 +3152,7 @@ async fn run(
                     }
                     (None, None) => None,
                 };
-                let data_dir = match (&path, name) {
-                    (Some(p), None)
-                        if commands::user_id::default_user_key_path().ok().as_deref()
-                            == Some(p.as_path()) =>
-                    {
-                        Some(x0x_client::rider::resolve_data_dir(None)?)
-                    }
-                    (Some(p), Some(instance))
-                        if commands::user_id::instance_user_key_path(instance)
-                            .ok()
-                            .as_deref()
-                            == Some(p.as_path()) =>
-                    {
-                        Some(x0x_client::rider::resolve_data_dir(Some(instance))?)
-                    }
-                    (Some(p), _) => p.parent().map(std::path::Path::to_path_buf),
-                    (None, _) => Some(x0x_client::rider::resolve_data_dir(name)?),
-                };
+                let data_dir = commands::user_id::resolve_sync_data_dir(path.as_deref(), name);
                 let (resolved, quarantined) = commands::user_id::create_with_data_dir(
                     output,
                     data_dir,
