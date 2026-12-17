@@ -770,6 +770,37 @@ async fn rider_dm_between_two_riders_on_one_daemon_is_delivered_once() {
 }
 
 #[tokio::test]
+async fn rider_dm_identical_text_twice_on_loopback_produces_two_rows_and_two_wakes() {
+    let local = Local::new().await;
+    let sender = local.rider().await;
+    let recipient = local.rider().await;
+    let mut wake_rx = local.state.rider_wake_tx.subscribe();
+
+    for attempt in 1..=2 {
+        let (status, body) = local
+            .send(&sender, &local.hex(), &recipient.sub_hex, "ok")
+            .await;
+        assert_eq!(status, StatusCode::OK, "send {attempt}: {body}");
+        let woken = tokio::time::timeout(Duration::from_millis(200), wake_rx.recv()).await;
+        assert!(woken.is_ok(), "send {attempt} must signal rider_wake_tx");
+    }
+    assert!(
+        wake_rx.try_recv().is_err(),
+        "two sends must produce exactly two wakes"
+    );
+    local.drain_history().await;
+
+    let items = local.inbox(&recipient).await;
+    assert_eq!(
+        bodies(&items),
+        vec!["ok".to_string(), "ok".to_string()],
+        "identical rider DM text sent twice must produce two inbox rows: {items:?}"
+    );
+    assert_ne!(items[0]["id"], items[1]["id"]);
+    assert_ne!(items[0]["msg_id"], items[1]["msg_id"]);
+}
+
+#[tokio::test]
 async fn rider_dm_send_refuses_a_target_outside_the_owners_allow_policy() {
     let local = Local::new().await;
     let rider = local.rider().await;
