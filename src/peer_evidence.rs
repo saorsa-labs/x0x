@@ -1804,10 +1804,19 @@ impl GossipPairing {
 pub struct VerifiedWireCapture {
     inner: Mutex<HashMap<(AgentId, u8), CapturedWire>>,
     pub(crate) changed: tokio::sync::Notify,
+    pub(crate) advert_changed: tokio::sync::Notify,
 }
 struct CapturedWire {
     bytes: Vec<u8>,
     timestamp: u64,
+    public_key: Option<Vec<u8>>,
+}
+/// A captured capability advert paired with the public key that verified it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CapturedAdvert {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) public_key: Vec<u8>,
+    pub(crate) created_at_unix_ms: u64,
 }
 impl VerifiedWireCapture {
     /// Capture only after the existing listener has verified its wire body.
@@ -1816,6 +1825,28 @@ impl VerifiedWireCapture {
         agent: AgentId,
         announcement: bool,
         bytes: &[u8],
+        timestamp: u64,
+        now: u64,
+    ) {
+        self.capture_wire(agent, announcement, bytes, None, timestamp, now);
+    }
+    /// Capture an advert together with the agent public key that verified it.
+    pub(crate) fn capture_advert(
+        &self,
+        agent: AgentId,
+        bytes: &[u8],
+        public_key: &[u8],
+        timestamp: u64,
+        now: u64,
+    ) {
+        self.capture_wire(agent, false, bytes, Some(public_key), timestamp, now);
+    }
+    fn capture_wire(
+        &self,
+        agent: AgentId,
+        announcement: bool,
+        bytes: &[u8],
+        public_key: Option<&[u8]>,
         timestamp: u64,
         now: u64,
     ) {
@@ -1851,9 +1882,13 @@ impl VerifiedWireCapture {
             CapturedWire {
                 bytes: bytes.to_vec(),
                 timestamp,
+                public_key: public_key.map(<[u8]>::to_vec),
             },
         );
         self.changed.notify_one();
+        if public_key.is_some() {
+            self.advert_changed.notify_one();
+        }
     }
     /// Agents with fresh captured material; bounded to the capture cap.
     pub(crate) fn agents(&self, now: u64) -> Vec<AgentId> {
@@ -1875,6 +1910,19 @@ impl VerifiedWireCapture {
         let entries = self.inner.lock().ok()?;
         let value = entries.get(&(agent, u8::from(announcement)))?;
         fresh(value.timestamp, now, W_MS).then(|| value.bytes.clone())
+    }
+    /// Return the agent's fresh captured advert and verifying public key.
+    pub(crate) fn advert(&self, agent: AgentId, now: u64) -> Option<CapturedAdvert> {
+        let entries = self.inner.lock().ok()?;
+        let value = entries.get(&(agent, 0))?;
+        if !fresh(value.timestamp, now, W_MS) {
+            return None;
+        }
+        Some(CapturedAdvert {
+            bytes: value.bytes.clone(),
+            public_key: value.public_key.clone()?,
+            created_at_unix_ms: value.timestamp,
+        })
     }
 }
 

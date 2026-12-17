@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::time::Duration;
 
-fn daemon_config(root: &std::path::Path, name: &str, plane: &str) -> DaemonConfig {
+pub(super) fn daemon_config(root: &std::path::Path, name: &str, plane: &str) -> DaemonConfig {
     let dir = root.join(name);
     let config: DaemonConfig = serde_json::from_value(serde_json::json!({
         "bind_address": "127.0.0.1:0",
@@ -45,7 +45,7 @@ fn daemon_config(root: &std::path::Path, name: &str, plane: &str) -> DaemonConfi
     config
 }
 
-fn serve_options() -> ServeOptions {
+pub(super) fn serve_options() -> ServeOptions {
     ServeOptions {
         skip_update_check: true,
         cli_no_port_mapping: true,
@@ -55,14 +55,14 @@ fn serve_options() -> ServeOptions {
     }
 }
 
-fn token_for(data_dir: &std::path::Path) -> String {
+pub(super) fn token_for(data_dir: &std::path::Path) -> String {
     std::fs::read_to_string(data_dir.join("api-token"))
         .expect("api-token")
         .trim()
         .to_string()
 }
 
-fn authed_client(token: &str) -> reqwest::Client {
+pub(super) fn authed_client(token: &str) -> reqwest::Client {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         reqwest::header::AUTHORIZATION,
@@ -75,7 +75,11 @@ fn authed_client(token: &str) -> reqwest::Client {
         .expect("client")
 }
 
-fn receiver_card(agent_id: AgentId, machine_id: MachineId, udp: SocketAddr) -> DiscoveredAgent {
+pub(super) fn receiver_card(
+    agent_id: AgentId,
+    machine_id: MachineId,
+    udp: SocketAddr,
+) -> DiscoveredAgent {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
