@@ -1387,7 +1387,7 @@ fn apply_mcp(
                 &["mcp", "remove", "--scope", "user", "x0x"],
                 runner,
             )
-            .map_err(|m| format!("{m} (the old x0x entry was left in place)"))
+            .map_err(|m| format!("{m} (add was skipped)"))
         } else {
             Ok(())
         };
@@ -1405,7 +1405,15 @@ fn apply_mcp(
             "--as",
             spec.id,
         ];
-        let add = pre_removed.and_then(|()| run_claude_mcp(&cli_bin, "add", &args, runner));
+        let add = pre_removed.and_then(|()| {
+            run_claude_mcp(&cli_bin, "add", &args, runner).map_err(|m| {
+                if previous.is_some() && on_disk {
+                    format!("{m} (the old x0x entry had already been removed)")
+                } else {
+                    m
+                }
+            })
+        });
         let err = match add {
             Err(m) => m,
             Ok(()) => match inspect_mcp_file(M::ToolCli, &target)? {
@@ -1804,7 +1812,7 @@ fn remove_single_entry(
                             }
                     ) {
                         let m = format!(
-                            "claude mcp remove exited 0, but x0x is still in {}; remove it by hand.",
+                            "claude mcp remove exited 0, but x0x is still in {} or the file can no longer be read; check it by hand.",
                             entry.path.display()
                         );
                         return Ok((rep(S::Manual).with_detail(m.clone()), Some(m)));
@@ -2374,6 +2382,209 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.path == cj && e.status == EntryStatus::Pending));
+    }
+
+    fn claude_doc(x0x: &str) -> String {
+        serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": { "x0x": { "type": "stdio", "command": x0x, "args": ["mcp", "--as", "claude"], "env": {} } } })).unwrap()
+    }
+    /// Fake claude CLI: remove clears the file (or exits 1); add is "ok", "fail"
+    /// (exit 1, nothing written) or "write_fail" (writes the entry, then exits 1).
+    fn claude_full_runner(
+        cj: PathBuf,
+        x0x: String,
+        remove_ok: bool,
+        add: &'static str,
+    ) -> FakeCliRunner {
+        FakeCliRunner::with(move |args| match args.get(1).copied() {
+            Some("remove") if remove_ok => {
+                fs::write(&cj, "{}\n").unwrap();
+                Ok(ExitStatus::from_raw(0))
+            }
+            Some("remove") => Ok(ExitStatus::from_raw(1 << 8)),
+            Some("add") => {
+                if add != "fail" {
+                    fs::write(&cj, claude_doc(&x0x)).unwrap();
+                }
+                Ok(ExitStatus::from_raw(if add == "ok" { 0 } else { 1 << 8 }))
+            }
+            other => panic!("unexpected claude call {other:?}"),
+        })
+    }
+    fn verbs(r: &FakeCliRunner) -> Vec<String> {
+        r.calls.borrow().iter().map(|(_, a)| a[1].clone()).collect()
+    }
+    fn claude_record(rig: &Rig) -> Option<ManifestEntry> {
+        let cj = rig.p(".claude.json");
+        load_manifest(&rig.env.data_dir)
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.path == cj)
+    }
+    fn mcp_detail(r: &IntegrationReport) -> String {
+        r.mcp.as_ref().unwrap().detail.clone().unwrap_or_default()
+    }
+    fn move_x0x(rig: &mut Rig, name: &str) -> String {
+        let p = rig.bin_dir.join(name);
+        make_exec(&p);
+        rig.env.exe = Some(p);
+        rig.x0x()
+    }
+
+    #[test]
+    fn claude_reinstall_after_x0x_moves_removes_then_adds() {
+        let mut rig = Rig::new(&["claude"]);
+        let cj = rig.p(".claude.json");
+        let first = claude_full_runner(cj.clone(), rig.x0x(), true, "ok");
+        assert_eq!(mc(&rig.ok(&["claude"], &first).reports, 0), S::Installed);
+        assert_eq!(verbs(&first), ["add"]);
+
+        let x2 = move_x0x(&mut rig, "x0x-moved");
+        let r2 = claude_full_runner(cj.clone(), x2.clone(), true, "ok");
+        assert_eq!(mc(&rig.ok(&["claude"], &r2).reports, 0), S::Installed);
+        assert_eq!(verbs(&r2), ["remove", "add"]);
+        assert!(claude_record(&rig).unwrap().status == EntryStatus::Active);
+        assert!(rig.read(".claude.json").contains(&x2));
+
+        // Entry removed outside x0x while the manifest still owns it: add runs directly.
+        fs::write(&cj, "{}\n").unwrap();
+        let x3 = move_x0x(&mut rig, "x0x-moved-again");
+        let r3 = claude_full_runner(cj.clone(), x3.clone(), true, "ok");
+        assert_eq!(mc(&rig.ok(&["claude"], &r3).reports, 0), S::Installed);
+        assert_eq!(verbs(&r3), ["add"]);
+        assert!(claude_record(&rig).unwrap().status == EntryStatus::Active);
+        assert!(rig.read(".claude.json").contains(&x3));
+    }
+
+    #[test]
+    fn claude_failed_readd_restores_or_keeps_ownership() {
+        let mut rig = Rig::new(&["claude"]);
+        let cj = rig.p(".claude.json");
+        rig.ok(
+            &["claude"],
+            &claude_full_runner(cj.clone(), rig.x0x(), true, "ok"),
+        );
+        let before = claude_record(&rig).unwrap();
+        let on_disk = rig.read(".claude.json");
+
+        // Pre-remove fails: add is skipped, the old entry and its record stay.
+        let x2 = move_x0x(&mut rig, "x0x-b");
+        let r = claude_full_runner(cj.clone(), x2.clone(), false, "ok");
+        let out = rig.ok(&["claude"], &r);
+        assert_eq!(mc(&out.reports, 0), S::Manual);
+        assert!(mcp_detail(&out.reports[0]).contains("add was skipped"));
+        assert_eq!(verbs(&r), ["remove"]);
+        assert_eq!(rig.read(".claude.json"), on_disk);
+        let rec = claude_record(&rig).unwrap();
+        assert!(rec.status == EntryStatus::Active);
+        assert_eq!(rec.sha256, before.sha256);
+
+        // Add writes the entry and then fails (e.g. a timeout): this run wrote it, so x0x owns it.
+        let r = claude_full_runner(cj.clone(), x2.clone(), true, "write_fail");
+        assert_eq!(mc(&rig.ok(&["claude"], &r).reports, 0), S::Manual);
+        let rec = claude_record(&rig).unwrap();
+        assert!(rec.status == EntryStatus::Active);
+        assert_ne!(rec.sha256, before.sha256);
+        assert!(rig.read(".claude.json").contains(&x2));
+
+        // Remove succeeds, add fails with nothing written: no entry left, so no record.
+        let x3 = move_x0x(&mut rig, "x0x-c");
+        let r = claude_full_runner(cj.clone(), x3, true, "fail");
+        let out = rig.ok(&["claude"], &r);
+        assert_eq!(mc(&out.reports, 0), S::Manual);
+        assert!(mcp_detail(&out.reports[0]).contains("already been removed"));
+        assert_eq!(verbs(&r), ["remove", "add"]);
+        assert!(claude_record(&rig).is_none());
+    }
+
+    #[test]
+    fn claude_remove_refuses_under_config_dir_and_verifies_exit_zero() {
+        let mut rig = Rig::new(&["claude"]);
+        let cj = rig.p(".claude.json");
+        rig.ok(
+            &["claude"],
+            &claude_full_runner(cj.clone(), rig.x0x(), true, "ok"),
+        );
+        let installed = rig.read(".claude.json");
+        let all = Vec::<String>::new();
+
+        rig.env
+            .env
+            .insert("CLAUDE_CONFIG_DIR".into(), "/tmp/custom".into());
+        let never = FakeCliRunner::with(|a| panic!("claude must not run: {a:?}"));
+        for dry in [true, false] {
+            let rep = run_remove(&rig.env, &all, dry, &never, &mut Vec::new()).unwrap();
+            assert_eq!(mc(&rep.integrations, 0), S::Manual);
+            assert!(mcp_detail(&rep.integrations[0]).contains("CLAUDE_CONFIG_DIR"));
+        }
+        assert!(claude_record(&rig).is_some());
+        assert_eq!(rig.read(".claude.json"), installed);
+        rig.env.env.clear();
+
+        // Exit 0 but the entry is still there: keep the record.
+        assert_eq!(
+            mc(&rig.rm(&[], &FakeCliRunner::noop()).integrations, 0),
+            S::Manual
+        );
+        assert!(claude_record(&rig).is_some());
+
+        // Exit 0 but the file can no longer be read: keep the record too.
+        let cj2 = cj.clone();
+        let garble = FakeCliRunner::with(move |_| {
+            fs::write(&cj2, "{not json").unwrap();
+            Ok(ExitStatus::from_raw(0))
+        });
+        assert_eq!(mc(&rig.rm(&[], &garble).integrations, 0), S::Manual);
+        assert!(claude_record(&rig).is_some());
+    }
+
+    #[test]
+    fn codex_inline_or_unreadable_x0x_table_is_malformed_and_untouched() {
+        for body in [
+            "mcp_servers = { other = { command = \"x\" } }\n",
+            "[mcp_servers.x0x]\ncommand = \"x0x\"\nwhen = 1979-05-27T07:32:00Z\n",
+        ] {
+            let rig = Rig::new(&["codex"]);
+            rig.write(".codex/config.toml", body);
+            assert_eq!(mc(&rig.ok_noop(&["codex"]).reports, 0), S::MalformedConfig);
+            assert_eq!(rig.read(".codex/config.toml"), body);
+        }
+    }
+
+    #[test]
+    fn one_tool_failing_keeps_other_tools_reports() {
+        let rig = Rig::new(&["codex", "gemini"]);
+        let codex_dir = rig.p(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::set_permissions(&codex_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let out = apply(
+            &rig.env,
+            &opts(&["codex", "gemini"], true),
+            false,
+            &mut FakePrompter::default(),
+            &FakeCliRunner::noop(),
+            &mut Vec::new(),
+        );
+        fs::set_permissions(&codex_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let gem = out
+            .reports
+            .iter()
+            .find(|r| r.tool == "gemini")
+            .expect("gemini report kept");
+        assert_eq!(gem.mcp.as_ref().unwrap().state, S::Installed);
+        assert!(out.reports.iter().all(|r| r.tool != "codex"));
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("integration failed")),
+            "{:?}",
+            out.warnings
+        );
+        assert!(
+            out.next_steps.iter().any(|s| s.contains("Gemini")),
+            "{:?}",
+            out.next_steps
+        );
     }
 
     #[test]
