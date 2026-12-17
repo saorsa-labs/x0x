@@ -1647,8 +1647,12 @@ membership, prove the target is online, or prove adoption completed; the named
 agent must redeem it through the pinned Home join shown in `join_hint`.
 
 **POST /home/rename** takes `{"name": "…"}`; it is a convenience wrapper over
-`PATCH /groups/:id` (admin-gated, sealed, persisted). Errors: `404` un-owned /
-no Home; `409` admin-gate failures. Requires the **durable-owner** token
+`PATCH /groups/:id` (admin-gated, sealed, persisted). Rename works once
+`x0x home` shows `state: local`. Errors: `404` un-owned / no Home (while
+startup Home provisioning is waiting for owner sync and `GET /home` reports
+`state: "provisioning_pending"`, the `404` body carries additive
+`"reason": "provisioning_pending"` and `"hint"` fields); `409` admin-gate
+failures. Requires the **durable-owner** token
 (#446) — and `PATCH /groups/:id` **and** `PATCH /groups/:id/policy` require
 it too when the target carries Home metadata. Home is identified by metadata
 presence, NEVER by its current policy axes, so a session cannot

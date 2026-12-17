@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Typed `provisioning_pending` reason on `POST /home/rename` 404 (#2717):** while startup Home provisioning is waiting for owner sync (`home_provisioning_deferred`), `POST /home/rename` keeps HTTP status `404` and adds `"reason": "provisioning_pending"` and a `"hint"` pointing to `x0x home` showing `state: local`. Non-deferred `404` bodies and successful responses are unchanged; no wire or protocol change.
+
 ### Security
 
 - **fips204 0.5.1 and saorsa-pqc 0.5.3 (RUSTSEC-2026-0682):** the direct `fips204` pins in `x0x`, `x0x-identity` and `x0x-release` move from 0.4.6 to 0.5.1, and `saorsa-pqc` moves from 0.5.2 to 0.5.3, so the dependency tree holds only fips204 0.5.1. This clears RUSTSEC-2026-0682 (possible 32-bit overflow in ML-DSA verification). ML-DSA key and signature encodings and verification results are unchanged between fips204 0.4.6 and 0.5.1. No wire or API change.
