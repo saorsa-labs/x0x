@@ -4095,6 +4095,15 @@ impl OwnerSyncStore {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct QuarantinedItem {
+    pub source_path: PathBuf,
+    pub record_id: String,
+    pub expected_owner: String,
+    pub found_owner: String,
+    pub destination_path: PathBuf,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct QuarantineSummary {
     pub quarantine_dir: Option<PathBuf>,
@@ -4102,6 +4111,7 @@ pub(crate) struct QuarantineSummary {
     pub enrollments_moved: usize,
     pub pending_applies_moved: usize,
     pub journal_intents_moved: usize,
+    pub items: Vec<QuarantinedItem>,
 }
 
 impl QuarantineSummary {
@@ -4111,6 +4121,12 @@ impl QuarantineSummary {
             + self.pending_applies_moved
             + self.journal_intents_moved
     }
+}
+
+fn owner_id_hex_from_public_key_bytes(bytes: &[u8]) -> String {
+    MlDsaPublicKey::from_bytes(bytes)
+        .map(|pk| hex::encode(derive_peer_id_from_public_key(&pk).0))
+        .unwrap_or_else(|_| "unknown".to_string())
 }
 
 fn verify_enrollment_signature_then_owner(
@@ -4143,6 +4159,13 @@ struct PlannedQuarantineWrite {
     remove_when_kept_empty: bool,
 }
 
+struct PlannedQuarantinedItem {
+    filename: &'static str,
+    source_path: PathBuf,
+    record_id: String,
+    found_owner: String,
+}
+
 pub(crate) async fn quarantine_foreign_owner_state(
     data_dir: &Path,
     new_owner: &UserId,
@@ -4155,8 +4178,10 @@ pub(crate) async fn quarantine_foreign_owner_state(
         return Ok(QuarantineSummary::default());
     }
 
+    let expected_owner_hex = hex::encode(new_owner.0);
     let mut summary = QuarantineSummary::default();
     let mut planned: Vec<PlannedQuarantineWrite> = Vec::new();
+    let mut planned_items: Vec<PlannedQuarantinedItem> = Vec::new();
 
     for filename in [
         RECORDS_FILE,
@@ -4179,6 +4204,12 @@ pub(crate) async fn quarantine_foreign_owner_state(
                 record.verify_owner(new_owner),
                 Err(SyncError::OwnerMismatch)
             ) {
+                planned_items.push(PlannedQuarantinedItem {
+                    filename,
+                    source_path: orig_path.clone(),
+                    record_id: format!("{:?}:{}", record.kind, record.key),
+                    found_owner: owner_id_hex_from_public_key_bytes(&record.owner_public_key),
+                });
                 moved.push(record);
             } else {
                 kept.push(record);
@@ -4213,6 +4244,15 @@ pub(crate) async fn quarantine_foreign_owner_state(
                 entry.record.verify_owner(new_owner),
                 Err(SyncError::OwnerMismatch)
             ) {
+                planned_items.push(PlannedQuarantinedItem {
+                    filename: APPLY_PENDING_FILE,
+                    source_path: pending_path.clone(),
+                    record_id: format!(
+                        "pending_apply:{:?}:{}",
+                        entry.record.kind, entry.record.key
+                    ),
+                    found_owner: owner_id_hex_from_public_key_bytes(&entry.record.owner_public_key),
+                });
                 moved.push(entry);
             } else {
                 kept.push(entry);
@@ -4249,6 +4289,12 @@ pub(crate) async fn quarantine_foreign_owner_state(
                 record.verify_owner(new_owner),
                 Err(SyncError::OwnerMismatch)
             ) {
+                planned_items.push(PlannedQuarantinedItem {
+                    filename: JOURNAL_INTENT_FILE,
+                    source_path: intent_path.clone(),
+                    record_id: format!("journal_intent:{:?}:{}", record.kind, record.key),
+                    found_owner: owner_id_hex_from_public_key_bytes(&record.owner_public_key),
+                });
                 moved.push(record);
             } else {
                 kept.push(record);
@@ -4290,6 +4336,12 @@ pub(crate) async fn quarantine_foreign_owner_state(
                 verify_enrollment_signature_then_owner(&device, new_owner),
                 Err(SyncError::OwnerMismatch)
             ) {
+                planned_items.push(PlannedQuarantinedItem {
+                    filename: DEVICES_FILE,
+                    source_path: devices_path.clone(),
+                    record_id: format!("enrollment:{}", hex::encode(device.machine_id)),
+                    found_owner: owner_id_hex_from_public_key_bytes(&device.owner_public_key),
+                });
                 moved.push(device);
             } else {
                 kept.push(device);
@@ -4366,6 +4418,39 @@ pub(crate) async fn quarantine_foreign_owner_state(
         }
     }
 
+    let mut items = Vec::with_capacity(planned_items.len());
+    for item in planned_items {
+        let destination_path = qdir.join(item.filename);
+        tracing::warn!(
+            target: "x0x::owner_sync",
+            source_path = %item.source_path.display(),
+            record_id = %item.record_id,
+            expected_owner = %expected_owner_hex,
+            found_owner = %item.found_owner,
+            destination_path = %destination_path.display(),
+            "quarantined foreign-owner Tier-1 sync item"
+        );
+        items.push(QuarantinedItem {
+            source_path: item.source_path,
+            record_id: item.record_id,
+            expected_owner: expected_owner_hex.clone(),
+            found_owner: item.found_owner,
+            destination_path,
+        });
+    }
+    tracing::warn!(
+        target: "x0x::owner_sync",
+        quarantine_dir = %qdir.display(),
+        total_moved = summary.total_moved(),
+        records_moved = summary.records_moved,
+        enrollments_moved = summary.enrollments_moved,
+        pending_applies_moved = summary.pending_applies_moved,
+        journal_intents_moved = summary.journal_intents_moved,
+        expected_owner = %expected_owner_hex,
+        "quarantined foreign-owner Tier-1 sync state"
+    );
+
+    summary.items = items;
     summary.quarantine_dir = Some(qdir);
     Ok(summary)
 }
@@ -5385,6 +5470,8 @@ pub struct OwnerSyncService {
     persisted_names: std::sync::RwLock<Option<Arc<dyn PersistedNames>>>,
     tasks: tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     session_permits: Arc<tokio::sync::Semaphore>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    startup_quarantine: Option<QuarantineSummary>,
 }
 
 impl OwnerSyncService {
@@ -5401,7 +5488,31 @@ impl OwnerSyncService {
         agent: Arc<crate::Agent>,
         data_dir: &Path,
     ) -> crate::error::NetworkResult<Arc<Self>> {
+        Self::new_inner(agent, data_dir, true).await
+    }
+
+    async fn new_inner(
+        agent: Arc<crate::Agent>,
+        data_dir: &Path,
+        spawn_reannounce: bool,
+    ) -> crate::error::NetworkResult<Arc<Self>> {
         let acceptor = agent.register_stream_acceptor(crate::streams::StreamProtocol::SyncV1)?;
+        let startup_quarantine = if let Some(owner) = agent.identity().user_keypair() {
+            match quarantine_foreign_owner_state(data_dir, &owner.user_id()).await {
+                Ok(summary) => Some(summary),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "x0x::owner_sync",
+                        data_dir = %data_dir.display(),
+                        error = %e,
+                        "startup foreign-owner quarantine failed; continuing with fail-closed sync"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let journal_path = agent.cert_journal_path().map(Path::to_path_buf);
         let store = OwnerSyncStore::load(data_dir)
             .await
@@ -5428,10 +5539,18 @@ impl OwnerSyncService {
             persisted_names: std::sync::RwLock::new(None),
             tasks: tokio::sync::Mutex::new(Vec::new()),
             session_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SESSIONS)),
+            startup_quarantine,
         });
         service.spawn_acceptor_loop(acceptor).await;
-        service.spawn_reannounce_on_owner_connect().await;
+        if spawn_reannounce {
+            service.spawn_reannounce_on_owner_connect().await;
+        }
         Ok(service)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn startup_quarantine(&self) -> Option<&QuarantineSummary> {
+        self.startup_quarantine.as_ref()
     }
 
     /// #843 fixture: the real `SyncV1` acceptor and enrollment admission,
@@ -5444,36 +5563,7 @@ impl OwnerSyncService {
         agent: Arc<crate::Agent>,
         data_dir: &Path,
     ) -> crate::error::NetworkResult<Arc<Self>> {
-        let acceptor = agent.register_stream_acceptor(crate::streams::StreamProtocol::SyncV1)?;
-        let journal_path = agent.cert_journal_path().map(Path::to_path_buf);
-        let store = OwnerSyncStore::load(data_dir)
-            .await
-            .map_err(|e| crate::error::NetworkError::CacheError(format!("sync store: {e}")))?;
-        if let Some(path) = journal_path.as_ref() {
-            store.set_journal_path(path.clone());
-        }
-        // #1107 (A02 rule 8): before any session, apply the stored kind
-        // 0x05 records and mint the local device set.
-        if let Some(owner) = agent.identity().user_keypair() {
-            if let Err(e) = store
-                .reconcile_device_enrollments(owner, agent.machine_id())
-                .await
-            {
-                tracing::warn!(target: "x0x::owner_sync", error = %e,
-                    "device enrollment start-up reconcile failed");
-            }
-        }
-        let service = Arc::new(Self {
-            agent,
-            store: Arc::new(store),
-            journal_path,
-            view: std::sync::RwLock::new(None),
-            persisted_names: std::sync::RwLock::new(None),
-            tasks: tokio::sync::Mutex::new(Vec::new()),
-            session_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SESSIONS)),
-        });
-        service.spawn_acceptor_loop(acceptor).await;
-        Ok(service)
+        Self::new_inner(agent, data_dir, false).await
     }
 
     /// #1040: when an enrolled owner machine newly connects, re-announce
@@ -8124,6 +8214,865 @@ mod tests {
         socket_boundary::assert_clear(when);
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let _ = when;
+    }
+
+    async fn build_test_agent(dir: &Path, name: &str, owner_seed: [u8; 32]) -> Arc<crate::Agent> {
+        let owner = UserKeypair::from_seed(&owner_seed).expect("owner key");
+        let agent = crate::Agent::builder()
+            .with_identity_dir(dir.join(format!("{name}-identity")))
+            .with_machine_key(dir.join(format!("{name}-machine.key")))
+            .with_agent_key_path(dir.join(format!("{name}-agent.key")))
+            .with_agent_cert_path(dir.join(format!("{name}-agent.cert")))
+            .with_user_key(owner)
+            .with_contact_store_path(dir.join(format!("{name}-contacts.json")))
+            .with_peer_cache_dir(dir.join(format!("{name}-peers")))
+            .with_network_config(loopback_owner_sync_config())
+            .build()
+            .await
+            .expect("owner device");
+        let agent = Arc::new(agent);
+        agent.start_stream_accept_loop();
+        agent
+    }
+
+    async fn start_owner_sync_service(
+        dir: &Path,
+        name: &str,
+        data_dir: &Path,
+        owner_seed: [u8; 32],
+    ) -> (Arc<crate::Agent>, Arc<OwnerSyncService>) {
+        let agent = build_test_agent(dir, name, owner_seed).await;
+        let service = OwnerSyncService::new(Arc::clone(&agent), data_dir)
+            .await
+            .expect("owner sync service");
+        agent.install_owner_device_store(Arc::clone(service.store()));
+        (agent, service)
+    }
+
+    #[derive(Clone, Default)]
+    struct StartupQuarantineLogSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for StartupQuarantineLogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log sink").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for StartupQuarantineLogSink {
+        type Writer = StartupQuarantineLogSink;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture_warn_json_subscriber(
+    ) -> (StartupQuarantineLogSink, tracing::subscriber::DefaultGuard) {
+        let sink = StartupQuarantineLogSink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        (sink, guard)
+    }
+
+    fn drain_json_logs(sink: &StartupQuarantineLogSink) -> Vec<serde_json::Value> {
+        let bytes = std::mem::take(&mut *sink.0.lock().expect("log sink"));
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn startup_quarantine_moves_foreign_state_and_reports_structured_details() {
+        install_loopback_socket_boundary();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let data_dir = dir.path().join("node");
+        let sync_dir = data_dir.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir).expect("mkdir sync");
+
+        let old_owner = owner_kp(0xA1);
+        let new_seed = [0xA2; 32];
+        let new_owner = UserKeypair::from_seed(&new_seed).expect("new owner");
+        let old_owner_hex = hex::encode(old_owner.user_id().0);
+        let new_owner_hex = hex::encode(new_owner.user_id().0);
+
+        let foreign_rec = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(1).0),
+            &names_value("foreign-machine"),
+            clock(1, 1_000, 1),
+            &old_owner,
+        )
+        .expect("sign foreign rec");
+        std::fs::write(
+            sync_dir.join(RECORDS_FILE),
+            serde_json::to_vec(&PersistedRecords {
+                records: vec![foreign_rec],
+            })
+            .expect("encode records"),
+        )
+        .expect("write records");
+
+        let foreign_enroll =
+            OwnerEnrollment::sign(machine(3), &old_owner, 1_000, None).expect("sign enroll");
+        std::fs::write(
+            sync_dir.join(DEVICES_FILE),
+            serde_json::to_vec(&PersistedDevices {
+                devices: vec![foreign_enroll],
+            })
+            .expect("encode devices"),
+        )
+        .expect("write devices");
+
+        let foreign_pending = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(4).0),
+            &names_value("foreign-pending"),
+            clock(1, 1_100, 4),
+            &old_owner,
+        )
+        .expect("sign pending");
+        std::fs::write(
+            sync_dir.join(APPLY_PENDING_FILE),
+            serde_json::to_vec(&PersistedPendingApplies {
+                applies: vec![PendingApply {
+                    record: foreign_pending,
+                    saved_in: Vec::new(),
+                    discharged: false,
+                }],
+            })
+            .expect("encode pending"),
+        )
+        .expect("write pending");
+
+        let foreign_intent = VersionedRecord::sign(
+            SyncKind::IssuanceJournal,
+            &hex::encode(machine(5).0),
+            &SyncValue::IssuanceJournal {
+                agent_id: hex::encode(machine(5).0),
+                cert_digest: "aa".repeat(32),
+                issued_at: 100,
+                not_after: None,
+            },
+            clock(1, 1_200, 5),
+            &old_owner,
+        )
+        .expect("sign intent");
+        std::fs::write(
+            sync_dir.join(JOURNAL_INTENT_FILE),
+            serde_json::to_vec(&PersistedRecords {
+                records: vec![foreign_intent],
+            })
+            .expect("encode intent"),
+        )
+        .expect("write intent");
+
+        let tombstones_bytes = serde_json::to_vec(&PersistedTombstones {
+            version: TOMBSTONES_FORMAT_VERSION,
+            tombstones: vec![UnenrollTombstone {
+                machine_id: machine(6).0,
+                deleted_at_ms: 1_500,
+            }],
+        })
+        .expect("encode tombstones");
+        let tombstones_path = sync_dir.join(TOMBSTONES_FILE);
+        std::fs::write(&tombstones_path, &tombstones_bytes).expect("write tombstones");
+
+        let home_bytes = b"{\"home\":\"untouched\"}".to_vec();
+        let home_path = data_dir.join("home.json");
+        std::fs::write(&home_path, &home_bytes).expect("write home");
+
+        let agent = build_test_agent(dir.path(), "node", new_seed).await;
+        let cert_path = dir.path().join("node-agent.cert");
+        let cert_bytes = std::fs::read(&cert_path).expect("read cert");
+        let journal_path = agent
+            .cert_journal_path()
+            .expect("journal path")
+            .to_path_buf();
+        if !journal_path.exists() {
+            std::fs::write(&journal_path, b"{\"journal\":1}\n").expect("write journal");
+        }
+        let journal_bytes = std::fs::read(&journal_path).expect("read journal");
+
+        let (sink, guard) = capture_warn_json_subscriber();
+        let service = OwnerSyncService::new(Arc::clone(&agent), &data_dir)
+            .await
+            .expect("owner sync service");
+        agent.install_owner_device_store(Arc::clone(service.store()));
+        drop(guard);
+        let logs = drain_json_logs(&sink);
+
+        let summary = service
+            .startup_quarantine()
+            .expect("startup quarantine summary");
+        assert_eq!(summary.records_moved, 1);
+        assert_eq!(summary.enrollments_moved, 1);
+        assert_eq!(summary.pending_applies_moved, 1);
+        assert_eq!(summary.journal_intents_moved, 1);
+        assert_eq!(summary.total_moved(), 4);
+        let qdir = summary.quarantine_dir.as_ref().expect("quarantine dir");
+        assert!(qdir.join(RECORDS_FILE).is_file());
+        assert!(qdir.join(DEVICES_FILE).is_file());
+        assert!(qdir.join(APPLY_PENDING_FILE).is_file());
+        assert!(qdir.join(JOURNAL_INTENT_FILE).is_file());
+        assert!(!sync_dir.join(JOURNAL_INTENT_FILE).exists());
+        assert_eq!(summary.items.len(), 4);
+
+        let expected_items = vec![
+            QuarantinedItem {
+                source_path: sync_dir.join(RECORDS_FILE),
+                record_id: format!("MachineNames:{}", hex::encode(machine(1).0)),
+                expected_owner: new_owner_hex.clone(),
+                found_owner: old_owner_hex.clone(),
+                destination_path: qdir.join(RECORDS_FILE),
+            },
+            QuarantinedItem {
+                source_path: sync_dir.join(APPLY_PENDING_FILE),
+                record_id: format!("pending_apply:MachineNames:{}", hex::encode(machine(4).0)),
+                expected_owner: new_owner_hex.clone(),
+                found_owner: old_owner_hex.clone(),
+                destination_path: qdir.join(APPLY_PENDING_FILE),
+            },
+            QuarantinedItem {
+                source_path: sync_dir.join(JOURNAL_INTENT_FILE),
+                record_id: format!(
+                    "journal_intent:IssuanceJournal:{}",
+                    hex::encode(machine(5).0)
+                ),
+                expected_owner: new_owner_hex.clone(),
+                found_owner: old_owner_hex.clone(),
+                destination_path: qdir.join(JOURNAL_INTENT_FILE),
+            },
+            QuarantinedItem {
+                source_path: sync_dir.join(DEVICES_FILE),
+                record_id: format!("enrollment:{}", hex::encode(machine(3).0)),
+                expected_owner: new_owner_hex.clone(),
+                found_owner: old_owner_hex.clone(),
+                destination_path: qdir.join(DEVICES_FILE),
+            },
+        ];
+        assert_eq!(summary.items, expected_items);
+
+        let item_logs: Vec<&serde_json::Value> = logs
+            .iter()
+            .filter(|entry| {
+                entry["fields"]["message"] == "quarantined foreign-owner Tier-1 sync item"
+            })
+            .collect();
+        assert_eq!(item_logs.len(), 4, "{logs:?}");
+        for expected in &expected_items {
+            assert!(
+                item_logs.iter().any(|entry| {
+                    entry["fields"]["source_path"] == expected.source_path.display().to_string()
+                        && entry["fields"]["record_id"] == expected.record_id
+                        && entry["fields"]["expected_owner"] == expected.expected_owner
+                        && entry["fields"]["found_owner"] == expected.found_owner
+                        && entry["fields"]["destination_path"]
+                            == expected.destination_path.display().to_string()
+                }),
+                "missing item log for {expected:?} in {item_logs:?}"
+            );
+        }
+
+        let summary_logs: Vec<&serde_json::Value> = logs
+            .iter()
+            .filter(|entry| {
+                entry["fields"]["message"] == "quarantined foreign-owner Tier-1 sync state"
+            })
+            .collect();
+        assert_eq!(summary_logs.len(), 1, "{logs:?}");
+        assert_eq!(summary_logs[0]["fields"]["total_moved"], 4);
+        assert_eq!(summary_logs[0]["fields"]["records_moved"], 1);
+        assert_eq!(summary_logs[0]["fields"]["enrollments_moved"], 1);
+        assert_eq!(summary_logs[0]["fields"]["pending_applies_moved"], 1);
+        assert_eq!(summary_logs[0]["fields"]["journal_intents_moved"], 1);
+        assert_eq!(
+            summary_logs[0]["fields"]["quarantine_dir"],
+            qdir.display().to_string()
+        );
+
+        assert!(service
+            .store()
+            .stored_value(SyncKind::MachineNames, &hex::encode(machine(1).0))
+            .await
+            .is_none());
+        assert!(service
+            .store()
+            .records_snapshot()
+            .await
+            .iter()
+            .all(|r| r.verify_owner(&new_owner.user_id()).is_ok()));
+        assert!(service.store().enrolled_devices().await.is_empty());
+        assert_eq!(
+            std::fs::read(&tombstones_path).expect("tombstones"),
+            tombstones_bytes
+        );
+        assert_eq!(std::fs::read(&home_path).expect("home"), home_bytes);
+        assert_eq!(std::fs::read(&cert_path).expect("cert"), cert_bytes);
+        assert_eq!(
+            std::fs::read(&journal_path).expect("journal"),
+            journal_bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_quarantine_preserves_five_valid_enrollments_and_records_and_session_succeeds()
+    {
+        install_loopback_socket_boundary();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let data_dir = dir.path().join("node");
+        let sync_dir = data_dir.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir).expect("mkdir sync");
+
+        let old_owner = owner_kp(0xB1);
+        let new_seed = [0xB2; 32];
+        let new_owner = UserKeypair::from_seed(&new_seed).expect("new owner");
+
+        let valid_enrollments: Vec<OwnerEnrollment> = (11u8..=15)
+            .map(|id| {
+                OwnerEnrollment::sign(machine(id), &new_owner, 2_000 + u64::from(id), None)
+                    .expect("sign valid enroll")
+            })
+            .collect();
+        let foreign_enroll =
+            OwnerEnrollment::sign(machine(99), &old_owner, 1_000, None).expect("sign foreign");
+        let mut all_enrollments = valid_enrollments.clone();
+        all_enrollments.push(foreign_enroll);
+        std::fs::write(
+            sync_dir.join(DEVICES_FILE),
+            serde_json::to_vec(&PersistedDevices {
+                devices: all_enrollments,
+            })
+            .expect("encode devices"),
+        )
+        .expect("write devices");
+        let expected_devices_bytes = serde_json::to_vec(&PersistedDevices {
+            devices: valid_enrollments.clone(),
+        })
+        .expect("encode expected devices");
+
+        let valid_profile = VersionedRecord::sign(
+            SyncKind::OwnerProfile,
+            "owner",
+            &SyncValue::OwnerProfile {
+                human_name: Some("Valid Owner".to_string()),
+            },
+            clock(1, 2_000, 11),
+            &new_owner,
+        )
+        .expect("sign valid profile");
+        let valid_names = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(11).0),
+            &names_value("valid-machine"),
+            clock(1, 2_001, 11),
+            &new_owner,
+        )
+        .expect("sign valid names");
+        let foreign_names = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(99).0),
+            &names_value("foreign-machine"),
+            clock(1, 1_000, 99),
+            &old_owner,
+        )
+        .expect("sign foreign names");
+        let valid_records = vec![valid_profile.clone(), valid_names.clone()];
+        let mut all_records = valid_records.clone();
+        all_records.push(foreign_names);
+        std::fs::write(
+            sync_dir.join(RECORDS_FILE),
+            serde_json::to_vec(&PersistedRecords {
+                records: all_records,
+            })
+            .expect("encode records"),
+        )
+        .expect("write records");
+        let expected_records_bytes = serde_json::to_vec(&PersistedRecords {
+            records: valid_records,
+        })
+        .expect("encode expected records");
+
+        let tombstones_bytes = serde_json::to_vec(&PersistedTombstones {
+            version: TOMBSTONES_FORMAT_VERSION,
+            tombstones: vec![UnenrollTombstone {
+                machine_id: machine(20).0,
+                deleted_at_ms: 1_800,
+            }],
+        })
+        .expect("encode tombstones");
+        std::fs::write(sync_dir.join(TOMBSTONES_FILE), &tombstones_bytes)
+            .expect("write tombstones");
+
+        let (agent, service) =
+            start_owner_sync_service(dir.path(), "node", &data_dir, new_seed).await;
+        let summary = service
+            .startup_quarantine()
+            .expect("startup quarantine summary");
+        assert_eq!(summary.records_moved, 1);
+        assert_eq!(summary.enrollments_moved, 1);
+        assert_eq!(summary.total_moved(), 2);
+
+        assert_eq!(
+            std::fs::read(sync_dir.join(DEVICES_FILE)).expect("read kept devices"),
+            expected_devices_bytes
+        );
+        assert_eq!(
+            std::fs::read(sync_dir.join(RECORDS_FILE)).expect("read kept records"),
+            expected_records_bytes
+        );
+        assert_eq!(
+            std::fs::read(sync_dir.join(TOMBSTONES_FILE)).expect("read tombstones"),
+            tombstones_bytes
+        );
+
+        for enrollment in &valid_enrollments {
+            assert!(
+                service
+                    .store()
+                    .is_enrolled(&MachineId(enrollment.machine_id), &new_owner.user_id())
+                    .await
+            );
+        }
+        assert!(
+            !service
+                .store()
+                .is_enrolled(&machine(99), &old_owner.user_id())
+                .await
+        );
+        assert_eq!(
+            service
+                .store()
+                .stored_value(SyncKind::OwnerProfile, "owner")
+                .await,
+            Some(valid_profile.value.clone())
+        );
+        assert_eq!(
+            service
+                .store()
+                .stored_value(SyncKind::MachineNames, &hex::encode(machine(11).0))
+                .await,
+            Some(valid_names.value.clone())
+        );
+
+        let peer_store = OwnerSyncStore::load(&dir.path().join("peer"))
+            .await
+            .expect("peer store");
+        peer_store
+            .enroll(
+                OwnerEnrollment::sign(agent.machine_id(), &new_owner, 2_500, None)
+                    .expect("sign peer enroll"),
+            )
+            .await
+            .expect("enroll local on peer");
+
+        let (sa, sb) = tokio::io::duplex(64 * 1024);
+        let (mut ra, mut wa) = tokio::io::split(sa);
+        let (mut rb, mut wb) = tokio::io::split(sb);
+        let local_m = agent.machine_id();
+        let peer_m = machine(11);
+        let (res_a, res_b) = tokio::join!(
+            run_sync_session(
+                &mut wa,
+                &mut ra,
+                service.store(),
+                &new_owner,
+                &local_m,
+                &peer_m,
+                |_| {}
+            ),
+            run_sync_session(
+                &mut wb,
+                &mut rb,
+                &peer_store,
+                &new_owner,
+                &peer_m,
+                &local_m,
+                |_| {}
+            )
+        );
+        assert!(res_a.is_ok(), "local session must succeed: {res_a:?}");
+        assert!(res_b.is_ok(), "peer session must succeed: {res_b:?}");
+        assert_eq!(
+            peer_store
+                .stored_value(SyncKind::OwnerProfile, "owner")
+                .await,
+            Some(valid_profile.value)
+        );
+        assert_eq!(
+            peer_store
+                .stored_value(SyncKind::MachineNames, &hex::encode(machine(11).0))
+                .await,
+            Some(valid_names.value)
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_quarantine_leaves_bad_signature_kind_mismatch_and_corrupt_untouched() {
+        install_loopback_socket_boundary();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let old_owner = owner_kp(0xC1);
+        let new_seed = [0xC2; 32];
+        let new_owner = UserKeypair::from_seed(&new_seed).expect("new owner");
+
+        let data_dir_a = dir.path().join("node-a");
+        let sync_dir_a = data_dir_a.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir_a).expect("mkdir sync a");
+
+        let mut rec_bad = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(1).0),
+            &names_value("bad-sig"),
+            clock(1, 1_000, 1),
+            &old_owner,
+        )
+        .expect("sign bad");
+        rec_bad.signature[0] ^= 0xff;
+
+        let mut rec_kind = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(2).0),
+            &names_value("kind-mismatch"),
+            clock(1, 1_100, 2),
+            &old_owner,
+        )
+        .expect("sign kind");
+        rec_kind.kind = SyncKind::OwnerProfile;
+
+        let rec_foreign = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(3).0),
+            &names_value("foreign"),
+            clock(1, 1_200, 3),
+            &old_owner,
+        )
+        .expect("sign foreign");
+
+        std::fs::write(
+            sync_dir_a.join(RECORDS_FILE),
+            serde_json::to_vec(&PersistedRecords {
+                records: vec![rec_bad.clone(), rec_kind.clone(), rec_foreign],
+            })
+            .expect("encode records a"),
+        )
+        .expect("write records a");
+        let expected_kept_records_a = serde_json::to_vec(&PersistedRecords {
+            records: vec![rec_bad.clone(), rec_kind],
+        })
+        .expect("encode expected a");
+
+        let mut dev_bad =
+            OwnerEnrollment::sign(machine(4), &old_owner, 1_000, None).expect("sign dev bad");
+        dev_bad.signature[0] ^= 0xff;
+        let expected_kept_devices_a = serde_json::to_vec(&PersistedDevices {
+            devices: vec![dev_bad],
+        })
+        .expect("encode expected dev a");
+        std::fs::write(sync_dir_a.join(DEVICES_FILE), &expected_kept_devices_a)
+            .expect("write dev a");
+
+        let (_agent_a, service_a) =
+            start_owner_sync_service(dir.path(), "node-a", &data_dir_a, new_seed).await;
+        let summary_a = service_a
+            .startup_quarantine()
+            .expect("startup quarantine summary a");
+        assert_eq!(summary_a.records_moved, 1);
+        assert_eq!(summary_a.enrollments_moved, 0);
+        assert_eq!(summary_a.items.len(), 1);
+        assert_eq!(
+            summary_a.items[0].record_id,
+            format!("MachineNames:{}", hex::encode(machine(3).0))
+        );
+        let qdir_a = summary_a.quarantine_dir.as_ref().expect("qdir a");
+        assert!(qdir_a.join(RECORDS_FILE).is_file());
+        assert!(!qdir_a.join(DEVICES_FILE).exists());
+        assert_eq!(
+            std::fs::read(sync_dir_a.join(RECORDS_FILE)).expect("read records a"),
+            expected_kept_records_a
+        );
+        assert_eq!(
+            std::fs::read(sync_dir_a.join(DEVICES_FILE)).expect("read devices a"),
+            expected_kept_devices_a
+        );
+
+        let data_dir_b = dir.path().join("node-b");
+        let sync_dir_b = data_dir_b.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir_b).expect("mkdir sync b");
+        let raw_bad_only = serde_json::to_vec(&PersistedRecords {
+            records: vec![rec_bad],
+        })
+        .expect("encode bad only");
+        std::fs::write(sync_dir_b.join(RECORDS_FILE), &raw_bad_only).expect("write bad only");
+
+        let (_agent_b, service_b) =
+            start_owner_sync_service(dir.path(), "node-b", &data_dir_b, new_seed).await;
+        let summary_b = service_b
+            .startup_quarantine()
+            .expect("startup quarantine summary b");
+        assert_eq!(summary_b.total_moved(), 0);
+        assert!(summary_b.quarantine_dir.is_none());
+        assert_eq!(
+            std::fs::read(sync_dir_b.join(RECORDS_FILE)).expect("read bad only"),
+            raw_bad_only
+        );
+        let has_qdir_b = std::fs::read_dir(&sync_dir_b)
+            .expect("read dir b")
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with("quarantine-"));
+        assert!(!has_qdir_b);
+
+        let data_dir_c = dir.path().join("node-c");
+        let sync_dir_c = data_dir_c.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir_c).expect("mkdir sync c");
+        let corrupt = b"{corrupt";
+        std::fs::write(sync_dir_c.join(RECORDS_FILE), corrupt).expect("write corrupt");
+        assert!(
+            quarantine_foreign_owner_state(&data_dir_c, &new_owner.user_id())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(sync_dir_c.join(RECORDS_FILE)).expect("read corrupt"),
+            corrupt
+        );
+        let has_qdir_c = std::fs::read_dir(&sync_dir_c)
+            .expect("read dir c")
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with("quarantine-"));
+        assert!(!has_qdir_c);
+    }
+
+    #[tokio::test]
+    async fn startup_quarantine_second_start_is_noop() {
+        install_loopback_socket_boundary();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let data_dir = dir.path().join("node");
+        let sync_dir = data_dir.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir).expect("mkdir sync");
+
+        let old_owner = owner_kp(0xD1);
+        let new_seed = [0xD2; 32];
+        let new_owner = UserKeypair::from_seed(&new_seed).expect("new owner");
+
+        let foreign_rec = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(1).0),
+            &names_value("foreign"),
+            clock(1, 1_000, 1),
+            &old_owner,
+        )
+        .expect("sign foreign");
+        let valid_rec = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(2).0),
+            &names_value("valid"),
+            clock(1, 2_000, 2),
+            &new_owner,
+        )
+        .expect("sign valid");
+        std::fs::write(
+            sync_dir.join(RECORDS_FILE),
+            serde_json::to_vec(&PersistedRecords {
+                records: vec![foreign_rec, valid_rec],
+            })
+            .expect("encode records"),
+        )
+        .expect("write records");
+
+        let foreign_enroll =
+            OwnerEnrollment::sign(machine(1), &old_owner, 1_000, None).expect("sign foreign");
+        let valid_enroll =
+            OwnerEnrollment::sign(machine(2), &new_owner, 2_000, None).expect("sign valid");
+        std::fs::write(
+            sync_dir.join(DEVICES_FILE),
+            serde_json::to_vec(&PersistedDevices {
+                devices: vec![foreign_enroll, valid_enroll],
+            })
+            .expect("encode devices"),
+        )
+        .expect("write devices");
+
+        let (agent1, service1) =
+            start_owner_sync_service(dir.path(), "node", &data_dir, new_seed).await;
+        let summary1 = service1
+            .startup_quarantine()
+            .expect("first startup quarantine");
+        assert_eq!(summary1.total_moved(), 2);
+        assert!(summary1.quarantine_dir.is_some());
+        drop(service1);
+        drop(agent1);
+
+        let mut entries_before: Vec<String> = std::fs::read_dir(&sync_dir)
+            .expect("read sync dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        entries_before.sort();
+        let records_before = std::fs::read(sync_dir.join(RECORDS_FILE)).expect("records before");
+        let devices_before = std::fs::read(sync_dir.join(DEVICES_FILE)).expect("devices before");
+
+        let (sink, guard) = capture_warn_json_subscriber();
+        let (_agent2, service2) =
+            start_owner_sync_service(dir.path(), "node", &data_dir, new_seed).await;
+        drop(guard);
+        let logs = drain_json_logs(&sink);
+
+        let summary2 = service2
+            .startup_quarantine()
+            .expect("second startup quarantine");
+        assert_eq!(summary2.total_moved(), 0);
+        assert!(summary2.quarantine_dir.is_none());
+        assert!(summary2.items.is_empty());
+        assert!(
+            logs.iter().all(|entry| {
+                entry["fields"]["message"] != "quarantined foreign-owner Tier-1 sync item"
+                    && entry["fields"]["message"] != "quarantined foreign-owner Tier-1 sync state"
+            }),
+            "no quarantine warn logs expected on no-op restart: {logs:?}"
+        );
+
+        let mut entries_after: Vec<String> = std::fs::read_dir(&sync_dir)
+            .expect("read sync dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        entries_after.sort();
+        assert_eq!(entries_after, entries_before);
+        assert_eq!(
+            std::fs::read(sync_dir.join(RECORDS_FILE)).expect("records after"),
+            records_before
+        );
+        assert_eq!(
+            std::fs::read(sync_dir.join(DEVICES_FILE)).expect("devices after"),
+            devices_before
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_quarantine_io_error_logs_and_continues_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        install_loopback_socket_boundary();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let data_dir = dir.path().join("node");
+        let sync_dir = data_dir.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir).expect("mkdir sync");
+
+        let old_owner = owner_kp(0xE1);
+        let new_seed = [0xE2; 32];
+        let new_owner = UserKeypair::from_seed(&new_seed).expect("new owner");
+
+        let foreign_rec = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(1).0),
+            &names_value("foreign"),
+            clock(1, 1_000, 1),
+            &old_owner,
+        )
+        .expect("sign foreign");
+        std::fs::write(
+            sync_dir.join(RECORDS_FILE),
+            serde_json::to_vec(&PersistedRecords {
+                records: vec![foreign_rec],
+            })
+            .expect("encode records"),
+        )
+        .expect("write records");
+
+        let peer_m = machine(2);
+        let valid_enroll =
+            OwnerEnrollment::sign(peer_m, &new_owner, 2_000, None).expect("sign valid enroll");
+        std::fs::write(
+            sync_dir.join(DEVICES_FILE),
+            serde_json::to_vec(&PersistedDevices {
+                devices: vec![valid_enroll],
+            })
+            .expect("encode devices"),
+        )
+        .expect("write devices");
+
+        std::fs::set_permissions(&sync_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod 0o555");
+        let probe = sync_dir.join(".perm-probe");
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .is_ok()
+        {
+            let _ = std::fs::remove_file(&probe);
+            let _ = std::fs::set_permissions(&sync_dir, std::fs::Permissions::from_mode(0o755));
+            return;
+        }
+
+        let (sink, guard) = capture_warn_json_subscriber();
+        let (agent, service) =
+            start_owner_sync_service(dir.path(), "node", &data_dir, new_seed).await;
+        drop(guard);
+        std::fs::set_permissions(&sync_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore 0o755");
+        let logs = drain_json_logs(&sink);
+
+        assert!(service.startup_quarantine().is_none());
+        assert!(
+            logs.iter().any(|entry| {
+                entry["fields"]["message"]
+                    == "startup foreign-owner quarantine failed; continuing with fail-closed sync"
+            }),
+            "expected startup quarantine error warn log: {logs:?}"
+        );
+        assert_eq!(service.store().records_snapshot().await.len(), 1);
+
+        let peer_store = OwnerSyncStore::load(&dir.path().join("peer"))
+            .await
+            .expect("peer store");
+        peer_store
+            .enroll(
+                OwnerEnrollment::sign(agent.machine_id(), &new_owner, 2_500, None)
+                    .expect("sign peer enroll"),
+            )
+            .await
+            .expect("enroll local on peer");
+
+        let (sa, sb) = tokio::io::duplex(64 * 1024);
+        let (mut ra, mut wa) = tokio::io::split(sa);
+        let (mut rb, mut wb) = tokio::io::split(sb);
+        let local_m = agent.machine_id();
+        let (_res_a, res_b) = tokio::join!(
+            run_sync_session(
+                &mut wa,
+                &mut ra,
+                service.store(),
+                &new_owner,
+                &local_m,
+                &peer_m,
+                |_| {}
+            ),
+            run_sync_session(
+                &mut wb,
+                &mut rb,
+                &peer_store,
+                &new_owner,
+                &peer_m,
+                &local_m,
+                |_| {}
+            )
+        );
+        assert_eq!(
+            res_b.expect_err("peer must fail closed"),
+            SyncError::OwnerMismatch
+        );
     }
 
     /// Process-scoped audit of `bind` and `connect`. The kernel reports
@@ -12680,11 +13629,7 @@ mod issue_1055_tests {
             Some(names_value("new-name"))
         );
         assert!(reloaded_a.session_statuses().await[&m2.0].last_session_ok);
-        assert!(reloaded_a
-            .session_error_classes()
-            .await
-            .get(&m2.0)
-            .is_none());
+        assert!(!reloaded_a.session_error_classes().await.contains_key(&m2.0));
     }
 
     #[tokio::test]
