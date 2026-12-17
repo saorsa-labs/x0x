@@ -40,7 +40,7 @@ The daemon generates `machine.key` and `agent.key` on first use. It does not gen
 x0x user-id create --phrase
 ```
 
-This writes a fresh ML-DSA-65 keypair to `~/.x0x/user.key` backed by a 24-word x0x recovery phrase (v1), displayed once on your controlling terminal's alternate screen and confirmed before writing (note that tmux/terminal session recorders cannot be prevented from logging terminal output). Pass a path argument to write elsewhere:
+This writes a fresh ML-DSA-65 keypair to `~/.x0x/user.key` backed by a 24-word x0x recovery phrase (v1), displayed once on your controlling terminal's alternate screen and confirmed before writing (note that tmux/terminal session recorders cannot be prevented from logging terminal output; on Windows, legacy conhost without VT processing may print the alternate-screen escapes as raw text, leaving the phrase visible, and does not restore the screen on Ctrl-C). Pass a path argument to write elsewhere:
 
 ```bash
 x0x user-id create --phrase /path/to/user.key

@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use x0x_identity::recovery::{self, RecoveryPhrase, WORD_COUNT};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum secret bytes accepted when reading from piped stdin.
 pub const MAX_STDIN_SECRET_BYTES: usize = 4096;
@@ -53,7 +53,7 @@ pub fn harden_process_memory() {
 /// Returns an error if reading fails, the input exceeds `max_bytes`, or the
 /// input is not valid UTF-8.
 pub fn read_bounded_secret<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Zeroizing<String>> {
-    let mut raw = Zeroizing::new(Vec::with_capacity(256));
+    let mut raw = Zeroizing::new(Vec::with_capacity(max_bytes));
     let mut chunk = Zeroizing::new([0u8; 256]);
     loop {
         let n = reader
@@ -62,19 +62,24 @@ pub fn read_bounded_secret<R: Read>(reader: &mut R, max_bytes: usize) -> Result<
         if n == 0 {
             break;
         }
-        if raw.len() + n > max_bytes {
+        if n > max_bytes.saturating_sub(raw.len()) {
             bail!("secret input exceeds {max_bytes} byte limit");
         }
         raw.extend_from_slice(&chunk[..n]);
     }
     let bytes = std::mem::take(&mut *raw);
-    let text = String::from_utf8(bytes)
-        .map_err(|_| anyhow::anyhow!("secret input must be valid UTF-8"))?;
-    Ok(Zeroizing::new(text))
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(err) => {
+            let mut bad = err.into_bytes();
+            bad.zeroize();
+            bail!("secret input must be valid UTF-8");
+        }
+    }
 }
 
 fn read_bounded_line<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Zeroizing<String>> {
-    let mut raw = Zeroizing::new(Vec::with_capacity(64));
+    let mut raw = Zeroizing::new(Vec::with_capacity(max_bytes));
     let mut byte = Zeroizing::new([0u8; 1]);
     loop {
         let n = reader
@@ -92,9 +97,14 @@ fn read_bounded_line<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Zeroiz
         raw.push(byte[0]);
     }
     let bytes = std::mem::take(&mut *raw);
-    let text = String::from_utf8(bytes)
-        .map_err(|_| anyhow::anyhow!("terminal input must be valid UTF-8"))?;
-    Ok(Zeroizing::new(text))
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(err) => {
+            let mut bad = err.into_bytes();
+            bad.zeroize();
+            bail!("terminal input must be valid UTF-8");
+        }
+    }
 }
 
 fn open_controlling_tty() -> io::Result<(std::fs::File, std::fs::File)> {
@@ -147,6 +157,11 @@ struct AltScreenGuard {
 
 impl AltScreenGuard {
     fn enter(mut tty: std::fs::File) -> Result<Self> {
+        tty.write_all(ENTER_ALT_SCREEN)
+            .context("failed to enter alternate terminal screen")?;
+        tty.flush()
+            .context("failed to flush alternate terminal screen")?;
+
         #[cfg(unix)]
         let prev_sigint = {
             use std::os::unix::io::AsRawFd;
@@ -161,15 +176,11 @@ impl AltScreenGuard {
                 if libc::sigaction(libc::SIGINT, &sa, &mut old) == 0 {
                     Some(old)
                 } else {
+                    ALT_SCREEN_TTY_FD.store(-1, Ordering::SeqCst);
                     None
                 }
             }
         };
-
-        tty.write_all(ENTER_ALT_SCREEN)
-            .context("failed to enter alternate terminal screen")?;
-        tty.flush()
-            .context("failed to flush alternate terminal screen")?;
 
         Ok(Self {
             tty,
@@ -263,11 +274,18 @@ impl SecretPrompter for TtySecretPrompter {
     }
 
     fn prompt_confirm_word(&mut self, position: usize) -> Result<Zeroizing<String>> {
-        let (mut tty_in, mut tty_out) = open_controlling_tty()
+        let (_, mut tty_out) = open_controlling_tty()
             .context("no controlling terminal available for recovery phrase confirmation")?;
-        write!(tty_out, "Confirm word #{position}: ")?;
+        write!(tty_out, "Confirm word #{position} (input hidden): ")?;
         tty_out.flush()?;
-        read_bounded_line(&mut tty_in, MAX_CONFIRM_LINE_BYTES)
+        let input = rpassword::read_password()
+            .map(Zeroizing::new)
+            .context("failed to read confirmation word from terminal")?;
+        let _ = writeln!(tty_out);
+        if input.len() > MAX_CONFIRM_LINE_BYTES {
+            bail!("terminal line exceeds {MAX_CONFIRM_LINE_BYTES} byte limit");
+        }
+        Ok(input)
     }
 
     fn secret_note(&mut self, message: &str) -> Result<()> {
@@ -292,9 +310,9 @@ impl SecretPrompter for TtySecretPrompter {
             "Enter your 24-word recovery phrase (all 24 words on one line, input hidden): "
         )?;
         tty_out.flush()?;
-        let input = Zeroizing::new(
-            rpassword::read_password().context("failed to read recovery phrase from terminal")?,
-        );
+        let input = rpassword::read_password()
+            .map(Zeroizing::new)
+            .context("failed to read recovery phrase from terminal")?;
         let _ = writeln!(tty_out);
         Ok(input)
     }
@@ -308,9 +326,9 @@ impl SecretPrompter for TtySecretPrompter {
         )?;
         write!(tty_out, "Enter 64-char hex seed (input hidden): ")?;
         tty_out.flush()?;
-        let input = Zeroizing::new(
-            rpassword::read_password().context("failed to read seed from terminal")?,
-        );
+        let input = rpassword::read_password()
+            .map(Zeroizing::new)
+            .context("failed to read seed from terminal")?;
         let _ = writeln!(tty_out);
         Ok(input)
     }
@@ -375,4 +393,39 @@ pub fn show_and_confirm_new_phrase(
         }
     }
     bail!("recovery phrase confirmation failed after {MAX_ATTEMPTS} attempts; nothing was written")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_bounded_secret_handles_over_256_bytes_utf8_error_and_limit() {
+        let big_ok = "word ".repeat(110);
+        assert!(big_ok.len() > 256);
+        let mut cursor = io::Cursor::new(big_ok.as_bytes());
+        let read = read_bounded_secret(&mut cursor, MAX_STDIN_SECRET_BYTES).unwrap();
+        assert_eq!(read.as_str(), big_ok);
+
+        let bad_utf8 = b"abandon \xff\xfe\xfd art";
+        let mut bad_cursor = io::Cursor::new(&bad_utf8[..]);
+        let err = read_bounded_secret(&mut bad_cursor, MAX_STDIN_SECRET_BYTES).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("UTF-8"), "{msg}");
+        assert!(!msg.contains("abandon"), "{msg}");
+
+        let too_big = [b'x'; 65];
+        let mut over_cursor = io::Cursor::new(&too_big[..]);
+        let over_err = read_bounded_secret(&mut over_cursor, 64).unwrap_err();
+        assert!(format!("{over_err:#}").contains("64 byte limit"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alt_screen_guard_enter_failure_leaves_sigint_fd_unset() {
+        let ro_null = std::fs::File::open("/dev/null").expect("open /dev/null read-only");
+        let res = AltScreenGuard::enter(ro_null);
+        assert!(res.is_err());
+        assert_eq!(ALT_SCREEN_TTY_FD.load(Ordering::SeqCst), -1);
+    }
 }

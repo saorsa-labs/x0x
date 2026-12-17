@@ -78,6 +78,13 @@ fn cli_recovery_piped_stdin_recover_inspect_verify_and_from_seed_stdin() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    let expected_words = four_word_networking::IdentityEncoder::new()
+        .encode_hex(expected_uid)
+        .expect("four-word encoding")
+        .to_string();
+    assert!(stdout.contains("Derived owner:"), "{stdout}");
+    assert!(stdout.contains(&expected_words), "{stdout}");
+    assert!(stdout.contains("0deee5c515e8…"), "{stdout}");
     assert!(!stdout.contains("abandon"), "phrase leaked to stdout");
     assert!(!stderr.contains("abandon"), "phrase leaked to stderr");
 

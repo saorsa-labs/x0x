@@ -957,8 +957,8 @@ fn blocker<D: DaemonControl>(
         }
         if let Some(loaded) = looked.daemon.as_ref().and_then(|d| d.owner.as_deref()) {
             return Some(format!(
-                "refusing --new-owner: the running daemon already holds owner {}. \
-                 Pass --recover to install the matching phrase key on disk.",
+                "refusing --new-owner: the running daemon already holds owner {}; \
+                 to put its key on this disk run `{local_cmd} user-id create --recover` (or omit --new-owner).",
                 short_id(loaded)
             ));
         }
@@ -3780,6 +3780,8 @@ mod tests {
             err2.contains("running daemon already holds owner"),
             "{err2}"
         );
+        assert!(err2.contains("user-id create --recover"), "{err2}");
+        assert!(!err2.contains("Pass --recover to install"), "{err2}");
         assert!(!rig2.host.user_key.exists());
     }
 

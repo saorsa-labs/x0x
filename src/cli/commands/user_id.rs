@@ -100,12 +100,25 @@ pub fn post_create_notice(
     )
 }
 
+/// Format a 64-hex `UserId` as its four-word identity + short hex id (`word-word-word-word (12chars…)`).
+pub fn format_owner_label(user_id_hex: &str) -> String {
+    match four_word_networking::IdentityEncoder::new()
+        .encode_hex(user_id_hex)
+        .ok()
+        .map(|w| w.to_string())
+    {
+        Some(words) => format!("{words} ({})", short_id(user_id_hex)),
+        None => short_id(user_id_hex),
+    }
+}
+
 /// Post-create notice tailored to the [`KeySource`].
 pub fn post_create_notice_for_source(
     path: &std::path::Path,
     instance: Option<&str>,
     daemon_running: bool,
     source: KeySource,
+    user_id: Option<&str>,
 ) -> String {
     match source {
         KeySource::Random | KeySource::Seed => post_create_notice(path, instance, daemon_running),
@@ -119,6 +132,18 @@ pub fn post_create_notice_for_source(
             } else {
                 "Created"
             };
+            let owner_line = if source == KeySource::RecoverPhrase {
+                user_id
+                    .map(|uid| {
+                        format!(
+                            "Derived owner: {} (compare with your other machines)\n",
+                            format_owner_label(uid)
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let next = if daemon_running {
                 format!(
                     "x0xd is running and reads the owner key only at start-up. \
@@ -129,6 +154,7 @@ pub fn post_create_notice_for_source(
             };
             format!(
                 "{verb} user identity keypair at {key}\n\
+                 {owner_line}\
                  Your 24-word recovery phrase re-derives this same owner offline on any machine; x0x does not store the phrase.\n\
                  {next}"
             )
@@ -1272,6 +1298,25 @@ mod tests {
             notice.contains("`x0x --name alice stop`, then `x0x --name alice start`"),
             "{notice}"
         );
+    }
+
+    #[test]
+    fn post_create_notice_for_recover_prints_derived_owner_label() {
+        let path = std::path::Path::new("/home/u/.x0x/user.key");
+        let uid = "0deee5c515e8d6b885d6ca771ea602c86b5e4d75873bfedf25f071c1e2092c59";
+        let words = four_word_networking::IdentityEncoder::new()
+            .encode_hex(uid)
+            .unwrap()
+            .to_string();
+        let notice =
+            post_create_notice_for_source(path, None, false, KeySource::RecoverPhrase, Some(uid));
+        assert!(
+            notice.contains("Recovered user identity keypair"),
+            "{notice}"
+        );
+        assert!(notice.contains("Derived owner:"), "{notice}");
+        assert!(notice.contains(&words), "{notice}");
+        assert!(notice.contains("0deee5c515e8…"), "{notice}");
     }
 
     #[tokio::test]

@@ -3416,6 +3416,17 @@ async fn run(
                 // x0xd loads the key only at start-up, so say
                 // when a running daemon needs a restart, and ask for a backup.
                 let running = commands::user_id::daemon_running(name);
+                let recovered_user_id = if source == x0x_identity::profile::KeySource::RecoverPhrase
+                {
+                    let owner_path = x0x_identity::profile::OwnerProfile::path_for_key(&resolved);
+                    x0x_identity::profile::OwnerProfile::load_from(&owner_path)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|o| o.user_id)
+                } else {
+                    None
+                };
                 match format {
                     OutputFormat::Json => {
                         let mut obj = serde_json::json!({
@@ -3431,7 +3442,11 @@ async fn run(
                         println!(
                             "{}",
                             commands::user_id::post_create_notice_for_source(
-                                &resolved, name, running, source
+                                &resolved,
+                                name,
+                                running,
+                                source,
+                                recovered_user_id.as_deref(),
                             )
                         );
                         if let Some(q) = quarantined.as_ref().filter(|q| q.total_moved() > 0) {

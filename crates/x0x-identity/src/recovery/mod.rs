@@ -33,29 +33,44 @@ pub const DERIVATION_CONTEXT_V1: &str = "x0x owner key v1 2026-12-17 ML-DSA-65 x
 pub const OFFICIAL_WORDLIST_SHA256: &str =
     "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda";
 
-const WORDLIST_LEN: usize = 2048;
+const fn count_non_empty_lines(raw: &str) -> usize {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut count = 0;
+    let mut line_has_non_ws = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            if line_has_non_ws {
+                count += 1;
+                line_has_non_ws = false;
+            }
+        } else if !b.is_ascii_whitespace() {
+            line_has_non_ws = true;
+        }
+        i += 1;
+    }
+    if line_has_non_ws {
+        count += 1;
+    }
+    count
+}
+
+const WORDLIST_LEN: usize = count_non_empty_lines(RAW_WORDLIST);
+const _: [(); 2048] = [(); WORDLIST_LEN];
 
 fn wordlist() -> &'static [&'static str; WORDLIST_LEN] {
     static WORDS: OnceLock<[&'static str; WORDLIST_LEN]> = OnceLock::new();
     WORDS.get_or_init(|| {
         let mut arr = [""; WORDLIST_LEN];
-        let mut count = 0usize;
-        for line in RAW_WORDLIST.lines() {
-            let w = line.trim();
-            if w.is_empty() {
-                continue;
-            }
-            assert!(
-                count < WORDLIST_LEN,
-                "BIP-39 wordlist has more than 2048 words"
-            );
-            arr[count] = w;
-            count += 1;
+        for (slot, word) in arr.iter_mut().zip(
+            RAW_WORDLIST
+                .lines()
+                .map(str::trim)
+                .filter(|w| !w.is_empty()),
+        ) {
+            *slot = word;
         }
-        assert_eq!(
-            count, WORDLIST_LEN,
-            "BIP-39 wordlist must contain 2048 words"
-        );
         arr
     })
 }
