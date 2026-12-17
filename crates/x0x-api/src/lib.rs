@@ -24,6 +24,9 @@ pub mod dm_digest_diagnostics;
 /// Shared harness binary allowlist and path validation helpers.
 pub mod harness;
 
+/// Per-harness locked-down working directories for headless wakes.
+pub mod harness_workdir;
+
 /// Shared `/health` detail redaction rules.
 pub mod health_verdict;
 

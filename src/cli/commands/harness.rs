@@ -442,7 +442,7 @@ pub(crate) async fn enrol_rider(
         Some(explicit) => Some(explicit.to_string()),
         None => {
             let workdir =
-                crate::harness_workdir::ensure_harness_workdir(data_dir, label, &resolved_bin)
+                x0x_api::harness_workdir::ensure_harness_workdir(data_dir, label, &resolved_bin)
                     .with_context(|| {
                         format!("failed to prepare locked-down workdir for {label:?}")
                     })?;
@@ -851,7 +851,7 @@ mod enrol_owner_tests {
         .await
         .unwrap();
         let expected_grok_workdir =
-            crate::harness_workdir::harness_workdir_path(data_dir.path(), "grok", "grok");
+            x0x_api::harness_workdir::harness_workdir_path(data_dir.path(), "grok", "grok");
         assert_eq!(
             grok_state.cwd.as_deref(),
             Some(expected_grok_workdir.to_string_lossy().as_ref())
@@ -888,7 +888,7 @@ mod enrol_owner_tests {
         .unwrap();
         assert_eq!(claude_state.cwd.as_deref(), Some(explicit_str.as_str()));
         assert!(
-            !crate::harness_workdir::harness_workdir_path(data_dir.path(), "claude", "claude")
+            !x0x_api::harness_workdir::harness_workdir_path(data_dir.path(), "claude", "claude")
                 .exists()
         );
 

@@ -768,7 +768,7 @@ fn make_plan(host: &Host, looked: &Looked, selection: &Selection, options: &Opti
                 enrol.push(agent.label());
                 workdirs.push((
                     agent.label(),
-                    crate::harness_workdir::harness_workdir_path(
+                    x0x_api::harness_workdir::harness_workdir_path(
                         &host.data_dir,
                         agent.label(),
                         &agent.bin,
@@ -1178,7 +1178,7 @@ fn planned_agents(
                 }
             };
             let workdir = existing_cwd.unwrap_or_else(|| {
-                crate::harness_workdir::harness_workdir_path(
+                x0x_api::harness_workdir::harness_workdir_path(
                     &host.data_dir,
                     agent.label(),
                     &agent.bin,
@@ -1312,9 +1312,13 @@ async fn connect_agent(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| {
-                    crate::harness_workdir::harness_workdir_path(&host.data_dir, label, &agent.bin)
-                        .display()
-                        .to_string()
+                    x0x_api::harness_workdir::harness_workdir_path(
+                        &host.data_dir,
+                        label,
+                        &agent.bin,
+                    )
+                    .display()
+                    .to_string()
                 });
             if auto_wake && options.no_auto_wake {
                 let mut entry = entry;
@@ -1361,7 +1365,7 @@ async fn connect_agent(
             .await
             .with_context(|| format!("could not enrol {label}"))?;
             let workdir = state.cwd.unwrap_or_else(|| {
-                crate::harness_workdir::harness_workdir_path(&host.data_dir, label, &agent.bin)
+                x0x_api::harness_workdir::harness_workdir_path(&host.data_dir, label, &agent.bin)
                     .display()
                     .to_string()
             });
@@ -2249,11 +2253,11 @@ mod tests {
         assert!(out.contains("Setup will:"));
         assert!(out.contains("Locked-down working directories:"));
         let expected_claude =
-            crate::harness_workdir::harness_workdir_path(&rig.host.data_dir, "claude", "claude")
+            x0x_api::harness_workdir::harness_workdir_path(&rig.host.data_dir, "claude", "claude")
                 .display()
                 .to_string();
         let expected_gemini =
-            crate::harness_workdir::harness_workdir_path(&rig.host.data_dir, "gemini", "gemini")
+            x0x_api::harness_workdir::harness_workdir_path(&rig.host.data_dir, "gemini", "gemini")
                 .display()
                 .to_string();
         assert!(out.contains(&expected_claude), "{out}");
@@ -2263,7 +2267,7 @@ mod tests {
         assert!(!rig
             .host
             .data_dir
-            .join(crate::harness_workdir::HARNESS_WORKDIRS_DIR)
+            .join(x0x_api::harness_workdir::HARNESS_WORKDIRS_DIR)
             .exists());
         assert!(out.contains("Dry run: nothing was changed."));
         assert_eq!(report.agents[0].enrolled, Enrolled::Planned);
@@ -2282,7 +2286,7 @@ mod tests {
         let world = rig.world.lock().unwrap();
         assert_eq!(world.harnesses.len(), 4);
         for (agent_report, entry) in report.agents.iter().zip(world.harnesses.iter()) {
-            let expected = crate::harness_workdir::harness_workdir_path(
+            let expected = x0x_api::harness_workdir::harness_workdir_path(
                 &rig.host.data_dir,
                 agent_report.label,
                 agent_report.label,

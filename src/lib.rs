@@ -246,7 +246,7 @@ pub mod logging;
 pub use x0x_api::api;
 
 /// Per-harness locked-down working directories for headless wakes.
-pub(crate) mod harness_workdir;
+pub(crate) use x0x_api::harness_workdir;
 
 /// CLI infrastructure and command implementations.
 pub mod cli;
