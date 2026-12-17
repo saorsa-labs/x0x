@@ -1338,6 +1338,11 @@ pub(crate) async fn run_with_runner<D: DaemonControl>(
     }
     let int_env = host.integration_env();
     if let Some(ref remove_tools) = options.remove_integrations {
+        if options.new_owner || options.recover || options.no_recovery_phrase {
+            bail!(
+                "--remove-integrations cannot be used with --new-owner, --recover, or --no-recovery-phrase"
+            );
+        }
         return integrations::run_remove(&int_env, remove_tools, options.dry_run, runner, out);
     }
     let effective_interactive =

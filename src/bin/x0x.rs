@@ -299,7 +299,16 @@ enum Commands {
             num_args = 0..=1,
             default_missing_value = "",
             value_delimiter = ',',
-            conflicts_with_all = ["integrate", "agents", "no_hooks", "no_auto_wake", "no_test"]
+            conflicts_with_all = [
+                "integrate",
+                "agents",
+                "no_hooks",
+                "no_auto_wake",
+                "no_test",
+                "new_owner",
+                "recover",
+                "no_recovery_phrase",
+            ]
         )]
         remove_integrations: Option<Vec<String>>,
     },
@@ -6135,6 +6144,15 @@ mod tests {
                     vec!["x0x", "setup", "--remove-integrations", "--no-hooks"],
                     vec!["x0x", "setup", "--remove-integrations", "--no-auto-wake"],
                     vec!["x0x", "setup", "--remove-integrations", "--no-test"],
+                    vec!["x0x", "setup", "--remove-integrations", "--new-owner"],
+                    vec!["x0x", "setup", "--remove-integrations", "--recover"],
+                    vec![
+                        "x0x",
+                        "setup",
+                        "--remove-integrations",
+                        "--new-owner",
+                        "--no-recovery-phrase",
+                    ],
                 ] {
                     anyhow::ensure!(
                         Cli::try_parse_from(&conflict).is_err(),

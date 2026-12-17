@@ -55,30 +55,7 @@ metering), `/diagnostics/dm` (DM counters and per-peer state),
 (quarantined sidecar copies, sizes), and `/diagnostics/exec` (counters and ACL
 summary).
 
-All three routes below are `GET` requiring the local bearer token; they return
-snapshots, not SLAs or proof of peer reachability. An uninitialized runtime
-returns 503 `{"ok":false,"error":"..."}`.
-
-- `/diagnostics/ack` returns `{"ok":true,"ack":{...}}` (503 `network not
-  initialized` or `ACK diagnostics unavailable`). The `ack` object is the
-  ant-quic ACK-v2 per-stage latency/outcome snapshot; bucket and counter
-  names are versioned by the installed ant-quic dependency.
-- `/diagnostics/gossip` returns `{"ok":true,"stats":{...},...}`; `stats`
-  contains publish/receive/decode/delivery/drop and in-flight deltas; envelope
-  also includes `participation`, `subscribed_topics`, `outbound_by_topic_named`,
-  `egress_budget`, `outer_signature_policy`, `legacy_grants_enabled`
-  (currently `false`), `outer_v1_receipts`, `gossip_publish_zero_fanout`,
-  `pubsub_stages`, `dispatcher`, `recv_pump`, `discovery_cache_entries`
-  (`agents`, `machines`, `users`). Soak baselines add `uptime_secs`,
-  `inner_envelope_verify` (`count`, `failed`, `total_ns`: cumulative
-  ML-DSA-65 verifies) and per-`dispatcher`-lane `over_100ms_count`. Returns
-  503 `gossip runtime not initialized` without a snapshot.
-- `/diagnostics/transport` returns `{"ok":true,"transport":{...}}` (503
-  `network node not initialized`). Transport fields: active vs. x0x-visible
-  connections, `peer_entries` (`peer_id`, `remote_addr`), successful/failed
-  establishments, NAT/direct/relayed counters, bootstrap totals, churn,
-  connection-pool/read-pump counters (open connections, buffered bytes,
-  orphan closures).
+All `/diagnostics/*` routes are bearer-authenticated `GET` snapshots (not SLAs; `503` when the subsystem is uninitialized): `/diagnostics/ack` returns ant-quic ACK-v2 stage latencies, `/diagnostics/gossip` returns pubsub/dispatcher/verify/discovery stats, and `/diagnostics/transport` returns connection-pool, NAT, and `peer_entries` counters.
 
 [Full API reference](https://github.com/saorsa-labs/x0x/blob/main/docs/api-reference.md#diagnostics) for the route table and versioned field context; do not interpret a non-zero counter alone as a failure.
 
@@ -94,7 +71,7 @@ returns 503 `{"ok":false,"error":"..."}`.
 | `403 rider tokens are denied on this route` | deny-by-default rider scope (ADR-0039) | use a granted surface (`groups/:id/send`, `secure/encrypt`, `GET /history`) or act as the owner |
 | `403 ... Home must be delegated explicitly` | rider token's `groups` list lacks the Home gid (no implicit grant) | re-mint the token with the Home group id in `groups` (and in the signed capability) |
 | `409` on `/owner/*` or `/sync/*` | install has no owner key | human runs `x0x user-id create --phrase` (new owner) or `x0x user-id create --recover` (existing owner) in their own terminal (agent-driven setup stays phrase-less with a random key), restart daemon |
-| `404 no placement record cached` on `GET /owner/agents/:id/placement` (even ownerless) | the route is durable-owner gated (`403` for a session token), but after auth it performs no owner-key/mint-presence check — it only reads the cached placement record, which exists after the lazy mint / a seen bundle, on owned and ownerless installs alike | create or recover the owner key where THIS daemon loads it (agent-driven setup uses a phrase-less random key; a person wanting a recoverable owner runs `--phrase` / `--recover` in their own terminal), restart, then trigger the lazy mint. Default: `x0x user-id create --phrase` (or `--recover`) (`~/.x0x/user.key`); named: `x0x --name <name> user-id create --phrase` (or `--recover`) (`~/.x0x-<name>/user.key`), keep `--name <name>` on every command; `user_key_path`/`identity_dir` requires the explicit path (`x0x user-id create --phrase <user_key_path>` or `<identity_dir>/user.key`; never falls back to `~/.x0x`). Then `x0x owner placement` (lazy mint on first route read; key creation alone records nothing), then retry |
+| `404 no placement record cached` on `GET /owner/agents/:id/placement` | durable-owner gated (`403` for session token), reads cached placement only (no owner-key check) | create/recover the owner key (per row above) where THIS daemon loads it (`~/.x0x/user.key`, `--name <name>` → `~/.x0x-<name>/user.key`, or explicit `<user_key_path>`/`<identity_dir>/user.key`, no `~/.x0x` fallback), restart, run `x0x owner placement` to lazy-mint, then retry |
 | `501` on `/agent/move*` | ceremony gated off in v1 | leave it off; placements don't move (founding Home agent is nominally Roaming, inert) |
 | Join then immediate post → `403 members-only` | membership commits asynchronously | poll `GET /groups/<gid>/members` until your id is `active` |
 | `sub-agent lacks the required roster role` | rider scope granted but sub-agent not a member | add the sub-agent to the group (TreeKEM adds need its key package) |

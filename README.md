@@ -137,7 +137,7 @@ x0x setup --dry-run    # prints the plan and changes nothing
 
 Setup does these steps. It skips a step that is already done, so you can run it again at any time:
 
-1. It creates your owner key (`~/.x0x/user.key`) if you have none, with no seed or recovery phrase, and tells you to back the file up. It never replaces a key.
+1. If you have no owner key (`~/.x0x/user.key`), interactive setup asks whether you are a new owner (creating one with a 24-word recovery phrase) or an existing owner (`--recover`); non-interactive `x0x setup --yes` creates a phrase-less random key and warns on stderr. Setup never replaces an existing key.
 2. It starts the daemon. If the daemon runs without your owner key, setup restarts it once so that it loads the key.
 3. It looks on your `PATH` for the agent CLIs that it supports: `claude` (Claude Code), `agy` (Antigravity), `gemini` (Gemini CLI) and `grok` (Grok CLI).
 4. It enrols each CLI as your agent and adds an x0x hook to that agent's config file. The hook shows the agent its messages at the start of a session and before a prompt.
