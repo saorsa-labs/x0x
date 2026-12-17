@@ -3467,9 +3467,10 @@ pub struct NetworkNode {
     reconnect_suppressions: Arc<Mutex<HashMap<[u8; 32], ReconnectSuppression>>>,
     last_disconnect_reasons: Arc<Mutex<HashMap<[u8; 32], DisconnectReason>>>,
     /// Short-lived markers for connections closed intentionally by the
-    /// background feeler probe so the `PeerLifecycleEvent::Closed` watcher
-    /// skips proactive `schedule_reconnect` without writing a suppression
-    /// tombstone that would block demand dials, inbound connections, or gossip.
+    /// background feeler probe so disconnect watchers (`Closed` and raw
+    /// `P2pEvent::PeerDisconnected`) skip proactive `schedule_reconnect`
+    /// without writing a suppression tombstone that would block demand dials,
+    /// inbound connections, or gossip. Cleared on reconnect or expiry.
     feeler_probe_closes: Arc<Mutex<HashMap<[u8; 32], Instant>>>,
     /// #1112: live seed-pin rejections, scoped to the address that
     /// mismatched (never the whole identity) and expiring after
@@ -5047,6 +5048,15 @@ impl NetworkNode {
         Some(node.subscribe_all_peer_events())
     }
 
+    /// Subscribe to raw ant-quic endpoint events, returning `None` if no QUIC
+    /// endpoint is active.
+    pub(crate) async fn subscribe_p2p_events(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<ant_quic::P2pEvent>> {
+        let node = self.node.read().await.as_ref().cloned()?;
+        node.quic().map(ant_quic::Node::subscribe_raw)
+    }
+
     /// Get current network statistics.
     ///
     /// # Returns
@@ -5298,6 +5308,7 @@ impl NetworkNode {
         match &event {
             NetworkEvent::PeerConnected { peer_id, .. } => {
                 self.clear_last_disconnect_reason(*peer_id);
+                self.clear_feeler_probe_close(*peer_id);
             }
             NetworkEvent::PeerDisconnected { peer_id, reason } => {
                 self.record_disconnect_reason(*peer_id, *reason);
@@ -6846,11 +6857,14 @@ impl NetworkNode {
     /// Unlike [`Self::disconnect_with_reason`] with `PoolEviction` or `Admin`,
     /// this writes **no** reconnect-suppression tombstone — so immediate demand
     /// dials, inbound connections, gossip frames, and auto-connect continue to
-    /// work uninterrupted — while still marking the close so the lifecycle
-    /// `Closed` watcher does not immediately schedule a proactive redial.
+    /// work uninterrupted — while still marking the close so the disconnect
+    /// watchers do not immediately schedule a proactive redial.
     pub(crate) async fn disconnect_feeler_probe(&self, peer_id: &AntPeerId) -> NetworkResult<()> {
-        const FEELER_CLOSE_WINDOW: Duration = Duration::from_secs(15);
-        if let Ok(mut map) = self.feeler_probe_closes.lock() {
+        {
+            let mut map = self
+                .feeler_probe_closes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let now = Instant::now();
             map.retain(|_, when| now.duration_since(*when) < FEELER_CLOSE_WINDOW);
             map.insert(peer_id.0, now);
@@ -6865,19 +6879,27 @@ impl NetworkNode {
         res
     }
 
-    /// Consume a pending feeler-probe close marker for `peer_id`.
+    /// Returns `true` while a recent [`Self::disconnect_feeler_probe`] marker
+    /// for `peer_id` is still active.
     ///
-    /// Returns `true` once if the peer was closed by [`Self::disconnect_feeler_probe`]
-    /// within the last 15 seconds, suppressing only the resulting proactive
-    /// `schedule_reconnect` trigger.
-    pub(crate) fn take_feeler_probe_close(&self, peer_id: [u8; 32]) -> bool {
-        const FEELER_CLOSE_WINDOW: Duration = Duration::from_secs(15);
-        let Ok(mut map) = self.feeler_probe_closes.lock() else {
-            return false;
-        };
+    /// Non-consuming so both the lifecycle `Closed` watcher and the raw
+    /// `P2pEvent::PeerDisconnected` watcher suppress proactive redial for the
+    /// same feeler close; cleared on reconnect or window expiry.
+    pub(crate) fn is_feeler_probe_close(&self, peer_id: [u8; 32]) -> bool {
+        let mut map = self
+            .feeler_probe_closes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         map.retain(|_, when| now.duration_since(*when) < FEELER_CLOSE_WINDOW);
-        map.remove(&peer_id).is_some()
+        map.contains_key(&peer_id)
+    }
+
+    pub(crate) fn clear_feeler_probe_close(&self, peer_id: [u8; 32]) {
+        self.feeler_probe_closes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&peer_id);
     }
 
     /// Record a reconnect-suppression tombstone for `peer_id`.
@@ -9224,6 +9246,7 @@ impl NetworkNode {
         let bootstrap_cache = self.bootstrap_cache.clone();
         let reconnect_suppressions = Arc::clone(&self.reconnect_suppressions);
         let last_disconnect_reasons = Arc::clone(&self.last_disconnect_reasons);
+        let feeler_probe_closes = Arc::clone(&self.feeler_probe_closes);
         let connection_pool = Arc::clone(&self.connection_pool);
         let inbound_allowlist = self.config.inbound_allowlist.clone();
         let session_addr_ledger = Arc::clone(&self.session_addr_ledger);
@@ -9438,6 +9461,10 @@ impl NetworkNode {
                             continue;
                         };
                         last_disconnect_reasons
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&peer_conn.peer_id.0);
+                        feeler_probe_closes
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remove(&peer_conn.peer_id.0);
@@ -10938,6 +10965,7 @@ impl DisconnectReason {
 /// no new disconnect event to re-arm the proactive path, so the peer only
 /// returns via explicit demand (send-path reconnect, auto-connect).
 const RECONNECT_SUPPRESSION_BOUNDED_TTL: Duration = Duration::from_secs(120);
+const FEELER_CLOSE_WINDOW: Duration = Duration::from_secs(15);
 
 /// Reconnect-suppression tombstone for a peer.
 #[derive(Debug, Clone, Copy)]
@@ -19084,12 +19112,12 @@ mod merge_peer_tests {
             "feeler probe close must NOT write a reconnect-suppression tombstone"
         );
         assert!(
-            node_a.take_feeler_probe_close(b_id.0),
-            "one-shot feeler close marker must be set for the lifecycle Closed watcher"
+            node_a.is_feeler_probe_close(b_id.0),
+            "feeler close marker must be set for disconnect watchers"
         );
         assert!(
-            !node_a.take_feeler_probe_close(b_id.0),
-            "feeler close marker must be consumed on first take"
+            node_a.is_feeler_probe_close(b_id.0),
+            "feeler close marker must remain readable by multiple watchers"
         );
 
         // Immediate outbound demand dial A -> B must succeed without any 120s blackout.
@@ -19098,12 +19126,20 @@ mod merge_peer_tests {
             .await
             .expect("immediate outbound demand dial after feeler probe must succeed");
         assert_eq!(redialed, b_id);
+        assert!(
+            !node_a.is_feeler_probe_close(b_id.0),
+            "outbound reconnect must clear the feeler close marker"
+        );
 
         // Close via feeler probe again and verify an immediate INBOUND dial B -> A succeeds.
         node_a
             .disconnect_feeler_probe(&b_id)
             .await
             .expect("second disconnect_feeler_probe must succeed");
+        assert!(
+            node_a.is_feeler_probe_close(b_id.0),
+            "second feeler close marker must be set"
+        );
         let _ = node_b.disconnect(&a_id).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -19112,6 +19148,13 @@ mod merge_peer_tests {
             .await
             .expect("immediate inbound connection after feeler probe must succeed");
         assert_eq!(inbound, a_id);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while node_a.is_feeler_probe_close(b_id.0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("inbound reconnect must clear the feeler close marker");
         assert!(
             !node_a.is_reconnect_suppressed(b_id.0),
             "inbound peer must remain unsuppressed"
