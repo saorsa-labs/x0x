@@ -215,7 +215,7 @@ Connect local AI harnesses via one `x0xd` daemon (`x0x setup` auto-enrols `claud
 x0x setup                                              # --new-owner / --recover (TTY); --yes creates phrase-less random key + stderr warning
 x0x harness enrol <label> [--adapter <name>]           # keypair, rider token, room, supervisor
 x0x harness setup all                                  # install hooks (--remove cleans up)
-x0x harness who                                        # local + cross-machine directory (GET /rider/directory)
+x0x harness who                                        # local enrolled harnesses & peers.json (use GET /rider/directory for cross-machine)
 x0x harness send --as claude antigravity "Review PR"   # room post (unacked gossip, lost if away >~1 min)
 x0x harness dm --as claude <daemon_id> <sub_id> "Hi"   # acked waking DM (sync 502 if offline); --auto marks replies
 x0x harness inbox --as antigravity [--peek]            # durable cursor

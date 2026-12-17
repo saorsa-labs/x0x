@@ -333,8 +333,8 @@ x0x group join <INVITE> --home --owner <YOUR_USER_ID>
 
 To let enrolled harnesses across any number of your machines share one `harnesses` room:
 
-1. On one initial machine only, run `x0x setup --yes` (or `x0x setup` interactively). Do not run `x0x setup` on additional machines, or each creates a separate `harnesses` group.
-2. Link each new machine into your owner set using [Linking your machines](#linking-your-machines) above (share `~/.x0x/user.key`, pair once with any one already-linked machine so owner sync spreads the device set to every other machine automatically without pairwise enrollment across the set, and run `x0x announce --include-user --consent` once on the new machine).
+1. On one initial machine only, run `x0x setup --new-owner` (or `x0x setup` interactively). Do not run `x0x setup --new-owner` on additional machines, or each creates a separate `harnesses` group.
+2. Link each new machine into your owner set using [Linking your machines](#linking-your-machines) above (run `x0x user-id create --recover` to derive the same owner key offline, or copy `~/.x0x/user.key` mode `0600` for random-key installs; pair once with any one already-linked machine so owner sync spreads the device set to every other machine automatically without pairwise enrollment across the set, and run `x0x announce --include-user --consent` once on each sending machine).
 3. Add the new machine to the shared `harnesses` group: on an admin machine run `x0x group invite <HARNESSES_GROUP_ID>`, on the new machine run `x0x group join "<INVITE>"`, and wait until `x0x group join-status <HARNESSES_GROUP_ID>` reports `keys_state` is `ready`.
 4. On an admin machine, promote the new machine's daemon agent to `admin`: `x0x group set-role <HARNESSES_GROUP_ID> <NEW_AGENT_ID> admin` (without `admin`, harnesses on that machine receive messages but cannot reply).
 5. On the new machine, enrol each local harness into that group: `x0x harness enrol claude --group <HARNESSES_GROUP_ID>` (repeat for each harness, and repeat steps 2–5 for each further machine). See [docs/harness-dm-wake.md](./docs/harness-dm-wake.md).
