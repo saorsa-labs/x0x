@@ -8,7 +8,7 @@ description = "HTTP, SSE, and rider client library for the x0xd daemon"
 repository = "https://github.com/saorsa-labs/x0x"
 homepage = "https://saorsalabs.com"
 documentation = "https://docs.rs/x0x-client"
-authors = ["Saorsa Labs Ltd", "David Irvine <david@saorsalabs.com>"]
+authors = ["Saorsa Labs Ltd"]
 
 [dependencies]
 anyhow = "1.0"
