@@ -7544,7 +7544,7 @@ where
                         clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
                     return false;
                 };
-                match x0x_api::harness_workdir::ensure_harness_workdir(
+                match crate::harness_workdir::ensure_harness_workdir(
                     &data_dir,
                     &entry.label,
                     &entry.bin,
@@ -14833,7 +14833,7 @@ mod tests {
             assert!(sent, "wake failed for {label}");
 
             let expected_workdir =
-                x0x_api::harness_workdir::harness_workdir_path(dir.path(), label, bin);
+                crate::harness_workdir::harness_workdir_path(dir.path(), label, bin);
             let actual_pwd = std::fs::read_to_string(&pwd_file).unwrap();
             assert_eq!(
                 std::fs::canonicalize(&actual_pwd).unwrap(),
