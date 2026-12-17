@@ -1632,11 +1632,15 @@ async fn restore_claimed_request(
     }
 }
 
+const BLOCKED_SENDER_ACCEPT_ERROR: &str =
+    "sender is blocked; unblock them via contacts (`x0x contacts update` / PATCH /contacts/:agent_id) first, or drop the request";
+
 struct AcceptClaimedOutcome {
     accepted_ids: Vec<String>,
     failed_entries: Vec<serde_json::Value>,
     had_storage_failure: bool,
     had_revoked_failure: bool,
+    had_blocked_failure: bool,
     promoted_sender: bool,
 }
 
@@ -1649,6 +1653,7 @@ async fn accept_claimed_requests(
     let mut failed_entries: Vec<serde_json::Value> = Vec::new();
     let mut had_storage_failure = false;
     let mut had_revoked_failure = false;
+    let mut had_blocked_failure = false;
     let mut promoted_sender = false;
     for entry in entries {
         let Ok(entry_sender) = parse_agent_id_hex(&entry.sender_agent_id) else {
@@ -1685,6 +1690,27 @@ async fn accept_claimed_requests(
             failed_entries.push(serde_json::json!({
                 "id": entry.id,
                 "error": "cannot accept request from a revoked sender or machine",
+                "restored": restored,
+            }));
+            continue;
+        }
+        let entry_blocked = {
+            let contacts = state.contacts.read().await;
+            contacts.trust_level(&entry_sender) == TrustLevel::Blocked
+                || promote_sender
+                    .is_some_and(|sender| contacts.trust_level(&sender) == TrustLevel::Blocked)
+        };
+        if entry_blocked {
+            let restored = restore_claimed_request(
+                Arc::clone(&state.dm_requests),
+                entry.clone(),
+                "blocked_sender",
+            )
+            .await;
+            had_blocked_failure = true;
+            failed_entries.push(serde_json::json!({
+                "id": entry.id,
+                "error": BLOCKED_SENDER_ACCEPT_ERROR,
                 "restored": restored,
             }));
             continue;
@@ -1736,11 +1762,31 @@ async fn accept_claimed_requests(
         }
         if let Some(sender_agent_id) = promote_sender {
             if !promoted_sender {
-                state
-                    .contacts
-                    .write()
-                    .await
-                    .set_trust(&sender_agent_id, TrustLevel::Trusted);
+                // Re-read under the same write lock as set_trust so a concurrent block cannot be overwritten.
+                let blocked = {
+                    let mut contacts = state.contacts.write().await;
+                    if contacts.trust_level(&sender_agent_id) == TrustLevel::Blocked {
+                        true
+                    } else {
+                        contacts.set_trust(&sender_agent_id, TrustLevel::Trusted);
+                        false
+                    }
+                };
+                if blocked {
+                    let restored = restore_claimed_request(
+                        Arc::clone(&state.dm_requests),
+                        entry.clone(),
+                        "blocked_sender",
+                    )
+                    .await;
+                    had_blocked_failure = true;
+                    failed_entries.push(serde_json::json!({
+                        "id": entry.id,
+                        "error": BLOCKED_SENDER_ACCEPT_ERROR,
+                        "restored": restored,
+                    }));
+                    continue;
+                }
                 super::contacts::sync_contact_relationship(state, sender_agent_id).await;
                 promoted_sender = true;
             }
@@ -1768,6 +1814,7 @@ async fn accept_claimed_requests(
         failed_entries,
         had_storage_failure,
         had_revoked_failure,
+        had_blocked_failure,
         promoted_sender,
     }
 }
@@ -2116,14 +2163,8 @@ pub(in crate::server) async fn direct_requests_accept(
             .into_response();
         }
     }
-    if !trust_sender
-        && state.contacts.read().await.trust_level(&sender_agent_id) == TrustLevel::Blocked
-    {
-        return api_error(
-            StatusCode::CONFLICT,
-            "sender is blocked; pass trust_sender=true to override or drop the request",
-        )
-        .into_response();
+    if state.contacts.read().await.trust_level(&sender_agent_id) == TrustLevel::Blocked {
+        return api_error(StatusCode::CONFLICT, BLOCKED_SENDER_ACCEPT_ERROR).into_response();
     }
 
     // Atomically claim and remove the pending row(s) before replaying so
@@ -2180,6 +2221,8 @@ pub(in crate::server) async fn direct_requests_accept(
                 StatusCode::FORBIDDEN,
                 "one or more requests came from a revoked sender or machine",
             )
+        } else if outcome.had_blocked_failure {
+            (StatusCode::CONFLICT, BLOCKED_SENDER_ACCEPT_ERROR)
         } else {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3681,7 +3724,9 @@ mod tests {
             TrustLevel::Blocked
         );
 
-        // 4b. Accepting with trust_sender=false on a now-Blocked sender returns 409 without delivery.
+        // 4b. Accepting with default, trust_sender=true, or trust_sender=false on a
+        //     now-Blocked sender returns 409, keeps id3 queued, delivers nothing, and
+        //     never unblocks the contact.
         let req3 = state
             .dm_requests
             .enqueue(
@@ -3703,15 +3748,55 @@ mod tests {
         let x0x::dm_requests::EnqueueOutcome::Inserted(id3) = req3 else {
             panic!("expected Inserted");
         };
-        let blocked_accept = direct_requests_accept(
-            State(Arc::clone(&state)),
-            axum::extract::Extension(durable_owner),
-            axum::extract::Path(id3),
+        for body_bytes in [
+            axum::body::Bytes::new(),
+            axum::body::Bytes::from_static(br#"{"trust_sender":true}"#),
             axum::body::Bytes::from_static(br#"{"trust_sender":false}"#),
-        )
-        .await;
-        assert_eq!(blocked_accept.status(), StatusCode::CONFLICT);
-        assert!(live_rx.try_recv().is_none());
+        ] {
+            let blocked_accept = direct_requests_accept(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(durable_owner.clone()),
+                axum::extract::Path(id3.clone()),
+                body_bytes,
+            )
+            .await;
+            assert_eq!(blocked_accept.status(), StatusCode::CONFLICT);
+            let err_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(blocked_accept.into_body(), usize::MAX)
+                    .await
+                    .expect("read body"),
+            )
+            .expect("json");
+            let err_text = err_json["error"].as_str().expect("error string");
+            assert!(err_text.contains("blocked"), "{err_text}");
+            assert!(err_text.contains("PATCH /contacts/:agent_id"), "{err_text}");
+            assert!(!err_text.contains("override"), "{err_text}");
+            assert!(live_rx.try_recv().is_none());
+            assert!(
+                state
+                    .dm_requests
+                    .get(&id3, now_unix_ms())
+                    .expect("get")
+                    .is_some(),
+                "refused accept must leave id3 queued"
+            );
+            assert_eq!(
+                state
+                    .contacts
+                    .read()
+                    .await
+                    .trust_level(&sender_kp.agent_id()),
+                TrustLevel::Blocked
+            );
+        }
+        let history_after_blocked_accept = state
+            .agent
+            .history()
+            .expect("history")
+            .store()
+            .query(&x0x::history::HistoryQuery::default())
+            .expect("query history");
+        assert_eq!(history_after_blocked_accept.len(), 1);
 
         // 5. Sender-side HTTP 403 `recipient_rejected` carries the exact reason string
         // and actionable `hint` only for the two DM-gate reasons.
@@ -4242,6 +4327,285 @@ mod tests {
             .query(&x0x::history::HistoryQuery::default())
             .expect("query history");
         assert_eq!(history_rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn blocked_sender_accept_stays_blocked_for_all_trust_sender_values() {
+        let (state, _dir) = super::super::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("test state");
+
+        let sender = x0x::identity::AgentKeypair::generate().expect("sender");
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), TrustLevel::Blocked);
+
+        let now_ms = now_unix_ms();
+        let x0x::dm_requests::EnqueueOutcome::Inserted(id) = state
+            .dm_requests
+            .enqueue(
+                x0x::dm_requests::NewDmRequest {
+                    request_id: [0xC1; 16],
+                    sender_agent_id: hex::encode(sender.agent_id().as_bytes()),
+                    sender_machine_id: hex::encode([0x55u8; 32]),
+                    sender_user_id: hex::encode([0x66u8; 32]),
+                    origin_authenticated: true,
+                    sender_pubkey: sender.public_key().0.to_vec(),
+                    payload: b"blocked-sender-msg".to_vec(),
+                    content_type: "text/plain".to_string(),
+                    received_at_ms: now_ms,
+                    protocol_version: 2,
+                },
+                now_ms,
+            )
+            .expect("enqueue")
+        else {
+            panic!("expected Inserted");
+        };
+
+        let mut live_rx = state.agent.subscribe_direct();
+        let durable_owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+
+        for body_bytes in [
+            axum::body::Bytes::new(),
+            axum::body::Bytes::from_static(br#"{}"#),
+            axum::body::Bytes::from_static(br#"{"trust_sender":true}"#),
+            axum::body::Bytes::from_static(br#"{"trust_sender":false}"#),
+            axum::body::Bytes::from_static(
+                br#"{"trust_sender":true,"accept_all_from_sender":true}"#,
+            ),
+        ] {
+            let resp = direct_requests_accept(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(durable_owner.clone()),
+                axum::extract::Path(id.clone()),
+                body_bytes,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("read body"),
+            )
+            .expect("json");
+            let err_text = body["error"].as_str().expect("error string");
+            assert!(err_text.contains("blocked"), "{err_text}");
+            assert!(err_text.contains("PATCH /contacts/:agent_id"), "{err_text}");
+            assert!(!err_text.contains("override"), "{err_text}");
+            assert!(
+                state
+                    .dm_requests
+                    .get(&id, now_unix_ms())
+                    .expect("get")
+                    .is_some(),
+                "blocked accept must keep row queued"
+            );
+            assert!(live_rx.try_recv().is_none());
+            assert_eq!(
+                state.contacts.read().await.trust_level(&sender.agent_id()),
+                TrustLevel::Blocked
+            );
+            let history_rows = state
+                .agent
+                .history()
+                .expect("history enabled")
+                .store()
+                .query(&x0x::history::HistoryQuery::default())
+                .expect("query history");
+            assert!(history_rows.is_empty());
+        }
+
+        // Unblocking explicitly via contacts allows a subsequent default accept to succeed.
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), TrustLevel::Unknown);
+        let ok_resp = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner),
+            axum::extract::Path(id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_resp.into_body(), usize::MAX)
+                .await
+                .expect("read body"),
+        )
+        .expect("json");
+        assert_eq!(ok_body["trusted_sender"], true);
+        assert_eq!(
+            state.contacts.read().await.trust_level(&sender.agent_id()),
+            TrustLevel::Trusted
+        );
+        assert!(state
+            .dm_requests
+            .get(&id, now_unix_ms())
+            .expect("get")
+            .is_none());
+        assert_eq!(
+            live_rx.try_recv().expect("live delivery").payload,
+            b"blocked-sender-msg"
+        );
+        assert!(live_rx.try_recv().is_none());
+        let history_rows = state
+            .agent
+            .history()
+            .expect("history enabled")
+            .store()
+            .query(&x0x::history::HistoryQuery::default())
+            .expect("query history");
+        assert_eq!(history_rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn non_blocked_sender_promoted_to_trusted_by_default_accept() {
+        let (state, _dir) = super::super::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("test state");
+
+        let sender = x0x::identity::AgentKeypair::generate().expect("sender");
+        let now_ms = now_unix_ms();
+        let x0x::dm_requests::EnqueueOutcome::Inserted(id) = state
+            .dm_requests
+            .enqueue(
+                x0x::dm_requests::NewDmRequest {
+                    request_id: [0xC2; 16],
+                    sender_agent_id: hex::encode(sender.agent_id().as_bytes()),
+                    sender_machine_id: hex::encode([0x55u8; 32]),
+                    sender_user_id: hex::encode([0x66u8; 32]),
+                    origin_authenticated: true,
+                    sender_pubkey: sender.public_key().0.to_vec(),
+                    payload: b"default-trust-msg".to_vec(),
+                    content_type: "text/plain".to_string(),
+                    received_at_ms: now_ms,
+                    protocol_version: 2,
+                },
+                now_ms,
+            )
+            .expect("enqueue")
+        else {
+            panic!("expected Inserted");
+        };
+
+        let mut live_rx = state.agent.subscribe_direct();
+        let durable_owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+        let resp = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner),
+            axum::extract::Path(id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("read body"),
+        )
+        .expect("json");
+        assert_eq!(body["trusted_sender"], true);
+        assert_eq!(
+            state.contacts.read().await.trust_level(&sender.agent_id()),
+            TrustLevel::Trusted
+        );
+        assert!(state
+            .dm_requests
+            .get(&id, now_unix_ms())
+            .expect("get")
+            .is_none());
+        assert_eq!(
+            live_rx.try_recv().expect("live delivery").payload,
+            b"default-trust-msg"
+        );
+        assert!(live_rx.try_recv().is_none());
+        let history_rows = state
+            .agent
+            .history()
+            .expect("history enabled")
+            .store()
+            .query(&x0x::history::HistoryQuery::default())
+            .expect("query history");
+        assert_eq!(history_rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn accept_claimed_requests_refuses_and_restores_when_sender_blocked_after_claim() {
+        let (state, _dir) = super::super::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("test state");
+
+        let sender = x0x::identity::AgentKeypair::generate().expect("sender");
+        let now_ms = now_unix_ms();
+        let x0x::dm_requests::EnqueueOutcome::Inserted(id) = state
+            .dm_requests
+            .enqueue(
+                x0x::dm_requests::NewDmRequest {
+                    request_id: [0xC3; 16],
+                    sender_agent_id: hex::encode(sender.agent_id().as_bytes()),
+                    sender_machine_id: hex::encode([0x55u8; 32]),
+                    sender_user_id: hex::encode([0x66u8; 32]),
+                    origin_authenticated: true,
+                    sender_pubkey: sender.public_key().0.to_vec(),
+                    payload: b"race-blocked-msg".to_vec(),
+                    content_type: "text/plain".to_string(),
+                    received_at_ms: now_ms,
+                    protocol_version: 2,
+                },
+                now_ms,
+            )
+            .expect("enqueue")
+        else {
+            panic!("expected Inserted");
+        };
+
+        let claimed = state
+            .dm_requests
+            .take_by_id(&id, now_ms)
+            .expect("take_by_id")
+            .expect("claimed entry");
+
+        // Simulate a concurrent block landing between claim and accept_claimed_requests.
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), TrustLevel::Blocked);
+
+        let mut live_rx = state.agent.subscribe_direct();
+        let outcome = accept_claimed_requests(&state, vec![claimed], Some(sender.agent_id())).await;
+
+        assert!(outcome.accepted_ids.is_empty());
+        assert!(outcome.had_blocked_failure);
+        assert!(!outcome.promoted_sender);
+        assert_eq!(outcome.failed_entries.len(), 1);
+        assert_eq!(outcome.failed_entries[0]["restored"], true);
+        assert_eq!(
+            state.contacts.read().await.trust_level(&sender.agent_id()),
+            TrustLevel::Blocked
+        );
+        assert!(
+            state
+                .dm_requests
+                .get(&id, now_unix_ms())
+                .expect("get")
+                .is_some(),
+            "race refusal must restore the claimed row"
+        );
+        assert!(live_rx.try_recv().is_none());
+        let history_rows = state
+            .agent
+            .history()
+            .expect("history enabled")
+            .store()
+            .query(&x0x::history::HistoryQuery::default())
+            .expect("query history");
+        assert!(history_rows.is_empty());
     }
 
     fn durable_request(extra: serde_json::Value) -> DirectSendRequest {
