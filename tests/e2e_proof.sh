@@ -610,7 +610,7 @@ else:
     curl -NsS -m 5 -H "Authorization: Bearer $LP_BT" "$LP_BA/direct/events" >"$DM_EVT_LOG" 2>/dev/null &
     DM_EVT_PID=$!
     sleep 1
-    R=$(lp_post /direct/send "{\"agent_id\":\"$LP_BID\",\"payload\":\"$DM_B64\"}")
+    R=$(lp_post /direct/send "{\"agent_id\":\"$LP_BID\",\"payload\":\"$DM_B64\",\"queue_on_ack_timeout_ms\":0}")
     lp_checkval "direct send alice→bob" "$R" "true"
     echo -e "  [PROOF] sent: '$DM_MSG'"
     wait "$DM_EVT_PID" 2>/dev/null || true

@@ -632,3 +632,19 @@ async fn run_cli_deadline_kills_and_reaps_the_child() {
          reaped by run_cli's deadline path"
     );
 }
+
+#[test]
+fn durable_commit_output_distinguishes_queued_from_committed() {
+    assert!(scripted_agent::is_durable_commit_output(
+        true,
+        "ok: true\ndelivered: gossip_inbox"
+    ));
+    assert!(!scripted_agent::is_durable_commit_output(
+        true,
+        "ok: true\npending: queued (after ack_timeout); the daemon keeps retrying"
+    ));
+    assert!(!scripted_agent::is_durable_commit_output(
+        false,
+        "ok: true\ndelivered: gossip_inbox"
+    ));
+}

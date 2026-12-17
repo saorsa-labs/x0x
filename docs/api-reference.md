@@ -1375,7 +1375,7 @@ All `/rider/*` routes require a rider bearer token in the `Authorization` header
   - `403` `"reason": "target_machine_mismatch"` — target daemon is pinned to a machine that no authority store names for it
   - `403` `"reason": "target_not_allowed"` — target daemon is not this daemon, a `Trusted` contact, a same-owner agent, or a current `Dm` ShareGrant holder
   - `503` `"reason": "trust_evidence_busy"` — owner trust evidence is contended or revocation state requires resync (`revocation_resync_required`); retry the send
-- **Offline delivery note (`x0x harness send` vs `x0x harness dm`):** `x0x harness send` (`POST /groups/:id/send`, falling back to `POST /groups/:id/secure/send`) is a best-effort group message: there is no delivery ACK, a member offline longer than about 60 s misses it, and the sender still gets `200`. `x0x harness dm` (`POST /rider/dm/send`) is a synchronous send answering `502` on failure (not queued). For offline-tolerant delivery, the owner should use `x0x direct send --queue-on-timeout <dur>` (or `POST /direct/send` with `deliver_until_ms` and a `logical_id`).
+- **Offline delivery note (`x0x harness send` vs `x0x harness dm`):** `x0x harness send` (`POST /groups/:id/send`, falling back to `POST /groups/:id/secure/send`) is a best-effort group message: there is no delivery ACK, a member offline longer than about 60 s misses it, and the sender still gets `200`. `x0x harness dm` (`POST /rider/dm/send`) is a synchronous send answering `502` on failure (not queued). For offline-tolerant delivery, the owner should use `x0x direct send` (queues up to 24 h by default on retryable failures, or `POST /direct/send` with `deliver_until_ms` and a `logical_id`).
 
 #### Local harness wake supervisor (`/owner/harnesses`)
 
@@ -2135,7 +2135,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 |---|---|---|---|
 | POST | `/agents/connect` | `x0x direct connect <agent_id>` | Establish a direct connection |
 | POST | `/machines/connect` | `x0x machines connect <machine_id>` | Establish a machine-id transport connection |
-| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). With the opt-in `queue_on_ack_timeout_ms` a durable send that fails with a retryable error (timeout, offline/disconnected peer, undiscovered recipient, or transient sender network/publish fault) is queued (202) instead of failing immediately; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-opt-in) |
+| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--no-queue] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send immediately and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). By default, a durable send that fails with a retryable error (timeout, offline/disconnected peer, undiscovered recipient, or transient sender network/publish fault) is queued for up to 24 h (`202 outcome: "queued"`); pass `queue_on_ack_timeout_ms: 0` (`--no-queue`) to opt out or a positive duration (`--queue-on-timeout`) to override; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-24-h-default) |
 | GET | `/direct/connections` | `x0x direct connections` | List active direct connections |
 | DELETE | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct cancel <logical_id> <agent_id>` | Cancel a [queued send](#queued-durable-send-1109) that is still held. 200 with `status: "cancelled"`; 404 `not_queued` when none is held; 503 `outbox_not_durable` when the cancel cannot be recorded (the send stays held); 409 `send_in_flight` while an attempt is in flight (it cannot be recalled; retry after it ends) |
 | GET | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct receipt <logical_id> <agent_id>` | Outcome of a durable send made under `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or `unknown`, and for a queued send also `queued`, `expired` or `failed` (#1109). See [Durable send receipts](#durable-send-receipts-1109) |
@@ -2264,14 +2264,14 @@ Do not confuse it with `require_ack_ms`: that field is a post-send liveness
 probe of the recipient's receive pipeline and does not change how long the
 send waits for the message ACK.
 
-### Queue on ACK timeout (#2378, opt-in)
+### Queue on ACK timeout (#2378, 24 h default)
 
-`queue_on_ack_timeout_ms` (CLI `--queue-on-timeout <duration>`) is off by
-default. Absent or 0, a failed durable synchronous send answers with its
-normal error (such as 504 `ack_unknown` or 502 `peer_likely_offline`)
-unchanged. Set to a horizon in ms, when a durable synchronous send fails
-with any retryable error that the [queued send](#queued-durable-send-1109)
-outbox retries — including post-publish or pre-publish `timeout`
+Durable user sends (`require_durable_app_ack` true/omitted, without
+`deliver_until_ms`) default `queue_on_ack_timeout_ms` to **24 hours**
+(`86_400_000` ms). An online peer still takes the fast synchronous path and
+returns `200 OK` (recipient durably committed). When a durable send fails with
+any retryable error that the [queued send](#queued-durable-send-1109) outbox
+retries — including post-publish or pre-publish `timeout`
 (`ack_wait_ms == 0` or `stages` absent), `peer_likely_offline`,
 `peer_disconnected`, `recipient_undiscovered`, `no_connectivity`,
 `publish_failed`, `recipient_ack_semantics_unavailable`,
@@ -2279,9 +2279,10 @@ outbox retries — including post-publish or pre-publish `timeout`
 `local_gossip_unavailable`, `receiver_backpressured`, and
 `recipient_capability_pending` — the daemon stores the send on the outbox
 under the same `logical_id` (the caller's or the `auto:` id) and so the
-same `request_id`, with `deliver_until_ms` = now + the horizon (clamped to
-24 h), records the DM contact interaction and `pending` history delivery
-state like `deliver_until_ms`, and answers 202:
+same `request_id`, with `deliver_until_ms` = now + the horizon (24 h by default,
+or an explicit positive `queue_on_ack_timeout_ms` clamped to 24 h), records the
+DM contact interaction and `pending` history delivery state like
+`deliver_until_ms`, and answers 202:
 
 ```json
 {"ok": true, "outcome": "queued", "queued_after": "ack_timeout",
@@ -2296,36 +2297,57 @@ any present stage timers copied from the 504); for other retryable errors
 `queued_after` is the route error code (such as `"peer_likely_offline"`,
 `"peer_disconnected"`, or `"recipient_undiscovered"`).
 
-`queued` is not delivered: the message may still arrive, late or by a worker
-retry (the recipient deduplicates the same `request_id`). Read the outcome
+`queued` is not delivered: callers checking only `ok: true` must inspect
+`outcome` (`"queued"` means held in the sender outbox, not committed by the
+recipient yet; the worker retries for up to 24 h and the recipient deduplicates
+the same `request_id`). A queued `202` response does **not** carry a
+`require_ack` block (even when `require_ack_ms` was passed), and a `202` with
+`queued_after: "recipient_key_unavailable"` does **not** record a DM contact
+entry (so a mistyped `agent_id` is not added as a contact). Read the outcome
 with `GET /direct/receipts/:logical_id`; it reads `queued`, then `delivered`
 (or `expired`, `failed`, `cancelled`), as for any queued send.
 
-Non-retryable errors (such as 403 `recipient_rejected`,
-`recipient_pairing_denied`, `recipient_machine_revoked`, 409
-`idempotency_conflict`, `recipient_upgrade_required`,
-`recipient_capability_unavailable`, 413 `payload_too_large`, and 500
-`envelope_construction`) are never queued, and when the outbox refuses the
-send (full, `idempotency_conflict`, `send_in_flight`, write failure) the
-original error response still answers. The field needs durable delivery: with
-`require_durable_app_ack: false` it is 400
-`queue_on_ack_timeout_requires_durable_ack`. With `deliver_until_ms` it is
-400 `queue_on_ack_timeout_with_deliver_until`, because that send is queued
-from the start. The CLI refuses `--queue-on-timeout` with `--no-durable-ack`
-and with `--deliver-until-ms`.
+Opt-outs and exclusions:
+- Pass `"queue_on_ack_timeout_ms": 0` (CLI `--no-queue`) to disable queueing and
+  receive the synchronous error (e.g. 504 `ack_unknown`, 502 `peer_likely_offline`)
+  immediately.
+- Non-durable sends (`require_durable_app_ack: false`) never queue and stay
+  unaffected by the implicit default (only an *explicit* non-zero
+  `queue_on_ack_timeout_ms` with `require_durable_app_ack: false` answers 400
+  `queue_on_ack_timeout_requires_durable_ack`).
+- Daemon-internal protocol payloads (`x0x-exec-v1\0` and `protocol/*` frames
+  classified by `classify_dm_content`) stay unqueued unless explicitly opted in.
+  Owner-to-rider DMs (`target_sub_agent_id` set) are user-facing and inherit the
+  24 h default queue.
+- Non-retryable errors (such as 403 `recipient_rejected`,
+  `recipient_pairing_denied`, `recipient_machine_revoked`, 409
+  `idempotency_conflict`, `recipient_upgrade_required`,
+  `recipient_capability_unavailable`, 413 `payload_too_large`, and 500
+  `envelope_construction`) are never queued, and when the outbox refuses the
+  send (full, `idempotency_conflict`, `send_in_flight`, write failure) the
+  original error response still answers.
 
-Two edge cases follow the retryable-error rule directly under opt-in
-`queue_on_ack_timeout_ms`: an ADR-0043 pairing denial on the raw-QUIC path can
-still surface as `publish_failed`, so it is queued and retried on the bounded
-outbox schedule until `deliver_until_ms` (clamped to 24 h) rather than
-failing immediately; and durable sends carrying exec frames (`EXEC_DM_PREFIX`,
-durable owner token) or owner-to-rider envelopes (`target_sub_agent_id`) are
-likewise queued on the same retryable errors until the horizon expires.
+An explicit non-zero `queue_on_ack_timeout_ms` with `deliver_until_ms` answers
+400 `queue_on_ack_timeout_with_deliver_until`, because that send is queued from
+the start. The CLI refuses `--queue-on-timeout` with `--no-durable-ack` and
+with `--deliver-until-ms`, and refuses `--no-queue` with `--queue-on-timeout`
+and `--deliver-until-ms`.
+
+Two edge cases follow the retryable-error rule directly: an ADR-0043 pairing
+denial on the raw-QUIC path can still surface as `publish_failed`, so under
+default queueing (or an explicit positive `queue_on_ack_timeout_ms`) it is
+queued and retried on the bounded outbox schedule until `deliver_until_ms`
+(clamped to 24 h) rather than failing immediately; and owner-to-rider DMs
+(`target_sub_agent_id`) are user-facing and inherit the 24 h default queue.
+By contrast, exec frames (`EXEC_DM_PREFIX`, durable owner token) stay unqueued
+by default and are queued only when explicitly opted in with a positive
+`queue_on_ack_timeout_ms`.
 
 `--queue-on-timeout` takes plain seconds (`900`) or `90s`, `15m`, `2h`. A
 202 still exits 0, so a script must read `outcome`: `queued` is not
-delivered. Text output also prints `QUEUED, not delivered` and the
-`x0x direct receipt <logical_id> <agent_id>` command on stderr.
+delivered. Text output prints `pending: queued (after <queued_after>)` and the
+`x0x direct receipt <logical_id> <agent_id>` command (plus `QUEUED, not delivered`
+on stderr with `--verbose`).
 
 ### Direct send ACK transport diagnostics
 
@@ -2352,8 +2374,8 @@ Notable codes:
 | 400 | `deliver_until_passed` | `deliver_until_ms` is not after the daemon's current time. |
 | 400 | `deliver_until_too_far` | `deliver_until_ms` is more than 24 h after the daemon's current time. |
 | 400 | `ack_timeout_with_deliver_until` | `ack_timeout_ms` with `deliver_until_ms`. A queued send uses the worker's attempt budget (#2378). |
-| 400 | `queue_on_ack_timeout_requires_durable_ack` | `queue_on_ack_timeout_ms` (non-zero) with `require_durable_app_ack: false` (#2378). |
-| 400 | `queue_on_ack_timeout_with_deliver_until` | `queue_on_ack_timeout_ms` (non-zero) with `deliver_until_ms`, which already queues the send (#2378). |
+| 400 | `queue_on_ack_timeout_requires_durable_ack` | Explicit non-zero `queue_on_ack_timeout_ms` with `require_durable_app_ack: false` (#2378). |
+| 400 | `queue_on_ack_timeout_with_deliver_until` | Explicit non-zero `queue_on_ack_timeout_ms` with `deliver_until_ms`, which already queues the send (#2378). |
 | 409 | `idempotency_conflict` (queued) | A queued send with this `logical_id` to this recipient is held, or was delivered, with different bytes. |
 | 409 | `send_in_flight` | An attempt for this queued `logical_id` and recipient is in flight. Retry after it ends; then read the receipt. |
 | 503 | `outbox_not_durable` | The queued send was written but the directory fsync failed: it is held and may still be sent, but may not survive a crash. Read its receipt or cancel it. |

@@ -1759,6 +1759,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn direct_send_202_queued_is_returned_as_non_error() {
+        let client = DaemonClient {
+            client: reqwest::Client::new(),
+            base_url: "http://127.0.0.1:1".into(),
+            format: OutputFormat::Json,
+            api_token: None,
+            dump: false,
+            instance_dir: None,
+        };
+        let body = client
+            .handle_response(canned(
+                202,
+                r#"{"ok":true,"outcome":"queued","queued_after":"ack_timeout","logical_id":"auto:11111111-1111-4111-8111-111111111111","deliver_until_ms":1800000900000}"#,
+            ))
+            .await
+            .expect("202 queued must succeed as non-error");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["outcome"], "queued");
+        assert_eq!(body["queued_after"], "ack_timeout");
+        assert_eq!(
+            body["logical_id"],
+            "auto:11111111-1111-4111-8111-111111111111"
+        );
+    }
+
     /// An operation older daemons lack, for the ADR 0116 §5 tests below.
     const NEWER_PROBE: NewerOperation = NewerOperation {
         command: "x0x history policy",

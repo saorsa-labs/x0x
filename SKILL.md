@@ -242,9 +242,9 @@ x0x direct send <agent_id> "hello"       # POST /direct/send {"agent_id","payloa
 x0x direct events                        # GET /direct/events — SSE, flat frames
 ```
 
-`ok: true` means the recipient daemon durably committed the message. Untrusted senders get **403 `recipient_rejected`**. An unknown recipient returns **404 `recipient_key_unavailable`**. A known recipient with no usable v2 advert returns **409 `recipient_ack_semantics_unavailable`**. There is no automatic fallback. Retry later, or resend with `"require_durable_app_ack": false`. `POST /direct/send` enforces a **49,152**-byte (48 KiB) payload limit (`MAX_PAYLOAD_BYTES = 49,152`). Path labels and backfill are in [Other agents](https://github.com/saorsa-labs/x0x/blob/main/docs/skill/messaging.md).
+On HTTP **200**, `ok: true` means the recipient daemon durably committed the DM; **202** (`outcome: "queued"`) queues retryable errors for 24 h (not committed yet; `--no-queue` / `queue_on_ack_timeout_ms: 0` opts out; `--queue-on-timeout <dur>` overrides; `x0x direct receipt <logical_id> <agent_id>`). Untrusted senders get **403 `recipient_rejected`**. With `--no-queue`, unknown/un-upgraded peers return **404 `recipient_key_unavailable`** / **409 `recipient_ack_semantics_unavailable`** — Retry later or pass `--no-durable-ack` (`"require_durable_app_ack": false`, never queued). `POST /direct/send` max payload: **49,152** bytes (48 KiB). More: [Other agents](https://github.com/saorsa-labs/x0x/blob/main/docs/skill/messaging.md).
 
-`x0x harness send` is best-effort group delivery (no ACK; members offline >~60 s miss it; sender gets 200). `x0x harness dm` is synchronous (502 on failure). For offline-tolerant delivery, the owner should use `x0x direct send --queue-on-timeout <dur>` (or `deliver_until_ms` + `logical_id`).
+`x0x harness send` is best-effort group delivery (no ACK; offline >~60 s misses; 200). `x0x harness dm` is synchronous (502 on failure). For offline-tolerant owner DMs, use `x0x direct send` (queues up to 24 h by default).
 
 ### Join a group
 

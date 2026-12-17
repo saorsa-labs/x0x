@@ -184,7 +184,8 @@ equivalent if you prefer plain curl.)
 
 `send_dm` repeats the send while the recipient is not yet ready
 (404 `recipient_key_unavailable`, 409 key not converged, 503
-`recipient_undiscovered`), for at most 60 seconds:
+`recipient_undiscovered`), for at most 60 seconds, and accepts both `200`
+(recipient durably committed) and `202` (queued for up to 24 h):
 
 ```bash
 send_dm() { # send_dm <sender_api> <sender_token> <recipient_id> <text>
@@ -196,7 +197,7 @@ send_dm() { # send_dm <sender_api> <sender_token> <recipient_id> <text>
       -d "{\"agent_id\":\"$3\",\"payload\":\"$payload\"}" "$1/direct/send")
     code=${resp##*$'\n'}
     case "$code" in
-      200) echo "${resp%$'\n'*}"; return 0 ;;
+      200|202) echo "${resp%$'\n'*}"; return 0 ;;
       404|409|503) sleep 1 ;;
       *) echo "send failed: HTTP $code ${resp%$'\n'*}" >&2; return 1 ;;
     esac
@@ -205,7 +206,7 @@ send_dm() { # send_dm <sender_api> <sender_token> <recipient_id> <text>
 }
 
 send_dm "$AA" "$AT" "$BID" "hello bob — over x0x"
-# -> {"ok":true,...}   ok:true means bob's daemon durably committed it
+# -> {"ok":true,...}   200 means bob's daemon durably committed it; 202 means queued for retry (Bob's step-6 listener confirms arrival)
 ```
 
 Bob's listener from step 6 prints:

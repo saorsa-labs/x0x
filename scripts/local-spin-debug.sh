@@ -561,12 +561,12 @@ start_direct_senders() {
               --arg agent_id "$target_agent_id" \
               --arg payload "$payload" \
               --argjson ack "$DIRECT_REQUIRE_ACK_MS" \
-              '{agent_id:$agent_id,payload:$payload,require_ack_ms:$ack}')
+              '{agent_id:$agent_id,payload:$payload,require_ack_ms:$ack,queue_on_ack_timeout_ms:0}')
           else
             body=$(jq -nc \
               --arg agent_id "$target_agent_id" \
               --arg payload "$payload" \
-              '{agent_id:$agent_id,payload:$payload}')
+              '{agent_id:$agent_id,payload:$payload,queue_on_ack_timeout_ms:0}')
           fi
           request_json "$token" POST "http://127.0.0.1:${api_port}/direct/send" "$body" \
             >> "$RESULTS_DIR/${node_name}-direct-send.log" 2>/dev/null || true

@@ -74,11 +74,12 @@ fn queued_after_timeout_notice(resp: &serde_json::Value) -> Option<String> {
 /// default is durable; sending the field means an older CLI paired with a
 /// newer daemon — or the reverse — never silently swaps receipt semantics.
 ///
-/// `queue_on_ack_timeout_ms` (#2378, opt-in) turns an ACK timeout into a
-/// 202 `outcome: "queued"`. That still exits 0, so a script must read
-/// `outcome` (`queued` is not delivered); short text output prints
-/// `pending: queued` with the receipt command, and `--verbose` text output
-/// also prints the notice on stderr.
+/// `queue_on_ack_timeout_ms` (#2378) defaults to 24 h on durable user sends,
+/// turning a retryable failure into a 202 `outcome: "queued"`; pass `Some(0)`
+/// (`--no-queue`) to opt out or `Some(ms)` (`--queue-on-timeout`) to override
+/// the horizon. A 202 still exits 0, so a script must read `outcome` (`queued`
+/// is not delivered); short text output prints `pending: queued` with the
+/// receipt command, and `--verbose` text output also prints the notice on stderr.
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
     client: &DaemonClient,
@@ -202,12 +203,16 @@ fn send_outcome_line(
         .map(|id| format!("\ncheck with: x0x direct receipt {id} {agent_id}"))
         .unwrap_or_default();
     if str_field("outcome") == Some("queued") {
+        let after = str_field("queued_after")
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" (after {s})"))
+            .unwrap_or_default();
         let until = resp
             .get("deliver_until_ms")
             .and_then(|v| v.as_u64())
             .map(|ms| format!(" until {ms} (unix ms)"))
             .unwrap_or_default();
-        return format!("pending: queued; the daemon keeps retrying{until}{receipt}");
+        return format!("pending: queued{after}; the daemon keeps retrying{until}{receipt}");
     }
     let path = str_field("path").unwrap_or("unknown");
     let retries = resp
@@ -956,6 +961,33 @@ mod tests {
             serde_json::json!(900_000)
         );
         assert!(requests[1].get("queue_on_ack_timeout_ms").is_none());
+
+        send(
+            &live,
+            &"aa".repeat(32),
+            "hello",
+            None,
+            None,
+            None,
+            false,
+            false,
+            true,
+            None,
+            None,
+            None,
+            Some(0),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let last_body = captured
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(_, b)| b.clone())
+            .unwrap();
+        assert_eq!(last_body["queue_on_ack_timeout_ms"], serde_json::json!(0));
     }
 
     /// WHY: #2378 + #2398: a queued-after-ack-timeout 202 response includes
@@ -984,7 +1016,7 @@ mod tests {
             out,
             format!(
                 "ok: true\n\
-                 pending: queued; the daemon keeps retrying until 1800000900000 (unix ms)\n\
+                 pending: queued (after ack_timeout); the daemon keeps retrying until 1800000900000 (unix ms)\n\
                  check with: x0x direct receipt auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10 {PEER}"
             )
         );

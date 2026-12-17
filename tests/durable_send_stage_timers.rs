@@ -105,6 +105,9 @@ async fn first_durable_send_stage_timers_sum_to_wall_time() {
         .json(&serde_json::json!({
             "agent_id": bob_agent_id,
             "payload": payload,
+            // Opt out of default 24 h queueing so a slow first-send timeout
+            // exercises the 504 stage-timer contract.
+            "queue_on_ack_timeout_ms": 0,
         }))
         .send()
         .await
