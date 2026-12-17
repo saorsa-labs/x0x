@@ -1119,7 +1119,8 @@ fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> any
         .get("error")
         .and_then(|e| e.as_str())
         .unwrap_or("unknown error");
-    let mut rendered = match body.get("reason").and_then(|r| r.as_str()) {
+    let reason = body.get("reason").and_then(|r| r.as_str());
+    let mut rendered = match reason {
         Some(reason) => format!("{} (HTTP {}, reason: {})", msg, status.as_u16(), reason),
         None => format!("{} (HTTP {})", msg, status.as_u16()),
     };
@@ -1148,11 +1149,12 @@ fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> any
             .filter(|h| !h.is_empty())
         {
             rendered.push_str(&format!("\n  hint: {hint}"));
-        } else if let Some(hint) = body
-            .get("reason")
-            .and_then(|r| r.as_str())
-            .and_then(recipient_gate_hint)
-        {
+        } else if let Some(hint) = reason.and_then(recipient_gate_hint) {
+            rendered.push_str(hint);
+        }
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        if let Some(hint) = not_found_hint(msg, reason) {
             rendered.push_str(hint);
         }
     }
@@ -1177,6 +1179,20 @@ fn recipient_gate_hint(reason: &str) -> Option<&'static str> {
         ),
         _ => None,
     }
+}
+
+fn not_found_hint(msg: &str, reason: Option<&str>) -> Option<&'static str> {
+    if msg == "recipient_key_unavailable" {
+        return Some(
+            "\n  next: this is not a trust decision; the recipient's capability advert has not arrived yet — wait and send again (do not run 'x0x trust set')",
+        );
+    }
+    if reason == Some("provisioning_pending") {
+        return Some(
+            "\n  next: Home provisioning is still waiting for owner sync; rename works once 'x0x home' shows state: local",
+        );
+    }
+    None
 }
 
 /// Print a JSON value according to the output format.
@@ -1513,7 +1529,9 @@ mod tests {
         });
         assert_eq!(
             error_from_body(reqwest::StatusCode::NOT_FOUND, &body).to_string(),
-            "recipient_key_unavailable (HTTP 404)\n  detail: no capability advert cached for agent abcd"
+            "recipient_key_unavailable (HTTP 404)\n  \
+             detail: no capability advert cached for agent abcd\n  \
+             next: this is not a trust decision; the recipient's capability advert has not arrived yet — wait and send again (do not run 'x0x trust set')"
         );
         let repeated = serde_json::json!({ "ok": false, "error": "bad", "detail": "bad" });
         assert_eq!(
@@ -1742,6 +1760,124 @@ mod tests {
                 "missing {fragment:?} in {unverified}"
             );
         }
+    }
+
+    #[test]
+    fn recipient_key_unavailable_404_prints_next_hint() {
+        let with_detail = serde_json::json!({
+            "ok": false,
+            "error": "recipient_key_unavailable",
+            "detail": "no capability advert cached for agent abcd",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::NOT_FOUND, &with_detail).to_string(),
+            "recipient_key_unavailable (HTTP 404)\n  \
+             detail: no capability advert cached for agent abcd\n  \
+             next: this is not a trust decision; the recipient's capability advert has not arrived yet — wait and send again (do not run 'x0x trust set')"
+        );
+
+        let without_detail = serde_json::json!({
+            "ok": false,
+            "error": "recipient_key_unavailable",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::NOT_FOUND, &without_detail).to_string(),
+            "recipient_key_unavailable (HTTP 404)\n  \
+             next: this is not a trust decision; the recipient's capability advert has not arrived yet — wait and send again (do not run 'x0x trust set')"
+        );
+
+        let non_404 = serde_json::json!({
+            "ok": false,
+            "error": "recipient_key_unavailable",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::CONFLICT, &non_404).to_string(),
+            "recipient_key_unavailable (HTTP 409)"
+        );
+    }
+
+    #[tokio::test]
+    async fn recipient_key_unavailable_404_hint_through_response_body() {
+        let rendered = rendered_error(
+            404,
+            r#"{"ok":false,"error":"recipient_key_unavailable","detail":"no capability advert cached"}"#,
+            None,
+        )
+        .await;
+        assert!(
+            rendered.contains("next: this is not a trust decision"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("do not run 'x0x trust set'"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn home_rename_404_provisioning_pending_prints_next_hint() {
+        let with_pr2721_hint = serde_json::json!({
+            "ok": false,
+            "error": "no Home provisioned",
+            "reason": "provisioning_pending",
+            "hint": "Home provisioning is waiting for owner sync; retry once `x0x home` shows state: local",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::NOT_FOUND, &with_pr2721_hint).to_string(),
+            "no Home provisioned (HTTP 404, reason: provisioning_pending)\n  \
+             next: Home provisioning is still waiting for owner sync; rename works once 'x0x home' shows state: local"
+        );
+
+        let reason_only = serde_json::json!({
+            "ok": false,
+            "error": "no Home provisioned",
+            "reason": "provisioning_pending",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::NOT_FOUND, &reason_only).to_string(),
+            "no Home provisioned (HTTP 404, reason: provisioning_pending)\n  \
+             next: Home provisioning is still waiting for owner sync; rename works once 'x0x home' shows state: local"
+        );
+
+        let plain_404 = serde_json::json!({
+            "ok": false,
+            "error": "no Home provisioned",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::NOT_FOUND, &plain_404).to_string(),
+            "no Home provisioned (HTTP 404)"
+        );
+
+        let other_reason = serde_json::json!({
+            "ok": false,
+            "error": "no Home provisioned",
+            "reason": "other",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::NOT_FOUND, &other_reason).to_string(),
+            "no Home provisioned (HTTP 404, reason: other)"
+        );
+
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::CONFLICT, &reason_only).to_string(),
+            "no Home provisioned (HTTP 409, reason: provisioning_pending)"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_rename_404_provisioning_pending_hint_through_response_body() {
+        let rendered = rendered_error(
+            404,
+            r#"{"ok":false,"error":"no Home provisioned","reason":"provisioning_pending"}"#,
+            None,
+        )
+        .await;
+        assert!(
+            rendered.contains(
+                "next: Home provisioning is still waiting for owner sync; rename works once 'x0x home' shows state: local"
+            ),
+            "{rendered}"
+        );
     }
 
     /// #2376: a durable send outlives the 30 s client default; only
