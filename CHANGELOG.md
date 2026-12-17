@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Additive `direction` field on `/direct/events` and `/ws/direct` backfill rows (#2716):** `?backfill=N` rows (`history_direct_message` on `GET /direct/events` and `direct_message` backfill frames on `GET /ws/direct`, printed by `x0x direct events` text output) now include `"direction": "inbound" | "outbound"` from the stored history record, distinguishing local outbound sends (`verified: false` under `LocalSend` provenance) from received inbound rows. Live `direct_message` frames omit `direction`, existing fields are unchanged, and there is no wire or protocol change.
+
 ### Security
 
 - **fips204 0.5.1 and saorsa-pqc 0.5.3 (RUSTSEC-2026-0682):** the direct `fips204` pins in `x0x`, `x0x-identity` and `x0x-release` move from 0.4.6 to 0.5.1, and `saorsa-pqc` moves from 0.5.2 to 0.5.3, so the dependency tree holds only fips204 0.5.1. This clears RUSTSEC-2026-0682 (possible 32-bit overflow in ML-DSA verification). ML-DSA key and signature encodings and verification results are unchanged between fips204 0.4.6 and 0.5.1. No wire or API change.
