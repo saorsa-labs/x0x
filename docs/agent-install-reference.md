@@ -30,7 +30,7 @@ Used only for testing. `X0X_INSTALL_TEST_BASE_URL` points the step 2 download at
 - Step 2 checks the value before any download: a line break or `..` is refused; it must be an `http(s)` loopback URL (`127.0.0.1`, `localhost` or `[::1]`); trailing slashes are stripped. This uses the same loopback rule as `install.sh` (the prompt is a little stricter about `..`). If a check fails, the script exits and prints "refused". Stop and report it.
 - The override changes only the download URL. Everything else still applies: the step 1 yes, the step 4 dry run and the fresh yes before `--yes`.
 - `curl --max-redirs 0 --proto =http,https` stops a local server from sending the download elsewhere.
-- The copy must be a properly signed build: all signature checks stay on. On macOS it needs the Apple Developer ID signature. An unsigned or self-signed local build only gets through on a fresh Linux host with no `gpg` and no earlier `x0x`. See [docs/install-local-test.md](install-local-test.md) for how to make a test copy.
+- All signature checks stay on, so an unsigned build never installs (the installer always checks a signed release manifest). Only a self-signed test build (built with the `upgrade-test-signing` feature, per [docs/install-local-test.md](install-local-test.md)) can pass without release keys, and only on a fresh Linux host with no `gpg` and no earlier `x0x`. On macOS it needs the Apple Developer ID signature.
 - The installer prints a "TEST-ONLY OVERRIDE" warning. That is expected. It checks the checksums and the signed release manifest, and on macOS the Apple Developer ID signature. On Linux without `gpg` it skips the GPG check and prints a warning, so a test copy on Linux is then not independently verified. Say so in the report details.
 - The files come from the copy, whatever version it holds: the installed version may be older than `X0X_RELEASE`. That is not a failure.
 
@@ -44,10 +44,10 @@ The release-attached `install.sh` contains its own tag, so it installs `X0X_RELE
 
 ## Autostart
 
-- If the check fails, run `"$X0X" autostart` once. It uses a per-user launchd agent or systemd user unit and refuses to run as root.
+- If the check fails, run `X0X="$HOME/.local/bin/x0x"; "$X0X" autostart` once. It uses a per-user launchd agent or systemd user unit and refuses to run as root.
 - If it reports that another job already manages x0xd, stop. Do not pass `--repair`. Say: "x0x is installed and running, but an older start-up setting is in the way, so I left it alone. It may not start by itself when you log in." Put the message in the report details.
 - On Linux a systemd user unit stops when the user logs out. Do not run `loginctl enable-linger`; mention it only in the details.
-- **No systemd** (a container, WSL without systemd, or `systemctl --user` not working): do not run `x0x autostart`. Say: "x0x is running now, but it won't start by itself after this computer restarts. When you need it again, just ask me and I'll start it." When they ask, run `"$X0X" start` (it says "Daemon already running" if it already runs). This is a limitation, not a failure, and it does not make the result PARTIAL if the daemon is running.
+- **No systemd** (a container, WSL without systemd, or `systemctl --user` not working): do not run `x0x autostart`. Say: "x0x is running now, but it won't start by itself after this computer restarts. When you need it again, just ask me and I'll start it." When they ask, run `X0X="$HOME/.local/bin/x0x"; "$X0X" start` (it says "Daemon already running" if it already runs). This is a limitation, not a failure, and it does not make the result PARTIAL if the daemon is running.
 
 ## Platforms
 
@@ -56,7 +56,7 @@ The release-attached `install.sh` contains its own tag, so it installs `X0X_RELE
 | `Darwin`, `arm64` or `x86_64` | macOS | Main platform. Autostart uses launchd. |
 | `Linux`, `x86_64` or `aarch64` (glibc) | Linux | Less tested than macOS. Autostart uses a systemd user unit. |
 | `Linux` + `WSL` | Linux under WSL2 | Untested. Autostart needs systemd inside WSL. |
-| no `uname` (PowerShell) | Windows | Not covered by this guided install; the README has separate manual steps. |
+| no `uname` (PowerShell) | Windows | Not covered by this guided install. Stop and say this guided install covers Mac and Linux only and you can't set x0x up on Windows. |
 | musl/Alpine, 32-bit, other | Not supported | Stop and print the result. |
 
 ## Setup details
@@ -72,10 +72,13 @@ The release-attached `install.sh` contains its own tag, so it installs `X0X_RELE
 
 | Missing | Say | What you do next (after a yes) |
 |---|---|---|
-| No agent enrolled | "I couldn't connect an assistant yet. Give these install instructions to Claude Code, Gemini CLI or Antigravity and ask it to finish. Codex isn't supported yet." | Nothing until they do. |
+| No agent enrolled | "I couldn't connect an assistant yet. Give these install instructions to Claude Code, Gemini CLI, Antigravity or Grok and ask it to finish. Codex isn't supported yet." | Nothing until they do. |
+| No supported assistant found | "x0x is installed, but none of the assistants it can connect (Claude Code, Gemini CLI, Antigravity or Grok) are on this computer yet, so nothing was connected." | Nothing until one of those assistants is installed. |
 | No second agent: DM not tested | "Only one assistant is connected, so there was nobody to send a test message to. Want me to connect another assistant on this computer?" | Run step 4 again with the extra `--agent`: a fresh dry run and a fresh yes. |
-| DM not delivered | "Everything is set up, but my test message didn't get through. I've kept the details in case you want to share them with the x0x team." | Run `"$X0X" harness list` and `"$X0X" doctor`, and put the output in the details. |
-| Daemon not running | "x0x is installed but not running. Want me to start it?" | Run `"$X0X" start`, then `"$X0X" health`. |
+| DM not delivered | "Everything is set up, but my test message didn't get through. I've kept the details in case you want to share them with the x0x team." | Run `X0X="$HOME/.local/bin/x0x"; "$X0X" harness list` and `X0X="$HOME/.local/bin/x0x"; "$X0X" doctor`, and put the output in the details. |
+| Daemon not running (only when step 2 was skipped for an install in another place) | "x0x is already installed in another place and isn't running, so I left it alone." | Nothing; do not run `start` again blindly. For a standard `$HOME/.local/bin` install, step 2 already tried `X0X="$HOME/.local/bin/x0x"; "$X0X" start` once and reported FAILED if `X0X="$HOME/.local/bin/x0x"; "$X0X" health` still did not answer. |
+| Health status degraded | "x0x is running, but it's still connecting to the network. A new install can take a little while to connect to other computers." | Record the degraded reason in the details. If they ask you to check again later, run `X0X="$HOME/.local/bin/x0x"; "$X0X" health`. |
+| Second computer already uses x0x | "Adding another computer to the same account isn't automated yet, so I stopped before changing anything." | Nothing (stopped before step 2; do not mention seeds, recovery phrases or copying keys). |
 | x0x installed in another place | "x0x is already installed on this computer in another place, so I left it alone." | Nothing. |
 
 ## Details block
@@ -107,12 +110,12 @@ The person never runs these. Explain in plain words what you will undo ("I'll st
 
 | Undo | Say | Command (you run it) |
 |---|---|---|
-| Remove one enrolled agent and revoke its token | "disconnect <assistant> from x0x" | `"$X0X" harness remove <label>` |
-| Remove the x0x hooks from agent config files | "remove x0x from your assistants' settings" | `"$X0X" harness setup --remove` |
-| Stop starting the daemon at login | "stop x0x from starting when you log in" | `"$X0X" autostart --remove` (nothing to do with no systemd) |
-| Stop the daemon now | "stop x0x for now" | `"$X0X" stop` |
+| Remove one enrolled agent and revoke its token | "disconnect <assistant> from x0x" | `X0X="$HOME/.local/bin/x0x"; "$X0X" harness remove <label>` |
+| Remove the x0x hooks from agent config files | "remove x0x from your assistants' settings" | `X0X="$HOME/.local/bin/x0x"; "$X0X" harness setup --remove` |
+| Stop starting the daemon at login | "stop x0x from starting when you log in" | `X0X="$HOME/.local/bin/x0x"; "$X0X" autostart --remove` (nothing to do with no systemd) |
+| Stop the daemon now | "stop x0x for now" | `X0X="$HOME/.local/bin/x0x"; "$X0X" stop` |
 | Withdraw DM access granted to another person | "stop someone else's assistants messaging yours" | See [grant-dm-access.md](grant-dm-access.md) |
-| Remove the binaries, autostart and hooks; keep keys and data | "remove x0x from this computer, but keep your secret and history" | `printf 'y\n' \| "$X0X" uninstall` (it asks `Proceed? [y/N]`; answer only with the person's yes) |
+| Remove the binaries, autostart and hooks; keep keys and data | "remove x0x from this computer, but keep your secret and history" | `X0X="$HOME/.local/bin/x0x"; printf 'y\n' \| "$X0X" uninstall` (it asks `Proceed? [y/N]`; answer only with the person's yes) |
 
 Do not run `x0x purge`. It deletes all x0x keys and data for good and asks for several typed confirmations. If the person asks to delete everything, explain that it cannot be undone, and leave it to them with a helper.
 

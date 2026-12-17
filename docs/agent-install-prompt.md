@@ -33,7 +33,7 @@ The person is an everyday AI user, not a developer. You run every command. Ask t
 
 ## Step 0: Check the computer (read-only)
 
-1. Platform: `uname -s; uname -m; grep -qi microsoft /proc/version 2>/dev/null && echo WSL || echo "not WSL"`. This always exits 0 and prints the OS, CPU architecture, and either `WSL` or `not WSL`. Continue on macOS (`Darwin`, main platform), Linux x86_64/aarch64 glibc (less tested) or WSL2 (`Linux` with `WSL`, untested). Native Windows (no `uname`): stop and say "This guided install covers Mac and Linux only. For Windows, the x0x README has separate manual steps." Anything else: stop and print the result.
+1. Platform: `uname -s; uname -m; grep -qi microsoft /proc/version 2>/dev/null && echo WSL || echo "not WSL"`. This always exits 0 and prints the OS, CPU architecture, and either `WSL` or `not WSL`. Continue on macOS (`Darwin`, main platform), Linux x86_64/aarch64 glibc (less tested) or WSL2 (`Linux` with `WSL`, untested). Native Windows (no `uname`): stop and say "This guided install covers Mac and Linux only, so I can't set x0x up on Windows." Anything else: stop and print the result.
 
 2. Existing install:
 
@@ -90,13 +90,13 @@ The person is an everyday AI user, not a developer. You run every command. Ask t
 
 Send ONE plain message saying you will: download x0x from its official release and check it arrived intact (with a test copy, the one "Download from" line instead); install it for this user only, no admin password, and start it; and make it start by itself at login (with **no systemd**: say it won't, and they can ask you to start it). Name yourself ("I'm Claude"). Then match what you promise to the supported assistants available:
 
-- **Two or more supported assistants:** say you will connect them to x0x (changing one settings file for each and letting x0x open an assistant in the background to answer a message addressed to it) and send a test message. If exactly one other supported assistant was found besides you, include it by default and say so ("I'll also connect Gemini. Say if you'd rather I didn't."). If more than one other was found, ask which; default none.
-- **Exactly one supported assistant:** say you will connect that assistant to x0x (changing one settings file and letting x0x open it in the background to answer a message addressed to it), and do not promise a test message.
+- **Two or more supported assistants:** say you will connect them to x0x (changing one settings file for each and letting x0x open an assistant in the background to answer a message addressed to it) and send a test message. If exactly one other supported assistant was found besides you, include it by default (it counts as picked unless the person says not to) and say so ("I'll also connect Gemini. Say if you'd rather I didn't."). If more than one other was found, ask which; default none.
+- **Exactly one supported assistant:** say you will connect that assistant to x0x (changing one settings file and letting x0x open it in the background to answer a message addressed to it), and do not promise a test message. If that one supported assistant is not you, it counts as picked by default unless the person says not to.
 - **No supported assistant:** do not promise to connect any assistant or send a test message. Say nothing will be connected yet, that you will report PARTIAL, and name the assistants x0x can connect: Claude Code, Gemini CLI, Antigravity, and Grok.
 
 In the same message, ask once whether the person already uses x0x on another computer, and end with "Is all of that OK?".
 
-If they say they already use x0x on another computer, stop before step 4, record PARTIAL, and say that adding another computer to the same account is not automated yet, so you stopped before changing anything. Do not mention seeds, recovery phrases or copying keys. Otherwise continue only on a clear yes. Step 4 asks again.
+If they say they already use x0x on another computer, stop here: do not run steps 2–8, report PARTIAL, and say "Adding another computer to the same account isn't automated yet, so I stopped before changing anything." Do not mention seeds, recovery phrases or copying keys. Otherwise, continue to step 2 only on a clear yes to the plan. Step 4 asks again.
 
 ## Step 2: Install x0x from the pinned release
 
@@ -160,7 +160,7 @@ Autostart: skip this with **no systemd** (with no systemd, after a future reboot
 
 ## Step 4: Run `x0x setup`
 
-Build `<AGENT_FLAGS>`: `--agent <YOUR_AGENT>` plus one `--agent <name>` per extra assistant picked in step 1. Never run setup without `--agent` flags (it would enrol every assistant it finds). With no `<YOUR_AGENT>` and no other pick, skip step 4 and record "no agent enrolled". Every run of step 4, re-runs included, starts with a fresh dry run and a fresh yes.
+Build `<AGENT_FLAGS>`: `--agent <YOUR_AGENT>` (if you are a supported assistant) plus one `--agent <name>` per other supported assistant picked in step 1 — including a single other supported assistant included by default unless the person said not to. Never run setup without `--agent` flags (it would enrol every assistant it finds). Skip step 4 and record "no agent enrolled" only if `<AGENT_FLAGS>` is empty (no supported `<YOUR_AGENT>` and no default or chosen pick). Every run of step 4, re-runs included, starts with a fresh dry run and a fresh yes.
 
 1. Run `X0X="$HOME/.local/bin/x0x"; "$X0X" setup --dry-run <AGENT_FLAGS>`. An "invalid user identity file ... No such file or directory" message on a fresh machine is expected (setup creates the key), not a failure. If the output starts with "Everything is in place.", nothing needs changing: go to step 5.
 
@@ -193,9 +193,9 @@ Only if step 6 ran, check for a reply (if step 6 was skipped, skip the inbox che
 
 ## Step 8: Report to the person
 
-- **WORKING**: the daemon runs, an agent is enrolled, the message was delivered (`test_message.delivered: true` or `<CODE>` in `TO`'s inbox) **and a reply arrived**.
+- **WORKING**: the daemon runs, `health` reports `ok: true` and `status` is not `degraded` (`degraded` is PARTIAL), an agent is enrolled, the message was delivered (`test_message.delivered: true` or `<CODE>` in `TO`'s inbox) **and a reply arrived**.
 - **DELIVERED, NO REPLY YET**: delivered, no reply. `delivered: true` only means x0x passed the message on, not that the other assistant answered. Do not say "working". Say: "x0x is installed and my test message reached <other assistant>, but it hasn't answered yet. That usually means <other assistant> isn't signed in or isn't running. Please open it and check it's signed in, then ask me to check again." Do not wait or check again.
-- **PARTIAL**: every step that ran succeeded, but something is missing or incomplete (no supported assistant — say x0x can connect Claude Code, Gemini CLI, Antigravity and Grok — no second agent, not delivered, daemon not running, health status `degraded`, second computer already uses x0x, another install). Wording: reference, "Partial results".
+- **PARTIAL**: every step that ran succeeded, but something is missing or incomplete (no supported assistant — say x0x can connect Claude Code, Gemini CLI, Antigravity and Grok — no second agent, not delivered, daemon not running because step 2 was skipped for an install in another place, health status `degraded`, second computer already uses x0x, another install). Wording: reference, "Partial results".
 - **FAILED**: "I couldn't finish installing x0x. This step failed: <plain step name>. The error was: <the exact error message>. Nothing important was lost. Want me to try again?" Quote the error; add no guessed cause.
 
 WORKING: "All done: x0x is installed and working, and your assistants can message each other. Please restart <assistant name> so it picks up the change." With **no systemd** add "It won't start by itself after a restart; just ask me to start it." If the installer skipped the GPG check (Linux without `gpg`), add to any result: "One extra safety check on the download couldn't run, because a tool it needs isn't installed on this computer. The basic check passed."
