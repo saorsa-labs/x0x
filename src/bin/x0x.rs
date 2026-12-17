@@ -1529,6 +1529,10 @@ enum UserIdSub {
         /// daemon start (existing certs bind to the previous owner).
         #[arg(long)]
         rotate_owner: bool,
+        /// With `--rotate-owner`, confirm overwriting an on-disk `user.key`
+        /// that does not match this install's recorded owner or cannot be read.
+        #[arg(long, requires = "rotate_owner")]
+        force: bool,
     },
     /// Read and validate a user identity file (no daemon needed).
     /// Defaults to ~/.x0x/user.key.
@@ -3127,6 +3131,7 @@ async fn run(
                 path,
                 from_seed,
                 rotate_owner,
+                force,
             } => {
                 // Issue #456: honor the global `--name <instance>`
                 // selector — write the key into that named instance's
@@ -3140,8 +3145,13 @@ async fn run(
                     }
                     (None, None) => None,
                 };
-                let resolved =
-                    commands::user_id::create(output, from_seed.as_deref(), *rotate_owner).await?;
+                let resolved = commands::user_id::create_with_force(
+                    output,
+                    from_seed.as_deref(),
+                    *rotate_owner,
+                    *force,
+                )
+                .await?;
                 // x0xd loads the key only at start-up, so say
                 // when a running daemon needs a restart, and ask for a backup.
                 let running = commands::user_id::daemon_running(name);
@@ -6271,5 +6281,41 @@ mod tests {
             missing_daemon.is_err(),
             "daemon_agent_id must remain required when --to-rider is set"
         );
+    }
+
+    #[test]
+    fn user_id_create_force_flag_requires_rotate_owner() -> anyhow::Result<()> {
+        let both = Cli::try_parse_from(["x0x", "user-id", "create", "--rotate-owner", "--force"])?;
+        match both.command {
+            Commands::UserId {
+                sub:
+                    UserIdSub::Create {
+                        rotate_owner: true,
+                        force: true,
+                        ..
+                    },
+            } => {}
+            _ => anyhow::bail!("expected UserIdSub::Create with rotate_owner and force"),
+        }
+
+        let rotate_only = Cli::try_parse_from(["x0x", "user-id", "create", "--rotate-owner"])?;
+        match rotate_only.command {
+            Commands::UserId {
+                sub:
+                    UserIdSub::Create {
+                        rotate_owner: true,
+                        force: false,
+                        ..
+                    },
+            } => {}
+            _ => anyhow::bail!("expected UserIdSub::Create with rotate_owner only"),
+        }
+
+        let force_only = Cli::try_parse_from(["x0x", "user-id", "create", "--force"]);
+        match force_only {
+            Err(e) => assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument),
+            Ok(_) => anyhow::bail!("--force must require --rotate-owner"),
+        }
+        Ok(())
     }
 }
