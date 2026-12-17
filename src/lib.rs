@@ -278,6 +278,9 @@ pub mod allocator;
 /// Forward compatibility for wire-format enums (#1604).
 pub(crate) mod wire_compat;
 
+/// Generic CLI harness adapter profiles, planning, and reply extraction.
+pub(crate) mod harness_adapter;
+
 // Re-export key gossip types (including new pubsub components)
 pub use gossip::{
     GossipConfig, GossipRuntime, PubSubManager, PubSubMessage, PubSubStats, PubSubStatsSnapshot,
