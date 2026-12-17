@@ -44,7 +44,44 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Serialize, Deserialize)]
 struct AdvertFile {
     version: u32,
+    #[serde(deserialize_with = "deserialize_bounded_entries")]
     entries: Vec<StoredAdvert>,
+}
+
+fn deserialize_bounded_entries<'de, D>(deserializer: D) -> Result<Vec<StoredAdvert>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedVecVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BoundedVecVisitor {
+        type Value = Vec<StoredAdvert>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "at most {MAX_ENTRIES} stored adverts")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            if let Some(len) = seq.size_hint() {
+                if len > MAX_ENTRIES {
+                    return Err(serde::de::Error::custom("too many stored adverts"));
+                }
+            }
+            let mut entries = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_ENTRIES));
+            while let Some(entry) = seq.next_element::<StoredAdvert>()? {
+                if entries.len() >= MAX_ENTRIES {
+                    return Err(serde::de::Error::custom("too many stored adverts"));
+                }
+                entries.push(entry);
+            }
+            Ok(entries)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedVecVisitor)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -107,7 +144,7 @@ fn encode_file(entries: Vec<(AgentId, CapturedAdvert)>) -> Result<Vec<u8>, postc
 fn decode_file(bytes: &[u8]) -> Option<AdvertFile> {
     let body = bytes.strip_prefix(FILE_MAGIC)?;
     let (file, rest) = postcard::take_from_bytes::<AdvertFile>(body).ok()?;
-    if !rest.is_empty() || file.version != FORMAT_VERSION {
+    if !rest.is_empty() || file.version != FORMAT_VERSION || file.entries.len() > MAX_ENTRIES {
         return None;
     }
     Some(file)
@@ -170,37 +207,82 @@ fn record_version(entries: &[(AgentId, CapturedAdvert)]) -> RecordVersion {
         .collect()
 }
 
+fn write_file_blocking(
+    data_dir: &Path,
+    path: &Path,
+    tmp_path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    std::fs::create_dir_all(data_dir)?;
+    let mut guard = TempFileGuard::empty();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(tmp_path)?;
+    guard.arm(tmp_path.to_path_buf());
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    std::fs::rename(tmp_path, path)?;
+    guard.disarm();
+
+    if let Ok(dir) = std::fs::File::open(data_dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 async fn write(
     data_dir: &Path,
     entries: Vec<(AgentId, CapturedAdvert)>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    #[cfg(not(test))]
-    use tokio::io::AsyncWriteExt as _;
-
     let bytes = encode_file(entries)?;
-    crate::w3h_inline::fs::create_dir_all(data_dir).await?;
-    let path = path_in(data_dir);
+    let data_dir = data_dir.to_path_buf();
+    let path = path_in(&data_dir);
     let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_file_name(format!(".{FILE_NAME}.{}.{unique}.tmp", std::process::id()));
-
-    let mut guard = TempFileGuard::empty();
-    let mut options = crate::w3h_inline::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&tmp_path).await?;
-    guard.arm(tmp_path.clone());
-    file.write_all(&bytes).await?;
-    file.sync_all().await?;
-    drop(file);
-
-    std::fs::rename(&tmp_path, &path)?;
-    guard.disarm();
-
-    if let Ok(dir) = crate::w3h_inline::fs::File::open(data_dir).await {
-        let _ = dir.sync_all().await;
+    let op = move || write_file_blocking(&data_dir, &path, &tmp_path, &bytes);
+    if crate::w3h_inline::shim_active() {
+        op()?;
+    } else {
+        tokio::task::spawn_blocking(op)
+            .await
+            .map_err(std::io::Error::other)??;
     }
     Ok(())
+}
+
+fn is_stale_temp_file_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(middle) = name
+        .strip_prefix('.')
+        .and_then(|s| s.strip_prefix(FILE_NAME))
+        .and_then(|s| s.strip_prefix('.'))
+        .and_then(|s| s.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    !middle.is_empty()
+}
+
+async fn sweep_stale_temp_files(data_dir: &Path) {
+    let Ok(mut entries) = crate::w3h_inline::fs::read_dir(data_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if is_stale_temp_file_name(&entry.file_name()) {
+            let _ = crate::w3h_inline::fs::remove_file(entry.path()).await;
+        }
+    }
 }
 
 /// Read, verify, and ingest the persisted adverts in `data_dir`. Missing,
@@ -267,56 +349,99 @@ async fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
     if crate::w3h_inline::fs::metadata(path).await?.len() > MAX_FILE_BYTES {
         return Err(std::io::Error::other("file is too large"));
     }
-    crate::w3h_inline::fs::read(path).await
+    let bytes = crate::w3h_inline::fs::read(path).await?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(std::io::Error::other("file is too large"));
+    }
+    Ok(bytes)
 }
 
-async fn write_if_changed(state: &AppState, written: &mut RecordVersion) {
+struct WriterContext {
+    data_dir: PathBuf,
+    contacts: Arc<tokio::sync::RwLock<ContactStore>>,
+    store: Arc<CapabilityStore>,
+    shutdown: tokio_util::sync::CancellationToken,
+    debounce_delay: Duration,
+    periodic_interval: Duration,
+    shutdown_budget: Duration,
+    #[cfg(test)]
+    writes: Arc<AtomicU64>,
+}
+
+async fn write_if_changed(ctx: &WriterContext, written: &mut RecordVersion) {
     let entries = {
-        let contacts = state.contacts.read().await;
-        snapshot(&contacts, &state.agent.capability_store(), now_unix_ms())
+        let contacts = ctx.contacts.read().await;
+        snapshot(&contacts, &ctx.store, now_unix_ms())
     };
     let version = record_version(&entries);
     if version == *written {
         return;
     }
-    match write(&state.data_dir, entries).await {
-        Ok(()) => *written = version,
+    match write(&ctx.data_dir, entries).await {
+        Ok(()) => {
+            *written = version;
+            #[cfg(test)]
+            ctx.writes.fetch_add(1, Ordering::Relaxed);
+        }
         Err(error) => tracing::warn!("stored capability adverts not written: {error}"),
     }
 }
 
-async fn flush_on_shutdown(state: &AppState, written: &mut RecordVersion) {
-    let _ = tokio::time::timeout(SHUTDOWN_WRITE_BUDGET, write_if_changed(state, written)).await;
+async fn flush_on_shutdown(ctx: &WriterContext, written: &mut RecordVersion) {
+    let _ = tokio::time::timeout(ctx.shutdown_budget, write_if_changed(ctx, written)).await;
 }
 
-async fn run_writer(state: Arc<AppState>, mut written: RecordVersion) {
-    let store = state.agent.capability_store();
+async fn write_while_watching_shutdown(ctx: &WriterContext, written: &mut RecordVersion) -> bool {
+    let deadline = {
+        let write_fut = write_if_changed(ctx, written);
+        tokio::pin!(write_fut);
+        tokio::select! {
+            biased;
+            () = &mut write_fut => return false,
+            () = ctx.shutdown.cancelled() => {
+                let deadline = tokio::time::Instant::now() + ctx.shutdown_budget;
+                if tokio::time::timeout_at(deadline, &mut write_fut).await.is_err() {
+                    return true;
+                }
+                deadline
+            }
+        }
+    };
+    let _ = tokio::time::timeout_at(deadline, write_if_changed(ctx, written)).await;
+    true
+}
+
+async fn run_writer(ctx: WriterContext, mut written: RecordVersion) {
     let mut flush_deadline: Option<tokio::time::Instant> = None;
     loop {
         if let Some(deadline) = flush_deadline {
             tokio::select! {
                 biased;
-                () = state.shutdown_started.cancelled() => {
-                    flush_on_shutdown(&state, &mut written).await;
+                () = ctx.shutdown.cancelled() => {
+                    flush_on_shutdown(&ctx, &mut written).await;
                     break;
                 }
                 () = tokio::time::sleep_until(deadline) => {
                     flush_deadline = None;
-                    write_if_changed(&state, &mut written).await;
+                    if write_while_watching_shutdown(&ctx, &mut written).await {
+                        break;
+                    }
                 }
             }
         } else {
             tokio::select! {
                 biased;
-                () = state.shutdown_started.cancelled() => {
-                    flush_on_shutdown(&state, &mut written).await;
+                () = ctx.shutdown.cancelled() => {
+                    flush_on_shutdown(&ctx, &mut written).await;
                     break;
                 }
-                () = store.evidence_wire.advert_changed.notified() => {
-                    flush_deadline = Some(tokio::time::Instant::now() + DEBOUNCE_DELAY);
+                () = ctx.store.evidence_wire.advert_changed.notified() => {
+                    flush_deadline = Some(tokio::time::Instant::now() + ctx.debounce_delay);
                 }
-                () = tokio::time::sleep(PERIODIC_CHECK_INTERVAL) => {
-                    write_if_changed(&state, &mut written).await;
+                () = tokio::time::sleep(ctx.periodic_interval) => {
+                    if write_while_watching_shutdown(&ctx, &mut written).await {
+                        break;
+                    }
                 }
             }
         }
@@ -326,6 +451,7 @@ async fn run_writer(state: Arc<AppState>, mut written: RecordVersion) {
 /// Load persisted adverts before networking starts, then keep the file current
 /// until shutdown.
 pub(super) async fn start(state: &Arc<AppState>) -> tokio::task::JoinHandle<()> {
+    sweep_stale_temp_files(&state.data_dir).await;
     let allowed_contacts = {
         let contacts = state.contacts.read().await;
         non_blocked_contacts(&contacts)
@@ -344,7 +470,18 @@ pub(super) async fn start(state: &Arc<AppState>) -> tokio::task::JoinHandle<()> 
         let contacts = state.contacts.read().await;
         record_version(&snapshot(&contacts, &store, now_unix_ms()))
     };
-    tokio::spawn(run_writer(Arc::clone(state), initial_written))
+    let ctx = WriterContext {
+        data_dir: state.data_dir.clone(),
+        contacts: Arc::clone(&state.contacts),
+        store,
+        shutdown: state.shutdown_started.clone(),
+        debounce_delay: DEBOUNCE_DELAY,
+        periodic_interval: PERIODIC_CHECK_INTERVAL,
+        shutdown_budget: SHUTDOWN_WRITE_BUDGET,
+        #[cfg(test)]
+        writes: Arc::new(AtomicU64::new(0)),
+    };
+    tokio::spawn(run_writer(ctx, initial_written))
 }
 
 #[cfg(test)]
@@ -639,6 +776,48 @@ mod tests {
         // Unreadable garbage bytes -> cold start.
         std::fs::write(path_in(dir.path()), b"not a record").expect("write garbage");
         assert_eq!(
+            load_into(dir.path(), allowed.clone(), Arc::clone(&store), SELF_AGENT).await,
+            0
+        );
+        assert!(store.is_empty());
+
+        // Truncated valid file -> cold start.
+        let valid =
+            encode_file(vec![(friend.agent.agent_id(), friend.advert(now))]).expect("encode");
+        for cut in [valid.len() / 2, valid.len() - 1] {
+            std::fs::write(path_in(dir.path()), &valid[..cut]).expect("write truncated");
+            assert_eq!(
+                load_into(dir.path(), allowed.clone(), Arc::clone(&store), SELF_AGENT).await,
+                0
+            );
+            assert!(store.is_empty());
+        }
+
+        // Oversized (> MAX_FILE_BYTES) file -> cold start.
+        let oversized = vec![0xAAu8; MAX_FILE_BYTES as usize + 1];
+        std::fs::write(path_in(dir.path()), &oversized).expect("write oversized");
+        assert_eq!(
+            load_into(dir.path(), allowed.clone(), Arc::clone(&store), SELF_AGENT).await,
+            0
+        );
+        assert!(store.is_empty());
+
+        // Over-cap (> MAX_ENTRIES) entry count -> rejected during decode before loading.
+        let over_cap_body = postcard::to_stdvec(&AdvertFile {
+            version: FORMAT_VERSION,
+            entries: (0..=MAX_ENTRIES)
+                .map(|_| StoredAdvert {
+                    public_key: Vec::new(),
+                    advert: Vec::new(),
+                })
+                .collect(),
+        })
+        .expect("encode over cap");
+        let mut over_cap = Vec::from(*FILE_MAGIC);
+        over_cap.extend_from_slice(&over_cap_body);
+        assert!(decode_file(&over_cap).is_none());
+        std::fs::write(path_in(dir.path()), &over_cap).expect("write over cap");
+        assert_eq!(
             load_into(dir.path(), allowed, Arc::clone(&store), SELF_AGENT).await,
             0
         );
@@ -816,5 +995,171 @@ mod tests {
             guard.disarm();
         }
         assert!(keep_tmp.exists());
+    }
+
+    #[tokio::test]
+    async fn hello_capture_after_gossip_advert_keeps_contact_in_snapshot() {
+        let dir = tempfile::tempdir().expect("dir");
+        let peer = Peer::new();
+        let now = now_unix_ms();
+        let t1 = now - 30_000;
+        let t2 = now - 5_000;
+        let t3 = now - 1_000;
+
+        let store = CapabilityStore::new();
+        peer.ingest(&store, t1);
+
+        let mut contacts = ContactStore::new(dir.path().join("contacts.json"));
+        contacts.set_trust(&peer.agent.agent_id(), TrustLevel::Known);
+        assert_eq!(snapshot(&contacts, &store, now).len(), 1);
+
+        let record_t2 = record_for_test(&peer.agent, &peer.machine, t2, t2);
+        crate::evidence_wire::ingest_hello(
+            None,
+            &store.evidence_wire,
+            &crate::evidence_wire::Limits::default(),
+            peer.machine.machine_id(),
+            record_t2.clone(),
+            now,
+        )
+        .expect("ingest_hello");
+
+        let after_hello = snapshot(&contacts, &store, now);
+        assert_eq!(after_hello.len(), 1);
+        assert_eq!(after_hello[0].0, peer.agent.agent_id());
+        assert_eq!(after_hello[0].1.bytes, record_t2.advert);
+        assert_eq!(
+            after_hello[0].1.public_key,
+            peer.agent.public_key().as_bytes()
+        );
+        assert_eq!(after_hello[0].1.created_at_unix_ms, t2);
+
+        // Even a direct keyless capture at a newer timestamp preserves the key.
+        let record_t3 = record_for_test(&peer.agent, &peer.machine, t3, t3);
+        store
+            .evidence_wire
+            .capture(peer.agent.agent_id(), false, &record_t3.advert, t3, now);
+        let after_keyless = snapshot(&contacts, &store, now);
+        assert_eq!(after_keyless.len(), 1);
+        assert_eq!(after_keyless[0].1.bytes, record_t3.advert);
+        assert_eq!(after_keyless[0].1.created_at_unix_ms, t3);
+    }
+
+    #[tokio::test]
+    async fn sweep_removes_only_stale_advert_temp_files() {
+        let dir = tempfile::tempdir().expect("dir");
+        let stale_a = dir.path().join(format!(".{FILE_NAME}.123.0.tmp"));
+        let stale_b = dir.path().join(format!(".{FILE_NAME}.999.42.tmp"));
+        let live = path_in(dir.path());
+        let unrelated = dir.path().join(".other.tmp");
+
+        std::fs::write(&stale_a, b"stale a").expect("write stale a");
+        std::fs::write(&stale_b, b"stale b").expect("write stale b");
+        std::fs::write(&live, b"live").expect("write live");
+        std::fs::write(&unrelated, b"other").expect("write other");
+
+        sweep_stale_temp_files(dir.path()).await;
+
+        assert!(!stale_a.exists());
+        assert!(!stale_b.exists());
+        assert!(live.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[tokio::test]
+    async fn writer_suppresses_unchanged_writes_when_seeded() {
+        let dir = tempfile::tempdir().expect("dir");
+        let peer = Peer::new();
+        let now = now_unix_ms();
+        let store = Arc::new(CapabilityStore::new());
+        peer.ingest(&store, now);
+
+        let mut contact_store = ContactStore::new(dir.path().join("contacts.json"));
+        contact_store.set_trust(&peer.agent.agent_id(), TrustLevel::Known);
+        let initial_written = record_version(&snapshot(&contact_store, &store, now));
+
+        let contacts = Arc::new(tokio::sync::RwLock::new(contact_store));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let writes = Arc::new(AtomicU64::new(0));
+        let ctx = WriterContext {
+            data_dir: dir.path().to_path_buf(),
+            contacts,
+            store: Arc::clone(&store),
+            shutdown: shutdown.clone(),
+            debounce_delay: Duration::from_millis(30),
+            periodic_interval: Duration::from_millis(30),
+            shutdown_budget: SHUTDOWN_WRITE_BUDGET,
+            writes: Arc::clone(&writes),
+        };
+        let handle = tokio::spawn(run_writer(ctx, initial_written));
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        store.evidence_wire.advert_changed.notify_one();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        shutdown.cancel();
+        handle.await.expect("writer join");
+
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+        assert!(!path_in(dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn writer_coalesces_burst_of_advert_changes_within_debounce_window() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (p1, p2, p3) = (Peer::new(), Peer::new(), Peer::new());
+        let now = now_unix_ms();
+        let store = Arc::new(CapabilityStore::new());
+
+        let mut contact_store = ContactStore::new(dir.path().join("contacts.json"));
+        for peer in [&p1, &p2, &p3] {
+            contact_store.set_trust(&peer.agent.agent_id(), TrustLevel::Known);
+        }
+        let contacts = Arc::new(tokio::sync::RwLock::new(contact_store));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let writes = Arc::new(AtomicU64::new(0));
+        let ctx = WriterContext {
+            data_dir: dir.path().to_path_buf(),
+            contacts: Arc::clone(&contacts),
+            store: Arc::clone(&store),
+            shutdown: shutdown.clone(),
+            debounce_delay: Duration::from_millis(150),
+            periodic_interval: Duration::from_secs(60),
+            shutdown_budget: SHUTDOWN_WRITE_BUDGET,
+            writes: Arc::clone(&writes),
+        };
+        let handle = tokio::spawn(run_writer(ctx, Vec::new()));
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        p1.ingest(&store, now);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        p2.ingest(&store, now);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        p3.ingest(&store, now);
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while writes.load(Ordering::Relaxed) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "debounced write did not fire"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+
+        shutdown.cancel();
+        handle.await.expect("writer join");
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+
+        let reloaded = Arc::new(CapabilityStore::new());
+        let allowed = {
+            let guard = contacts.read().await;
+            non_blocked_contacts(&guard)
+        };
+        assert_eq!(
+            load_into(dir.path(), allowed, reloaded, SELF_AGENT).await,
+            3
+        );
     }
 }

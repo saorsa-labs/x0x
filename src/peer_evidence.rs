@@ -1850,12 +1850,15 @@ impl VerifiedWireCapture {
         timestamp: u64,
         now: u64,
     ) {
+        const PUBLIC_KEY_LEN: usize =
+            ant_quic::crypto::raw_public_keys::pqc::ML_DSA_65_PUBLIC_KEY_SIZE;
         if bytes.len()
             > if announcement {
                 ANNOUNCEMENT_CAP
             } else {
                 ADVERT_CAP
             }
+            || public_key.is_some_and(|pk| pk.len() != PUBLIC_KEY_LEN)
             || !fresh(timestamp, now, W_MS)
         {
             return;
@@ -1865,10 +1868,35 @@ impl VerifiedWireCapture {
         };
         entries.retain(|_, v| fresh(v.timestamp, now, W_MS));
         let key = (agent, u8::from(announcement));
-        if entries.get(&key).is_some_and(|v| v.timestamp >= timestamp) {
+        if let Some(existing) = entries.get_mut(&key) {
+            if existing.timestamp > timestamp {
+                return;
+            }
+            if existing.timestamp == timestamp {
+                if !announcement && existing.public_key.is_none() {
+                    if let Some(pk) = public_key {
+                        existing.public_key = Some(pk.to_vec());
+                        self.advert_changed.notify_one();
+                    }
+                }
+                return;
+            }
+            // AgentId = SHA-256(public_key), so an existing verified public_key
+            // remains valid for newer adverts of the same agent.
+            let kept_key = public_key
+                .map(<[u8]>::to_vec)
+                .or_else(|| existing.public_key.take());
+            let notify_advert = !announcement && kept_key.is_some();
+            existing.bytes = bytes.to_vec();
+            existing.timestamp = timestamp;
+            existing.public_key = kept_key;
+            self.changed.notify_one();
+            if notify_advert {
+                self.advert_changed.notify_one();
+            }
             return;
         }
-        if entries.len() >= RECORD_CAP * 2 && !entries.contains_key(&key) {
+        if entries.len() >= RECORD_CAP * 2 {
             if let Some(oldest) = entries
                 .iter()
                 .min_by_key(|(_, v)| v.timestamp)
@@ -1886,7 +1914,7 @@ impl VerifiedWireCapture {
             },
         );
         self.changed.notify_one();
-        if public_key.is_some() {
+        if !announcement && public_key.is_some() {
             self.advert_changed.notify_one();
         }
     }
@@ -3013,6 +3041,57 @@ mod tests {
         assert_eq!(cache.get(p.a(), true, NOW).unwrap(), r.announcement);
         assert_eq!(cache.get(p.a(), false, NOW).unwrap(), r.advert);
         assert!(cache.get(p.a(), false, NOW + W_MS + 1).is_none());
+    }
+
+    #[test]
+    fn capture_preserves_public_key_backfills_equal_timestamp_and_caps_key_len() {
+        let cache = VerifiedWireCapture::default();
+        let p1 = Peer::new();
+        let t1 = NOW - 20_000;
+        let t2 = NOW - 5_000;
+        let r1 = p1.record(t1, t1);
+        let r2 = p1.record(t2, t2);
+        cache.capture_advert(
+            p1.a(),
+            &r1.advert,
+            p1.agent.public_key().as_bytes(),
+            t1,
+            NOW,
+        );
+        // Newer keyless capture preserves the existing public key.
+        cache.capture(p1.a(), false, &r2.advert, t2, NOW);
+        let captured = cache.advert(p1.a(), NOW).expect("public key preserved");
+        assert_eq!(captured.bytes, r2.advert);
+        assert_eq!(captured.public_key, p1.agent.public_key().as_bytes());
+        assert_eq!(captured.created_at_unix_ms, t2);
+
+        // Equal-timestamp capture_advert backfills a missing public key.
+        let p2 = Peer::new();
+        let r3 = p2.record(t1, t1);
+        cache.capture(p2.a(), false, &r3.advert, t1, NOW);
+        assert!(cache.advert(p2.a(), NOW).is_none());
+        cache.capture_advert(
+            p2.a(),
+            &r3.advert,
+            p2.agent.public_key().as_bytes(),
+            t1,
+            NOW,
+        );
+        let backfilled = cache.advert(p2.a(), NOW).expect("public key backfilled");
+        assert_eq!(backfilled.bytes, r3.advert);
+        assert_eq!(backfilled.public_key, p2.agent.public_key().as_bytes());
+
+        // Self-enforcing ML-DSA-65 public key length cap rejects wrong-sized keys.
+        let p3 = Peer::new();
+        let r4 = p3.record(t1, t1);
+        let oversized =
+            vec![0xabu8; ant_quic::crypto::raw_public_keys::pqc::ML_DSA_65_PUBLIC_KEY_SIZE + 1];
+        cache.capture_advert(p3.a(), &r4.advert, &oversized, t1, NOW);
+        assert!(cache.advert(p3.a(), NOW).is_none());
+        assert!(cache.get(p3.a(), false, NOW).is_none());
+        cache.capture_advert(p3.a(), &r4.advert, &[0x11u8; 32], t1, NOW);
+        assert!(cache.advert(p3.a(), NOW).is_none());
+        assert!(cache.get(p3.a(), false, NOW).is_none());
     }
 
     #[test]
