@@ -64,10 +64,20 @@ pub fn daemon_running(instance: Option<&str>) -> bool {
 /// Best-effort check that a daemon for this instance is
 /// listening on the address in its `api.port` file. A stale file from a
 /// crashed daemon fails the connect, so it does not count as running.
-fn daemon_listening(name: Option<&str>) -> bool {
-    let Ok(port_file) = port_file_path(name) else {
-        return false;
-    };
+fn port_file_path_in(
+    config_base: Option<&Path>,
+    data_base: Option<&Path>,
+    name: Option<&str>,
+) -> PathBuf {
+    crate::server::resolve_daemon_data_dir_in(config_base, data_base, name).join("api.port")
+}
+
+fn daemon_listening_in(
+    config_base: Option<&Path>,
+    data_base: Option<&Path>,
+    name: Option<&str>,
+) -> bool {
+    let port_file = port_file_path_in(config_base, data_base, name);
     let Ok(addr) = std::fs::read_to_string(&port_file) else {
         return false;
     };
@@ -77,8 +87,16 @@ fn daemon_listening(name: Option<&str>) -> bool {
     std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok()
 }
 
+fn daemon_listening(name: Option<&str>) -> bool {
+    daemon_listening_in(
+        dirs::config_dir().as_deref(),
+        dirs::data_dir().as_deref(),
+        name,
+    )
+}
+
 pub(crate) fn port_file_path(name: Option<&str>) -> Result<std::path::PathBuf> {
-    Ok(crate::server::default_data_dir_for_instance(name).join("api.port"))
+    Ok(crate::server::resolve_daemon_data_dir(name).join("api.port"))
 }
 
 pub fn resolve_sync_data_dir(
@@ -566,6 +584,8 @@ where
         );
     }
 
+    let _rotate_lock = RotateLock::acquire(&target_key_path).await?;
+
     let read_path = source_key.unwrap_or(target_key_path.as_path());
     let keypair = load_user_keypair_from(read_path)
         .await
@@ -575,8 +595,6 @@ where
         .encode_hex(&new_user_id)
         .ok()
         .map(|w| w.to_string());
-
-    let _rotate_lock = RotateLock::acquire(&target_key_path).await?;
 
     let owner_path = OwnerProfile::path_for_key(&target_key_path);
     let existing_owner = OwnerProfile::load_from(&owner_path)
@@ -1542,5 +1560,93 @@ mod tests {
             .stored_value(crate::owner_sync::SyncKind::MachineNames, &key)
             .await
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn daemon_listening_and_port_file_honor_custom_data_dir() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_base = temp_dir.path().join("config");
+        let data_base = temp_dir.path().join("data");
+        let custom_default_data = temp_dir.path().join("custom-default-data");
+        let custom_alice_data = temp_dir.path().join("custom-alice-data");
+        std::fs::create_dir_all(config_base.join("x0x")).unwrap();
+        std::fs::create_dir_all(config_base.join("x0x-alice")).unwrap();
+        std::fs::create_dir_all(&custom_default_data).unwrap();
+        std::fs::create_dir_all(&custom_alice_data).unwrap();
+        std::fs::write(
+            config_base.join("x0x").join("config.toml"),
+            format!("data_dir = \"{}\"\n", custom_default_data.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            config_base.join("x0x-alice").join("config.toml"),
+            format!("data_dir = \"{}\"\n", custom_alice_data.display()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            port_file_path_in(Some(&config_base), Some(&data_base), None),
+            custom_default_data.join("api.port")
+        );
+        assert_eq!(
+            port_file_path_in(Some(&config_base), Some(&data_base), Some("alice")),
+            custom_alice_data.join("api.port")
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::fs::write(custom_default_data.join("api.port"), addr.to_string()).unwrap();
+
+        assert!(daemon_listening_in(
+            Some(&config_base),
+            Some(&data_base),
+            None
+        ));
+        assert!(!daemon_listening_in(
+            Some(&config_base),
+            Some(&data_base),
+            Some("alice")
+        ));
+
+        let err = adopt_with(
+            temp_dir.path().join("user.key"),
+            custom_default_data.clone(),
+            None,
+            None,
+            true,
+            |inst| daemon_listening_in(Some(&config_base), Some(&data_base), inst),
+            |_, _| Ok(true),
+        )
+        .await
+        .expect_err("must refuse when daemon is listening on custom data_dir api.port");
+        assert!(err.to_string().contains("stop"), "{err}");
+
+        drop(listener);
+        assert!(!daemon_listening_in(
+            Some(&config_base),
+            Some(&data_base),
+            None
+        ));
+    }
+
+    #[tokio::test]
+    async fn adopt_acquires_rotate_lock_before_reading_target_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target_key_path = temp_dir.path().join("user.key");
+        let data_dir = temp_dir.path().join("data");
+        let _held = RotateLock::acquire(&target_key_path).await.unwrap();
+
+        let err = adopt_with(
+            target_key_path,
+            data_dir,
+            None,
+            None,
+            true,
+            |_| false,
+            |_, _| Ok(true),
+        )
+        .await
+        .expect_err("lock contention must fail before reading missing target key");
+        assert!(err.to_string().contains("in progress"), "{err}");
     }
 }
