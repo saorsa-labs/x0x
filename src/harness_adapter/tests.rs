@@ -223,8 +223,24 @@ fn grok_same_owner_argv_matches_2644_byte_for_byte() {
 }
 
 #[test]
-fn gemini_agy_same_owner_argv_is_dash_p_prompt_like_today() {
-    for bin in ["gemini", "agy"] {
+fn gemini_agy_same_owner_argv_uses_verified_plan_lockdown() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "gemini",
+            &["--approval-mode", "plan", "-p", "You are ready."],
+        ),
+        (
+            "agy",
+            &[
+                "--mode",
+                "plan",
+                "--disable-slash-commands",
+                "-p",
+                "You are ready.",
+            ],
+        ),
+    ];
+    for &(bin, expected) in cases {
         let resolved =
             resolve_profile(&entry(bin, bin, None, false, ForeignWakeProfile::Off), None).unwrap();
         let plan = plan_launch(
@@ -241,7 +257,7 @@ fn gemini_agy_same_owner_argv_is_dash_p_prompt_like_today() {
             &no_env,
         )
         .unwrap();
-        assert_eq!(args_as_strings(&plan.args), ["-p", "You are ready."]);
+        assert_eq!(args_as_strings(&plan.args), expected, "bin={bin}");
         assert!(plan.stdin.is_none());
         assert_eq!(plan.reply_source, ReplySource::Stdout);
     }
@@ -2233,6 +2249,241 @@ fn every_hook_target_bin_has_a_builtin_profile() {
             "HookTarget {:?} (bin {:?}) has no inferred built-in profile",
             target.label,
             bin
+        );
+    }
+}
+
+#[test]
+fn lockdown_file_bins_are_builtin_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lockdown_bins = Vec::new();
+    for profile in BUILTIN_PROFILES {
+        let workdir = x0x_client::harness_workdir::ensure_harness_workdir(
+            dir.path(),
+            profile.name,
+            profile.bin,
+        )
+        .unwrap();
+        if std::fs::read_dir(&workdir).unwrap().next().is_some() {
+            lockdown_bins.push(profile.bin);
+        }
+    }
+    assert_eq!(lockdown_bins, ["claude", "grok"]);
+    for bin in lockdown_bins {
+        assert!(
+            BUILTIN_PROFILES.iter().any(|p| p.bin == bin),
+            "lockdown bin {bin:?} must be in BUILTIN_PROFILES"
+        );
+    }
+}
+
+#[test]
+fn x0x_api_compat_lists_match_adapter_table() {
+    use std::collections::BTreeSet;
+
+    let api_bins: BTreeSet<&str> = x0x_api::harness::ALLOWED_HARNESS_BINS
+        .iter()
+        .copied()
+        .collect();
+    let adapter_bins: BTreeSet<&str> = BUILTIN_PROFILES.iter().map(|p| p.bin).collect();
+    assert_eq!(api_bins, adapter_bins);
+    assert_eq!(
+        x0x_api::harness::ALLOWED_HARNESS_BINS.len(),
+        BUILTIN_PROFILES.len()
+    );
+
+    for bin in x0x_api::harness::ALLOWED_HARNESS_BINS
+        .iter()
+        .copied()
+        .chain(std::iter::once("unknown"))
+    {
+        let adapter = infer_builtin_for_bin(bin).map_or("unknown", |p| p.name);
+        assert_eq!(
+            x0x_api::harness::default_foreign_wake_for_bin(bin),
+            default_cross_owner(adapter),
+            "compat default mismatch for bin={bin:?} adapter={adapter:?}"
+        );
+    }
+}
+
+#[test]
+fn x0x_api_table_matches_builtin_profiles() {
+    use std::collections::BTreeSet;
+
+    let api_bins: BTreeSet<&str> = x0x_api::harness::ALLOWED_HARNESS_BINS
+        .iter()
+        .copied()
+        .collect();
+    let adapter_bins: BTreeSet<&str> = BUILTIN_PROFILES.iter().map(|p| p.bin).collect();
+    assert_eq!(api_bins, adapter_bins);
+    assert_eq!(
+        x0x_api::harness::ALLOWED_HARNESS_BINS.len(),
+        BUILTIN_PROFILES.len()
+    );
+
+    for profile in BUILTIN_PROFILES {
+        assert!(
+            x0x_api::harness::is_builtin_bin_exact(profile.bin),
+            "bin {:?} missing from is_builtin_bin_exact",
+            profile.bin
+        );
+    }
+    for non_builtin in ["sh", "CLAUDE", "claude.exe", ""] {
+        assert!(
+            !x0x_api::harness::is_builtin_bin_exact(non_builtin),
+            "non-builtin {non_builtin:?} must not pass is_builtin_bin_exact"
+        );
+    }
+
+    let display = x0x_api::harness::builtin_bins_display();
+    let display_parts: Vec<&str> = display.split(", ").collect();
+    let display_set: BTreeSet<&str> = display_parts.iter().copied().collect();
+    assert_eq!(display_parts.len(), BUILTIN_PROFILES.len());
+    assert_eq!(display_set, adapter_bins);
+    assert_eq!(CUSTOM_PROFILES_DIR, x0x_api::harness::CUSTOM_PROFILES_DIR);
+
+    for profile in BUILTIN_PROFILES {
+        let expected_inferred = profile.infer_from_bin.then_some(profile.name);
+        assert_eq!(
+            x0x_api::harness::infer_adapter_for_bin(profile.bin),
+            expected_inferred,
+            "inference mismatch for bin={:?}",
+            profile.bin
+        );
+        assert_eq!(
+            infer_builtin_for_bin(profile.bin).map(|p| p.name),
+            expected_inferred,
+            "adapter inference mismatch for bin={:?}",
+            profile.bin
+        );
+    }
+    assert_eq!(x0x_api::harness::infer_adapter_for_bin("amp"), None);
+    assert_eq!(
+        x0x_api::harness::infer_adapter_for_bin("cursor"),
+        Some("legacy")
+    );
+    for non_builtin in ["sh", "unknown", "", "CLAUDE"] {
+        assert_eq!(
+            x0x_api::harness::infer_adapter_for_bin(non_builtin),
+            None,
+            "unexpected inference for non-builtin {non_builtin:?}"
+        );
+    }
+
+    let api_foreign_adapters: BTreeSet<&str> = x0x_api::harness::FOREIGN_TEXT_ONLY_ADAPTERS
+        .iter()
+        .copied()
+        .collect();
+    let adapter_foreign_adapters: BTreeSet<&str> = BUILTIN_PROFILES
+        .iter()
+        .filter(|p| p.foreign_text_only.is_some())
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(api_foreign_adapters, adapter_foreign_adapters);
+    assert_eq!(
+        x0x_api::harness::FOREIGN_TEXT_ONLY_ADAPTERS.len(),
+        adapter_foreign_adapters.len()
+    );
+
+    for profile in BUILTIN_PROFILES {
+        let expected = if profile.foreign_text_only.is_some() {
+            (true, ForeignWakeProfile::TextOnly)
+        } else {
+            (false, ForeignWakeProfile::Off)
+        };
+        assert_eq!(
+            x0x_api::harness::cross_owner_default(profile.name),
+            expected,
+            "cross_owner_default mismatch for adapter={:?}",
+            profile.name
+        );
+        assert_eq!(
+            default_cross_owner(profile.name),
+            expected,
+            "default_cross_owner mismatch for adapter={:?}",
+            profile.name
+        );
+    }
+    for non_builtin in ["unknown", "custom", "mycli", ""] {
+        assert_eq!(
+            x0x_api::harness::cross_owner_default(non_builtin),
+            (false, ForeignWakeProfile::Off),
+            "unexpected cross_owner_default for {non_builtin:?}"
+        );
+    }
+}
+
+#[test]
+fn custom_profile_rejects_prompt_or_reply_flag_matching_denied_pair_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    for (idx, flag) in [
+        "--approval-mode",
+        "--Approval-Mode",
+        "--permission-mode",
+        "--sandbox",
+        "--auto",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for prompt_kind in ["argv", "file"] {
+            let name = format!("pairp{idx}{prompt_kind}");
+            let body = format!(
+                r#"
+schema_version = 1
+name = "{name}"
+bin = "{name}"
+bin_path = "{{BIN_PATH}}"
+
+[prompt]
+kind = "{prompt_kind}"
+flag = "{flag}"
+
+[reply]
+kind = "stdout"
+"#
+            );
+            write_custom_env(dir.path(), &name, &name, &body);
+            let err = load_custom_profile(dir.path(), &name).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CustomProfileError::Validation {
+                        field: "prompt.flag",
+                        ..
+                    }
+                ),
+                "expected prompt.flag Validation error for kind={prompt_kind} flag={flag}, got {err:?}"
+            );
+        }
+
+        let rname = format!("pairr{idx}");
+        let rbody = format!(
+            r#"
+schema_version = 1
+name = "{rname}"
+bin = "{rname}"
+bin_path = "{{BIN_PATH}}"
+
+[prompt]
+kind = "stdin"
+
+[reply]
+kind = "file"
+flag = "{flag}"
+"#
+        );
+        write_custom_env(dir.path(), &rname, &rname, &rbody);
+        let err = load_custom_profile(dir.path(), &rname).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CustomProfileError::Validation {
+                    field: "reply.flag",
+                    ..
+                }
+            ),
+            "expected reply.flag Validation error for flag={flag}, got {err:?}"
         );
     }
 }

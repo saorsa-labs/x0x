@@ -87,6 +87,13 @@ fn resolve_enrol_bin_path(
     explicit: Option<&str>,
 ) -> Result<(Option<String>, Option<String>)> {
     if let Some(raw) = explicit {
+        if !x0x_api::harness::is_builtin_bin_exact(bin) {
+            bail!(
+                "unsupported harness bin {bin:?}; built-in bins are [{}], or configure a custom profile at <data_dir>/{}/<name>.toml",
+                x0x_api::harness::builtin_bins_display(),
+                x0x_api::harness::CUSTOM_PROFILES_DIR
+            );
+        }
         let path = Path::new(raw);
         if !path.is_absolute() {
             bail!("--bin-path must be an absolute path: {raw:?}");

@@ -1,6 +1,3 @@
-// TODO(H2): remove once the supervisor wires plan_launch/resolve_profile; PR A uses cross_owner_gate/adapter_name.
-#![allow(dead_code)]
-
 //! Generic CLI harness adapter core (`x0x::harness_adapter`).
 //!
 //! Turns built-in or owner-configured custom CLI profiles plus wake context into
@@ -19,19 +16,17 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use x0x_api::harness::ForeignWakeProfile;
 
-// TODO(H2): remove unused re-export allows once PR A / H2 / H3 wire these items.
-#[allow(unused_imports)]
 pub(crate) use builtin::{
-    find_builtin, foreign_text_only_spec_for_bin, infer_builtin_for_bin, BuiltinProfile,
-    ForeignTextOnlySpec, StaticPromptInput, StaticReplySource, Verification, BUILTIN_PROFILES,
+    find_builtin, infer_builtin_for_bin, BuiltinProfile, ForeignTextOnlySpec, StaticPromptInput,
+    StaticReplySource, Verification,
 };
+#[allow(unused_imports)]
+pub(crate) use builtin::{foreign_text_only_spec_for_bin, BUILTIN_PROFILES};
 #[allow(unused_imports)]
 pub(crate) use custom::{load_custom_profile, CustomProfile, CustomProfileError};
 #[allow(unused_imports)]
 pub(crate) use env::EnvPlan;
-#[allow(unused_imports)]
 pub(crate) use plan::{plan_launch, LaunchPlan, PlanError, PromptInput, WakeInputs, WakeIsolation};
-#[allow(unused_imports)]
 pub(crate) use reply::{extract_reply, read_reply_file, ReplyError, ReplySource};
 
 /// Borrowed view of a `LocalHarnessEntry`.
@@ -42,6 +37,7 @@ pub(crate) use reply::{extract_reply, read_reply_file, ReplyError, ReplySource};
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AdapterEntry<'a> {
     /// Harness label.
+    #[allow(dead_code)]
     pub label: &'a str,
     /// Bare executable name.
     pub bin: &'a str,
@@ -139,6 +135,7 @@ pub(crate) enum EnrolDefault {
     /// Any adapter with a verified text-only spec defaults to `(true, TextOnly)`.
     OnWhenSpecPresent,
     /// Only `"claude"` defaults to `(true, TextOnly)`.
+    #[cfg_attr(not(test), allow(dead_code))]
     OnlyClaude,
 }
 
@@ -155,17 +152,11 @@ pub(crate) fn default_cross_owner_with(
     adapter: &str,
     policy: EnrolDefault,
 ) -> (bool, ForeignWakeProfile) {
-    let has_spec = find_builtin(adapter)
-        .and_then(|p| p.foreign_text_only)
-        .is_some();
-    let allow = match policy {
-        EnrolDefault::OnWhenSpecPresent => has_spec,
-        EnrolDefault::OnlyClaude => adapter == "claude" && has_spec,
-    };
-    if allow {
-        (true, ForeignWakeProfile::TextOnly)
-    } else {
-        (false, ForeignWakeProfile::Off)
+    let (has_spec, profile) = x0x_api::harness::cross_owner_default(adapter);
+    match policy {
+        EnrolDefault::OnWhenSpecPresent => (has_spec, profile),
+        EnrolDefault::OnlyClaude if adapter == "claude" && has_spec => (true, profile),
+        EnrolDefault::OnlyClaude => (false, ForeignWakeProfile::Off),
     }
 }
 
@@ -259,6 +250,7 @@ impl ResolvedProfile {
     }
 
     /// Returns whether this profile is verified against captured CLI help output.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_verified(&self) -> bool {
         matches!(self.verification, Verification::Verified { .. })
     }
@@ -292,6 +284,20 @@ pub(crate) enum AdapterError {
     /// Custom profile failed loading or validation.
     #[error(transparent)]
     CustomProfile(#[from] CustomProfileError),
+}
+
+impl AdapterError {
+    /// Audit outcome string recorded when profile resolution refuses a wake.
+    pub fn audit_outcome(&self) -> &'static str {
+        match self {
+            Self::CustomProfile(CustomProfileError::NotFound(_))
+            | Self::AdapterBinMismatch { .. }
+            | Self::UnverifiedRequiresExplicitAdapter { .. }
+            | Self::UnsupportedBin(_)
+            | Self::UnknownAdapter(_) => "refused_unsupported_cli",
+            Self::CustomProfile(_) => "refused_invalid_custom_profile",
+        }
+    }
 }
 
 /// Resolves an [`AdapterEntry`] to a [`ResolvedProfile`], re-reading and validating custom TOML

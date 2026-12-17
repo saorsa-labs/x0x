@@ -173,6 +173,7 @@ impl LaunchPlan {
     }
 
     /// Returns whether this plan requires a per-wake scratch directory.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn needs_scratch(&self) -> bool {
         self.prompt_file.is_some() || self.reply_file.is_some()
     }
