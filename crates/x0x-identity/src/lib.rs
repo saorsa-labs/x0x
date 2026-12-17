@@ -6,6 +6,7 @@ pub mod error;
 pub mod identity;
 pub mod mls_member;
 pub mod profile;
+pub mod recovery;
 pub mod rider;
 pub mod storage;
 
@@ -18,7 +19,10 @@ pub use identity::{
 pub use mls_member::{
     identity_from_seed, member_id_from_seed, prepare_member, suite, MlsMemberError, PreparedMember,
 };
-pub use profile::{OwnerProfile, OWNER_PROFILE_FILE};
+pub use profile::{
+    KeySource, OwnerProfile, KEY_SOURCE_PHRASE_V1, KEY_SOURCE_RANDOM, KEY_SOURCE_SEED,
+    OWNER_PROFILE_FILE,
+};
 pub use rider::{
     push_len_prefixed_str, rider_delegation_v2_bytes, sign_rider_delegation_v2, RiderSignError,
     RIDER_DELEGATION_V2_DOMAIN,
