@@ -887,10 +887,12 @@ mod enrol_owner_tests {
         .await
         .unwrap();
         assert_eq!(claude_state.cwd.as_deref(), Some(explicit_str.as_str()));
-        assert!(
-            !x0x_api::harness_workdir::harness_workdir_path(data_dir.path(), "claude", "claude")
-                .exists()
-        );
+        assert!(!x0x_api::harness_workdir::harness_workdir_path(
+            data_dir.path(),
+            "claude",
+            "claude"
+        )
+        .exists());
 
         // Simulate `renew`: passing prev.cwd preserves the explicit directory.
         let renewed = enrol_rider(
