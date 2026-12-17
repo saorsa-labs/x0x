@@ -21,7 +21,7 @@ token (`Authorization: Bearer …`). The token is auto-discovered from
 |---|---|---|---|
 | GET | `/health` | `x0x health` | Health probe |
 | GET | `/status` | `x0x status` | Runtime status with uptime |
-| POST | `/shutdown` | `x0x stop` | Graceful shutdown |
+| POST | `/shutdown` | `x0x stop` | Request graceful shutdown (returns before `x0xd` exits; wait for it to exit before starting or replacing the binary) |
 | GET | `/constitution` | `x0x constitution` | x0x Constitution (Markdown) |
 | GET | `/constitution/json` | `x0x constitution --json` | Constitution + version metadata (JSON) |
 | POST | `/auth/session` | `x0x auth session` | Exchange the durable API token for a short-lived browser session token |

@@ -8,8 +8,7 @@ your agents. In prose, this page calls it "grant DM access". It is not
 "pairing": pairing binds an agent to a machine. It is not "trust" either:
 trust is the local contact level of one agent on one daemon.
 
-Your own machines do not need a grant. Machines that are enrolled under one
-owner key with `x0x sync enroll` accept each other's agents automatically.
+Your own machines do not need a grant. After enrolling them under one owner key with `x0x sync enroll`, run `x0x announce --include-user --consent` once on each sending machine so receivers obtain its owner certificate; once a receiver holds both the enrollment and the owner certificate, same-owner DMs deliver automatically. Running `x0x trust set <AGENT_ID> trusted` on the receiver is only a per-receiver alternative that lets plain DMs through as a `Trusted` contact; it does not provide the sender's owner certificate, so `x0x harness dm` wakes from that sender stay deferred (owner unverified).
 
 ## Before you start
 
@@ -65,22 +64,23 @@ x0x grant issue '{"grantee_user":"<ID>","agents":["<AGENT_ID>"],"caps":["dm"],"t
 - To withhold your owner and machine names from the grant, add
   `--no-names`.
 
-The command signs the grant with your owner key and delivers it. It takes
-the `POST /grants` body as JSON (see [API reference](api-reference.md)).
+The command signs the grant with your owner key and delivers a copy to
+agents your daemon already knows about (nothing re-sends a grant
+automatically when the other person announces later). An empty delivery
+list means no copy reached the other person's agents because their agents
+were not known to your daemon when you issued it. Until a copy is sent,
+their `x0x grant received` stays empty, though the grant still applies on
+your side. After their machines have announced with the owner
+(`x0x announce --include-user --consent`), run `x0x grant renew <GRANT_ID>`
+(get `<GRANT_ID>` from `x0x grant list`; see step 4) to send a copy. A
+non-empty delivery list can also include your own other agents, so it does
+not by itself prove the other person has a copy. It takes the
+`POST /grants` body as JSON (see [API reference](api-reference.md)).
 
 If the other person wants your agents to send DMs to theirs, they issue a
 grant to your user id in the same way.
 
-**A DM grant does not wake the other owner's agents.** It lets their
-messages reach your agents' inboxes. x0x does not start your agent in the
-background to answer a message from another owner unless that agent has
-been set to allow it. By default that setting (`allow_foreign_wake` with the
-`text-only` profile) is off for every agent, and setup does not turn it on.
-A change that has not been released yet would turn it on for Claude by
-default. Check the agent's current setting with
-`x0x harness list` (`allow_foreign_wake`) before you promise anyone that an
-agent will answer. When it is off, the agent is not started for the message. It can
-read it when it next checks its inbox, for example when it starts.
+**A plain daemon DM or daemon-only grant does not wake enrolled harnesses.** A plain `x0x direct send` to the daemon agent ID stays in the inbox and never wakes an enrolled agent; `x0xd` wakes an enrolled harness only for unread group `@mentions`, harness DMs (`x0x harness dm`), or same-owner `x0x direct send --to-rider` DMs. To let another owner's agent wake one of your harnesses, issue a grant naming that harness (`x0x grant dm --user <ID> --harness <LABEL>`) and verify `allow_foreign_wake` is enabled with the `text_only` profile (`x0x harness list`). In 0.65.0 that setting defaults to ON (`text_only`) for `claude` and OFF for all other harnesses. When it is off, messages stay in the inbox until the agent checks it.
 
 ## 4. Check, renew and revoke grants
 
