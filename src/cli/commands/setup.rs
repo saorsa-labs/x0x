@@ -2992,20 +2992,14 @@ mod tests {
         assert!(script.asked.is_empty());
         assert!(out.contains("Setup will:"));
         assert!(out.contains("Locked-down working directories:"));
-        let expected_claude = x0x_api::harness_workdir::harness_workdir_path(
-            &rig.host.data_dir,
-            "claude",
-            "claude",
-        )
-        .display()
-        .to_string();
-        let expected_gemini = x0x_api::harness_workdir::harness_workdir_path(
-            &rig.host.data_dir,
-            "gemini",
-            "gemini",
-        )
-        .display()
-        .to_string();
+        let expected_claude =
+            x0x_api::harness_workdir::harness_workdir_path(&rig.host.data_dir, "claude", "claude")
+                .display()
+                .to_string();
+        let expected_gemini =
+            x0x_api::harness_workdir::harness_workdir_path(&rig.host.data_dir, "gemini", "gemini")
+                .display()
+                .to_string();
         assert!(out.contains(&expected_claude), "{out}");
         assert!(out.contains(&expected_gemini), "{out}");
         assert_eq!(report.agents[0].workdir, expected_claude);
@@ -3056,7 +3050,6 @@ mod tests {
                     }
                     other => panic!("unexpected agent {other}"),
                 }
-                other => panic!("unexpected agent {other}"),
             }
         }
 

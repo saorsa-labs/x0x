@@ -1941,9 +1941,11 @@ mod tests {
     type CliHandler = Box<dyn Fn(&[&str]) -> Result<ExitStatus>>;
 
     use super::*;
+    use crate::cli::commands::recovery_io::SecretPrompter;
     use std::cell::RefCell;
     use std::os::unix::fs::symlink;
     use std::os::unix::process::ExitStatusExt;
+    use x0x_identity::recovery;
     use ArtifactState as S;
 
     struct FakeCliRunner {
@@ -1975,6 +1977,7 @@ mod tests {
         interactive: bool,
         answers: Vec<Option<bool>>,
         asked: Vec<String>,
+        secret: UnusedSecretPrompter,
     }
     impl FakePrompter {
         fn tty(answers: Vec<Option<bool>>) -> Self {
@@ -1982,7 +1985,30 @@ mod tests {
                 interactive: true,
                 answers,
                 asked: Vec::new(),
+                secret: UnusedSecretPrompter,
             }
+        }
+    }
+    /// Integration tests never reach the owner-key phrase flow.
+    struct UnusedSecretPrompter;
+    impl SecretPrompter for UnusedSecretPrompter {
+        fn has_secret_terminal(&self) -> bool {
+            false
+        }
+        fn show_phrase_and_wait(&mut self, _phrase: &recovery::RecoveryPhrase) -> Result<()> {
+            bail!("unused in integration tests")
+        }
+        fn prompt_confirm_word(&mut self, _position: usize) -> Result<zeroize::Zeroizing<String>> {
+            bail!("unused in integration tests")
+        }
+        fn secret_note(&mut self, _message: &str) -> Result<()> {
+            Ok(())
+        }
+        fn read_recovery_phrase(&mut self) -> Result<zeroize::Zeroizing<String>> {
+            bail!("unused in integration tests")
+        }
+        fn read_seed_hex(&mut self) -> Result<zeroize::Zeroizing<String>> {
+            bail!("unused in integration tests")
         }
     }
     impl setup::Prompter for FakePrompter {
@@ -1999,6 +2025,12 @@ mod tests {
         }
         fn pause(&mut self, _t: &str, _out: &mut dyn Write) -> Result<()> {
             Ok(())
+        }
+        fn ask_owner_intent(&mut self, _out: &mut dyn Write) -> Result<Option<setup::OwnerIntent>> {
+            Ok(None)
+        }
+        fn secret(&mut self) -> &mut dyn SecretPrompter {
+            &mut self.secret
         }
     }
 

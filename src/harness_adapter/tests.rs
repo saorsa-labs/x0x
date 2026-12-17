@@ -2273,12 +2273,9 @@ fn lockdown_file_bins_are_builtin_profiles() {
     let dir = tempfile::tempdir().unwrap();
     let mut lockdown_bins = Vec::new();
     for profile in BUILTIN_PROFILES {
-        let workdir = x0x_api::harness_workdir::ensure_harness_workdir(
-            dir.path(),
-            profile.name,
-            profile.bin,
-        )
-        .unwrap();
+        let workdir =
+            x0x_api::harness_workdir::ensure_harness_workdir(dir.path(), profile.name, profile.bin)
+                .unwrap();
         if std::fs::read_dir(&workdir).unwrap().next().is_some() {
             lockdown_bins.push(profile.bin);
         }

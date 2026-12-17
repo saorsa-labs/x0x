@@ -345,8 +345,9 @@ curl "http://$API/stores/demo-store/note" -H "Authorization: Bearer $TOKEN"
 **Owner-to-owner only** over identity-gated, owner-signed ADR-0022 byte streams (no network archive).
 
 ```bash
-# user.key is the owner secret (setup gives no seed/recovery phrase — back up the file;
-# --from-seed only re-derives from a 64-hex seed chosen at creation). Move it only over
+# user.key is the owner secret (a random-key owner, as `setup --yes` creates, has no recovery phrase — back up the file;
+# with a recovery phrase, run `x0x user-id create --recover` on each machine instead of copying;
+# --from-seed only re-derives from a 64-hex seed chosen at creation). Otherwise move it only over
 # a private encrypted channel, chmod 600 ~/.x0x/user.key, run x0x stop, wait for x0xd
 # to exit (x0x stop returns early), then start x0xd (running x0xd ignores copied user.key).
 # Pair each new machine once with ONE linked machine (N machines; sync spreads to all others):
