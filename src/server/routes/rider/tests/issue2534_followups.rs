@@ -1453,7 +1453,7 @@ async fn pinned_contact_after_restart_uses_evidence_store() {
     let local = Local::at_dir_with_history(dir.path(), owner, false).await;
     let store = local.start_evidence().await;
 
-    let admitted = require_owner_allows_dm(&local.state, &pinned_match.id())
+    let admitted = require_owner_allows_dm(&local.state, &pinned_match.id(), None)
         .await
         .expect("pinned contact matching retained evidence machine must be admitted after restart");
     assert_eq!(admitted, Some(pinned_match.machine));
@@ -1465,7 +1465,7 @@ async fn pinned_contact_after_restart_uses_evidence_store() {
     assert!(!busy);
     assert_eq!(inbound_decision, x0x::trust::TrustDecision::Accept);
 
-    let err = require_owner_allows_dm(&local.state, &pinned_mismatch.id())
+    let err = require_owner_allows_dm(&local.state, &pinned_mismatch.id(), None)
         .await
         .expect_err("pinned contact with mismatched evidence machine must refuse");
     assert_eq!(err.status(), StatusCode::FORBIDDEN);
@@ -1475,7 +1475,7 @@ async fn pinned_contact_after_restart_uses_evidence_store() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["reason"], "target_machine_mismatch");
 
-    let err = require_owner_allows_dm(&local.state, &pinned_missing.id())
+    let err = require_owner_allows_dm(&local.state, &pinned_missing.id(), None)
         .await
         .expect_err("pinned contact with no evidence after restart must refuse");
     assert_eq!(err.status(), StatusCode::FORBIDDEN);
@@ -1487,7 +1487,7 @@ async fn pinned_contact_after_restart_uses_evidence_store() {
 
     // Busy evidence store returns 503 trust_evidence_busy for the pinned contact.
     let _held = store.hold_state_for_testing();
-    let err = require_owner_allows_dm(&local.state, &pinned_match.id())
+    let err = require_owner_allows_dm(&local.state, &pinned_match.id(), None)
         .await
         .expect_err("busy evidence store must return 503 for pinned contact");
     assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);

@@ -2337,49 +2337,361 @@ fn verify_refresh_v2_pop(
     ))
 }
 
+/// Policy switch for decision D3 (16 Dec 2026): one grant covers both ways —
+/// whether an active, unrevoked received `ShareCap::Dm` grant from a verified
+/// grantor who is a Known or Trusted contact authorizes outbound rider DMs
+/// (`POST /rider/dm/send`) to the grantor's covered target daemon. Setting this
+/// to `false` restores issued-only grant behaviour.
+pub(crate) const RECEIVED_DM_GRANT_ALLOWS_OUTBOUND: bool = true;
+
+/// Matches the grantor's inbound `ShareGrantStore::candidates_in` check:
+/// listing `target_daemon` covers that daemon and its riders, while a grant
+/// naming only a sub-agent without `target_daemon` does not cover the target.
+fn grant_covers_target(
+    grant: &x0x::share_grant::ShareGrant,
+    target_daemon: &x0x::identity::AgentId,
+) -> bool {
+    grant.agents.contains(target_daemon)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn received_dm_grant_admits_target(
+    allow_received_grant: bool,
+    candidates: &[x0x::share_grant::ShareGrant],
+    local_owner: Option<x0x::identity::UserId>,
+    local_agent: x0x::identity::AgentId,
+    target_owner: x0x::identity::UserId,
+    target_daemon: &x0x::identity::AgentId,
+    target_sub_agent: Option<&x0x::identity::AgentId>,
+    revoked: &x0x::revocation::RevocationSet,
+    now_unix: u64,
+) -> bool {
+    if !allow_received_grant || now_unix == 0 || revoked.revocation_resync_required() {
+        return false;
+    }
+    if revoked.is_agent_revoked(target_daemon)
+        || target_sub_agent.is_some_and(|sub| revoked.is_agent_revoked(sub))
+    {
+        return false;
+    }
+    candidates.iter().any(|grant| {
+        let grantee_is_us = match grant.grantee {
+            x0x::share_grant::Grantee::Agent(agent) => agent == local_agent,
+            x0x::share_grant::Grantee::User(user) => local_owner == Some(user),
+        };
+        grantee_is_us
+            && grant.owner == target_owner
+            && grant.is_active_at(now_unix)
+            && grant.caps.contains(&x0x::share_grant::ShareCap::Dm)
+            && !revoked.is_share_grant_revoked(&grant.grant_id, &grant.owner)
+            && grant_covers_target(grant, target_daemon)
+    })
+}
+
+fn target_blocked_error(detail: &str) -> Response {
+    api_error_with_reason(StatusCode::FORBIDDEN, detail, "target_blocked").into_response()
+}
+
+fn revocation_resync_error() -> Response {
+    api_error_with_reason(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "revocation state requires resync; retry the send",
+        "trust_evidence_busy",
+    )
+    .into_response()
+}
+
+/// Mirrors ADR 0079's `names::owner_is_known_or_trusted_contact`, adding
+/// retained-evidence fallback so grantor standing survives restarts and
+/// returning `NonblockingEval::Busy` when evidence is not ready or contended.
+#[allow(clippy::result_large_err)]
+async fn grantor_is_known_or_trusted_contact(
+    state: &AppState,
+    owner: x0x::identity::UserId,
+    verified_target: &x0x::identity::AgentId,
+    now_unix: u64,
+) -> Result<crate::owner_trust::NonblockingEval<bool>, Response> {
+    let candidates: Vec<x0x::identity::AgentId> = {
+        let contacts = state.contacts.read().await;
+        contacts
+            .list()
+            .into_iter()
+            .filter(|c| {
+                !contacts.is_revoked(&c.agent_id)
+                    && matches!(
+                        c.trust_level,
+                        x0x::contacts::TrustLevel::Known | x0x::contacts::TrustLevel::Trusted
+                    )
+            })
+            .map(|c| c.agent_id)
+            .collect()
+    };
+    if candidates.is_empty() {
+        return Ok(crate::owner_trust::NonblockingEval::Done(false));
+    }
+    if candidates.contains(verified_target) {
+        return Ok(crate::owner_trust::NonblockingEval::Done(true));
+    }
+    let cached: Vec<(
+        x0x::identity::AgentId,
+        Option<(x0x::identity::AgentCertificate, x0x::identity::MachineId)>,
+    )> = {
+        let cache_arc = state.agent.identity_discovery_cache();
+        let cache = cache_arc.read().await;
+        candidates
+            .into_iter()
+            .map(|agent_id| {
+                let entry = cache.get(&agent_id).and_then(|e| {
+                    e.agent_certificate
+                        .as_ref()
+                        .map(|cert| (cert.clone(), e.machine_id))
+                });
+                (agent_id, entry)
+            })
+            .collect()
+    };
+    let evidence = state.agent.owner_trust().evidence();
+    let now_ms = now_unix.saturating_mul(1_000);
+    let mut saw_busy = false;
+    let mut resolved = Vec::new();
+    for (agent_id, entry) in cached {
+        if let Some((cert, machine_id)) = entry {
+            resolved.push((agent_id, cert, machine_id));
+            continue;
+        }
+        match evidence.as_deref() {
+            Some(runtime) if !runtime.ready_now() => {
+                saw_busy = true;
+            }
+            Some(runtime) => match runtime.try_usable_agent(agent_id, now_ms) {
+                Ok(Some(view)) => {
+                    if let Some(cert) = view.certificate.clone() {
+                        resolved.push((agent_id, cert, view.announcement.machine_id));
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    saw_busy = true;
+                }
+            },
+            None => {}
+        }
+    }
+    let matched = {
+        let revocation_arc = state.agent.revocation_set();
+        let revocations = revocation_arc.read().await;
+        if revocations.revocation_resync_required() {
+            return Err(revocation_resync_error());
+        }
+        resolved.into_iter().any(|(agent_id, cert, machine_id)| {
+            let revoked = revocations.is_agent_revoked(&agent_id)
+                || revocations.is_machine_revoked(&machine_id)
+                || revocations.is_binding_revoked(&agent_id, &machine_id);
+            x0x::owner_trust::certificate_chains_to_owner(
+                &owner, &agent_id, &cert, revoked, now_unix,
+            )
+        })
+    };
+    if matched {
+        Ok(crate::owner_trust::NonblockingEval::Done(true))
+    } else if saw_busy {
+        Ok(crate::owner_trust::NonblockingEval::Busy)
+    } else {
+        Ok(crate::owner_trust::NonblockingEval::Done(false))
+    }
+}
+
+#[allow(clippy::result_large_err)]
+async fn received_dm_grant_allows_outbound(
+    state: &AppState,
+    target: &x0x::identity::AgentId,
+    machine: &x0x::identity::MachineId,
+    target_sub_agent: Option<&x0x::identity::AgentId>,
+) -> Result<crate::owner_trust::NonblockingEval<bool>, Response> {
+    let owner_trust = state.agent.owner_trust();
+    let Some(store) = owner_trust.share_grant_store() else {
+        return Ok(crate::owner_trust::NonblockingEval::Done(false));
+    };
+    let now_unix = owner_trust.now_unix_secs();
+    if now_unix == 0 {
+        return Ok(crate::owner_trust::NonblockingEval::Done(false));
+    }
+    let evaluated_at = std::time::Instant::now();
+    let deadline = tokio::time::Instant::now() + x0x::share_grant::EVIDENCE_READ_BUDGET;
+    let candidates = match store
+        .received_dm_candidates_before(*target, now_unix, deadline)
+        .await
+    {
+        Ok(candidates) => candidates,
+        Err(()) => return Ok(crate::owner_trust::NonblockingEval::Busy),
+    };
+    let local_owner = store.local_owner();
+    let local_agent = store.local_agent();
+    if candidates.is_empty() {
+        return Ok(crate::owner_trust::NonblockingEval::Done(false));
+    }
+    if let Some(sub) = target_sub_agent {
+        {
+            let contacts = state.contacts.read().await;
+            if contacts.is_revoked(sub)
+                || contacts
+                    .get(sub)
+                    .is_some_and(|c| c.trust_level == x0x::contacts::TrustLevel::Blocked)
+            {
+                return Err(target_blocked_error(
+                    "the target sub-agent is blocked or revoked",
+                ));
+            }
+        }
+        let revoked = state.agent.revocation_set();
+        let revoked = revoked.read().await;
+        if revoked.revocation_resync_required() {
+            return Err(revocation_resync_error());
+        }
+        if revoked.is_agent_revoked(sub) || revoked.is_binding_revoked(sub, machine) {
+            return Err(target_blocked_error("the target sub-agent is revoked"));
+        }
+    }
+    let cache = state.agent.identity_discovery_cache();
+    let revoked_set = state.agent.revocation_set();
+    let target_owner = match owner_trust
+        .try_verified_sender_owner(cache.as_ref(), revoked_set.as_ref(), target, machine)
+        .await
+    {
+        crate::owner_trust::NonblockingEval::Busy => {
+            return Ok(crate::owner_trust::NonblockingEval::Busy);
+        }
+        crate::owner_trust::NonblockingEval::Done(None) => {
+            if revoked_set.read().await.revocation_resync_required() {
+                return Err(revocation_resync_error());
+            }
+            return Ok(crate::owner_trust::NonblockingEval::Done(false));
+        }
+        crate::owner_trust::NonblockingEval::Done(Some(owner)) => owner,
+    };
+    let now_unix = now_unix.saturating_add(evaluated_at.elapsed().as_secs());
+    {
+        let revoked = revoked_set.read().await;
+        if revoked.revocation_resync_required() {
+            return Err(revocation_resync_error());
+        }
+        if revoked.is_agent_revoked(target)
+            || revoked.is_machine_revoked(machine)
+            || revoked.is_binding_revoked(target, machine)
+            || target_sub_agent.is_some_and(|sub| {
+                revoked.is_agent_revoked(sub) || revoked.is_binding_revoked(sub, machine)
+            })
+        {
+            return Err(target_blocked_error(
+                "the target daemon or sub-agent is revoked",
+            ));
+        }
+        if !received_dm_grant_admits_target(
+            true,
+            &candidates,
+            local_owner,
+            local_agent,
+            target_owner,
+            target,
+            target_sub_agent,
+            &revoked,
+            now_unix,
+        ) {
+            return Ok(crate::owner_trust::NonblockingEval::Done(false));
+        }
+    }
+    match grantor_is_known_or_trusted_contact(state, target_owner, target, now_unix).await? {
+        crate::owner_trust::NonblockingEval::Done(true) => {}
+        crate::owner_trust::NonblockingEval::Done(false) => {
+            return Ok(crate::owner_trust::NonblockingEval::Done(false));
+        }
+        crate::owner_trust::NonblockingEval::Busy => {
+            return Ok(crate::owner_trust::NonblockingEval::Busy);
+        }
+    }
+    // Final contact read, as in `OwnerTrust::grant_access_eval`: a `Blocked` or
+    // re-pin that landed while the grant was being evaluated still wins.
+    let contacts = state.contacts.read().await;
+    if contacts.is_revoked(target)
+        || target_sub_agent.is_some_and(|sub| {
+            contacts.is_revoked(sub)
+                || contacts
+                    .get(sub)
+                    .is_some_and(|c| c.trust_level == x0x::contacts::TrustLevel::Blocked)
+        })
+    {
+        return Err(target_blocked_error(
+            "the target daemon or sub-agent is blocked or revoked",
+        ));
+    }
+    let contact_decision =
+        x0x::trust::TrustEvaluator::new(&contacts).evaluate(&x0x::trust::TrustContext {
+            agent_id: target,
+            machine_id: machine,
+        });
+    match contact_decision {
+        x0x::trust::TrustDecision::RejectBlocked => Err(target_blocked_error(
+            "the owner has blocked the target daemon",
+        )),
+        x0x::trust::TrustDecision::RejectMachineMismatch => Err(api_error_with_reason(
+            StatusCode::FORBIDDEN,
+            "the target daemon is pinned to a machine that no authority store names for it",
+            "target_machine_mismatch",
+        )
+        .into_response()),
+        _ => Ok(crate::owner_trust::NonblockingEval::Done(true)),
+    }
+}
+
 /// The owner's allow policy for a rider DM to the daemon `target`.
 ///
-/// It is the ladder the DM gate runs on inbound DMs, so a rider can write
-/// only to a daemon whose DMs this daemon delivers: this daemon, a same-owner
-/// agent (owner trust), a `Trusted` or pinned contact, or a holder of a
-/// current `Dm` ShareGrant. Every other target is refused with `403` and a
-/// reason. Returns the admitted target machine when an authority store names
-/// one, so `rider_dm_send` binds delivery to that machine.
+/// It is the ladder the DM gate runs on inbound DMs (this daemon, a same-owner
+/// agent via owner trust, a `Trusted` or pinned contact, or a holder of a
+/// current issued `Dm` ShareGrant), plus — when
+/// [`RECEIVED_DM_GRANT_ALLOWS_OUTBOUND`] is enabled — an active, unrevoked,
+/// received `Dm` ShareGrant whose verified grantor is a Known or Trusted
+/// contact, owns `target`, and whose scope covers `target` (covering its riders
+/// too, while blocked or revoked `target_sub_agent` still denies). Every other
+/// target is refused with `403` and a reason. Returns the admitted target
+/// machine when an authority store names one, so `rider_dm_send` binds
+/// delivery to that machine.
 #[allow(clippy::result_large_err)]
 async fn require_owner_allows_dm(
     state: &AppState,
     target: &x0x::identity::AgentId,
+    target_sub_agent: Option<&x0x::identity::AgentId>,
+) -> Result<Option<x0x::identity::MachineId>, Response> {
+    require_owner_allows_dm_with_policy(
+        state,
+        target,
+        target_sub_agent,
+        RECEIVED_DM_GRANT_ALLOWS_OUTBOUND,
+    )
+    .await
+}
+
+#[allow(clippy::result_large_err)]
+async fn require_owner_allows_dm_with_policy(
+    state: &AppState,
+    target: &x0x::identity::AgentId,
+    target_sub_agent: Option<&x0x::identity::AgentId>,
+    allow_received_grant: bool,
 ) -> Result<Option<x0x::identity::MachineId>, Response> {
     {
         let revoked = state.agent.revocation_set();
         let revoked = revoked.read().await;
         if revoked.revocation_resync_required() {
-            return Err(api_error_with_reason(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "revocation state requires resync; retry the send",
-                "trust_evidence_busy",
-            )
-            .into_response());
+            return Err(revocation_resync_error());
         }
         if revoked.is_agent_revoked(target) {
-            return Err(api_error_with_reason(
-                StatusCode::FORBIDDEN,
-                "the target daemon is revoked",
-                "target_blocked",
-            )
-            .into_response());
+            return Err(target_blocked_error("the target daemon is revoked"));
         }
     }
     if *target == state.agent.agent_id() {
         return Ok(None);
     }
     if state.contacts.read().await.is_revoked(target) {
-        return Err(api_error_with_reason(
-            StatusCode::FORBIDDEN,
-            "the target daemon is revoked",
-            "target_blocked",
-        )
-        .into_response());
+        return Err(target_blocked_error("the target daemon is revoked"));
     }
     let (admitted_machine, (decision, evidence_busy)) = match state
         .agent
@@ -2392,32 +2704,39 @@ async fn require_owner_allows_dm(
                 let revoked = state.agent.revocation_set();
                 let revoked = revoked.read().await;
                 if revoked.revocation_resync_required() {
-                    return Err(api_error_with_reason(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "revocation state requires resync; retry the send",
-                        "trust_evidence_busy",
-                    )
-                    .into_response());
+                    return Err(revocation_resync_error());
                 }
                 if revoked.is_agent_revoked(target)
                     || revoked.is_machine_revoked(&machine)
                     || revoked.is_binding_revoked(target, &machine)
                 {
-                    return Err(api_error_with_reason(
-                        StatusCode::FORBIDDEN,
-                        "the target daemon is revoked",
-                        "target_blocked",
-                    )
-                    .into_response());
+                    return Err(target_blocked_error("the target daemon is revoked"));
                 }
             }
-            (
-                Some(machine),
-                state
-                    .agent
-                    .dm_allow_decision_nonblocking(target, &machine)
-                    .await,
-            )
+            let (mut decision, mut evidence_busy) = state
+                .agent
+                .dm_allow_decision_nonblocking(target, &machine)
+                .await;
+            if allow_received_grant
+                && !evidence_busy
+                && matches!(
+                    decision,
+                    x0x::trust::TrustDecision::Unknown | x0x::trust::TrustDecision::AcceptWithFlag
+                )
+            {
+                match received_dm_grant_allows_outbound(state, target, &machine, target_sub_agent)
+                    .await?
+                {
+                    crate::owner_trust::NonblockingEval::Done(true) => {
+                        decision = x0x::trust::TrustDecision::Accept;
+                    }
+                    crate::owner_trust::NonblockingEval::Done(false) => {}
+                    crate::owner_trust::NonblockingEval::Busy => {
+                        evidence_busy = true;
+                    }
+                }
+            }
+            (Some(machine), (decision, evidence_busy))
         }
         crate::owner_trust::NonblockingEval::Done(None) => {
             let contacts = state.contacts.read().await;
@@ -2458,10 +2777,9 @@ async fn require_owner_allows_dm(
     };
     let (reason, detail) = match decision {
         x0x::trust::TrustDecision::Accept => return Ok(admitted_machine),
-        x0x::trust::TrustDecision::RejectBlocked => (
-            "target_blocked",
-            "the owner has blocked the target daemon",
-        ),
+        x0x::trust::TrustDecision::RejectBlocked => {
+            ("target_blocked", "the owner has blocked the target daemon")
+        }
         _ if evidence_busy => {
             return Err(api_error_with_reason(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2509,9 +2827,13 @@ pub(in crate::server) async fn rider_dm_send(
         Ok(id) => id,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, e).into_response(),
     };
-    if parse_agent_id_hex(&req.target_sub_agent_id).is_err() {
-        return api_error(StatusCode::BAD_REQUEST, "invalid target_sub_agent_id").into_response();
-    }
+    let target_sub_agent = match parse_agent_id_hex(&req.target_sub_agent_id) {
+        Ok(id) => id,
+        Err(_) => {
+            return api_error(StatusCode::BAD_REQUEST, "invalid target_sub_agent_id")
+                .into_response();
+        }
+    };
     let record = match resolve_live_rider_record(&state, token_id, &sub_agent_id).await {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -2541,18 +2863,19 @@ pub(in crate::server) async fn rider_dm_send(
         )
         .into_response();
     }
-    let admitted_machine = match require_owner_allows_dm(&state, &target_daemon).await {
-        Ok(machine) => machine,
-        Err(refusal) => {
-            tracing::info!(
-                sub_agent = %sub_agent_id,
-                target_daemon = %req.daemon_agent_id,
-                status = %refusal.status(),
-                "rider DM not sent: the owner's allow policy did not admit the target daemon"
-            );
-            return refusal;
-        }
-    };
+    let admitted_machine =
+        match require_owner_allows_dm(&state, &target_daemon, Some(&target_sub_agent)).await {
+            Ok(machine) => machine,
+            Err(refusal) => {
+                tracing::info!(
+                    sub_agent = %sub_agent_id,
+                    target_daemon = %req.daemon_agent_id,
+                    status = %refusal.status(),
+                    "rider DM not sent: the owner's allow policy did not admit the target daemon"
+                );
+                return refusal;
+            }
+        };
     let envelope = RiderDmEnvelope {
         version: RIDER_DM_ENVELOPE_VERSION,
         content_type: RIDER_DM_CONTENT_TYPE.to_string(),
