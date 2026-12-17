@@ -104,6 +104,7 @@ cargo install --git https://github.com/saorsa-labs/x0x --tag v0.62.1 --locked --
 ```bash
 x0x health                # {"ok":true,"status":"healthy","version":"...","peers":...}
 x0x status                # uptime, peer count, connectivity summary
+x0x doctor                # first thing to run when an install does not work (keys, store, connectivity, upgrade)
 x0x gui                   # open the built-in web GUI in your browser
 x0x start                 # start x0xd in the background
 x0x stop                  # gracefully stop x0xd
@@ -255,9 +256,10 @@ x0x is built around a **human owner**, their **machines**, and their **agents**:
 Without a user key, x0x works as a standalone agent on the mesh. Creating a user key makes your install **owned** — unlocking your **Home** space, **profile names**, **sub-agents**, **cross-machine sync**, **owner trust**, and **share grants**:
 
 ```bash
-# 1. Create your owner identity keypair (~/.x0x/user.key) and restart
+# 1. Create your owner identity keypair (~/.x0x/user.key), stop x0xd, wait for it to exit, and restart
 x0x user-id create
-x0x stop && x0x start
+x0x stop                  # wait until the old x0xd process exits before starting
+x0x start
 x0x agent user-id                    # prints your 64-hex UserId
 
 # 2. Set your names (display_name is broadcast; human_name labels your card & Home)
@@ -271,7 +273,9 @@ x0x home rename "Alice's Home"
 
 ### Adding a second machine
 
-Copy `~/.x0x/user.key` to the second machine (or re-derive it deterministically with `x0x user-id create --from-seed <HEX>`), start `x0xd`, and enroll both machines **bilaterally** (each daemon dials and accepts sync only from machines in its own device set):
+Copy `~/.x0x/user.key` to the second machine (or re-derive it deterministically with `x0x user-id create --from-seed <HEX>`). `user.key` **is** the owner identity — it signs agent certificates, device enrollments, and share grants, and x0x cannot recover it if lost. Keep the file mode `600` and delete any temporary copies. If `x0xd` is already running on the second machine, stop it, **wait for the old daemon process to exit**, and then run `x0x start` — a running daemon does not pick up a copied `user.key` (`x0x agent user-id` stays `null`).
+
+Next, run `x0x sync enroll` on **both** machines (each daemon dials and accepts sync only from machines in its own enrolled device set):
 
 ```bash
 # On machine A (enroll A, then B's machine ID):
@@ -286,12 +290,19 @@ x0x sync enroll <A_MACHINE_ID>
 x0x sync devices
 ```
 
-Once enrolled under the same owner key, your machines gain **owner trust** automatically — no manual contact entries needed between your own devices.
+A same-owner DM delivers with no `x0x trust set`, no request accept, and no grant — **but only once the receiving machine holds the sender's owner certificate**. Enrolling alone (and the owner-certificate journal, which records digests only) is not enough; until the recipient holds that certificate, `x0x direct send` returns **403 `recipient_rejected`** (`reject_unverified_sender`). Today the certificate reaches the recipient in one of two ways:
 
-To bring the second machine into your canonical **Home** space:
+1. A consented identity announce (`x0x announce --include-user --consent`) run on the **sending** machine (run once on each machine that will send), or
+2. A direct connection between the two daemons, which is timing-dependent and must not be relied on — waiting or restarting alone does not reliably clear `403 reject_unverified_sender`.
+
+> **Public disclosure warning:** `x0x announce --include-user --consent` **publishes your `user_id` and its link to this agent to the whole network on a public topic**. That consent persists across restarts. `x0x announce --withdraw-consent` stops further announces, **but cannot erase earlier broadcasts**. Treat this as the current workaround while owner certificates do not travel privately. If you want to avoid network disclosure, the private alternative today is to run `x0x trust set <AGENT_ID> trusted` on the **receiving** machine.
+
+Note: `x0x trust evaluate <AGENT_ID> <MACHINE_ID>` reads the contact list only, so it shows `Unknown` for your own other machine even when same-owner DMs deliver — that is expected.
+
+To bring the second machine into your canonical **Home** space, run `x0x home` on each machine first. Home may already be canonical on the other machine (starting the second daemon can provision Home there first), in which case `x0x home seat` returns HTTP `409` (`elsewhere`) — follow the CLI hint printed by `x0x home` to seat on the canonical machine and join from the other. When machine A holds Home:
 
 ```bash
-# 1. On the new machine (B), announce once with your owner identity so A can verify your cert:
+# 1. On the new machine (B), announce once if using consented announces (publishes user_id + agent link publicly — see warning above), or trust B on A:
 x0x announce --include-user --consent
 
 # 2. On the machine holding Home (A), mint a single-agent Home invite:
@@ -316,12 +327,16 @@ Your identity is an ML-DSA-65 keypair. Share it as a signed card link (binding y
 x0x agent card "Alice"
 
 # Import a collaborator's card (verifies signature; never downgrades existing trust)
+# `--trust known` records the contact only; it does NOT deliver direct messages.
 x0x agent import 'x0x://agent/...' --trust known
 
 # List contacts & adjust trust (blocked | unknown | known | trusted)
+# Run `trusted` on the recipient to deliver DMs directly (or grant `dm` access).
 x0x contacts
 x0x trust set <AGENT_ID> trusted
 ```
+
+`known` evaluates to `AcceptWithFlag`, not `Accept`, so it does **not** deliver DMs directly: inbound DMs from a `known` contact are held as a DM request (`queued_pending_approval` with a verified owner certificate) or refused (`reject_unverified_sender` without one), and sending to a `known` target via rider DM gets `403 target_not_allowed`. Only `Trusted` contacts, verified same-owner agents, or holders of a current `dm` share grant deliver DMs directly. Run `x0x trust set <AGENT_ID> trusted` on the **recipient** (or accept the request with `x0x direct requests accept <id>`).
 
 **Machine pinning:** pin an agent to its expected hardware so a stolen key appearing on a different machine is rejected:
 

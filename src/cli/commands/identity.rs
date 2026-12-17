@@ -161,7 +161,11 @@ pub async fn card(
                 eprintln!("  {link}\n");
                 eprintln!("{}\n", card_reveal_note(card_val));
                 eprintln!("Share this link with anyone — they can import it with:");
-                eprintln!("  x0x agent import <link>\n");
+                eprintln!("  x0x agent import <link> --trust known");
+                eprintln!(
+                    "That records the contact only (does not deliver DMs); on the recipient run:"
+                );
+                eprintln!("  x0x trust set <agent_id> trusted\n");
             }
         }
         print_value(client.format(), &resp);
@@ -273,7 +277,8 @@ fn card_summary(resp: &serde_json::Value) -> (String, Option<&str>) {
     let link = resp.get("link").and_then(|v| v.as_str());
     if link.is_some() {
         out.push_str(&format!(
-            "\n{}\nShare the link below. Others import it with: x0x agent import <link>\n\
+            "\n{}\nShare the link below. Others import it with: x0x agent import <link> --trust known\n\
+             That records the contact only (does not deliver DMs); on the recipient run: x0x trust set <agent_id> trusted\n\
              Full card: x0x agent card --verbose\n",
             card_reveal_note(card),
         ));
@@ -306,7 +311,26 @@ pub async fn import_card(
     }
     let resp = client.post("/agent/card/import", &body).await?;
     print_value(client.format(), &resp);
+    if let Some(hint) = import_known_hint(&resp) {
+        eprintln!("{hint}");
+    }
     Ok(())
+}
+
+/// Hint printed on stderr when `x0x agent import` records a contact at `known`.
+pub(crate) fn import_known_hint(resp: &serde_json::Value) -> Option<String> {
+    let level = resp.get("trust_level").and_then(|v| v.as_str())?;
+    if !level.eq_ignore_ascii_case("known") {
+        return None;
+    }
+    let agent_id = resp
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or("<agent_id>");
+    Some(format!(
+        "imported at known, which does not deliver DMs; run: x0x trust set {agent_id} trusted"
+    ))
 }
 
 /// `x0x agent sign` — POST /agent/sign
@@ -489,9 +513,9 @@ pub async fn sync_devices(client: &DaemonClient) -> Result<()> {
     client.run_get("/sync/devices").await
 }
 
-/// `x0x sync enroll [MACHINE_ID]` — POST /sync/devices/enroll. Omitting
-/// the id enrolls THIS machine into the owner device set; `--ttl-secs`
-/// bounds the enrollment's lifetime.
+/// `x0x sync enroll [MACHINE_ID]` — POST /sync/devices/enroll. Run on
+/// BOTH machines (omitting the id enrolls THIS machine; pass the other
+/// machine's id on each side); `--ttl-secs` bounds the enrollment's lifetime.
 pub async fn sync_enroll(
     client: &DaemonClient,
     machine_id: Option<&str>,
@@ -1075,13 +1099,39 @@ mod tests {
              agent:   a0cea267\n  \
              machine: 7a9ae856\n\n\
              Reveals: agent_id, machine_id, public keys, store topics (dial addresses omitted).\n\
-             Share the link below. Others import it with: x0x agent import <link>\n\
+             Share the link below. Others import it with: x0x agent import <link> --trust known\n\
+             That records the contact only (does not deliver DMs); on the recipient run: x0x trust set <agent_id> trusted\n\
              Full card: x0x agent card --verbose\n"
         );
         assert!(
             !summary.contains("5f25f0f3"),
             "no key material in the summary"
         );
+    }
+
+    #[test]
+    fn import_known_hint_warns_for_known_and_is_silent_for_trusted() {
+        let known = serde_json::json!({
+            "ok": true,
+            "agent_id": "abc123",
+            "trust_level": "Known",
+            "trust_change_ignored": false,
+        });
+        assert_eq!(
+            import_known_hint(&known).as_deref(),
+            Some(
+                "imported at known, which does not deliver DMs; run: x0x trust set abc123 trusted"
+            )
+        );
+
+        let trusted = serde_json::json!({
+            "ok": true,
+            "agent_id": "abc123",
+            "trust_level": "Trusted",
+            "trust_change_ignored": true,
+        });
+        assert!(import_known_hint(&trusted).is_none());
+        assert!(import_known_hint(&serde_json::json!({"imported": true})).is_none());
     }
 
     #[test]

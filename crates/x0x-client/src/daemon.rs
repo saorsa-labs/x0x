@@ -899,13 +899,15 @@ fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> any
 fn recipient_gate_hint(reason: &str) -> Option<&'static str> {
     match reason {
         "reject_unverified_sender" => Some(
-            "\n  cause: the recipient has not set this agent to trusted, and it holds no verified owner identity for this agent\
-             \n  fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (x0x agent shows the id)\
-             \n  or:    on this side, run: x0x announce --include-user --consent   (needs a user key); the recipient then holds each send until its owner approves it",
+            "\n  cause: the recipient has not accepted this agent (known does not deliver DMs) and holds no verified owner certificate for this agent\
+             \n  fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (private, no network disclosure; x0x agent shows the id)\
+             \n  or:    for your own enrolled machine (same user.key, enrolled on both), workaround on this sender: x0x announce --include-user --consent   (publishes user_id and agent link on a public topic; persists across restarts; --withdraw-consent stops future announces but cannot erase earlier broadcasts)\
+             \n  or:    for another owner, that consented announce lets the recipient queue the send for approval (x0x direct requests accept <id>)",
         ),
         "queued_pending_approval" => Some(
-            "\n  held:  the recipient holds this message until its owner approves it; do not send it again, each send adds a copy\
-             \n  next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>",
+            "\n  held:  the recipient has not set this sender to trusted (e.g. known or unknown), so it holds the message until its owner approves it; do not send it again, each send adds a copy\
+             \n  next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>   (sets sender trusted unless --trust-sender false)\
+             \n  or:    on the recipient, run: x0x trust set <id of this agent> trusted   (also releases DMs already queued from that agent)",
         ),
         _ => None,
     }
@@ -1285,9 +1287,10 @@ mod tests {
             error_from_body(reqwest::StatusCode::FORBIDDEN, &body).to_string(),
             "recipient_rejected (HTTP 403, reason: reject_unverified_sender)\n  \
              detail: recipient rejected: reject_unverified_sender\n  \
-             cause: the recipient has not set this agent to trusted, and it holds no verified owner identity for this agent\n  \
-             fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (x0x agent shows the id)\n  \
-             or:    on this side, run: x0x announce --include-user --consent   (needs a user key); the recipient then holds each send until its owner approves it"
+             cause: the recipient has not accepted this agent (known does not deliver DMs) and holds no verified owner certificate for this agent\n  \
+             fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (private, no network disclosure; x0x agent shows the id)\n  \
+             or:    for your own enrolled machine (same user.key, enrolled on both), workaround on this sender: x0x announce --include-user --consent   (publishes user_id and agent link on a public topic; persists across restarts; --withdraw-consent stops future announces but cannot erase earlier broadcasts)\n  \
+             or:    for another owner, that consented announce lets the recipient queue the send for approval (x0x direct requests accept <id>)"
         );
     }
 
@@ -1305,8 +1308,9 @@ mod tests {
             error_from_body(reqwest::StatusCode::FORBIDDEN, &body).to_string(),
             "recipient_rejected (HTTP 403, reason: queued_pending_approval)\n  \
              detail: recipient rejected: queued_pending_approval\n  \
-             held:  the recipient holds this message until its owner approves it; do not send it again, each send adds a copy\n  \
-             next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>"
+             held:  the recipient has not set this sender to trusted (e.g. known or unknown), so it holds the message until its owner approves it; do not send it again, each send adds a copy\n  \
+             next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>   (sets sender trusted unless --trust-sender false)\n  \
+             or:    on the recipient, run: x0x trust set <id of this agent> trusted   (also releases DMs already queued from that agent)"
         );
     }
 

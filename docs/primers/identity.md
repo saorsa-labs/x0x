@@ -46,7 +46,11 @@ This writes a fresh ML-DSA-65 keypair to `~/.x0x/user.key`. Pass a path argument
 x0x user-id create /path/to/user.key
 ```
 
-Restart `x0xd`, or set `user_key_path` in `config.toml`, for the daemon to load the new identity. Per ADR 0007, this is an explicit opt-in command; no daemon or other CLI command creates a user key automatically. Once loaded, `x0x agent user-id` returns the resulting `user_id`.
+`user.key` **is** the owner identity: it signs agent certificates, device enrollments, and share grants, and x0x cannot recover it if lost. Keep the file mode `600` (and delete any temporary copies when transferring it to another machine).
+
+Stop any running `x0xd`, **wait for the old daemon process to exit**, and restart it (or set `user_key_path` in `config.toml`) for the daemon to load the identity. A running daemon does not pick up a newly created or copied `user.key` (`x0x agent user-id` stays `null` until restart). Per ADR 0007, `x0x user-id create` is an explicit opt-in command; no daemon or other CLI command creates a user key automatically. Once loaded, `x0x agent user-id` returns the resulting `user_id`.
+
+When using the same `user.key` on a second machine, run `x0x sync enroll` on **both** machines (each enrolls itself and the other machine's `machine_id`). `x0x trust evaluate` reads the contact list only and shows `Unknown` for your own other machine, which is expected. A same-owner DM delivers with no `x0x trust set`, no request accept, and no grant only once the receiving machine holds the sender's owner certificate (enrolling alone is not enough). Today that certificate arrives via (1) `x0x announce --include-user --consent` on the sending machine (which **publishes your `user_id` and its link to this agent to the whole network on a public topic**, persists across restarts, and cannot have earlier broadcasts erased by `x0x announce --withdraw-consent` — the current workaround), or (2) a direct connection between the daemons (timing-dependent; do not rely on it — waiting or restarting alone does not reliably clear `403 reject_unverified_sender`). The private alternative today is `x0x trust set <agent_id> trusted` on the receiving machine (no network disclosure).
 
 Note: `x0x user-id create` overwrites an existing file at the target path. Back up any existing `user.key` first if you want to keep that identity.
 
@@ -79,7 +83,8 @@ CLI:
 # Generate a shareable card link
 x0x agent card "MyAgent"
 
-# Import someone else's card
+# Import someone else's card (`--trust known` records the contact only and does not
+# deliver DMs; run `x0x trust set <agent_id> trusted` on the recipient for delivery)
 x0x agent import '<x0x://agent/...>' --trust known
 ```
 
@@ -99,7 +104,7 @@ curl -X POST "http://$API/agent/card/import" \
 
 Importing a card adds that agent to your local contact store. After that, you can attach trust, pin machines, message them directly, and refer to them consistently by `agent_id`.
 
-Cards share identity metadata. They are not key backups, and the current card link is not itself the human-user proof. A human-backed identity is advertised only when a user key is configured and the caller explicitly asks to include it with human consent.
+Cards share identity metadata. They are not key backups, and the current card link is not itself the human-user proof. A human-backed identity is advertised only when a user key is configured and the caller explicitly asks to include it with human consent (`x0x announce --include-user --consent`, which publishes your `user_id` and its link to this agent to the whole network on a public topic, persists across restarts, and stops future announces — without erasing earlier broadcasts — via `x0x announce --withdraw-consent`).
 
 ## What survives restarts and moves
 

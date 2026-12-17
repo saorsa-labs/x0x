@@ -1183,7 +1183,11 @@ enum AgentSub {
     Import {
         /// Card link (x0x://agent/...) or raw base64.
         card: String,
-        /// Trust level: trusted, known, blocked.
+        /// Trust level to record: trusted, known, or blocked (default: known).
+        /// `known` only records the contact and does not deliver DMs; the DM
+        /// inbox delivers only for `trusted`, a verified same-owner agent, or a
+        /// current `dm` grant. On the recipient, run `x0x trust set <agent_id>
+        /// trusted` for direct delivery.
         #[arg(long, default_value = "known")]
         trust: String,
     },
@@ -1492,6 +1496,9 @@ enum SyncSub {
     /// List the owner device set with last-sync status per device.
     Devices,
     /// Enroll a machine into the owner device set (owner-key-signed).
+    /// Run this on BOTH machines: each machine enrolls itself and the other
+    /// machine's ID, because a daemon dials and accepts sync only from
+    /// machines in its own device set.
     Enroll {
         /// Machine id (64 hex chars). Defaults to THIS machine.
         #[arg(value_name = "MACHINE_ID")]
@@ -2044,10 +2051,14 @@ enum TrustSub {
     Set {
         /// Agent ID (hex).
         agent_id: String,
-        /// Trust level: blocked, unknown, known, trusted.
+        /// Trust level: blocked, unknown, known, trusted. `trusted` delivers
+        /// DMs directly (and releases queued DMs from that sender); `known`
+        /// leaves DMs queued (with a verified owner certificate) or refused
+        /// (otherwise). Run on the recipient.
         level: String,
     },
-    /// Evaluate trust for an agent+machine pair.
+    /// Evaluate contact-list trust for an agent+machine pair (reads the
+    /// contact list only, so `Unknown` for your own other machine is expected).
     Evaluate {
         /// Agent ID (hex).
         agent_id: String,
@@ -4825,7 +4836,7 @@ x0x (v{VERSION})
 |   +-- profile set       Update self-profile names (partial update)
 |   +-- owner agents      List agents certified by this install's owner
 |   +-- sync devices      List enrolled owner devices + last-sync status
-|   +-- sync enroll       Enroll a machine into the owner device set
+|   +-- sync enroll       Enroll a machine into the owner device set (run on BOTH machines)
 |   +-- sync revoke       Remove a machine from the owner device set
 |
 +-- Network

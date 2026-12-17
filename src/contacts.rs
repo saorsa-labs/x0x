@@ -36,21 +36,24 @@ use std::path::{Path, PathBuf};
 /// Trust level assigned to a contact.
 ///
 /// Controls how messages from this agent are handled:
-/// - `Blocked`: Silently dropped, never rebroadcast
-/// - `Unknown`: Delivered but flagged (consumer decides)
-/// - `Known`: Delivered normally
-/// - `Trusted`: Full delivery, can trigger actions
+/// - `Blocked`: Silently dropped, never rebroadcast; DMs refused
+/// - `Unknown`: Gossip delivered with unknown flag; DMs held as a request or refused
+/// - `Known`: Evaluates to `AcceptWithFlag` (gossip delivered with flag, **not**
+///   DMs — the DM inbox delivers only `Trusted`, a verified same-owner agent,
+///   or a current `Dm` share grant; `Known` is held as a DM request when the
+///   sender has a verified owner certificate, and refused otherwise)
+/// - `Trusted`: Full delivery (gossip and DMs), can trigger actions
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TrustLevel {
     /// Messages silently dropped, never rebroadcast.
     Blocked,
-    /// Default for new senders — messages delivered but flagged.
+    /// Default for new senders — gossip delivered with unknown flag; DMs held or refused.
     #[default]
     Unknown,
-    /// Seen before, not explicitly trusted — messages delivered normally.
+    /// Seen before — evaluates to `AcceptWithFlag`; not enough to deliver DMs directly.
     Known,
-    /// Friend — full message delivery, can trigger actions.
+    /// Friend — full message delivery (gossip and DMs), can trigger actions.
     Trusted,
 }
 
