@@ -109,7 +109,8 @@ Three layers, all open source:
 
 ```bash
 curl -sfLO https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh
-head -n 60 install.sh && sh install.sh --no-start   # omit --no-start only when startup is authorized
+# inspect install.sh before running
+sh install.sh --no-start   # omit --no-start only when startup is authorized
 ```
 
 Flags: `--name <NAME>` (named instance), `--no-start` (install without starting), `--verify-only` (download and verify only), `--autostart` (start on boot), `-h`/`--help`.

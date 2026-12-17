@@ -126,7 +126,8 @@ def render_install_block(facts: dict[str, Any]) -> str:
         "",
         "```bash",
         f"curl -sfLO {installer_url}",
-        "head -n 60 install.sh && sh install.sh --no-start   # omit --no-start only when startup is authorized",
+        "# inspect install.sh before running",
+        "sh install.sh --no-start   # omit --no-start only when startup is authorized",
         "```",
         "",
         f"Flags: {flags_line}.",
@@ -280,8 +281,8 @@ def check_sync(root: Path) -> list[str]:
 
     if "| sh" in skill_text:
         errors.append(f"{SKILL_REL}: must not instruct pipe-to-shell ('| sh')")
-    if "less install.sh" in skill_text:
-        errors.append(f"{SKILL_REL}: must not use interactive pager ('less install.sh')")
+    if re.search(r"\b(?:less|more)\b[^\n]*\binstall\.sh\b", skill_text):
+        errors.append(f"{SKILL_REL}: must not use interactive pager on install.sh")
     if "cargo add x0x" in skill_text:
         errors.append(f"{SKILL_REL}: must not suggest stale crates.io 'cargo add x0x'")
 
@@ -374,16 +375,18 @@ def self_test() -> int:
         )
         expect_fail("forbidden --start flag in SKILL.md", forbidden_flag, "forbidden flag --start")
 
-        pager_skill = base / "pager-skill"
-        _copy_inputs(ROOT, pager_skill)
-        skill_path = pager_skill / SKILL_REL
-        skill_path.write_text(
-            skill_path.read_text(encoding="utf-8").replace(
-                "head -n 60 install.sh", "less install.sh", 1
-            ),
-            encoding="utf-8",
-        )
-        expect_fail("interactive pager in SKILL.md", pager_skill, "interactive pager")
+        for slug, cmd in (
+            ("pager-less", "less install.sh"),
+            ("pager-more-rel", "more ./install.sh"),
+        ):
+            pager_skill = base / slug
+            _copy_inputs(ROOT, pager_skill)
+            skill_path = pager_skill / SKILL_REL
+            skill_path.write_text(
+                skill_path.read_text(encoding="utf-8") + f"\n{cmd}\n",
+                encoding="utf-8",
+            )
+            expect_fail(f"interactive pager ({cmd}) in SKILL.md", pager_skill, "interactive pager")
 
         drifted_limit = base / "drifted-limit"
         _copy_inputs(ROOT, drifted_limit)
