@@ -900,8 +900,8 @@ fn recipient_gate_hint(reason: &str) -> Option<&'static str> {
     match reason {
         "reject_unverified_sender" => Some(
             "\n  cause: the recipient has not accepted this agent (known does not deliver DMs) and holds no verified owner certificate for this agent\
-             \n  fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (private, no network disclosure; x0x agent shows the id)\
-             \n  or:    for your own enrolled machine (same user.key, enrolled on both), workaround on this sender: x0x announce --include-user --consent   (publishes user_id and agent link on a public topic; persists across restarts; --withdraw-consent stops future announces but cannot erase earlier broadcasts)\
+             \n  fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (private, no network disclosure, per-machine so it does not scale; x0x agent shows the id)\
+             \n  or:    for a machine in your owner set (same user.key, paired once with any one existing machine via x0x sync enroll), workaround once on this sender: x0x announce --include-user --consent   (publishes user_id and this agent's link on a public topic; persists across restarts; --withdraw-consent stops future announces but cannot erase earlier broadcasts)\
              \n  or:    for another owner, that consented announce lets the recipient queue the send for approval (x0x direct requests accept <id>)",
         ),
         "queued_pending_approval" => Some(
@@ -1288,8 +1288,8 @@ mod tests {
             "recipient_rejected (HTTP 403, reason: reject_unverified_sender)\n  \
              detail: recipient rejected: reject_unverified_sender\n  \
              cause: the recipient has not accepted this agent (known does not deliver DMs) and holds no verified owner certificate for this agent\n  \
-             fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (private, no network disclosure; x0x agent shows the id)\n  \
-             or:    for your own enrolled machine (same user.key, enrolled on both), workaround on this sender: x0x announce --include-user --consent   (publishes user_id and agent link on a public topic; persists across restarts; --withdraw-consent stops future announces but cannot erase earlier broadcasts)\n  \
+             fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (private, no network disclosure, per-machine so it does not scale; x0x agent shows the id)\n  \
+             or:    for a machine in your owner set (same user.key, paired once with any one existing machine via x0x sync enroll), workaround once on this sender: x0x announce --include-user --consent   (publishes user_id and this agent's link on a public topic; persists across restarts; --withdraw-consent stops future announces but cannot erase earlier broadcasts)\n  \
              or:    for another owner, that consented announce lets the recipient queue the send for approval (x0x direct requests accept <id>)"
         );
     }

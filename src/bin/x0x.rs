@@ -1496,9 +1496,20 @@ enum SyncSub {
     /// List the owner device set with last-sync status per device.
     Devices,
     /// Enroll a machine into the owner device set (owner-key-signed).
-    /// Run this on BOTH machines: each machine enrolls itself and the other
-    /// machine's ID, because a daemon dials and accepts sync only from
-    /// machines in its own device set.
+    ///
+    /// To add a machine to your set: copy `user.key` (mode 600), start or
+    /// restart `x0xd`, pair the new machine once with any one already-linked
+    /// machine (`x0x sync enroll <EXISTING_MACHINE_ID>` on the new machine and
+    /// `x0x sync enroll <NEW_MACHINE_ID>` on that one existing machine, since
+    /// the first owner-sync session needs mutual enrollment), and run
+    /// `x0x announce --include-user --consent` once on the new machine
+    /// (public — publishes `user_id` and that agent's link on a public topic;
+    /// `--withdraw-consent` cannot erase earlier broadcasts). Every other
+    /// machine learns of it automatically through owner sync (run nothing on
+    /// them); repeat the same steps for each further machine. Check with
+    /// `x0x sync devices`; remove a machine from any one machine with
+    /// `x0x sync revoke <MACHINE_ID>` (or `x0x owner lose-device <MACHINE_ID>`
+    /// for a lost or compromised machine).
     Enroll {
         /// Machine id (64 hex chars). Defaults to THIS machine.
         #[arg(value_name = "MACHINE_ID")]
@@ -2058,7 +2069,7 @@ enum TrustSub {
         level: String,
     },
     /// Evaluate contact-list trust for an agent+machine pair (reads the
-    /// contact list only, so `Unknown` for your own other machine is expected).
+    /// contact list only, so `Unknown` for your own other machines is expected).
     Evaluate {
         /// Agent ID (hex).
         agent_id: String,
@@ -4836,7 +4847,7 @@ x0x (v{VERSION})
 |   +-- profile set       Update self-profile names (partial update)
 |   +-- owner agents      List agents certified by this install's owner
 |   +-- sync devices      List enrolled owner devices + last-sync status
-|   +-- sync enroll       Enroll a machine into the owner device set (run on BOTH machines)
+|   +-- sync enroll       Enroll a machine into the owner device set (pair new machine with any one existing)
 |   +-- sync revoke       Remove a machine from the owner device set
 |
 +-- Network

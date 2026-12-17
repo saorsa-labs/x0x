@@ -271,38 +271,46 @@ x0x home
 x0x home rename "Alice's Home"
 ```
 
-### Adding a second machine
+### Linking your machines
 
-Copy `~/.x0x/user.key` to the second machine (or re-derive it deterministically with `x0x user-id create --from-seed <HEX>`). `user.key` **is** the owner identity — it signs agent certificates, device enrollments, and share grants, and x0x cannot recover it if lost. Keep the file mode `600` and delete any temporary copies. If `x0xd` is already running on the second machine, stop it, **wait for the old daemon process to exit**, and then run `x0x start` — a running daemon does not pick up a copied `user.key` (`x0x agent user-id` stays `null`).
+To add a machine to your set, copy `~/.x0x/user.key` to it (or re-derive it deterministically with `x0x user-id create --from-seed <HEX>`). `user.key` **is** the owner identity — it signs agent certificates, device enrollments, and share grants, and x0x cannot recover it if lost. Keep the file mode `600` and delete any temporary copies. If `x0xd` is already running on the new machine, stop it, **wait for the old daemon process to exit**, and then run `x0x start` — a running daemon does not pick up a copied `user.key` (`x0x agent user-id` stays `null`).
 
-Next, run `x0x sync enroll` on **both** machines (each daemon dials and accepts sync only from machines in its own enrolled device set):
+Pair the new machine **once** with **any one** machine already in your set (both ends must enroll each other for that first owner-sync session, since a sync session requires mutual enrollment). Once paired, `x0x sync enroll` writes one owner-signed record per machine and the device set spreads to every other machine automatically through owner sync — **run nothing on your other existing machines**. Repeat the same steps for each further machine you add (no pairwise steps per pair of machines).
+
+Example with concrete IDs — here **machine A** is any one machine already in your set and **machine B** is the new machine (this generalises to any number of machines):
 
 ```bash
-# On machine A (enroll A, then B's machine ID):
-x0x sync enroll
-x0x sync enroll <B_MACHINE_ID>
-
-# On machine B (enroll B, then A's machine ID):
-x0x sync enroll
+# 1. On the new machine (B), enroll that one existing machine:
 x0x sync enroll <A_MACHINE_ID>
 
-# Check enrolled devices and last-sync status on either machine:
+# 2. On that one existing machine (A), enroll the new machine:
+x0x sync enroll <B_MACHINE_ID>
+
+# 3. On the new machine (B), run a consented identity announce once (public — see warning below):
+x0x announce --include-user --consent
+
+# Check enrolled devices and last-sync status from any machine:
 x0x sync devices
+
+# Remove a machine from any one machine (or use `x0x owner lose-device <MACHINE_ID>`
+# for a lost or compromised machine to revoke its pinned agents and remove it):
+x0x sync revoke <MACHINE_ID>
 ```
 
-A same-owner DM delivers with no `x0x trust set`, no request accept, and no grant — **but only once the receiving machine holds the sender's owner certificate**. Enrolling alone (and the owner-certificate journal, which records digests only) is not enough; until the recipient holds that certificate, `x0x direct send` returns **403 `recipient_rejected`** (`reject_unverified_sender`). Today the certificate reaches the recipient in one of two ways:
+Once other machines hold the new machine's enrollment (via owner sync) **and** its owner certificate, trust of the new machine across your set is automatic — same-owner DMs deliver with no `x0x trust set`, no request accept, and no grant. Enrollment alone (and the owner-certificate journal, which records digests only) is not enough; until a recipient holds that certificate, `x0x direct send` returns **403 `recipient_rejected`** (`reject_unverified_sender`). Today the certificate arrives in one of two ways:
 
-1. A consented identity announce (`x0x announce --include-user --consent`) run on the **sending** machine (run once on each machine that will send), or
-2. A direct connection between the two daemons, which is timing-dependent and must not be relied on — waiting or restarting alone does not reliably clear `403 reject_unverified_sender`.
+1. A consented identity announce (`x0x announce --include-user --consent`) run once on the new machine (and once on each machine that will send), or
+2. A direct connection between daemons, which is timing-dependent and must not be relied on — waiting or restarting alone does not reliably clear `403 reject_unverified_sender`.
 
-> **Public disclosure warning:** `x0x announce --include-user --consent` **publishes your `user_id` and its link to this agent to the whole network on a public topic**. That consent persists across restarts. `x0x announce --withdraw-consent` stops further announces, **but cannot erase earlier broadcasts**. Treat this as the current workaround while owner certificates do not travel privately. If you want to avoid network disclosure, the private alternative today is to run `x0x trust set <AGENT_ID> trusted` on the **receiving** machine.
+> **Public disclosure warning:** `x0x announce --include-user --consent` **publishes your `user_id` and its link to that machine's agent to the whole network on a public topic** (one public disclosure per machine linked). That consent persists across restarts. `x0x announce --withdraw-consent` stops further announces, **but cannot erase earlier broadcasts**. Treat this as the current workaround. If you want to avoid network disclosure, the private alternative today is to run `x0x trust set <AGENT_ID> trusted` on each **receiving** machine (note this is per machine and so does not scale).
 
-Note: `x0x trust evaluate <AGENT_ID> <MACHINE_ID>` reads the contact list only, so it shows `Unknown` for your own other machine even when same-owner DMs deliver — that is expected.
+Note: `x0x trust evaluate <AGENT_ID> <MACHINE_ID>` reads the contact list only, so it shows `Unknown` for your own other machines even when same-owner DMs deliver — that is expected.
 
-To bring the second machine into your canonical **Home** space, run `x0x home` on each machine first. Home may already be canonical on the other machine (starting the second daemon can provision Home there first), in which case `x0x home seat` returns HTTP `409` (`elsewhere`) — follow the CLI hint printed by `x0x home` to seat on the canonical machine and join from the other. When machine A holds Home:
+To bring a newly linked machine into your canonical **Home** space, check `x0x home` first to see which machine holds canonical Home. Starting a daemon before sync can provision Home there first, in which case `x0x home seat` (`POST /home/seat`) on a non-canonical machine returns HTTP `409` (`elsewhere`) — follow the CLI hint printed by `x0x home` to run `x0x home seat` on the canonical machine and join from the new machine. For example, when machine A holds Home and machine B is the new machine (repeat for each further machine):
 
 ```bash
-# 1. On the new machine (B), announce once if using consented announces (publishes user_id + agent link publicly — see warning above), or trust B on A:
+# 1. On the new machine (B), run `x0x announce --include-user --consent` once if not already run above
+#    (publishes user_id + that agent's link publicly — see warning above; or trust B per-machine on A, which does not scale):
 x0x announce --include-user --consent
 
 # 2. On the machine holding Home (A), mint a single-agent Home invite:

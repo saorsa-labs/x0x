@@ -513,9 +513,11 @@ pub async fn sync_devices(client: &DaemonClient) -> Result<()> {
     client.run_get("/sync/devices").await
 }
 
-/// `x0x sync enroll [MACHINE_ID]` — POST /sync/devices/enroll. Run on
-/// BOTH machines (omitting the id enrolls THIS machine; pass the other
-/// machine's id on each side); `--ttl-secs` bounds the enrollment's lifetime.
+/// `x0x sync enroll [MACHINE_ID]` — POST /sync/devices/enroll. Pair each new
+/// machine once with any one already-linked machine (each side enrolls the
+/// other for that first owner-sync session; omitting the id enrolls THIS
+/// machine), and owner sync spreads the device set to all other machines;
+/// `--ttl-secs` bounds the enrollment's lifetime.
 pub async fn sync_enroll(
     client: &DaemonClient,
     machine_id: Option<&str>,
