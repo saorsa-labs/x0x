@@ -1386,16 +1386,8 @@ async fn cancel_queued_send(
     }
 }
 
-pub(crate) fn recipient_rejected_hint(reason: &str) -> Option<&'static str> {
-    match reason {
-        x0x::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL => Some(
-            "the recipient holds this message pending their approval; do not resend (a resend queues a second copy); on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>",
-        ),
-        x0x::dm_inbox::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER => Some(
-            "this message was NOT held; on the recipient, run: x0x trust set <id of this agent> trusted (x0x agent shows the id) or grant dm; or on this side, run: x0x announce --include-user --consent (needs a user key) so subsequent sends queue pending approval",
-        ),
-        _ => None,
-    }
+fn recipient_rejected_hint(reason: &str) -> Option<&'static str> {
+    x0x_api::dm_hints::recipient_rejected_hint(reason)
 }
 
 fn dm_error_body(err_kind: &str, e: &x0x::dm::DmError) -> serde_json::Value {
@@ -2057,6 +2049,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn recipient_rejected_hint_reason_constants_match_dm_inbox() {
+        assert_eq!(
+            x0x_api::dm_hints::DM_ACK_REASON_QUEUED_PENDING_APPROVAL,
+            x0x::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL
+        );
+        assert_eq!(
+            x0x_api::dm_hints::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER,
+            x0x::dm_inbox::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER
+        );
+        assert_eq!(
+            recipient_rejected_hint(x0x::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL),
+            x0x_api::dm_hints::recipient_rejected_hint("queued_pending_approval")
+        );
+        assert_eq!(
+            recipient_rejected_hint(x0x::dm_inbox::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER),
+            x0x_api::dm_hints::recipient_rejected_hint("reject_unverified_sender")
+        );
+        assert_eq!(recipient_rejected_hint("reject_blocked"), None);
+    }
 
     #[test]
     fn direct_message_send_config_prefers_receive_acked_raw_quic() {

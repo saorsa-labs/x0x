@@ -1078,7 +1078,7 @@ mod tests {
         let cases = [
             (
                 "queued_pending_approval",
-                crate::server::recipient_rejected_hint("queued_pending_approval"),
+                x0x_api::dm_hints::recipient_rejected_hint("queued_pending_approval"),
                 vec![
                     "holds this message",
                     "do not resend",
@@ -1089,7 +1089,7 @@ mod tests {
             ),
             (
                 "reject_unverified_sender",
-                crate::server::recipient_rejected_hint("reject_unverified_sender"),
+                x0x_api::dm_hints::recipient_rejected_hint("reject_unverified_sender"),
                 vec![
                     "NOT held",
                     "x0x announce --include-user --consent",
@@ -1101,7 +1101,7 @@ mod tests {
             ),
             (
                 "reject_blocked",
-                crate::server::recipient_rejected_hint("reject_blocked"),
+                x0x_api::dm_hints::recipient_rejected_hint("reject_blocked"),
                 vec![],
             ),
         ];
