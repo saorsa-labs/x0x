@@ -3,6 +3,14 @@
 use crate::cli::{print_value, DaemonClient};
 use anyhow::Result;
 
+pub(super) fn discovered_agents_slice(resp: &serde_json::Value) -> &[serde_json::Value] {
+    resp.get("agents")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| resp.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
 /// `x0x agents [list]` — GET /agents/discovered
 pub async fn list(client: &DaemonClient, unfiltered: bool) -> Result<()> {
     client.ensure_running().await?;

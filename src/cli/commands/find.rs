@@ -6,6 +6,24 @@ use four_word_networking::IdentityEncoder;
 
 /// `x0x find <words...>` — decode identity words and search for matching agents.
 pub async fn find(client: &DaemonClient, words: &[String]) -> Result<()> {
+    let matches = find_matching_agents(client, words).await?;
+
+    if matches.is_empty() {
+        eprintln!("No agents found matching those words.");
+        eprintln!("Try `x0x agents list` to see all discovered agents.");
+    } else {
+        eprintln!("Found {} matching agent(s):\n", matches.len());
+        let result = serde_json::Value::Array(matches);
+        print_value(client.format(), &result);
+    }
+
+    Ok(())
+}
+
+async fn find_matching_agents(
+    client: &DaemonClient,
+    words: &[String],
+) -> Result<Vec<serde_json::Value>> {
     client.ensure_running().await?;
 
     let encoder = IdentityEncoder::new();
@@ -63,8 +81,7 @@ pub async fn find(client: &DaemonClient, words: &[String]) -> Result<()> {
         .get_query("/agents/discovered", &[("unfiltered", "true")])
         .await?;
 
-    let empty = vec![];
-    let agents = resp.as_array().unwrap_or(&empty);
+    let agents = super::discovery::discovered_agents_slice(&resp);
 
     let mut matches: Vec<serde_json::Value> = Vec::new();
     for agent in agents {
@@ -93,16 +110,7 @@ pub async fn find(client: &DaemonClient, words: &[String]) -> Result<()> {
         matches.push(entry);
     }
 
-    if matches.is_empty() {
-        eprintln!("No agents found matching those words.");
-        eprintln!("Try `x0x agents list` to see all discovered agents.");
-    } else {
-        eprintln!("Found {} matching agent(s):\n", matches.len());
-        let result = serde_json::Value::Array(matches);
-        print_value(client.format(), &result);
-    }
-
-    Ok(())
+    Ok(matches)
 }
 
 #[cfg(test)]
@@ -170,5 +178,88 @@ mod tests {
         .await;
         // May fail if words aren't in dictionary, but should not panic
         let _ = result;
+    }
+
+    #[tokio::test]
+    async fn find_matches_agent_in_daemon_object_response() {
+        let target_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let other_id = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        let encoded = IdentityEncoder::new()
+            .encode_hex(target_id)
+            .unwrap()
+            .to_string();
+        let words: Vec<String> = encoded
+            .split(|c: char| c == '-' || c.is_whitespace())
+            .filter(|w| !w.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(words.len(), 4);
+
+        let mock_resp = serde_json::json!({
+            "ok": true,
+            "agents": [
+                {
+                    "agent_id": other_id,
+                    "machine_id": "2222222222222222222222222222222222222222222222222222222222222222",
+                    "user_id": null,
+                    "addresses": ["198.51.100.2:5483"],
+                    "announced_at": 1700000000,
+                    "last_seen": 1700000001
+                },
+                {
+                    "agent_id": target_id,
+                    "machine_id": "1111111111111111111111111111111111111111111111111111111111111111",
+                    "user_id": null,
+                    "addresses": ["192.0.2.1:5483"],
+                    "announced_at": 1700000000,
+                    "last_seen": 1700000002
+                }
+            ]
+        });
+        let (url, _shutdown) = start_mock_server(mock_resp).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+
+        let matches = find_matching_agents(&client, &words).await.unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["agent_id"], target_id);
+        assert!(matches[0]["identity_words"].as_str().is_some());
+        assert!(find(&client, &words).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn find_returns_no_matches_for_unlisted_agent_in_daemon_object_response() {
+        let listed_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let missing_id = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        let encoded = IdentityEncoder::new()
+            .encode_hex(missing_id)
+            .unwrap()
+            .to_string();
+        let words: Vec<String> = encoded
+            .split(|c: char| c == '-' || c.is_whitespace())
+            .filter(|w| !w.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(words.len(), 4);
+
+        let mock_resp = serde_json::json!({
+            "ok": true,
+            "agents": [
+                {
+                    "agent_id": listed_id,
+                    "machine_id": "1111111111111111111111111111111111111111111111111111111111111111",
+                    "user_id": null,
+                    "addresses": ["192.0.2.1:5483"],
+                    "announced_at": 1700000000,
+                    "last_seen": 1700000002
+                }
+            ]
+        });
+        let (url, _shutdown) = start_mock_server(mock_resp).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+
+        let matches = find_matching_agents(&client, &words).await.unwrap();
+        assert!(matches.is_empty());
     }
 }
