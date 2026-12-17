@@ -864,7 +864,7 @@ fn make_plan(
                 enrol.push(agent.label());
                 workdirs.push((
                     agent.label(),
-                    x0x_api::harness_workdir::harness_workdir_path(
+                    x0x_client::harness_workdir::harness_workdir_path(
                         &host.data_dir,
                         agent.label(),
                         &agent.bin,
@@ -1465,7 +1465,7 @@ fn planned_agents(
                 }
             };
             let workdir = existing_cwd.unwrap_or_else(|| {
-                x0x_api::harness_workdir::harness_workdir_path(
+                x0x_client::harness_workdir::harness_workdir_path(
                     &host.data_dir,
                     agent.label(),
                     &agent.bin,
@@ -1774,7 +1774,7 @@ async fn connect_agent(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| {
-                    x0x_api::harness_workdir::harness_workdir_path(
+                    x0x_client::harness_workdir::harness_workdir_path(
                         &host.data_dir,
                         label,
                         &agent.bin,
@@ -1824,13 +1824,14 @@ async fn connect_agent(
                 foreign_wake_profile,
                 &[],
                 &harness::EnrolWakeBudgets::default(),
+                &harness::EnrolAdapterOptions::default(),
                 true,
                 &mut |note| notes.push(note),
             )
             .await
             .with_context(|| format!("could not enrol {label}"))?;
             let workdir = state.cwd.unwrap_or_else(|| {
-                x0x_api::harness_workdir::harness_workdir_path(&host.data_dir, label, &agent.bin)
+                x0x_client::harness_workdir::harness_workdir_path(&host.data_dir, label, &agent.bin)
                     .display()
                     .to_string()
             });
@@ -2870,14 +2871,20 @@ mod tests {
         assert!(script.asked.is_empty());
         assert!(out.contains("Setup will:"));
         assert!(out.contains("Locked-down working directories:"));
-        let expected_claude =
-            x0x_api::harness_workdir::harness_workdir_path(&rig.host.data_dir, "claude", "claude")
-                .display()
-                .to_string();
-        let expected_gemini =
-            x0x_api::harness_workdir::harness_workdir_path(&rig.host.data_dir, "gemini", "gemini")
-                .display()
-                .to_string();
+        let expected_claude = x0x_client::harness_workdir::harness_workdir_path(
+            &rig.host.data_dir,
+            "claude",
+            "claude",
+        )
+        .display()
+        .to_string();
+        let expected_gemini = x0x_client::harness_workdir::harness_workdir_path(
+            &rig.host.data_dir,
+            "gemini",
+            "gemini",
+        )
+        .display()
+        .to_string();
         assert!(out.contains(&expected_claude), "{out}");
         assert!(out.contains(&expected_gemini), "{out}");
         assert_eq!(report.agents[0].workdir, expected_claude);
@@ -2885,7 +2892,7 @@ mod tests {
         assert!(!rig
             .host
             .data_dir
-            .join(x0x_api::harness_workdir::HARNESS_WORKDIRS_DIR)
+            .join(x0x_client::harness_workdir::HARNESS_WORKDIRS_DIR)
             .exists());
         assert!(out.contains("Dry run: nothing was changed."));
         assert_eq!(report.agents[0].enrolled, Enrolled::Planned);
@@ -2901,32 +2908,32 @@ mod tests {
         let (report, _) = rig.run_yes().await;
         assert_eq!(report.agents.len(), 4);
 
-        let harnesses = {
+        {
             let world = rig.world.lock().unwrap();
-            world.harnesses.clone()
-        };
-        assert_eq!(harnesses.len(), 4);
-        for (agent_report, entry) in report.agents.iter().zip(harnesses.iter()) {
-            let expected = x0x_api::harness_workdir::harness_workdir_path(
-                &rig.host.data_dir,
-                agent_report.label,
-                agent_report.label,
-            );
-            let expected_str = expected.display().to_string();
-            assert_eq!(agent_report.workdir, expected_str);
-            assert_eq!(entry["cwd"].as_str(), Some(expected_str.as_str()));
-            assert!(expected.is_dir());
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&expected).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o700);
-            }
-            match agent_report.label {
-                "grok" => assert!(expected.join(".grok/config.toml").is_file()),
-                "claude" => assert!(expected.join(".claude/settings.json").is_file()),
-                "gemini" | "antigravity" => {
-                    assert_eq!(std::fs::read_dir(&expected).unwrap().count(), 0)
+            assert_eq!(world.harnesses.len(), 4);
+            for (agent_report, entry) in report.agents.iter().zip(world.harnesses.iter()) {
+                let expected = x0x_client::harness_workdir::harness_workdir_path(
+                    &rig.host.data_dir,
+                    agent_report.label,
+                    agent_report.label,
+                );
+                let expected_str = expected.display().to_string();
+                assert_eq!(agent_report.workdir, expected_str);
+                assert_eq!(entry["cwd"].as_str(), Some(expected_str.as_str()));
+                assert!(expected.is_dir());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&expected).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o700);
+                }
+                match agent_report.label {
+                    "grok" => assert!(expected.join(".grok/config.toml").is_file()),
+                    "claude" => assert!(expected.join(".claude/settings.json").is_file()),
+                    "gemini" | "antigravity" => {
+                        assert_eq!(std::fs::read_dir(&expected).unwrap().count(), 0)
+                    }
+                    other => panic!("unexpected agent {other}"),
                 }
                 other => panic!("unexpected agent {other}"),
             }

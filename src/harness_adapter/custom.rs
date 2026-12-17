@@ -16,7 +16,7 @@ use super::plan::PromptInput;
 use super::reply::ReplySource;
 
 /// Directory name under `<data_dir>` holding custom TOML harness profiles.
-pub(crate) const CUSTOM_PROFILES_DIR: &str = "harness-profiles";
+pub(crate) use x0x_api::harness::CUSTOM_PROFILES_DIR;
 
 /// Maximum size of a custom TOML profile file (16 KiB).
 pub(crate) const MAX_CUSTOM_PROFILE_BYTES: u64 = 16 * 1024;
@@ -842,6 +842,15 @@ fn validate_flag_token(field: &'static str, flag: &str) -> Result<(), CustomProf
         return Err(CustomProfileError::Validation {
             field,
             detail: format!("flag {flag:?} must start with '-' and contain no '=' or NUL"),
+        });
+    }
+    if DENIED_FLAG_VALUE_PAIRS
+        .iter()
+        .any(|(denied_flag, _)| flag.eq_ignore_ascii_case(denied_flag))
+    {
+        return Err(CustomProfileError::Validation {
+            field,
+            detail: format!("flag {flag:?} matches the flag half of a disallowed bypass pair"),
         });
     }
     Ok(())
