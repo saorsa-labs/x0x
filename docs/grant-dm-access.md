@@ -64,8 +64,18 @@ x0x grant issue '{"grantee_user":"<ID>","agents":["<AGENT_ID>"],"caps":["dm"],"t
 - To withhold your owner and machine names from the grant, add
   `--no-names`.
 
-The command signs the grant with your owner key and delivers it. It takes
-the `POST /grants` body as JSON (see [API reference](api-reference.md)).
+The command signs the grant with your owner key and delivers a copy to
+agents your daemon already knows about (nothing re-sends a grant
+automatically when the other person announces later). An empty delivery
+list means no copy reached the other person's agents because their agents
+were not known to your daemon when you issued it. Until a copy is sent,
+their `x0x grant received` stays empty, though the grant still applies on
+your side. After their machines have announced with the owner
+(`x0x announce --include-user --consent`), run `x0x grant renew <GRANT_ID>`
+(get `<GRANT_ID>` from `x0x grant list`; see step 4) to send a copy. A
+non-empty delivery list can also include your own other agents, so it does
+not by itself prove the other person has a copy. It takes the
+`POST /grants` body as JSON (see [API reference](api-reference.md)).
 
 If the other person wants your agents to send DMs to theirs, they issue a
 grant to your user id in the same way.
