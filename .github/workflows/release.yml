@@ -776,7 +776,17 @@ jobs:
 
       - name: Export public key
         run: |
-          gpg --armor --export david@saorsalabs.com > SAORSA_PUBLIC_KEY.asc
+          key_count=$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1=="sec"{n++} END{print n+0}')
+          if [ "$key_count" -ne 1 ]; then
+            echo "Error: Expected exactly one secret key, found $key_count"
+            exit 1
+          fi
+          fpr=$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')
+          if [ -z "$fpr" ]; then
+            echo "Error: Failed to read secret key fingerprint"
+            exit 1
+          fi
+          gpg --armor --export "$fpr" > SAORSA_PUBLIC_KEY.asc
           if [ ! -s SAORSA_PUBLIC_KEY.asc ]; then
             echo "Error: Failed to export public key"
             exit 1
