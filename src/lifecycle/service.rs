@@ -239,7 +239,7 @@ pub(crate) struct DoctorCheck {
 }
 
 impl DoctorCheck {
-    fn ok_with(detail: impl Into<String>, evidence: serde_json::Value) -> Self {
+    pub(crate) fn ok_with(detail: impl Into<String>, evidence: serde_json::Value) -> Self {
         Self {
             status: DoctorCheckStatus::Ok,
             detail: detail.into(),
@@ -247,7 +247,7 @@ impl DoctorCheck {
         }
     }
 
-    fn warn(detail: impl Into<String>, evidence: Option<serde_json::Value>) -> Self {
+    pub(crate) fn warn(detail: impl Into<String>, evidence: Option<serde_json::Value>) -> Self {
         Self {
             status: DoctorCheckStatus::Warn,
             detail: detail.into(),
@@ -266,9 +266,10 @@ impl DoctorCheck {
 
 /// Machine-readable `x0x doctor` summary (#1382 / M1).
 ///
-/// Fields are the four local health signals named by #1167: connectivity,
-/// key health, store integrity and upgrade state. `ok` is false when any
-/// check is `fail`; warnings alone keep `ok` true (exit zero).
+/// Fields are the four local health signals named by #1167 — connectivity,
+/// key health, store integrity and upgrade state — plus the additive
+/// `supervisor` check (#2696). `ok` is false when any check is `fail`;
+/// warnings alone keep `ok` true (exit zero).
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct DoctorReport {
     pub(crate) ok: bool,
@@ -276,6 +277,7 @@ pub(crate) struct DoctorReport {
     pub(crate) key_health: DoctorCheck,
     pub(crate) store_integrity: DoctorCheck,
     pub(crate) upgrade: DoctorCheck,
+    pub(crate) supervisor: DoctorCheck,
 }
 
 impl DoctorReport {
@@ -284,16 +286,24 @@ impl DoctorReport {
         key_health: DoctorCheck,
         store_integrity: DoctorCheck,
         upgrade: DoctorCheck,
+        supervisor: DoctorCheck,
     ) -> Self {
-        let ok = ![&connectivity, &key_health, &store_integrity, &upgrade]
-            .iter()
-            .any(|c| c.status == DoctorCheckStatus::Fail);
+        let ok = ![
+            &connectivity,
+            &key_health,
+            &store_integrity,
+            &upgrade,
+            &supervisor,
+        ]
+        .iter()
+        .any(|c| c.status == DoctorCheckStatus::Fail);
         Self {
             ok,
             connectivity,
             key_health,
             store_integrity,
             upgrade,
+            supervisor,
         }
     }
 
@@ -303,7 +313,7 @@ impl DoctorReport {
     }
 }
 
-/// Collect the four doctor checks against a live (or mock) daemon.
+/// Collect the doctor checks against a live (or mock) daemon.
 ///
 /// `health` is doctor's single `/health` fetch (shared with the #1354
 /// bundle): `Ok` body feeds the connectivity check, `Err` is the
@@ -330,8 +340,15 @@ pub(crate) async fn collect_doctor_report(
     } else {
         down_upgrade_check(client.instance_dir())
     };
+    let supervisor = crate::lifecycle::supervisor::supervisor_check(client.instance_dir());
 
-    DoctorReport::from_checks(connectivity, key_health, store_integrity, upgrade)
+    DoctorReport::from_checks(
+        connectivity,
+        key_health,
+        store_integrity,
+        upgrade,
+        supervisor,
+    )
 }
 
 /// The upgrade check while the daemon is unreachable: the stable
@@ -365,8 +382,8 @@ fn autostart_missing_daemon_check(instance_dir: &std::path::Path) -> Option<Doct
 
 /// The instance a data directory name belongs to: `Some(None)` for the
 /// default `x0x`, `Some(Some(name))` for `x0x-<name>`, `None` for another.
-#[cfg(any(test, target_os = "macos"))]
-fn instance_of_data_dir(dir_name: &str) -> Option<Option<&str>> {
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+pub(crate) fn instance_of_data_dir(dir_name: &str) -> Option<Option<&str>> {
     match dir_name {
         "x0x" => Some(None),
         other => other
@@ -841,6 +858,7 @@ fn write_doctor_text(report: &DoctorReport, out: &mut dyn Write) -> Result<()> {
         ("Key health", &report.key_health),
         ("Store integrity", &report.store_integrity),
         ("Upgrade", &report.upgrade),
+        ("Supervisor", &report.supervisor),
     ] {
         let label = match check.status {
             DoctorCheckStatus::Ok => "OK",
@@ -867,6 +885,7 @@ pub(crate) fn unreachable_doctor_report(detail: impl Into<String>) -> DoctorRepo
         DoctorCheck::fail("skipped: daemon unreachable"),
         DoctorCheck::fail("skipped: daemon unreachable"),
         DoctorCheck::fail("skipped: daemon unreachable"),
+        crate::lifecycle::supervisor::supervisor_check(None),
     )
 }
 
@@ -926,6 +945,7 @@ pub(crate) fn doctor_unreachable_with_output(
         None => data.join("x0x"),
     });
     report.upgrade = down_upgrade_check(instance_dir.as_deref());
+    report.supervisor = crate::lifecycle::supervisor::supervisor_check(instance_dir.as_deref());
     let bundle_err = (|| -> Result<()> {
         if let Some(target) = resolve_doctor_bundle_path(bundle)? {
             write_doctor_bundle(serde_json::json!({ "error": detail }), &report, &target)?;
@@ -3746,6 +3766,30 @@ mod tests {
         assert_eq!(parsed["connectivity"]["status"], "ok");
         assert_eq!(parsed["store_integrity"]["status"], "ok");
         assert_eq!(parsed["upgrade"]["status"], "ok");
+        assert_eq!(parsed["supervisor"]["status"], "ok");
+    }
+
+    #[test]
+    fn doctor_supervisor_warn_keeps_ok_true_and_exits_zero() {
+        let report = DoctorReport::from_checks(
+            DoctorCheck::ok_with("peers=2", serde_json::json!({})),
+            DoctorCheck::ok_with("agent_id=abc", serde_json::json!({})),
+            DoctorCheck::ok_with("0 store(s) readable", serde_json::json!({})),
+            DoctorCheck::ok_with("up to date", serde_json::json!({})),
+            DoctorCheck::warn(
+                "x0xd.service is crash-looping; Fix: x0x stop",
+                Some(serde_json::json!({ "checked": true, "n_restarts": 3 })),
+            ),
+        );
+        assert!(report.ok);
+        let parsed = assert_doctor_json_stdout(&report, true);
+        assert_eq!(parsed["supervisor"]["status"], "warn");
+
+        let mut text_out = Vec::new();
+        finish_doctor_write(crate::cli::OutputFormat::Text, &report, &mut text_out)
+            .expect("supervisor warn must exit zero in text mode");
+        let text = String::from_utf8(text_out).expect("utf-8");
+        assert!(text.contains("Supervisor: WARN — x0xd.service is crash-looping"));
     }
 
     #[tokio::test]
@@ -4105,7 +4149,13 @@ mod tests {
             );
         }
         assert_eq!(parsed["doctor"]["ok"], true);
-        for check in ["connectivity", "key_health", "store_integrity", "upgrade"] {
+        for check in [
+            "connectivity",
+            "key_health",
+            "store_integrity",
+            "upgrade",
+            "supervisor",
+        ] {
             assert!(
                 parsed["doctor"][check].is_object(),
                 "doctor.{check} must be an object: {parsed}"
@@ -4230,6 +4280,8 @@ mod tests {
                 "stdout report matches the bundle"
             );
         }
+        assert_eq!(parsed["doctor"]["supervisor"], out["supervisor"]);
+        assert_ne!(parsed["doctor"]["supervisor"]["status"], "fail");
     }
 
     /// #1997 review finding 2: when the bundle write fails (unwritable

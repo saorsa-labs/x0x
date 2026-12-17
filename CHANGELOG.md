@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`x0x doctor` supervisor check (#2696):** adds an additive top-level `supervisor` field to `x0x doctor --json` (and a `Supervisor:` line in text output, diagnostic bundles, and unreachable-daemon reports). On Linux, doctor now warns (preserving exit `0`) when the `x0xd` systemd user unit is `failed`, crash-looping/restarting (naming the `instance.lock` holder PID when another `x0xd` holds the data-dir lock), or enabled while the running `x0xd` is not the unit's `MainPID`; missing, disabled, or other-instance units are skipped as `ok`. On non-Linux platforms, doctor explicitly reports `"not checked on this platform"`.
+
 ### Security
 
 - **fips204 0.5.1 and saorsa-pqc 0.5.3 (RUSTSEC-2026-0682):** the direct `fips204` pins in `x0x`, `x0x-identity` and `x0x-release` move from 0.4.6 to 0.5.1, and `saorsa-pqc` moves from 0.5.2 to 0.5.3, so the dependency tree holds only fips204 0.5.1. This clears RUSTSEC-2026-0682 (possible 32-bit overflow in ML-DSA verification). ML-DSA key and signature encodings and verification results are unchanged between fips204 0.4.6 and 0.5.1. No wire or API change.

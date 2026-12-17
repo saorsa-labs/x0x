@@ -498,13 +498,13 @@ v4-mapped addresses, so they get the redacted payload; bind `127.0.0.1`
 bundle: one JSON file whose `health` section is fetched as
 `GET /health?detail=redacted` — exactly the body a non-loopback caller
 without a token gets, reason sentences included (they name bounds, not
-measurements) — plus the four doctor checks (`connectivity`,
-`key_health`, `store_integrity`, `upgrade`) and a small envelope
+measurements) — plus the doctor checks (`connectivity`,
+`key_health`, `store_integrity`, `upgrade`, `supervisor`) and a small envelope
 (`schema`, `version`, `created_unix`, `generator`). Against a daemon
 older than the parameter the writer fails closed: it strips the gated
 `verdict.inputs` fields itself (the same `redact_health_detail`) and
 drops the reason sentences rather than risk the full-audience numbers.
-The `doctor` section is the owner-local four-check report and, unlike
+The `doctor` section is the owner-local report and, unlike
 the redacted health body, does carry identifiers: agent, machine and
 user ids, current and latest versions, and degraded store ids. The file
 is owner-local in this slice; before anything is sent anywhere

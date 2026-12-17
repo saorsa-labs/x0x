@@ -493,6 +493,24 @@ fn doctor_fallback_without_x0xd() {
     assert_eq!(output.status.code(), Some(1));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON value");
     let skipped = serde_json::json!({"detail": "skipped: daemon unreachable", "status": "fail"});
+    let expected_supervisor = if cfg!(target_os = "linux") {
+        serde_json::json!({
+            "detail": "skipped: no x0xd systemd user unit",
+            "evidence": { "checked": false },
+            "status": "ok",
+        })
+    } else {
+        serde_json::json!({
+            "detail": "not checked on this platform",
+            "evidence": { "checked": false, "platform": std::env::consts::OS },
+            "status": "ok",
+        })
+    };
+    let expected_supervisor_line = if cfg!(target_os = "linux") {
+        "Supervisor: OK — skipped: no x0xd systemd user unit"
+    } else {
+        "Supervisor: OK — not checked on this platform"
+    };
     assert_eq!(
         report,
         serde_json::json!({
@@ -500,6 +518,7 @@ fn doctor_fallback_without_x0xd() {
             "key_health": skipped,
             "ok": false,
             "store_integrity": skipped,
+            "supervisor": expected_supervisor,
             "upgrade": skipped,
         })
     );
@@ -513,7 +532,7 @@ fn doctor_fallback_without_x0xd() {
     assert_eq!(
         text(&output.stdout),
         format!(
-            "Running diagnostics...\n\nConnectivity: FAIL — {unreachable}\nKey health: FAIL — skipped: daemon unreachable\nStore integrity: FAIL — skipped: daemon unreachable\nUpgrade: FAIL — skipped: daemon unreachable\n\nDiagnostics complete with failures.\n"
+            "Running diagnostics...\n\nConnectivity: FAIL — {unreachable}\nKey health: FAIL — skipped: daemon unreachable\nStore integrity: FAIL — skipped: daemon unreachable\nUpgrade: FAIL — skipped: daemon unreachable\n{expected_supervisor_line}\n\nDiagnostics complete with failures.\n"
         )
     );
     assert_eq!(
@@ -536,6 +555,7 @@ fn doctor_fallback_without_x0xd() {
             "key_health": skipped,
             "ok": false,
             "store_integrity": skipped,
+            "supervisor": expected_supervisor,
             "upgrade": skipped,
         })
     );

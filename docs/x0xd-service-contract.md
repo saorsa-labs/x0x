@@ -96,12 +96,14 @@ object on stdout:
   "connectivity": { "status": "ok", "detail": "...", "evidence": {} },
   "key_health": { "status": "ok", "detail": "..." },
   "store_integrity": { "status": "ok", "detail": "..." },
-  "upgrade": { "status": "ok", "detail": "..." }
+  "upgrade": { "status": "ok", "detail": "..." },
+  "supervisor": { "status": "ok", "detail": "...", "evidence": {} }
 }
 ```
 
 `status` is `ok`, `warn` or `fail`. `evidence` is optional. `ok` is false
-when any check is `fail`.
+when any check is `fail` (`supervisor` is additive and emits `ok` or `warn`,
+so exit status is unchanged).
 
 ## Standalone fallbacks (one release only)
 
