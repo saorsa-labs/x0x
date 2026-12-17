@@ -4578,3 +4578,136 @@ async fn flapping_peer_rearms_wake_followup_cap_after_non_woken_failure() {
         "expected second-cycle post-wake follow-up <= {DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS}ms, got {capped_delta2}"
     );
 }
+
+struct CapabilityGatedTransport {
+    capability_store: Arc<crate::dm_capability::CapabilityStore>,
+    attempts: AtomicUsize,
+    delivered: AtomicUsize,
+}
+
+impl CapabilityGatedTransport {
+    fn new(capability_store: Arc<crate::dm_capability::CapabilityStore>) -> Self {
+        Self {
+            capability_store,
+            attempts: AtomicUsize::new(0),
+            delivered: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl DirectSendTransport for CapabilityGatedTransport {
+    fn recipient_blocked(&self, _recipient: AgentId) -> TransportFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
+    fn send(
+        &self,
+        recipient: AgentId,
+        payload: Vec<u8>,
+        _config: DmSendConfig,
+        _budget: Duration,
+    ) -> TransportFuture<'_, Result<(), DmError>> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        let result = self
+            .capability_store
+            .require_payload_capability(&recipient, &payload);
+        if result.is_ok() {
+            self.delivered.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async move { result })
+    }
+}
+
+#[tokio::test]
+async fn owner_rider_dm_empty_capability_cache_retries_until_advert_arrives() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("owner-rider-cap-retry", peer);
+    let payload = [crate::dm::OWNER_RIDER_DM_PREFIX, br#"{"v":1}"#].concat();
+    let mut entry = obligation("owner-rider-cap-retry", peer, NOW + 24 * 60 * 60 * 1000);
+    entry.payload = payload.clone();
+    assert_eq!(
+        outbox.enqueue(entry, no_record()).await,
+        EnqueueOutcome::Queued
+    );
+
+    let store = Arc::new(crate::dm_capability::CapabilityStore::new());
+    let transport = CapabilityGatedTransport::new(Arc::clone(&store));
+
+    // Attempt 1 with empty capability cache: must remain queued, not fail terminally.
+    outbox.step(at(NOW, 0), &unknown, &transport).await;
+    assert_eq!(transport.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(transport.delivered.load(Ordering::SeqCst), 0);
+    let snapshot = outbox.snapshot().await;
+    assert_eq!(snapshot.len(), 1, "obligation must stay queued");
+    assert_eq!(
+        snapshot[0].last_error.as_deref(),
+        Some("recipient_capability_pending")
+    );
+    assert_eq!(status(&outbox, peer, &rid).await.status, "queued");
+
+    // Attempt 2 while cache is still empty: still queued and retried.
+    let first_due = snapshot[0].next_retry_at_ms;
+    outbox
+        .step(at(NOW + first_due, first_due), &unknown, &transport)
+        .await;
+    assert_eq!(transport.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(transport.delivered.load(Ordering::SeqCst), 0);
+    let snapshot = outbox.snapshot().await;
+    assert_eq!(snapshot.len(), 1, "obligation must remain queued");
+    assert_eq!(status(&outbox, peer, &rid).await.status, "queued");
+
+    // Recipient's verified advert arrives with OWNER_RIDER_DM_V1 -> next retry sends once.
+    assert!(store.insert(
+        peer,
+        peer_machine(),
+        crate::dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]),
+        crate::dm_capability::now_unix_ms(),
+    ));
+    let second_due = snapshot[0].next_retry_at_ms;
+    outbox
+        .step(at(NOW + second_due, second_due), &unknown, &transport)
+        .await;
+    assert_eq!(transport.attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(transport.delivered.load(Ordering::SeqCst), 1);
+    assert!(outbox.snapshot().await.is_empty());
+    assert_eq!(status(&outbox, peer, &rid).await.status, "delivered");
+
+    // Control: a verified advert lacking OWNER_RIDER_DM_V1 remains terminal.
+    let old_peer = agent(3);
+    let old_rid = request_id_for("owner-rider-cap-upgrade", old_peer);
+    let mut legacy = crate::dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]);
+    legacy.application_registry = crate::dm::CapabilityRegistry {
+        version: 1,
+        bits: crate::dm::CapabilityRegistry::current().bits
+            & !crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1,
+    };
+    assert!(store.insert(
+        old_peer,
+        MachineId([0xa3; 32]),
+        legacy,
+        crate::dm_capability::now_unix_ms(),
+    ));
+    let mut old_entry = obligation(
+        "owner-rider-cap-upgrade",
+        old_peer,
+        NOW + 24 * 60 * 60 * 1000,
+    );
+    old_entry.payload = payload;
+    assert_eq!(
+        outbox.enqueue(old_entry, no_record()).await,
+        EnqueueOutcome::Queued
+    );
+    outbox
+        .step(at(NOW + second_due, second_due), &unknown, &transport)
+        .await;
+    assert_eq!(transport.delivered.load(Ordering::SeqCst), 1);
+    assert!(outbox.snapshot().await.is_empty());
+    let old_receipt = status(&outbox, old_peer, &old_rid).await;
+    assert_eq!(old_receipt.status, "failed");
+    assert_eq!(
+        old_receipt.error.as_deref(),
+        Some("recipient_upgrade_required")
+    );
+}

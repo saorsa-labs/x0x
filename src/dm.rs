@@ -1157,10 +1157,11 @@ pub enum DmError {
     },
 
     /// #1158: an obligation-carrying typed send (share grant, predecessor
-    /// relay, requester offer) has no current verified capability advert
-    /// for the recipient, and the wait of one advert period
-    /// ([`crate::dm_capability::OBLIGATION_CAPABILITY_WAIT_SECS`]) is still
-    /// running. Nothing was sent. A targeted advert refresh was requested;
+    /// relay, requester offer) or an owner-to-rider DM (`owner_rider_dm_v1`)
+    /// has no current verified capability advert for the recipient (for
+    /// obligation payloads, while the wait of one advert period
+    /// [`crate::dm_capability::OBLIGATION_CAPABILITY_WAIT_SECS`] is still
+    /// running). Nothing was sent. A targeted advert refresh was requested;
     /// keep the obligation and retry.
     #[error("recipient_capability_pending: {capability}")]
     RecipientCapabilityPending {
