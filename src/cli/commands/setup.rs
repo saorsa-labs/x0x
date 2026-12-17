@@ -2283,9 +2283,12 @@ mod tests {
         let (report, _) = rig.run_yes().await;
         assert_eq!(report.agents.len(), 4);
 
-        let world = rig.world.lock().unwrap();
-        assert_eq!(world.harnesses.len(), 4);
-        for (agent_report, entry) in report.agents.iter().zip(world.harnesses.iter()) {
+        let harnesses = {
+            let world = rig.world.lock().unwrap();
+            world.harnesses.clone()
+        };
+        assert_eq!(harnesses.len(), 4);
+        for (agent_report, entry) in report.agents.iter().zip(harnesses.iter()) {
             let expected = x0x_api::harness_workdir::harness_workdir_path(
                 &rig.host.data_dir,
                 agent_report.label,
@@ -2310,7 +2313,6 @@ mod tests {
                 other => panic!("unexpected agent {other}"),
             }
         }
-        drop(world);
 
         let custom_cwd = rig.dir.path().join("custom-claude-cwd");
         std::fs::create_dir_all(&custom_cwd).unwrap();
