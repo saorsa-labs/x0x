@@ -3522,6 +3522,53 @@ pub(super) fn is_dm_within_wake_max_age(record: &HistoryRecord, now_ms: i64) -> 
     true
 }
 
+/// Keep a DM that is too old to wake visible in `GET /rider/inbox` across
+/// later group-mention cursor moves until the rider acknowledges it.
+async fn hold_stale_dm_unread(
+    rider_inbox: &Arc<crate::server::rider_inbox::RiderInboxStore>,
+    sub_agent_id: &str,
+    row_id: i64,
+) {
+    let Ok(row_id) = u64::try_from(row_id) else {
+        return;
+    };
+    let inbox = Arc::clone(rider_inbox);
+    let sub = sub_agent_id.to_string();
+    let now_ms = x0x::dm::now_unix_ms();
+    let held = tokio::task::spawn_blocking(move || inbox.hold_unread(&sub, row_id, now_ms)).await;
+    if !matches!(held, Ok(Ok(()))) {
+        tracing::warn!(
+            row_id,
+            "failed to hold stale DM unread in rider_inbox; a later group ack may mark it read"
+        );
+    }
+}
+
+/// Hold a stale DM unread unless a duplicate of the same message already woke
+/// the harness (in which case mark this late copy read).
+async fn settle_stale_dm_row(
+    ctx: &SupervisorContext,
+    dedupe: &WakeDedupeTracker,
+    entry: &LocalHarnessEntry,
+    row: &StoredRecord,
+    candidate: &WakeCandidate,
+) {
+    match u64::try_from(row.id) {
+        Ok(row_id) if dedupe.is_claimed(row.id, candidate.dedupe_key, &entry.label) => {
+            ack_skipped_duplicate_dm_rows(
+                &ctx.rider_inbox,
+                vec![(
+                    entry.sub_agent_id.clone(),
+                    hex::encode(row.record.msg_id),
+                    row_id,
+                )],
+            )
+            .await;
+        }
+        _ => hold_stale_dm_unread(&ctx.rider_inbox, &entry.sub_agent_id, row.id).await,
+    }
+}
+
 fn latest_global_history_id_sync(store: &x0x::history::Store) -> Option<i64> {
     let q = HistoryQuery {
         scope: None,
@@ -5271,6 +5318,7 @@ async fn recover_in_flight_wakes(
             .map(|c| resolve_sender_identity(&entries, c))
             .unwrap_or_else(|| resolve_in_flight_sender(&entries, &rec, &ctx.local_agent_hex));
         if stale_dm {
+            hold_stale_dm_unread(&ctx.rider_inbox, &entry.sub_agent_id, row_id_i64).await;
             emit_foreign_wake_audit_with_meta(
                 &ctx.registry,
                 ForeignWakeAuditMeta {
@@ -5584,13 +5632,14 @@ async fn restore_pending_dm_rows(
         let Some(row) = fetched.get(&rec.row_id).cloned() else {
             continue;
         };
-        if !is_dm_within_wake_max_age(&row.record, now_ms) {
-            continue;
-        }
-        if !active_subs
+        let Some(active_sub) = active_subs
             .iter()
-            .any(|s| s.eq_ignore_ascii_case(&rec.target_sub_agent_id))
-        {
+            .find(|s| s.eq_ignore_ascii_case(&rec.target_sub_agent_id))
+        else {
+            continue;
+        };
+        if !is_dm_within_wake_max_age(&row.record, now_ms) {
+            hold_stale_dm_unread(&ctx.rider_inbox, active_sub, row.id).await;
             continue;
         }
         insert_pending_dm_row(pending_dm_rows, row, rec.target_sub_agent_id);
@@ -5818,10 +5867,24 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         let mut unique_authors: Vec<(String, String)> = Vec::new();
         let mut seen_authors: HashSet<String> = HashSet::new();
 
+        let mut expired_pending_dms: Vec<(i64, String)> = Vec::new();
         pending_dm_rows.retain(|_, p| {
-            p.deferred_at.elapsed() < PENDING_UNVERIFIED_DM_MAX_AGE
-                && is_dm_within_wake_max_age(&p.row.record, now_ms)
+            let keep = p.deferred_at.elapsed() < PENDING_UNVERIFIED_DM_MAX_AGE
+                && is_dm_within_wake_max_age(&p.row.record, now_ms);
+            if !keep {
+                expired_pending_dms.push((p.row.id, p.target_sub_agent_id.clone()));
+            }
+            keep
         });
+        for (expired_row_id, expired_sub) in expired_pending_dms {
+            if let Some(target_entry) = entries
+                .iter()
+                .find(|e| e.auto_wake && e.sub_agent_id.eq_ignore_ascii_case(&expired_sub))
+            {
+                hold_stale_dm_unread(&ctx.rider_inbox, &target_entry.sub_agent_id, expired_row_id)
+                    .await;
+            }
+        }
         let deferred_ids: Vec<i64> = pending_dm_rows.keys().copied().collect();
         for deferred_id in deferred_ids {
             let Some(pending) = pending_dm_rows.get(&deferred_id) else {
@@ -5845,6 +5908,8 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                         continue;
                     };
                     if !is_dm_within_wake_max_age(&removed.row.record, now_ms) {
+                        settle_stale_dm_row(&ctx, &dedupe, target_entry, &removed.row, &candidate)
+                            .await;
                         let sender_id = candidate
                             .sender_sub
                             .as_deref()
@@ -5949,6 +6014,8 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     {
                         DmWakeCandidateOutcome::Candidate(candidate) => {
                             if !is_dm_within_wake_max_age(&row.record, now_ms) {
+                                settle_stale_dm_row(&ctx, &dedupe, target_entry, &row, &candidate)
+                                    .await;
                                 let sender_id = candidate
                                     .sender_sub
                                     .as_deref()

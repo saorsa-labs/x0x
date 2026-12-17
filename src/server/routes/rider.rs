@@ -638,6 +638,93 @@ async fn visible_rows_for_rider(
     Ok((filtered, oldest_seen, batch_max_id, all_visible_max_id))
 }
 
+async fn visible_held_rows_for_rider(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    held_row_ids: &[u64],
+    scope_filter: Option<&str>,
+) -> Result<Vec<StoredRecord>, String> {
+    if held_row_ids.is_empty() || !scopes_allow_dm_read(&record.scopes) {
+        return Ok(Vec::new());
+    }
+    let dm_scope_filter = match scope_filter {
+        Some(filter) => match Scope::parse(filter) {
+            Ok(scope @ Scope::Dm(_)) => Some(scope),
+            Ok(_) => return Ok(Vec::new()),
+            Err(e) => return Err(format!("invalid scope {filter:?}: {e}")),
+        },
+        None => None,
+    };
+    let Some(history) = state.agent.history() else {
+        return Err("history store disabled".to_string());
+    };
+    let floor_ms =
+        i64::try_from(record.effective_granted_at().saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let known_rider_subs: HashSet<String> = state
+        .rider_tokens
+        .lock()
+        .await
+        .list()
+        .into_iter()
+        .map(|r| r.sub_agent_id.to_ascii_lowercase())
+        .collect();
+    let sub_agent_id = record.sub_agent_id.clone();
+    let (local_daemon_hex, local_owner_user_hex) = local_owner_identity_hex(state);
+    let store = Arc::clone(history.store());
+    let ids: Vec<u64> = held_row_ids.to_vec();
+
+    let raw_rows = tokio::task::spawn_blocking(move || {
+        let mut collected = Vec::new();
+        for row_id in ids {
+            let Ok(row_id_i64) = i64::try_from(row_id) else {
+                continue;
+            };
+            let Some(before_id) = row_id_i64.checked_add(1) else {
+                continue;
+            };
+            let q = HistoryQuery {
+                scope: dm_scope_filter.clone(),
+                scope_kind: if dm_scope_filter.is_some() {
+                    None
+                } else {
+                    Some(Scope::Dm(String::new()).kind())
+                },
+                since_ms: Some(floor_ms),
+                until_ms: None,
+                limit: 1,
+                before_id: Some(before_id),
+            };
+            let rows = store
+                .query(&q)
+                .map_err(|e| format!("held dm history query: {e}"))?;
+            for row in rows {
+                if row.id != row_id_i64 {
+                    continue;
+                }
+                match parse_and_verify_inbox_dm_envelope_classified(
+                    &row,
+                    &sub_agent_id,
+                    &local_daemon_hex,
+                    local_owner_user_hex.as_deref(),
+                    &known_rider_subs,
+                ) {
+                    Ok(_) => collected.push(row),
+                    Err(reason) => log_rider_dm_hidden(&row, reason),
+                }
+            }
+        }
+        collected.sort_by_key(|r| r.id);
+        collected.dedup_by_key(|r| r.id);
+        Ok::<_, String>(collected)
+    })
+    .await
+    .map_err(|e| format!("join held dm history query: {e}"))??;
+
+    let batch_max_id = raw_rows.last().map(|r| row_id_u64(r.id)).unwrap_or(0);
+    let (filtered, _) = filter_visible_rows_for_rider(state, record, raw_rows, batch_max_id).await;
+    Ok(filtered)
+}
+
 /// The user that owns the daemon which sent a stored rider DM.
 pub(in crate::server) enum SenderOwner {
     Verified(x0x::identity::UserId),
@@ -1392,9 +1479,14 @@ pub(in crate::server) async fn rider_inbox(
 
     let inbox = Arc::clone(&state.rider_inbox);
     let sub_for_cursor = sub_agent_id.clone();
-    let cursor = match tokio::task::spawn_blocking(move || inbox.get_cursor(&sub_for_cursor)).await
+    let (cursor, held_unread) = match tokio::task::spawn_blocking(move || {
+        let cursor = inbox.get_cursor(&sub_for_cursor)?;
+        let held_unread = inbox.unread_holds(&sub_for_cursor)?;
+        Ok::<_, String>((cursor, held_unread))
+    })
+    .await
     {
-        Ok(Ok(c)) => c,
+        Ok(Ok(v)) => v,
         Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         Err(e) => {
             return api_error(
@@ -1405,15 +1497,17 @@ pub(in crate::server) async fn rider_inbox(
         }
     };
     let include_acked = params.include_acked.unwrap_or(false);
-    let after_id = params
-        .after_id
-        .unwrap_or(if include_acked { 0 } else { cursor });
+    let after_id = if include_acked {
+        params.after_id.unwrap_or(0)
+    } else {
+        params.after_id.unwrap_or(cursor).max(cursor)
+    };
     let limit = params
         .limit
         .unwrap_or(RIDER_HISTORY_MAX_LIMIT)
         .clamp(1, RIDER_HISTORY_MAX_LIMIT);
 
-    let (rows, oldest_retained, _, _) =
+    let (mut rows, oldest_retained, _, _) =
         match visible_rows_for_rider(&state, &record, after_id, limit, params.scope.as_deref())
             .await
         {
@@ -1427,6 +1521,38 @@ pub(in crate::server) async fn rider_inbox(
                 return api_error(status, msg).into_response();
             }
         };
+
+    let held_set: HashSet<u64> = held_unread.iter().copied().collect();
+    if !include_acked {
+        let min_held_after = params.after_id.unwrap_or(0);
+        let held_below_cursor: Vec<u64> = held_unread
+            .iter()
+            .copied()
+            .filter(|id| *id > min_held_after && *id <= cursor)
+            .collect();
+        if !held_below_cursor.is_empty() {
+            match visible_held_rows_for_rider(
+                &state,
+                &record,
+                &held_below_cursor,
+                params.scope.as_deref(),
+            )
+            .await
+            {
+                Ok(mut held_rows) => {
+                    if !held_rows.is_empty() {
+                        held_rows.append(&mut rows);
+                        held_rows.sort_by_key(|r| r.id);
+                        held_rows.dedup_by_key(|r| r.id);
+                        rows = held_rows;
+                    }
+                }
+                Err(msg) => {
+                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, msg).into_response();
+                }
+            }
+        }
+    }
 
     let acked_ids = match (rows.first(), rows.last()) {
         (Some(first), Some(last)) => {
@@ -1446,13 +1572,22 @@ pub(in crate::server) async fn rider_inbox(
     let resync_required =
         cursor > 0 && oldest_retained.is_some_and(|old| old > cursor.saturating_add(1));
 
-    let mut items = Vec::with_capacity(rows.len());
+    let mut items = Vec::with_capacity(rows.len().min(limit));
     for row in &rows {
-        let item = serialize_inbox_row(&state, row, &sub_agent_id, cursor, &acked_ids).await;
+        let mut item = serialize_inbox_row(&state, row, &sub_agent_id, cursor, &acked_ids).await;
+        let msg_id_acked = item["msg_id"]
+            .as_str()
+            .is_some_and(|mid| acked_ids.contains(mid));
+        if held_set.contains(&row_id_u64(row.id)) && !msg_id_acked {
+            item["acked"] = serde_json::Value::Bool(false);
+        }
         if !include_acked && item["acked"].as_bool() == Some(true) {
             continue;
         }
         items.push(item);
+        if items.len() >= limit {
+            break;
+        }
     }
 
     (
@@ -1520,7 +1655,13 @@ pub(in crate::server) async fn rider_inbox_ack(
         let clamped = requested_up_to.min(all_visible_max_id);
         let inbox = Arc::clone(&state.rider_inbox);
         let sub = sub_agent_id.clone();
-        match tokio::task::spawn_blocking(move || inbox.ack_up_to(&sub, clamped, now_ms)).await {
+        match tokio::task::spawn_blocking(move || {
+            let updated = inbox.ack_up_to(&sub, clamped, now_ms)?;
+            inbox.release_unread_holds_up_to(&sub, clamped)?;
+            Ok::<_, String>(updated)
+        })
+        .await
+        {
             Ok(Ok(updated)) => cursor = updated,
             Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
             Err(e) => {
@@ -3943,5 +4084,232 @@ mod tests {
             queued[0].payload.starts_with(b"x0x-owner-rider-dm-v1\0"),
             "outbox payload must carry the owner-rider envelope"
         );
+    }
+
+    #[tokio::test]
+    async fn rider_inbox_held_unread_dm_does_not_starve_newer_unread_rows() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let owner_hex = hex::encode(owner_kp.user_id().as_bytes());
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let local_daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let local_cert = state.agent.identity().agent_certificate().unwrap().clone();
+        let sub_kp = x0x::identity::AgentKeypair::generate().unwrap();
+        let sub_hex = hex::encode(sub_kp.agent_id().as_bytes());
+        let group_id = "g-hold-test";
+        let now_secs = unix_now_secs();
+        let (_tok, record) = state
+            .rider_tokens
+            .lock()
+            .await
+            .issue(
+                sub_hex.clone(),
+                vec![group_id.to_string()],
+                Some("hold-test-rider".to_string()),
+                3_600,
+                "00".repeat(32),
+                None,
+                None,
+                now_secs,
+                vec!["inbox:read".to_string(), "dm:read".to_string()],
+            )
+            .await
+            .expect("issue rider token");
+        let actor = rider_actor_from_record(&record);
+
+        let dm_payload = build_owner_rider_dm_payload(
+            &local_cert,
+            &owner_hex,
+            &local_daemon_hex,
+            &sub_hex,
+            b"held stale dm",
+        );
+        let mut dm_rec = x0x::history::HistoryRecord {
+            msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &dm_payload),
+            scope: Scope::Dm(local_daemon_hex.clone()),
+            author_agent: Some(local_daemon_hex.clone()),
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: i64::try_from(now_secs * 1_000).unwrap(),
+            seen_at_ms: i64::try_from(now_secs * 1_000).unwrap(),
+            direction: x0x::history::Direction::Inbound,
+            content_type: x0x::dm::OWNER_RIDER_DM_CONTENT_TYPE.to_string(),
+            payload: dm_payload,
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+        dm_rec.msg_id = x0x::history::HistoryRecord::compute_msg_id(None, &dm_rec.payload);
+        let history = state.agent.history().expect("history enabled");
+        history.record_committed(dm_rec.clone()).await.unwrap();
+        let old_dm_row = history
+            .store()
+            .get_by_msg_id(dm_rec.msg_id)
+            .unwrap()
+            .unwrap()
+            .id;
+        let old_dm_row_u64 = row_id_u64(old_dm_row);
+        state
+            .rider_inbox
+            .hold_unread(&sub_hex, old_dm_row_u64, x0x::dm::now_unix_ms())
+            .unwrap();
+
+        let mut last_acked_group_row = 0u64;
+        for idx in 0..10 {
+            let body = format!("acked group msg {idx}").into_bytes();
+            let rec = x0x::history::HistoryRecord {
+                msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &body),
+                scope: Scope::Group(group_id.to_string()),
+                author_agent: Some(local_daemon_hex.clone()),
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms: i64::try_from(now_secs * 1_000).unwrap(),
+                seen_at_ms: i64::try_from(now_secs * 1_000).unwrap(),
+                direction: x0x::history::Direction::Inbound,
+                content_type: "text/plain".to_string(),
+                payload: body,
+                signed_artifact: None,
+                signature: None,
+                sig_context: None,
+                provenance: x0x::history::Provenance::LocalAppDecrypt,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            };
+            history.record_committed(rec.clone()).await.unwrap();
+            last_acked_group_row = row_id_u64(
+                history
+                    .store()
+                    .get_by_msg_id(rec.msg_id)
+                    .unwrap()
+                    .unwrap()
+                    .id,
+            );
+        }
+        state
+            .rider_inbox
+            .ack_up_to(&sub_hex, last_acked_group_row, x0x::dm::now_unix_ms())
+            .unwrap();
+
+        for idx in 0..2 {
+            let body = format!("fresh unread group {idx}").into_bytes();
+            let rec = x0x::history::HistoryRecord {
+                msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &body),
+                scope: Scope::Group(group_id.to_string()),
+                author_agent: Some(local_daemon_hex.clone()),
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms: i64::try_from(now_secs * 1_000).unwrap(),
+                seen_at_ms: i64::try_from(now_secs * 1_000).unwrap(),
+                direction: x0x::history::Direction::Inbound,
+                content_type: "text/plain".to_string(),
+                payload: body,
+                signed_artifact: None,
+                signature: None,
+                sig_context: None,
+                provenance: x0x::history::Provenance::LocalAppDecrypt,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            };
+            history.record_committed(rec).await.unwrap();
+        }
+
+        let resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(actor.clone()),
+            axum::extract::Query(RiderInboxParams {
+                scope: None,
+                after_id: None,
+                limit: Some(5),
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (status, body) = read_json_response(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "{body}");
+        assert_eq!(items[0]["id"].as_i64(), Some(old_dm_row));
+        assert_eq!(items[0]["acked"].as_bool(), Some(false));
+        let bodies: Vec<String> = items
+            .iter()
+            .map(|it| {
+                String::from_utf8(BASE64.decode(it["body_b64"].as_str().unwrap()).unwrap()).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![
+                "held stale dm".to_string(),
+                "fresh unread group 0".to_string(),
+                "fresh unread group 1".to_string(),
+            ]
+        );
+
+        let group_resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(actor.clone()),
+            axum::extract::Query(RiderInboxParams {
+                scope: Some(format!("group:{group_id}")),
+                after_id: None,
+                limit: Some(5),
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (group_status, group_body) = read_json_response(group_resp).await;
+        assert_eq!(group_status, StatusCode::OK, "{group_body}");
+        assert_eq!(group_body["items"].as_array().unwrap().len(), 2);
+
+        let after_resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(actor.clone()),
+            axum::extract::Query(RiderInboxParams {
+                scope: None,
+                after_id: Some(old_dm_row_u64),
+                limit: Some(5),
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (after_status, after_body) = read_json_response(after_resp).await;
+        assert_eq!(after_status, StatusCode::OK, "{after_body}");
+        assert_eq!(after_body["items"].as_array().unwrap().len(), 2);
+
+        let ack_resp = rider_inbox_ack(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(actor.clone()),
+            Json(RiderAckRequest {
+                up_to_id: Some(old_dm_row_u64),
+                msg_ids: Vec::new(),
+            }),
+        )
+        .await;
+        assert_eq!(ack_resp.status(), StatusCode::OK);
+
+        let final_resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(actor),
+            axum::extract::Query(RiderInboxParams {
+                scope: None,
+                after_id: None,
+                limit: Some(5),
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (final_status, final_body) = read_json_response(final_resp).await;
+        assert_eq!(final_status, StatusCode::OK, "{final_body}");
+        assert_eq!(final_body["items"].as_array().unwrap().len(), 2);
     }
 }
