@@ -25,7 +25,8 @@ states that contract. Decision: D3 of the crate-split plan (9 Dec 2026).
 - `--json` is sent when the CLI got `--json` or `--format json`.
   `--dump-request` is sent when the CLI got `--dump-request`.
 - `x0x stop` is not part of this contract. It stays in the CLI and sends
-  `POST /shutdown`.
+  `POST /shutdown` (it returns before `x0xd` exits; wait for the process to
+  exit before starting or replacing the binary).
 
 ## Finding x0xd
 

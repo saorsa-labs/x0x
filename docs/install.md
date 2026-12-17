@@ -229,7 +229,7 @@ Each named instance has **two** directories. Both belong to the identity:
 
 To back up, move or remove one instance:
 
-1. Stop it: `x0x stop --name alice`.
+1. Stop it: `x0x stop --name alice`, and wait for the `x0xd` process to exit (`x0x stop` returns before shutdown finishes).
 2. Copy, move or delete **both** directories.
 
 If you delete only the data directory, the keys stay. The next

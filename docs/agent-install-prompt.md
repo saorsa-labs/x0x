@@ -86,7 +86,7 @@ The person is an everyday AI user, not a developer. You run every command. Ask t
 
 ## Step 1: Show the plan once
 
-Send ONE plain message saying you will: download x0x from its official release and check it arrived intact (with a test copy, the one "Download from" line instead); install it for this user only, no admin password, and start it; make it start by itself at login (with **no systemd**: say it won't, and they can ask you to start it); connect you and any other assistant to x0x, which changes one settings file for each and lets x0x open an assistant in the background to answer a message; and send a test message. Name yourself ("I'm Claude").
+Send ONE plain message saying you will: download x0x from its official release and check it arrived intact (with a test copy, the one "Download from" line instead); install it for this user only, no admin password, and start it; make it start by itself at login (with **no systemd**: say it won't, and they can ask you to start it); connect you and any other assistant to x0x, which changes one settings file for each and lets x0x open an assistant in the background to answer a message addressed to it; and send a test message. Name yourself ("I'm Claude").
 
 Exactly one other supported assistant found: include it by default and say so ("I'll also connect Gemini. Say if you'd rather I didn't."). More than one: ask which; default none. End with the single question "Is all of that OK?".
 

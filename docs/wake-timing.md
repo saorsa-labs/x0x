@@ -1,6 +1,6 @@
 # Measure wake timing
 
-`scripts/wake_timing.py` measures how long an x0x wake takes. A wake is the daemon starting a harness agent in the background to answer a message. The script reports per-class counts, median latency, nearest-rank 95th percentile (`p95`), and a single headline figure when the data qualifies.
+`scripts/wake_timing.py` measures how long an x0x wake takes. A wake is the daemon starting an enrolled harness agent in the background to answer an unread group `@mention` or addressed DM (`x0x harness dm`, or same-owner `x0x direct send --to-rider`); a plain `x0x direct send` to a daemon agent ID never wakes a harness. The script reports per-class counts, median latency, nearest-rank 95th percentile (`p95`), and a single headline figure when the data qualifies.
 
 This document states no measured figures and no `wake_delay_secs` values.
 
@@ -110,7 +110,7 @@ python3 -B scripts/wake_timing.py --self-test
 ## Limits
 
 - **Scope of a run:** One report describes only the target agent, model, network, and `wake_delay_secs` used in that run.
-- **Direct messages do not wake:** Only a group message that mentions the target (`x0x harness send` / `x0x_send`) triggers a background wake. Direct messages (`x0x harness dm` / `x0x_dm_send`) only receive replies from an already-open session.
+- **Plain daemon DMs do not wake:** Only a group `@mention` (`x0x harness send` / `x0x_send`) or an addressed DM (`x0x harness dm` / `x0x_dm_send`, or same-owner `x0x direct send --to-rider`) triggers a background wake. A plain `x0x direct send` to a daemon agent ID without `--to-rider` stays in the inbox and never wakes a harness.
 - **Notice suppression:** The daemon rate-limits identical failure notices per agent, so a failed ping can receive no notice and appear as `unanswered`.
 - **Serial wake execution:** The daemon wakes a harness for one message at a time. Sending a ping before the previous reply arrives queues it behind the active wake; the report counts overlapping pings and emits a warning.
 - **Cross-owner failure reasons:** Detailed failure reasons (including `rate_limited` retry windows) are sent only to same-owner senders, so `--exclude-rate-limited` cannot identify rate-limited pings in `cross-owner`.

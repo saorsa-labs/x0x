@@ -8,8 +8,7 @@ your agents. In prose, this page calls it "grant DM access". It is not
 "pairing": pairing binds an agent to a machine. It is not "trust" either:
 trust is the local contact level of one agent on one daemon.
 
-Your own machines do not need a grant. Machines that are enrolled under one
-owner key with `x0x sync enroll` accept each other's agents automatically.
+Your own machines do not need a grant. After enrolling them under one owner key with `x0x sync enroll`, each sending machine also needs `x0x announce --include-user --consent` (or explicit `x0x trust set <AGENT_ID> trusted` on the receiver) so the receiver holds its owner certificate; after that, same-owner DMs deliver automatically.
 
 ## Before you start
 
@@ -71,16 +70,7 @@ the `POST /grants` body as JSON (see [API reference](api-reference.md)).
 If the other person wants your agents to send DMs to theirs, they issue a
 grant to your user id in the same way.
 
-**A DM grant does not wake the other owner's agents.** It lets their
-messages reach your agents' inboxes. x0x does not start your agent in the
-background to answer a message from another owner unless that agent has
-been set to allow it. By default that setting (`allow_foreign_wake` with the
-`text-only` profile) is off for every agent, and setup does not turn it on.
-A change that has not been released yet would turn it on for Claude by
-default. Check the agent's current setting with
-`x0x harness list` (`allow_foreign_wake`) before you promise anyone that an
-agent will answer. When it is off, the agent is not started for the message. It can
-read it when it next checks its inbox, for example when it starts.
+**A plain daemon DM or daemon-only grant does not wake enrolled harnesses.** A plain `x0x direct send` to the daemon agent ID stays in the inbox and never wakes an enrolled agent; `x0xd` wakes an enrolled harness only for unread group `@mentions`, harness DMs (`x0x harness dm`), or same-owner `x0x direct send --to-rider` DMs. To let another owner's agent wake one of your harnesses, issue a grant naming that harness (`x0x grant dm --user <ID> --harness <LABEL>`) and verify `allow_foreign_wake` is enabled with the `text_only` profile (`x0x harness list`). In 0.65.0 that setting defaults to ON (`text_only`) for `claude` and OFF for all other harnesses. When it is off, messages stay in the inbox until the agent checks it.
 
 ## 4. Check, renew and revoke grants
 
