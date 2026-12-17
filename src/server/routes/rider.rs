@@ -3080,6 +3080,19 @@ async fn require_owner_allows_dm_with_policy(
     Err(api_error_with_reason(StatusCode::FORBIDDEN, detail, reason).into_response())
 }
 
+fn rider_dm_send_config() -> x0x::dm::DmSendConfig {
+    // Rider DMs carry no per-message nonce in RiderDmEnvelope, so raw-QUIC
+    // history rows (keyed by msg_id = BLAKE3(payload) with UNIQUE(msg_id))
+    // drop repeated identical text while returning 200, and a raw
+    // receive-ACK timeout falling back to gossip writes both a raw row
+    // (logical_request_id = None) and a gossip row (Some), double-waking.
+    x0x::dm::DmSendConfig {
+        prefer_raw_quic_if_connected: false,
+        dial_for_raw_quic: false,
+        ..direct_message_send_config()
+    }
+}
+
 /// `POST /rider/dm/send` — scoped rider direct message carrying verified
 /// `RiderProvenance` inside the envelope so a rider never impersonates the owner.
 /// The target daemon must be inside the owner's DM allow policy
@@ -3183,7 +3196,7 @@ pub(in crate::server) async fn rider_dm_send(
         }
     };
 
-    let config = direct_message_send_config();
+    let config = rider_dm_send_config();
     let send_res = match admitted_machine {
         Some(machine) => {
             state
@@ -4437,5 +4450,23 @@ mod tests {
             queued[0].payload.starts_with(b"x0x-owner-rider-dm-v1\0"),
             "outbox payload must carry the owner-rider envelope"
         );
+    }
+
+    #[test]
+    fn rider_dm_send_config_prefers_gossip_over_raw_quic_without_changing_shared_default() {
+        let config = rider_dm_send_config();
+        let shared = direct_message_send_config();
+        assert!(!config.prefer_raw_quic_if_connected);
+        assert!(!config.dial_for_raw_quic);
+        assert!(!config.require_durable_app_ack);
+        assert!(config.require_gossip_ack);
+        assert_eq!(config.timeout_per_attempt, shared.timeout_per_attempt);
+        assert_eq!(
+            config.raw_quic_receive_ack_timeout,
+            shared.raw_quic_receive_ack_timeout
+        );
+        assert!(shared.prefer_raw_quic_if_connected);
+        assert!(shared.dial_for_raw_quic);
+        assert!(!shared.require_durable_app_ack);
     }
 }

@@ -776,6 +776,107 @@ async fn rider_dm_between_two_riders_on_one_daemon_is_delivered_once() {
 }
 
 #[tokio::test]
+async fn rider_dm_identical_text_twice_on_loopback_produces_two_rows_and_two_wakes() {
+    let local = Local::new().await;
+    let sender = local.rider().await;
+    let recipient = local.rider().await;
+    let mut wake_rx = local.state.rider_wake_tx.subscribe();
+
+    for attempt in 1..=2 {
+        let (status, body) = local
+            .send(&sender, &local.hex(), &recipient.sub_hex, "ok")
+            .await;
+        assert_eq!(status, StatusCode::OK, "send {attempt}: {body}");
+        let woken = tokio::time::timeout(Duration::from_millis(200), wake_rx.recv()).await;
+        assert!(woken.is_ok(), "send {attempt} must signal rider_wake_tx");
+    }
+    assert!(
+        wake_rx.try_recv().is_err(),
+        "two sends must produce exactly two wakes"
+    );
+    local.drain_history().await;
+
+    let items = local.inbox(&recipient).await;
+    assert_eq!(
+        bodies(&items),
+        vec!["ok".to_string(), "ok".to_string()],
+        "identical rider DM text sent twice must produce two inbox rows: {items:?}"
+    );
+    assert_ne!(items[0]["id"], items[1]["id"]);
+    assert_ne!(items[0]["msg_id"], items[1]["msg_id"]);
+}
+
+#[tokio::test]
+async fn rider_dm_send_skips_raw_quic_for_connected_gossip_ready_peer() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let studio = local.same_owner_daemon().await;
+
+    local
+        .state
+        .agent
+        .set_pinned_standin_strict_resolution_for_testing(true);
+    local
+        .state
+        .agent
+        .script_pinned_standin_transport_for_testing(x0x::PinnedTransportScript::connected_only(
+            &[studio.machine],
+            false,
+        ));
+    local
+        .state
+        .agent
+        .direct_messaging()
+        .mark_connected(studio.id(), studio.machine)
+        .await;
+    let kem = x0x::groups::kem_envelope::AgentKemKeypair::generate().unwrap();
+    assert!(local.state.agent.capability_store().insert(
+        studio.id(),
+        studio.machine,
+        x0x::dm::DmCapabilities::v1_gossip_ready(kem.public_bytes),
+        x0x::dm::now_unix_ms(),
+    ));
+
+    let (status, body) = local
+        .send(&rider, &studio.hex(), &"ab".repeat(32), "ok")
+        .await;
+    assert!(
+        local
+            .state
+            .agent
+            .general_raw_standin_deliveries_for_testing()
+            .is_empty(),
+        "rider_dm_send must skip raw QUIC when a gossip-ready advert is cached; response={status} {body}"
+    );
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let err = body["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("no gossip runtime configured"),
+        "expected rider_dm_send to enter the gossip-inbox branch: {body}"
+    );
+
+    let receipt = local
+        .state
+        .agent
+        .send_direct_bound_to_machine(
+            &studio.id(),
+            studio.machine,
+            b"shared".to_vec(),
+            direct_message_send_config(),
+        )
+        .await
+        .expect("shared direct_message_send_config must still prefer raw QUIC when connected");
+    assert_eq!(receipt.path, x0x::dm::DmPath::RawQuic);
+    assert_eq!(
+        local
+            .state
+            .agent
+            .general_raw_standin_deliveries_for_testing(),
+        vec![(studio.id(), studio.machine, b"shared".to_vec())]
+    );
+}
+
+#[tokio::test]
 async fn rider_dm_send_refuses_a_target_outside_the_owners_allow_policy() {
     let local = Local::new().await;
     let rider = local.rider().await;
