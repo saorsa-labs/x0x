@@ -2262,9 +2262,11 @@ enum DirectSub {
     },
     /// Stream incoming direct messages and pending DM requests (grant DM access with `x0x direct requests accept`; add `--trust-sender false` for one-off accept).
     Events {
-        /// Replay the N most recent stored DM rows and pending DM requests before the `live`
-        /// marker (ADR-0023 §7 backfill).
-        #[arg(long)]
+        /// Replay this many of the most recent stored DM rows and pending DM
+        /// requests before the `live` marker (ADR-0023 §7). The value is a
+        /// count of stored DM rows, not a duration; a bare `--backfill`
+        /// defaults to 50.
+        #[arg(long, num_args = 0..=1, default_missing_value = "50")]
         backfill: Option<usize>,
         /// Include daemon-internal protocol frames (`protocol/*`).
         #[arg(long)]
@@ -3025,9 +3027,10 @@ enum WsSub {
     Sessions,
     /// Print the WebSocket URL for the direct-messaging stream.
     Direct {
-        /// Replay the N most recent stored DM rows before the `live`
-        /// marker (ADR-0023 §7 backfill).
-        #[arg(long)]
+        /// Replay this many of the most recent stored DM rows before the
+        /// `live` marker (ADR-0023 §7). The value is a count of stored DM
+        /// rows, not a duration; a bare `--backfill` defaults to 50.
+        #[arg(long, num_args = 0..=1, default_missing_value = "50")]
         backfill: Option<usize>,
         /// Include daemon-internal protocol frames (`protocol/*`).
         #[arg(long)]
@@ -6019,6 +6022,90 @@ mod tests {
                     bundle: Some(Some(path)),
                 } => assert_eq!(path, PathBuf::from("diag.json")),
                 _ => anyhow::bail!("--bundle <path> must parse to Some(Some(path))"),
+            }
+        }
+        Ok(())
+    }
+
+    // `--backfill` is a count of stored DM rows. Absent stays live-only,
+    // bare `--backfill` defaults to 50, and an explicit value uses that count.
+    #[test]
+    fn direct_events_backfill_bare_flag_defaults_to_50_rows() -> anyhow::Result<()> {
+        match Cli::try_parse_from(["x0x", "direct", "events"])?.command {
+            Commands::Direct {
+                sub: DirectSub::Events { backfill: None, .. },
+            } => {}
+            _ => anyhow::bail!("absent --backfill must stay unset"),
+        }
+        match Cli::try_parse_from(["x0x", "direct", "events", "--backfill"])?.command {
+            Commands::Direct {
+                sub:
+                    DirectSub::Events {
+                        backfill: Some(50),
+                        include_protocol: false,
+                    },
+            } => {}
+            _ => anyhow::bail!("bare --backfill must default to 50 stored rows"),
+        }
+        match Cli::try_parse_from([
+            "x0x",
+            "direct",
+            "events",
+            "--backfill",
+            "--include-protocol",
+        ])?
+        .command
+        {
+            Commands::Direct {
+                sub:
+                    DirectSub::Events {
+                        backfill: Some(50),
+                        include_protocol: true,
+                    },
+            } => {}
+            _ => anyhow::bail!("bare --backfill followed by another flag must default to 50"),
+        }
+        for argv in [
+            vec!["x0x", "direct", "events", "--backfill", "7"],
+            vec!["x0x", "direct", "events", "--backfill=7"],
+        ] {
+            match Cli::try_parse_from(argv)?.command {
+                Commands::Direct {
+                    sub:
+                        DirectSub::Events {
+                            backfill: Some(7), ..
+                        },
+                } => {}
+                _ => anyhow::bail!("--backfill 7 must parse to Some(7)"),
+            }
+        }
+        match Cli::try_parse_from(["x0x", "ws", "direct"])?.command {
+            Commands::Ws {
+                sub: Some(WsSub::Direct { backfill: None, .. }),
+            } => {}
+            _ => anyhow::bail!("absent ws --backfill must stay unset"),
+        }
+        match Cli::try_parse_from(["x0x", "ws", "direct", "--backfill"])?.command {
+            Commands::Ws {
+                sub:
+                    Some(WsSub::Direct {
+                        backfill: Some(50), ..
+                    }),
+            } => {}
+            _ => anyhow::bail!("bare ws --backfill must default to 50 stored rows"),
+        }
+        for argv in [
+            vec!["x0x", "ws", "direct", "--backfill", "7"],
+            vec!["x0x", "ws", "direct", "--backfill=7"],
+        ] {
+            match Cli::try_parse_from(argv)?.command {
+                Commands::Ws {
+                    sub:
+                        Some(WsSub::Direct {
+                            backfill: Some(7), ..
+                        }),
+                } => {}
+                _ => anyhow::bail!("ws --backfill 7 must parse to Some(7)"),
             }
         }
         Ok(())
