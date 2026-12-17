@@ -21,6 +21,7 @@ SyslogIdentifier=x0xd-443
 
 Restart=always
 RestartSec=5s
+RestartPreventExitStatus=78
 
 Environment=RUST_LOG=warn
 

@@ -33,6 +33,7 @@ SyslogIdentifier=x0xd-testnet
 
 Restart=always
 RestartSec=5s
+RestartPreventExitStatus=78
 
 Environment=RUST_LOG=info
 

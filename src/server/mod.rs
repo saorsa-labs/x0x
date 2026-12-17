@@ -348,6 +348,36 @@ pub async fn run(config: DaemonConfig, options: ServeOptions) -> anyhow::Result<
     serve_with_options(config, options).await?.wait().await
 }
 
+pub const EXIT_CODE_CONFIG_ERROR: u8 = 78;
+
+#[derive(Debug)]
+pub struct OwnerMismatchError {
+    pub recorded_owner: String,
+    pub key_path: PathBuf,
+    pub loaded_user_id: String,
+}
+
+impl std::fmt::Display for OwnerMismatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "install is owned by user {} but {} resolves to {}; \
+             run `x0x user-id adopt` to adopt the key on disk as this install's owner, \
+             or run `x0x user-id create --rotate-owner` to generate a NEW key and overwrite user.key \
+             (agent certificates are re-issued on the next start)",
+            self.recorded_owner,
+            self.key_path.display(),
+            self.loaded_user_id
+        )
+    }
+}
+
+impl std::error::Error for OwnerMismatchError {}
+
+pub fn is_owner_mismatch_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<OwnerMismatchError>())
+}
+
 fn owner_profile_path(config: &DaemonConfig, identity_dir: &Option<PathBuf>) -> Option<PathBuf> {
     if let Some(ref key_path) = config.user_key_path {
         return Some(x0x::profile::OwnerProfile::path_for_key(key_path));
@@ -430,15 +460,11 @@ async fn enforce_owner_singleton_prebuild(
     let loaded_id = hex::encode(key.user_id().as_bytes());
     match owner {
         Some(owner) if owner.user_id == loaded_id => Ok(()),
-        Some(owner) => Err(anyhow::anyhow!(
-            "install is owned by user {} but {} resolves to {}; \
-             run `x0x user-id adopt` to adopt the key on disk as this install's owner, \
-             or run `x0x user-id create --rotate-owner` to generate a NEW key and overwrite user.key \
-             (agent certificates are re-issued on the next start)",
-            owner.user_id,
-            key_path.display(),
-            loaded_id
-        )),
+        Some(owner) => Err(anyhow::Error::new(OwnerMismatchError {
+            recorded_owner: owner.user_id,
+            key_path,
+            loaded_user_id: loaded_id,
+        })),
         None => {
             // Migration (review P0): an install from before ADR-0036 has a
             // user key but no owner record — adopt the resident identity as
@@ -7601,6 +7627,7 @@ mod owner_singleton_tests {
         let err = enforce_owner_singleton_prebuild(&config, &None)
             .await
             .expect_err("mismatched resident key must refuse pre-build");
+        assert!(is_owner_mismatch_error(&err));
         let msg = err.to_string();
         let adopt_pos = msg.find("x0x user-id adopt").expect("error names adopt");
         let rotate_pos = msg
@@ -7630,6 +7657,7 @@ mod owner_singleton_tests {
         let err = enforce_owner_singleton_prebuild(&config, &None)
             .await
             .expect_err("missing key for a recorded owner must refuse");
+        assert!(!is_owner_mismatch_error(&err));
         assert!(
             err.to_string().contains("user key is missing"),
             "error names the reason: {err}"
@@ -7663,6 +7691,7 @@ mod owner_singleton_tests {
         let err = enforce_owner_singleton_prebuild(&config, &None)
             .await
             .expect_err("corrupt user key must refuse pre-build");
+        assert!(!is_owner_mismatch_error(&err));
         assert!(
             err.to_string().contains("unreadable"),
             "error names the reason: {err}"
