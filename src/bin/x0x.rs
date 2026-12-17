@@ -280,6 +280,19 @@ enum Commands {
         /// Print the plan and change nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Opt-in: install x0x skill and MCP server for these AI tools (comma-separated or repeated).
+        #[arg(long = "integrate", value_name = "TOOL", value_delimiter = ',')]
+        integrate: Vec<String>,
+        /// Remove x0x-managed AI tool integrations (all, or comma-separated tool names).
+        #[arg(
+            long = "remove-integrations",
+            value_name = "TOOL",
+            num_args = 0..=1,
+            default_missing_value = "",
+            value_delimiter = ',',
+            conflicts_with_all = ["integrate", "agents", "no_hooks", "no_auto_wake", "no_test"]
+        )]
+        remove_integrations: Option<Vec<String>>,
     },
     /// Start the x0xd daemon.
     Start {
@@ -3256,6 +3269,8 @@ async fn run(
             no_auto_wake,
             no_test,
             dry_run,
+            integrate,
+            remove_integrations,
         } => {
             let options = commands::setup::Options {
                 yes: *yes,
@@ -3264,6 +3279,10 @@ async fn run(
                 no_auto_wake: *no_auto_wake,
                 no_test: *no_test,
                 dry_run: *dry_run,
+                integrate: integrate.clone(),
+                remove_integrations: remove_integrations
+                    .as_ref()
+                    .map(|v| v.iter().filter(|s| !s.trim().is_empty()).cloned().collect()),
             };
             return commands::setup::run(name, api, format, &options).await;
         }
@@ -5851,49 +5870,116 @@ mod tests {
 
     #[test]
     fn setup_parses_bare_and_with_every_flag() -> anyhow::Result<()> {
-        let cli = Cli::try_parse_from(["x0x", "setup"])?;
-        match cli.command {
-            Commands::Setup {
-                yes: false,
-                agents,
-                no_hooks: false,
-                no_auto_wake: false,
-                no_test: false,
-                dry_run: false,
-            } if agents.is_empty() => {}
-            _ => anyhow::bail!("bare setup must leave every flag off"),
-        }
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| -> anyhow::Result<()> {
+                let cli = Cli::try_parse_from(["x0x", "setup"])?;
+                match cli.command {
+                    Commands::Setup {
+                        yes: false,
+                        agents,
+                        no_hooks: false,
+                        no_auto_wake: false,
+                        no_test: false,
+                        dry_run: false,
+                        integrate,
+                        remove_integrations: None,
+                    } if agents.is_empty() && integrate.is_empty() => {}
+                    _ => anyhow::bail!("bare setup must leave every flag off"),
+                }
 
-        let cli = Cli::try_parse_from([
-            "x0x",
-            "--name",
-            "alice",
-            "setup",
-            "--yes",
-            "--agent",
-            "claude",
-            "--agent",
-            "gemini",
-            "--no-hooks",
-            "--no-auto-wake",
-            "--no-test",
-            "--dry-run",
-        ])?;
-        anyhow::ensure!(cli.instance.as_deref() == Some("alice"));
-        match cli.command {
-            Commands::Setup {
-                yes: true,
-                agents,
-                no_hooks: true,
-                no_auto_wake: true,
-                no_test: true,
-                dry_run: true,
-            } => {
-                anyhow::ensure!(agents == ["claude", "gemini"]);
+                let cli = Cli::try_parse_from([
+                    "x0x",
+                    "--name",
+                    "alice",
+                    "setup",
+                    "--yes",
+                    "--agent",
+                    "claude",
+                    "--agent",
+                    "gemini",
+                    "--no-hooks",
+                    "--no-auto-wake",
+                    "--no-test",
+                    "--dry-run",
+                    "--integrate",
+                    "claude,codex",
+                ])?;
+                anyhow::ensure!(cli.instance.as_deref() == Some("alice"));
+                match cli.command {
+                    Commands::Setup {
+                        yes: true,
+                        agents,
+                        no_hooks: true,
+                        no_auto_wake: true,
+                        no_test: true,
+                        dry_run: true,
+                        integrate,
+                        remove_integrations: None,
+                    } => {
+                        anyhow::ensure!(agents == ["claude", "gemini"]);
+                        anyhow::ensure!(integrate == ["claude", "codex"]);
+                        Ok(())
+                    }
+                    _ => anyhow::bail!("every setup flag must be set"),
+                }
+            })?
+            .join()
+            .map_err(|_| anyhow::anyhow!("setup parse test thread panicked"))?
+    }
+
+    #[test]
+    fn setup_parses_remove_integrations_and_rejects_conflicts() -> anyhow::Result<()> {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| -> anyhow::Result<()> {
+                let bare = Cli::try_parse_from(["x0x", "setup", "--remove-integrations"])?;
+                match bare.command {
+                    Commands::Setup {
+                        remove_integrations: Some(list),
+                        ..
+                    } => anyhow::ensure!(list == [""]),
+                    _ => anyhow::bail!("expected bare --remove-integrations"),
+                }
+
+                let named = Cli::try_parse_from([
+                    "x0x",
+                    "setup",
+                    "--remove-integrations",
+                    "claude,gemini",
+                    "--dry-run",
+                ])?;
+                match named.command {
+                    Commands::Setup {
+                        remove_integrations: Some(list),
+                        dry_run: true,
+                        ..
+                    } => anyhow::ensure!(list == ["claude", "gemini"]),
+                    _ => anyhow::bail!("expected named --remove-integrations with --dry-run"),
+                }
+
+                for conflict in [
+                    vec![
+                        "x0x",
+                        "setup",
+                        "--remove-integrations",
+                        "--integrate",
+                        "claude",
+                    ],
+                    vec!["x0x", "setup", "--remove-integrations", "--agent", "claude"],
+                    vec!["x0x", "setup", "--remove-integrations", "--no-hooks"],
+                    vec!["x0x", "setup", "--remove-integrations", "--no-auto-wake"],
+                    vec!["x0x", "setup", "--remove-integrations", "--no-test"],
+                ] {
+                    anyhow::ensure!(
+                        Cli::try_parse_from(&conflict).is_err(),
+                        "expected clap conflict for {conflict:?}"
+                    );
+                }
                 Ok(())
-            }
-            _ => anyhow::bail!("every setup flag must be set"),
-        }
+            })?
+            .join()
+            .map_err(|_| anyhow::anyhow!("setup parse test thread panicked"))?
     }
 
     #[test]

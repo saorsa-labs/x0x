@@ -158,6 +158,8 @@ By default `x0xd` wakes an enrolled agent in the background after a short delay 
 | `--no-auto-wake` | Stops the daemon from starting an enrolled agent in the background. |
 | `--no-test` | Sends no test message. |
 | `--dry-run` | Prints the plan and changes nothing. |
+| `--integrate <tool,...>` | Opt-in: installs the `x0x` `SKILL.md` (where verified, e.g. `claude`) and `x0x mcp --as <label>` entry for the named AI tools (`claude`, `gemini`, `antigravity`, `codex`, `cursor`, etc.). Interactive runs ask once per tool; agent-driven installs must omit it unless asked; `--yes` alone never enables integrations. |
+| `--remove-integrations [tool,...]` | Removes `x0x`-managed skill and MCP entries (all, or named tools), keeping user-modified entries. Works offline without `--yes`. |
 
 `x0x --json setup` prints one JSON report on stdout and the progress text on stderr.
 

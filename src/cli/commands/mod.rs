@@ -19,6 +19,7 @@ pub mod groups;
 pub mod harness;
 pub mod history;
 pub mod identity;
+pub mod integrations;
 pub mod lifecycle;
 mod lifecycle_fallback;
 pub mod machines;

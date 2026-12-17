@@ -5,6 +5,7 @@
 //! and sends one test message between two agents. Each step first checks
 //! what is already in place, so a second run changes nothing.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
@@ -16,7 +17,7 @@ use base64::Engine as _;
 use serde::Serialize;
 
 use crate::cli::commands::harness::{self, HookTarget};
-use crate::cli::commands::{lifecycle, user_id};
+use crate::cli::commands::{integrations, lifecycle, user_id};
 use crate::cli::{DaemonClient, OutputFormat};
 use crate::lifecycle::service as daemon;
 use x0x_api::harness::{harness_bin_name_matches, is_executable_file};
@@ -48,6 +49,10 @@ pub struct Options {
     pub no_test: bool,
     /// Show the plan and change nothing.
     pub dry_run: bool,
+    /// Opt-in: install x0x skill and MCP server for these AI tools.
+    pub integrate: Vec<String>,
+    /// Remove x0x-managed AI tool integrations (empty = all, non-empty = named tools).
+    pub remove_integrations: Option<Vec<String>>,
 }
 
 /// `x0x setup`.
@@ -106,6 +111,7 @@ pub(crate) struct Host {
     path_var: Option<OsString>,
     cwd: PathBuf,
     exe: Option<PathBuf>,
+    env: BTreeMap<String, String>,
     owner_load_wait: Duration,
     test_timeout: Duration,
 }
@@ -126,9 +132,22 @@ impl Host {
             path_var: std::env::var_os("PATH"),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             exe: harness::current_x0x_exe().ok(),
+            env: integrations::snapshot_relevant_env(),
             owner_load_wait: Duration::from_secs(10),
             test_timeout: Duration::from_secs(15),
         })
+    }
+
+    pub(crate) fn integration_env(&self) -> integrations::IntegrationEnv {
+        integrations::IntegrationEnv {
+            home: self.home.clone(),
+            data_dir: self.data_dir.clone(),
+            path_var: self.path_var.clone(),
+            cwd: self.cwd.clone(),
+            exe: self.exe.clone(),
+            hookable: self.hookable(),
+            env: self.env.clone(),
+        }
     }
 
     fn on_path(&self, program: &str) -> Option<PathBuf> {
@@ -342,6 +361,10 @@ async fn wait_until_gone(
 
 /// Questions for the person at the terminal.
 pub(crate) trait Prompter {
+    /// Whether this prompter can interact with a human at a terminal.
+    fn is_interactive(&self) -> bool {
+        false
+    }
     /// Ask a yes/no question. `None` when nobody can answer.
     fn confirm(&mut self, question: &str, out: &mut dyn Write) -> Result<Option<bool>>;
     /// Wait for Enter. Returns at once when nobody can press it.
@@ -363,6 +386,10 @@ impl TerminalPrompter {
 }
 
 impl Prompter for TerminalPrompter {
+    fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+
     fn confirm(&mut self, question: &str, out: &mut dyn Write) -> Result<Option<bool>> {
         if !self.interactive {
             return Ok(None);
@@ -387,18 +414,19 @@ impl Prompter for TerminalPrompter {
 pub(crate) struct Report {
     /// Two or more agents are connected and the test message, when it was
     /// sent, arrived.
-    ready: bool,
-    dry_run: bool,
+    pub(crate) ready: bool,
+    pub(crate) dry_run: bool,
     /// The person answered no, so nothing was changed.
-    declined: bool,
+    pub(crate) declined: bool,
     owner: Option<OwnerReport>,
     daemon: Option<DaemonReport>,
     agents: Vec<AgentReport>,
     /// Supported agent CLIs that were not found.
     not_found: Vec<&'static str>,
     test_message: Option<TestReport>,
-    warnings: Vec<String>,
-    next_steps: Vec<String>,
+    pub(crate) integrations: Vec<integrations::IntegrationReport>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) next_steps: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1110,6 +1138,7 @@ fn print_plan(
 
 /// Run setup against a daemon, a prompter and an output stream of the
 /// caller's choice.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn run_with<D: DaemonControl>(
     host: &Host,
     options: &Options,
@@ -1117,6 +1146,32 @@ pub(crate) async fn run_with<D: DaemonControl>(
     prompter: &mut dyn Prompter,
     out: &mut dyn Write,
 ) -> Result<Report> {
+    run_with_runner(
+        host,
+        options,
+        daemon,
+        prompter,
+        &integrations::SystemCliRunner,
+        out,
+    )
+    .await
+}
+
+pub(crate) async fn run_with_runner<D: DaemonControl>(
+    host: &Host,
+    options: &Options,
+    daemon: &mut D,
+    prompter: &mut dyn Prompter,
+    runner: &dyn integrations::CliRunner,
+    out: &mut dyn Write,
+) -> Result<Report> {
+    let int_env = host.integration_env();
+    if let Some(ref remove_tools) = options.remove_integrations {
+        return integrations::run_remove(&int_env, remove_tools, options.dry_run, runner, out);
+    }
+    let effective_interactive =
+        integrations::validate_flags(&int_env, options, prompter.is_interactive())?;
+
     let selection = select_agents(host, &options.agents)?;
     let key = OwnerKey::read(&host.user_key).await;
     let seen = see_daemon(daemon).await?;
@@ -1151,6 +1206,8 @@ pub(crate) async fn run_with<D: DaemonControl>(
     }
     let plan = make_plan(host, &looked, &selection, options);
     print_plan(out, host, &plan, &looked, options)?;
+    let planned_integrations =
+        integrations::plan_and_print(&int_env, options, effective_interactive, out)?;
 
     let mut report = Report {
         not_found: selection.not_found.clone(),
@@ -1159,6 +1216,7 @@ pub(crate) async fn run_with<D: DaemonControl>(
     if options.dry_run {
         report.dry_run = true;
         report.agents = planned_agents(host, &selection, &looked, options);
+        report.integrations = planned_integrations;
         if selection.agents.is_empty() {
             let x0x = host.x0x_command();
             let has_owner_key = matches!(looked.key, OwnerKey::Present { .. });
@@ -1225,8 +1283,24 @@ pub(crate) async fn run_with<D: DaemonControl>(
             delivered: true,
         });
     }
+    let int_outcome = integrations::apply(
+        &int_env,
+        options,
+        effective_interactive,
+        prompter,
+        runner,
+        out,
+    );
+    report.integrations = int_outcome.reports;
     report.ready = report.agents.len() >= 2;
-    finish(out, host, options, &mut report)?;
+    finish(
+        out,
+        host,
+        options,
+        &mut report,
+        &int_outcome.warnings,
+        &int_outcome.next_steps,
+    )?;
     Ok(report)
 }
 
@@ -1650,7 +1724,14 @@ fn path_advice(host: &Host, program: &str) -> String {
 }
 
 /// Print the result and the next steps, and record both in the report.
-fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Report) -> Result<()> {
+fn finish(
+    out: &mut dyn Write,
+    host: &Host,
+    options: &Options,
+    report: &mut Report,
+    extra_warnings: &[String],
+    extra_next_steps: &[String],
+) -> Result<()> {
     let x0x = host.x0x_command();
     let labels: Vec<&str> = report.agents.iter().map(|agent| agent.label).collect();
     let hooked: Vec<&AgentReport> = report
@@ -1759,6 +1840,10 @@ fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Repo
             ));
         }
     }
+    for warning in extra_warnings {
+        report.warnings.push(warning.clone());
+    }
+    steps.extend(extra_next_steps.iter().cloned());
     writeln!(out)?;
     match labels.as_slice() {
         [] => writeln!(
@@ -2071,6 +2156,10 @@ mod tests {
     }
 
     impl Prompter for Script {
+        fn is_interactive(&self) -> bool {
+            !self.answers.is_empty()
+        }
+
         fn confirm(&mut self, question: &str, _out: &mut dyn Write) -> Result<Option<bool>> {
             self.asked.push(question.to_string());
             Ok((!self.answers.is_empty()).then(|| self.answers.remove(0)))
@@ -2117,6 +2206,7 @@ mod tests {
             path_var: Some(bin.clone().into_os_string()),
             cwd: dir.path().to_path_buf(),
             exe: Some(bin.join("x0x")),
+            env: BTreeMap::new(),
             owner_load_wait: Duration::from_millis(300),
             test_timeout: Duration::from_millis(600),
         };
@@ -2139,14 +2229,44 @@ mod tests {
         }
     }
 
+    struct NoopCliRunner;
+
+    impl integrations::CliRunner for NoopCliRunner {
+        fn run(
+            &self,
+            _program: &Path,
+            _args: &[&str],
+            _timeout: Duration,
+        ) -> Result<std::process::ExitStatus> {
+            Ok(std::os::unix::process::ExitStatusExt::from_raw(0))
+        }
+    }
+
     impl Rig {
         async fn run(
             &mut self,
             options: &Options,
             script: &mut Script,
         ) -> (Result<Report>, String) {
+            self.run_with_cli(options, script, &NoopCliRunner).await
+        }
+
+        async fn run_with_cli(
+            &mut self,
+            options: &Options,
+            script: &mut Script,
+            runner: &dyn integrations::CliRunner,
+        ) -> (Result<Report>, String) {
             let mut out = Vec::new();
-            let result = run_with(&self.host, options, &mut self.daemon, script, &mut out).await;
+            let result = run_with_runner(
+                &self.host,
+                options,
+                &mut self.daemon,
+                script,
+                runner,
+                &mut out,
+            )
+            .await;
             (result, String::from_utf8(out).unwrap())
         }
 
@@ -3105,5 +3225,93 @@ mod tests {
         );
         assert_eq!(rig.daemon.starts, 0);
         assert_eq!(rig.daemon.restarts, 0);
+    }
+
+    #[tokio::test]
+    async fn setup_integrate_validates_before_daemon_and_applies_opt_in_only() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.daemon.up = false;
+
+        // Unknown integration tool fails BEFORE touching user.key or starting daemon.
+        let bad_opts = Options {
+            yes: true,
+            integrate: vec!["bogus".to_string()],
+            ..Options::default()
+        };
+        let (res, _) = rig.run(&bad_opts, &mut Script::default()).await;
+        assert!(res.is_err());
+        assert!(!rig.host.user_key.exists());
+        assert_eq!(rig.daemon.starts, 0);
+
+        // Non-TTY --integrate without --yes fails early before daemon/enrolment.
+        let non_tty_opts = Options {
+            integrate: vec!["gemini".to_string()],
+            ..Options::default()
+        };
+        let (res, _) = rig.run(&non_tty_opts, &mut Script::default()).await;
+        assert!(res.is_err());
+        assert!(!rig.host.user_key.exists());
+        assert_eq!(rig.daemon.starts, 0);
+
+        // Failed test message leaves external tool integration configs untouched.
+        rig.daemon.up = true;
+        rig.world.lock().unwrap().lose_messages = true;
+        let fail_msg_opts = Options {
+            yes: true,
+            no_hooks: true,
+            integrate: vec!["gemini".to_string()],
+            ..Options::default()
+        };
+        let (res, _) = rig.run(&fail_msg_opts, &mut Script::default()).await;
+        assert!(res.is_err());
+        assert!(!rig.host.home.join(".gemini/settings.json").exists());
+        assert!(!rig.host.home.join(".gemini/skills/x0x/SKILL.md").exists());
+        assert!(!rig.host.data_dir.join("integrations.json").exists());
+
+        // Successful --integrate gemini with --no-hooks installs gemini MCP config, leaves skill Manual, and leaves hooks absent.
+        rig.world.lock().unwrap().lose_messages = false;
+        let ok_opts = Options {
+            yes: true,
+            no_hooks: true,
+            integrate: vec!["gemini".to_string()],
+            ..Options::default()
+        };
+        let (res, _) = rig.run(&ok_opts, &mut Script::default()).await;
+        let rep = res.unwrap();
+        assert!(rep.ready);
+        assert_eq!(rep.integrations.len(), 1);
+        assert_eq!(
+            rep.integrations[0].skill.as_ref().unwrap().state,
+            integrations::ArtifactState::Manual
+        );
+        assert_eq!(
+            rep.integrations[0].mcp.as_ref().unwrap().state,
+            integrations::ArtifactState::Installed
+        );
+        let gem_cfg = std::fs::read_to_string(rig.host.home.join(".gemini/settings.json")).unwrap();
+        assert!(gem_cfg.contains("\"mcpServers\"") && !gem_cfg.contains("\"hooks\""));
+        assert!(!rig.host.home.join(".gemini/skills/x0x/SKILL.md").exists());
+        assert!(!rig.hook_file("claude").exists());
+        assert!(rep
+            .agents
+            .iter()
+            .all(|a| a.hook.state == HookState::Skipped));
+
+        // Offline --remove-integrations works with stopped daemon and without --yes.
+        rig.daemon.up = false;
+        rig.world.lock().unwrap().requests.clear();
+        let rm_opts = Options {
+            remove_integrations: Some(Vec::new()),
+            ..Options::default()
+        };
+        let (rm_res, _) = rig.run(&rm_opts, &mut Script::default()).await;
+        let rm_rep = rm_res.unwrap();
+        assert_eq!(
+            rm_rep.integrations[0].mcp.as_ref().unwrap().state,
+            integrations::ArtifactState::Removed
+        );
+        assert!(!rig.host.home.join(".gemini/settings.json").exists());
+        assert!(!rig.host.home.join(".gemini/skills/x0x/SKILL.md").exists());
+        assert!(rig.world.lock().unwrap().requests.is_empty());
     }
 }
