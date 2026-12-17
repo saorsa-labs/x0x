@@ -3969,7 +3969,7 @@ impl KvStoreSync {
                 // the payload is an EncryptedKvStoreRecordV1, and a plaintext
                 // delta can never decode, verify, or merge here.
                 if let Some(protector) = listener_treekem.as_ref() {
-                    if Self::merge_treekem_record_counted(
+                    let merged = Self::merge_treekem_record_counted(
                         protector,
                         &store,
                         &listener_store_id,
@@ -3978,12 +3978,17 @@ impl KvStoreSync {
                         &listener_pages,
                         Some(&listener_counters),
                     )
-                    .await
-                    {
+                    .await;
+                    if merged {
                         if let Some(ctx) = loop_persist_ctx.as_ref() {
                             let _ = persist_snapshot(&store, ctx).await;
                         }
                     }
+                    #[cfg(test)]
+                    if !merged {
+                        listener_receive_rejected_test.notify_one();
+                    }
+                    continue;
                 } else if let Some(ctx) = listener_secure.as_ref() {
                     let merged = if listener_is_encrypted {
                         Self::merge_encrypted_record_counted(
@@ -13894,6 +13899,155 @@ mod tests {
             sync_a.read().await.get("plaintext-key").is_none(),
             "plaintext delta must never apply to an encrypted store"
         );
+    }
+
+    #[tokio::test]
+    async fn treekem_store_listener_dispatch_is_terminal() {
+        let owner_kp = AgentKeypair::generate().expect("owner kp");
+        let reader_kp = AgentKeypair::generate().expect("reader kp");
+        let owner = owner_kp.agent_id();
+        let reader = reader_kp.agent_id();
+        let (_group_info, mut contexts, group_id) = encrypted_group(&[owner, reader]);
+        let reader_ctx = contexts.pop().expect("reader context");
+
+        let mut owner_group =
+            crate::mls::TreeKemMlsGroup::create(group_id.clone(), owner, &[1; 32])
+                .expect("owner group");
+        let reader_prepared =
+            crate::mls::TreeKemMlsGroup::prepare_member(reader, &[2; 32]).expect("reader kp");
+        let reader_add = owner_group
+            .add_member(reader, reader_prepared.key_package_bytes())
+            .expect("add reader");
+        let reader_group =
+            crate::mls::TreeKemMlsGroup::join_from_welcome(reader_prepared, &reader_add.welcome)
+                .expect("reader join");
+
+        let members = HashSet::from([owner, reader]);
+        let authorization = *blake3::hash(b"treekem-listener-dispatch-test").as_bytes();
+        let owner_protector = Arc::new(TestTreeKemProtector {
+            group_id: group_id.clone(),
+            group: tokio::sync::Mutex::new(owner_group),
+            readers: members.clone(),
+            writers: std::sync::Mutex::new(members.clone()),
+            authorization,
+        });
+        let reader_protector = Arc::new(TestTreeKemProtector {
+            group_id: group_id.clone(),
+            group: tokio::sync::Mutex::new(reader_group),
+            readers: members.clone(),
+            writers: std::sync::Mutex::new(members),
+            authorization,
+        });
+
+        let id = store_id(77);
+        let topic = "store/treekem-plain-dispatch";
+        let store =
+            KvStore::new_treekem_encrypted(id, "TreeKem".to_string(), owner, group_id, reader_ctx)
+                .expect("treekem store");
+        // Verify the publisher is authorized at the store layer so any
+        // fallthrough to the plaintext merge path would accept the delta.
+        assert!(store.is_authorized(&owner));
+
+        // Sign pubsub deliveries as `owner` so the listener sees a verified,
+        // authorized gossip sender on the unsealed KvStoreDelta frame.
+        let node = make_node().await;
+        let pubsub = Arc::new(
+            PubSubManager::new(
+                node,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&owner_kp)),
+            )
+            .expect("pubsub"),
+        );
+        let mut reader_sync = KvStoreSync::new(
+            store,
+            Arc::clone(&pubsub),
+            topic.to_string(),
+            peer(2),
+            Some(reader),
+        )
+        .expect("reader sync");
+        reader_sync.set_treekem_context(reader_protector);
+        reader_sync
+            .set_author_signing(AuthorSigning::from_keypair(&reader_kp).expect("reader signing"));
+        reader_sync.silence_bootstrap();
+        reader_sync.start().await.expect("start reader sync");
+
+        let plaintext_delta = KvStoreDelta::for_put(
+            "plaintext-key".to_string(),
+            KvEntry::new(
+                "plaintext-key".to_string(),
+                b"unsealed".to_vec(),
+                "text/plain".to_string(),
+            ),
+            (peer(1), 1),
+            1,
+        );
+        let raw_plaintext = encode_delta(peer(1), &plaintext_delta).expect("encode plaintext");
+        pubsub
+            .publish(topic.to_string(), bytes::Bytes::from(raw_plaintext))
+            .await
+            .expect("publish plaintext");
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            reader_sync.wait_receive_rejected_for_test(),
+        )
+        .await
+        .expect("listener must reject plaintext delta");
+
+        let sealed_delta = KvStoreDelta::for_put(
+            "sealed-key".to_string(),
+            KvEntry::new(
+                "sealed-key".to_string(),
+                b"sealed".to_vec(),
+                "text/plain".to_string(),
+            ),
+            (peer(1), 2),
+            2,
+        );
+        let sealed_record = owner_protector
+            .seal_record(
+                &AuthorSigning::from_keypair(&owner_kp).expect("owner signing"),
+                KvMutationKind::Delta,
+                &id,
+                &bincode::serialize(&sealed_delta).expect("serialize sealed delta"),
+                false,
+            )
+            .await
+            .expect("seal TreeKEM record");
+        let raw_sealed = encode_delta(peer(1), &sealed_record).expect("encode sealed record");
+        pubsub
+            .publish(topic.to_string(), bytes::Bytes::from(raw_sealed))
+            .await
+            .expect("publish sealed");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if reader_sync.read().await.get("sealed-key").is_some()
+                && reader_sync.state_sync_snapshot().incoming_record_merges >= 1
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "sealed TreeKEM record must merge through the listener"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let guard = reader_sync.read().await;
+        assert!(
+            guard.get("plaintext-key").is_none(),
+            "authorized plaintext delta must not merge into a TreeKemEncrypted store"
+        );
+        assert_eq!(
+            guard.get("sealed-key").expect("sealed key").value,
+            b"sealed"
+        );
+        drop(guard);
+        assert_eq!(reader_sync.state_sync_snapshot().incoming_record_merges, 1);
+
+        reader_sync.stop().await.expect("stop reader sync");
     }
 
     #[tokio::test]
