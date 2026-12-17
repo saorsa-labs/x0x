@@ -81,7 +81,7 @@ def parse_dm_max_payload_bytes(dm_rs_text: str) -> int:
 
 
 def render_install_block(facts: dict[str, Any]) -> str:
-    installer_raw_url = facts["installer_raw_url"]
+    installer_url = facts["installer_url"]
     install_py_path = facts["install_py_path"]
 
     flags_by_name = {item["flag"]: item for item in facts["installer_flags"]}
@@ -125,7 +125,7 @@ def render_install_block(facts: dict[str, Any]) -> str:
         ),
         "",
         "```bash",
-        f"curl -sfLO {installer_raw_url}",
+        f"curl -sfLO {installer_url}",
         "less install.sh && sh install.sh --no-start   # omit --no-start only when startup is authorized",
         "```",
         "",

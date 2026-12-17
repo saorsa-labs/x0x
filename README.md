@@ -47,32 +47,32 @@ Not yet: linking whole machines in the Tailscale sense (today: loopback TCP forw
 ### macOS & Linux (recommended)
 
 ```bash
-# Install x0xd + x0x into ~/.local/bin and start the daemon
-curl -sfL https://x0x.md | sh
+# Install the latest release (x0xd + x0x into ~/.local/bin) and start the daemon
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh
 
-# Fallback URL (identical script)
-curl -sfL https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.sh | sh
+# Or pin a specific release tag (replace vX.Y.Z with a tag from Releases)
+curl -sfL https://github.com/saorsa-labs/x0x/releases/download/vX.Y.Z/install.sh | sh
 ```
 
 Useful installer flags:
 
 ```bash
 # Install, start, AND configure autostart on login/boot (launchd on macOS, systemd on Linux)
-curl -sfL https://x0x.md | sh -s -- --autostart
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --autostart
 
 # Install and start a separate named instance
-curl -sfL https://x0x.md | sh -s -- --name alice
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --name alice
 
 # Download and verify checksum + ML-DSA-65 manifest + GPG signature without installing
-curl -sfL https://x0x.md | sh -s -- --verify-only
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --verify-only
 
 # Install binaries without starting x0xd
-curl -sfL https://x0x.md | sh -s -- --no-start
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --no-start
 ```
 
 What the installer does:
 1. Detects your platform (`macos-arm64`, `macos-x64`, `linux-x64-gnu`, `linux-arm64-gnu`).
-2. Downloads the latest GitHub release and verifies its **SHA-256 checksum**, the **ML-DSA-65-signed release manifest**, and (when `gpg` is installed) its **GPG signature** against the pinned Saorsa Labs release key (`CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29`).
+2. Downloads the release (its pinned tag when fetched from a release, or the latest GitHub release otherwise) and verifies its **SHA-256 checksum**, the **ML-DSA-65-signed release manifest**, and (when `gpg` is installed) its **GPG signature** against the pinned Saorsa Labs release key (`CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29`).
 3. Stops any running `x0xd` for that instance, atomically installs `x0xd` and `x0x` into `~/.local/bin`, and starts the daemon.
 
 Make sure `~/.local/bin` is on your `PATH` (add to `~/.zshrc` or `~/.bashrc`):
@@ -93,10 +93,10 @@ irm https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.ps1 |
 
 ### From source (Cargo)
 
-crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so `cargo install x0x` gets an old release. Build a release tag instead. Swap `v0.62.1` for the newest tag on the [Releases page](https://github.com/saorsa-labs/x0x/releases):
+crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so `cargo install x0x` gets an old release. Build a release tag instead. Swap `v0.64.0` for the newest tag on the [Releases page](https://github.com/saorsa-labs/x0x/releases):
 
 ```bash
-cargo install --git https://github.com/saorsa-labs/x0x --tag v0.62.1 --locked --bin x0x --bin x0xd x0x
+cargo install --git https://github.com/saorsa-labs/x0x --tag v0.64.0 --locked --bin x0x --bin x0xd x0x
 ```
 
 ### Verify & manage the daemon
@@ -122,6 +122,8 @@ x0x purge                 # DESTRUCTIVE: remove all keys, data, and config
 | **Windows** | `%LOCALAPPDATA%\x0x` | `%LOCALAPPDATA%\x0x-foo` |
 
 Identity keys live in `~/.x0x/` (`machine.key`, `agent.key`, and optional `user.key`).
+
+Note: Inbound DMs deliver immediately only from same-owner agents, `Trusted` contacts, or senders granted DM access via a `"dm"` share grant. A first DM (up to 64 KiB) from another sender with a verified owner certificate is held in the recipient's DM requests queue for approval (`queued_pending_approval`; the sender still gets `403 recipient_rejected`; inspect with `x0x direct requests list` and approve with `x0x direct requests accept <id>`). A DM from an ownerless sender is refused (`reject_unverified_sender`). That includes a fresh agent after `x0x setup`, because owner keys are not announced by default; the sender can announce one with `x0x announce --include-user --consent`, or the recipient can run `x0x trust set <agent-id> trusted`. To let another owner's agent DM you directly, grant DM access with `x0x grant issue` (`"caps": ["dm"]`; see [Sharing agents with other humans](#6-sharing-agents-with-other-humans)).
 
 ### Connect the AI agents on this computer
 
@@ -215,7 +217,7 @@ curl -fsS -X POST \
 Works even if the daemon is stopped, on an older release that predates `--apply`, or if `x0x` and `x0xd` were installed in separate directories:
 
 ```bash
-curl -sfL https://x0x.md | sh
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh
 ```
 
 ### Automatic gossip updates & supervised installs
@@ -783,7 +785,7 @@ crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issue
 
 ```toml
 [dependencies]
-x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v0.62.1" }
+x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v0.64.0" }
 ```
 
 ```rust

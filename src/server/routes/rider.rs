@@ -2,7 +2,7 @@
 //! refresh, advisory peer veto, and attributed rider DM routes (A04 / A11 /
 //! A03 amendments, 8 Dec 2026).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +32,9 @@ use crate::server::{
 };
 
 pub(in crate::server) const MAX_RIDER_SSE_PER_TOKEN: usize = 4;
+const MAX_PENDING_UNVERIFIED_ROWS: usize = 256;
+const PENDING_UNVERIFIED_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+const PENDING_UNVERIFIED_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 pub(in crate::server) const RIDER_DM_CONTENT_TYPE: &str = "application/x0x-rider-dm+json";
 const RIDER_DM_ENVELOPE_VERSION: u8 = 1;
 const ALLOWED_VETO_REASONS: [&str; 4] = [
@@ -339,12 +342,32 @@ async fn filter_visible_rows_for_rider(
     state: &AppState,
     record: &RiderTokenRecord,
     raw_rows: Vec<StoredRecord>,
-    mut batch_max_id: u64,
+    batch_max_id: u64,
 ) -> (Vec<StoredRecord>, u64) {
+    let (filtered, batch_max_id, _) =
+        filter_visible_rows_for_rider_with_deferred(state, record, raw_rows, batch_max_id).await;
+    (filtered, batch_max_id)
+}
+
+#[derive(Debug, Clone)]
+struct PendingUnverifiedRow {
+    row: StoredRecord,
+    deferred_at: tokio::time::Instant,
+    sender_sub_agent_id: String,
+    author_agent_hex: Option<String>,
+}
+
+async fn filter_visible_rows_for_rider_with_deferred(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    raw_rows: Vec<StoredRecord>,
+    mut batch_max_id: u64,
+) -> (Vec<StoredRecord>, u64, Vec<PendingUnverifiedRow>) {
     let revocations = state.agent.revocation_records().await;
     let revocation_set = state.agent.revocation_set();
     let (local_daemon_hex, local_owner_user_hex) = local_owner_identity_hex(state);
     let mut filtered = Vec::with_capacity(raw_rows.len());
+    let mut deferred_unverified = Vec::new();
     for row in raw_rows {
         // A revocation resync hold is temporary and not a verdict (same as
         // `SenderOwner::Busy`): hold back `batch_max_id` before the row so an
@@ -370,12 +393,31 @@ async fn filter_visible_rows_for_rider(
                     }
                     match sending_daemon_owner(state, &row.record).await {
                         SenderOwner::Verified(owner) if owner == rider_owner => {}
-                        SenderOwner::Verified(_) | SenderOwner::Unverified => {
+                        SenderOwner::Verified(_) => {
                             tracing::debug!(
                                 row_id = row.id,
                                 author = row.record.author_agent.as_deref().unwrap_or(""),
                                 "rider DM hidden: the rider's certificate is not from the sending daemon's verified owner"
                             );
+                            continue;
+                        }
+                        SenderOwner::Unverified => {
+                            tracing::debug!(
+                                row_id = row.id,
+                                author = row.record.author_agent.as_deref().unwrap_or(""),
+                                "rider DM deferred: sender certificate still unverified"
+                            );
+                            let author_agent_hex = row
+                                .record
+                                .author_agent
+                                .as_deref()
+                                .map(str::to_ascii_lowercase);
+                            deferred_unverified.push(PendingUnverifiedRow {
+                                row,
+                                deferred_at: tokio::time::Instant::now(),
+                                sender_sub_agent_id: env.rider_provenance.sub_agent_id,
+                                author_agent_hex,
+                            });
                             continue;
                         }
                         SenderOwner::Busy => {
@@ -420,7 +462,7 @@ async fn filter_visible_rows_for_rider(
             filtered.push(row);
         }
     }
-    (filtered, batch_max_id)
+    (filtered, batch_max_id, deferred_unverified)
 }
 
 async fn visible_rows_for_rider(
@@ -430,12 +472,211 @@ async fn visible_rows_for_rider(
     limit: usize,
     scope_filter: Option<&str>,
 ) -> Result<(Vec<StoredRecord>, Option<u64>, u64, u64), String> {
+    let (filtered, oldest_seen, batch_max_id, all_visible_max_id, _) =
+        visible_rows_for_rider_with_deferred(state, record, after_id, limit, scope_filter).await?;
+    Ok((filtered, oldest_seen, batch_max_id, all_visible_max_id))
+}
+
+async fn visible_rows_for_rider_with_deferred(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    after_id: u64,
+    limit: usize,
+    scope_filter: Option<&str>,
+) -> Result<
+    (
+        Vec<StoredRecord>,
+        Option<u64>,
+        u64,
+        u64,
+        Vec<PendingUnverifiedRow>,
+    ),
+    String,
+> {
     let (raw_rows, oldest_seen, batch_max_id, all_visible_max_id) =
         collect_candidate_rows_for_rider(state, record, after_id, Some(limit), scope_filter)
             .await?;
-    let (filtered, batch_max_id) =
-        filter_visible_rows_for_rider(state, record, raw_rows, batch_max_id).await;
-    Ok((filtered, oldest_seen, batch_max_id, all_visible_max_id))
+    let (filtered, batch_max_id, deferred) =
+        filter_visible_rows_for_rider_with_deferred(state, record, raw_rows, batch_max_id).await;
+    Ok((
+        filtered,
+        oldest_seen,
+        batch_max_id,
+        all_visible_max_id,
+        deferred,
+    ))
+}
+
+fn insert_pending_unverified(
+    pending: &mut BTreeMap<u64, PendingUnverifiedRow>,
+    rows: Vec<PendingUnverifiedRow>,
+) {
+    let mut evicted_count: usize = 0;
+    let mut oldest_evicted: Option<u64> = None;
+    let mut newest_evicted: Option<u64> = None;
+    for entry in rows {
+        let id = row_id_u64(entry.row.id);
+        if pending.contains_key(&id) {
+            // Preserve the initial `deferred_at` timestamp so re-insertion
+            // cannot reset the 10-minute age-out deadline.
+            continue;
+        }
+        while pending.len() >= MAX_PENDING_UNVERIFIED_ROWS {
+            if let Some((evicted_id, _)) = pending.pop_first() {
+                oldest_evicted.get_or_insert(evicted_id);
+                newest_evicted = Some(evicted_id);
+                evicted_count += 1;
+            }
+        }
+        pending.insert(id, entry);
+    }
+    if evicted_count > 0 {
+        tracing::warn!(
+            evicted_count,
+            oldest_evicted_row_id = ?oldest_evicted,
+            newest_evicted_row_id = ?newest_evicted,
+            cap = MAX_PENDING_UNVERIFIED_ROWS,
+            "rider pending-unverified set full; evicted oldest deferred rows"
+        );
+    }
+}
+
+fn pending_has_author(pending: &BTreeMap<u64, PendingUnverifiedRow>, author_hex: &str) -> bool {
+    let needle = author_hex.to_ascii_lowercase();
+    pending
+        .values()
+        .any(|entry| entry.author_agent_hex.as_deref() == Some(needle.as_str()))
+}
+
+async fn reevaluate_pending_unverified(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    pending: &mut BTreeMap<u64, PendingUnverifiedRow>,
+    author_filter: Option<&str>,
+) -> Vec<StoredRecord> {
+    reevaluate_pending_unverified_at(
+        state,
+        record,
+        pending,
+        author_filter,
+        tokio::time::Instant::now(),
+        unix_now_secs(),
+        PENDING_UNVERIFIED_MAX_AGE,
+    )
+    .await
+}
+
+async fn reevaluate_pending_unverified_at(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    pending: &mut BTreeMap<u64, PendingUnverifiedRow>,
+    author_filter: Option<&str>,
+    now: tokio::time::Instant,
+    now_unix: u64,
+    max_age: Duration,
+) -> Vec<StoredRecord> {
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    if !scopes_allow_dm_read(&record.scopes) {
+        pending.clear();
+        return Vec::new();
+    }
+    let grant_deadline = record
+        .cert_not_after
+        .map_or(record.expires_at, |c| c.min(record.expires_at));
+    if now_unix >= grant_deadline {
+        pending.clear();
+        return Vec::new();
+    }
+    let revocation_set = state.agent.revocation_set();
+    if revocation_set.read().await.revocation_resync_required() {
+        return Vec::new();
+    }
+    let revocations = state.agent.revocation_records().await;
+    let (local_daemon_hex, local_owner_user_hex) = local_owner_identity_hex(state);
+    let floor_ms =
+        i64::try_from(record.effective_granted_at().saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let target_author = author_filter.map(str::to_ascii_lowercase);
+    let keys: Vec<u64> = pending.keys().copied().collect();
+    let mut ready = Vec::new();
+
+    for key in keys {
+        if revocation_set.read().await.revocation_resync_required() {
+            break;
+        }
+        let Some(entry) = pending.get(&key).cloned() else {
+            continue;
+        };
+        if now.saturating_duration_since(entry.deferred_at) >= max_age
+            || entry.row.record.seen_at_ms < floor_ms
+        {
+            pending.remove(&key);
+            continue;
+        }
+        if let Some(ref target) = target_author {
+            if entry.author_agent_hex.as_deref() != Some(target.as_str()) {
+                continue;
+            }
+        }
+        let cached_sender_revoked = revocations.iter().any(|rec| {
+            rec.subject_kind() == "agent" && rec.subject_hex() == entry.sender_sub_agent_id
+        });
+        if cached_sender_revoked {
+            pending.remove(&key);
+            continue;
+        }
+        // Check daemon owner before running ML-DSA envelope verification so
+        // still-unverified senders do not pay signature-verify CPU on ticks.
+        match sending_daemon_owner(state, &entry.row.record).await {
+            SenderOwner::Verified(daemon_owner) => {
+                match parse_and_verify_inbox_dm_envelope(
+                    &entry.row,
+                    &record.sub_agent_id,
+                    &local_daemon_hex,
+                    local_owner_user_hex.as_deref(),
+                ) {
+                    Some(VerifiedRiderInboxDm::Rider(env, rider_owner))
+                        if daemon_owner == rider_owner =>
+                    {
+                        let sender_revoked = revocations.iter().any(|rec| {
+                            rec.subject_kind() == "agent"
+                                && rec.subject_hex() == env.rider_provenance.sub_agent_id
+                        });
+                        if sender_revoked {
+                            pending.remove(&key);
+                            continue;
+                        }
+                        match crate::server::delivery_gate::history_record_delivery_decision(
+                            state,
+                            &entry.row.record,
+                        )
+                        .await
+                        {
+                            crate::server::delivery_gate::DeliveryDecision::ResyncHold => {
+                                break;
+                            }
+                            crate::server::delivery_gate::DeliveryDecision::Refuse => {
+                                pending.remove(&key);
+                            }
+                            crate::server::delivery_gate::DeliveryDecision::Allow => {
+                                if revocation_set.read().await.revocation_resync_required() {
+                                    break;
+                                }
+                                pending.remove(&key);
+                                ready.push(entry.row);
+                            }
+                        }
+                    }
+                    _ => {
+                        pending.remove(&key);
+                    }
+                }
+            }
+            SenderOwner::Unverified | SenderOwner::Busy => {}
+        }
+    }
+    ready
 }
 
 /// The user that owns the daemon which sent a stored rider DM.
@@ -1323,13 +1564,20 @@ impl Drop for RiderSseSlotGuard {
 /// replay, live revocation termination, and mid-stream grant pruning.
 ///
 /// Note on `high_water`: `high_water` advances past `Unverified` rows (rider
-/// DMs whose sending daemon has no verified owner certificate yet), holding back
-/// on `Busy` evidence reads or an active `revocation_resync_required()` hold.
-/// Consequently, when a missing daemon certificate arrives later, the row
-/// becomes visible on `GET /rider/inbox` (cursor-based) and newly opened
-/// `/rider/events` streams, but is not replayed onto an already-open live
-/// stream; rows held back by `Busy` evidence or a resync hold are delivered on
-/// the open live stream once the store or resync clears.
+/// DMs whose sending daemon has no verified owner certificate yet) so later
+/// verified messages are never head-of-line blocked, while tracking those
+/// `Unverified` rows in a bounded pending set (`MAX_PENDING_UNVERIFIED_ROWS`)
+/// that ages out after `PENDING_UNVERIFIED_MAX_AGE` (10 minutes) or grant
+/// expiry and is re-evaluated when a matching `VerifiedCertificate` lands, on
+/// a matching-author DM wakeup, or on the slower 30-second fallback tick. Rows
+/// held back by `Busy` evidence or an active `revocation_resync_required()`
+/// hold keep `high_water` behind them and are delivered once the store or
+/// resync clears.
+///
+/// Note on `id:`: because a deferred `Unverified` row keeps its original
+/// history row id when emitted after later rows, SSE `id:` values on
+/// `/rider/events` are **not guaranteed to be monotonic**. Clients must not
+/// treat the last received SSE `id:` as a monotonic cursor.
 pub(in crate::server) async fn rider_events_sse(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(actor): axum::extract::Extension<ActorContext>,
@@ -1387,18 +1635,22 @@ pub(in crate::server) async fn rider_events_sse(
     let mut token_changes = state.rider_tokens.lock().await.subscribe_changes();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
     let mut wake_rx = state.rider_wake_tx.subscribe();
+    let mut cert_rx = state.agent.subscribe_verified_certificates();
     let state_clone = Arc::clone(&state);
 
     let stream = async_stream::stream! {
         let _guard = slot_guard;
+        let mut pending_unverified: BTreeMap<u64, PendingUnverifiedRow> = BTreeMap::new();
+        let mut cert_rx_open = true;
         // Bounded initial replay strictly within granted scopes.
-        if let Ok((rows, _, batch_max_id, _)) = visible_rows_for_rider(
+        if let Ok((rows, _, batch_max_id, _, deferred)) = visible_rows_for_rider_with_deferred(
             &state_clone,
             &initial_record,
             high_water,
             RIDER_HISTORY_MAX_LIMIT,
             None,
         ).await {
+            insert_pending_unverified(&mut pending_unverified, deferred);
             let acked = match (rows.first(), rows.last()) {
                 (Some(first), Some(last)) => {
                     let inbox = Arc::clone(&state_clone.rider_inbox);
@@ -1429,8 +1681,17 @@ pub(in crate::server) async fn rider_events_sse(
 
         let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pending_recheck_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + PENDING_UNVERIFIED_RECHECK_INTERVAL,
+            PENDING_UNVERIFIED_RECHECK_INTERVAL,
+        );
+        pending_recheck_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            let mut scan_history = false;
+            let mut recheck_pending = false;
+            let mut cert_author_filter: Option<String> = None;
+
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 changed = token_changes.changed() => {
@@ -1440,31 +1701,104 @@ pub(in crate::server) async fn rider_events_sse(
                     if resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await.is_err() {
                         break;
                     }
+                    scan_history = true;
                 }
-                _ = wake_rx.recv() => {}
-                _ = poll_tick.tick() => {}
+                _ = wake_rx.recv() => {
+                    scan_history = true;
+                }
+                cert = cert_rx.recv(), if cert_rx_open => {
+                    match cert {
+                        Ok(verified) => {
+                            if pending_unverified.is_empty() {
+                                continue;
+                            }
+                            let author_hex = hex::encode(verified.agent_id.as_bytes());
+                            if !pending_has_author(&pending_unverified, &author_hex) {
+                                continue;
+                            }
+                            recheck_pending = true;
+                            cert_author_filter = Some(author_hex);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if pending_unverified.is_empty() {
+                                continue;
+                            }
+                            recheck_pending = true;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            cert_rx_open = false;
+                            continue;
+                        }
+                    }
+                }
+                _ = poll_tick.tick() => {
+                    scan_history = true;
+                }
+                _ = pending_recheck_tick.tick(), if !pending_unverified.is_empty() => {
+                    recheck_pending = true;
+                }
             }
 
             let Ok(live_record) = resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await else {
                 break;
             };
-            let cursor = {
-                let inbox = Arc::clone(&state_clone.rider_inbox);
-                let sub = sub_agent_id.clone();
-                tokio::task::spawn_blocking(move || inbox.get_cursor(&sub))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or(0)
+            let mut to_emit = if recheck_pending {
+                reevaluate_pending_unverified(
+                    &state_clone,
+                    &live_record,
+                    &mut pending_unverified,
+                    cert_author_filter.as_deref(),
+                )
+                .await
+            } else {
+                Vec::new()
             };
-            if let Ok((rows, _, batch_max_id, _)) = visible_rows_for_rider(
-                &state_clone,
-                &live_record,
-                high_water,
-                RIDER_HISTORY_MAX_LIMIT,
-                None,
-            ).await {
-                let acked = match (rows.first(), rows.last()) {
+            if scan_history {
+                if let Ok((mut rows, _, batch_max_id, _, deferred)) = visible_rows_for_rider_with_deferred(
+                    &state_clone,
+                    &live_record,
+                    high_water,
+                    RIDER_HISTORY_MAX_LIMIT,
+                    None,
+                ).await {
+                    high_water = high_water.max(batch_max_id);
+                    if !pending_unverified.is_empty() {
+                        let matching_authors: HashSet<String> = rows
+                            .iter()
+                            .filter(|r| matches!(r.record.scope, Scope::Dm(_)))
+                            .filter_map(|r| r.record.author_agent.as_deref())
+                            .map(str::to_ascii_lowercase)
+                            .filter(|author| pending_has_author(&pending_unverified, author))
+                            .collect();
+                        for author in matching_authors {
+                            to_emit.extend(
+                                reevaluate_pending_unverified(
+                                    &state_clone,
+                                    &live_record,
+                                    &mut pending_unverified,
+                                    Some(&author),
+                                )
+                                .await,
+                            );
+                        }
+                    }
+                    insert_pending_unverified(&mut pending_unverified, deferred);
+                    to_emit.append(&mut rows);
+                }
+            }
+            if !to_emit.is_empty() {
+                let cursor = {
+                    let inbox = Arc::clone(&state_clone.rider_inbox);
+                    let sub = sub_agent_id.clone();
+                    tokio::task::spawn_blocking(move || inbox.get_cursor(&sub))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(0)
+                };
+                to_emit.sort_by_key(|r| r.id);
+                to_emit.dedup_by_key(|r| r.id);
+                let acked = match (to_emit.first(), to_emit.last()) {
                     (Some(first), Some(last)) => {
                         let inbox = Arc::clone(&state_clone.rider_inbox);
                         let sub = sub_agent_id.clone();
@@ -1478,8 +1812,7 @@ pub(in crate::server) async fn rider_events_sse(
                     }
                     _ => HashSet::new(),
                 };
-                high_water = high_water.max(batch_max_id);
-                for row in rows {
+                for row in to_emit {
                     let payload = serialize_inbox_row(
                         &state_clone,
                         &row,

@@ -103,6 +103,13 @@ object on stdout:
 `status` is `ok`, `warn` or `fail`. `evidence` is optional. `ok` is false
 when any check is `fail`.
 
+While `/health` reports `healthy` (or `ok`/`connected`) with `peers == 0` or
+`send_ready_peers == 0` — typical for about the first minute after a restart
+while the daemon warms up — `connectivity.status` is `warn` with a
+`warming up: ...` detail. Top-level `ok` stays `true`, the exit code stays
+`0`, and the JSON keys (`connectivity.{status,detail,evidence}`) are unchanged.
+A `/health` body without `peers` and `send_ready_peers` stays `ok`.
+
 ## Standalone fallbacks (one release only)
 
 Decision: David, 9 Dec 2026: "Keep standalone fallbacks for one release,

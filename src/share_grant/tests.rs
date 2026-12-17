@@ -837,6 +837,18 @@ fn issue1350_sign_refuses_a_grant_longer_than_90_days() {
     ));
 }
 
+#[test]
+fn client_and_cli_default_dm_grant_ttl_match_core_max() {
+    assert_eq!(
+        x0x_client::MAX_SHARE_GRANT_LIFETIME_SECS,
+        MAX_SHARE_GRANT_LIFETIME_SECS
+    );
+    assert_eq!(
+        crate::cli::commands::grant::DEFAULT_DM_GRANT_TTL_SECS,
+        MAX_SHARE_GRANT_LIFETIME_SECS
+    );
+}
+
 /// WHY (#1350): a longer grant from an older peer verifies (its signature
 /// is good) but is not accepted as is. The store refuses it, the typed DM
 /// completes with `Err` (no ACK), and nothing is stored. A 90-day grant
@@ -1330,5 +1342,96 @@ async fn issue2470_stranger_grant_naming_trusted_agent_stays_capped_across_resta
             .stranger_received_ids
             .contains(&[0xFA; 32]),
         "revoked Trusted contact certificate must not exempt grant from stranger class"
+    );
+}
+
+#[tokio::test]
+async fn resolve_own_grant_agents_selects_certified_daemons_and_reports_skipped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let user = UserKeypair::from_seed(&[0x44; 32]).expect("user key");
+    let user_id = user.user_id();
+    let agent = crate::Agent::builder()
+        .with_identity_dir(dir.path().join("identity"))
+        .with_machine_key(dir.path().join("machine.key"))
+        .with_agent_key_path(dir.path().join("agent.key"))
+        .with_agent_cert_path(dir.path().join("agent.cert"))
+        .with_user_key(user)
+        .with_contact_store_path(dir.path().join("contacts.json"))
+        .build()
+        .await
+        .expect("build agent");
+
+    let owner = UserKeypair::from_seed(&[0x44; 32]).expect("owner key");
+    let now = unix_now_secs();
+    let cached_kp = AgentKeypair::generate().expect("cached kp");
+    let offline_kp = AgentKeypair::generate().expect("offline kp");
+    let rider_kp = AgentKeypair::generate().expect("rider kp");
+    let revoked_kp = AgentKeypair::generate().expect("revoked kp");
+
+    let cached_cert = crate::identity::AgentCertificate::issue(&owner, &cached_kp).expect("cert");
+    let offline_cert = crate::identity::AgentCertificate::issue(&owner, &offline_kp).expect("cert");
+    let rider_cert = crate::identity::AgentCertificate::issue(&owner, &rider_kp).expect("cert");
+    let revoked_cert = crate::identity::AgentCertificate::issue(&owner, &revoked_kp).expect("cert");
+
+    agent
+        .insert_discovered_agent_for_testing(discovered_with_cert(&cached_kp, cached_cert, now))
+        .await;
+    agent
+        .insert_discovered_agent_for_testing(discovered_with_cert(&revoked_kp, revoked_cert, now))
+        .await;
+
+    let jp = agent.cert_journal_path().expect("journal path");
+    for (cert, mode) in [
+        (&offline_cert, crate::profile::CertMode::Acp),
+        (&rider_cert, crate::profile::CertMode::Rider),
+    ] {
+        let rec = crate::profile::IssuedCertRecord::from_cert_with_mode(
+            &user_id,
+            cert,
+            mode,
+            Some("test".to_string()),
+        )
+        .expect("record");
+        crate::profile::IssuedCertRecord::append(jp, &rec)
+            .await
+            .expect("append journal");
+    }
+
+    let rev_rec = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::Agent(revoked_kp.agent_id()),
+        revoked_kp.public_key(),
+        revoked_kp.secret_key(),
+        now,
+        None,
+    )
+    .expect("sign revocation");
+    agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(rev_rec, None)
+        .expect("insert revocation");
+
+    let resolved = agent.resolve_own_grant_agents().await.expect("resolve");
+    let mut expected_agents = vec![agent.agent_id(), cached_kp.agent_id()];
+    expected_agents.sort_by_key(|a| a.0);
+    assert_eq!(resolved.agents, expected_agents);
+
+    let skipped_map: BTreeMap<String, String> = resolved
+        .skipped
+        .into_iter()
+        .map(|s| (s.agent_id, s.reason))
+        .collect();
+    assert_eq!(
+        skipped_map.get(&hex::encode(offline_kp.agent_id().as_bytes())),
+        Some(&"certificate_not_in_cache".to_string())
+    );
+    assert_eq!(
+        skipped_map.get(&hex::encode(rider_kp.agent_id().as_bytes())),
+        Some(&"rider_excluded".to_string())
+    );
+    assert_eq!(
+        skipped_map.get(&hex::encode(revoked_kp.agent_id().as_bytes())),
+        Some(&"revoked".to_string())
     );
 }

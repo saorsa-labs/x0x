@@ -170,6 +170,7 @@ def local_dm_send(local_token: str, recipient_agent_id: str, payload: bytes) -> 
     body = {
         "agent_id": recipient_agent_id,
         "payload": base64.b64encode(payload).decode(),
+        "queue_on_ack_timeout_ms": 0,
     }
     _, resp = http_request("POST", f"{LOCAL_API}/direct/send", local_token,
                            body=body, timeout=15.0)
@@ -180,6 +181,7 @@ def vps_dm_send(ip: str, token: str, recipient_agent_id: str, payload: bytes) ->
     body = {
         "agent_id": recipient_agent_id,
         "payload": base64.b64encode(payload).decode(),
+        "queue_on_ack_timeout_ms": 0,
     }
     _, resp = vps_api_post(ip, token, "/direct/send", body)
     return resp

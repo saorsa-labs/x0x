@@ -343,7 +343,7 @@ sleep 3
 
 # Local sends direct message to NYC
 DM_B64=$(b64 "hello from local to NYC bootstrap node")
-R=$(Lp /direct/send "{\"agent_id\":\"$NYC_AID\",\"payload\":\"$DM_B64\"}"); check_ok "local→NYC direct send" "$R"
+R=$(Lp /direct/send "{\"agent_id\":\"$NYC_AID\",\"payload\":\"$DM_B64\",\"queue_on_ack_timeout_ms\":0}"); check_ok "local→NYC direct send" "$R"
 
 # Local direct connections
 R=$(L /direct/connections); check_not_error "local direct connections" "$R"
@@ -353,7 +353,7 @@ R=$(vps_api "$NYC_IP" "$NYC_TK" POST /agents/connect "{\"agent_id\":\"$LOCAL_AID
 if check_connect_outcome "NYC connects to local" "$R"; then
     sleep 3
     DM_B64=$(b64 "hello from NYC back to local agent")
-    R=$(vps_api "$NYC_IP" "$NYC_TK" POST /direct/send "{\"agent_id\":\"$LOCAL_AID\",\"payload\":\"$DM_B64\"}")
+    R=$(vps_api "$NYC_IP" "$NYC_TK" POST /direct/send "{\"agent_id\":\"$LOCAL_AID\",\"payload\":\"$DM_B64\",\"queue_on_ack_timeout_ms\":0}")
     check_ok "NYC→local direct send" "$R"
 else
     skip "NYC→local direct send" "local node not reverse-reachable from VPS"

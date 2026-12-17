@@ -12,7 +12,7 @@ The primary supported operator surface is:
 ## Install
 
 ```bash
-curl -sfL https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.sh | sh
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh
 ```
 
 ## Start the daemon

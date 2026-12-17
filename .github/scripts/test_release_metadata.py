@@ -778,6 +778,164 @@ class ReleaseEnvironmentAndLockTests(unittest.TestCase):
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn('Cargo.lock is not committed', missing.stdout)
 
+    @staticmethod
+    def _ensure_sha256sum(env, case):
+        if shutil.which('sha256sum'):
+            return env
+        shim_dir = case / 'bin'
+        shim_dir.mkdir(exist_ok=True)
+        shim = shim_dir / 'sha256sum'
+        shim.write_text(
+            '#!/usr/bin/env python3\n'
+            'import hashlib, sys\n'
+            'from pathlib import Path\n'
+            'if sys.argv[1:] and sys.argv[1] == "-c":\n'
+            '    for line in Path(sys.argv[2]).read_text().splitlines():\n'
+            '        expected, name = line.split(None, 1)\n'
+            '        name = name.lstrip("*")\n'
+            '        actual = hashlib.sha256(Path(name).read_bytes()).hexdigest()\n'
+            '        assert actual == expected, f"{name}: {actual} != {expected}"\n'
+            'else:\n'
+            '    for p in sys.argv[1:]:\n'
+            '        print(f"{hashlib.sha256(Path(p).read_bytes()).hexdigest()}  {p}")\n',
+            encoding='utf-8',
+        )
+        shim.chmod(0o755)
+        updated = dict(env)
+        updated['PATH'] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
+        return updated
+
+    def test_prepare_release_pinned_install_sh_stamps_tag_and_checksum(self):
+        import hashlib
+
+        spec = importlib.util.spec_from_file_location('validator_install', ROOT / VALIDATOR)
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        block = validator.extract_step_run_block(
+            str(ROOT / WORKFLOW), 'Prepare release-pinned install.sh')
+        source_install = (ROOT / 'scripts/install.sh').read_text(encoding='utf-8')
+        self.assertEqual(source_install.count('@X0X_INSTALL_TAG@'), 1)
+
+        with tempfile.TemporaryDirectory() as temp:
+            case = Path(temp)
+            (case / 'scripts').mkdir()
+            (case / 'scripts/install.sh').write_text(source_install, encoding='utf-8')
+
+            env = self._ensure_sha256sum(dict(os.environ, RELEASE_TAG='v0.64.0'), case)
+
+            res = subprocess.run(['bash', '-c', block], cwd=case, capture_output=True,
+                                 text=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            stamped = case / 'release-files/install.sh'
+            checksum = case / 'release-files/install.sh.sha256'
+            self.assertTrue(stamped.is_file())
+            self.assertTrue(checksum.is_file())
+            self.assertTrue(os.access(stamped, os.X_OK))
+            stamped_text = stamped.read_text(encoding='utf-8')
+            self.assertNotIn('@X0X_INSTALL_TAG@', stamped_text)
+            self.assertIn('PINNED_TAG="v0.64.0"', stamped_text)
+            expected_digest = hashlib.sha256(stamped.read_bytes()).hexdigest()
+            self.assertEqual(checksum.read_text(encoding='utf-8').strip(),
+                             f'{expected_digest}  install.sh')
+
+            bad_tag = subprocess.run(
+                ['bash', '-c', block], cwd=case, capture_output=True, text=True,
+                env=dict(env, RELEASE_TAG='v0.64.0-rc.1'))
+            self.assertNotEqual(bad_tag.returncode, 0)
+
+            (case / 'scripts/install.sh').write_text('#!/usr/bin/env sh\necho hi\n',
+                                                    encoding='utf-8')
+            missing_placeholder = subprocess.run(
+                ['bash', '-c', block], cwd=case, capture_output=True, text=True, env=env)
+            self.assertNotEqual(missing_placeholder.returncode, 0)
+
+    def test_collect_release_files_keeps_prepared_install_sh(self):
+        import hashlib
+
+        workflow_text = (ROOT / WORKFLOW).read_text(encoding='utf-8')
+        _, _, create_release = workflow_text.partition('\n  create-release:\n')
+        self.assertTrue(create_release)
+        prepare_pos = create_release.index('- name: Prepare release-pinned install.sh')
+        collect_pos = create_release.index('- name: Collect all release files')
+        release_pos = create_release.index('- name: Create GitHub Release')
+        self.assertLess(prepare_pos, collect_pos)
+        self.assertLess(collect_pos, release_pos)
+
+        spec = importlib.util.spec_from_file_location('validator_collect', ROOT / VALIDATOR)
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        version = validator.extract_cargo_version(str(ROOT / 'Cargo.toml'))
+        tag = f'v{version}'
+        prepare_block = validator.extract_step_run_block(
+            str(ROOT / WORKFLOW), 'Prepare release-pinned install.sh')
+        collect_block = validator.extract_step_run_block(
+            str(ROOT / WORKFLOW), 'Collect all release files')
+
+        with tempfile.TemporaryDirectory() as temp:
+            case = Path(temp)
+            for rel in (Path('scripts/install.sh'), Path('Cargo.toml'),
+                        Path('SKILL.md'), CARD, VALIDATOR):
+                dst = case / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / rel, dst)
+
+            policy = json.loads(
+                (ROOT / '.github/release-metadata-policy.json').read_text(encoding='utf-8'))
+            policy['rules'] = {'version_sync': policy['rules']['version_sync']}
+            (case / '.github/release-metadata-policy.json').write_text(
+                json.dumps(policy), encoding='utf-8')
+
+            for rel, content in (
+                ('artifacts/release-linux-x64-gnu/x0x-linux-x64-gnu.tar.gz', b'tar\n'),
+                ('artifacts/release-linux-x64-gnu/x0x-linux-x64-gnu.tar.gz.sha256', b'00  x0x-linux-x64-gnu.tar.gz\n'),
+                ('artifacts/launcher-linux-x64-gnu/x0x-launcher-linux-x64-gnu.tar.gz', b'launcher\n'),
+                ('artifacts/launcher-linux-x64-gnu/x0x-launcher-linux-x64-gnu.tar.gz.sha256', b'00  x0x-launcher-linux-x64-gnu.tar.gz\n'),
+                ('artifacts/manifest/release-manifest.json', b'{}\n'),
+                ('artifacts/manifest/release-manifest.json.sig', b'sig\n'),
+                ('artifacts/custody/release-custody.json', b'{}\n'),
+                ('SKILL.md.sig', b'sig\n'),
+                ('SAORSA_PUBLIC_KEY.asc', b'key\n'),
+            ):
+                p = case / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(content)
+
+            env = self._ensure_sha256sum(
+                dict(os.environ, RELEASE_TAG=tag, GITHUB_REF_NAME=tag,
+                     GITHUB_REF=f'refs/tags/{tag}'),
+                case,
+            )
+
+            prep = subprocess.run(['bash', '-c', prepare_block], cwd=case,
+                                  capture_output=True, text=True, env=env)
+            self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+
+            stamped = case / 'release-files/install.sh'
+            checksum = case / 'release-files/install.sh.sha256'
+            stamped_before = stamped.read_bytes()
+            checksum_before = checksum.read_bytes()
+
+            collect = subprocess.run(['bash', '-c', 'set -euo pipefail\n' + collect_block],
+                                     cwd=case, capture_output=True, text=True, env=env)
+            self.assertEqual(collect.returncode, 0, collect.stdout + collect.stderr)
+
+            self.assertTrue(stamped.is_file())
+            self.assertTrue(checksum.is_file())
+            self.assertEqual(stamped.read_bytes(), stamped_before)
+            self.assertEqual(checksum.read_bytes(), checksum_before)
+            self.assertTrue(os.access(stamped, os.X_OK))
+            stamped_text = stamped.read_text(encoding='utf-8')
+            self.assertNotIn('@X0X_INSTALL_TAG@', stamped_text)
+            self.assertIn(f'PINNED_TAG="{tag}"', stamped_text)
+            expected_digest = hashlib.sha256(stamped_before).hexdigest()
+            self.assertEqual(checksum.read_text(encoding='utf-8').strip(),
+                             f'{expected_digest}  install.sh')
+            for expected_file in ('x0x-linux-x64-gnu.tar.gz', 'agent.json',
+                                  'release-custody.json'):
+                self.assertTrue((case / 'release-files' / expected_file).is_file(),
+                                expected_file)
+
 
 if __name__ == '__main__':
     unittest.main()

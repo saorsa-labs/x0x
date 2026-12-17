@@ -465,7 +465,7 @@ sleep 2
 
 # Alice sends direct message to bob
 DM_B64=$(b64 "direct hello from alice to bob")
-R=$(Ap /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM_B64\"}"); check_ok "alice direct send" "$R"
+R=$(Ap /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM_B64\",\"queue_on_ack_timeout_ms\":0}"); check_ok "alice direct send" "$R"
 
 # List alice direct connections
 R=$(A /direct/connections); check_not_error "alice direct connections" "$R"
@@ -476,14 +476,14 @@ sleep 2
 
 # Bob sends direct message to alice
 DM_B64=$(b64 "hey alice, got your message")
-R=$(Bp /direct/send "{\"agent_id\":\"$AID\",\"payload\":\"$DM_B64\"}"); check_ok "bob direct send" "$R"
+R=$(Bp /direct/send "{\"agent_id\":\"$AID\",\"payload\":\"$DM_B64\",\"queue_on_ack_timeout_ms\":0}"); check_ok "bob direct send" "$R"
 
 # List bob direct connections
 R=$(B /direct/connections); check_not_error "bob direct connections" "$R"
 
 # Send second message alice->bob
 DM_B64=$(b64 "second direct message from alice")
-R=$(Ap /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM_B64\"}"); check_ok "alice 2nd direct send" "$R"
+R=$(Ap /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM_B64\",\"queue_on_ack_timeout_ms\":0}"); check_ok "alice 2nd direct send" "$R"
 
 # ═════════════════════════════════════════════════════════════════════════
 # 10. MLS GROUPS — FULL LIFECYCLE
@@ -923,7 +923,7 @@ echo -e "\n${CYAN}[18/19] AgentId Verification & Trust Annotations${NC}"
 
 # Alice sends a direct message to bob — bob's SSE should include verified + trust_decision
 DM_B64=$(b64 "verification test msg")
-R=$(Ap /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM_B64\"}"); check_ok "alice direct send for verification" "$R"
+R=$(Ap /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM_B64\",\"queue_on_ack_timeout_ms\":0}"); check_ok "alice direct send for verification" "$R"
 
 # Check bob's direct connections — they should be established from earlier tests
 R=$(B /direct/connections); check_json "bob direct connections" "$R" "connections"

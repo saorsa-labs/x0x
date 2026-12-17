@@ -576,12 +576,12 @@ AB_CONNECTED=$(echo "$R_AB" | python3 -c "import sys,json;d=json.load(sys.stdin)
 BA_CONNECTED=$(echo "$R_BA" | python3 -c "import sys,json;d=json.load(sys.stdin);print(len(d.get('connections',[])))" 2>/dev/null || echo "0")
 
 if [ "$AB_CONNECTED" -ge 1 ]; then
-    R=$(Ap /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM1\"}"); check_ok "alice->bob DM" "$R"
+    R=$(Ap /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM1\",\"queue_on_ack_timeout_ms\":0}"); check_ok "alice->bob DM" "$R"
 else
     skip "alice->bob DM" "no direct connection established (discovery pending)"
 fi
 if [ "$BA_CONNECTED" -ge 1 ]; then
-    R=$(Bp /direct/send "{\"agent_id\":\"$AID\",\"payload\":\"$DM3\"}"); check_ok "bob->alice DM" "$R"
+    R=$(Bp /direct/send "{\"agent_id\":\"$AID\",\"payload\":\"$DM3\",\"queue_on_ack_timeout_ms\":0}"); check_ok "bob->alice DM" "$R"
 else
     skip "bob->alice DM" "no direct connection established (discovery pending)"
 fi
@@ -589,12 +589,12 @@ fi
 # Charlie DMs — may fail if charlie (seedless) hasn't discovered alice/bob
 DM2=$(b64 "alice->charlie DM"); DM4=$(b64 "bob->charlie DM")
 DM5=$(b64 "charlie->alice DM"); DM6=$(b64 "charlie->bob DM")
-R=$(Ap /direct/send "{\"agent_id\":\"$CID\",\"payload\":\"$DM2\"}")
+R=$(Ap /direct/send "{\"agent_id\":\"$CID\",\"payload\":\"$DM2\",\"queue_on_ack_timeout_ms\":0}")
 if echo "$R"|grep -q '"ok":true'; then
     check_ok "alice->charlie DM" "$R"
-    R=$(Bp /direct/send "{\"agent_id\":\"$CID\",\"payload\":\"$DM4\"}"); check_ok "bob->charlie DM" "$R"
-    R=$(Cp /direct/send "{\"agent_id\":\"$AID\",\"payload\":\"$DM5\"}"); check_ok "charlie->alice DM" "$R"
-    R=$(Cp /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM6\"}"); check_ok "charlie->bob DM" "$R"
+    R=$(Bp /direct/send "{\"agent_id\":\"$CID\",\"payload\":\"$DM4\",\"queue_on_ack_timeout_ms\":0}"); check_ok "bob->charlie DM" "$R"
+    R=$(Cp /direct/send "{\"agent_id\":\"$AID\",\"payload\":\"$DM5\",\"queue_on_ack_timeout_ms\":0}"); check_ok "charlie->alice DM" "$R"
+    R=$(Cp /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM6\",\"queue_on_ack_timeout_ms\":0}"); check_ok "charlie->bob DM" "$R"
 else
     skip "alice->charlie DM" "charlie (seedless) not discovered"
     skip "bob->charlie DM" "charlie (seedless) not discovered"

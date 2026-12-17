@@ -133,10 +133,13 @@ returns a `link` string the other side imports with
 ## 5. Mark each agent as Trusted
 
 A daemon delivers direct messages immediately only from `Trusted` contacts
-(or same-owner agents / active `Dm` share grants). DMs from ownerless
-untrusted senders are refused with HTTP 403 `recipient_rejected`
-(`reason: "reject_unverified_sender"`), while owner-certified non-`Trusted`
-senders queue for approval (`reason: "queued_pending_approval"`). Mark each
+(or same-owner agents / active `Dm` share grants). By default, a fresh
+agent's first DM to another owner's agent is refused with HTTP 403
+`recipient_rejected` (`reason: "reject_unverified_sender"`) until the
+recipient marks it trusted and you send again — even after `x0x setup`,
+because owner keys are not announced by default. A DM is held for approval
+(`reason: "queued_pending_approval"`, still a 403 to the sender) only if the sender has an owner key
+and has announced it with `x0x announce --include-user --consent`. Mark each
 peer as `trusted` on the receiving side before sending:
 
 ```bash
@@ -184,7 +187,8 @@ equivalent if you prefer plain curl.)
 
 `send_dm` repeats the send while the recipient is not yet ready
 (404 `recipient_key_unavailable`, 409 key not converged, 503
-`recipient_undiscovered`), for at most 60 seconds:
+`recipient_undiscovered`), for at most 60 seconds, and accepts both `200`
+(recipient durably committed) and `202` (queued for up to 24 h):
 
 ```bash
 send_dm() { # send_dm <sender_api> <sender_token> <recipient_id> <text>
@@ -196,7 +200,7 @@ send_dm() { # send_dm <sender_api> <sender_token> <recipient_id> <text>
       -d "{\"agent_id\":\"$3\",\"payload\":\"$payload\"}" "$1/direct/send")
     code=${resp##*$'\n'}
     case "$code" in
-      200) echo "${resp%$'\n'*}"; return 0 ;;
+      200|202) echo "${resp%$'\n'*}"; return 0 ;;
       404|409|503) sleep 1 ;;
       *) echo "send failed: HTTP $code ${resp%$'\n'*}" >&2; return 1 ;;
     esac
@@ -205,7 +209,7 @@ send_dm() { # send_dm <sender_api> <sender_token> <recipient_id> <text>
 }
 
 send_dm "$AA" "$AT" "$BID" "hello bob — over x0x"
-# -> {"ok":true,...}   ok:true means bob's daemon durably committed it
+# -> {"ok":true,...}   200 means bob's daemon durably committed it; 202 means queued for retry (Bob's step-6 listener confirms arrival)
 ```
 
 Bob's listener from step 6 prints:

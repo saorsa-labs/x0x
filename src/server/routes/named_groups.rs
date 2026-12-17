@@ -23040,7 +23040,21 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             // does not create an obligation. The repair path services
             // "request present, obligation absent" on re-delivery.
             match persist_named_group_info(state, &resolved_group_key, next.clone()).await {
-                Ok(AtomicWriteOutcome::Durable) => {}
+                Ok(AtomicWriteOutcome::Durable) => {
+                    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+                    if next
+                        .caller_role(&local_agent_hex)
+                        .is_some_and(|role| role.at_least(x0x::groups::GroupRole::Admin))
+                    {
+                        if let Some(req) = next.join_requests.get(&request_id) {
+                            let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
+                                event_type: crate::server::sse::GROUP_JOIN_REQUEST_EVENT
+                                    .to_string(),
+                                data: crate::server::sse::group_join_request_event_data(&next, req),
+                            });
+                        }
+                    }
+                }
                 Ok(AtomicWriteOutcome::ReplacedNotDurable) => {
                     tracing::error!(
                         group_id = %resolved_group_key,
@@ -49960,10 +49974,7 @@ async fn preserve_unsupported_saved_bytes(path: &FsPath) -> Result<()> {
         // earlier 0644 copy is tightened when it is reused.
         tighten_secret_file_mode(&backup).await;
         // Reused: make sure the earlier copy itself is on stable storage.
-        let file = tokio::fs::File::open(&backup)
-            .await
-            .with_context(|| format!("failed to open {}", backup.display()))?;
-        file.sync_all()
+        crate::durable_fs::sync_existing_file_async(&backup)
             .await
             .with_context(|| format!("failed to sync {}", backup.display()))?;
         return sync_parent_dir(&backup).await;
@@ -49973,15 +49984,9 @@ async fn preserve_unsupported_saved_bytes(path: &FsPath) -> Result<()> {
 
 /// Sync the directory that holds `path`, so a rename into it is durable.
 async fn sync_parent_dir(path: &FsPath) -> Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    let dir = tokio::fs::File::open(parent)
+    crate::durable_fs::sync_parent_dir_async(path)
         .await
-        .with_context(|| format!("failed to open directory {}", parent.display()))?;
-    dir.sync_all()
-        .await
-        .with_context(|| format!("failed to sync directory {}", parent.display()))
+        .with_context(|| format!("failed to sync parent directory of {}", path.display()))
 }
 
 /// Write `bytes` to `path` through a synced temporary file and a rename.
@@ -62344,6 +62349,7 @@ pub(in crate::server) mod tests {
             // default-off posture is covered by key_move::tests gate tests.
             key_move_ceremony_enabled: true,
             agent,
+            instance_name: None,
             history_record_topics: Vec::new(),
             history_config: x0x::history::HistoryConfig::default(),
             groups_config: crate::server::DaemonGroupsConfig::default(),

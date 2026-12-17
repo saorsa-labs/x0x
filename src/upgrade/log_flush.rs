@@ -782,6 +782,29 @@ pub(crate) fn flush_before_exit(captured: Option<&FlushCallback>) {
     }
 }
 
+/// Build the fallback `EnvFilter` directive for a config `log_level` when
+/// `RUST_LOG` is unset or invalid.
+///
+/// For `warn` and `info`, clamps `ant_quic::connection` to `error` to silence
+/// the per-poll NAT traversal validation `WARN` flood while keeping `ant_quic`
+/// errors and all `x0x` warnings (#2654). Shared with the daemon binary, which
+/// includes this file by path.
+///
+/// Directives match by target prefix, so the clamp also covers
+/// `ant_quic::connection::*` (including its NAT-traversal security warnings),
+/// `ant_quic::connection_router` and `ant_quic::connection_strategy` at these
+/// levels. Set `RUST_LOG` (for example `ant_quic=warn`) to see them. This is an
+/// interim mitigation until ant-quic stops warning on every poll.
+pub(crate) fn default_filter_directive(level: &str) -> String {
+    let normalized = level.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "warn" | "info" => format!("{normalized},ant_quic::connection=error"),
+        "trace" | "debug" | "error" => normalized,
+        // Unknown values fall back to the privacy-preserving default (#85).
+        _ => "warn,ant_quic::connection=error".to_owned(),
+    }
+}
+
 #[cfg(test)]
 include!("../../tests/upgrade_log_flush.rs");
 #[cfg(test)]
@@ -961,5 +984,57 @@ mod rotation_tests {
                 & 0o777,
             0o600
         );
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn parses(directive: &str) {
+        tracing_subscriber::EnvFilter::try_new(directive)
+            .unwrap_or_else(|e| panic!("directive {directive:?} must parse: {e}"));
+    }
+
+    #[test]
+    fn default_filter_directive_silences_ant_quic_connection_for_warn_and_info() {
+        for (input, expected) in [
+            ("warn", "warn,ant_quic::connection=error"),
+            ("WARN", "warn,ant_quic::connection=error"),
+            ("info", "info,ant_quic::connection=error"),
+            ("Info", "info,ant_quic::connection=error"),
+        ] {
+            let directive = default_filter_directive(input);
+            assert_eq!(directive, expected, "input={input:?}");
+            parses(&directive);
+        }
+    }
+
+    #[test]
+    fn default_filter_directive_leaves_debug_trace_and_error_unchanged() {
+        for (input, expected) in [
+            ("debug", "debug"),
+            ("DEBUG", "debug"),
+            ("trace", "trace"),
+            ("TRACE", "trace"),
+            ("error", "error"),
+            ("ERROR", "error"),
+        ] {
+            let directive = default_filter_directive(input);
+            assert_eq!(directive, expected, "input={input:?}");
+            parses(&directive);
+        }
+    }
+
+    #[test]
+    fn default_filter_directive_unknown_level_falls_back_to_warn_directive() {
+        for input in ["", "   ", "verbose", "bogus", "warn,foo=debug"] {
+            let directive = default_filter_directive(input);
+            assert_eq!(
+                directive, "warn,ant_quic::connection=error",
+                "input={input:?}"
+            );
+            parses(&directive);
+        }
     }
 }

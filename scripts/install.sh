@@ -2,14 +2,17 @@
 # x0x installer — installs the x0x agent network.
 #
 # Usage:
-#   curl -sfL https://x0x.md | sh                    # install + start
-#   curl -sfL https://x0x.md | sh -s -- --autostart   # install + start + autostart on boot
+#   curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh                    # install + start
+#   curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --autostart   # install + start + autostart on boot
+#   curl -sfL https://github.com/saorsa-labs/x0x/releases/download/vX.Y.Z/install.sh | sh                   # pinned release tag
 #   bash install.sh --name alice                      # named instance
 #   sh install.sh --verify-only                       # download + verify, install nothing
 #   sh install.sh --no-start                          # install; do not start the daemon
 #
 # What it does:
-#   1. Detects platform (Linux/macOS, x64/arm64)
+#   1. Detects platform (Linux/macOS, x64/arm64; Linux x64 hosts older than
+#      glibc 2.39 (Debian 12, Ubuntu 22.04, RHEL 9) and musl hosts (Alpine) get
+#      the static musl build; Linux aarch64 requires glibc 2.18+)
 #   2. Downloads latest release from GitHub
 #   3. Verifies its SHA-256, the sidecar checksum, the signed ML-DSA-65
 #      release manifest, whose version and channel must match the resolved
@@ -35,6 +38,8 @@
 set -e
 
 REPO="saorsa-labs/x0x"
+# Stamped to vX.Y.Z by .github/workflows/release.yml; unstamped checkouts resolve latest.
+PINNED_TAG="@X0X_INSTALL_TAG@"
 BIN="$HOME/.local/bin"
 NAME=""
 NAME_SET=false
@@ -54,8 +59,9 @@ usage() {
     cat <<'USAGE'
 Usage: install.sh [OPTIONS]
 
-Downloads the latest x0x release, verifies it, installs x0xd and x0x to
-~/.local/bin, and starts the daemon.
+Downloads the x0x release (its pinned tag when fetched from a release, or the
+latest release), verifies it, installs x0xd and x0x to ~/.local/bin, and
+starts the daemon.
 
 Options:
   --name NAME     Install and start a named instance (1-64 letters, digits
@@ -134,14 +140,110 @@ fi
 
 # ── Detect platform ──────────────────────────────────────────────────────────
 
+# Keep in step with .github/workflows/release.yml's linux-x64-gnu leg, which is
+# pinned to ubuntu-24.04 (glibc 2.39) so a runner migration cannot raise it.
+GNU_X64_GLIBC_FLOOR="2.39"
+
+# Detect Linux libc before downloading.
+# Sets LIBC_KIND to "glibc", "musl", or "unknown", and GLIBC_VER to "MAJOR.MINOR" when glibc.
+detect_linux_libc() {
+    LIBC_KIND="unknown"
+    GLIBC_VER=""
+    if command -v getconf >/dev/null 2>&1; then
+        GC_OUT=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+        case "$GC_OUT" in
+            glibc\ [0-9]*.[0-9]*)
+                LIBC_KIND="glibc"
+                GLIBC_VER=$(printf '%s\n' "$GC_OUT" | awk '{print $2}')
+                return 0
+                ;;
+        esac
+    fi
+    if command -v ldd >/dev/null 2>&1; then
+        # musl `ldd --version` writes to stderr and exits 1; keep `|| true` for `set -e`.
+        LDD_OUT=$(ldd --version 2>&1 || true)
+        case "$LDD_OUT" in
+            *musl*)
+                LIBC_KIND="musl"
+                return 0
+                ;;
+            *GLIBC*|*"GNU libc"*|*glibc*)
+                GLIBC_VER=$(printf '%s\n' "$LDD_OUT" | awk 'NR==1 {print $NF}')
+                case "$GLIBC_VER" in
+                    [0-9]*.[0-9]*)
+                        LIBC_KIND="glibc"
+                        return 0
+                        ;;
+                    *)
+                        GLIBC_VER=""
+                        ;;
+                esac
+                ;;
+        esac
+    fi
+    for p in /lib/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
+        if [ -e "$p" ]; then
+            LIBC_KIND="musl"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# Return 0 iff version $1 >= $2 (compares MAJOR.MINOR).
+version_ge() {
+    case "$1:$2" in
+        [0-9]*.[0-9]*:[0-9]*.[0-9]*) ;;
+        *) return 1 ;;
+    esac
+    CUR_MAJ="${1%%.*}"
+    CUR_REST="${1#*.}"
+    CUR_MIN="${CUR_REST%%.*}"
+    MIN_MAJ="${2%%.*}"
+    MIN_REST="${2#*.}"
+    MIN_MIN="${MIN_REST%%.*}"
+    [ -n "$CUR_MAJ" ] && [ -n "$CUR_MIN" ] && [ -n "$MIN_MAJ" ] && [ -n "$MIN_MIN" ] || return 1
+    case "$CUR_MAJ$CUR_MIN$MIN_MAJ$MIN_MIN" in
+        *[!0-9]*) return 1 ;;
+    esac
+    [ "$CUR_MAJ" -gt "$MIN_MAJ" ] || { [ "$CUR_MAJ" -eq "$MIN_MAJ" ] && [ "$CUR_MIN" -ge "$MIN_MIN" ]; }
+}
+
 OS=$(uname -s)
 ARCH=$(uname -m)
 TARGET_TRIPLE=""
 case "$OS" in
     Linux)
+        detect_linux_libc
         case "$ARCH" in
-            x86_64)  PLATFORM="linux-x64-gnu"; TARGET_TRIPLE="x86_64-unknown-linux-gnu" ;;
-            aarch64) PLATFORM="linux-arm64-gnu"; TARGET_TRIPLE="aarch64-unknown-linux-gnu" ;;
+            x86_64)
+                if [ "$LIBC_KIND" = "glibc" ] && version_ge "$GLIBC_VER" "$GNU_X64_GLIBC_FLOOR"; then
+                    PLATFORM="linux-x64-gnu"; TARGET_TRIPLE="x86_64-unknown-linux-gnu"
+                else
+                    PLATFORM="linux-x64-musl"; TARGET_TRIPLE="x86_64-unknown-linux-musl"
+                    if [ "$LIBC_KIND" = "glibc" ]; then
+                        echo "Note: detected glibc $GLIBC_VER (< $GNU_X64_GLIBC_FLOOR); using static linux-x64-musl build." >&2
+                    elif [ "$LIBC_KIND" = "musl" ]; then
+                        echo "Note: detected musl libc; using static linux-x64-musl build." >&2
+                    else
+                        echo "Note: could not confirm glibc >= $GNU_X64_GLIBC_FLOOR; using static linux-x64-musl build." >&2
+                    fi
+                fi
+                ;;
+            aarch64)
+                if [ "$LIBC_KIND" != "glibc" ] || ! version_ge "$GLIBC_VER" "2.18"; then
+                    if [ "$LIBC_KIND" = "glibc" ]; then
+                        FOUND_LIBC="glibc $GLIBC_VER"
+                    elif [ "$LIBC_KIND" = "musl" ]; then
+                        FOUND_LIBC="musl"
+                    else
+                        FOUND_LIBC="unknown C library"
+                    fi
+                    echo "Error: x0x on aarch64 Linux requires glibc 2.18 or newer (found: $FOUND_LIBC). There is no aarch64 musl build. Nothing was installed." >&2
+                    exit 1
+                fi
+                PLATFORM="linux-arm64-gnu"; TARGET_TRIPLE="aarch64-unknown-linux-gnu"
+                ;;
             *) echo "Unsupported: $OS $ARCH"; exit 1 ;;
         esac ;;
     Darwin)
@@ -207,13 +309,20 @@ fetch() {
     FETCH_ATTEMPT=1
     while :; do
         if [ "$DOWNLOADER" = "curl" ]; then
-            if [ -n "$AUTH" ]; then
+            if [ -n "${TEST_BASE_URL:-}" ]; then
+                # Refuse redirects under the loopback override so a local
+                # listener cannot bounce fetches to a remote origin.
+                # Only --max-redirs 0: curl 8.18 rejects "--proto-redir -all".
+                curl -sfL --max-redirs 0 "$1" -o "$2" && return 0
+            elif [ -n "$AUTH" ]; then
                 curl -sfL -H "$AUTH" "$1" -o "$2" && return 0
             else
                 curl -sfL "$1" -o "$2" && return 0
             fi
         else
-            if [ -n "$AUTH" ]; then
+            if [ -n "${TEST_BASE_URL:-}" ]; then
+                wget -qO "$2" --max-redirect=0 "$1" && return 0
+            elif [ -n "$AUTH" ]; then
                 wget -qO "$2" --header="$AUTH" "$1" && return 0
             else
                 wget -qO "$2" "$1" && return 0
@@ -253,30 +362,127 @@ verify_macos_codesign() {
     fi
 }
 
-# Resolve the latest release tag first, through the same API the updater
-# uses, and download every file from that tag. This keeps the tag and the
-# assets from disagreeing when a release is published mid-install, and the
-# manifest's version and channel must match the tag below, so a manifest
-# from one release cannot be served for another. The tag comes from an
+TEST_BASE_URL="${X0X_INSTALL_TEST_BASE_URL:-}"
+TEST_ALLOW_PRERELEASE=false
+if [ -n "$TEST_BASE_URL" ]; then
+    NL='
+'
+    case "$TEST_BASE_URL" in
+        *"$NL"*)
+            echo "Error: X0X_INSTALL_TEST_BASE_URL must be a single-line loopback URL" >&2
+            exit 1
+            ;;
+    esac
+    # Restrict the test override to loopback HTTP(S) so a fresh Linux host
+    # without gpg cannot be pointed at a remote self-attesting origin.
+    if ! printf '%s\n' "$TEST_BASE_URL" \
+        | grep -Eq '^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'; then
+        echo "Error: X0X_INSTALL_TEST_BASE_URL must use http:// or https:// on a loopback host (127.0.0.1, localhost, or [::1]); got '$TEST_BASE_URL'" >&2
+        exit 1
+    fi
+    case "$TEST_BASE_URL" in
+        */../*|*/..)
+            echo "Error: X0X_INSTALL_TEST_BASE_URL must not contain '..' path segments" >&2
+            exit 1
+            ;;
+    esac
+    while :; do
+        case "$TEST_BASE_URL" in
+            */) TEST_BASE_URL="${TEST_BASE_URL%/}" ;;
+            *) break ;;
+        esac
+    done
+    case "${X0X_INSTALL_TEST_ALLOW_PRERELEASE:-}" in
+        ""|0)
+            TEST_ALLOW_PRERELEASE=false
+            ;;
+        1)
+            TEST_ALLOW_PRERELEASE=true
+            ;;
+        *)
+            echo "Error: X0X_INSTALL_TEST_ALLOW_PRERELEASE must be 1, 0, or unset" >&2
+            exit 1
+            ;;
+    esac
+    echo "" >&2
+    echo "################################################################" >&2
+    echo "# WARNING: TEST-ONLY OVERRIDE ACTIVE (X0X_INSTALL_TEST_BASE_URL)#" >&2
+    echo "# Fetching release assets from local URL:                      #" >&2
+    echo "#   $TEST_BASE_URL" >&2
+    echo "# Do NOT use this override for production installs.            #" >&2
+    if [ "$TEST_ALLOW_PRERELEASE" = true ]; then
+        echo "# WARNING: X0X_INSTALL_TEST_ALLOW_PRERELEASE=1 is also active. #" >&2
+        echo "# Prerelease tags and non-stable channels are allowed for this #" >&2
+        echo "# local test run. SHA-256 and signature checks remain enforced.#" >&2
+    else
+        echo "# SHA-256, manifest, and signature checks remain enforced.     #" >&2
+    fi
+    echo "################################################################" >&2
+    echo "" >&2
+elif [ -n "${X0X_INSTALL_TEST_ALLOW_PRERELEASE:-}" ]; then
+    echo "Warning: ignoring X0X_INSTALL_TEST_ALLOW_PRERELEASE because X0X_INSTALL_TEST_BASE_URL is not set." >&2
+fi
+
+# Resolve the release tag first (stamped into release-attached copies, or
+# resolved through the same API the updater uses for unstamped checkouts), and
+# download every file from that tag. This keeps the tag and the assets from
+# disagreeing when a release is published mid-install, and the manifest's
+# version and channel must match the tag below, so a manifest from one release
+# cannot be served for another. The tag for unstamped runs comes from an
 # unauthenticated API, so this is not downgrade protection: the updater's
 # newer-version and manifest-age checks (src/upgrade/monitor.rs) are what
 # refuse an older release, and this installer does not replicate them.
-echo "Resolving the latest release..."
-fetch "https://api.github.com/repos/$REPO/releases/latest" "$TMP/latest.json"
-TAG=$(tr -d '\n\r' < "$TMP/latest.json" | awk '{
-    if (match($0, /"tag_name": *"[^"]*"/)) {
-        tag = substr($0, RSTART, RLENGTH)
-        sub(/"tag_name": *"/, "", tag)
-        sub(/"$/, "", tag)
-        print tag
-        exit
-    }
-}')
+STABLE_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+PRERELEASE_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+TAG=""
+case "$PINNED_TAG" in
+    @*@|"")
+        echo "Resolving the latest release..."
+        if [ -n "$TEST_BASE_URL" ]; then
+            fetch "$TEST_BASE_URL/latest.json" "$TMP/latest.json"
+        else
+            fetch "https://api.github.com/repos/$REPO/releases/latest" "$TMP/latest.json"
+        fi
+        TAG=$(tr -d '\n\r' < "$TMP/latest.json" | awk '{
+            if (match($0, /"tag_name": *"[^"]*"/)) {
+                tag = substr($0, RSTART, RLENGTH)
+                sub(/"tag_name": *"/, "", tag)
+                sub(/"$/, "", tag)
+                print tag
+                exit
+            }
+        }')
+        ;;
+    *)
+        if [ "$TEST_ALLOW_PRERELEASE" = true ]; then
+            if printf '%s' "$PINNED_TAG" | grep -Eq "$PRERELEASE_TAG_RE"; then
+                TAG="$PINNED_TAG"
+                echo "Using release-pinned tag $TAG..."
+            else
+                verify_failed "invalid pinned release tag '$PINNED_TAG'"
+            fi
+        elif printf '%s' "$PINNED_TAG" | grep -Eq "$STABLE_TAG_RE"; then
+            TAG="$PINNED_TAG"
+            echo "Using release-pinned tag $TAG..."
+        else
+            verify_failed "invalid pinned release tag '$PINNED_TAG'"
+        fi
+        ;;
+esac
 case "$TAG" in
     v?*) ;;
     *) verify_failed "could not resolve the latest release tag" ;;
 esac
-URL="https://github.com/$REPO/releases/download/$TAG"
+if [ "$TEST_ALLOW_PRERELEASE" = true ]; then
+    if ! printf '%s' "$TAG" | grep -Eq "$PRERELEASE_TAG_RE"; then
+        verify_failed "invalid release tag '$TAG'"
+    fi
+fi
+if [ -n "$TEST_BASE_URL" ]; then
+    URL="$TEST_BASE_URL"
+else
+    URL="https://github.com/$REPO/releases/download/$TAG"
+fi
 
 echo "Downloading $TAG..."
 fetch "$URL/$ARCHIVE" "$TMP/$ARCHIVE"
@@ -418,11 +624,18 @@ fi
 if [ -z "$MANIFEST_VERSION" ] || [ -z "$MANIFEST_CHANNEL" ]; then
     verify_failed "manifest is missing its version or channel field"
 fi
-case "$MANIFEST_VERSION" in
-    *-*) verify_failed "manifest version $MANIFEST_VERSION is a prerelease; the updater refuses non-stable manifests" ;;
-esac
-if [ "$MANIFEST_CHANNEL" != "stable" ]; then
-    verify_failed "manifest channel '$MANIFEST_CHANNEL' is not stable; the updater refuses non-stable manifests"
+if [ "$TEST_ALLOW_PRERELEASE" = true ]; then
+    case "$MANIFEST_CHANNEL" in
+        stable|prerelease|rc|beta|alpha) ;;
+        *) verify_failed "manifest channel '$MANIFEST_CHANNEL' is not an allowed test channel" ;;
+    esac
+else
+    case "$MANIFEST_VERSION" in
+        *-*) verify_failed "manifest version $MANIFEST_VERSION is a prerelease; the updater refuses non-stable manifests" ;;
+    esac
+    if [ "$MANIFEST_CHANNEL" != "stable" ]; then
+        verify_failed "manifest channel '$MANIFEST_CHANNEL' is not stable; the updater refuses non-stable manifests"
+    fi
 fi
 if [ "$MANIFEST_VERSION" != "${TAG#v}" ]; then
     verify_failed "manifest version $MANIFEST_VERSION ($MANIFEST_CHANNEL) does not match the resolved release tag $TAG"
@@ -511,11 +724,13 @@ verify_archive_binaries() {
 # the release binary on a fallback.
 MANIFEST="$TMP/release-manifest.json"
 MANIFEST_SIG="$TMP/release-manifest.json.sig"
+PROBE_ERR="$TMP/probe.err"
+: > "$PROBE_ERR"
 VERIFY_BIN=""
 CODESIGN_X0X_VERIFIED=false
 PROBE_RC=0
 if [ -x "$BIN/x0x" ]; then
-    "$BIN/x0x" --verify-release-manifest "$MANIFEST" "$MANIFEST_SIG" >/dev/null 2>&1 || PROBE_RC=$?
+    "$BIN/x0x" --verify-release-manifest "$MANIFEST" "$MANIFEST_SIG" >/dev/null 2>"$PROBE_ERR" || PROBE_RC=$?
     if [ "$PROBE_RC" -ne 2 ]; then
         VERIFY_BIN="$BIN/x0x"
     fi
@@ -537,9 +752,22 @@ if [ -z "$VERIFY_BIN" ]; then
     CODESIGN_X0X_VERIFIED=true
     VERIFY_BIN="$PROBE"
     PROBE_RC=0
-    "$VERIFY_BIN" --verify-release-manifest "$MANIFEST" "$MANIFEST_SIG" || PROBE_RC=$?
+    : > "$PROBE_ERR"
+    "$VERIFY_BIN" --verify-release-manifest "$MANIFEST" "$MANIFEST_SIG" 2>"$PROBE_ERR" || PROBE_RC=$?
+fi
+# A dynamic loader that cannot start the binary (glibc too old, library missing)
+# usually exits 127, sometimes 1. Either way it is a host problem, never a bad
+# signature, so say so and name the binary that failed.
+if [ "$PROBE_RC" -ne 0 ] && [ -s "$PROBE_ERR" ] && grep -Eq 'GLIBC_[0-9]|error while loading shared libraries|Error relocating|symbol not found' "$PROBE_ERR" 2>/dev/null; then
+    cat "$PROBE_ERR" >&2
+    echo "Error: $VERIFY_BIN cannot run on this system (C library too old or missing). This is not a signature failure. Nothing was installed." >&2
+    if [ "$VERIFY_BIN" = "$BIN/x0x" ]; then
+        echo "The installed x0x is unusable. Remove $BIN/x0x and re-run to repair the install." >&2
+    fi
+    exit 1
 fi
 if [ "$PROBE_RC" -eq 126 ] || [ "$PROBE_RC" -eq 127 ]; then
+    [ -s "$PROBE_ERR" ] && cat "$PROBE_ERR" >&2
     echo "Error: cannot execute $VERIFY_BIN to verify the release (noexec mount or bad interpreter?); nothing installed." >&2
     if [ "$VERIFY_BIN" = "$BIN/x0x" ]; then
         echo "The installed x0x is unusable. Remove $BIN/x0x and re-run to repair the install." >&2
@@ -547,6 +775,7 @@ if [ "$PROBE_RC" -eq 126 ] || [ "$PROBE_RC" -eq 127 ]; then
     exit 1
 fi
 if [ "$PROBE_RC" -ge 128 ]; then
+    [ -s "$PROBE_ERR" ] && cat "$PROBE_ERR" >&2
     echo "Error: the verifier $VERIFY_BIN was killed by signal $((PROBE_RC - 128)); nothing installed." >&2
     if [ "$VERIFY_BIN" = "$BIN/x0x" ]; then
         echo "The installed x0x did not survive its own verification run (wrong architecture, bad code signature). Remove $BIN/x0x and re-run to repair the install." >&2
@@ -554,6 +783,7 @@ if [ "$PROBE_RC" -ge 128 ]; then
     exit 1
 fi
 if [ "$PROBE_RC" -ne 0 ]; then
+    [ -s "$PROBE_ERR" ] && cat "$PROBE_ERR" >&2
     verify_failed "release-manifest.json failed ML-DSA signature verification"
 fi
 if [ "$VERIFY_BIN" = "$BIN/x0x" ]; then
@@ -810,10 +1040,23 @@ echo "  Details:  $CLI_HINT health   and   $CLI_HINT agent"
 
 if [ "$AUTOSTART" = true ]; then
     echo ""
+    AUTOSTART_RC=0
     if [ -n "$NAME" ]; then
-        "$XOX" --name "$NAME" autostart
+        "$XOX" --name "$NAME" autostart || AUTOSTART_RC=$?
     else
-        "$XOX" autostart
+        "$XOX" autostart || AUTOSTART_RC=$?
+    fi
+    if [ "$AUTOSTART_RC" -ne 0 ]; then
+        echo "Warning: could not configure autostart on boot (exit $AUTOSTART_RC)." >&2
+        if [ "$OS" = "Linux" ]; then
+            echo "  Linux --autostart requires a running systemd user session (not available in most containers or WSL without systemd)." >&2
+        fi
+        echo "  x0x is installed and running now, but it will not start on boot. To start it manually, run:" >&2
+        if [ -n "$NAME" ]; then
+            echo "    $XOXD --name $NAME   (or: $CLI_HINT start)" >&2
+        else
+            echo "    $XOXD   (or: $CLI_HINT start)" >&2
+        fi
     fi
 fi
 

@@ -800,8 +800,10 @@ contains the same sentence as the startup error log. See
 ### Agent identity response
 
 `GET /agent` returns `agent_id`, `machine_id`, `user_id` (or `null`),
-`agent_public_key`, `kem_public_key_b64` and, when they are set, the profile
-names `human_name`, `display_name` and `machine_name`.
+`agent_public_key`, `kem_public_key_b64`, `user_identity_consented` (boolean
+indicating whether this daemon has consented to publicly announce its user
+identity), and, when they are set, the profile names `human_name`,
+`display_name` and `machine_name`.
 
 - `agent_public_key` — the agent's ML-DSA-65 public key in hex (1952 bytes,
   3904 hex characters). `agent_id` is the SHA-256 of the domain separator
@@ -1354,9 +1356,9 @@ A token minted with no `scopes` lists `"scopes": []`.
 
 | Method | Endpoint | Scope | Purpose |
 |---|---|---|---|
-| GET | `/rider/inbox` | `inbox:read` (plus `dm:read` for rider DM rows) | Read durable per-rider inbox rows within granted groups and rider DMs |
+| GET | `/rider/inbox` | `inbox:read` (plus `dm:read` for rider DM rows) | Read durable per-rider inbox rows within granted groups and rider DMs (`limit` `1..=100`, default `50`) |
 | POST | `/rider/inbox/ack` | `inbox:read` (plus `dm:read` for rider DM rows) | Monotonically advance `cursor` (`up_to_id`) or ack specific `msg_ids` |
-| GET | `/rider/events` | `inbox:read` (plus `dm:read` for rider DM rows) | Scoped SSE stream of inbox rows (`high_water` advances past `Unverified` rows; holds back on `Busy` or a `revocation_resync_required()` hold) |
+| GET | `/rider/events` | `inbox:read` (plus `dm:read` for rider DM rows) | Scoped SSE stream of inbox rows (`high_water` advances past `Unverified` rows while tracking them for late cert arrival; holds back on `Busy` or `revocation_resync_required()`; SSE `id:` values are not monotonic) |
 | GET | `/rider/directory` | `inbox:read` | List local and same-owner harnesses |
 | POST | `/rider/status` | `inbox:read` | Self-report rider state (`idle \| busy \| error`) |
 | POST | `/rider/refresh` | `inbox:read` | Rotate bearer token with fresh `x0x.rider-delegation.v2` PoP |
@@ -1365,14 +1367,15 @@ A token minted with no `scopes` lists `"scopes": []`.
 
 All `/rider/*` routes require a rider bearer token in the `Authorization` header (never `?token=`) and refuse owner/session tokens with `403`.
 
-- **`GET /rider/inbox` and `POST /rider/inbox/ack`:** Rider DMs require `dm:read` in addition to `inbox:read` and are visible only when the sending rider's certificate `UserId` matches the sending daemon's verified owner and the row passes revocation/delivery-gate checks. `POST /rider/inbox/ack` clamps `up_to_id` (`latest_visible_id_for_rider`) using the same owner, revocation, and delivery-gate filters and stops before any `Busy` or resync-held row so `up_to_id: u64::MAX` cannot probe hidden row ids.
-- **`GET /rider/events`:** Advances `high_water` past `Unverified` rows (rows whose sending daemon lacks a verified owner certificate yet), while holding back on `Busy` evidence or an active `revocation_resync_required()` hold. If a daemon's missing certificate arrives later, the row appears on `GET /rider/inbox` (cursor-based, unless acked past) and on newly opened `/rider/events` streams, not on an already-open live stream; rows withheld during `Busy` evidence or a resync hold are delivered on the open live stream once the hold clears.
+- **`GET /rider/inbox` and `POST /rider/inbox/ack`:** Rider DMs require `dm:read` in addition to `inbox:read` and are visible only when the sending rider's certificate `UserId` matches the sending daemon's verified owner and the row passes revocation/delivery-gate checks. `limit` accepts `1..=100` (default `50`); the `x0x mcp` `x0x_inbox` tool aligns its JSON schema `limit` maximum from `200` to `100` to match the server cap (strict JSON-schema clients reject `101..=200` locally, whereas the server already clamped to `100`). `POST /rider/inbox/ack` clamps `up_to_id` (`latest_visible_id_for_rider`) using the same owner, revocation, and delivery-gate filters and stops before any `Busy` or resync-held row so `up_to_id: u64::MAX` cannot probe hidden row ids.
+- **`GET /rider/events`:** Advances `high_water` past `Unverified` rows (rows whose sending daemon lacks a verified owner certificate yet) so later verified rows are never head-of-line blocked, while tracking up to `256` deferred rows per stream (aged out after 10 minutes or grant expiry) and re-evaluating them on a matching `VerifiedCertificate` event or a 30-second fallback tick so late-verified rows still appear on the open stream. Rows withheld during `Busy` evidence or an active `revocation_resync_required()` hold keep `high_water` behind them and deliver once the hold clears. Because late-verified deferred rows keep their original history row id when emitted after newer rows, clients **must not** assume SSE `id:` values on `/rider/events` are monotonic.
 - **`POST /rider/dm/send`:** Verifies `dm:send` scope and the rider's delegation capability, then enforces the owner's DM allow policy (`require_owner_allows_dm`) and binds delivery to the admitted target machine when one is named (`send_direct_bound_to_machine`). Typed refusal responses:
   - `403` `"reason": "delegation_dm_denied"` — rider delegation does not authorize `dm:send` (or is expired/invalid)
   - `403` `"reason": "target_blocked"` — target daemon is `Blocked` or revoked (agent, contact, machine, or agent-machine binding)
   - `403` `"reason": "target_machine_mismatch"` — target daemon is pinned to a machine that no authority store names for it
   - `403` `"reason": "target_not_allowed"` — target daemon is not this daemon, a `Trusted` contact, a same-owner agent, or a current `Dm` ShareGrant holder
   - `503` `"reason": "trust_evidence_busy"` — owner trust evidence is contended or revocation state requires resync (`revocation_resync_required`); retry the send
+- **Offline delivery note (`x0x harness send` vs `x0x harness dm`):** `x0x harness send` (`POST /groups/:id/send`, falling back to `POST /groups/:id/secure/send`) is a best-effort group message: there is no delivery ACK, a member offline longer than about 60 s misses it, and the sender still gets `200`. `x0x harness dm` (`POST /rider/dm/send`) is a synchronous send answering `502` on failure (not queued). For offline-tolerant delivery, the owner should use `x0x direct send` (queues up to 24 h by default on retryable failures, or `POST /direct/send` with `deliver_until_ms` and a `logical_id`).
 
 #### Local harness wake supervisor (`/owner/harnesses`)
 
@@ -1384,14 +1387,31 @@ All `/rider/*` routes require a rider bearer token in the `Authorization` header
 
 All three routes are durable-owner only (`403` for session and rider tokens).
 
-Each harness entry on `POST /owner/harnesses` (and in `GET /owner/harnesses`) accepts two cross-user wake controls, both off by default:
+Each harness entry on `POST /owner/harnesses` (and in `GET /owner/harnesses`) accepts wake timing and budget fields (defaults apply when omitted):
 
-- `allow_foreign_wake` (boolean, default `false`) — master switch that allows mentions from another user's agent to trigger headless auto-wake (`x0x harness enrol <LABEL> --allow-foreign-wake`).
-- `foreign_wake_profile` (`"off"` or `"text_only"`, default `"off"`) — per-harness foreign wake profile (`x0x harness enrol <LABEL> --foreign-wake-profile <off|text-only>`, or updated after enrolment via `x0x harness foreign-wake <LABEL> <text-only|off>`).
+- `auto_wake` (boolean, default `true`) — enables headless wakes when a mention arrives in the harness's group (`--no-auto-wake` sets `false`).
+- `wake_delay_secs` (integer seconds, default `5`) — grace window for a live session to read/ack the message in `rider_inbox.db` (or via a hook's pending ack) before headless wake starts. To prevent duplicate replies from a slow-reading live session, the supervisor re-checks inbox read state right before spawning the child CLI and again right before posting the auto-reply. On the first load of a legacy `harnesses.json` (`schema_version < 2`, including files created before `schema_version` existed), `x0xd` migrates any persisted `wake_delay_secs` equal to the legacy default `30` to `5`, logs the change at `info` level, and saves `schema_version: 2`. Any other explicit value (such as `0`, `15`, or `60`) stays unchanged, and an explicit `wake_delay_secs: 30` set via `POST /owner/harnesses` after migration stays `30` across restarts.
+- `max_wakes_per_hour` (integer, default `6`, `x0x harness enrol <LABEL> --max-wakes-per-hour <N>`) — maximum headless wakes per harness in a rolling 1-hour window; overriding above default is intended for soak/test sampling only.
+- `max_wakes_per_day` (integer, default `40`, `x0x harness enrol <LABEL> --max-wakes-per-day <N>`) — maximum headless wakes per harness in a rolling 24-hour window (per-harness FIFO queue capacity is `32`); overriding above default is intended for soak/test sampling only.
 
-Cross-user headless auto-wake runs only when `auto_wake`, `allow_foreign_wake`, and `foreign_wake_profile == "text_only"` are all set. Setting `text-only` while `allow_foreign_wake` is `false` prints a CLI warning because foreign wakes remain disabled.
+Two budget and suppression rules apply when a live session reads late:
 
-Only CLIs with verified tools-off flags can run foreign text-only wakes (`claude`); other CLIs fail closed without spawning and record `foreign_wake_unsupported` in `last_wake_error`. For `claude`, the supervisor runs the child in an empty `0700` temporary working directory with a scrubbed environment and passes `--safe-mode --setting-sources "" --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode plan` before `-p`. Untrusted message bodies are fenced in `<untrusted_message>...</untrusted_message>` with `<` and `>` escaped. Every foreign wake attempt or refusal emits one `x0x::harness::audit` tracing event with the harness label, sender id, profile, flags, and outcome, and never logs message bodies or replies.
+- **Wake budget on late cancellation:** A live-session read observed before `wake_delay_secs` expires cancels the wake before a wake slot is acquired, so it does not count toward `max_wakes_per_hour`, `max_wakes_per_day`, or per-sender foreign wake caps. A read observed later by the pre-spawn or pre-reply check runs after the wake slot is already acquired, so that cancelled wake still counts toward the caps (erring on the safe side so caps cannot be exceeded).
+- **Pre-reply suppression trade-offs:** A live session owns any message it acks (including via a hook's `pending-ack.json`). If a live session acks a message while a headless child is running and then does not answer, `x0xd` discards the finished headless reply and sends nothing to the sender. Likewise, if a same-owner headless child with tools runs plain `x0x harness inbox` (which is not hook-guarded) and acks its own row while running, the pre-reply check drops that child's auto-reply (logged at `warn` level with no notice to the sender); the wake prompt already carries the message body, so children do not need to read the inbox.
+
+Each harness entry on `POST /owner/harnesses` (and in `GET /owner/harnesses`) accepts cross-user wake controls and per-sender wake budgets:
+
+- `allow_foreign_wake` (boolean, defaults to `true` for `bin == "claude"` and `false` for all other harnesses on `POST /owner/harnesses` / `x0x harness enrol` / `x0x setup`; pass `--no-foreign-wake` or `"allow_foreign_wake": false` to opt out for `claude`) — master switch that allows mentions from another user's agent to trigger headless auto-wake. Existing `harnesses.json` entries that explicitly set `allow_foreign_wake: false` remain off on upgrade; however, explicitly re-running `x0x harness enrol claude` with no flags re-applies the `claude` default (`allow_foreign_wake: true`, `foreign_wake_profile: "text_only"`) unless `--no-foreign-wake` is passed (`x0x harness renew` preserves existing settings).
+- `foreign_wake_profile` (`"off"` or `"text_only"`, defaults to `"text_only"` for `bin == "claude"` and `"off"` for all other harnesses; updated via `x0x harness foreign-wake <LABEL> <text-only|off>`) — per-harness foreign wake profile.
+- `max_foreign_wakes_per_sender_hour` (integer, default `2`, API-only) — per-harness, per-sender hourly cap applied to each foreign sender daemon agent and each verified foreign sender user (when known) alongside `max_wakes_per_hour` (`6`), and pre-checked at enqueue time so exhausted foreign senders cannot fill the wake queue.
+- `max_foreign_wakes_per_sender_day` (integer, default `10`, API-only) — per-harness, per-sender daily cap applied alongside `max_wakes_per_day` (`40`).
+- `foreign_sender_overrides` (optional array of `{ "sender_agent_id": "<64-hex>", "max_wakes_per_hour": <N>, "max_wakes_per_day": <N> }`, CLI `--sender-wake-budget <AGENT_ID>:<PER_HOUR>/<PER_DAY>`, repeatable; omitted when empty) — soak/test override that raises the per-sender foreign wake budget only for the named sender on that harness. `sender_agent_id` matches either a sender daemon `AgentId` or a rider `sub_agent_id`: an override naming a daemon agent ID applies to every rider on that daemon (name the rider's `sub_agent_id` to scope an override to one rider). When the sender's owner is verified, the raised limit also applies to that sender's user budget for wakes from the overridden sender, so the overridden sender can consume that user's per-harness budget while the user's other agents remain rate-limited at the default (`2/h`, `10/day`). Shipped defaults (`2/h`, `10/day` per sender; `6/h`, `40/day` per harness) are unchanged for all other senders and harnesses, the override never bypasses the grant/revocation gate, and wakes remain bounded by `max_wakes_per_hour` and `max_wakes_per_day`. Effective limits take `max(default, override)`: an override at or below the default (`2/h`, `10/day`) has no effect and `x0x harness enrol` prints a warning to stderr. All wake budget caps on `POST /owner/harnesses` (`max_wakes_per_hour`/`day`, `max_foreign_wakes_per_sender_hour`/`day`, and `foreign_sender_overrides`) must be `1..=10000` with `day >= hour`.
+
+Cross-user headless auto-wake runs only when `auto_wake`, `allow_foreign_wake`, and `foreign_wake_profile == "text_only"` are all set, AND the sender is authorized at both enqueue time and wake time: the sender must be a `Trusted` contact or hold an active issued `ShareGrant` with `ShareCap::Dm` (grant DM access) whose `agents` set explicitly includes this harness's `sub_agent_id` (grants naming only the daemon `AgentId` never fan out to enrolled harnesses). Wake-time checks verify that the contact is not revoked/`Blocked` or machine-pin-mismatched, neither the target harness nor the sender agent/sub-agent nor machine/binding nor grant is revoked, and the daemon is not under `revocation_resync_required` (failing closed). Setting `text-only` while `allow_foreign_wake` is `false` prints a CLI warning because foreign wakes remain disabled.
+
+Only CLIs with verified tools-off flags can run foreign text-only wakes (`claude`); other CLIs fail closed without spawning and record `foreign_wake_unsupported` in `last_wake_error`. For `claude`, the supervisor runs the child in an empty `0700` temporary working directory with a scrubbed environment and passes `--safe-mode --setting-sources "" --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode plan` before `-p`. Untrusted message bodies are fenced in `<untrusted_message>...</untrusted_message>` with `<` and `>` escaped. Every foreign wake attempt or refusal emits one `x0x::harness::audit` tracing event with the harness label, sender id, profile, flags, and outcome, and never logs message bodies, replies, or tokens.
+
+Refusal (`refused_*`) and rate-limit (`rate_limited*`) events on `x0x::harness::audit` are rate-limited in memory: at most one event per `(harness, sender_agent_id, outcome)` key per `300` s (bounded to `1024` keys with least-recently-used eviction) and at most `60` refusal/rate-limit lines per minute globally. When repeats were suppressed since the previous emit, the next emitted audit line carries `suppressed=<N>` with the count of suppressed repeats. Successful wakes (`outcome=ok`) and non-refusal runtime failure events are never suppressed, and opt-out drops (`allow_foreign_wake` off or `foreign_wake_profile` set to `"off"` at ingress) remain silent. Soak daemons should set `RUST_LOG="warn,x0x::harness::audit=info"` rather than a global `info` level; the `log_level` config key accepts bare log levels only (`trace`, `debug`, `info`, `warn`, `error`, see `src/bin/x0xd.rs`) and cannot filter by target.
 
 ### Owner recovery of a group (ADR 0110 §4b(1))
 
@@ -1951,7 +1971,7 @@ Optional transport tuning under `[network]` in the daemon TOML (`max_upload_mbps
 | POST | `/publish` | `x0x publish <topic> <payload>` | Publish a base64 payload to a topic |
 | POST | `/subscribe` | `x0x subscribe <topic>` | Create a topic subscription |
 | DELETE | `/subscribe/:id` | `x0x unsubscribe <id>` | Remove a subscription |
-| GET | `/events` | `x0x events` | SSE stream of subscribed messages |
+| GET | `/events` | `x0x events [--backfill <N>]` | SSE stream of subscribed gossip messages, live pending DM requests (`direct.request`), and live group join requests (`group.join_request`). Owner-only (riders rejected `403`) |
 
 ### Publish request body
 
@@ -1980,6 +2000,13 @@ Each gossip message arrives as an envelope with the fields nested under
   }
 }
 ```
+
+`/events` also pushes owner-only request notifications and supports `?backfill=N` (`x0x events --backfill <N>`):
+
+- `event: direct.request` — `{"type":"direct.request","data":{...}}` carrying a `DmRequestSummary` whenever a pending DM request is stored in `dm_requests.db`.
+- `event: group.join_request` — `{"type":"group.join_request","data":{"request_id", "group_id", "group_name", "requester_agent_id", "requester_user_id", "requested_role", "message", "created_at", "status"}}` for groups this daemon administers. Home and `OwnerCertified` group join requests require the **durable owner token** and are hidden from browser session tokens.
+- `?backfill=N` replays up to `N` oldest-first pending `direct.request` and `group.join_request` events, deduplicating against live taps, and then emits `event: live` (`{"type":"live","data":{}}`) before switching to live events.
+- `event: resync` — `{"type":"resync","stream":"direct.request"}` when the `dm_requests` broadcast receiver lags (reconcile via `GET /direct/requests`), and `{"type":"resync","stream":"group.join_request"}` when the daemon broadcast receiver lags (reconcile via `GET /groups/:id/requests` or `?backfill=N`).
 
 ### `local:` topics (same-daemon IPC)
 
@@ -2125,12 +2152,12 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 |---|---|---|---|
 | POST | `/agents/connect` | `x0x direct connect <agent_id>` | Establish a direct connection |
 | POST | `/machines/connect` | `x0x machines connect <machine_id>` | Establish a machine-id transport connection |
-| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). With the opt-in `queue_on_ack_timeout_ms` a published send whose ACK timed out is queued (202) instead of 504; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-opt-in) |
+| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--no-queue] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send immediately and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). By default, a durable send that fails with a retryable error (timeout, offline/disconnected peer, undiscovered recipient, or transient sender network/publish fault) is queued for up to 24 h (`202 outcome: "queued"`); pass `queue_on_ack_timeout_ms: 0` (`--no-queue`) to opt out or a positive duration (`--queue-on-timeout`) to override; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-24-h-default) |
 | GET | `/direct/connections` | `x0x direct connections` | List active direct connections |
 | DELETE | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct cancel <logical_id> <agent_id>` | Cancel a [queued send](#queued-durable-send-1109) that is still held. 200 with `status: "cancelled"`; 404 `not_queued` when none is held; 503 `outbox_not_durable` when the cancel cannot be recorded (the send stays held); 409 `send_in_flight` while an attempt is in flight (it cannot be recalled; retry after it ends) |
 | GET | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct receipt <logical_id> <agent_id>` | Outcome of a durable send made under `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or `unknown`, and for a queued send also `queued`, `expired` or `failed` (#1109). See [Durable send receipts](#durable-send-receipts-1109) |
 | GET | `/history/message/:msg_id` | `x0x history message` | Point lookup of one durable history row by exposed `msg_id` (64 hex; canonical group ids need `?scope=`); 404 when absent, 400 on malformed id. Same record shape as `/history` (issue #319) |
-| GET | `/direct/events` | `x0x direct events [--backfill <N>] [--include-protocol]` | SSE stream of direct messages; omits daemon-internal protocol frames by default (`?include_protocol=true` opts in) and includes `content_type`. `?backfill=N` requests up to N stored `dm:` rows as `history_direct_message` events before a `live` marker and live frames (ADR-0023 §7). The attempt is best-effort; reconcile through [`/history`](#durable-history-adr-0023) |
+| GET | `/direct/events` | `x0x direct events [--backfill <N>] [--include-protocol]` | SSE stream of direct messages and pending DM requests (`direct.request`, owner-only; riders rejected `403`). Omits daemon-internal protocol frames by default (`?include_protocol=true` opts in) and includes `content_type`. `direct.request` data objects carry `"type": "direct.request"` alongside `DmRequestSummary` fields so JSON consumers (`x0x direct events --json`) can distinguish them from `direct_message`. `?backfill=N` replays up to `N` stored `dm:` rows as `history_direct_message` events and up to `N` pending `direct.request` events before `event: live` (`{}`) and live frames (ADR-0023 §7); lagged `dm_requests` receivers emit `event: resync` (`{"type":"resync","stream":"direct.request"}`). Reconcile missed DMs through [`/history`](#durable-history-adr-0023) and pending requests through `GET /direct/requests` |
 | GET | `/direct/requests` | `x0x direct requests list [--sender-agent-id <HEX>] [--sender-user-id <HEX>] [--limit <N>]` | List pending inbound DM requests from cert-verified non-trusted senders (owner-only; riders rejected 403). Optional filters `sender_agent_id` (64 hex), `sender_user_id` (64 hex), and `limit` (1–512, default 100). |
 | POST | `/direct/requests/:id/accept` | `x0x direct requests accept <id> [--trust-sender <BOOL>] [--accept-all-from-sender]` | Approve a pending DM request (32-hex `id`; durable owner token required). Optional JSON body `{"trust_sender": true, "accept_all_from_sender": false}` (`trust_sender` defaults to `true`). Commits accepted rows to `history.db`, promotes the sender to `Trusted` when `trust_sender` is `true`, and fans out to live DM subscribers. Returns 403 for revoked senders/machines, 409 for blocked senders with `trust_sender: false`, 404 when absent or expired. Under `accept_all_from_sender: true`, a partial batch where some rows commit and a later row is revoked or fails storage returns 403 or 500 with `accepted_count > 0`, `accepted_ids`, and `failed` (each entry includes `"restored": true\|false`); clients should inspect `accepted_ids` and `failed` rather than only the HTTP status code. Restored revoked rows remain listed in `GET /direct/requests` until deleted with `DELETE /direct/requests/:id` or expired (7-day TTL). |
 | DELETE | `/direct/requests/:id` | `x0x direct requests drop <id> [--block-sender]` | Drop a pending DM request without writing to history or delivering to subscribers (32-hex `id`; durable owner token required). Optional JSON body `{"block_sender": false}`; when `true`, sets the sender to `Blocked` and purges remaining queued requests from that sender. |
@@ -2254,17 +2281,25 @@ Do not confuse it with `require_ack_ms`: that field is a post-send liveness
 probe of the recipient's receive pipeline and does not change how long the
 send waits for the message ACK.
 
-### Queue on ACK timeout (#2378, opt-in)
+### Queue on ACK timeout (#2378, 24 h default)
 
-`queue_on_ack_timeout_ms` (CLI `--queue-on-timeout <duration>`) is off by
-default. Absent or 0, a durable ACK timeout is the 504 `ack_unknown` described
-above. Set to a horizon in ms, it changes only this case: the durable
-synchronous send timed out (`error: "timeout"`) after its envelope was
-published and the ACK wait ran (`ack_wait_ms > 0`), for any `reason`. The
-daemon then stores the send on the [queued send](#queued-durable-send-1109)
-outbox under the same `logical_id` (the caller's or the `auto:` id) and so
-the same `request_id`, with `deliver_until_ms` = now + the horizon (clamped
-to 24 h), and answers 202:
+Durable user sends (`require_durable_app_ack` true/omitted, without
+`deliver_until_ms`) default `queue_on_ack_timeout_ms` to **24 hours**
+(`86_400_000` ms). An online peer still takes the fast synchronous path and
+returns `200 OK` (recipient durably committed). When a durable send fails with
+any retryable error that the [queued send](#queued-durable-send-1109) outbox
+retries — including post-publish or pre-publish `timeout`
+(`ack_wait_ms == 0` or `stages` absent), `peer_likely_offline`,
+`peer_disconnected`, `recipient_undiscovered`, `no_connectivity`,
+`publish_failed`, `recipient_ack_semantics_unavailable`,
+`recipient_key_unavailable`, `recipient_key_invalid`,
+`local_gossip_unavailable`, `receiver_backpressured`, and
+`recipient_capability_pending` — the daemon stores the send on the outbox
+under the same `logical_id` (the caller's or the `auto:` id) and so the
+same `request_id`, with `deliver_until_ms` = now + the horizon (24 h by default,
+or an explicit positive `queue_on_ack_timeout_ms` clamped to 24 h), records the
+DM contact interaction and `pending` history delivery state like
+`deliver_until_ms`, and answers 202:
 
 ```json
 {"ok": true, "outcome": "queued", "queued_after": "ack_timeout",
@@ -2274,26 +2309,62 @@ to 24 h), and answers 202:
  "elapsed_ms": 27012, "budget_stage": "ack_wait_ms"}
 ```
 
-`queued` is not delivered: the message may still arrive, late or by a worker
-retry (the recipient deduplicates the same `request_id`). Read the outcome
+For `timeout` errors `queued_after` is `"ack_timeout"` (with `reason` and
+any present stage timers copied from the 504); for other retryable errors
+`queued_after` is the route error code (such as `"peer_likely_offline"`,
+`"peer_disconnected"`, or `"recipient_undiscovered"`).
+
+`queued` is not delivered: callers checking only `ok: true` must inspect
+`outcome` (`"queued"` means held in the sender outbox, not committed by the
+recipient yet; the worker retries for up to 24 h and the recipient deduplicates
+the same `request_id`). A queued `202` response does **not** carry a
+`require_ack` block (even when `require_ack_ms` was passed), and a `202` with
+`queued_after: "recipient_key_unavailable"` does **not** record a DM contact
+entry (so a mistyped `agent_id` is not added as a contact). Read the outcome
 with `GET /direct/receipts/:logical_id`; it reads `queued`, then `delivered`
 (or `expired`, `failed`, `cancelled`), as for any queued send.
 
-The plain 504 still answers when the send timed out before any ACK wait
-(`ack_wait_ms` 0, for example the 3 s strict gate), and when the outbox
-refuses the send (full, `idempotency_conflict`, `send_in_flight`, write
-failure). Every other error, including the strict-gate 404/409 refusals,
-answers as before. The field needs durable delivery: with
-`require_durable_app_ack: false` it is 400
-`queue_on_ack_timeout_requires_durable_ack`. With `deliver_until_ms` it is
-400 `queue_on_ack_timeout_with_deliver_until`, because that send is queued
-from the start. The CLI refuses `--queue-on-timeout` with `--no-durable-ack`
-and with `--deliver-until-ms`.
+Opt-outs and exclusions:
+- Pass `"queue_on_ack_timeout_ms": 0` (CLI `--no-queue`) to disable queueing and
+  receive the synchronous error (e.g. 504 `ack_unknown`, 502 `peer_likely_offline`)
+  immediately.
+- Non-durable sends (`require_durable_app_ack: false`) never queue and stay
+  unaffected by the implicit default (only an *explicit* non-zero
+  `queue_on_ack_timeout_ms` with `require_durable_app_ack: false` answers 400
+  `queue_on_ack_timeout_requires_durable_ack`).
+- Daemon-internal protocol payloads (`x0x-exec-v1\0` and `protocol/*` frames
+  classified by `classify_dm_content`) stay unqueued unless explicitly opted in.
+  Owner-to-rider DMs (`target_sub_agent_id` set) are user-facing and inherit the
+  24 h default queue.
+- Non-retryable errors (such as 403 `recipient_rejected`,
+  `recipient_pairing_denied`, `recipient_machine_revoked`, 409
+  `idempotency_conflict`, `recipient_upgrade_required`,
+  `recipient_capability_unavailable`, 413 `payload_too_large`, and 500
+  `envelope_construction`) are never queued, and when the outbox refuses the
+  send (full, `idempotency_conflict`, `send_in_flight`, write failure) the
+  original error response still answers.
+
+An explicit non-zero `queue_on_ack_timeout_ms` with `deliver_until_ms` answers
+400 `queue_on_ack_timeout_with_deliver_until`, because that send is queued from
+the start. The CLI refuses `--queue-on-timeout` with `--no-durable-ack` and
+with `--deliver-until-ms`, and refuses `--no-queue` with `--queue-on-timeout`
+and `--deliver-until-ms`.
+
+Two edge cases follow the retryable-error rule directly: an ADR-0043 pairing
+denial on the raw-QUIC path can still surface as `publish_failed`, so under
+default queueing (or an explicit positive `queue_on_ack_timeout_ms`) it is
+queued and retried on the bounded outbox schedule until `deliver_until_ms`
+(clamped to 24 h) rather than failing immediately; and owner-to-rider DMs
+(`target_sub_agent_id`) are user-facing and inherit the 24 h default queue.
+By contrast, exec frames (`EXEC_DM_PREFIX`, durable owner token) stay unqueued
+by default and are queued only when explicitly opted in with a positive
+`queue_on_ack_timeout_ms`.
 
 `--queue-on-timeout` takes plain seconds (`900`) or `90s`, `15m`, `2h`. A
 202 still exits 0, so a script must read `outcome`: `queued` is not
-delivered. Text output also prints `QUEUED, not delivered` and the
-`x0x direct receipt <logical_id> <agent_id>` command on stderr.
+delivered. Text output prints `pending: queued (after <queued_after>)` and the
+`x0x direct receipt <logical_id> <agent_id>` command (plus `QUEUED, not delivered`
+on stderr with `--verbose`).
 
 ### Direct send ACK transport diagnostics
 
@@ -2320,8 +2391,8 @@ Notable codes:
 | 400 | `deliver_until_passed` | `deliver_until_ms` is not after the daemon's current time. |
 | 400 | `deliver_until_too_far` | `deliver_until_ms` is more than 24 h after the daemon's current time. |
 | 400 | `ack_timeout_with_deliver_until` | `ack_timeout_ms` with `deliver_until_ms`. A queued send uses the worker's attempt budget (#2378). |
-| 400 | `queue_on_ack_timeout_requires_durable_ack` | `queue_on_ack_timeout_ms` (non-zero) with `require_durable_app_ack: false` (#2378). |
-| 400 | `queue_on_ack_timeout_with_deliver_until` | `queue_on_ack_timeout_ms` (non-zero) with `deliver_until_ms`, which already queues the send (#2378). |
+| 400 | `queue_on_ack_timeout_requires_durable_ack` | Explicit non-zero `queue_on_ack_timeout_ms` with `require_durable_app_ack: false` (#2378). |
+| 400 | `queue_on_ack_timeout_with_deliver_until` | Explicit non-zero `queue_on_ack_timeout_ms` with `deliver_until_ms`, which already queues the send (#2378). |
 | 409 | `idempotency_conflict` (queued) | A queued send with this `logical_id` to this recipient is held, or was delivered, with different bytes. |
 | 409 | `send_in_flight` | An attempt for this queued `logical_id` and recipient is in flight. Retry after it ends; then read the receipt. |
 | 503 | `outbox_not_durable` | The queued send was written but the directory fsync failed: it is held and may still be sent, but may not survive a crash. Read its receipt or cancel it. |
@@ -2330,7 +2401,7 @@ Notable codes:
 | 400 | `logical_id_requires_durable_ack` | `logical_id` was sent with `require_durable_app_ack: false`. Only the durable path honours the id; drop one or the other. |
 | 403 | `recipient_pairing_denied` | The local ADR-0043 B/P gate denied the `(agent, machine)` pairing that the send resolved: a tombstone retired the binding (B), or a current placement record pins the agent to another machine (P). Nothing was sent. A retry fails the same way until the binding or placement changes. Rust callers get `DmError::RecipientPairingDenied { denial }`. Before this code, this denial answered 500 `envelope_construction` (gossip path) or 500 `publish_failed` (pinned path). A denial on the raw-QUIC path still answers `publish_failed`. |
 | 403 | `recipient_machine_revoked` | The machine the send resolved for the recipient is revoked (ADR 0110 §3, D70). That device is denied and nothing was sent; the recipient agent keeps its group seats until the agent itself is revoked. A retry fails the same way until the recipient announces from another machine. Rust callers get `DmError::RecipientMachineRevoked { machine }`. A revoked binding answers `recipient_pairing_denied`. |
-| 403 | `recipient_rejected` | The recipient's inbound trust policy rejected the DM. The JSON body includes an additive `reason` string from the recipient's `RejectedByPolicy` ACK: `queued_pending_approval` when the sender carries a verified owner certificate and the DM was held in the recipient's local requests queue (`dm_requests.db`) pending owner approval via `/direct/requests/:id/accept`; `reject_unverified_sender` when the sender is not trusted/same-owner/granted and has no verified owner certificate (or exceeded the 64 KiB request-queue payload cap); or the recipient's contact-policy denial string (`reject_blocked`, `reject_machine_mismatch`). The gate runs on the recipient, so a trust level that the sender sets in its own contacts does not change the result. For `reject_unverified_sender`, the recipient marks the sender `trusted` (`x0x trust set <sender> trusted`) or its owner issues the sender a `dm` share grant. A contact at `known`, the default of `x0x contacts add` and `x0x agent import`, is not enough. For `queued_pending_approval`, the recipient holds the message; a second send queues a second copy. |
+| 403 | `recipient_rejected` | The recipient's inbound trust policy rejected the DM. The JSON body includes an additive `reason` string from the recipient's `RejectedByPolicy` ACK and an optional `hint` string for the two DM-gate reasons (omitted for `reject_blocked`, `reject_machine_mismatch`, etc.): `queued_pending_approval` when the sender carries a verified owner certificate and the DM was held in the recipient's local requests queue (`dm_requests.db`) pending owner approval via `/direct/requests/:id/accept`; `reject_unverified_sender` when the sender is not trusted/same-owner/granted and has no verified owner certificate (or exceeded the 64 KiB request-queue payload cap); or the recipient's contact-policy denial string (`reject_blocked`, `reject_machine_mismatch`). The gate runs on the recipient, so a trust level that the sender sets in its own contacts does not change the result. For `reject_unverified_sender`, the message was **not** held: on the sender side, announce an owner certificate first (`x0x announce --include-user --consent`, which requires a user key and causes subsequent sends to queue for approval), or on the recipient side mark the sender `trusted` (`x0x trust set <sender> trusted`) or issue a `dm` share grant (`known`, the default of `x0x contacts add` and `x0x agent import`, is not enough). For `queued_pending_approval`, the recipient holds the message pending approval; do not resend (a second send queues a second copy). Known limitation: an outbox send (`deliver_until_ms`, or a `queue_on_ack_timeout_ms` send that enters the outbox) that receives `queued_pending_approval` records receipt `status: "failed"` / `error: "recipient_rejected"` even though the recipient holds the message (preserving `reason` on outbox receipts is planned for 0.66). |
 | 404 | `recipient_key_unavailable` | The recipient has published no KEM key, or is entirely unknown to this daemon — **no capability advert and no contact card at all**. A durable send to a stranger answers this, not the 409 below. |
 | 409 | `recipient_key_invalid` | Our view of the recipient's key material has not converged. Transient — retry. |
 | 409 | `recipient_ack_semantics_unavailable` | The send required ADR 0030 durable application-ACK semantics and the recipient advertises no current v2 capability. A peer you hold **any** contact card for lands here rather than on the 404 — including one whose advert has not converged yet, since that peer is known and may simply need upgrading. Returned after one forced targeted capability refresh, so it is fast and deterministic rather than a timeout. The caller retries, surfaces "peer needs upgrade", or resends with `require_durable_app_ack: false` — the daemon never downgrades silently. |
@@ -4675,7 +4746,16 @@ a typed `403`.
 ```
 
 - `grantee_user` or `grantee_agent` (64-hex): set exactly one, else `400`.
-- `agents` (required, non-empty): this owner's agents to share.
+- `agents` (optional when `all_own_agents: true`, otherwise required and
+  non-empty): this owner's agents to share. When combined with
+  `all_own_agents: true`, explicit owner-certified agents (such as local
+  harness `sub_agent_id`s) are unioned with the resolved own daemons.
+- `all_own_agents` (optional boolean, default `false`): automatically include
+  this daemon plus every non-revoked own daemon whose `AgentCertificate` is in
+  the local discovery cache (excluding `CertMode::Rider` entries; cross-owner
+  rider DMs travel through their host daemons). Note: `POST /grants` sets
+  `deny_unknown_fields`, so sending `all_own_agents` to an older daemon returns
+  `400` rather than being ignored.
 - `caps` (required, non-empty): any of `"dm"`, `"exec"`, `"group_invite"`,
   `"call"`, `{"connect":{"ports":[...]}}`,
   `{"data":{"group":"<stable group id>","store":"<name>","access":"ro"|"rw"}}`.
@@ -4711,6 +4791,22 @@ a typed `403`.
 
 An install with no owner identity (user key) answers `409`.
 
+The `POST /grants` response also includes:
+
+- `user_identity_consented`: boolean indicating whether this daemon currently
+  has `include_user_identity` consent enabled.
+- `warning` (present only when `grantee_user` is set and
+  `user_identity_consented` is `false`): reminds the caller to run
+  `x0x announce --include-user --consent` on each of their daemons so peer
+  daemons can verify their certificates.
+- `skipped_agents` (present when `all_own_agents: true`): list of
+  `{"agent_id": "<64-hex>", "reason": "..."}` entries for own roster/local
+  candidates excluded from `grant.agents` (e.g. `"certificate_not_in_cache"`,
+  `"rider_excluded"`, `"revoked"`, or `"local_agent_not_certified"`).
+- `released_count` (optional integer, omitted when `0`): number of queued DM
+  requests in `dm_requests.db` released and delivered for senders newly admitted
+  by an active `dm` grant covering this daemon (durable owner token only).
+
 Each `delivery` entry in the response reports `envelope`: `"v1"` or `"v2"`
 (which payload that recipient was sent, or queued with — a failed v2
 recipient is queued with its signed names, and every outbox retry resends
@@ -4734,10 +4830,23 @@ recipient's current advert lacks the bit, so the recipient must upgrade.
 body as a literal, `@path`, a bare path, or `-` for stdin, plus the optional
 `--no-names` flag.
 
+`x0x grant dm` is the one-step cross-owner DM grant command (grant DM access):
+
+1. Both owners share their 64-hex `user_id` (`x0x agent user-id`).
+2. Each owner runs `x0x announce --include-user --consent` on each of their
+   daemons (or passes `--announce` on `x0x grant dm` for the local daemon).
+3. Each owner runs `x0x grant dm --user <PEER_USER_ID>` (or `--agent <AGENT_ID>`
+   for a user-less peer), which sends `POST /grants` with
+   `"all_own_agents": true`, `"caps": ["dm"]`, and the 90-day default TTL
+   (`7776000` s, overridable via `--ttl-secs`). Pass repeatable
+   `--harness <LABEL>` to resolve local harness labels via `GET /owner/harnesses`
+   and include their `sub_agent_id`s in `agents` so the grantee's `@mentions`
+   can wake those harnesses.
+
 | Method | Endpoint | CLI | Purpose |
 |---|---|---|---|
 | GET | `/grants` | `x0x grant list` | List share grants this install's owner issued, with status |
-| POST | `/grants` | `x0x grant issue <GRANT_JSON>` | Sign a share grant with the owner key, store it, and deliver it by durable DM |
+| POST | `/grants` | `x0x grant issue <GRANT_JSON>` / `x0x grant dm --user <id>` | Sign a share grant with the owner key, store it, and deliver it by durable DM |
 | DELETE | `/grants/:id` | `x0x grant revoke <id>` | Revoke a share grant (owner key; revocation gossiped on `x0x.revocation.v3` and pushed directly to capable recipients) |
 | GET | `/grants/received` | `x0x grant received` | List share grants that name this install as grantee |
 | GET | `/grants/data/:agent/:group/:store` | `x0x grant data keys <agent> <group> <store>` | List the keys of a store on a granted agent, read through a received `ShareCap::Data` grant (#1094). `:group` is the stable group id and `:store` the store name, as in the grant. Returns `keys` (`key`, `content_type`, `size`, `updated_at`) and `truncated`. 403 when the granted agent holds no grant that covers the read; 503 when it does not hold the store open; 424 when the agent does not advertise `data_read_v1`; 504 when no reply comes within 15 s. Durable owner token |
@@ -4948,6 +5057,12 @@ Server → client (complete outbound frame set):
 {"type":"subscribed","topics":["topic-a","topic-b"]}
 {"type":"unsubscribed","topics":["topic-a"]}
 {"type":"mention","topic":"…","group_id":"…","msg_id":"…","author_agent_id":"hex64...","reason":"mention","mentions":["hex64..."],"timestamp":1788091402064}
+{"type":"system.health_verdict","data":{...}}
+{"type":"system.upgrade_state","data":{...}}
+{"type":"direct.request","data":{...}}
+{"type":"group.join_request","data":{...}}
+{"type":"resync","stream":"direct.request"}
+{"type":"resync","stream":"group.join_request"}
 {"type":"pong"}
 {"type":"error","message":"..."}
 ```
@@ -4959,6 +5074,9 @@ Server → client (complete outbound frame set):
 | `connected` | `session_id`, `agent_id` | Session registered (`/ws` and `/ws/direct`) |
 | `message` | `topic`, `payload` (base64), `origin?`, `transport_msg_id?` | Gossip arrives on a subscribed topic. Home/delegation group traffic arrives here as opaque base64 — decode `GroupPublicMessage` payloads yourself. `transport_msg_id` is the validated legacy v2 gossip `MessageHeader.msg_id` (64 lowercase hex) when x0x bound that id to this delivery. The key is absent when the metadata is absent. A key-cache v3 frame does not supply it: x0x cannot check that header, so a live frame between 0.47.x or 0.48.0 peers usually omits the key. It is not `HistoryRecord.msg_id` and not the ADR 0029 application `msg_id` |
 | `direct_message` | `sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?` | DM arrives (`/ws/direct` only; protocol frames omitted by default unless `?include_protocol=true`; `?backfill=N` requests best-effort history rows first) |
+| `direct.request` | `data` (`DmRequestSummary`) | Pending DM request stored in `dm_requests.db` (owner-only `/ws` and `/ws/direct`; `/ws/direct?backfill=N` also replays up to `N` pending requests before `live` and deduplicates live overlaps) |
+| `group.join_request` | `data` (`request_id`, `group_id`, `group_name`, `requester_agent_id`, `requester_user_id`, `requested_role`, `message`, `created_at`, `status`) | Pending join request for an administered group (`/ws` and `/ws/direct`; `subscribe` with `backfill` also replays pending join requests for that group's topic before `live`). Home and `OwnerCertified` group requests are visible only to the durable owner token |
+| `resync` | `stream` (`"direct.request"` \| `"group.join_request"`) | An upstream broadcast receiver lagged, or one or more `direct.request` / `group.join_request` frames were dropped from a full WS outbound queue (coalesced to one `resync` frame per stream once queue space exists). Reconcile via `GET /direct/requests`, `GET /groups/:id/requests`, or `?backfill=N` |
 | `live` | `topic` (`"direct"` on `/ws/direct?backfill=N`) | A requested best-effort backfill attempt has transitioned to live frames (ADR-0023); this does not confirm that history existed, its query succeeded, or every replay row reached the client |
 | `subscribed` / `unsubscribed` | `topics[]` | After the corresponding client command |
 | `mention` | `topic`, `group_id`, `msg_id`, `author_agent_id`, `reason` (`"mention"` \| `"delegation"`), `mentions[]` (omitted when empty), `timestamp` | An ingested, validated group message names the local agent (ADR-0040). **Emitted only on the group's shared topic channel — the session must be subscribed to the group's topic; an unsubscribed `/ws` session gets nothing (routing still happens daemon-side).** A delegation carrier directed at the local agent produces the same frame with `reason: "delegation"` — there is no separate `delegation` event type |
@@ -5035,9 +5153,8 @@ Each WebSocket session has one bounded outbound queue (1024 frames) between
 the daemon's feeders and the socket writer; it is the daemon's only memory
 bound against a local client that stops reading. When that queue is full:
 
-- **topic / control / error frames are dropped** (best-effort — topic data is
-  re-obtainable via gossip and history), counted in `ws_outbound_dropped`;
-- **direct-message and keepalive frames close the session** with close code
+- **topic / control / error / request / resync frames are dropped** (`direct.request`, `group.join_request`, `resync` — best-effort; topic data is re-obtainable via gossip and history, and pending requests are durable and re-obtainable via `GET /direct/requests`, `GET /groups/:id/requests`, or `?backfill=N`), counted in `ws_outbound_dropped`. Dropping a `direct.request` or `group.join_request` frame (or lagging its upstream broadcast receiver) latches a per-connection flag and emits one coalesced `{"type":"resync","stream":"direct.request"|"group.join_request"}` frame per stream as soon as queue space / write capacity exists; a stranger-induced request flood cannot trigger slow-consumer close;
+- **granted direct-message and keepalive frames close the session** with close code
   `1013` ("Try Again Later"), counted in `ws_slow_consumer_closes`. A 30 s
   keepalive pinger feeds this path unconditionally, so a stalled reader is
   detected within roughly one interval of saturation regardless of topic
@@ -5062,9 +5179,7 @@ and teardown — this is pinned end-to-end by the ignored integration tests
 
 #### Reconnect and replay
 
-SSE events carry no event IDs and the server does not
-consume `Last-Event-ID`; `/events` and `/peers/events` may drop lagged broadcast
-items without a replay cursor. A new `/presence/events` connection begins from
+SSE events on `/events`, `/direct/events`, `/presence/events`, and `/peers/events` carry no event IDs and do not consume `Last-Event-ID`; `/events` emits `event: resync` (`{"type":"resync","stream":"direct.request"}` or `"group.join_request"`) and `/direct/events` emits `event: resync` (`{"type":"resync","stream":"direct.request"}`) if an upstream receiver lags (use `?backfill=N`, `GET /direct/requests`, or `GET /groups/:id/requests` to reconcile). By contrast, `/rider/events` emits history-row `id:` fields and accepts `?after_id=`, though those `id:` values are not guaranteed monotonic when deferred `Unverified` rows verify late. A new `/presence/events` connection begins from
 an empty local comparison map, so currently discovered agents may be emitted as
 `online` state again. Treat presence events as state updates, not an exact
 transition log.

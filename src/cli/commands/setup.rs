@@ -19,7 +19,7 @@ use crate::cli::commands::harness::{self, HookTarget};
 use crate::cli::commands::{lifecycle, user_id};
 use crate::cli::{DaemonClient, OutputFormat};
 use crate::lifecycle::service as daemon;
-use x0x_api::harness::{harness_bin_name_matches, is_executable_file, ForeignWakeProfile};
+use x0x_api::harness::{harness_bin_name_matches, is_executable_file};
 use x0x_client::rider::{load_local_state, load_rider_token, resolve_data_dir, RiderClient};
 use x0x_identity::profile::OwnerProfile;
 
@@ -420,6 +420,7 @@ struct AgentReport {
     label: &'static str,
     tool: &'static str,
     cli: Option<String>,
+    workdir: String,
     enrolled: Enrolled,
     auto_wake: bool,
     hook: HookReport,
@@ -729,6 +730,7 @@ struct Plan {
     start_daemon: bool,
     restart_daemon: bool,
     enrol: Vec<&'static str>,
+    workdirs: Vec<(&'static str, PathBuf)>,
     wake_off: Vec<&'static str>,
     hooks: Vec<PathBuf>,
     test: Option<(&'static str, &'static str)>,
@@ -753,15 +755,26 @@ struct Looked {
     hooks: Vec<HookPlan>,
 }
 
-fn make_plan(looked: &Looked, selection: &Selection, options: &Options) -> Plan {
+fn make_plan(host: &Host, looked: &Looked, selection: &Selection, options: &Options) -> Plan {
     let daemon_owner = looked.daemon.as_ref().and_then(|d| d.owner.as_deref());
     let create_key = matches!(looked.key, OwnerKey::Missing) && daemon_owner.is_none();
     let restart_daemon = looked.daemon.is_some() && daemon_owner.is_none();
     let mut enrol = Vec::new();
+    let mut workdirs = Vec::new();
     let mut wake_off = Vec::new();
     for (agent, state) in selection.agents.iter().zip(&looked.enrolments) {
         match state {
-            Enrolment::None | Enrolment::Stale(_) => enrol.push(agent.label()),
+            Enrolment::None | Enrolment::Stale(_) => {
+                enrol.push(agent.label());
+                workdirs.push((
+                    agent.label(),
+                    x0x_api::harness_workdir::harness_workdir_path(
+                        &host.data_dir,
+                        agent.label(),
+                        &agent.bin,
+                    ),
+                ));
+            }
             Enrolment::Active {
                 auto_wake: true, ..
             } if options.no_auto_wake => wake_off.push(agent.label()),
@@ -785,6 +798,7 @@ fn make_plan(looked: &Looked, selection: &Selection, options: &Options) -> Plan 
         start_daemon: looked.daemon.is_none(),
         restart_daemon,
         enrol,
+        workdirs,
         wake_off,
         hooks,
         test,
@@ -933,6 +947,18 @@ fn print_looked(
     Ok(())
 }
 
+fn daemon_dm_block(x0x: &str, indent: &str) -> String {
+    format!(
+        "The daemon's own agent can already exchange DMs without an owner key or an agent CLI:\n\
+         {indent}{x0x} agent — show this daemon's agent id\n\
+         {indent}{x0x} agent card — make a card link to share\n\
+         {indent}x0x agent import <link> --trust known — import the card on the other machine\n\
+         {indent}x0x trust set <agent_id> trusted — allow DMs (Known alone does not allow DMs)\n\
+         {indent}{x0x} direct send <agent_id> \"hello\" — send a DM\n\
+         {indent}{x0x} direct events — watch incoming DMs (the payload field is base64)"
+    )
+}
+
 fn print_plan(
     out: &mut dyn Write,
     host: &Host,
@@ -962,7 +988,7 @@ fn print_plan(
              message. Pass --no-auto-wake to turn that off."
                 .to_string()
         };
-        steps.push(format!(
+        let mut step = format!(
             "Enrol {} as your {}.\n     {wake}",
             join_names(&plan.enrol),
             if plan.enrol.len() == 1 {
@@ -970,7 +996,14 @@ fn print_plan(
             } else {
                 "agents"
             }
-        ));
+        );
+        if !plan.workdirs.is_empty() {
+            step.push_str("\n     Locked-down working directories:");
+            for (label, path) in &plan.workdirs {
+                step.push_str(&format!("\n       {label}: {}", path.display()));
+            }
+        }
+        steps.push(step);
     }
     if !plan.wake_off.is_empty() {
         steps.push(format!(
@@ -1010,6 +1043,10 @@ fn print_plan(
                 path.display()
             )?;
         }
+    }
+    if looked.enrolments.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "{}", daemon_dm_block(&host.x0x_command(), "  "))?;
     }
     writeln!(out)?;
     Ok(())
@@ -1056,7 +1093,7 @@ pub(crate) async fn run_with<D: DaemonControl>(
     if let Some(reason) = blocker(&looked, host, daemon) {
         bail!("{reason}");
     }
-    let plan = make_plan(&looked, &selection, options);
+    let plan = make_plan(host, &looked, &selection, options);
     print_plan(out, host, &plan, &looked, options)?;
 
     let mut report = Report {
@@ -1065,7 +1102,11 @@ pub(crate) async fn run_with<D: DaemonControl>(
     };
     if options.dry_run {
         report.dry_run = true;
-        report.agents = planned_agents(&selection, &looked, options);
+        report.agents = planned_agents(host, &selection, &looked, options);
+        if selection.agents.is_empty() {
+            let x0x = host.x0x_command();
+            report.next_steps.push(daemon_dm_block(&x0x, "  "));
+        }
         writeln!(out, "Dry run: nothing was changed.")?;
         return Ok(report);
     }
@@ -1130,20 +1171,41 @@ pub(crate) async fn run_with<D: DaemonControl>(
     Ok(report)
 }
 
-fn planned_agents(selection: &Selection, looked: &Looked, options: &Options) -> Vec<AgentReport> {
+fn planned_agents(
+    host: &Host,
+    selection: &Selection,
+    looked: &Looked,
+    options: &Options,
+) -> Vec<AgentReport> {
     selection
         .agents
         .iter()
         .zip(&looked.enrolments)
         .zip(&looked.hooks)
         .map(|((agent, state), hook)| {
-            let (enrolled, auto_wake) = match state {
-                Enrolment::Active { auto_wake, .. } => {
-                    (Enrolled::Existing, *auto_wake && !options.no_auto_wake)
+            let (enrolled, auto_wake, existing_cwd) = match state {
+                Enrolment::Active { auto_wake, entry } => (
+                    Enrolled::Existing,
+                    *auto_wake && !options.no_auto_wake,
+                    entry["cwd"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                ),
+                Enrolment::Unchecked => (Enrolled::Existing, !options.no_auto_wake, None),
+                Enrolment::None | Enrolment::Stale(_) => {
+                    (Enrolled::Planned, !options.no_auto_wake, None)
                 }
-                Enrolment::Unchecked => (Enrolled::Existing, !options.no_auto_wake),
-                Enrolment::None | Enrolment::Stale(_) => (Enrolled::Planned, !options.no_auto_wake),
             };
+            let workdir = existing_cwd.unwrap_or_else(|| {
+                x0x_api::harness_workdir::harness_workdir_path(
+                    &host.data_dir,
+                    agent.label(),
+                    &agent.bin,
+                )
+                .display()
+                .to_string()
+            });
             let (path, state) = match hook {
                 HookPlan::Add(path) => (path, HookState::Planned),
                 HookPlan::Present(path) => (path, HookState::Present),
@@ -1154,6 +1216,7 @@ fn planned_agents(selection: &Selection, looked: &Looked, options: &Options) -> 
                 label: agent.label(),
                 tool: agent.target.tool,
                 cli: agent.cli.as_ref().map(|cli| cli.display().to_string()),
+                workdir,
                 enrolled,
                 auto_wake,
                 hook: HookReport {
@@ -1262,8 +1325,21 @@ async fn connect_agent(
     out: &mut dyn Write,
 ) -> Result<AgentReport> {
     let label = agent.label();
-    let (enrolled, auto_wake) = match enrolment(host, client, registry, label).await? {
+    let (enrolled, auto_wake, workdir) = match enrolment(host, client, registry, label).await? {
         Enrolment::Active { auto_wake, entry } => {
+            let workdir = entry["cwd"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    x0x_api::harness_workdir::harness_workdir_path(
+                        &host.data_dir,
+                        label,
+                        &agent.bin,
+                    )
+                    .display()
+                    .to_string()
+                });
             if auto_wake && options.no_auto_wake {
                 let mut entry = entry;
                 if let Some(fields) = entry.as_object_mut() {
@@ -1278,10 +1354,10 @@ async fn connect_agent(
                     out,
                     "{label} is already enrolled. The daemon no longer starts it in the background."
                 )?;
-                (Enrolled::Existing, false)
+                (Enrolled::Existing, false, workdir)
             } else {
                 writeln!(out, "{label} is already enrolled.")?;
-                (Enrolled::Existing, auto_wake)
+                (Enrolled::Existing, auto_wake, workdir)
             }
         }
         other => {
@@ -1290,7 +1366,9 @@ async fn connect_agent(
                 .as_deref()
                 .and_then(|cli| wake_path(cli, &agent.bin));
             let mut notes = Vec::new();
-            harness::enrol_rider(
+            let (allow_foreign_wake, foreign_wake_profile) =
+                x0x_api::harness::default_foreign_wake_for_bin(&agent.bin);
+            let state = harness::enrol_rider(
                 client,
                 &host.data_dir,
                 label,
@@ -1300,14 +1378,20 @@ async fn connect_agent(
                 None,
                 RIDER_TTL_DAYS,
                 !options.no_auto_wake,
-                false,
-                ForeignWakeProfile::Off,
+                allow_foreign_wake,
+                foreign_wake_profile,
                 &[],
+                &harness::EnrolWakeBudgets::default(),
                 true,
                 &mut |note| notes.push(note),
             )
             .await
             .with_context(|| format!("could not enrol {label}"))?;
+            let workdir = state.cwd.unwrap_or_else(|| {
+                x0x_api::harness_workdir::harness_workdir_path(&host.data_dir, label, &agent.bin)
+                    .display()
+                    .to_string()
+            });
             match other {
                 Enrolment::Stale(why) => writeln!(out, "{label} enrolled again: {why}.")?,
                 _ => writeln!(out, "{label} enrolled.")?,
@@ -1329,7 +1413,7 @@ async fn connect_agent(
             {
                 writeln!(out, "  {note}")?;
             }
-            (Enrolled::New, !options.no_auto_wake)
+            (Enrolled::New, !options.no_auto_wake, workdir)
         }
     };
 
@@ -1362,6 +1446,7 @@ async fn connect_agent(
         label,
         tool: agent.target.tool,
         cli: agent.cli.as_ref().map(|cli| cli.display().to_string()),
+        workdir,
         enrolled,
         auto_wake,
         hook,
@@ -1569,19 +1654,22 @@ fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Repo
         ));
     }
     match labels.as_slice() {
-        [] => steps.push(format!(
-            "Install an agent CLI, then run `{x0x} setup` again. Setup looks on your PATH \
-             for: {}. If one is installed elsewhere, name it: `{x0x} setup --agent claude`.",
-            harness::HOOK_TARGETS
-                .iter()
-                .map(|target| format!(
-                    "{} ({})",
-                    harness::default_bin_for_label(target.label),
-                    target.tool
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
+        [] => {
+            steps.push(format!(
+                "Install an agent CLI, then run `{x0x} setup` again. Setup looks on your PATH \
+                 for: {}. If one is installed elsewhere, name it: `{x0x} setup --agent claude`.",
+                harness::HOOK_TARGETS
+                    .iter()
+                    .map(|target| format!(
+                        "{} ({})",
+                        harness::default_bin_for_label(target.label),
+                        target.tool
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            steps.push(daemon_dm_block(&x0x, "       "));
+        }
         [only] => steps.push(format!(
             "Connect a second agent, because {only} has nobody to message yet. Install \
              another agent CLI and run `{x0x} setup` again. If one is installed but is not \
@@ -1599,7 +1687,7 @@ fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Repo
                  prompt.{}",
                 if wakes {
                     format!(
-                        " If no session of {to} reads it within about 30 seconds, the \
+                        " If no session of {to} reads it within about 5 seconds, the \
                          daemon starts {to} in the background to answer."
                     )
                 } else {
@@ -1725,6 +1813,9 @@ mod tests {
                 }
                 ("GET", "/groups") => ok(serde_json::json!({
                     "ok": true, "groups": [{ "name": "harnesses", "group_id": "g1" }],
+                })),
+                ("GET", "/groups/g1/members") => ok(serde_json::json!({
+                    "ok": true, "members": [],
                 })),
                 ("POST", "/owner/agents/issue") | ("POST", "/groups/g1/members") => {
                     ok(serde_json::json!({ "ok": true }))
@@ -2061,6 +2152,7 @@ mod tests {
             "Done. claude and gemini can message each other.",
             "Restart Claude Code and Gemini CLI. They load the hook at start.",
             "x0x harness send --as claude gemini",
+            "If no session of gemini reads it within about 5 seconds,",
             "the daemon starts gemini in the background to answer.",
         ] {
             assert!(out.contains(line), "missing {line:?} in:\n{out}");
@@ -2189,12 +2281,94 @@ mod tests {
         assert!(report.dry_run && !report.ready);
         assert!(script.asked.is_empty());
         assert!(out.contains("Setup will:"));
+        assert!(out.contains("Locked-down working directories:"));
+        let expected_claude =
+            x0x_api::harness_workdir::harness_workdir_path(&rig.host.data_dir, "claude", "claude")
+                .display()
+                .to_string();
+        let expected_gemini =
+            x0x_api::harness_workdir::harness_workdir_path(&rig.host.data_dir, "gemini", "gemini")
+                .display()
+                .to_string();
+        assert!(out.contains(&expected_claude), "{out}");
+        assert!(out.contains(&expected_gemini), "{out}");
+        assert_eq!(report.agents[0].workdir, expected_claude);
+        assert_eq!(report.agents[1].workdir, expected_gemini);
+        assert!(!rig
+            .host
+            .data_dir
+            .join(x0x_api::harness_workdir::HARNESS_WORKDIRS_DIR)
+            .exists());
         assert!(out.contains("Dry run: nothing was changed."));
         assert_eq!(report.agents[0].enrolled, Enrolled::Planned);
         assert_eq!(report.agents[0].hook.state, HookState::Planned);
         assert!(!rig.host.user_key.exists());
         assert!(!rig.hook_file("claude").exists());
         assert!(rig.world.lock().unwrap().writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn setup_registers_locked_workdirs_for_all_agents_and_preserves_existing_cwd() {
+        let mut rig = rig(&["claude", "agy", "gemini", "grok", "x0x"]).await;
+        let (report, _) = rig.run_yes().await;
+        assert_eq!(report.agents.len(), 4);
+
+        let harnesses = {
+            let world = rig.world.lock().unwrap();
+            world.harnesses.clone()
+        };
+        assert_eq!(harnesses.len(), 4);
+        for (agent_report, entry) in report.agents.iter().zip(harnesses.iter()) {
+            let expected = x0x_api::harness_workdir::harness_workdir_path(
+                &rig.host.data_dir,
+                agent_report.label,
+                agent_report.label,
+            );
+            let expected_str = expected.display().to_string();
+            assert_eq!(agent_report.workdir, expected_str);
+            assert_eq!(entry["cwd"].as_str(), Some(expected_str.as_str()));
+            assert!(expected.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&expected).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700);
+            }
+            match agent_report.label {
+                "grok" => assert!(expected.join(".grok/config.toml").is_file()),
+                "claude" => assert!(expected.join(".claude/settings.json").is_file()),
+                "gemini" | "antigravity" => {
+                    assert_eq!(std::fs::read_dir(&expected).unwrap().count(), 0)
+                }
+                other => panic!("unexpected agent {other}"),
+            }
+        }
+
+        let custom_cwd = rig.dir.path().join("custom-claude-cwd");
+        std::fs::create_dir_all(&custom_cwd).unwrap();
+        let custom_cwd_str = custom_cwd.display().to_string();
+        {
+            let mut world = rig.world.lock().unwrap();
+            let claude_entry = world
+                .harnesses
+                .iter_mut()
+                .find(|e| e["label"] == "claude")
+                .unwrap();
+            claude_entry["cwd"] = serde_json::Value::String(custom_cwd_str.clone());
+        }
+
+        let options = Options {
+            dry_run: true,
+            ..Options::default()
+        };
+        let (dry_report, _) = rig.run(&options, &mut Script::default()).await;
+        let dry_report = dry_report.unwrap();
+        let claude_dry = dry_report
+            .agents
+            .iter()
+            .find(|a| a.label == "claude")
+            .unwrap();
+        assert_eq!(claude_dry.workdir, custom_cwd_str);
     }
 
     #[tokio::test]
@@ -2326,6 +2500,93 @@ mod tests {
             "gemini (Gemini CLI)",
         ] {
             assert!(steps.contains(name), "{steps}");
+        }
+    }
+
+    fn assert_daemon_dm_block(text: &str) {
+        let mut cursor = 0;
+        for needle in [
+            "without an owner key or an agent CLI",
+            "x0x agent —",
+            "x0x agent card",
+            "x0x agent import <link> --trust known",
+            "x0x trust set <agent_id> trusted",
+            "Known alone does not allow DMs",
+            "x0x direct send <agent_id> \"hello\"",
+            "x0x direct events",
+            "base64",
+        ] {
+            let Some(offset) = text[cursor..].find(needle) else {
+                panic!("missing {needle:?} after byte {cursor} in:\n{text}");
+            };
+            cursor += offset + needle.len();
+        }
+    }
+
+    #[tokio::test]
+    async fn no_agent_prints_daemon_dm_commands_in_order() {
+        let mut rig = rig(&["x0x"]).await;
+
+        let (result, out) = rig.run(&Options::default(), &mut Script::default()).await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("--yes"), "{error}");
+        assert_daemon_dm_block(&out);
+        assert!(!rig.host.user_key.exists());
+        assert!(rig.world.lock().unwrap().writes().is_empty());
+
+        let dry_run = Options {
+            dry_run: true,
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&dry_run, &mut Script::default()).await;
+        let report = result.unwrap();
+        assert!(report.dry_run && !report.ready);
+        assert!(out.contains("Dry run: nothing was changed."));
+        assert_daemon_dm_block(&out);
+        assert_daemon_dm_block(&report.next_steps.join("\n"));
+        assert!(!rig.host.user_key.exists());
+
+        let (report, out) = rig.run_yes().await;
+        assert_daemon_dm_block(&out);
+        let next_steps_at = out.find("Next steps:").unwrap();
+        assert_daemon_dm_block(&out[next_steps_at..]);
+        assert_daemon_dm_block(&report.next_steps.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn found_agent_omits_daemon_dm_commands() {
+        let mut rig = rig(&["claude", "x0x"]).await;
+        let forbidden = [
+            "without an owner key or an agent CLI",
+            "x0x direct send",
+            "x0x direct events",
+        ];
+
+        let (result, out) = rig.run(&Options::default(), &mut Script::default()).await;
+        assert!(result.is_err());
+        for needle in forbidden {
+            assert!(!out.contains(needle), "unexpected {needle:?} in:\n{out}");
+        }
+
+        let dry_run = Options {
+            dry_run: true,
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&dry_run, &mut Script::default()).await;
+        let report = result.unwrap();
+        assert!(report.next_steps.is_empty());
+        for needle in forbidden {
+            assert!(!out.contains(needle), "unexpected {needle:?} in:\n{out}");
+        }
+
+        let (report, out) = rig.run_yes().await;
+        let steps = report.next_steps.join("\n");
+        for needle in forbidden {
+            assert!(!out.contains(needle), "unexpected {needle:?} in:\n{out}");
+            assert!(
+                !steps.contains(needle),
+                "unexpected {needle:?} in:\n{steps}"
+            );
         }
     }
 

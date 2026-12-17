@@ -243,7 +243,7 @@ fi
 R=$(Ap /agents/connect "{\"agent_id\":\"$BID\"}"); check_not_error "connect to bob" "$R"
 sleep 2
 DM_B64=$(b64 "direct hello from alice to bob")
-R=$(Ap /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM_B64\"}"); check_ok "send direct (base64)" "$R"
+R=$(Ap /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM_B64\",\"queue_on_ack_timeout_ms\":0}"); check_ok "send direct (base64)" "$R"
 R=$(A /direct/connections); check_not_error "direct connections" "$R"
 
 # ═══════════════════════════════════════════════════════════════════════════

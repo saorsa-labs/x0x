@@ -90,10 +90,13 @@ def main():
 
         # sanity: base DM anchor->member
         try:
-            st, _ = http("POST", PORTS["alice"], "/direct/send", tok["alice"],
-                         {"agent_id": aid["bob"],
-                          "payload": base64.b64encode(b"ping").decode()})
-            print(f"base DM alice->bob: {st}", flush=True)
+            st, body = http("POST", PORTS["alice"], "/direct/send", tok["alice"],
+                            {"agent_id": aid["bob"],
+                             "payload": base64.b64encode(b"ping").decode(),
+                             "queue_on_ack_timeout_ms": 0})
+            print(f"base DM alice->bob: {st} {body}", flush=True)
+            if st != 200:
+                raise RuntimeError(f"base DM returned HTTP {st} (expected 200): {body}")
         except Exception as e:
             print(f"base DM alice->bob FAILED: {e}", flush=True)
 

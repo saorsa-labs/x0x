@@ -157,12 +157,18 @@ impl Local {
     /// certificate from `cert_owner`, when it announces one.
     async fn announce(&self, remote: &Remote, cert_owner: Option<&UserKeypair>) {
         let cert = cert_owner.map(|user| AgentCertificate::issue(user, &remote.daemon).unwrap());
-        let mut seen = crate::discovered_agent_fixture(
-            0,
-            unix_now_secs(),
-            &[],
-            cert_owner.map(UserKeypair::user_id),
-        );
+        let owner_id = cert_owner.map(UserKeypair::user_id);
+        self.announce_cert(remote, owner_id, cert).await;
+    }
+
+    async fn announce_cert(
+        &self,
+        remote: &Remote,
+        user_id: Option<x0x::identity::UserId>,
+        cert: Option<AgentCertificate>,
+    ) {
+        let now = unix_now_secs();
+        let mut seen = crate::discovered_agent_fixture(0, now, &[], user_id);
         seen.agent_id = remote.id();
         seen.machine_id = remote.machine;
         seen.agent_public_key = remote.daemon.public_key().as_bytes().to_vec();
@@ -863,8 +869,101 @@ async fn owner_allow_policy_admits_trusted_same_owner_and_dm_grant_targets() {
     local.bind(&same_owner_cert_unenrolled).await;
     assert_eq!(
         local.refusal(&same_owner_cert_unenrolled).await,
+        None,
+        "a valid same-owner certificate with an authenticated binding admits DMs without enrolment"
+    );
+    let unenrolled_owner_trusted = local
+        .state
+        .agent
+        .is_owner_trusted_pair(
+            &same_owner_cert_unenrolled.id(),
+            &same_owner_cert_unenrolled.machine,
+        )
+        .await;
+    assert!(
+        !unenrolled_owner_trusted,
+        "rule 5 owner trust still requires machine enrolment for exec, connect, sync and wake"
+    );
+
+    let owner_id = Some(local.owner.user_id());
+
+    let foreign = Remote::new();
+    local.announce(&foreign, Some(&other_user)).await;
+    local.bind(&foreign).await;
+    assert_eq!(
+        local.refusal(&foreign).await,
         not_allowed,
-        "an owner certificate on a machine that is not enrolled is not owner trust"
+        "a certificate signed by another owner is refused even with a binding"
+    );
+
+    let exp = Remote::new();
+    let expired = AgentCertificate::issue_with_expiry(&local.owner, &exp.daemon, Some(1));
+    let expired = expired.unwrap();
+    local.announce_cert(&exp, owner_id, Some(expired)).await;
+    local.bind(&exp).await;
+    assert_eq!(
+        local.refusal(&exp).await,
+        not_allowed,
+        "an expired same-owner certificate is refused even with a binding"
+    );
+
+    let forged = Remote::new();
+    let good = AgentCertificate::issue(&local.owner, &forged.daemon);
+    let mut cert_json = serde_json::to_value(good.unwrap()).unwrap();
+    let first_byte = cert_json["signature"][0].as_u64().unwrap();
+    cert_json["signature"][0] = serde_json::Value::from(first_byte ^ 0xff);
+    let bad: AgentCertificate = serde_json::from_value(cert_json).unwrap();
+    assert!(bad.verify().is_err());
+    local.announce_cert(&forged, owner_id, Some(bad)).await;
+    local.bind(&forged).await;
+    assert_eq!(
+        local.refusal(&forged).await,
+        not_allowed,
+        "an unverified same-owner certificate is refused even with a binding"
+    );
+
+    let revoked = Remote::new();
+    local.announce(&revoked, Some(&local.owner)).await;
+    local.bind(&revoked).await;
+    let rev = x0x::revocation::RevocationRecord::sign(
+        x0x::revocation::RevokedSubject::Agent(revoked.id()),
+        revoked.daemon.public_key(),
+        revoked.daemon.secret_key(),
+        unix_now_secs(),
+        Some("test".to_string()),
+    )
+    .unwrap();
+    assert!(local
+        .state
+        .agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(rev, None)
+        .unwrap());
+    let blocked = Some((StatusCode::FORBIDDEN, "target_blocked".to_string()));
+    assert_eq!(
+        local.refusal(&revoked).await,
+        blocked,
+        "a revoked same-owner agent is refused even with a valid certificate"
+    );
+
+    let tomb = Remote::new();
+    local.announce(&tomb, Some(&local.owner)).await;
+    local.bind(&tomb).await;
+    local.devices.unenroll(&tomb.machine).await.unwrap();
+    assert_eq!(
+        local.refusal(&tomb).await,
+        not_allowed,
+        "an explicitly unenrolled machine is refused even with a valid certificate"
+    );
+
+    let unbound = Remote::new();
+    local.announce(&unbound, Some(&local.owner)).await;
+    assert_eq!(
+        local.refusal(&unbound).await,
+        not_allowed,
+        "a same-owner certificate without an authenticated binding is refused"
     );
 
     let now = unix_now_secs();

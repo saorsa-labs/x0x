@@ -7,9 +7,9 @@
 //! enough (<8 KB) to paste into another agent's context, unlike the
 //! ~80 KB SKILL.md.
 
-/// Installer published on `main` (also served at <https://x0x.md>).
+/// Release-pinned shell installer published on GitHub Releases.
 pub const INSTALL_SH_URL: &str =
-    "https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.sh";
+    "https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh";
 /// Non-interactive Windows installer (binaries, checksum + signed-manifest
 /// verification, user PATH; never needs admin).
 pub const INSTALL_PS1_URL: &str =
