@@ -2227,6 +2227,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn daemon_client_harnesses_contract_and_network_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = sock.read(&mut tmp).await.expect("read");
+                    assert!(n > 0, "unexpected EOF before headers");
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = sock.read(&mut tmp).await.expect("read body");
+                    assert!(n > 0, "unexpected EOF in body");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let req_line = head.lines().next().unwrap_or("").to_string();
+                let auth_ok = head
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer owner-secret-tok"));
+                assert!(auth_ok, "missing owner bearer auth in:\n{head}");
+                let body =
+                    String::from_utf8_lossy(&buf[header_end..header_end + content_len]).to_string();
+                captured.push((req_line.clone(), body));
+
+                let resp_json = if req_line.starts_with("POST /owner/harnesses ") {
+                    r#"{"ok":true,"harness":{"label":"claude","wake_delay_secs":5,"max_wakes_per_hour":6,"max_wakes_per_day":40}}"#
+                } else if req_line.starts_with("GET /owner/harnesses ") {
+                    r#"{"ok":true,"harnesses":[{"label":"claude","wake_delay_secs":5,"max_wakes_per_hour":6,"max_wakes_per_day":40}]}"#
+                } else {
+                    panic!("unexpected request line: {req_line}");
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+            captured
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_url = format!("http://{addr}");
+        let client = DaemonClient::new_in(
+            None,
+            Some(&base_url),
+            Some("owner-secret-tok"),
+            dir.path(),
+            OutputFormat::Json,
+        )
+        .expect("client");
+
+        let post_resp = client
+            .post(
+                "/owner/harnesses",
+                &serde_json::json!({
+                    "label": "claude",
+                    "sub_agent_id": "aa".repeat(32),
+                    "group_id": "g1",
+                    "bin": "claude",
+                    "auto_wake": true
+                }),
+            )
+            .await
+            .expect("POST /owner/harnesses");
+        assert_eq!(post_resp["harness"]["wake_delay_secs"], 5);
+
+        let list_resp = client
+            .get("/owner/harnesses")
+            .await
+            .expect("GET /owner/harnesses");
+        assert_eq!(list_resp["harnesses"][0]["wake_delay_secs"], 5);
+        assert_eq!(list_resp["harnesses"][0]["max_wakes_per_hour"], 6);
+        assert_eq!(list_resp["harnesses"][0]["max_wakes_per_day"], 40);
+
+        let captured = server.await.expect("server join");
+        assert!(captured[0].0.starts_with("POST /owner/harnesses "));
+        let posted: serde_json::Value = serde_json::from_str(&captured[0].1).expect("json body");
+        assert_eq!(posted["label"], "claude");
+        assert!(captured[1].0.starts_with("GET /owner/harnesses "));
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let dead_addr = dead_listener.local_addr().expect("addr");
+        drop(dead_listener);
+        let dead_url = format!("http://{dead_addr}");
+        let dead_client = DaemonClient::new_in(
+            None,
+            Some(&dead_url),
+            Some("owner-secret-tok"),
+            dir.path(),
+            OutputFormat::Json,
+        )
+        .expect("dead client");
+        let err = dead_client
+            .post(
+                "/owner/harnesses",
+                &serde_json::json!({ "label": "claude" }),
+            )
+            .await
+            .expect_err("closed port must return error");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("request failed")
+                || msg.contains("Connection refused")
+                || msg.contains("connect"),
+            "unexpected network failure error: {msg}"
+        );
+    }
+
+    #[tokio::test]
     async fn owner_harnesses_sdk_contract_and_network_failures() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
