@@ -181,9 +181,7 @@ pub(super) async fn write(
     file.sync_all().await?;
     drop(file);
     tokio::fs::rename(&temp, &path).await?;
-    if let Ok(dir) = tokio::fs::File::open(data_dir).await {
-        let _ = dir.sync_all().await;
-    }
+    let _ = crate::durable_fs::sync_parent_dir_async(&path).await;
     Ok(())
 }
 
