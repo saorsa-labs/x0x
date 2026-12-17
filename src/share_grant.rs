@@ -1079,6 +1079,49 @@ impl ShareGrantStore {
         Ok(candidates)
     }
 
+    /// Bounded nonblocking snapshot of active received `ShareCap::Dm` grants
+    /// naming this install's agent or owner as grantee and covering `target`
+    /// (#1239 pattern).
+    pub(crate) async fn received_dm_candidates_before(
+        &self,
+        target: AgentId,
+        now_unix: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<ShareGrant>, ()> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(());
+        }
+        let permit = tokio::time::timeout_at(deadline, Arc::clone(&self.reads).acquire_owned())
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(());
+        }
+        let state = Arc::clone(&self.state);
+        let owner = self.local_owner;
+        let agent = self.local_agent;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            let _ = send.send(received_dm_candidates_in(
+                &state, owner, agent, target, now_unix,
+            ));
+        });
+        let read = tokio::time::timeout_at(deadline, receive).await;
+        if read.is_err() {
+            worker.abort();
+        }
+        let candidates = read.map_err(|_| ())?.map_err(|_| ())?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(());
+        }
+        Ok(candidates)
+    }
+
     /// Test seam (#1239): whether every bounded reader permit is free — no
     /// candidate read queued or running. Test builds only.
     #[cfg(test)]
@@ -1359,6 +1402,35 @@ fn candidates_in(
         .issued
         .values()
         .filter(|g| g.owner == owner && g.agents.contains(&local_agent) && g.is_active_at(now_unix))
+        .cloned()
+        .collect()
+}
+
+/// [`ShareGrantStore::received_dm_candidates_before`]'s filter over
+/// `state.received` for grants covering `target`.
+fn received_dm_candidates_in(
+    state: &std::sync::RwLock<StoreState>,
+    local_owner: Option<UserId>,
+    local_agent: AgentId,
+    target: AgentId,
+    now_unix: u64,
+) -> Vec<ShareGrant> {
+    let state = state
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state
+        .received
+        .values()
+        .filter(|g| {
+            let grantee_is_us = match g.grantee {
+                Grantee::Agent(agent) => agent == local_agent,
+                Grantee::User(user) => local_owner == Some(user),
+            };
+            grantee_is_us
+                && g.is_active_at(now_unix)
+                && g.caps.contains(&ShareCap::Dm)
+                && g.agents.contains(&target)
+        })
         .cloned()
         .collect()
 }
