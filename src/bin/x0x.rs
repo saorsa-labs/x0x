@@ -6011,6 +6011,17 @@ mod tests {
 
     #[test]
     fn harness_dm_auto_flag_parses() -> anyhow::Result<()> {
+        // clap's derived parser for the full Cli needs more than the default
+        // 2 MiB test-thread stack in debug builds; CI sets RUST_MIN_STACK, local
+        // runs may not.
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(harness_dm_auto_flag_parses_body)?
+            .join()
+            .map_err(|_| anyhow::anyhow!("harness_dm_auto_flag_parses thread panicked"))?
+    }
+
+    fn harness_dm_auto_flag_parses_body() -> anyhow::Result<()> {
         let daemon = "11".repeat(32);
         let sub = "22".repeat(32);
         let cli = Cli::try_parse_from([
