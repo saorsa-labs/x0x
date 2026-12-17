@@ -3,6 +3,12 @@
 use crate::cli::{encode_segment, print_value, DaemonClient};
 use anyhow::Result;
 
+/// Default DM grant lifetime (90 days, matching the protocol maximum).
+pub const DEFAULT_DM_GRANT_TTL_SECS: u64 = x0x_client::MAX_SHARE_GRANT_LIFETIME_SECS;
+
+/// Exact CLI command for opting a daemon into announcing its user identity.
+pub const ANNOUNCE_CONSENT_HINT_CMD: &str = "x0x announce --include-user --consent";
+
 /// `x0x grant issue GRANT_JSON` — GRANT_JSON is the `POST /grants` body
 /// (literal, `@path` or a bare path, or `-` for stdin), e.g.
 /// `{"grantee_user":"<hex>","agents":["<hex>"],"caps":["dm",{"connect":{"ports":[22]}}],"ttl_secs":86400}`.
@@ -11,6 +17,99 @@ pub async fn issue(client: &DaemonClient, grant_json: &str, no_names: bool) -> R
     let resp = client.post("/grants", &body).await?;
     print_value(client.format(), &resp);
     Ok(())
+}
+
+/// `x0x grant dm (--user USER_ID | --agent AGENT_ID) [--ttl-secs N] [--deliver-to AGENT]... [--announce] [--no-names]`
+/// — issue a `dm` ShareGrant covering all of this owner's certified daemons.
+pub async fn dm(
+    client: &DaemonClient,
+    user: Option<&str>,
+    agent: Option<&str>,
+    ttl_secs: Option<u64>,
+    deliver_to: &[String],
+    announce: bool,
+    no_names: bool,
+) -> Result<()> {
+    let body = dm_body(user, agent, ttl_secs, deliver_to, no_names)?;
+    if announce {
+        let announce_body = serde_json::json!({
+            "include_user_identity": true,
+            "human_consent": true,
+        });
+        client.post("/announce", &announce_body).await?;
+    }
+    let resp = client.post("/grants", &body).await?;
+    print_value(client.format(), &resp);
+    for hint in format_dm_grant_stderr_hints(&resp, user.is_some()) {
+        eprintln!("{hint}");
+    }
+    Ok(())
+}
+
+/// Build the `POST /grants` body for `x0x grant dm`.
+pub fn dm_body(
+    user: Option<&str>,
+    agent: Option<&str>,
+    ttl_secs: Option<u64>,
+    deliver_to: &[String],
+    no_names: bool,
+) -> Result<serde_json::Value> {
+    let mut body = serde_json::Map::new();
+    match (user, agent) {
+        (Some(u), None) => {
+            body.insert("grantee_user".to_string(), serde_json::json!(u));
+        }
+        (None, Some(a)) => {
+            body.insert("grantee_agent".to_string(), serde_json::json!(a));
+        }
+        _ => anyhow::bail!("set exactly one of --user or --agent"),
+    }
+    body.insert("all_own_agents".to_string(), serde_json::json!(true));
+    body.insert("caps".to_string(), serde_json::json!(["dm"]));
+    body.insert(
+        "ttl_secs".to_string(),
+        serde_json::json!(ttl_secs.unwrap_or(DEFAULT_DM_GRANT_TTL_SECS)),
+    );
+    if !deliver_to.is_empty() {
+        body.insert("deliver_to".to_string(), serde_json::json!(deliver_to));
+    }
+    if no_names {
+        body.insert("include_names".to_string(), serde_json::json!(false));
+    }
+    Ok(serde_json::Value::Object(body))
+}
+
+/// Actionable stderr hints for `x0x grant dm` when the local daemon or any
+/// skipped own daemon has not yet announced its user identity. Empty
+/// `delivery` is never reported as an error because `User` grant
+/// enforcement happens on the issuer's side.
+pub fn format_dm_grant_stderr_hints(
+    resp: &serde_json::Value,
+    is_user_grantee: bool,
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    if is_user_grantee && resp.get("user_identity_consented") == Some(&serde_json::json!(false)) {
+        hints.push(format!(
+            "hint: this daemon has not consented to announce its user identity; run `{ANNOUNCE_CONSENT_HINT_CMD}` on each of your daemons so peers can verify your certificate"
+        ));
+    }
+    let uncached_own: Vec<&str> = resp
+        .get("skipped_agents")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry.get("reason").and_then(|r| r.as_str()) == Some("certificate_not_in_cache")
+        })
+        .filter_map(|entry| entry.get("agent_id").and_then(|id| id.as_str()))
+        .collect();
+    if !uncached_own.is_empty() {
+        hints.push(format!(
+            "hint: skipped own daemon(s) missing cached certificates ({}); run `{ANNOUNCE_CONSENT_HINT_CMD}` on each of them and re-run `x0x grant dm`",
+            uncached_own.join(", ")
+        ));
+    }
+    hints
 }
 
 /// `x0x grant list` — grants this install's owner issued, with status.
@@ -369,5 +468,196 @@ mod tests {
             let ep = x0x_api::api::find_by_cli_name(cli).expect("registered");
             assert_eq!(ep.path, path, "{cli}");
         }
+    }
+
+    #[test]
+    fn grant_dm_posts_all_own_agents_dm_cap_and_90d_ttl() {
+        let user_id = "aa".repeat(32);
+        let body = dm_body(Some(&user_id), None, None, &[], false).expect("dm body");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "grantee_user": user_id,
+                "all_own_agents": true,
+                "caps": ["dm"],
+                "ttl_secs": DEFAULT_DM_GRANT_TTL_SECS,
+            })
+        );
+        assert_eq!(DEFAULT_DM_GRANT_TTL_SECS, 7_776_000);
+
+        let agent_id = "bb".repeat(32);
+        let extra = "cc".repeat(32);
+        let custom = dm_body(
+            None,
+            Some(&agent_id),
+            Some(1200),
+            std::slice::from_ref(&extra),
+            true,
+        )
+        .expect("custom dm body");
+        assert_eq!(
+            custom,
+            serde_json::json!({
+                "grantee_agent": agent_id,
+                "all_own_agents": true,
+                "caps": ["dm"],
+                "ttl_secs": 1200,
+                "deliver_to": [extra],
+                "include_names": false,
+            })
+        );
+        assert!(dm_body(None, None, None, &[], false).is_err());
+        assert!(dm_body(Some("aa"), Some("bb"), None, &[], false).is_err());
+    }
+
+    #[tokio::test]
+    async fn grant_dm_announce_flag_calls_announce_before_grant() {
+        use axum::extract::State;
+        use std::sync::{Arc, Mutex};
+
+        type Log = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+
+        let app =
+            axum::Router::new()
+                .route(
+                    "/announce",
+                    axum::routing::post(
+                        |State(log): State<Log>,
+                         axum::Json(body): axum::Json<serde_json::Value>| async move {
+                            log.lock()
+                                .expect("lock")
+                                .push(("/announce".to_string(), body));
+                            axum::Json(
+                                serde_json::json!({"ok": true, "include_user_identity": true}),
+                            )
+                        },
+                    ),
+                )
+                .route(
+                    "/grants",
+                    axum::routing::post(
+                        |State(log): State<Log>,
+                         axum::Json(body): axum::Json<serde_json::Value>| async move {
+                            log.lock()
+                                .expect("lock")
+                                .push(("/grants".to_string(), body));
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "user_identity_consented": true,
+                                "delivery": [],
+                            }))
+                        },
+                    ),
+                )
+                .with_state(Arc::clone(&log));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client =
+            DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).expect("client");
+
+        let user_id = "aa".repeat(32);
+        dm(&client, Some(&user_id), None, None, &[], true, false)
+            .await
+            .expect("dm with announce");
+        server.abort();
+
+        let entries = log.lock().expect("lock").clone();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].0, "/announce");
+        assert_eq!(
+            entries[0].1,
+            serde_json::json!({"include_user_identity": true, "human_consent": true})
+        );
+        assert_eq!(entries[1].0, "/grants");
+        assert_eq!(entries[1].1["grantee_user"], user_id);
+        assert_eq!(entries[1].1["all_own_agents"], true);
+        assert_eq!(entries[1].1["caps"], serde_json::json!(["dm"]));
+    }
+
+    #[tokio::test]
+    async fn grant_dm_announce_failure_aborts_before_posting_grant() {
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use std::sync::{Arc, Mutex};
+
+        type Log = Arc<Mutex<Vec<String>>>;
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+
+        let app = axum::Router::new()
+            .route(
+                "/announce",
+                axum::routing::post(|State(log): State<Log>| async move {
+                    log.lock().expect("lock").push("/announce".to_string());
+                    (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(
+                            serde_json::json!({"ok": false, "error": "durable token required"}),
+                        ),
+                    )
+                }),
+            )
+            .route(
+                "/grants",
+                axum::routing::post(|State(log): State<Log>| async move {
+                    log.lock().expect("lock").push("/grants".to_string());
+                    axum::Json(serde_json::json!({"ok": true}))
+                }),
+            )
+            .with_state(Arc::clone(&log));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client =
+            DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).expect("client");
+
+        let user_id = "aa".repeat(32);
+        let err = dm(&client, Some(&user_id), None, None, &[], true, false)
+            .await
+            .expect_err("announce failure must abort before POST /grants");
+        server.abort();
+
+        assert!(err.to_string().contains("durable token required"), "{err}");
+        let entries = log.lock().expect("lock").clone();
+        assert_eq!(entries, vec!["/announce".to_string()]);
+    }
+
+    #[test]
+    fn grant_dm_stderr_hints_cover_unannounced_local_and_skipped_own_daemons() {
+        let skipped_id = "dd".repeat(32);
+        let resp = serde_json::json!({
+            "ok": true,
+            "delivery": [],
+            "user_identity_consented": false,
+            "skipped_agents": [
+                {"agent_id": skipped_id, "reason": "certificate_not_in_cache"},
+                {"agent_id": "ee".repeat(32), "reason": "rider_excluded"},
+            ],
+        });
+
+        let hints = format_dm_grant_stderr_hints(&resp, true);
+        assert_eq!(hints.len(), 2, "{hints:?}");
+        assert!(hints[0].contains("x0x announce --include-user --consent"));
+        assert!(hints[1].contains(&skipped_id));
+        assert!(hints[1].contains("x0x announce --include-user --consent"));
+        assert!(!hints[1].contains(&"ee".repeat(32)));
+
+        let agent_hints = format_dm_grant_stderr_hints(
+            &serde_json::json!({
+                "ok": true,
+                "delivery": [],
+                "user_identity_consented": false,
+                "skipped_agents": [],
+            }),
+            false,
+        );
+        assert!(agent_hints.is_empty(), "{agent_hints:?}");
     }
 }
