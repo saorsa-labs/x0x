@@ -2271,9 +2271,11 @@ enum DirectSub {
         /// (`--json` always prints the whole response).
         #[arg(long, short)]
         verbose: bool,
-        /// Target rider sub-agent ID (64-hex) on the recipient daemon (#2469).
+        /// Target rider sub-agent ID (64-hex) on a same-owner daemon (#2469).
         /// Wraps the message in an owner-certified envelope so it lands in the
-        /// target rider's inbox instead of the owner's general DM inbox.
+        /// target rider's inbox instead of the owner's general DM inbox. Same
+        /// owner only; to message a rider on another owner's daemon, use
+        /// `x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> <message>`.
         #[arg(long = "to-rider", value_name = "SUB_AGENT_ID")]
         to_rider: Option<String>,
     },
