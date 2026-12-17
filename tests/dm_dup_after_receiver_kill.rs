@@ -10,6 +10,7 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::future::Future;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -24,10 +25,40 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const PRE_KILL_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
-const POST_RESTART_PEER_TIMEOUT: Duration = Duration::from_secs(20);
-const POST_RESTART_WATCH: Duration = Duration::from_secs(45);
-const MARKER_COUNT: usize = 5;
+const PRE_KILL_DELIVERY_TIMEOUT: Duration = Duration::from_secs(45);
+const KILL_TO_RESTART_GAP: Duration = Duration::from_secs(3);
+const POST_RESTART_PEER_TIMEOUT: Duration = Duration::from_secs(30);
+const POST_RESTART_WATCH: Duration = Duration::from_secs(90);
+const MARKER_COUNT: usize = 20;
+
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<OsString>)>,
+}
+
+impl EnvGuard {
+    fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for &(key, value) in vars {
+            saved.push((key, std::env::var_os(key)));
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, prev) in self.saved.drain(..).rev() {
+            match prev {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 struct ObservedDm {
@@ -184,6 +215,7 @@ struct FreshDuplicate {
     initial_received_at: u64,
     duplicate_received_at: Option<u64>,
     secs_after_restart: f64,
+    secs_after_reconnect: f64,
 }
 
 #[tokio::test]
@@ -205,7 +237,7 @@ async fn receiver_sigkill_restart_does_not_reemit_delivered_dms_on_direct_events
     wait_for_peer(&receiver, &sender_machine, Duration::from_secs(30)).await;
 
     // Warm-up plain synchronous DM proves the QUIC link, gossip mesh, and
-    // durable capability advertisement are live before we test the 5 markers.
+    // durable capability advertisement are live before we test the markers.
     poll_until(
         "warm-up plain DM succeeds",
         Duration::from_secs(60),
@@ -295,29 +327,46 @@ async fn receiver_sigkill_restart_does_not_reemit_delivered_dms_on_direct_events
     );
     assert_eq!(first_seen.len(), MARKER_COUNT);
 
-    assert_history_has_one_inbound_copy_each(&receiver, &sender_id, &markers, "before SIGKILL")
-        .await;
-
-    drop(pre_sse);
-
-    // SIGKILL only the receiver child started by this fixture, then restart it
-    // on the same data directory and config.
+    // SIGKILL the receiver immediately after the app sees the last marker,
+    // without delaying for a pre-kill /history query.
     let old_pid = receiver.pid();
     receiver.kill();
-    receiver.restart().await;
+    drop(pre_sse);
+
+    // Leave a short gap so the sender's QUIC transport notices the disconnect.
+    sleep(KILL_TO_RESTART_GAP).await;
+
+    // Restart the receiver on the same data directory and config with
+    // `dm.trace=debug` directed to a dedicated log dir so we can verify the
+    // Exact re-ACK path ran after restart.
+    let post_restart_log_dir = receiver.data_dir().join("post-restart-logs");
+    let post_restart_log_dir_str = post_restart_log_dir
+        .to_str()
+        .expect("post-restart log dir path must be valid UTF-8")
+        .to_string();
+    {
+        let _env = EnvGuard::set(&[
+            ("RUST_LOG", Some("warn,dm.trace=debug")),
+            ("X0X_LOG_DIR", Some(&post_restart_log_dir_str)),
+            ("X0X_TEST_LOG_DIR", None),
+        ]);
+        receiver.restart().await;
+    }
+    let new_pid = receiver.pid();
     assert_ne!(
-        receiver.pid(),
-        old_pid,
+        new_pid, old_pid,
         "restarted receiver must run under a new PID"
     );
     let restarted_at = Instant::now();
+    let post_restart_log_path = post_restart_log_dir.join(format!("x0xd-{new_pid}.log"));
 
     let mut post_sse = DirectEventsStream::connect(&receiver).await;
     wait_for_peer(&receiver, &sender_machine, POST_RESTART_PEER_TIMEOUT).await;
+    let reconnected_at = Instant::now();
 
     let mut fresh_duplicates: Vec<FreshDuplicate> = Vec::new();
     let mut duplicated_markers: HashSet<String> = HashSet::new();
-    let watch_deadline = restarted_at + POST_RESTART_WATCH;
+    let watch_deadline = reconnected_at + POST_RESTART_WATCH;
 
     while Instant::now() < watch_deadline && duplicated_markers.len() < MARKER_COUNT {
         match timeout_at(watch_deadline, post_sse.rx.recv()).await {
@@ -343,12 +392,17 @@ async fn receiver_sigkill_restart_does_not_reemit_delivered_dms_on_direct_events
                     .observed_at
                     .saturating_duration_since(restarted_at)
                     .as_secs_f64();
+                let secs_after_reconnect = dm
+                    .observed_at
+                    .saturating_duration_since(reconnected_at)
+                    .as_secs_f64();
                 duplicated_markers.insert(text.to_string());
                 fresh_duplicates.push(FreshDuplicate {
                     marker: text.to_string(),
                     initial_received_at,
                     duplicate_received_at: dm.received_at,
                     secs_after_restart,
+                    secs_after_reconnect,
                 });
             }
             Ok(Some(SseItem::Closed(err))) => {
@@ -365,22 +419,18 @@ async fn receiver_sigkill_restart_does_not_reemit_delivered_dms_on_direct_events
 
     drop(post_sse);
 
-    assert_history_has_one_inbound_copy_each(
-        &receiver,
-        &sender_id,
-        &markers,
-        "after SIGKILL+restart",
-    )
-    .await;
-
+    // Assert duplicate re-emission first so unfixed code always fails on the
+    // regression assertion rather than being masked by later checks.
     if !fresh_duplicates.is_empty() {
         let details = fresh_duplicates
             .iter()
             .map(|dup| {
                 format!(
-                    "  - {} at +{:.2}s after restart (initial received_at={}, duplicate received_at={:?})",
+                    "  - {} at +{:.2}s after restart (+{:.2}s after reconnect) \
+                     (initial received_at={}, duplicate received_at={:?})",
                     dup.marker,
                     dup.secs_after_restart,
+                    dup.secs_after_reconnect,
                     dup.initial_received_at,
                     dup.duplicate_received_at
                 )
@@ -389,10 +439,52 @@ async fn receiver_sigkill_restart_does_not_reemit_delivered_dms_on_direct_events
             .join("\n");
         panic!(
             "receiver re-emitted {} fresh duplicate DM event(s) on /direct/events after \
-             SIGKILL+restart (while /history kept 1 inbound copy per marker):\n{details}",
+             SIGKILL+restart (while /history check follows):\n{details}",
             fresh_duplicates.len()
         );
     }
+
+    assert_history_has_one_inbound_copy_each(
+        &receiver,
+        &sender_id,
+        &markers,
+        "after SIGKILL+restart",
+    )
+    .await;
+
+    let post_restart_log = std::fs::read_to_string(&post_restart_log_path).unwrap_or_else(|e| {
+        panic!(
+            "failed to read post-restart receiver log at {}: {e}",
+            post_restart_log_path.display()
+        )
+    });
+    let reack_lines: Vec<&str> = post_restart_log
+        .lines()
+        .filter(|line| line.contains("inbound_durable_exact_reacked"))
+        .collect();
+    if let Some(first_reack) = reack_lines.first() {
+        eprintln!(
+            "post-restart replay proof: observed {} inbound_durable_exact_reacked line(s) in {}; first: {}",
+            reack_lines.len(),
+            post_restart_log_path.display(),
+            first_reack
+        );
+    }
+    assert!(
+        !reack_lines.is_empty(),
+        "expected at least one inbound_durable_exact_reacked line in post-restart receiver log {} \
+         to prove replay was exercised (found 0; log tail:\n{})",
+        post_restart_log_path.display(),
+        post_restart_log
+            .lines()
+            .rev()
+            .take(25)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 }
 
 async fn poll_until<T, F, Fut>(what: &str, within: Duration, mut probe: F) -> T
