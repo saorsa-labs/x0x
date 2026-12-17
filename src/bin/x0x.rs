@@ -3272,12 +3272,9 @@ async fn run(
             integrate,
             remove_integrations,
         } => {
-            if remove_integrations
-                .as_ref()
-                .is_some_and(|v| !v.is_empty() && v.iter().all(|s| s.trim().is_empty()))
-            {
+            if remove_integrations_list_is_malformed(remove_integrations.as_ref()) {
                 anyhow::bail!(
-                    "--remove-integrations got an empty tool list; omit the value to remove all"
+                    "--remove-integrations got only separators; pass tool names, or no value to remove all"
                 );
             }
             let options = commands::setup::Options {
@@ -5727,6 +5724,12 @@ fn validate_report_subcommand_flags(
     Ok(())
 }
 
+/// Bare `--remove-integrations` parses to `[""]` and means remove all. A value made only
+/// of separators, such as `,`, parses to two or more blanks and is refused.
+fn remove_integrations_list_is_malformed(v: Option<&Vec<String>>) -> bool {
+    v.is_some_and(|v| v.len() > 1 && v.iter().all(|s| s.trim().is_empty()))
+}
+
 #[cfg(test)]
 mod tests {
     include!(concat!(
@@ -5934,6 +5937,24 @@ mod tests {
             })?
             .join()
             .map_err(|_| anyhow::anyhow!("setup parse test thread panicked"))?
+    }
+
+    #[test]
+    fn remove_integrations_guard_keeps_bare_form_and_rejects_separators() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!super::remove_integrations_list_is_malformed(None));
+        assert!(!super::remove_integrations_list_is_malformed(Some(&v(&[
+            ""
+        ]))));
+        assert!(!super::remove_integrations_list_is_malformed(Some(&v(&[
+            "claude", "gemini"
+        ]))));
+        assert!(super::remove_integrations_list_is_malformed(Some(&v(&[
+            "", ""
+        ]))));
+        assert!(super::remove_integrations_list_is_malformed(Some(&v(&[
+            " ", "", " "
+        ]))));
     }
 
     #[test]

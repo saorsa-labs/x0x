@@ -671,17 +671,7 @@ fn create_backup(data_dir: &Path, tool: &str, target: &Path, raw: &[u8]) -> Resu
         format!("{prefix}{ts}-{seq}.bak")
     });
     atomic_write_file(&path, raw, 0o600)?;
-    let mut items: Vec<_> = fs::read_dir(&dir)?
-        .filter_map(|r| r.ok())
-        .filter_map(|e| {
-            let n = e.file_name();
-            let rest = n.to_str()?.strip_prefix(&prefix)?.strip_suffix(".bak")?;
-            let (t, seq) = rest
-                .split_once('-')
-                .map_or((rest, 0u64), |(t, s)| (t, s.parse().unwrap_or(0)));
-            Some((t.to_string(), seq, e.path()))
-        })
-        .collect();
+    let mut items = list()?;
     items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     while items.len() > MAX_BACKUPS_PER_FILE {
         let _ = fs::remove_file(items.remove(0).2);
@@ -1380,16 +1370,26 @@ fn apply_mcp(
         manifest.upsert(pending.clone());
         save_manifest(&env.data_dir, manifest)?;
         // An owned entry being updated (x0x moved): `claude mcp add` refuses an existing
-        // name, so remove our own entry first. inspect_artifact only plans this when the
-        // entry still matches the manifest checksum.
-        let pre_removed = match &previous {
-            Some(_) => run_claude_mcp(
+        // name, so remove our own entry first. When the entry is on disk, inspect_artifact
+        // only plans this if it still matches the manifest checksum. If the entry is gone
+        // (removed outside x0x), there is nothing to remove and add runs directly.
+        let on_disk = matches!(
+            inspect_mcp_file(M::ToolCli, &target)?,
+            ConfigInspect::Ready {
+                x0x_entry: Some(_),
+                ..
+            }
+        );
+        let pre_removed = if previous.is_some() && on_disk {
+            run_claude_mcp(
                 &cli_bin,
                 "remove",
                 &["mcp", "remove", "--scope", "user", "x0x"],
                 runner,
-            ),
-            None => Ok(()),
+            )
+            .map_err(|m| format!("{m} (the old x0x entry was left in place)"))
+        } else {
+            Ok(())
         };
         let args = [
             "mcp",
@@ -1772,17 +1772,19 @@ fn remove_single_entry(
             raw
         }
     };
+    if entry.method == M::ToolCli {
+        if let Some((var, _)) = find_tool(&entry.tool).and_then(|s| env.config_dir_override(s)) {
+            let m = format!(
+                    "{var} is set, so the claude CLI would edit a different config than {}; run `claude mcp remove --scope user x0x` yourself.",
+                    entry.path.display()
+                );
+            return Ok((rep(S::Manual).with_detail(m.clone()), Some(m)));
+        }
+    }
     if dry_run {
         return Ok((rep(S::Planned), None));
     }
     if entry.method == M::ToolCli {
-        if let Some((var, _)) = find_tool(&entry.tool).and_then(|s| env.config_dir_override(s)) {
-            let m = format!(
-                "{var} is set, so the claude CLI would edit a different config than {}; run `claude mcp remove --scope user x0x` yourself.",
-                entry.path.display()
-            );
-            return Ok((rep(S::Manual).with_detail(m.clone()), Some(m)));
-        }
         if let Some(cli_bin) =
             env.find_bin(find_tool(&entry.tool).map(|s| s.bin).unwrap_or(&entry.tool))
         {
@@ -1793,10 +1795,14 @@ fn remove_single_entry(
                 runner,
             ) {
                 Ok(()) => {
-                    if let ConfigInspect::Ready {
-                        x0x_entry: Some(_), ..
-                    } = inspect_mcp_file(entry.method, &entry.path)?
-                    {
+                    if !matches!(
+                        inspect_mcp_file(entry.method, &entry.path)?,
+                        ConfigInspect::Missing
+                            | ConfigInspect::Ready {
+                                x0x_entry: None,
+                                ..
+                            }
+                    ) {
                         let m = format!(
                             "claude mcp remove exited 0, but x0x is still in {}; remove it by hand.",
                             entry.path.display()
