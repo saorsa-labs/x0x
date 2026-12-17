@@ -4,7 +4,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub(crate) const HARNESS_WORKDIRS_DIR: &str = "harness-workdirs";
+pub const HARNESS_WORKDIRS_DIR: &str = "harness-workdirs";
 
 fn is_safe_leaf(value: &str) -> bool {
     !value.is_empty()
@@ -23,7 +23,7 @@ fn workdir_leaf<'a>(label: &'a str, bin: &'a str) -> &'a str {
     }
 }
 
-pub(crate) fn harness_workdir_path(data_dir: &Path, label: &str, bin: &str) -> PathBuf {
+pub fn harness_workdir_path(data_dir: &Path, label: &str, bin: &str) -> PathBuf {
     data_dir
         .join(HARNESS_WORKDIRS_DIR)
         .join(workdir_leaf(label, bin))
@@ -59,11 +59,7 @@ fn set_dir_mode_0700(_path: &Path) -> std::io::Result<()> {
 ///
 /// Idempotent: never deletes user files and never overwrites an existing
 /// lockdown config file that the user may have edited.
-pub(crate) fn ensure_harness_workdir(
-    data_dir: &Path,
-    label: &str,
-    bin: &str,
-) -> std::io::Result<PathBuf> {
+pub fn ensure_harness_workdir(data_dir: &Path, label: &str, bin: &str) -> std::io::Result<PathBuf> {
     let root = data_dir.join(HARNESS_WORKDIRS_DIR);
     let dir = harness_workdir_path(data_dir, label, bin);
     std::fs::create_dir_all(&dir)?;
