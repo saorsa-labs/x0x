@@ -454,6 +454,18 @@ pub(crate) async fn enrol_rider(
         .unwrap_or_else(|| now.saturating_add(ttl_secs));
     let max_refresh_until = issued["max_refresh_until"].as_u64();
 
+    let effective_cwd = match cwd.filter(|s| !s.is_empty()) {
+        Some(explicit) => Some(explicit.to_string()),
+        None => {
+            let workdir =
+                x0x_api::harness_workdir::ensure_harness_workdir(data_dir, label, &resolved_bin)
+                    .with_context(|| {
+                        format!("failed to prepare locked-down workdir for {label:?}")
+                    })?;
+            Some(workdir.to_string_lossy().into_owned())
+        }
+    };
+
     let mut state = HarnessLocalState {
         label: label.to_string(),
         sub_agent_id: sub_agent_id.clone(),
@@ -468,7 +480,7 @@ pub(crate) async fn enrol_rider(
         scopes,
         bin: resolved_bin.clone(),
         bin_path: resolved_bin_path.clone(),
-        cwd: cwd.map(str::to_string),
+        cwd: effective_cwd.clone(),
     };
     save_rider_token(data_dir, label, token)?;
     save_local_state(data_dir, &state)?;
@@ -488,7 +500,7 @@ pub(crate) async fn enrol_rider(
         "sub_agent_id": sub_agent_id,
         "group_id": gid,
         "bin": resolved_bin,
-        "cwd": cwd,
+        "cwd": effective_cwd,
         "auto_wake": auto_wake,
         "allow_foreign_wake": allow_foreign_wake,
         "foreign_wake_profile": foreign_wake_profile,
@@ -1213,6 +1225,154 @@ mod enrol_owner_tests {
             );
         }
         let _ = tx.send(());
+    }
+
+    #[tokio::test]
+    async fn enrol_defaults_cwd_to_locked_workdir_and_keeps_explicit_cwd() {
+        let captured_harnesses: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_post = Arc::clone(&captured_harnesses);
+        let routes: HashMap<&'static str, (u16, String)> = healthy_routes()
+            .into_iter()
+            .map(|(k, s, b)| (k, (s, b)))
+            .collect();
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap_post = Arc::clone(&cap_post);
+            let routes = routes.clone();
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                let body_bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                if key == "POST /owner/harnesses" {
+                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                        cap_post.lock().unwrap().push(json);
+                    }
+                }
+                let (status, body) = routes
+                    .get(key.as_str())
+                    .cloned()
+                    .unwrap_or((500, r#"{"ok":false}"#.to_string()));
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let base_url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let explicit_dir = tempfile::tempdir().unwrap();
+        let explicit_str = explicit_dir.path().display().to_string();
+
+        let grok_state = enrol_rider(
+            &client,
+            data_dir.path(),
+            "grok",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            true,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        let expected_grok_workdir =
+            x0x_api::harness_workdir::harness_workdir_path(data_dir.path(), "grok", "grok");
+        assert_eq!(
+            grok_state.cwd.as_deref(),
+            Some(expected_grok_workdir.to_string_lossy().as_ref())
+        );
+        assert!(expected_grok_workdir.join(".grok/config.toml").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&expected_grok_workdir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        let claude_state = enrol_rider(
+            &client,
+            data_dir.path(),
+            "claude",
+            None,
+            None,
+            None,
+            Some(&explicit_str),
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            true,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(claude_state.cwd.as_deref(), Some(explicit_str.as_str()));
+        assert!(!x0x_api::harness_workdir::harness_workdir_path(
+            data_dir.path(),
+            "claude",
+            "claude"
+        )
+        .exists());
+
+        // Simulate `renew`: passing prev.cwd preserves the explicit directory.
+        let renewed = enrol_rider(
+            &client,
+            data_dir.path(),
+            "claude",
+            Some(&claude_state.group_id),
+            Some(&claude_state.bin),
+            None,
+            claude_state.cwd.as_deref(),
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            true,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(renewed.cwd.as_deref(), Some(explicit_str.as_str()));
+
+        let posted = captured_harnesses.lock().unwrap();
+        assert_eq!(posted.len(), 3);
+        assert_eq!(
+            posted[0]["cwd"].as_str(),
+            Some(expected_grok_workdir.to_string_lossy().as_ref())
+        );
+        assert_eq!(posted[1]["cwd"].as_str(), Some(explicit_str.as_str()));
+        assert_eq!(posted[2]["cwd"].as_str(), Some(explicit_str.as_str()));
+        drop(tx);
     }
 }
 
