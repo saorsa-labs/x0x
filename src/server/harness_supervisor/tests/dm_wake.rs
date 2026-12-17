@@ -3019,7 +3019,9 @@ async fn dm_resend_same_request_id_across_supervisor_restart_wakes_once_and_acks
         .await
         .clear();
 
-    let registry2 = Arc::new(Mutex::new(HarnessRegistry::load(harnesses_path.clone()).await));
+    let registry2 = Arc::new(Mutex::new(
+        HarnessRegistry::load(harnesses_path.clone()).await,
+    ));
     let exec2 = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
     let (shutdown_tx2, shutdown_rx2) = tokio::sync::watch::channel(false);
 

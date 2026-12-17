@@ -2625,20 +2625,18 @@ fn dm_row_dedupe_key(
     sender_daemon_id: &str,
     body: &str,
 ) -> [u8; 32] {
-    if false {
-        if let Some(logical_request_id) = row.record.logical_request_id.as_ref() {
-            let ingress_sender = row
-                .record
-                .ingress_sender_agent
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(sender_daemon_id);
-            return dm_logical_request_dedupe_key(
-                ingress_sender,
-                target_sub_agent_id,
-                logical_request_id,
-            );
-        }
+    if let Some(logical_request_id) = row.record.logical_request_id.as_ref() {
+        let ingress_sender = row
+            .record
+            .ingress_sender_agent
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(sender_daemon_id);
+        return dm_logical_request_dedupe_key(
+            ingress_sender,
+            target_sub_agent_id,
+            logical_request_id,
+        );
     }
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"x0x.harness.wake.dm-row.v1");
@@ -3084,10 +3082,16 @@ impl WakeDedupeTracker {
     }
 
     pub(super) fn contains_envelope_key(&self, dedupe_key: [u8; 32], label: &str) -> bool {
-        self.envelope_keys.contains(&(dedupe_key, label.to_string()))
+        self.envelope_keys
+            .contains(&(dedupe_key, label.to_string()))
     }
 
-    pub(super) fn is_claimed(&self, row_id: i64, dedupe_key: Option<[u8; 32]>, label: &str) -> bool {
+    pub(super) fn is_claimed(
+        &self,
+        row_id: i64,
+        dedupe_key: Option<[u8; 32]>,
+        label: &str,
+    ) -> bool {
         let row_key = (row_id, label.to_string());
         if self.row_keys.contains(&row_key) {
             return true;
@@ -3167,10 +3171,7 @@ fn extract_dm_seed_info(
     {
         return None;
     }
-    let author = record
-        .author_agent
-        .as_deref()
-        .filter(|s| !s.is_empty())?;
+    let author = record.author_agent.as_deref().filter(|s| !s.is_empty())?;
     Some((env.target_sub_agent_id, author.to_string(), env.body))
 }
 
@@ -3271,7 +3272,14 @@ async fn seed_dm_dedupe_from_history(
     let store = Arc::clone(&ctx.history_store);
     let local_hex = ctx.local_agent_hex.clone();
     let seeded = tokio::task::spawn_blocking(move || {
-        fetch_seed_dm_rows_sync(&store, saved_cursor, cutoff_ms, &entries, &local_hex, seed_budget)
+        fetch_seed_dm_rows_sync(
+            &store,
+            saved_cursor,
+            cutoff_ms,
+            &entries,
+            &local_hex,
+            seed_budget,
+        )
     })
     .await
     .unwrap_or_default();
