@@ -1375,6 +1375,7 @@ All `/rider/*` routes require a rider bearer token in the `Authorization` header
   - `403` `"reason": "target_machine_mismatch"` — target daemon is pinned to a machine that no authority store names for it
   - `403` `"reason": "target_not_allowed"` — target daemon is not this daemon, a `Trusted` contact, a same-owner agent, or a current `Dm` ShareGrant holder
   - `503` `"reason": "trust_evidence_busy"` — owner trust evidence is contended or revocation state requires resync (`revocation_resync_required`); retry the send
+- **Offline delivery note (`x0x harness send` vs `x0x harness dm`):** `x0x harness send` (`POST /groups/:id/send`, falling back to `POST /groups/:id/secure/send`) is a best-effort group message: there is no delivery ACK, a member offline longer than about 60 s misses it, and the sender still gets `200`. `x0x harness dm` (`POST /rider/dm/send`) is a synchronous send answering `502` on failure (not queued). For offline-tolerant delivery, the owner should use `x0x direct send --queue-on-timeout <dur>` (or `POST /direct/send` with `deliver_until_ms` and a `logical_id`).
 
 #### Local harness wake supervisor (`/owner/harnesses`)
 
@@ -2134,7 +2135,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 |---|---|---|---|
 | POST | `/agents/connect` | `x0x direct connect <agent_id>` | Establish a direct connection |
 | POST | `/machines/connect` | `x0x machines connect <machine_id>` | Establish a machine-id transport connection |
-| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). With the opt-in `queue_on_ack_timeout_ms` a published send whose ACK timed out is queued (202) instead of 504; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-opt-in) |
+| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). With the opt-in `queue_on_ack_timeout_ms` a durable send that fails with a retryable error (timeout, offline/disconnected peer, undiscovered recipient, or transient sender network/publish fault) is queued (202) instead of failing immediately; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-opt-in) |
 | GET | `/direct/connections` | `x0x direct connections` | List active direct connections |
 | DELETE | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct cancel <logical_id> <agent_id>` | Cancel a [queued send](#queued-durable-send-1109) that is still held. 200 with `status: "cancelled"`; 404 `not_queued` when none is held; 503 `outbox_not_durable` when the cancel cannot be recorded (the send stays held); 409 `send_in_flight` while an attempt is in flight (it cannot be recalled; retry after it ends) |
 | GET | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct receipt <logical_id> <agent_id>` | Outcome of a durable send made under `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or `unknown`, and for a queued send also `queued`, `expired` or `failed` (#1109). See [Durable send receipts](#durable-send-receipts-1109) |
@@ -2266,14 +2267,21 @@ send waits for the message ACK.
 ### Queue on ACK timeout (#2378, opt-in)
 
 `queue_on_ack_timeout_ms` (CLI `--queue-on-timeout <duration>`) is off by
-default. Absent or 0, a durable ACK timeout is the 504 `ack_unknown` described
-above. Set to a horizon in ms, it changes only this case: the durable
-synchronous send timed out (`error: "timeout"`) after its envelope was
-published and the ACK wait ran (`ack_wait_ms > 0`), for any `reason`. The
-daemon then stores the send on the [queued send](#queued-durable-send-1109)
-outbox under the same `logical_id` (the caller's or the `auto:` id) and so
-the same `request_id`, with `deliver_until_ms` = now + the horizon (clamped
-to 24 h), and answers 202:
+default. Absent or 0, a failed durable synchronous send answers with its
+normal error (such as 504 `ack_unknown` or 502 `peer_likely_offline`)
+unchanged. Set to a horizon in ms, when a durable synchronous send fails
+with any retryable error that the [queued send](#queued-durable-send-1109)
+outbox retries — including post-publish or pre-publish `timeout`
+(`ack_wait_ms == 0` or `stages` absent), `peer_likely_offline`,
+`peer_disconnected`, `recipient_undiscovered`, `no_connectivity`,
+`publish_failed`, `recipient_ack_semantics_unavailable`,
+`recipient_key_unavailable`, `recipient_key_invalid`,
+`local_gossip_unavailable`, `receiver_backpressured`, and
+`recipient_capability_pending` — the daemon stores the send on the outbox
+under the same `logical_id` (the caller's or the `auto:` id) and so the
+same `request_id`, with `deliver_until_ms` = now + the horizon (clamped to
+24 h), records the DM contact interaction and `pending` history delivery
+state like `deliver_until_ms`, and answers 202:
 
 ```json
 {"ok": true, "outcome": "queued", "queued_after": "ack_timeout",
@@ -2283,21 +2291,36 @@ to 24 h), and answers 202:
  "elapsed_ms": 27012, "budget_stage": "ack_wait_ms"}
 ```
 
+For `timeout` errors `queued_after` is `"ack_timeout"` (with `reason` and
+any present stage timers copied from the 504); for other retryable errors
+`queued_after` is the route error code (such as `"peer_likely_offline"`,
+`"peer_disconnected"`, or `"recipient_undiscovered"`).
+
 `queued` is not delivered: the message may still arrive, late or by a worker
 retry (the recipient deduplicates the same `request_id`). Read the outcome
 with `GET /direct/receipts/:logical_id`; it reads `queued`, then `delivered`
 (or `expired`, `failed`, `cancelled`), as for any queued send.
 
-The plain 504 still answers when the send timed out before any ACK wait
-(`ack_wait_ms` 0, for example the 3 s strict gate), and when the outbox
-refuses the send (full, `idempotency_conflict`, `send_in_flight`, write
-failure). Every other error, including the strict-gate 404/409 refusals,
-answers as before. The field needs durable delivery: with
+Non-retryable errors (such as 403 `recipient_rejected`,
+`recipient_pairing_denied`, `recipient_machine_revoked`, 409
+`idempotency_conflict`, `recipient_upgrade_required`,
+`recipient_capability_unavailable`, 413 `payload_too_large`, and 500
+`envelope_construction`) are never queued, and when the outbox refuses the
+send (full, `idempotency_conflict`, `send_in_flight`, write failure) the
+original error response still answers. The field needs durable delivery: with
 `require_durable_app_ack: false` it is 400
 `queue_on_ack_timeout_requires_durable_ack`. With `deliver_until_ms` it is
 400 `queue_on_ack_timeout_with_deliver_until`, because that send is queued
 from the start. The CLI refuses `--queue-on-timeout` with `--no-durable-ack`
 and with `--deliver-until-ms`.
+
+Two edge cases follow the retryable-error rule directly under opt-in
+`queue_on_ack_timeout_ms`: an ADR-0043 pairing denial on the raw-QUIC path can
+still surface as `publish_failed`, so it is queued and retried on the bounded
+outbox schedule until `deliver_until_ms` (clamped to 24 h) rather than
+failing immediately; and durable sends carrying exec frames (`EXEC_DM_PREFIX`,
+durable owner token) or owner-to-rider envelopes (`target_sub_agent_id`) are
+likewise queued on the same retryable errors until the horizon expires.
 
 `--queue-on-timeout` takes plain seconds (`900`) or `90s`, `15m`, `2h`. A
 202 still exits 0, so a script must read `outcome`: `queued` is not
@@ -2339,7 +2362,7 @@ Notable codes:
 | 400 | `logical_id_requires_durable_ack` | `logical_id` was sent with `require_durable_app_ack: false`. Only the durable path honours the id; drop one or the other. |
 | 403 | `recipient_pairing_denied` | The local ADR-0043 B/P gate denied the `(agent, machine)` pairing that the send resolved: a tombstone retired the binding (B), or a current placement record pins the agent to another machine (P). Nothing was sent. A retry fails the same way until the binding or placement changes. Rust callers get `DmError::RecipientPairingDenied { denial }`. Before this code, this denial answered 500 `envelope_construction` (gossip path) or 500 `publish_failed` (pinned path). A denial on the raw-QUIC path still answers `publish_failed`. |
 | 403 | `recipient_machine_revoked` | The machine the send resolved for the recipient is revoked (ADR 0110 §3, D70). That device is denied and nothing was sent; the recipient agent keeps its group seats until the agent itself is revoked. A retry fails the same way until the recipient announces from another machine. Rust callers get `DmError::RecipientMachineRevoked { machine }`. A revoked binding answers `recipient_pairing_denied`. |
-| 403 | `recipient_rejected` | The recipient's inbound trust policy rejected the DM. The JSON body includes an additive `reason` string from the recipient's `RejectedByPolicy` ACK: `queued_pending_approval` when the sender carries a verified owner certificate and the DM was held in the recipient's local requests queue (`dm_requests.db`) pending owner approval via `/direct/requests/:id/accept`; `reject_unverified_sender` when the sender is not trusted/same-owner/granted and has no verified owner certificate (or exceeded the 64 KiB request-queue payload cap); or the recipient's contact-policy denial string (`reject_blocked`, `reject_machine_mismatch`). The gate runs on the recipient, so a trust level that the sender sets in its own contacts does not change the result. For `reject_unverified_sender`, the recipient marks the sender `trusted` (`x0x trust set <sender> trusted`) or its owner issues the sender a `dm` share grant. A contact at `known`, the default of `x0x contacts add` and `x0x agent import`, is not enough. For `queued_pending_approval`, the recipient holds the message; a second send queues a second copy. |
+| 403 | `recipient_rejected` | The recipient's inbound trust policy rejected the DM. The JSON body includes an additive `reason` string from the recipient's `RejectedByPolicy` ACK and an optional `hint` string for the two DM-gate reasons (omitted for `reject_blocked`, `reject_machine_mismatch`, etc.): `queued_pending_approval` when the sender carries a verified owner certificate and the DM was held in the recipient's local requests queue (`dm_requests.db`) pending owner approval via `/direct/requests/:id/accept`; `reject_unverified_sender` when the sender is not trusted/same-owner/granted and has no verified owner certificate (or exceeded the 64 KiB request-queue payload cap); or the recipient's contact-policy denial string (`reject_blocked`, `reject_machine_mismatch`). The gate runs on the recipient, so a trust level that the sender sets in its own contacts does not change the result. For `reject_unverified_sender`, the message was **not** held: on the sender side, announce an owner certificate first (`x0x announce --include-user --consent`, which requires a user key and causes subsequent sends to queue for approval), or on the recipient side mark the sender `trusted` (`x0x trust set <sender> trusted`) or issue a `dm` share grant (`known`, the default of `x0x contacts add` and `x0x agent import`, is not enough). For `queued_pending_approval`, the recipient holds the message pending approval; do not resend (a second send queues a second copy). Known limitation: an outbox send (`deliver_until_ms`, or a `queue_on_ack_timeout_ms` send that enters the outbox) that receives `queued_pending_approval` records receipt `status: "failed"` / `error: "recipient_rejected"` even though the recipient holds the message (preserving `reason` on outbox receipts is planned for 0.66). |
 | 404 | `recipient_key_unavailable` | The recipient has published no KEM key, or is entirely unknown to this daemon — **no capability advert and no contact card at all**. A durable send to a stranger answers this, not the 409 below. |
 | 409 | `recipient_key_invalid` | Our view of the recipient's key material has not converged. Transient — retry. |
 | 409 | `recipient_ack_semantics_unavailable` | The send required ADR 0030 durable application-ACK semantics and the recipient advertises no current v2 capability. A peer you hold **any** contact card for lands here rather than on the 404 — including one whose advert has not converged yet, since that peer is known and may simply need upgrading. Returned after one forced targeted capability refresh, so it is fast and deterministic rather than a timeout. The caller retries, surfaces "peer needs upgrade", or resends with `require_durable_app_ack: false` — the daemon never downgrades silently. |
