@@ -164,7 +164,7 @@ fn resolve_enrol_adapter(
     accept_unverified: bool,
 ) -> Result<ResolvedEnrolAdapter> {
     use x0x_api::harness::{
-        find_builtin_adapter, infer_builtin_adapter_for_bin, is_builtin_bin,
+        find_builtin_adapter, infer_builtin_adapter_for_bin, is_builtin_bin_exact,
         BuiltinAdapterVerification,
     };
 
@@ -290,7 +290,7 @@ fn resolve_enrol_adapter(
             warnings: Vec::new(),
         });
     }
-    if is_builtin_bin(&bin) {
+    if is_builtin_bin_exact(&bin) {
         bail!(
             "harness bin {bin:?} is unverified and is never inferred automatically; re-run with --adapter {bin} --accept-unverified (warning: {bin} runs tools without asking for approval in execute mode)"
         );
@@ -3225,6 +3225,16 @@ mod enrol_owner_tests {
         for expected in ["claude", "pi", "omp", "codex", "droid", "harness-profiles"] {
             assert!(msg2.contains(expected), "missing {expected:?} in: {msg2}");
         }
+
+        let unknown_case =
+            resolve_enrol_adapter(data_dir.path(), "CLAUDE", None, Some("CLAUDE"), None, false)
+                .unwrap_err();
+        let msg3 = unknown_case.to_string();
+        assert!(
+            msg3.contains("unsupported harness bin")
+                && !msg3.contains("is unverified and is never inferred"),
+            "wrong-case built-in bin must fail as unsupported, got: {msg3}"
+        );
     }
 
     #[test]
@@ -3560,8 +3570,8 @@ pub async fn foreign_wake(
 
 fn enrich_harness_list_response(resp: &mut serde_json::Value, data_dir: Option<&Path>) {
     use x0x_api::harness::{
-        find_builtin_adapter, infer_builtin_adapter_for_bin, is_builtin_bin, resolve_adapter_name,
-        BuiltinAdapterVerification,
+        find_builtin_adapter, infer_builtin_adapter_for_bin, is_builtin_bin_exact,
+        resolve_adapter_name, BuiltinAdapterVerification,
     };
 
     use super::harness_custom_profile::load_custom_profile;
@@ -3682,7 +3692,7 @@ fn enrich_harness_list_response(resp: &mut serde_json::Value, data_dir: Option<&
                     ));
                 }
             }
-        } else if is_builtin_bin(&bin) {
+        } else if is_builtin_bin_exact(&bin) {
             verification_label = "unverified [WARNING]".to_string();
             warning = Some(format!(
                 "UNVERIFIED binary {bin:?} registered without explicit adapter; wakes will be refused until re-enrolled with --adapter {bin} --accept-unverified"
