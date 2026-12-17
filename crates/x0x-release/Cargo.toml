@@ -8,7 +8,7 @@ description = "Release manifests, ML-DSA-65 release signature verification and t
 repository = "https://github.com/saorsa-labs/x0x"
 homepage = "https://saorsalabs.com"
 documentation = "https://docs.rs/x0x-release"
-authors = ["Saorsa Labs Ltd", "David Irvine <david@saorsalabs.com>"]
+authors = ["Saorsa Labs Ltd"]
 
 [lib]
 name = "x0x_release"

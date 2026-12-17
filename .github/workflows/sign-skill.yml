@@ -2,9 +2,9 @@ name: Sign SKILL.md
 
 # Manual-only: GPG signing on release is handled by release.yml.
 # Use this for ad-hoc SKILL.md signing outside of releases.
-# The job runs in the protected `release` environment (David is the required
-# reviewer; deployments are limited to v* tags), so dispatch it from a release
-# tag ref, e.g. `gh workflow run sign-skill.yml --ref v0.46.0`.
+# The job runs in the protected `release` environment (a Saorsa Labs maintainer
+# is the required reviewer; deployments are limited to v* tags), so dispatch it
+# from a release tag ref, e.g. `gh workflow run sign-skill.yml --ref v0.46.0`.
 on:
   workflow_dispatch:
 
@@ -38,7 +38,17 @@ jobs:
 
       - name: Export public key
         run: |
-          gpg --armor --export david@saorsalabs.com > SAORSA_PUBLIC_KEY.asc
+          key_count=$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1=="sec"{n++} END{print n+0}')
+          if [ "$key_count" -ne 1 ]; then
+            echo "Error: Expected exactly one secret key, found $key_count"
+            exit 1
+          fi
+          fpr=$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')
+          if [ -z "$fpr" ]; then
+            echo "Error: Failed to read secret key fingerprint"
+            exit 1
+          fi
+          gpg --armor --export "$fpr" > SAORSA_PUBLIC_KEY.asc
           if [ ! -s SAORSA_PUBLIC_KEY.asc ]; then
             echo "Error: Failed to export public key"
             exit 1
