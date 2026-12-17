@@ -671,54 +671,32 @@ async fn visible_held_rows_for_rider(
     let sub_agent_id = record.sub_agent_id.clone();
     let (local_daemon_hex, local_owner_user_hex) = local_owner_identity_hex(state);
     let store = Arc::clone(history.store());
-    let ids: Vec<u64> = held_row_ids.to_vec();
+    let ids: Vec<i64> = held_row_ids
+        .iter()
+        .filter_map(|&id| i64::try_from(id).ok())
+        .collect();
 
     let raw_rows = tokio::task::spawn_blocking(move || {
+        let rows = store
+            .query_dm_rows_by_ids(&ids, dm_scope_filter.as_ref(), floor_ms)
+            .map_err(|e| format!("held dm batch query: {e}"))?;
         let mut collected = Vec::new();
-        for row_id in ids {
-            let Ok(row_id_i64) = i64::try_from(row_id) else {
-                continue;
-            };
-            let Some(before_id) = row_id_i64.checked_add(1) else {
-                continue;
-            };
-            let q = HistoryQuery {
-                scope: dm_scope_filter.clone(),
-                scope_kind: if dm_scope_filter.is_some() {
-                    None
-                } else {
-                    Some(Scope::Dm(String::new()).kind())
-                },
-                since_ms: Some(floor_ms),
-                until_ms: None,
-                limit: 1,
-                before_id: Some(before_id),
-            };
-            let rows = store
-                .query(&q)
-                .map_err(|e| format!("held dm history query: {e}"))?;
-            for row in rows {
-                if row.id != row_id_i64 {
-                    continue;
-                }
-                match parse_and_verify_inbox_dm_envelope_classified(
-                    &row,
-                    &sub_agent_id,
-                    &local_daemon_hex,
-                    local_owner_user_hex.as_deref(),
-                    &known_rider_subs,
-                ) {
-                    Ok(_) => collected.push(row),
-                    Err(reason) => log_rider_dm_hidden(&row, reason),
-                }
+        for row in rows {
+            match parse_and_verify_inbox_dm_envelope_classified(
+                &row,
+                &sub_agent_id,
+                &local_daemon_hex,
+                local_owner_user_hex.as_deref(),
+                &known_rider_subs,
+            ) {
+                Ok(_) => collected.push(row),
+                Err(reason) => log_rider_dm_hidden(&row, reason),
             }
         }
-        collected.sort_by_key(|r| r.id);
-        collected.dedup_by_key(|r| r.id);
         Ok::<_, String>(collected)
     })
     .await
-    .map_err(|e| format!("join held dm history query: {e}"))??;
+    .map_err(|e| format!("join held dm batch query: {e}"))??;
 
     let batch_max_id = raw_rows.last().map(|r| row_id_u64(r.id)).unwrap_or(0);
     let (filtered, _) = filter_visible_rows_for_rider(state, record, raw_rows, batch_max_id).await;
@@ -1656,9 +1634,7 @@ pub(in crate::server) async fn rider_inbox_ack(
         let inbox = Arc::clone(&state.rider_inbox);
         let sub = sub_agent_id.clone();
         match tokio::task::spawn_blocking(move || {
-            let updated = inbox.ack_up_to(&sub, clamped, now_ms)?;
-            inbox.release_unread_holds_up_to(&sub, clamped)?;
-            Ok::<_, String>(updated)
+            inbox.ack_up_to_and_release_holds(&sub, clamped, now_ms)
         })
         .await
         {

@@ -69,6 +69,7 @@ pub(crate) const DM_WAKE_MAX_AGE_MS: u64 = 15 * 60 * 1_000;
 const MAX_FOREIGN_PROMPT_BODY_BYTES: usize = 16 * 1024;
 const FOREIGN_PROMPT_TRUNCATION_MARKER: &str = "\n...[truncated]";
 const MAX_PENDING_UNVERIFIED_DM_ROWS: usize = 256;
+const MAX_CATCHUP_DM_SCAN_ROWS: usize = crate::server::rider_inbox::MAX_UNREAD_HOLDS_PER_RIDER * 8;
 const PENDING_UNVERIFIED_DM_MAX_AGE: Duration = Duration::from_millis(DM_WAKE_MAX_AGE_MS);
 const PENDING_UNVERIFIED_DM_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 const HISTORY_QUERY_PAGE_SIZE: usize = 50;
@@ -1641,7 +1642,7 @@ fn sanitize_in_flight_records(
         if rec.row_id == 0
             || rec.harness_label.is_empty()
             || rec.sender_id.is_empty()
-            || is_in_flight_record_expired(&rec, now_unix)
+            || (!rec.reply_channel.is_dm() && is_in_flight_record_expired(&rec, now_unix))
         {
             continue;
         }
@@ -3600,7 +3601,11 @@ fn fetch_dm_rows_in_range(
         let q = HistoryQuery {
             scope: None,
             scope_kind: Some(dm_kind),
-            since_ms: catchup_cutoff_ms,
+            since_ms: if catchup_cutoff_ms.is_some() {
+                None
+            } else {
+                catchup_cutoff_ms
+            },
             until_ms: None,
             limit: HISTORY_QUERY_PAGE_SIZE,
             before_id,
@@ -3627,6 +3632,7 @@ fn fetch_dm_rows_in_range(
         if reached_prev
             || batch_len < HISTORY_QUERY_PAGE_SIZE
             || min_id <= prev_id.saturating_add(1)
+            || (catchup_cutoff_ms.is_some() && found.len() >= MAX_CATCHUP_DM_SCAN_ROWS)
         {
             break;
         }
@@ -5210,6 +5216,46 @@ async fn recover_in_flight_wakes(
         }
         let now_unix = unix_now_secs();
         if is_in_flight_record_expired(&rec, now_unix) {
+            if rec.reply_channel.is_dm() {
+                if let Some(entry) = entries
+                    .iter()
+                    .find(|e| e.label == rec.harness_label)
+                    .cloned()
+                {
+                    let row_id_i64 = i64::try_from(rec.row_id).unwrap_or(0);
+                    if row_id_i64 > 0
+                        && !is_wake_row_already_read(
+                            &ctx.rider_inbox,
+                            data_dir.as_deref(),
+                            &entry.label,
+                            &entry.sub_agent_id,
+                            rec.row_id,
+                            rec.row_id,
+                        )
+                        .await
+                    {
+                        hold_stale_dm_unread(&ctx.rider_inbox, &entry.sub_agent_id, row_id_i64)
+                            .await;
+                        let sender = resolve_in_flight_sender(&entries, &rec, &ctx.local_agent_hex);
+                        emit_foreign_wake_audit_with_meta(
+                            &ctx.registry,
+                            ForeignWakeAuditMeta {
+                                harness_label: &entry.label,
+                                bin: &entry.bin,
+                                adapter: adapter_name_for_entry(&entry),
+                                sender_agent_id: sender.full_id(),
+                                profile: entry.foreign_wake_profile,
+                                tools_off_flags: &[],
+                                channel: "dm",
+                                auth_source: &ForeignWakeAuthSource::Unknown,
+                            },
+                            "stale_dm",
+                            now_unix,
+                        )
+                        .await;
+                    }
+                }
+            }
             let _ =
                 clear_in_flight_unlocked(&ctx.registry, rec.row_id, &rec.harness_label, now_unix)
                     .await;
@@ -5707,6 +5753,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         return;
     }
     let persisted_cursor = ctx.registry.lock().await.persisted_cursor();
+    let data_dir = ctx.registry.lock().await.data_dir();
     let (mut last_seen_id, mut first_iteration, mut catchup_pending) = match persisted_cursor {
         Some(saved) => (saved, true, true),
         None => {
@@ -5907,7 +5954,8 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     let Some(removed) = pending_dm_rows.remove(&deferred_id) else {
                         continue;
                     };
-                    if !is_dm_within_wake_max_age(&removed.row.record, now_ms) {
+                    let recheck_now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
+                    if !is_dm_within_wake_max_age(&removed.row.record, recheck_now_ms) {
                         settle_stale_dm_row(&ctx, &dedupe, target_entry, &removed.row, &candidate)
                             .await;
                         let sender_id = candidate
@@ -5993,11 +6041,6 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     });
                 }
                 Scope::Dm(_) => {
-                    if let Some(cutoff_ms) = catchup_cutoff_ms {
-                        if row.record.seen_at_ms < cutoff_ms {
-                            continue;
-                        }
-                    }
                     let Some(target_sub) = extract_dm_target_sub_agent(&row.record) else {
                         continue;
                     };
@@ -6014,29 +6057,50 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     {
                         DmWakeCandidateOutcome::Candidate(candidate) => {
                             if !is_dm_within_wake_max_age(&row.record, now_ms) {
-                                settle_stale_dm_row(&ctx, &dedupe, target_entry, &row, &candidate)
+                                let already_read_by_cursor = match u64::try_from(row.id) {
+                                    Ok(rid) => {
+                                        effective_read_cursor(
+                                            &ctx.rider_inbox,
+                                            data_dir.as_deref(),
+                                            &target_entry.label,
+                                            &target_entry.sub_agent_id,
+                                        )
+                                        .await
+                                            >= rid
+                                    }
+                                    Err(_) => false,
+                                };
+                                if !already_read_by_cursor {
+                                    settle_stale_dm_row(
+                                        &ctx,
+                                        &dedupe,
+                                        target_entry,
+                                        &row,
+                                        &candidate,
+                                    )
                                     .await;
-                                let sender_id = candidate
-                                    .sender_sub
-                                    .as_deref()
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(&candidate.author);
-                                emit_foreign_wake_audit_with_meta(
-                                    &ctx.registry,
-                                    ForeignWakeAuditMeta {
-                                        harness_label: &target_entry.label,
-                                        bin: &target_entry.bin,
-                                        adapter: adapter_name_for_entry(target_entry),
-                                        sender_agent_id: sender_id,
-                                        profile: target_entry.foreign_wake_profile,
-                                        tools_off_flags: &[],
-                                        channel: "dm",
-                                        auth_source: &ForeignWakeAuthSource::Unknown,
-                                    },
-                                    "stale_dm",
-                                    now_unix,
-                                )
-                                .await;
+                                    let sender_id = candidate
+                                        .sender_sub
+                                        .as_deref()
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(&candidate.author);
+                                    emit_foreign_wake_audit_with_meta(
+                                        &ctx.registry,
+                                        ForeignWakeAuditMeta {
+                                            harness_label: &target_entry.label,
+                                            bin: &target_entry.bin,
+                                            adapter: adapter_name_for_entry(target_entry),
+                                            sender_agent_id: sender_id,
+                                            profile: target_entry.foreign_wake_profile,
+                                            tools_off_flags: &[],
+                                            channel: "dm",
+                                            auth_source: &ForeignWakeAuthSource::Unknown,
+                                        },
+                                        "stale_dm",
+                                        now_unix,
+                                    )
+                                    .await;
+                                }
                                 continue;
                             }
                             if is_auto_reply_body(&candidate.body) {
@@ -6059,8 +6123,32 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                             });
                         }
                         DmWakeCandidateOutcome::Defer { .. } => {
-                            let target_sub_id = target_entry.sub_agent_id.clone();
-                            insert_pending_dm_row(&mut pending_dm_rows, row, target_sub_id);
+                            if !is_dm_within_wake_max_age(&row.record, now_ms) {
+                                let already_read_by_cursor = match u64::try_from(row.id) {
+                                    Ok(rid) => {
+                                        effective_read_cursor(
+                                            &ctx.rider_inbox,
+                                            data_dir.as_deref(),
+                                            &target_entry.label,
+                                            &target_entry.sub_agent_id,
+                                        )
+                                        .await
+                                            >= rid
+                                    }
+                                    Err(_) => false,
+                                };
+                                if !already_read_by_cursor {
+                                    hold_stale_dm_unread(
+                                        &ctx.rider_inbox,
+                                        &target_entry.sub_agent_id,
+                                        row.id,
+                                    )
+                                    .await;
+                                }
+                            } else {
+                                let target_sub_id = target_entry.sub_agent_id.clone();
+                                insert_pending_dm_row(&mut pending_dm_rows, row, target_sub_id);
+                            }
                         }
                         DmWakeCandidateOutcome::Ignore => {}
                     }
@@ -6181,11 +6269,6 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
             }
         }
 
-        let data_dir = if matched.iter().any(|item| item.was_cert_deferred) {
-            ctx.registry.lock().await.data_dir()
-        } else {
-            None
-        };
         let mut batch_jobs = Vec::new();
         let mut skipped_duplicate_dm_acks: Vec<(String, String, u64)> = Vec::new();
         for item in matched {

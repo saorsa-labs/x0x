@@ -4083,6 +4083,42 @@ async fn issue_claude_rider_actor(rig: &DmWakeRig) -> crate::server::rider_auth:
     }
 }
 
+async fn issue_claude_rider_actor_at(
+    rig: &DmWakeRig,
+    now_unix: u64,
+    ttl_secs: u64,
+) -> crate::server::rider_auth::ActorContext {
+    let (_tok, record) = rig
+        .state
+        .rider_tokens
+        .lock()
+        .await
+        .issue(
+            rig.claude_sub_hex.clone(),
+            vec![DM_TEST_GROUP.to_string()],
+            Some("claude-test".to_string()),
+            ttl_secs,
+            "00".repeat(32),
+            None,
+            None,
+            now_unix,
+            vec![
+                "inbox:read".to_string(),
+                "dm:read".to_string(),
+                "dm:send".to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+    crate::server::rider_auth::ActorContext::Rider {
+        sub_agent_id: record.sub_agent_id,
+        token_id: record.token_id,
+        token_hash: record.token_hash,
+        groups: record.groups,
+        scopes: record.scopes,
+    }
+}
+
 async fn fetch_unread_inbox_items(
     rig: &DmWakeRig,
     actor: &crate::server::rider_auth::ActorContext,
@@ -4344,6 +4380,93 @@ async fn stale_duplicate_of_woken_dm_is_acked_not_held() {
             .is_row_acked(&rig.claude_sub_hex, late_u64)
             .unwrap(),
         "stale duplicate row must be marked read"
+    );
+}
+
+#[tokio::test]
+async fn already_acked_stale_dm_on_live_scan_is_not_held_unread() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.same_owner_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.enroll_machine(peer.machine_id).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+    let claude = issue_claude_rider_actor(&rig).await;
+
+    let harnesses_path = rig.dir.path().join("l1-acked-stale-dm.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let stale_ms = now_ms - i64::try_from(DM_WAKE_MAX_AGE_MS).unwrap() - 60_000;
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "already acked stale dm",
+    );
+    let (stale_dm_row, _) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload,
+        b"l1-acked-stale-artifact".to_vec(),
+        *b"req-l1-ackd-stl1",
+        stale_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+
+    // Rider explicitly acks up_to_id = stale_dm_row before the supervisor scans it.
+    let ack_req: crate::server::routes::rider::RiderAckRequest =
+        serde_json::from_value(serde_json::json!({ "up_to_id": stale_dm_row })).unwrap();
+    let ack_resp = crate::server::routes::rider::rider_inbox_ack(
+        State(Arc::clone(&rig.state)),
+        axum::extract::Extension(claude.clone()),
+        Json(ack_req),
+    )
+    .await;
+    assert_eq!(ack_resp.status(), StatusCode::OK);
+
+    // Let the supervisor scan past it.
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_cursor(&registry, stale_dm_row).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        rig.inbox
+            .unread_holds(&rig.claude_sub_hex)
+            .unwrap()
+            .is_empty(),
+        "already-acked stale DM must not be re-held as unread"
+    );
+    assert!(
+        fetch_unread_inbox_items(&rig, &claude).await.is_empty(),
+        "already-acked stale DM must not appear in inbox"
     );
 }
 
@@ -4673,4 +4796,279 @@ async fn owner_direct_dm_wake_failure_notice_states_dm_was_delivered() {
         assert!(logged.contains("wake failed"), "got: {logged:?}");
         assert!(!logged.contains("harness\nsend\n"), "got: {logged:?}");
     }
+}
+
+#[tokio::test]
+async fn in_flight_dm_expired_across_restart_stays_unread_after_group_ack() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.same_owner_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.enroll_machine(peer.machine_id).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+    let claude =
+        issue_claude_rider_actor_at(&rig, unix_now_secs().saturating_sub(1_800), 7_200).await;
+
+    let harnesses_path = rig.dir.path().join("in-flight-expired-hold.json");
+    let now_unix = unix_now_secs();
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let stale_ms = now_ms - i64::try_from(DM_WAKE_MAX_AGE_MS).unwrap() - 120_000;
+
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let sender_sub_hex = hex::encode(sender_sub.agent_id().as_bytes());
+    let payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "expired in-flight dm",
+    );
+    let (dm_row, _) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload,
+        b"in-flight-expd-hold".to_vec(),
+        *b"req-inflt-expd01",
+        stale_ms,
+        stale_ms,
+        Direction::Inbound,
+    );
+
+    let mut reg = HarnessRegistry::load(harnesses_path.clone()).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    reg.advance_cursor(dm_row, now_unix).await.unwrap();
+    reg.record_in_flight(
+        InFlightWakeRecord {
+            row_id: u64::try_from(dm_row).unwrap(),
+            harness_label: "claude".to_string(),
+            sender_id: sender_sub_hex.clone(),
+            same_owner: true,
+            sender_daemon_id: Some(peer.daemon_hex.clone()),
+            sender_user_id: None,
+            reply_channel: ReplyChannel::Dm {
+                daemon: peer.daemon_hex.clone(),
+                sub_agent: Some(sender_sub_hex),
+            },
+            attempts: 1,
+            started_unix: now_unix.saturating_sub(IN_FLIGHT_RECORD_MAX_AGE_SECS + 120),
+        },
+        now_unix,
+    )
+    .await
+    .unwrap();
+    drop(reg);
+
+    let registry = Arc::new(Mutex::new(HarnessRegistry::load(harnesses_path).await));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert!(
+        exec.recorded.wakes.lock().unwrap().is_empty(),
+        "expired in-flight DM must not trigger a wake on restart"
+    );
+
+    let now_after = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let mention_row = insert_encrypted_mention_row(
+        &rig.history,
+        DM_TEST_GROUP,
+        "group-after-expired-inflight",
+        &rig.local_hex(),
+        None,
+        &rig.claude_sub_hex,
+        "@claude wake",
+        now_after,
+        now_after,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    let job = exec.jobs.lock().unwrap()[0].clone();
+    assert!(
+        !job.reply_channel.is_dm(),
+        "group mention must wake via group channel"
+    );
+    assert!(
+        send_reply_and_ack_for_channel(
+            &rig.inbox,
+            &rig.claude_sub_hex,
+            job.row_id,
+            Some(&job.row_msg_id),
+            &job.reply_channel,
+            || async { true },
+        )
+        .await
+    );
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        rig.inbox.get_cursor(&rig.claude_sub_hex).unwrap() >= u64::try_from(mention_row).unwrap(),
+        "group mention must advance inbox cursor"
+    );
+    let unread = fetch_unread_inbox_items(&rig, &claude).await;
+    assert_eq!(
+        unread.iter().map(decode_item_body).collect::<Vec<_>>(),
+        vec!["expired in-flight dm".to_string()],
+        "expired in-flight DM must stay unread after group ack"
+    );
+    assert_eq!(unread[0]["acked"].as_bool(), Some(false));
+
+    let ack_req: crate::server::routes::rider::RiderAckRequest =
+        serde_json::from_value(serde_json::json!({ "up_to_id": dm_row })).unwrap();
+    let ack_resp = crate::server::routes::rider::rider_inbox_ack(
+        State(Arc::clone(&rig.state)),
+        axum::extract::Extension(claude.clone()),
+        Json(ack_req),
+    )
+    .await;
+    assert_eq!(ack_resp.status(), StatusCode::OK);
+    assert!(
+        fetch_unread_inbox_items(&rig, &claude).await.is_empty(),
+        "expired in-flight DM must be cleared after rider ack"
+    );
+}
+
+#[tokio::test]
+async fn restart_catchup_stale_dm_below_tip_stays_unread_after_group_ack() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.same_owner_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.enroll_machine(peer.machine_id).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+    let claude =
+        issue_claude_rider_actor_at(&rig, unix_now_secs().saturating_sub(1_800), 7_200).await;
+
+    let harnesses_path = rig.dir.path().join("catchup-stale-dm-hold.json");
+    let now_unix = unix_now_secs();
+
+    let mut reg = HarnessRegistry::load(harnesses_path.clone()).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    reg.advance_cursor(0, now_unix).await.unwrap();
+    drop(reg);
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let stale_ms = now_ms - i64::try_from(DM_WAKE_MAX_AGE_MS).unwrap() - 120_000;
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "catchup stale dm",
+    );
+    let (stale_dm_row, _) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload,
+        b"catchup-stale-dm-hold".to_vec(),
+        *b"req-catchup-stl1",
+        stale_ms,
+        stale_ms,
+        Direction::Inbound,
+    );
+    let mention_row = insert_encrypted_mention_row(
+        &rig.history,
+        DM_TEST_GROUP,
+        "catchup-group-mention",
+        &rig.local_hex(),
+        None,
+        &rig.claude_sub_hex,
+        "@claude wake after stale",
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+
+    let registry = Arc::new(Mutex::new(HarnessRegistry::load(harnesses_path).await));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    let job = exec.jobs.lock().unwrap()[0].clone();
+    assert_eq!(
+        job.row_id,
+        u64::try_from(mention_row).unwrap(),
+        "stale DM must not wake; only the group mention should fire"
+    );
+    assert!(
+        !job.reply_channel.is_dm(),
+        "group mention must wake via group channel"
+    );
+    assert!(
+        send_reply_and_ack_for_channel(
+            &rig.inbox,
+            &rig.claude_sub_hex,
+            job.row_id,
+            Some(&job.row_msg_id),
+            &job.reply_channel,
+            || async { true },
+        )
+        .await
+    );
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        rig.inbox.get_cursor(&rig.claude_sub_hex).unwrap() >= u64::try_from(mention_row).unwrap(),
+        "group mention must advance inbox cursor"
+    );
+    let unread = fetch_unread_inbox_items(&rig, &claude).await;
+    assert_eq!(
+        unread.iter().map(decode_item_body).collect::<Vec<_>>(),
+        vec!["catchup stale dm".to_string()],
+        "stale catchup DM must stay unread after group ack"
+    );
+    assert_eq!(unread[0]["acked"].as_bool(), Some(false));
+
+    let ack_req: crate::server::routes::rider::RiderAckRequest =
+        serde_json::from_value(serde_json::json!({ "up_to_id": stale_dm_row })).unwrap();
+    let ack_resp = crate::server::routes::rider::rider_inbox_ack(
+        State(Arc::clone(&rig.state)),
+        axum::extract::Extension(claude.clone()),
+        Json(ack_req),
+    )
+    .await;
+    assert_eq!(ack_resp.status(), StatusCode::OK);
+    assert!(
+        fetch_unread_inbox_items(&rig, &claude).await.is_empty(),
+        "stale catchup DM must be cleared after rider ack"
+    );
 }

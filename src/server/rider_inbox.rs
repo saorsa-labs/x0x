@@ -142,6 +142,59 @@ impl RiderInboxStore {
         Ok(u64::try_from(current).unwrap_or(0))
     }
 
+    /// Atomically advance the cursor and release unread holds up to `clamped_up_to_id`.
+    /// Use this for explicit rider acks only; the supervisor group-mention path must NOT
+    /// release holds (use `ack_up_to` directly instead).
+    ///
+    /// Critical invariant: holds are released up to `target` (the requested id), NOT
+    /// `current` (the post-upsert cursor). If the cursor is already ahead of `target`,
+    /// only holds at or below `target` are released — a hold above `target` survives.
+    pub(super) fn ack_up_to_and_release_holds(
+        &self,
+        sub_agent_id: &str,
+        clamped_up_to_id: u64,
+        now_ms: u64,
+    ) -> Result<u64, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "rider_inbox mutex poisoned".to_string())?;
+        let target = i64::try_from(clamped_up_to_id).unwrap_or(i64::MAX);
+        let ts = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin ack_up_to_and_release_holds tx: {e}"))?;
+        tx.execute(
+            "INSERT INTO rider_cursors (sub_agent_id, last_acked_id, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(sub_agent_id) DO UPDATE SET
+                 last_acked_id = CASE
+                     WHEN excluded.last_acked_id > rider_cursors.last_acked_id
+                     THEN excluded.last_acked_id
+                     ELSE rider_cursors.last_acked_id
+                 END,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![sub_agent_id, target, ts],
+        )
+        .map_err(|e| format!("ack_up_to_and_release_holds cursor upsert: {e}"))?;
+        let current: i64 = tx
+            .query_row(
+                "SELECT last_acked_id FROM rider_cursors WHERE sub_agent_id = ?1",
+                params![sub_agent_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("ack_up_to_and_release_holds read cursor: {e}"))?;
+        tx.execute(
+            "DELETE FROM rider_unread_holds
+             WHERE sub_agent_id = ?1 AND history_row_id <= ?2",
+            params![sub_agent_id, target],
+        )
+        .map_err(|e| format!("ack_up_to_and_release_holds release holds: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit ack_up_to_and_release_holds: {e}"))?;
+        Ok(u64::try_from(current).unwrap_or(0))
+    }
+
     pub(super) fn ack_msg_ids(
         &self,
         sub_agent_id: &str,
@@ -242,25 +295,6 @@ impl RiderInboxStore {
             .flatten()
             .filter_map(|id| u64::try_from(id).ok())
             .collect())
-    }
-
-    /// Release unread holds up to `up_to_id` after an explicit rider ack.
-    pub(super) fn release_unread_holds_up_to(
-        &self,
-        sub_agent_id: &str,
-        up_to_id: u64,
-    ) -> Result<usize, String> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| "rider_inbox mutex poisoned".to_string())?;
-        let upper = i64::try_from(up_to_id).unwrap_or(i64::MAX);
-        conn.execute(
-            "DELETE FROM rider_unread_holds
-             WHERE sub_agent_id = ?1 AND history_row_id <= ?2",
-            params![sub_agent_id, upper],
-        )
-        .map_err(|e| format!("release unread holds: {e}"))
     }
 
     pub(super) fn acked_msg_ids_in_range(
@@ -544,7 +578,15 @@ mod tests {
         let reopened = RiderInboxStore::open(&db).unwrap();
         assert_eq!(reopened.unread_holds(&sub).unwrap(), vec![10, 20, 30]);
 
-        assert_eq!(reopened.release_unread_holds_up_to(&sub, 10).unwrap(), 1);
+        // ack_up_to_and_release_holds with up_to_id=10 when cursor is already at 99:
+        // cursor must stay at 99 (monotonic), only holds <= 10 are released.
+        let updated_cursor = reopened
+            .ack_up_to_and_release_holds(&sub, 10, 2_500)
+            .unwrap();
+        assert_eq!(
+            updated_cursor, 99,
+            "cursor must not regress when acking below current position"
+        );
         assert_eq!(reopened.unread_holds(&sub).unwrap(), vec![20, 30]);
 
         reopened
