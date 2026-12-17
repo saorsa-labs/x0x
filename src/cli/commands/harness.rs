@@ -3141,10 +3141,13 @@ mod enrol_owner_tests {
         let custom_exe = make_dummy_exec(bin_dir.path(), "mycli");
         write_custom_profile_toml(data_dir.path(), "mycli", "mycli", &custom_exe);
 
-        // Also check resolve_enrol_bin_path accepts custom bin names (never 6-bin allowlist error).
-        let (bp, warn) = resolve_enrol_bin_path("mycli", custom_exe.to_str()).unwrap();
-        assert_eq!(bp.as_deref(), custom_exe.to_str());
-        assert!(warn.is_none());
+        // Custom profiles carry their own bin path and never go through
+        // resolve_enrol_bin_path; called directly it refuses a non-built-in bin
+        // and points at the custom profile directory.
+        let err = resolve_enrol_bin_path("mycli", custom_exe.to_str())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("harness-profiles"), "{err}");
 
         let (base_url, captured, tx) = spawn_capturing_harness_server().await;
         let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).unwrap();
