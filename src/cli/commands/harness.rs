@@ -114,26 +114,14 @@ fn profile_bin_name_matches(path: &Path, expected_bin: &str) -> bool {
 }
 
 fn builtin_adapters_display() -> String {
-    crate::harness_adapter::BUILTIN_PROFILES
-        .iter()
-        .map(|p| match p.verification {
-            crate::harness_adapter::Verification::Unverified { .. } => {
-                format!("{} (requires --accept-unverified)", p.name)
-            }
-            crate::harness_adapter::Verification::Legacy => {
-                format!("{} (bin: {})", p.name, p.bin)
-            }
-            _ => p.name.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    x0x_api::harness::builtin_adapters_display()
 }
 
 fn custom_profiles_hint(data_dir: &Path) -> String {
     format!(
         "{}/<name>.toml",
         data_dir
-            .join(crate::harness_adapter::custom::CUSTOM_PROFILES_DIR)
+            .join(x0x_api::harness::CUSTOM_PROFILES_DIR)
             .display()
     )
 }
@@ -158,7 +146,10 @@ pub struct EnrolAdapterOptions<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedEnrolAdapter {
-    profile: crate::harness_adapter::ResolvedProfile,
+    name: String,
+    bin: String,
+    has_foreign_text_only: bool,
+    is_custom: bool,
     /// Value to send as `"adapter"` on `POST /owner/harnesses`; `None` when inferred from `bin`.
     explicit_adapter: Option<String>,
     warnings: Vec<String>,
@@ -172,10 +163,12 @@ fn resolve_enrol_adapter(
     explicit_bin_path: Option<&str>,
     accept_unverified: bool,
 ) -> Result<ResolvedEnrolAdapter> {
-    use crate::harness_adapter::{
-        builtin, custom, find_builtin, infer_builtin_for_bin, load_custom_profile,
-        CustomProfileError, ResolvedProfile, Verification,
+    use x0x_api::harness::{
+        find_builtin_adapter, infer_builtin_adapter_for_bin, is_builtin_bin,
+        BuiltinAdapterVerification,
     };
+
+    use super::harness_custom_profile::{load_custom_profile, CliCustomProfileError};
 
     if let Some(raw_adapter) = explicit_adapter {
         if raw_adapter.is_empty() {
@@ -185,7 +178,7 @@ fn resolve_enrol_adapter(
                 custom_profiles_hint(data_dir)
             );
         }
-        if let Some(builtin_profile) = find_builtin(raw_adapter) {
+        if let Some(builtin_profile) = find_builtin_adapter(raw_adapter) {
             if let Some(bin_override) = explicit_bin {
                 if bin_override != builtin_profile.bin {
                     bail!(
@@ -197,7 +190,9 @@ fn resolve_enrol_adapter(
                 }
             }
             let mut warnings = Vec::new();
-            if let Verification::Unverified { docs_url } = builtin_profile.verification {
+            if let BuiltinAdapterVerification::Unverified { docs_url } =
+                builtin_profile.verification
+            {
                 if !accept_unverified {
                     bail!(
                         "adapter {:?} is unverified (docs: {docs_url}) and runs tools without asking for approval in execute mode; re-run with --adapter {} --accept-unverified to proceed",
@@ -210,11 +205,14 @@ fn resolve_enrol_adapter(
                     builtin_profile.name
                 ));
             }
-            let inferred_same = infer_builtin_for_bin(builtin_profile.bin)
+            let inferred_same = infer_builtin_adapter_for_bin(builtin_profile.bin)
                 .is_some_and(|p| p.name == builtin_profile.name);
             let explicit_adapter = (!inferred_same).then(|| builtin_profile.name.to_string());
             return Ok(ResolvedEnrolAdapter {
-                profile: ResolvedProfile::from_builtin(builtin_profile),
+                name: builtin_profile.name.to_string(),
+                bin: builtin_profile.bin.to_string(),
+                has_foreign_text_only: builtin_profile.has_foreign_text_only,
+                is_custom: false,
                 explicit_adapter,
                 warnings,
             });
@@ -249,12 +247,15 @@ fn resolve_enrol_adapter(
                 }
                 let explicit_name = custom.name.clone();
                 return Ok(ResolvedEnrolAdapter {
-                    profile: ResolvedProfile::from_custom(custom),
+                    name: custom.name,
+                    bin: custom.bin,
+                    has_foreign_text_only: false,
+                    is_custom: true,
                     explicit_adapter: Some(explicit_name),
                     warnings,
                 });
             }
-            Err(CustomProfileError::NotFound(path)) => {
+            Err(CliCustomProfileError::NotFound(path)) => {
                 bail!(
                     "unknown harness adapter {raw_adapter:?} (no custom profile at {}); built-in adapters: {}; custom profiles live at {}",
                     path.display(),
@@ -262,7 +263,7 @@ fn resolve_enrol_adapter(
                     custom_profiles_hint(data_dir)
                 );
             }
-            Err(CustomProfileError::Validation {
+            Err(CliCustomProfileError::Validation {
                 field: "name",
                 detail,
             }) => {
@@ -279,19 +280,21 @@ fn resolve_enrol_adapter(
     let bin = explicit_bin
         .map(str::to_string)
         .unwrap_or_else(|| default_bin_for_label(label));
-    if let Some(builtin_profile) = infer_builtin_for_bin(&bin) {
+    if let Some(builtin_profile) = infer_builtin_adapter_for_bin(&bin) {
         return Ok(ResolvedEnrolAdapter {
-            profile: ResolvedProfile::from_builtin(builtin_profile),
+            name: builtin_profile.name.to_string(),
+            bin: builtin_profile.bin.to_string(),
+            has_foreign_text_only: builtin_profile.has_foreign_text_only,
+            is_custom: false,
             explicit_adapter: None,
             warnings: Vec::new(),
         });
     }
-    if builtin::is_builtin_bin(&bin) {
+    if is_builtin_bin(&bin) {
         bail!(
             "harness bin {bin:?} is unverified and is never inferred automatically; re-run with --adapter {bin} --accept-unverified (warning: {bin} runs tools without asking for approval in execute mode)"
         );
     }
-    let _ = custom::CUSTOM_PROFILES_DIR;
     bail!(
         "unsupported harness bin {bin:?}; built-in adapters: {}; or add a custom profile at {} and pass --adapter <name>",
         builtin_adapters_display(),
@@ -301,7 +304,7 @@ fn resolve_enrol_adapter(
 
 /// Resolve `(allow_foreign_wake, foreign_wake_profile)` for `x0x harness enrol`.
 ///
-/// Uses `harness_adapter::default_cross_owner`: defaults ON (`TextOnly`) only when the
+/// Uses `x0x_api::harness::cross_owner_default`: defaults ON (`TextOnly`) only when the
 /// adapter has a verified cross-owner text-only spec (`claude` in 0.65), else OFF.
 /// Rejects invalid profile names (there is no `full` / full-tools mode) and rejects
 /// `--foreign-wake-profile text-only` for adapters without a verified text-only spec.
@@ -311,10 +314,10 @@ pub fn resolve_enrol_foreign_wake(
     no_foreign_wake: bool,
     foreign_wake_profile: Option<&str>,
 ) -> Result<(bool, ForeignWakeProfile)> {
-    let canonical = crate::harness_adapter::find_builtin(adapter_or_bin)
-        .or_else(|| crate::harness_adapter::infer_builtin_for_bin(adapter_or_bin))
+    let canonical = x0x_api::harness::find_builtin_adapter(adapter_or_bin)
+        .or_else(|| x0x_api::harness::infer_builtin_adapter_for_bin(adapter_or_bin))
         .map_or(adapter_or_bin, |p| p.name);
-    let (default_allow, default_profile) = crate::harness_adapter::default_cross_owner(canonical);
+    let (default_allow, default_profile) = x0x_api::harness::cross_owner_default(canonical);
     let effective_allow = if allow_foreign_wake {
         true
     } else if no_foreign_wake {
@@ -330,9 +333,8 @@ pub fn resolve_enrol_foreign_wake(
         None => default_profile,
     };
     if effective_profile == ForeignWakeProfile::TextOnly {
-        let has_spec = crate::harness_adapter::find_builtin(canonical)
-            .and_then(|p| p.foreign_text_only)
-            .is_some();
+        let has_spec = x0x_api::harness::find_builtin_adapter(canonical)
+            .is_some_and(|p| p.has_foreign_text_only);
         if !has_spec {
             bail!(
                 "adapter {canonical:?} has no verified text-only spec for cross-owner wake; only adapters with a verified text-only spec (claude) support --foreign-wake-profile text-only"
@@ -839,15 +841,15 @@ pub(crate) async fn enrol_rider(
         adapter_opts.accept_unverified,
     )?;
     if foreign_wake_profile == ForeignWakeProfile::TextOnly
-        && resolved_adapter.profile.foreign_text_only.is_none()
+        && !resolved_adapter.has_foreign_text_only
     {
         bail!(
             "adapter {:?} has no verified text-only spec for cross-owner wake",
-            resolved_adapter.profile.name
+            resolved_adapter.name
         );
     }
-    let resolved_bin = resolved_adapter.profile.bin.clone();
-    let (resolved_bin_path, bin_warning) = if resolved_adapter.profile.custom_bin_path.is_some() {
+    let resolved_bin = resolved_adapter.bin.clone();
+    let (resolved_bin_path, bin_warning) = if resolved_adapter.is_custom {
         (None, None)
     } else {
         resolve_enrol_bin_path(&resolved_bin, bin_path)?
@@ -2909,7 +2911,7 @@ mod enrol_owner_tests {
     }
 
     fn write_custom_profile_toml(data_dir: &Path, name: &str, bin: &str, bin_path: &Path) {
-        let profiles_dir = data_dir.join(crate::harness_adapter::custom::CUSTOM_PROFILES_DIR);
+        let profiles_dir = data_dir.join(x0x_api::harness::CUSTOM_PROFILES_DIR);
         std::fs::create_dir_all(&profiles_dir).unwrap();
         #[cfg(unix)]
         {
@@ -2962,8 +2964,8 @@ mod enrol_owner_tests {
             let data_dir = tempfile::tempdir().unwrap();
             let resolved =
                 resolve_enrol_adapter(data_dir.path(), label, None, None, None, false).unwrap();
-            assert_eq!(resolved.profile.name, expected_adapter);
-            assert_eq!(resolved.profile.bin, bin);
+            assert_eq!(resolved.name, expected_adapter);
+            assert_eq!(resolved.bin, bin);
             assert_eq!(resolved.explicit_adapter, None);
 
             // Also verify explicit --adapter for an inferred profile omits "adapter".
@@ -3434,7 +3436,7 @@ pub async fn renew(
         });
     let is_custom_adapter = existing_adapter
         .as_deref()
-        .is_some_and(|a| crate::harness_adapter::find_builtin(a).is_none());
+        .is_some_and(|a| x0x_api::harness::find_builtin_adapter(a).is_none());
     let carry_bin_path = if is_custom_adapter {
         None
     } else {
@@ -3443,10 +3445,10 @@ pub async fn renew(
             .filter(|p| is_executable_file(Path::new(p)))
     };
     let accept_unverified = existing_adapter.as_deref().is_some_and(|a| {
-        crate::harness_adapter::find_builtin(a).is_some_and(|p| {
+        x0x_api::harness::find_builtin_adapter(a).is_some_and(|p| {
             matches!(
                 p.verification,
-                crate::harness_adapter::Verification::Unverified { .. }
+                x0x_api::harness::BuiltinAdapterVerification::Unverified { .. }
             )
         })
     });
@@ -3557,10 +3559,12 @@ pub async fn foreign_wake(
 }
 
 fn enrich_harness_list_response(resp: &mut serde_json::Value, data_dir: Option<&Path>) {
-    use crate::harness_adapter::{
-        adapter_name as resolve_adapter_name, builtin, find_builtin, infer_builtin_for_bin,
-        load_custom_profile, AdapterEntry, Verification,
+    use x0x_api::harness::{
+        find_builtin_adapter, infer_builtin_adapter_for_bin, is_builtin_bin, resolve_adapter_name,
+        BuiltinAdapterVerification,
     };
+
+    use super::harness_custom_profile::load_custom_profile;
 
     let Some(items) = resp.get_mut("harnesses").and_then(|v| v.as_array_mut()) else {
         return;
@@ -3570,11 +3574,6 @@ fn enrich_harness_list_response(resp: &mut serde_json::Value, data_dir: Option<&
         let Some(obj) = item.as_object_mut() else {
             continue;
         };
-        let label = obj
-            .get("label")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
         let bin = obj
             .get("bin")
             .and_then(|v| v.as_str())
@@ -3594,14 +3593,7 @@ fn enrich_harness_list_response(resp: &mut serde_json::Value, data_dir: Option<&
             .and_then(|v| serde_json::from_value::<ForeignWakeProfile>(v.clone()).ok())
             .unwrap_or_default();
 
-        let entry_view = AdapterEntry {
-            label: &label,
-            bin: &bin,
-            adapter: explicit_adapter.as_deref(),
-            allow_foreign_wake,
-            foreign_wake_profile,
-        };
-        let resolved_name = resolve_adapter_name(&entry_view).to_string();
+        let resolved_name = resolve_adapter_name(&bin, explicit_adapter.as_deref()).to_string();
 
         let mut verified = false;
         let mut verified_version: Option<&'static str> = None;
@@ -3610,7 +3602,7 @@ fn enrich_harness_list_response(resp: &mut serde_json::Value, data_dir: Option<&
         let mut warning: Option<String> = None;
 
         if let Some(ref name) = explicit_adapter {
-            if let Some(b) = find_builtin(name) {
+            if let Some(b) = find_builtin_adapter(name) {
                 if b.bin != bin {
                     verification_label = format!(
                         "unverified [WARNING: adapter/bin mismatch: expects {:?}, got {:?}]",
@@ -3621,25 +3613,22 @@ fn enrich_harness_list_response(resp: &mut serde_json::Value, data_dir: Option<&
                         b.bin
                     ));
                 } else {
-                    has_verified_spec = b.foreign_text_only.is_some();
+                    has_verified_spec = b.has_foreign_text_only;
                     match b.verification {
-                        Verification::Verified { version, .. } => {
+                        BuiltinAdapterVerification::Verified { version } => {
                             verified = true;
                             verified_version = Some(version);
                             verification_label = format!("verified ({version})");
                         }
-                        Verification::Unverified { docs_url } => {
+                        BuiltinAdapterVerification::Unverified { docs_url } => {
                             verification_label = "unverified [WARNING]".to_string();
                             warning = Some(format!(
                                 "UNVERIFIED adapter {:?}: runs tools without asking for approval in execute mode (docs: {docs_url})",
                                 b.name
                             ));
                         }
-                        Verification::Legacy => {
+                        BuiltinAdapterVerification::Legacy => {
                             verification_label = "legacy (frozen)".to_string();
-                        }
-                        Verification::Custom => {
-                            verification_label = "unverified (custom)".to_string();
                         }
                     }
                 }
@@ -3674,29 +3663,26 @@ fn enrich_harness_list_response(resp: &mut serde_json::Value, data_dir: Option<&
                     "unverified custom adapter {name:?} (same-owner only)"
                 ));
             }
-        } else if let Some(b) = infer_builtin_for_bin(&bin) {
-            has_verified_spec = b.foreign_text_only.is_some();
+        } else if let Some(b) = infer_builtin_adapter_for_bin(&bin) {
+            has_verified_spec = b.has_foreign_text_only;
             match b.verification {
-                Verification::Verified { version, .. } => {
+                BuiltinAdapterVerification::Verified { version } => {
                     verified = true;
                     verified_version = Some(version);
                     verification_label = format!("verified ({version})");
                 }
-                Verification::Legacy => {
+                BuiltinAdapterVerification::Legacy => {
                     verification_label = "legacy (frozen)".to_string();
                 }
-                Verification::Unverified { docs_url } => {
+                BuiltinAdapterVerification::Unverified { docs_url } => {
                     verification_label = "unverified [WARNING]".to_string();
                     warning = Some(format!(
                         "UNVERIFIED adapter {:?}: runs tools without asking for approval in execute mode (docs: {docs_url})",
                         b.name
                     ));
                 }
-                Verification::Custom => {
-                    verification_label = "unverified (custom)".to_string();
-                }
             }
-        } else if builtin::is_builtin_bin(&bin) {
+        } else if is_builtin_bin(&bin) {
             verification_label = "unverified [WARNING]".to_string();
             warning = Some(format!(
                 "UNVERIFIED binary {bin:?} registered without explicit adapter; wakes will be refused until re-enrolled with --adapter {bin} --accept-unverified"

@@ -3,7 +3,15 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 /// Closed allowlist of bare harness executable names.
-pub const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
+pub const ALLOWED_HARNESS_BINS: [&str; 10] = [
+    "claude", "agy", "gemini", "grok", "codex", "cursor", "pi", "omp", "droid", "amp",
+];
+
+/// Directory name under `<data_dir>` holding custom TOML harness profiles.
+pub const CUSTOM_PROFILES_DIR: &str = "harness-profiles";
+
+/// Built-in adapters that have a verified, tested cross-owner text-only spec.
+pub const FOREIGN_TEXT_ONLY_ADAPTERS: &[&str] = &["claude"];
 
 /// Default per-harness hourly wake cap.
 pub const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
@@ -135,16 +143,215 @@ impl ForeignSenderWakeOverride {
 /// today); profiles without a verified spec default to
 /// `(false, ForeignWakeProfile::Off)` and fail closed.
 pub fn default_foreign_wake_for_bin(bin: &str) -> (bool, ForeignWakeProfile) {
-    if bin == "claude" {
+    match infer_adapter_for_bin(bin) {
+        Some(adapter) => cross_owner_default(adapter),
+        None => (false, ForeignWakeProfile::Off),
+    }
+}
+
+/// Returns whether `bin` exactly matches any built-in executable name.
+pub fn is_builtin_bin_exact(bin: &str) -> bool {
+    ALLOWED_HARNESS_BINS.contains(&bin)
+}
+
+/// Returns all built-in executable names formatted as a comma-separated list.
+pub fn builtin_bins_display() -> String {
+    ALLOWED_HARNESS_BINS.join(", ")
+}
+
+/// Infers the canonical built-in adapter name for a bare executable `bin`.
+///
+/// Unverified built-ins (such as `amp`) are never inferred and return `None`.
+pub fn infer_adapter_for_bin(bin: &str) -> Option<&'static str> {
+    match bin {
+        "claude" => Some("claude"),
+        "gemini" => Some("gemini"),
+        "grok" => Some("grok"),
+        "agy" => Some("agy"),
+        "pi" => Some("pi"),
+        "omp" => Some("omp"),
+        "codex" => Some("codex"),
+        "droid" => Some("droid"),
+        "cursor" => Some("legacy"),
+        _ => None,
+    }
+}
+
+/// Enrol-time cross-owner default `(allow_foreign_wake, foreign_wake_profile)` for `adapter`.
+///
+/// Policy decision Q2-A (decided 16 Dec 2026): any adapter in
+/// [`FOREIGN_TEXT_ONLY_ADAPTERS`] defaults to `(true, ForeignWakeProfile::TextOnly)`;
+/// all others fail closed to `(false, ForeignWakeProfile::Off)`.
+pub fn cross_owner_default(adapter: &str) -> (bool, ForeignWakeProfile) {
+    if FOREIGN_TEXT_ONLY_ADAPTERS.contains(&adapter) {
         (true, ForeignWakeProfile::TextOnly)
     } else {
         (false, ForeignWakeProfile::Off)
     }
 }
 
+/// Verification provenance for a built-in harness adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinAdapterVerification {
+    /// Flags were verified against the recorded CLI version and `--help` output.
+    Verified {
+        /// CLI version string verified against `help/*.version`.
+        version: &'static str,
+    },
+    /// CLI was not installed locally; flags come from documentation only and require explicit opt-in.
+    Unverified {
+        /// Documentation URL describing the CLI flags.
+        docs_url: &'static str,
+    },
+    /// Frozen legacy fallback profile (used for `cursor`).
+    Legacy,
+}
+
+/// Pure static metadata for a built-in harness adapter exposed to CLI/API callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinAdapterInfo {
+    /// Canonical adapter name (e.g. `"claude"`, `"legacy"`).
+    pub name: &'static str,
+    /// Bare executable name (e.g. `"claude"`, `"cursor"`).
+    pub bin: &'static str,
+    /// Whether this adapter may be inferred from `bin` when `adapter` is omitted.
+    pub infer_from_bin: bool,
+    /// Verification metadata for this adapter.
+    pub verification: BuiltinAdapterVerification,
+    /// Whether this adapter has a verified cross-owner text-only launch spec.
+    pub has_foreign_text_only: bool,
+}
+
+/// Closed table of all 10 built-in adapter metadata entries.
+pub const BUILTIN_ADAPTERS: &[BuiltinAdapterInfo] = &[
+    BuiltinAdapterInfo {
+        name: "claude",
+        bin: "claude",
+        infer_from_bin: true,
+        verification: BuiltinAdapterVerification::Verified { version: "2.1.319" },
+        has_foreign_text_only: true,
+    },
+    BuiltinAdapterInfo {
+        name: "gemini",
+        bin: "gemini",
+        infer_from_bin: true,
+        verification: BuiltinAdapterVerification::Verified { version: "0.46.0" },
+        has_foreign_text_only: false,
+    },
+    BuiltinAdapterInfo {
+        name: "grok",
+        bin: "grok",
+        infer_from_bin: true,
+        verification: BuiltinAdapterVerification::Verified { version: "1.0.3" },
+        has_foreign_text_only: false,
+    },
+    BuiltinAdapterInfo {
+        name: "agy",
+        bin: "agy",
+        infer_from_bin: true,
+        verification: BuiltinAdapterVerification::Verified { version: "1.5.32" },
+        has_foreign_text_only: false,
+    },
+    BuiltinAdapterInfo {
+        name: "pi",
+        bin: "pi",
+        infer_from_bin: true,
+        verification: BuiltinAdapterVerification::Verified { version: "0.80.3" },
+        has_foreign_text_only: false,
+    },
+    BuiltinAdapterInfo {
+        name: "omp",
+        bin: "omp",
+        infer_from_bin: true,
+        verification: BuiltinAdapterVerification::Verified { version: "19.6.1" },
+        has_foreign_text_only: false,
+    },
+    BuiltinAdapterInfo {
+        name: "codex",
+        bin: "codex",
+        infer_from_bin: true,
+        verification: BuiltinAdapterVerification::Verified { version: "0.159.2" },
+        has_foreign_text_only: false,
+    },
+    BuiltinAdapterInfo {
+        name: "droid",
+        bin: "droid",
+        infer_from_bin: true,
+        verification: BuiltinAdapterVerification::Verified { version: "0.53.0" },
+        has_foreign_text_only: false,
+    },
+    BuiltinAdapterInfo {
+        name: "amp",
+        bin: "amp",
+        infer_from_bin: false,
+        verification: BuiltinAdapterVerification::Unverified {
+            docs_url: "https://ampcode.com/docs/markdown/cli/execute-mode",
+        },
+        has_foreign_text_only: false,
+    },
+    BuiltinAdapterInfo {
+        name: "legacy",
+        bin: "cursor",
+        infer_from_bin: true,
+        verification: BuiltinAdapterVerification::Legacy,
+        has_foreign_text_only: false,
+    },
+];
+
+/// Looks up a built-in adapter entry by canonical adapter `name`.
+pub fn find_builtin_adapter(name: &str) -> Option<&'static BuiltinAdapterInfo> {
+    BUILTIN_ADAPTERS.iter().find(|p| p.name == name)
+}
+
+/// Infers the built-in adapter entry for a bare `bin` name when `infer_from_bin` is true.
+///
+/// Unverified adapters (such as `amp`) have `infer_from_bin == false` and are never inferred.
+pub fn infer_builtin_adapter_for_bin(bin: &str) -> Option<&'static BuiltinAdapterInfo> {
+    BUILTIN_ADAPTERS
+        .iter()
+        .find(|p| p.infer_from_bin && p.bin == bin)
+}
+
+/// Returns whether `name` matches any built-in adapter name.
+pub fn is_builtin_adapter_name(name: &str) -> bool {
+    BUILTIN_ADAPTERS.iter().any(|p| p.name == name)
+}
+
+/// Returns whether `bin` matches any built-in executable name (case-insensitive).
+pub fn is_builtin_bin(bin: &str) -> bool {
+    BUILTIN_ADAPTERS
+        .iter()
+        .any(|p| p.bin.eq_ignore_ascii_case(bin))
+}
+
+/// Resolves the display adapter name for a harness entry from its `bin` and optional explicit `adapter`.
+pub fn resolve_adapter_name<'a>(bin: &'a str, explicit_adapter: Option<&'a str>) -> &'a str {
+    if let Some(name) = explicit_adapter.filter(|s| !s.is_empty()) {
+        return name;
+    }
+    infer_adapter_for_bin(bin).unwrap_or("unknown")
+}
+
+/// Formats all built-in adapter names for CLI error and help output.
+pub fn builtin_adapters_display() -> String {
+    BUILTIN_ADAPTERS
+        .iter()
+        .map(|p| match p.verification {
+            BuiltinAdapterVerification::Unverified { .. } => {
+                format!("{} (requires --accept-unverified)", p.name)
+            }
+            BuiltinAdapterVerification::Legacy => {
+                format!("{} (bin: {})", p.name, p.bin)
+            }
+            BuiltinAdapterVerification::Verified { .. } => p.name.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Returns whether `bin` is in [`ALLOWED_HARNESS_BINS`].
 pub fn validate_harness_bin(bin: &str) -> bool {
-    ALLOWED_HARNESS_BINS.contains(&bin)
+    is_builtin_bin_exact(bin)
 }
 
 /// Returns whether `file_name` matches `expected_bin` under Unix or Windows naming rules.
@@ -356,6 +563,106 @@ mod tests {
             default_foreign_wake_for_bin("unknown"),
             (false, ForeignWakeProfile::Off)
         );
+    }
+
+    #[test]
+    fn custom_profiles_dir_and_builtin_bin_helpers_match_contract() {
+        assert_eq!(CUSTOM_PROFILES_DIR, "harness-profiles");
+        for bin in ALLOWED_HARNESS_BINS {
+            assert!(is_builtin_bin_exact(bin));
+        }
+        assert!(!is_builtin_bin_exact("CLAUDE"));
+        assert!(!is_builtin_bin_exact("claude.exe"));
+        assert!(!is_builtin_bin_exact("sh"));
+        assert!(!is_builtin_bin_exact(""));
+        assert_eq!(builtin_bins_display(), ALLOWED_HARNESS_BINS.join(", "));
+    }
+
+    #[test]
+    fn infer_adapter_for_bin_maps_known_bins_and_skips_amp() {
+        for (bin, expected) in [
+            ("claude", Some("claude")),
+            ("gemini", Some("gemini")),
+            ("grok", Some("grok")),
+            ("agy", Some("agy")),
+            ("pi", Some("pi")),
+            ("omp", Some("omp")),
+            ("codex", Some("codex")),
+            ("droid", Some("droid")),
+            ("cursor", Some("legacy")),
+            ("amp", None),
+            ("unknown", None),
+            ("", None),
+            ("CLAUDE", None),
+        ] {
+            assert_eq!(
+                infer_adapter_for_bin(bin),
+                expected,
+                "unexpected inferred adapter for bin={bin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_owner_default_enables_claude_only() {
+        assert_eq!(
+            cross_owner_default("claude"),
+            (true, ForeignWakeProfile::TextOnly)
+        );
+        for adapter in [
+            "gemini", "grok", "agy", "pi", "omp", "codex", "droid", "amp", "legacy", "unknown",
+            "custom", "",
+        ] {
+            assert_eq!(
+                cross_owner_default(adapter),
+                (false, ForeignWakeProfile::Off),
+                "unexpected cross_owner_default for adapter={adapter:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_adapters_table_matches_allowed_bins_and_helpers() {
+        assert_eq!(BUILTIN_ADAPTERS.len(), ALLOWED_HARNESS_BINS.len());
+        for bin in ALLOWED_HARNESS_BINS {
+            assert!(
+                BUILTIN_ADAPTERS.iter().any(|p| p.bin == bin),
+                "missing BUILTIN_ADAPTERS entry for {bin}"
+            );
+            assert!(is_builtin_bin(bin));
+            assert!(is_builtin_bin(&bin.to_ascii_uppercase()));
+        }
+        for info in BUILTIN_ADAPTERS {
+            assert!(ALLOWED_HARNESS_BINS.contains(&info.bin));
+            assert!(is_builtin_adapter_name(info.name));
+            assert_eq!(find_builtin_adapter(info.name), Some(info));
+            let inferred = infer_adapter_for_bin(info.bin);
+            if info.infer_from_bin {
+                assert_eq!(inferred, Some(info.name));
+                assert_eq!(infer_builtin_adapter_for_bin(info.bin), Some(info));
+            } else {
+                assert_eq!(inferred, None);
+                assert_eq!(infer_builtin_adapter_for_bin(info.bin), None);
+            }
+            assert_eq!(
+                info.has_foreign_text_only,
+                FOREIGN_TEXT_ONLY_ADAPTERS.contains(&info.name)
+            );
+        }
+        assert!(!is_builtin_adapter_name("custom"));
+        assert!(!is_builtin_bin("mycli"));
+        assert_eq!(resolve_adapter_name("claude", None), "claude");
+        assert_eq!(resolve_adapter_name("cursor", None), "legacy");
+        assert_eq!(resolve_adapter_name("amp", None), "unknown");
+        assert_eq!(resolve_adapter_name("amp", Some("amp")), "amp");
+        assert_eq!(resolve_adapter_name("mycli", Some("mycli")), "mycli");
+        assert_eq!(resolve_adapter_name("claude", Some("")), "claude");
+
+        let display = builtin_adapters_display();
+        assert!(display.contains("amp (requires --accept-unverified)"));
+        assert!(display.contains("legacy (bin: cursor)"));
+        assert!(display.contains("claude"));
+        assert!(display.contains("droid"));
     }
 
     #[test]
