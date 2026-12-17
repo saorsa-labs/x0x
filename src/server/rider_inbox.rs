@@ -197,6 +197,24 @@ impl RiderInboxStore {
         Ok(set)
     }
 
+    pub(super) fn is_row_acked(&self, sub_agent_id: &str, row_id: u64) -> Result<bool, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "rider_inbox mutex poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT 1 FROM rider_acks WHERE sub_agent_id = ?1 AND history_row_id = ?2 LIMIT 1",
+            )
+            .map_err(|e| format!("prepare is_row_acked: {e}"))?;
+        let rid = i64::try_from(row_id).unwrap_or(i64::MAX);
+        match stmt.query_row(params![sub_agent_id, rid], |_| Ok(true)) {
+            Ok(found) => Ok(found),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+            Err(e) => Err(format!("query is_row_acked: {e}")),
+        }
+    }
+
     /// Purge all inbox cursor, ack, and veto state when a sub-agent is revoked.
     pub(super) fn purge_agent(&self, sub_agent_id: &str) -> Result<(), String> {
         let mut conn = self
@@ -370,6 +388,9 @@ mod tests {
         let acked = reopened.acked_msg_ids_in_range(&sub, 40, 70).unwrap();
         assert!(acked.contains("m1"));
         assert!(acked.contains("m2"));
+        assert!(reopened.is_row_acked(&sub, 50).unwrap());
+        assert!(reopened.is_row_acked(&sub, 60).unwrap());
+        assert!(!reopened.is_row_acked(&sub, 49).unwrap());
     }
 
     #[test]

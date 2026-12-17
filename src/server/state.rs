@@ -1150,6 +1150,7 @@ pub(super) struct DelegationFloorsPersistenceState {
 /// Shared state accessible from all route handlers.
 pub(super) struct AppState {
     pub(super) agent: Arc<Agent>,
+    pub(super) instance_name: Option<String>,
     /// The `/v1` inference backend and its gate. `None` (the default) makes
     /// every `/v1` route answer `503 inference_disabled`.
     pub(super) inference: StdRwLock<Option<Arc<crate::ai::InferenceGate>>>,
