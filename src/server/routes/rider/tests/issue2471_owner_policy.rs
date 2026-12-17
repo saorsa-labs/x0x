@@ -801,6 +801,76 @@ async fn rider_dm_identical_text_twice_on_loopback_produces_two_rows_and_two_wak
 }
 
 #[tokio::test]
+async fn rider_dm_send_skips_raw_quic_for_connected_gossip_ready_peer() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let studio = local.same_owner_daemon().await;
+
+    local
+        .state
+        .agent
+        .set_pinned_standin_strict_resolution_for_testing(true);
+    local
+        .state
+        .agent
+        .script_pinned_standin_transport_for_testing(x0x::PinnedTransportScript::connected_only(
+            &[studio.machine],
+            false,
+        ));
+    local
+        .state
+        .agent
+        .direct_messaging()
+        .mark_connected(studio.id(), studio.machine)
+        .await;
+    let kem = x0x::groups::kem_envelope::AgentKemKeypair::generate().unwrap();
+    assert!(local.state.agent.capability_store().insert(
+        studio.id(),
+        studio.machine,
+        x0x::dm::DmCapabilities::v1_gossip_ready(kem.public_bytes),
+        x0x::dm::now_unix_ms(),
+    ));
+
+    let (status, body) = local
+        .send(&rider, &studio.hex(), &"ab".repeat(32), "ok")
+        .await;
+    assert!(
+        local
+            .state
+            .agent
+            .general_raw_standin_deliveries_for_testing()
+            .is_empty(),
+        "rider_dm_send must skip raw QUIC when a gossip-ready advert is cached; response={status} {body}"
+    );
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let err = body["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("no gossip runtime configured"),
+        "expected rider_dm_send to enter the gossip-inbox branch: {body}"
+    );
+
+    let receipt = local
+        .state
+        .agent
+        .send_direct_bound_to_machine(
+            &studio.id(),
+            studio.machine,
+            b"shared".to_vec(),
+            direct_message_send_config(),
+        )
+        .await
+        .expect("shared direct_message_send_config must still prefer raw QUIC when connected");
+    assert_eq!(receipt.path, x0x::dm::DmPath::RawQuic);
+    assert_eq!(
+        local
+            .state
+            .agent
+            .general_raw_standin_deliveries_for_testing(),
+        vec![(studio.id(), studio.machine, b"shared".to_vec())]
+    );
+}
+
+#[tokio::test]
 async fn rider_dm_send_refuses_a_target_outside_the_owners_allow_policy() {
     let local = Local::new().await;
     let rider = local.rider().await;

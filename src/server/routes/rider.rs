@@ -2741,6 +2741,7 @@ fn rider_dm_send_config() -> x0x::dm::DmSendConfig {
     // (logical_request_id = None) and a gossip row (Some), double-waking.
     x0x::dm::DmSendConfig {
         prefer_raw_quic_if_connected: false,
+        dial_for_raw_quic: false,
         ..direct_message_send_config()
     }
 }
@@ -3962,6 +3963,7 @@ mod tests {
         let config = rider_dm_send_config();
         let shared = direct_message_send_config();
         assert!(!config.prefer_raw_quic_if_connected);
+        assert!(!config.dial_for_raw_quic);
         assert!(!config.require_durable_app_ack);
         assert!(config.require_gossip_ack);
         assert_eq!(config.timeout_per_attempt, shared.timeout_per_attempt);
@@ -3970,6 +3972,7 @@ mod tests {
             shared.raw_quic_receive_ack_timeout
         );
         assert!(shared.prefer_raw_quic_if_connected);
+        assert!(shared.dial_for_raw_quic);
         assert!(!shared.require_durable_app_ack);
     }
 }
