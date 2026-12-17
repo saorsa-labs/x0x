@@ -3295,7 +3295,7 @@ mod tests {
         let (status_unk, body_unk) = read_json_response(resp_unk).await;
         assert_eq!(status_unk, StatusCode::CONFLICT, "{body_unk}");
         assert_eq!(
-            body_unk["error"], "recipient_capability_unavailable",
+            body_unk["error"], "recipient_capability_pending",
             "{body_unk}"
         );
         assert!(
