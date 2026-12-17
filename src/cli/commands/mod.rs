@@ -29,6 +29,7 @@ pub mod network;
 pub mod onboard;
 pub mod presence;
 pub mod purge;
+pub mod recovery_io;
 pub mod report;
 pub mod setup;
 pub mod show;

@@ -4,11 +4,23 @@ use anyhow::{Context, Result};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+use crate::cli::commands::recovery_io::{
+    harden_process_memory, show_and_confirm_new_phrase, SecretPrompter,
+};
 use x0x_api::{daemon_paths, owner_quarantine};
 use x0x_identity::identity::UserKeypair;
-use x0x_identity::profile::OwnerProfile;
+use x0x_identity::profile::{KeySource, OwnerProfile, KEY_SOURCE_PHRASE_V1};
+use x0x_identity::recovery;
 use x0x_identity::storage::{load_user_keypair_from, save_user_keypair_to};
 use x0x_identity::KeyError;
+use zeroize::Zeroizing;
+
+pub(crate) fn short_id(user_id: &str) -> String {
+    match user_id.get(..12) {
+        Some(head) => format!("{head}…"),
+        None => user_id.to_string(),
+    }
+}
 
 pub use x0x_api::owner_quarantine::QuarantineReport;
 
@@ -86,6 +98,42 @@ pub fn post_create_notice(
          Back up {key} now. It is your owner key, and x0x cannot recover it if it is lost.\n\
          {next}"
     )
+}
+
+/// Post-create notice tailored to the [`KeySource`].
+pub fn post_create_notice_for_source(
+    path: &std::path::Path,
+    instance: Option<&str>,
+    daemon_running: bool,
+    source: KeySource,
+) -> String {
+    match source {
+        KeySource::Random | KeySource::Seed => post_create_notice(path, instance, daemon_running),
+        KeySource::NewPhrase | KeySource::RecoverPhrase => {
+            let sel = instance
+                .map(|name| format!(" --name {name}"))
+                .unwrap_or_default();
+            let key = path.display();
+            let verb = if source == KeySource::RecoverPhrase {
+                "Recovered"
+            } else {
+                "Created"
+            };
+            let next = if daemon_running {
+                format!(
+                    "x0xd is running and reads the owner key only at start-up. \
+                     Restart it to load the key: `x0x{sel} stop`, then `x0x{sel} start`."
+                )
+            } else {
+                format!("x0xd reads the owner key at start-up. The next `x0x{sel} start` loads it.")
+            };
+            format!(
+                "{verb} user identity keypair at {key}\n\
+                 Your 24-word recovery phrase re-derives this same owner offline on any machine; x0x does not store the phrase.\n\
+                 {next}"
+            )
+        }
+    }
 }
 
 /// Whether a daemon for this instance is listening now, so
@@ -306,22 +354,202 @@ pub async fn create_with_data_dir(
     });
 
     let keypair = match from_seed_hex {
-        Some(hex_seed) => {
-            let bytes = hex::decode(hex_seed.trim())
-                .context("--from-seed must be hex (64 hex chars encoding 32 bytes)")?;
-            let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-                anyhow::anyhow!(
-                    "--from-seed must encode exactly 32 bytes (64 hex chars), got {} bytes",
-                    bytes.len()
-                )
-            })?;
-            UserKeypair::from_seed(&seed)
-                .map_err(|e| anyhow::anyhow!("failed to derive user keypair from seed: {e}"))?
-        }
+        Some(hex_seed) => derive_keypair_from_hex_seed(hex_seed)?,
         None => UserKeypair::generate()
             .map_err(|e| anyhow::anyhow!("failed to generate user keypair: {e}"))?,
     };
+    let source = if from_seed_hex.is_some() {
+        KeySource::Seed
+    } else {
+        KeySource::Random
+    };
+    write_keypair_with_data_dir(path, sync_data_dir, &keypair, source, rotate_owner, false).await
+}
 
+fn derive_keypair_from_hex_seed(hex_seed: &str) -> Result<UserKeypair> {
+    let bytes = Zeroizing::new(
+        hex::decode(hex_seed.trim())
+            .context("seed must be hex (64 hex chars encoding 32 bytes)")?,
+    );
+    let seed_slice: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "seed must encode exactly 32 bytes (64 hex chars), got {} bytes",
+            bytes.len()
+        )
+    })?;
+    let seed = Zeroizing::new(seed_slice);
+    UserKeypair::from_seed(&seed)
+        .map_err(|e| anyhow::anyhow!("failed to derive user keypair from seed: {e}"))
+}
+
+fn resolve_target_and_sync_dir(
+    output: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    let custom_output = output.is_some();
+    let path = match output {
+        Some(path) => path,
+        None => default_user_key_path()?,
+    };
+    let sync_data_dir = data_dir.or_else(|| {
+        if custom_output {
+            path.parent().map(std::path::Path::to_path_buf)
+        } else {
+            Some(resolve_daemon_data_dir(None))
+        }
+    });
+    Ok((path, sync_data_dir))
+}
+
+/// Generate a fresh 24-word recovery-phrase-backed owner identity (`--phrase`).
+///
+/// Validates terminal availability and ensures no existing owner/key is present
+/// before generating entropy or acquiring any lock or creating any directory.
+pub async fn create_phrase_with_data_dir(
+    output: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    prompter: &mut dyn SecretPrompter,
+) -> Result<(PathBuf, Option<QuarantineReport>)> {
+    harden_process_memory();
+    if !prompter.has_secret_terminal() {
+        anyhow::bail!(
+            "a recovery phrase can only be shown on an interactive terminal (no controlling terminal available); nothing was written"
+        );
+    }
+    let (path, sync_data_dir) = resolve_target_and_sync_dir(output, data_dir)?;
+    let owner_path = OwnerProfile::path_for_key(&path);
+    if let Some(owner) = OwnerProfile::load_from(&owner_path)
+        .await
+        .with_context(|| format!("failed to read owner profile at {}", owner_path.display()))?
+    {
+        anyhow::bail!(
+            "refusing --phrase: this install already has owner {} at {}; nothing was written",
+            short_id(&owner.user_id),
+            owner_path.display()
+        );
+    }
+    if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+        anyhow::bail!(
+            "refusing --phrase: user key already exists at {}; nothing was written",
+            path.display()
+        );
+    }
+
+    let (phrase, entropy) = recovery::generate();
+    let keypair = recovery::derive_owner(&entropy)?;
+    drop(entropy);
+    show_and_confirm_new_phrase(&phrase, prompter)?;
+    drop(phrase);
+
+    write_keypair_with_data_dir(
+        path,
+        sync_data_dir,
+        &keypair,
+        KeySource::NewPhrase,
+        false,
+        false,
+    )
+    .await
+}
+
+/// Recover an existing owner identity from a 24-word recovery phrase (`--recover`).
+///
+/// Parses, checksum-verifies, and derives the `UserId` BEFORE acquiring any lock
+/// or creating any directory or file. Refuses on mismatch with `owner.json` or
+/// `user.key`, and is idempotent when the same identity is already installed.
+pub async fn create_recover_with_data_dir(
+    output: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    prompter: &mut dyn SecretPrompter,
+) -> Result<(PathBuf, Option<QuarantineReport>)> {
+    harden_process_memory();
+    let raw = prompter.read_recovery_phrase()?;
+    let entropy = recovery::parse(&raw)?;
+    drop(raw);
+    let keypair = recovery::derive_owner(&entropy)?;
+    drop(entropy);
+
+    let (path, sync_data_dir) = resolve_target_and_sync_dir(output, data_dir)?;
+    let new_user_id = hex::encode(keypair.user_id().as_bytes());
+    let owner_path = OwnerProfile::path_for_key(&path);
+    let existing_owner = OwnerProfile::load_from(&owner_path)
+        .await
+        .with_context(|| format!("failed to read owner profile at {}", owner_path.display()))?;
+    if let Some(owner) = &existing_owner {
+        if owner.user_id != new_user_id {
+            anyhow::bail!(
+                "refusing to recover owner {} into install owned by {} (one owner per install, ADR-0036); nothing was written",
+                short_id(&new_user_id),
+                short_id(&owner.user_id)
+            );
+        }
+    }
+    let key_exists = tokio::fs::try_exists(&path).await.unwrap_or(false);
+    if key_exists {
+        let existing_key = load_user_keypair_from(&path).await.map_err(|e| {
+            anyhow::anyhow!(
+                "existing user key at {} is unreadable ({e}); nothing was written",
+                path.display()
+            )
+        })?;
+        let existing_id = hex::encode(existing_key.user_id().as_bytes());
+        if existing_id != new_user_id {
+            anyhow::bail!(
+                "refusing to overwrite user key {} with recovered owner {} (one owner per install, ADR-0036); nothing was written",
+                short_id(&existing_id),
+                short_id(&new_user_id)
+            );
+        }
+        if existing_owner.as_ref().is_some_and(|o| {
+            o.user_id == new_user_id && o.key_source.as_deref() == Some(KEY_SOURCE_PHRASE_V1)
+        }) {
+            return Ok((path, None));
+        }
+    }
+
+    write_keypair_with_data_dir(
+        path,
+        sync_data_dir,
+        &keypair,
+        KeySource::RecoverPhrase,
+        false,
+        key_exists,
+    )
+    .await
+}
+
+/// Derive an owner identity from a 64-hex seed read from TTY/stdin (`--from-seed-stdin`).
+pub async fn create_from_seed_stdin_with_data_dir(
+    output: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    rotate_owner: bool,
+    prompter: &mut dyn SecretPrompter,
+) -> Result<(PathBuf, Option<QuarantineReport>)> {
+    harden_process_memory();
+    let raw = prompter.read_seed_hex()?;
+    let keypair = derive_keypair_from_hex_seed(&raw)?;
+    drop(raw);
+    let (path, sync_data_dir) = resolve_target_and_sync_dir(output, data_dir)?;
+    write_keypair_with_data_dir(
+        path,
+        sync_data_dir,
+        &keypair,
+        KeySource::Seed,
+        rotate_owner,
+        false,
+    )
+    .await
+}
+
+/// Write a pre-derived owner keypair under `RotateLock` and update `owner.json` (`key_source`).
+pub(crate) async fn write_keypair_with_data_dir(
+    path: PathBuf,
+    sync_data_dir: Option<PathBuf>,
+    keypair: &UserKeypair,
+    source: KeySource,
+    rotate_owner: bool,
+    skip_key_rewrite_if_matching: bool,
+) -> Result<(PathBuf, Option<QuarantineReport>)> {
     // Review R2: the two-file update runs under an inter-process lock so
     // concurrent creates/rotates cannot interleave (crash leaves the
     // fail-closed mismatch, never a silent authority swap).
@@ -352,7 +580,9 @@ pub async fn create_with_data_dir(
     // owner record exists (a pre-0036 install): the resident key's identity
     // IS the owner until explicitly rotated. An unreadable existing key
     // also refuses (never overwrite what cannot be compared).
-    if tokio::fs::try_exists(&path).await.unwrap_or(false) && !rotate_owner {
+    let key_exists = tokio::fs::try_exists(&path).await.unwrap_or(false);
+    let mut key_already_matches = false;
+    if key_exists && !rotate_owner {
         // (--rotate-owner skips the load entirely: replacing a key we
         // cannot read is exactly what rotation is FOR.)
         let existing_key = load_user_keypair_from(&path).await.map_err(|e| {
@@ -374,6 +604,7 @@ pub async fn create_with_data_dir(
                 new_user_id
             );
         }
+        key_already_matches = existing_id == new_user_id;
     }
 
     // Transactional ordering (review P1): both writes are atomic
@@ -381,9 +612,11 @@ pub async fn create_with_data_dir(
     // key-new/owner-old (or vice versa) — a MISMATCH, which the daemon and
     // create both treat as fail-closed refusal; re-running with
     // --rotate-owner restores consistency. Never a silent authority swap.
-    save_user_keypair_to(&keypair, &path)
-        .await
-        .with_context(|| format!("failed to write user keypair to {}", path.display()))?;
+    if !(skip_key_rewrite_if_matching && key_already_matches) {
+        save_user_keypair_to(keypair, &path)
+            .await
+            .with_context(|| format!("failed to write user keypair to {}", path.display()))?;
+    }
 
     let quarantined = if rotate_owner {
         match sync_data_dir.as_deref() {
@@ -406,9 +639,24 @@ pub async fn create_with_data_dir(
     // Record (or re-affirm) the owner. A rotation keeps the recorded
     // human_name — the name belongs to whoever manages the install and can
     // be changed separately via `PUT /profile`.
+    let (human_name, existing_key_source, same_owner) = match existing_owner {
+        Some(o) => {
+            let same = o.user_id == new_user_id;
+            (o.human_name, o.key_source, same)
+        }
+        None => (None, None, false),
+    };
+    let next_key_source = if rotate_owner || !same_owner {
+        Some(source.owner_profile_tag().to_string())
+    } else if matches!(source, KeySource::NewPhrase | KeySource::RecoverPhrase) {
+        Some(KEY_SOURCE_PHRASE_V1.to_string())
+    } else {
+        existing_key_source.or_else(|| Some(source.owner_profile_tag().to_string()))
+    };
     let owner = OwnerProfile {
         user_id: new_user_id,
-        human_name: existing_owner.and_then(|o| o.human_name),
+        human_name,
+        key_source: next_key_source,
     };
     owner
         .save_to(&owner_path)
@@ -430,6 +678,11 @@ pub struct InspectReport {
     pub user_words: Option<String>,
     /// Always true on success; failures return an error (non-zero exit).
     pub valid: bool,
+    /// Whether `owner.json` records a v1 recovery phrase (`"yes"`, `"no"`, or `"unknown"`).
+    pub recoverable_from_phrase: &'static str,
+    /// Present only when `--verify-phrase` is requested: whether the phrase derives `user_id`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phrase_matches: Option<bool>,
 }
 
 /// `x0x user-id inspect [PATH]` — read and validate a user identity file.
@@ -438,6 +691,17 @@ pub struct InspectReport {
 /// reports the derived `user_id` and four-word form. Never requires a running
 /// daemon — the symmetric counterpart of `x0x user-id create`.
 pub async fn inspect(input: Option<PathBuf>) -> Result<InspectReport> {
+    let mut noop = crate::cli::commands::recovery_io::TtySecretPrompter;
+    inspect_with_verify(input, false, &mut noop).await
+}
+
+/// `x0x user-id inspect [PATH] [--verify-phrase]` — optionally verify a 24-word
+/// recovery phrase against the inspected `user.key` via `prompter`.
+pub async fn inspect_with_verify(
+    input: Option<PathBuf>,
+    verify_phrase: bool,
+    prompter: &mut dyn SecretPrompter,
+) -> Result<InspectReport> {
     let path = match input {
         Some(path) => path,
         None => default_user_key_path()?,
@@ -447,7 +711,7 @@ pub async fn inspect(input: Option<PathBuf>) -> Result<InspectReport> {
         Ok(keypair) => keypair,
         Err(KeyError::Storage(err)) if err.kind() == std::io::ErrorKind::NotFound => {
             anyhow::bail!(
-                "no user identity file at {}; create one with `x0x user-id create` (or run `x0x setup`)",
+                "no user identity file at {}; create one with `x0x user-id create --phrase` (new owner) or `x0x user-id create --recover` (existing owner), or run `x0x setup`",
                 path.display()
             );
         }
@@ -466,11 +730,34 @@ pub async fn inspect(input: Option<PathBuf>) -> Result<InspectReport> {
         .ok()
         .map(|w| w.to_string());
 
+    let owner_path = OwnerProfile::path_for_key(&path);
+    let recoverable_from_phrase = match OwnerProfile::load_from(&owner_path).await {
+        Ok(Some(owner)) if owner.user_id == user_id => {
+            OwnerProfile::recoverable_from_phrase(owner.key_source.as_deref())
+        }
+        _ => "unknown",
+    };
+
+    let phrase_matches = if verify_phrase {
+        harden_process_memory();
+        let raw = prompter.read_recovery_phrase()?;
+        let entropy = recovery::parse(&raw)?;
+        drop(raw);
+        let derived = recovery::derive_owner(&entropy)?;
+        drop(entropy);
+        let derived_id = hex::encode(derived.user_id().as_bytes());
+        Some(derived_id == user_id)
+    } else {
+        None
+    };
+
     Ok(InspectReport {
         path: path.display().to_string(),
         user_id,
         user_words,
         valid: true,
+        recoverable_from_phrase,
+        phrase_matches,
     })
 }
 
@@ -646,6 +933,7 @@ where
         let owner = OwnerProfile {
             user_id: new_user_id.clone(),
             human_name: None,
+            key_source: None,
         };
         owner.save_to(&owner_path).await.with_context(|| {
             format!("failed to write owner profile to {}", owner_path.display())
@@ -1222,5 +1510,530 @@ mod tests {
         .await
         .expect_err("lock contention must fail before reading missing target key");
         assert!(err.to_string().contains("in progress"), "{err}");
+    }
+
+    #[derive(Default)]
+    struct MockSecretPrompter {
+        has_tty: bool,
+        secret_sink: Vec<String>,
+        shown_words: Vec<String>,
+        always_wrong: bool,
+        recover_phrase: Option<String>,
+        seed_hex: Option<String>,
+    }
+
+    impl SecretPrompter for MockSecretPrompter {
+        fn has_secret_terminal(&self) -> bool {
+            self.has_tty
+        }
+
+        fn show_phrase_and_wait(&mut self, phrase: &recovery::RecoveryPhrase) -> Result<()> {
+            self.secret_sink.push(phrase.as_str().to_string());
+            self.shown_words = phrase.words().map(str::to_string).collect();
+            Ok(())
+        }
+
+        fn prompt_confirm_word(&mut self, position: usize) -> Result<Zeroizing<String>> {
+            if self.always_wrong {
+                return Ok(Zeroizing::new("zzzz".to_string()));
+            }
+            let word = self
+                .shown_words
+                .get(position - 1)
+                .cloned()
+                .unwrap_or_default();
+            Ok(Zeroizing::new(word))
+        }
+
+        fn secret_note(&mut self, message: &str) -> Result<()> {
+            self.secret_sink.push(message.to_string());
+            Ok(())
+        }
+
+        fn read_recovery_phrase(&mut self) -> Result<Zeroizing<String>> {
+            let s = self
+                .recover_phrase
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no recover phrase configured"))?;
+            Ok(Zeroizing::new(s))
+        }
+
+        fn read_seed_hex(&mut self) -> Result<Zeroizing<String>> {
+            let s = self
+                .seed_hex
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no seed hex configured"))?;
+            Ok(Zeroizing::new(s))
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_n_home_round_trip_five_homes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home_orig = dir.path().join("home-0");
+        let orig_key = home_orig.join("user.key");
+        let mut prompter = MockSecretPrompter {
+            has_tty: true,
+            ..Default::default()
+        };
+        create_phrase_with_data_dir(
+            Some(orig_key.clone()),
+            Some(home_orig.clone()),
+            &mut prompter,
+        )
+        .await
+        .expect("phrase create");
+        let phrase = prompter.secret_sink[0].clone();
+        let orig_id = inspect(Some(orig_key.clone())).await.unwrap();
+        assert_eq!(orig_id.recoverable_from_phrase, "yes");
+
+        for i in 1..=5 {
+            let h = dir.path().join(format!("home-{i}"));
+            let k = h.join("user.key");
+            let mut rp = MockSecretPrompter {
+                recover_phrase: Some(phrase.clone()),
+                ..Default::default()
+            };
+            create_recover_with_data_dir(Some(k.clone()), Some(h), &mut rp)
+                .await
+                .expect("recover home");
+            let rep = inspect(Some(k)).await.unwrap();
+            assert_eq!(rep.user_id, orig_id.user_id);
+            assert_eq!(rep.recoverable_from_phrase, "yes");
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_bad_checksum_wrong_count_unknown_word_writes_nothing_and_leaks_no_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("missing-dir");
+        let target_key = target_dir.join("user.key");
+
+        let bad_cs = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon";
+        let wrong_count = "abandon abandon abandon";
+        let secret_typo = "abandon abandon secretword999 abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+
+        for bad in [bad_cs, wrong_count, secret_typo] {
+            let mut rp = MockSecretPrompter {
+                recover_phrase: Some(bad.to_string()),
+                ..Default::default()
+            };
+            let err = create_recover_with_data_dir(
+                Some(target_key.clone()),
+                Some(dir.path().to_path_buf()),
+                &mut rp,
+            )
+            .await
+            .expect_err("invalid phrase must fail");
+            let msg = format!("{err:#}");
+            assert!(!msg.contains("secretword999"), "{msg}");
+            assert!(!target_dir.exists(), "no dir/lock/file may be created");
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_existing_random_key_refuses_and_preserves_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("user.key");
+        create(Some(key_path.clone()), None, false).await.unwrap();
+        let key_before = std::fs::read(&key_path).unwrap();
+        let owner_before = std::fs::read(OwnerProfile::path_for_key(&key_path)).unwrap();
+
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let mut rp = MockSecretPrompter {
+            recover_phrase: Some(phrase.to_string()),
+            ..Default::default()
+        };
+        let err = create_recover_with_data_dir(
+            Some(key_path.clone()),
+            Some(dir.path().to_path_buf()),
+            &mut rp,
+        )
+        .await
+        .expect_err("recover over different random key must refuse");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("0deee5c515e8"),
+            "must name new short id: {msg}"
+        );
+        assert_eq!(std::fs::read(&key_path).unwrap(), key_before);
+        assert_eq!(
+            std::fs::read(OwnerProfile::path_for_key(&key_path)).unwrap(),
+            owner_before
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_same_id_is_idempotent_and_upgrades_key_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("user.key");
+        let entropy = recovery::Entropy::from_bytes([0x00; 32]);
+        let kp = recovery::derive_owner(&entropy).unwrap();
+        let xi_hex = Zeroizing::new(hex::encode(recovery::derive_xi(&entropy).as_slice()));
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+
+        // Seed install has identical UserId with key_source = "seed".
+        create(Some(key_path.clone()), Some(&xi_hex), false)
+            .await
+            .unwrap();
+        let key_bytes_before = std::fs::read(&key_path).unwrap();
+        assert_eq!(
+            inspect(Some(key_path.clone()))
+                .await
+                .unwrap()
+                .recoverable_from_phrase,
+            "no"
+        );
+
+        let mut rp = MockSecretPrompter {
+            recover_phrase: Some(phrase.to_string()),
+            ..Default::default()
+        };
+        create_recover_with_data_dir(
+            Some(key_path.clone()),
+            Some(dir.path().to_path_buf()),
+            &mut rp,
+        )
+        .await
+        .expect("same-id recover succeeds");
+        assert_eq!(std::fs::read(&key_path).unwrap(), key_bytes_before);
+        let owner = OwnerProfile::load_from(&OwnerProfile::path_for_key(&key_path))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.user_id, hex::encode(kp.user_id().as_bytes()));
+        assert_eq!(owner.key_source.as_deref(), Some(KEY_SOURCE_PHRASE_V1));
+
+        // Second recover is strictly idempotent.
+        create_recover_with_data_dir(
+            Some(key_path.clone()),
+            Some(dir.path().to_path_buf()),
+            &mut rp,
+        )
+        .await
+        .expect("second recover idempotent");
+    }
+
+    #[tokio::test]
+    async fn recovery_owner_key_lost_restore_and_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("user.key");
+        let mut p = MockSecretPrompter {
+            has_tty: true,
+            ..Default::default()
+        };
+        create_phrase_with_data_dir(
+            Some(key_path.clone()),
+            Some(dir.path().to_path_buf()),
+            &mut p,
+        )
+        .await
+        .unwrap();
+        let phrase = p.secret_sink[0].clone();
+        let orig_bytes = std::fs::read(&key_path).unwrap();
+        std::fs::remove_file(&key_path).unwrap();
+
+        // Mismatching phrase against Lost owner.json refuses and writes nothing.
+        let other_phrase = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+        let mut wrong = MockSecretPrompter {
+            recover_phrase: Some(other_phrase.to_string()),
+            ..Default::default()
+        };
+        let err = create_recover_with_data_dir(
+            Some(key_path.clone()),
+            Some(dir.path().to_path_buf()),
+            &mut wrong,
+        )
+        .await
+        .expect_err("mismatching Lost owner must refuse");
+        assert!(format!("{err:#}").contains("3e6da5e4b982"));
+        assert!(!key_path.exists());
+
+        // Matching phrase restores user.key.
+        let mut right = MockSecretPrompter {
+            recover_phrase: Some(phrase),
+            ..Default::default()
+        };
+        create_recover_with_data_dir(
+            Some(key_path.clone()),
+            Some(dir.path().to_path_buf()),
+            &mut right,
+        )
+        .await
+        .expect("matching Lost restore succeeds");
+        assert_eq!(std::fs::read(&key_path).unwrap(), orig_bytes);
+    }
+
+    #[tokio::test]
+    async fn recovery_phrase_no_terminal_refuses_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("nested/user.key");
+        let mut p = MockSecretPrompter {
+            has_tty: false,
+            ..Default::default()
+        };
+        let err = create_phrase_with_data_dir(
+            Some(key_path.clone()),
+            Some(dir.path().to_path_buf()),
+            &mut p,
+        )
+        .await
+        .expect_err("no terminal must refuse");
+        assert!(format!("{err:#}").contains("terminal"));
+        assert!(!dir.path().join("nested").exists());
+    }
+
+    #[tokio::test]
+    async fn recovery_phrase_wrong_confirmation_aborts_with_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("nested/user.key");
+        let mut p = MockSecretPrompter {
+            has_tty: true,
+            always_wrong: true,
+            ..Default::default()
+        };
+        let err = create_phrase_with_data_dir(
+            Some(key_path.clone()),
+            Some(dir.path().to_path_buf()),
+            &mut p,
+        )
+        .await
+        .expect_err("3 wrong confirmations must abort");
+        assert!(format!("{err:#}").contains("3 attempts"));
+        assert!(!key_path.exists());
+        assert!(!dir.path().join("nested").exists());
+    }
+
+    #[tokio::test]
+    async fn recovery_phrase_tracing_capture_contains_no_phrase() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        struct Guard(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Guard {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for BufWriter {
+            type Writer = Guard;
+            fn make_writer(&'a self) -> Self::Writer {
+                Guard(Arc::clone(&self.0))
+            }
+        }
+
+        let buf = BufWriter::default();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(buf.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(sub);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = MockSecretPrompter {
+            has_tty: true,
+            ..Default::default()
+        };
+        create_phrase_with_data_dir(
+            Some(dir.path().join("a/user.key")),
+            Some(dir.path().join("a")),
+            &mut p,
+        )
+        .await
+        .unwrap();
+        let phrase = p.secret_sink[0].clone();
+        let mut rp = MockSecretPrompter {
+            recover_phrase: Some(phrase.clone()),
+            ..Default::default()
+        };
+        create_recover_with_data_dir(
+            Some(dir.path().join("b/user.key")),
+            Some(dir.path().join("b")),
+            &mut rp,
+        )
+        .await
+        .unwrap();
+
+        let captured = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(!captured.contains(&phrase));
+        let words: Vec<&str> = phrase.split_whitespace().collect();
+        for pair in words.windows(2) {
+            let two = format!("{} {}", pair[0], pair[1]);
+            assert!(!captured.contains(&two), "captured tracing leaked {two:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_key_source_preserve_and_reset_on_create_adopt_rotate() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("user.key");
+        let owner_path = OwnerProfile::path_for_key(&key_path);
+
+        // Random create -> key_source = "random".
+        create(Some(key_path.clone()), None, false).await.unwrap();
+        let op = OwnerProfile::load_from(&owner_path).await.unwrap().unwrap();
+        assert_eq!(op.key_source.as_deref(), Some("random"));
+
+        // Rotate with seed -> key_source = "seed".
+        create(Some(key_path.clone()), Some(SEED_A), true)
+            .await
+            .unwrap();
+        let op = OwnerProfile::load_from(&owner_path).await.unwrap().unwrap();
+        assert_eq!(op.key_source.as_deref(), Some("seed"));
+
+        // Same-id rewrite preserves existing key_source ("phrase-v1" stays "phrase-v1").
+        let mut op_phrase = op.clone();
+        op_phrase.key_source = Some(KEY_SOURCE_PHRASE_V1.to_string());
+        op_phrase.save_to(&owner_path).await.unwrap();
+        create(Some(key_path.clone()), Some(SEED_A), false)
+            .await
+            .unwrap();
+        let preserved = OwnerProfile::load_from(&owner_path).await.unwrap().unwrap();
+        assert_eq!(preserved.key_source.as_deref(), Some(KEY_SOURCE_PHRASE_V1));
+
+        // Adopt a DIFFERENT key -> resets key_source to None ("unknown").
+        let other_key = dir.path().join("other/user.key");
+        create(Some(other_key.clone()), Some(SEED_B), false)
+            .await
+            .unwrap();
+        adopt_with(
+            key_path.clone(),
+            dir.path().join("data"),
+            Some(&other_key),
+            None,
+            true,
+            |_| false,
+            |_, _| Ok(true),
+        )
+        .await
+        .unwrap();
+        let adopted = OwnerProfile::load_from(&owner_path).await.unwrap().unwrap();
+        assert_eq!(adopted.key_source, None);
+    }
+
+    #[tokio::test]
+    async fn user_id_inspect_recoverable_yes_no_unknown_and_verify_phrase() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Unknown (owner.json missing key_source).
+        let legacy_key = dir.path().join("legacy/user.key");
+        create(Some(legacy_key.clone()), None, false).await.unwrap();
+        let owner_path = OwnerProfile::path_for_key(&legacy_key);
+        let mut op = OwnerProfile::load_from(&owner_path).await.unwrap().unwrap();
+        op.key_source = None;
+        op.save_to(&owner_path).await.unwrap();
+        assert_eq!(
+            inspect(Some(legacy_key))
+                .await
+                .unwrap()
+                .recoverable_from_phrase,
+            "unknown"
+        );
+
+        // No (random).
+        let rnd_key = dir.path().join("rnd/user.key");
+        create(Some(rnd_key.clone()), None, false).await.unwrap();
+        assert_eq!(
+            inspect(Some(rnd_key))
+                .await
+                .unwrap()
+                .recoverable_from_phrase,
+            "no"
+        );
+
+        // Yes (phrase-v1) + --verify-phrase match and mismatch.
+        let phrase_key = dir.path().join("phrase/user.key");
+        let mut p = MockSecretPrompter {
+            has_tty: true,
+            ..Default::default()
+        };
+        create_phrase_with_data_dir(
+            Some(phrase_key.clone()),
+            Some(dir.path().join("phrase")),
+            &mut p,
+        )
+        .await
+        .unwrap();
+        let phrase = p.secret_sink[0].clone();
+
+        let mut verify_ok = MockSecretPrompter {
+            recover_phrase: Some(phrase.clone()),
+            ..Default::default()
+        };
+        let rep_ok = inspect_with_verify(Some(phrase_key.clone()), true, &mut verify_ok)
+            .await
+            .unwrap();
+        assert_eq!(rep_ok.recoverable_from_phrase, "yes");
+        assert_eq!(rep_ok.phrase_matches, Some(true));
+        let json_str = serde_json::to_string(&rep_ok).unwrap();
+        assert!(!json_str.contains(&phrase));
+
+        let wrong_phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let mut verify_no = MockSecretPrompter {
+            recover_phrase: Some(wrong_phrase.to_string()),
+            ..Default::default()
+        };
+        let rep_no = inspect_with_verify(Some(phrase_key), true, &mut verify_no)
+            .await
+            .unwrap();
+        assert_eq!(rep_no.phrase_matches, Some(false));
+    }
+
+    #[tokio::test]
+    async fn recovery_piped_stdin_bounded_reader_and_from_seed_stdin() {
+        let ok_bytes = b"0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n";
+        let mut cursor = std::io::Cursor::new(&ok_bytes[..]);
+        let read = crate::cli::commands::recovery_io::read_bounded_secret(
+            &mut cursor,
+            crate::cli::commands::recovery_io::MAX_STDIN_SECRET_BYTES,
+        )
+        .unwrap();
+        assert_eq!(read.trim(), SEED_A);
+
+        let too_big = vec![b'a'; crate::cli::commands::recovery_io::MAX_STDIN_SECRET_BYTES + 1];
+        let mut big_cursor = std::io::Cursor::new(&too_big[..]);
+        assert!(crate::cli::commands::recovery_io::read_bounded_secret(
+            &mut big_cursor,
+            crate::cli::commands::recovery_io::MAX_STDIN_SECRET_BYTES,
+        )
+        .is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("user.key");
+        let mut p = MockSecretPrompter {
+            seed_hex: Some(SEED_A.to_string()),
+            ..Default::default()
+        };
+        create_from_seed_stdin_with_data_dir(
+            Some(key_path.clone()),
+            Some(dir.path().to_path_buf()),
+            false,
+            &mut p,
+        )
+        .await
+        .unwrap();
+        let rep = inspect(Some(key_path)).await.unwrap();
+        assert_eq!(rep.recoverable_from_phrase, "no");
+    }
+
+    #[test]
+    fn recovery_process_hardening_disables_core_dumps() {
+        harden_process_memory();
+        #[cfg(unix)]
+        unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_CORE, &mut limit), 0);
+            assert_eq!(limit.rlim_cur, 0);
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0), 0);
+        }
     }
 }

@@ -187,16 +187,20 @@ All IDs are 32-byte SHA-256 hashes of ML-DSA-65 public keys:
 - **Human / OWNER** (opt-in) — `~/.x0x/user.key`. An install with an active user key is **owned** by that `UserId`; the owner key signs `AgentCertificate`s binding agents to the human. One owner per install — replacing it requires `x0x user-id create --rotate-owner`.
 
 ```bash
-x0x user-id create                 # create the owner key (local, no daemon) — requires explicit human consent
-x0x user-id inspect                # user_id + four-word form (default ~/.x0x/user.key)
+x0x user-id create --phrase        # human runs in their own terminal: new phrase-backed owner key (local, no daemon)
+x0x user-id create --recover       # human runs in their own terminal: same owner on another machine (offline, no pairing step)
+x0x user-id inspect                # user_id, four-word form, and phrase recoverability (default ~/.x0x/user.key)
 ```
 
 ### 2.1 Initial Human Identity & Name Setup (`/profile`, ADR-0036)
 
-Before enrolling harnesses or connecting machines, create your owner key (with explicit human consent) and set your human name, agent display name, and machine name:
+Before enrolling harnesses or connecting machines, ensure an owner key exists and set your human name, agent display name, and machine name:
+
+- **Agent-driven installs stay phrase-less:** `x0x setup --yes` (with human consent) creates a new random owner key with no recovery phrase (`key_source: "random"`) and prints a stderr warning. An AI agent never asks for or displays a recovery phrase.
+- **If the human wants a recoverable owner:** they run `x0x user-id create --phrase` in their own terminal (and `x0x user-id create --recover` or `x0x setup --recover` on another machine).
 
 ```bash
-x0x user-id create   # local owner key (~/.x0x/user.key) — ask the human first
+x0x user-id create            # random owner key (~/.x0x/user.key) with no recovery phrase (or human runs --phrase in their own terminal)
 x0x profile set --human-name "Your Name" --display-name "my-agent" --machine-name "laptop"
 # REST: PUT /profile {"human_name":"Your Name","display_name":"my-agent","machine_name":"laptop"}
 ```
@@ -208,7 +212,7 @@ Names surface in `x0x agent`, agent cards, and identity announcements (`GET /age
 Connect local AI harnesses (Claude Code, Antigravity, Gemini CLI, Grok) via one `x0xd` daemon — **no extra daemon**:
 
 ```bash
-x0x setup # one-command setup (--yes with human consent)
+x0x setup # one-command setup (--yes with human consent; creates a phrase-less random owner key + stderr warning if none exists)
 x0x harness enrol claude # keypair, rider token, room, supervisor
 x0x harness enrol antigravity
 x0x harness setup all # install hooks (--remove cleans up)

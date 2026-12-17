@@ -152,7 +152,7 @@ By default `x0xd` wakes an enrolled agent in the background after a short delay 
 
 | Flag | Effect |
 |---|---|
-| `--yes` | Does not ask. With no terminal, setup changes nothing without it. Pass it only when the owner of the computer agrees to the plan. |
+| `--yes` | Does not ask. With no terminal (or agent-driven setup), setup changes nothing without it; when no owner key exists, `--yes` creates a new random owner key with no recovery phrase and warns on stderr. A person who wants a recoverable owner runs `x0x user-id create --phrase` in their own terminal (or `x0x user-id create --recover` / `x0x setup --recover` on another machine). Pass `--yes` only when the owner of the computer agrees to the plan. |
 | `--agent <name>` | Connects only this agent: `claude`, `antigravity`, `gemini` or `grok`. Repeat the flag for more. Setup connects a named agent even when its CLI is not on your `PATH`. |
 | `--no-hooks` | Leaves the agents' config files alone. |
 | `--no-auto-wake` | Stops the daemon from starting an enrolled agent in the background. |
@@ -261,8 +261,9 @@ x0x is built around a **human owner**, their **machines**, and their **agents**:
 Without a user key, x0x works as a standalone agent on the mesh. Creating a user key makes your install **owned** — unlocking your **Home** space, **profile names**, **sub-agents**, **cross-machine sync**, **owner trust**, and **share grants**:
 
 ```bash
-# 1. Create your owner identity keypair (~/.x0x/user.key), stop x0xd, wait for it to exit, and restart
-x0x user-id create
+# 1. Create your owner identity keypair (~/.x0x/user.key) with a 24-word recovery phrase,
+#    stop x0xd, wait for it to exit, and restart
+x0x user-id create --phrase
 x0x stop                  # wait until the old x0xd process exits before starting
 x0x start
 x0x agent user-id                    # prints your 64-hex UserId
@@ -278,7 +279,7 @@ x0x home rename "Alice's Home"
 
 ### Linking your machines
 
-To add a machine to your set, copy `~/.x0x/user.key` to it (or re-derive it deterministically with `x0x user-id create --from-seed <HEX>`). `user.key` **is** the owner identity — it signs agent certificates, device enrollments, and share grants, and x0x cannot recover it if lost. Keep the file mode `600` and delete any temporary copies. If `x0xd` is already running on the new machine, stop it, **wait for the old daemon process to exit**, and then run `x0x start` — a running daemon does not pick up a copied `user.key` (`x0x agent user-id` stays `null`).
+To give another machine the same owner — one machine or hundreds — run `x0x user-id create --recover` (or `x0x setup --recover`) on each machine and enter your 24-word x0x recovery phrase (v1). Each machine derives the identical owner key (`~/.x0x/user.key`) and `UserId` offline; there is nothing to copy and no pairing step for the key. (For random-key installs without a recovery phrase, copy `~/.x0x/user.key` with mode `600` and delete temporary copies.) `user.key` and the recovery phrase **are** the owner identity — they sign agent certificates, device enrollments, and share grants, and x0x cannot recover them if lost. The phrase is displayed once on the controlling terminal's alternate screen and never stored by x0x (note that terminal multiplexers such as tmux or session recorders cannot be prevented from capturing terminal output). If `x0xd` is already running on the new machine, stop it, **wait for the old daemon process to exit**, and then run `x0x start` — a running daemon does not pick up a newly created or recovered `user.key` (`x0x agent user-id` stays `null`). Note: a recovered machine that starts isolated without reaching an existing owner machine within 90 s can still provision a separate Home (known #824 / ADR 0113 scope; same as copying `user.key`).
 
 Pair the new machine **once** with **any one** machine already in your set (each of the two machines in that one pairing must enroll the other for that first owner-sync session, since a sync session requires mutual enrollment). Once paired, `x0x sync enroll` writes one owner-signed record per machine and the device set spreads to every other machine automatically through owner sync — **run nothing on your other existing machines**. Repeat the same steps for each further machine you add (no pairwise steps per pair of machines).
 

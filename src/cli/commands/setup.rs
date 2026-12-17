@@ -16,12 +16,18 @@ use base64::Engine as _;
 use serde::Serialize;
 
 use crate::cli::commands::harness::{self, HookTarget};
+use crate::cli::commands::recovery_io::{
+    harden_process_memory, show_and_confirm_new_phrase, SecretPrompter, TtySecretPrompter,
+};
 use crate::cli::commands::{lifecycle, user_id};
 use crate::cli::{DaemonClient, OutputFormat};
 use crate::lifecycle::service as daemon;
 use x0x_api::harness::{harness_bin_name_matches, is_executable_file};
 use x0x_client::rider::{load_local_state, load_rider_token, resolve_data_dir, RiderClient};
-use x0x_identity::profile::OwnerProfile;
+use x0x_identity::profile::{
+    KeySource, OwnerProfile, KEY_SOURCE_PHRASE_V1, KEY_SOURCE_RANDOM, KEY_SOURCE_SEED,
+};
+use x0x_identity::recovery;
 
 const RIDER_TTL_DAYS: u64 = 30;
 const INBOX_PAGE: usize = 100;
@@ -48,6 +54,12 @@ pub struct Options {
     pub no_test: bool,
     /// Show the plan and change nothing.
     pub dry_run: bool,
+    /// Create a brand-new owner key (with a 24-word recovery phrase unless `--no-recovery-phrase`).
+    pub new_owner: bool,
+    /// Recover an existing owner key from a 24-word recovery phrase.
+    pub recover: bool,
+    /// With `--new-owner`, generate a random key without a recovery phrase (for CI/headless use).
+    pub no_recovery_phrase: bool,
 }
 
 /// `x0x setup`.
@@ -66,6 +78,7 @@ pub async fn run(
     };
     let mut prompter = TerminalPrompter {
         interactive: std::io::stdin().is_terminal(),
+        secret: TtySecretPrompter,
     };
     match format {
         OutputFormat::Text => {
@@ -75,16 +88,20 @@ pub async fn run(
                 &mut daemon,
                 &mut prompter,
                 &mut std::io::stdout(),
+                &mut std::io::stderr(),
             )
             .await?;
         }
         OutputFormat::Json => {
+            let mut progress_err = std::io::stderr();
+            let mut warn_err = std::io::stderr();
             let report = run_with(
                 &host,
                 options,
                 &mut daemon,
                 &mut prompter,
-                &mut std::io::stderr(),
+                &mut progress_err,
+                &mut warn_err,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -340,16 +357,28 @@ async fn wait_until_gone(
     }
 }
 
+/// Owner setup intent chosen interactively when no owner key exists yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerIntent {
+    NewOwner,
+    ExistingOwner,
+}
+
 /// Questions for the person at the terminal.
 pub(crate) trait Prompter {
     /// Ask a yes/no question. `None` when nobody can answer.
     fn confirm(&mut self, question: &str, out: &mut dyn Write) -> Result<Option<bool>>;
     /// Wait for Enter. Returns at once when nobody can press it.
     fn pause(&mut self, text: &str, out: &mut dyn Write) -> Result<()>;
+    /// Ask whether this is a new owner or an existing owner. `None` when nobody can answer.
+    fn ask_owner_intent(&mut self, out: &mut dyn Write) -> Result<Option<OwnerIntent>>;
+    /// Access the separate secret terminal channel (never writes to `out`/stdout/JSON).
+    fn secret(&mut self) -> &mut dyn SecretPrompter;
 }
 
 struct TerminalPrompter {
     interactive: bool,
+    secret: TtySecretPrompter,
 }
 
 impl TerminalPrompter {
@@ -379,6 +408,30 @@ impl Prompter for TerminalPrompter {
             self.read_line(&format!("{text} "), out)?;
         }
         Ok(())
+    }
+
+    fn ask_owner_intent(&mut self, out: &mut dyn Write) -> Result<Option<OwnerIntent>> {
+        if !self.interactive {
+            return Ok(None);
+        }
+        for _ in 0..3 {
+            let answer = self.read_line(
+                "Is this a new owner, or another machine for an owner you already have? [new/existing] ",
+                out,
+            )?;
+            match answer.trim().to_ascii_lowercase().as_str() {
+                "new" | "n" => return Ok(Some(OwnerIntent::NewOwner)),
+                "existing" | "e" | "recover" => return Ok(Some(OwnerIntent::ExistingOwner)),
+                _ => {
+                    writeln!(out, "Please answer 'new' or 'existing'.")?;
+                }
+            }
+        }
+        bail!("aborted: expected 'new' or 'existing'")
+    }
+
+    fn secret(&mut self) -> &mut dyn SecretPrompter {
+        &mut self.secret
     }
 }
 
@@ -465,6 +518,7 @@ enum OwnerKey {
     Present {
         user_id: String,
         words: Option<String>,
+        key_source: Option<String>,
     },
     /// `owner.json` names an owner, but the key file is gone.
     Lost {
@@ -493,11 +547,17 @@ impl OwnerKey {
                     recorded_owner: owner.user_id,
                     key_owner: report.user_id,
                 },
-                Err(e) => Self::Unreadable(format!("owner profile is unreadable: {e:#}")),
-                _ => Self::Present {
+                Ok(Some(owner)) => Self::Present {
                     user_id: report.user_id,
                     words: report.user_words,
+                    key_source: owner.key_source,
                 },
+                Ok(None) => Self::Present {
+                    user_id: report.user_id,
+                    words: report.user_words,
+                    key_source: None,
+                },
+                Err(e) => Self::Unreadable(format!("owner profile is unreadable: {e:#}")),
             },
             Err(e) => Self::Unreadable(format!("{e:#}")),
         }
@@ -735,9 +795,19 @@ impl HookPlan {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerPlan {
+    Existing,
+    NewPhrase,
+    NewRandom,
+    Recover,
+    AskOrCreate,
+}
+
 /// What setup intends to change, worked out before it asks.
 struct Plan {
     create_key: bool,
+    owner_plan: OwnerPlan,
     start_daemon: bool,
     restart_daemon: bool,
     enrol: Vec<&'static str>,
@@ -766,9 +836,24 @@ struct Looked {
     hooks: Vec<HookPlan>,
 }
 
-fn make_plan(host: &Host, looked: &Looked, selection: &Selection, options: &Options) -> Plan {
+fn make_plan(
+    host: &Host,
+    looked: &Looked,
+    selection: &Selection,
+    options: &Options,
+    owner_plan: OwnerPlan,
+) -> Plan {
     let daemon_owner = looked.daemon.as_ref().and_then(|d| d.owner.as_deref());
-    let create_key = matches!(looked.key, OwnerKey::Missing) && daemon_owner.is_none();
+    let create_key = match owner_plan {
+        OwnerPlan::Recover => {
+            matches!(looked.key, OwnerKey::Lost { .. })
+                || (matches!(looked.key, OwnerKey::Missing) && daemon_owner.is_none())
+        }
+        OwnerPlan::NewPhrase | OwnerPlan::NewRandom | OwnerPlan::AskOrCreate => {
+            matches!(looked.key, OwnerKey::Missing) && daemon_owner.is_none()
+        }
+        OwnerPlan::Existing => false,
+    };
     let restart_daemon = looked.daemon.is_some() && daemon_owner.is_none();
     let mut enrol = Vec::new();
     let mut workdirs = Vec::new();
@@ -806,6 +891,7 @@ fn make_plan(host: &Host, looked: &Looked, selection: &Selection, options: &Opti
     };
     Plan {
         create_key,
+        owner_plan,
         start_daemon: looked.daemon.is_none(),
         restart_daemon,
         enrol,
@@ -818,13 +904,16 @@ fn make_plan(host: &Host, looked: &Looked, selection: &Selection, options: &Opti
 
 /// A state setup must not change by itself. The message says what the
 /// person does instead.
-fn blocker<D: DaemonControl>(looked: &Looked, host: &Host, daemon: &D) -> Option<String> {
+fn blocker<D: DaemonControl>(
+    looked: &Looked,
+    host: &Host,
+    daemon: &D,
+    options: &Options,
+) -> Option<String> {
     let key_path = host.user_key.display();
     let x0x = host.x0x_command();
-    let rotate = format!(
-        "`{} user-id create --rotate-owner`",
-        host.x0x_local_command()
-    );
+    let local_cmd = host.x0x_local_command();
+    let rotate = format!("`{local_cmd} user-id create --rotate-owner`");
     match &looked.key {
         OwnerKey::Unreadable(why) => {
             return Some(format!(
@@ -834,18 +923,20 @@ fn blocker<D: DaemonControl>(looked: &Looked, host: &Host, daemon: &D) -> Option
             ));
         }
         OwnerKey::Lost { user_id } => {
-            return Some(format!(
-                "this install has an owner ({}), but its key file {key_path} is missing. \
-                 Restore the file from your backup. To replace the owner on purpose, run \
-                 {rotate}.",
-                short_id(user_id)
-            ));
+            if !options.recover {
+                return Some(format!(
+                    "this install has an owner ({}), but its key file {key_path} is missing. \
+                     Restore the file from your backup (or recover it with `{local_cmd} user-id create --recover`). \
+                     To replace the owner on purpose, run {rotate}.",
+                    short_id(user_id)
+                ));
+            }
         }
         OwnerKey::Mismatch {
             recorded_owner,
             key_owner,
         } => {
-            let adopt = format!("`{} user-id adopt`", host.x0x_local_command());
+            let adopt = format!("`{local_cmd} user-id adopt`");
             return Some(format!(
                 "this install is owned by {}, but {key_path} holds {}. Setup does \
                  not change the owner. Run {adopt} to adopt the key on disk as this \
@@ -855,6 +946,22 @@ fn blocker<D: DaemonControl>(looked: &Looked, host: &Host, daemon: &D) -> Option
             ));
         }
         OwnerKey::Missing | OwnerKey::Present { .. } => {}
+    }
+    if options.new_owner {
+        if let OwnerKey::Present { user_id, .. } = &looked.key {
+            return Some(format!(
+                "refusing --new-owner: this install already has owner {} at {key_path}. \
+                 Pass --recover to verify/upgrade an existing owner, or omit --new-owner.",
+                short_id(user_id)
+            ));
+        }
+        if let Some(loaded) = looked.daemon.as_ref().and_then(|d| d.owner.as_deref()) {
+            return Some(format!(
+                "refusing --new-owner: the running daemon already holds owner {}. \
+                 Pass --recover to install the matching phrase key on disk.",
+                short_id(loaded)
+            ));
+        }
     }
     match &looked.daemon {
         None if !daemon.managed() => Some(format!(
@@ -875,9 +982,9 @@ fn blocker<D: DaemonControl>(looked: &Looked, host: &Host, daemon: &D) -> Option
                 seen.base_url,
                 if matches!(looked.key, OwnerKey::Missing) {
                     format!(
-                        "Run `{} user-id create`, restart that daemon, then run `{x0x} setup` \
-                         again.",
-                        host.x0x_local_command()
+                        "Run `{local_cmd} user-id create --phrase` (new owner) or \
+                         `{local_cmd} user-id create --recover` (existing owner), restart that daemon, \
+                         then run `{x0x} setup` again."
                     )
                 } else {
                     format!("Restart that daemon, then run `{x0x} setup` again.")
@@ -930,11 +1037,34 @@ fn print_looked(
     let key_path = host.user_key.display();
     let daemon_owner = looked.daemon.as_ref().and_then(|d| d.owner.as_deref());
     match (&looked.key, daemon_owner) {
-        (OwnerKey::Present { user_id, words }, _) => writeln!(
-            out,
-            "  Owner key  {key_path} ({})",
-            words.clone().unwrap_or_else(|| short_id(user_id))
-        )?,
+        (
+            OwnerKey::Present {
+                user_id,
+                words,
+                key_source,
+            },
+            _,
+        ) => {
+            writeln!(
+                out,
+                "  Owner key  {key_path} ({})",
+                words.clone().unwrap_or_else(|| short_id(user_id))
+            )?;
+            match key_source.as_deref() {
+                Some(KEY_SOURCE_RANDOM | KEY_SOURCE_SEED) => writeln!(
+                    out,
+                    "             This owner key has no recovery phrase; keep a backup of user.key."
+                )?,
+                Some(KEY_SOURCE_PHRASE_V1) => writeln!(
+                    out,
+                    "             Recoverable from your 24-word recovery phrase (phrase-v1)."
+                )?,
+                Some(_) | None => writeln!(
+                    out,
+                    "             Recovery phrase status unknown (use `x0x user-id inspect --verify-phrase` to check)."
+                )?,
+            }
+        }
         (OwnerKey::Missing, Some(loaded)) => writeln!(
             out,
             "  Owner key  loaded by the daemon ({}); no key file at {key_path}",
@@ -987,8 +1117,8 @@ fn daemon_dm_block(x0x: &str, indent: &str, has_owner_key: bool) -> String {
     if has_owner_key {
         format!(
             "With an owner key and no agent CLI, link your machines under the same owner or exchange daemon DMs:\n\
-             {indent}Copy user.key (mode 600) onto a second machine before running {x0x} setup there\n\
-             {indent}Restart x0xd on that machine after copying user.key so it loads the owner key\n\
+             {indent}Run `x0x user-id create --recover` (or `x0x setup --recover`) on each additional machine. Copy user.key (mode 600) onto a second machine before running {x0x} setup there if your key has no recovery phrase\n\
+             {indent}Restart x0xd on that machine after installing/copying user.key so it loads the owner key\n\
              {indent}{x0x} announce --include-user --consent — announce your owner certificate (enrol is automatic once #2656 lands; until then run x0x sync enroll <MACHINE_ID> on both sides)\n\
              {indent}{x0x} direct send <agent_id> \"hello\" — send a DM (x0x trust set <agent_id> trusted is only for strangers)\n\
              {indent}{x0x} direct events — watch incoming DMs (the payload field is base64)\n\
@@ -1017,13 +1147,31 @@ fn print_plan(
 ) -> Result<()> {
     let mut steps: Vec<String> = Vec::new();
     if plan.create_key {
-        steps.push(format!(
-            "Create your owner key at {}.\n     The key proves that these agents are yours. \
-             It stays on this computer.\n     Warning: creating a new owner is for the FIRST \
-             machine only; to link another machine, copy user.key first then run `{} user-id adopt`.",
-            host.user_key.display(),
-            host.x0x_local_command()
-        ));
+        let local = host.x0x_local_command();
+        match plan.owner_plan {
+            OwnerPlan::NewPhrase => steps.push(format!(
+                "Create a new owner key at {} with a 24-word recovery phrase.\n     \
+                 The phrase is shown once on your terminal and confirmed before writing.",
+                host.user_key.display()
+            )),
+            OwnerPlan::Recover => steps.push(format!(
+                "Recover your existing owner key into {} from your 24-word recovery phrase.\n     \
+                 Derives the same owner offline without copying user.key.",
+                host.user_key.display()
+            )),
+            OwnerPlan::AskOrCreate => steps.push(format!(
+                "Create a new owner key (or recover an existing owner with --recover) at {}.\n     \
+                 Pass --new-owner for a new owner or --recover for an existing owner.",
+                host.user_key.display()
+            )),
+            OwnerPlan::NewRandom | OwnerPlan::Existing => steps.push(format!(
+                "Create your owner key at {}.\n     The key proves that these agents are yours. \
+                 It stays on this computer.\n     Warning: creating a new owner is for the FIRST \
+                 machine only; to link another machine, run `{local} user-id create --recover` \
+                 (or copy user.key first then run `{local} user-id adopt`).",
+                host.user_key.display(),
+            )),
+        }
     }
     if plan.start_daemon {
         steps.push("Start the x0x daemon.".to_string());
@@ -1108,15 +1256,37 @@ fn print_plan(
     Ok(())
 }
 
-/// Run setup against a daemon, a prompter and an output stream of the
-/// caller's choice.
+/// Non-interactive setup (`--yes` or no terminal) with no existing owner key
+/// and no `--new-owner` / `--recover` flag creates a new random owner key
+/// without a recovery phrase (`key_source: "random"`).
+fn no_key_without_intent_policy(_options: &Options) -> KeySource {
+    KeySource::Random
+}
+
+fn plan_for_key_source(source: KeySource) -> OwnerPlan {
+    match source {
+        KeySource::Random | KeySource::Seed => OwnerPlan::NewRandom,
+        KeySource::NewPhrase => OwnerPlan::NewPhrase,
+        KeySource::RecoverPhrase => OwnerPlan::Recover,
+    }
+}
+
+/// Run setup against a daemon, a prompter, an output stream, and a stderr
+/// warning stream of the caller's choice.
 pub(crate) async fn run_with<D: DaemonControl>(
     host: &Host,
     options: &Options,
     daemon: &mut D,
     prompter: &mut dyn Prompter,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<Report> {
+    if options.new_owner && options.recover {
+        bail!("--new-owner and --recover cannot be used together");
+    }
+    if options.no_recovery_phrase && !options.new_owner {
+        bail!("--no-recovery-phrase can only be used with --new-owner");
+    }
     let selection = select_agents(host, &options.agents)?;
     let key = OwnerKey::read(&host.user_key).await;
     let seen = see_daemon(daemon).await?;
@@ -1146,10 +1316,37 @@ pub(crate) async fn run_with<D: DaemonControl>(
         hooks,
     };
     print_looked(out, host, &looked, &selection)?;
-    if let Some(reason) = blocker(&looked, host, daemon) {
+    if let Some(reason) = blocker(&looked, host, daemon, options) {
         bail!("{reason}");
     }
-    let plan = make_plan(host, &looked, &selection, options);
+    let daemon_owner = looked.daemon.as_ref().and_then(|d| d.owner.as_deref());
+    let missing_owner = matches!(looked.key, OwnerKey::Missing) && daemon_owner.is_none();
+    let owner_plan = if options.recover {
+        OwnerPlan::Recover
+    } else if options.new_owner {
+        if options.no_recovery_phrase {
+            OwnerPlan::NewRandom
+        } else {
+            OwnerPlan::NewPhrase
+        }
+    } else if missing_owner {
+        if options.dry_run {
+            OwnerPlan::AskOrCreate
+        } else if options.yes {
+            plan_for_key_source(no_key_without_intent_policy(options))
+        } else {
+            match prompter.ask_owner_intent(out)? {
+                Some(OwnerIntent::NewOwner) => OwnerPlan::NewPhrase,
+                Some(OwnerIntent::ExistingOwner) => OwnerPlan::Recover,
+                // Non-interactive without --yes: use the non-interactive policy
+                // in the printed plan, then confirm() fails closed requiring --yes.
+                None => plan_for_key_source(no_key_without_intent_policy(options)),
+            }
+        }
+    } else {
+        OwnerPlan::Existing
+    };
+    let plan = make_plan(host, &looked, &selection, options, owner_plan);
     print_plan(out, host, &plan, &looked, options)?;
 
     let mut report = Report {
@@ -1186,8 +1383,19 @@ pub(crate) async fn run_with<D: DaemonControl>(
         }
     }
 
-    let key_id = ensure_owner_key(host, options, &plan, &looked, prompter, out).await?;
-    let created = plan.create_key;
+    let (key_id, created, phrase_backed) =
+        match ensure_owner_key(host, options, &plan, &looked, prompter, out, err).await? {
+            KeyOutcome::Ready {
+                key_id,
+                created,
+                phrase_backed,
+            } => (key_id, created, phrase_backed),
+            KeyOutcome::Declined => {
+                report.declined = true;
+                writeln!(out, "Stopped. Nothing was changed.")?;
+                return Ok(report);
+            }
+        };
     let started = !daemon.running().await;
     if started {
         writeln!(out, "Starting the x0x daemon...")?;
@@ -1226,7 +1434,7 @@ pub(crate) async fn run_with<D: DaemonControl>(
         });
     }
     report.ready = report.agents.len() >= 2;
-    finish(out, host, options, &mut report)?;
+    finish(out, host, options, phrase_backed, &mut report)?;
     Ok(report)
 }
 
@@ -1287,8 +1495,17 @@ fn planned_agents(
         .collect()
 }
 
-/// Create the owner key when the plan says so. Returns the id of the key on
-/// disk, if there is one.
+enum KeyOutcome {
+    Ready {
+        key_id: Option<String>,
+        created: bool,
+        phrase_backed: bool,
+    },
+    Declined,
+}
+
+/// Create or recover the owner key when the plan says so. Returns the id of the
+/// owner key, whether a key was newly written, and whether it is phrase-backed.
 async fn ensure_owner_key(
     host: &Host,
     options: &Options,
@@ -1296,14 +1513,176 @@ async fn ensure_owner_key(
     looked: &Looked,
     prompter: &mut dyn Prompter,
     out: &mut dyn Write,
-) -> Result<Option<String>> {
+    err: &mut dyn Write,
+) -> Result<KeyOutcome> {
+    match plan.owner_plan {
+        OwnerPlan::Existing => {
+            let phrase_backed = matches!(
+                &looked.key,
+                OwnerKey::Present { key_source: Some(src), .. } if src == KEY_SOURCE_PHRASE_V1
+            );
+            return Ok(KeyOutcome::Ready {
+                key_id: looked.key.user_id().map(str::to_string),
+                created: false,
+                phrase_backed,
+            });
+        }
+        OwnerPlan::Recover => {
+            harden_process_memory();
+            let raw = prompter.secret().read_recovery_phrase()?;
+            let entropy = recovery::parse(&raw)?;
+            drop(raw);
+            let keypair = recovery::derive_owner(&entropy)?;
+            drop(entropy);
+
+            let derived_id = hex::encode(keypair.user_id().as_bytes());
+            match &looked.key {
+                OwnerKey::Present { user_id, .. } if user_id != &derived_id => {
+                    bail!(
+                        "refusing --recover: this computer holds owner {}, which does not match your recovery phrase ({}); nothing was written",
+                        short_id(user_id),
+                        short_id(&derived_id)
+                    );
+                }
+                OwnerKey::Lost { user_id } if user_id != &derived_id => {
+                    bail!(
+                        "refusing --recover: owner.json records {}, which does not match your recovery phrase ({}); nothing was written",
+                        short_id(user_id),
+                        short_id(&derived_id)
+                    );
+                }
+                _ => {}
+            }
+            if let Some(loaded) = looked.daemon.as_ref().and_then(|d| d.owner.as_deref()) {
+                if loaded != derived_id {
+                    bail!(
+                        "refusing --recover: the running daemon holds owner {}, which does not match your recovery phrase ({}); nothing was written",
+                        short_id(loaded),
+                        short_id(&derived_id)
+                    );
+                }
+            }
+            if matches!(looked.key, OwnerKey::Missing)
+                && looked.daemon.as_ref().and_then(|d| d.owner.as_deref())
+                    == Some(derived_id.as_str())
+            {
+                return Ok(KeyOutcome::Ready {
+                    key_id: Some(derived_id),
+                    created: false,
+                    phrase_backed: true,
+                });
+            }
+            if let OwnerKey::Present { key_source, .. } = &looked.key {
+                if key_source.as_deref() != Some(KEY_SOURCE_PHRASE_V1) {
+                    user_id::write_keypair_with_data_dir(
+                        host.user_key.clone(),
+                        Some(host.data_dir.clone()),
+                        &keypair,
+                        KeySource::RecoverPhrase,
+                        false,
+                        true,
+                    )
+                    .await
+                    .context("could not update owner.json key_source")?;
+                }
+                return Ok(KeyOutcome::Ready {
+                    key_id: Some(derived_id),
+                    created: false,
+                    phrase_backed: true,
+                });
+            }
+
+            let words = four_word_networking::IdentityEncoder::new()
+                .encode_hex(&derived_id)
+                .ok()
+                .map(|w| w.to_string());
+            let label = match &words {
+                Some(w) => format!("{w} ({})", short_id(&derived_id)),
+                None => short_id(&derived_id),
+            };
+            if !options.yes {
+                match prompter.confirm(
+                    &format!("This should match your other machines' owner: {label}. Continue?"),
+                    out,
+                )? {
+                    Some(true) => {}
+                    Some(false) => return Ok(KeyOutcome::Declined),
+                    None => bail!(
+                        "cannot confirm recovered owner id ({label}) without an interactive terminal; re-run with --yes"
+                    ),
+                }
+            }
+
+            user_id::write_keypair_with_data_dir(
+                host.user_key.clone(),
+                Some(host.data_dir.clone()),
+                &keypair,
+                KeySource::RecoverPhrase,
+                false,
+                false,
+            )
+            .await
+            .context("could not write recovered owner key")?;
+            writeln!(out, "Owner key recovered: {}", host.user_key.display())?;
+            return Ok(KeyOutcome::Ready {
+                key_id: Some(derived_id),
+                created: true,
+                phrase_backed: true,
+            });
+        }
+        OwnerPlan::NewPhrase => {
+            harden_process_memory();
+            if !prompter.secret().has_secret_terminal() {
+                bail!(
+                    "a recovery phrase can only be shown on an interactive terminal (no controlling terminal available); pass --no-recovery-phrase for a headless random key; nothing was written"
+                );
+            }
+            let (phrase, entropy) = recovery::generate();
+            let keypair = recovery::derive_owner(&entropy)?;
+            drop(entropy);
+            show_and_confirm_new_phrase(&phrase, prompter.secret())?;
+            drop(phrase);
+
+            user_id::write_keypair_with_data_dir(
+                host.user_key.clone(),
+                Some(host.data_dir.clone()),
+                &keypair,
+                KeySource::NewPhrase,
+                false,
+                false,
+            )
+            .await
+            .context("could not write owner key")?;
+            let id = hex::encode(keypair.user_id().as_bytes());
+            writeln!(out, "Owner key created: {}", host.user_key.display())?;
+            return Ok(KeyOutcome::Ready {
+                key_id: Some(id),
+                created: true,
+                phrase_backed: true,
+            });
+        }
+        OwnerPlan::NewRandom | OwnerPlan::AskOrCreate => {}
+    }
+
     if !plan.create_key {
-        return Ok(looked.key.user_id().map(str::to_string));
+        return Ok(KeyOutcome::Ready {
+            key_id: looked.key.user_id().map(str::to_string),
+            created: false,
+            phrase_backed: false,
+        });
     }
     user_id::create(Some(host.user_key.clone()), None, false)
         .await
         .context("could not create the owner key")?;
     let created = user_id::inspect(Some(host.user_key.clone())).await?;
+    writeln!(
+        err,
+        "Warning: this owner key ({}) is not recoverable from a phrase; losing user.key \
+         means losing the owner. Back up user.key now, or on a fresh install run \
+         `{} user-id create --phrase` in your own terminal for a recoverable owner.",
+        host.user_key.display(),
+        host.x0x_local_command(),
+    )?;
     writeln!(out, "Owner key created: {}", host.user_key.display())?;
     writeln!(
         out,
@@ -1312,7 +1691,11 @@ async fn ensure_owner_key(
     if !options.yes {
         prompter.pause("  Press Enter when you have a backup.", out)?;
     }
-    Ok(Some(created.user_id))
+    Ok(KeyOutcome::Ready {
+        key_id: Some(created.user_id),
+        created: true,
+        phrase_backed: false,
+    })
 }
 
 /// Make the running daemon hold the owner key. Returns a client for the
@@ -1650,7 +2033,13 @@ fn path_advice(host: &Host, program: &str) -> String {
 }
 
 /// Print the result and the next steps, and record both in the report.
-fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Report) -> Result<()> {
+fn finish(
+    out: &mut dyn Write,
+    host: &Host,
+    options: &Options,
+    phrase_backed: bool,
+    report: &mut Report,
+) -> Result<()> {
     let x0x = host.x0x_command();
     let labels: Vec<&str> = report.agents.iter().map(|agent| agent.label).collect();
     let hooked: Vec<&AgentReport> = report
@@ -1687,10 +2076,17 @@ fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Repo
 
     let mut steps: Vec<String> = Vec::new();
     if report.owner.as_ref().is_some_and(|owner| owner.created) {
-        steps.push(format!(
-            "Keep a backup of {} somewhere safe.",
-            host.user_key.display()
-        ));
+        if phrase_backed {
+            steps.push(
+                "Keep your 24-word recovery phrase offline somewhere safe; to add another machine, run `x0x user-id create --recover`."
+                    .to_string(),
+            );
+        } else {
+            steps.push(format!(
+                "Keep a backup of {} somewhere safe.",
+                host.user_key.display()
+            ));
+        }
     }
     if let Some(step) = path_step {
         steps.push(step);
@@ -1817,7 +2213,7 @@ mod tests {
 
     const DAEMON_AGENT_ID: &str =
         "1111111111111111111111111111111111111111111111111111111111111111";
-    const NO_OWNER: &str = "no owner: this daemon has no user identity (run `x0x user-id create`)";
+    const NO_OWNER: &str = "no owner: this daemon has no user identity (run `x0x user-id create --phrase` for a new owner, or `--recover` for an existing owner)";
 
     /// The state of the stand-in daemon.
     #[derive(Default)]
@@ -2063,11 +2459,103 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Default)]
+    enum ConfirmReply {
+        #[default]
+        MatchShown,
+        AlwaysWrong,
+        WrongCountThenMatch(usize),
+    }
+
+    #[derive(Default)]
+    struct FakeSecretPrompter {
+        has_tty: bool,
+        secret_sink: Vec<String>,
+        shown_words: Vec<String>,
+        confirm_reply: ConfirmReply,
+        wrong_attempts_left: usize,
+        recover_phrase: Option<String>,
+        seed_hex: Option<String>,
+        show_calls: usize,
+        read_calls: usize,
+    }
+
+    impl FakeSecretPrompter {
+        fn with_tty() -> Self {
+            Self {
+                has_tty: true,
+                ..Self::default()
+            }
+        }
+    }
+
+    impl SecretPrompter for FakeSecretPrompter {
+        fn has_secret_terminal(&self) -> bool {
+            self.has_tty
+        }
+
+        fn show_phrase_and_wait(&mut self, phrase: &recovery::RecoveryPhrase) -> Result<()> {
+            self.show_calls += 1;
+            self.secret_sink.push(phrase.as_str().to_string());
+            self.shown_words = phrase.words().map(str::to_string).collect();
+            if let ConfirmReply::WrongCountThenMatch(n) = self.confirm_reply {
+                if self.show_calls == 1 {
+                    self.wrong_attempts_left = n;
+                }
+            }
+            Ok(())
+        }
+
+        fn prompt_confirm_word(&mut self, position: usize) -> Result<zeroize::Zeroizing<String>> {
+            match self.confirm_reply {
+                ConfirmReply::AlwaysWrong => Ok(zeroize::Zeroizing::new("zzzz".to_string())),
+                ConfirmReply::WrongCountThenMatch(_) if self.wrong_attempts_left > 0 => {
+                    self.wrong_attempts_left -= 1;
+                    Ok(zeroize::Zeroizing::new("zzzz".to_string()))
+                }
+                ConfirmReply::MatchShown | ConfirmReply::WrongCountThenMatch(_) => {
+                    let word = self
+                        .shown_words
+                        .get(position - 1)
+                        .cloned()
+                        .unwrap_or_default();
+                    Ok(zeroize::Zeroizing::new(word))
+                }
+            }
+        }
+
+        fn secret_note(&mut self, message: &str) -> Result<()> {
+            self.secret_sink.push(message.to_string());
+            Ok(())
+        }
+
+        fn read_recovery_phrase(&mut self) -> Result<zeroize::Zeroizing<String>> {
+            self.read_calls += 1;
+            let s = self
+                .recover_phrase
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no recovery phrase configured in test"))?;
+            Ok(zeroize::Zeroizing::new(s))
+        }
+
+        fn read_seed_hex(&mut self) -> Result<zeroize::Zeroizing<String>> {
+            self.read_calls += 1;
+            let s = self
+                .seed_hex
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no seed hex configured in test"))?;
+            Ok(zeroize::Zeroizing::new(s))
+        }
+    }
+
     #[derive(Default)]
     struct Script {
         answers: Vec<bool>,
         asked: Vec<String>,
         pauses: usize,
+        intent: Option<OwnerIntent>,
+        intent_asked: usize,
+        secret: FakeSecretPrompter,
     }
 
     impl Prompter for Script {
@@ -2079,6 +2567,15 @@ mod tests {
         fn pause(&mut self, _text: &str, _out: &mut dyn Write) -> Result<()> {
             self.pauses += 1;
             Ok(())
+        }
+
+        fn ask_owner_intent(&mut self, _out: &mut dyn Write) -> Result<Option<OwnerIntent>> {
+            self.intent_asked += 1;
+            Ok(self.intent)
+        }
+
+        fn secret(&mut self) -> &mut dyn SecretPrompter {
+            &mut self.secret
         }
     }
 
@@ -2140,14 +2637,36 @@ mod tests {
     }
 
     impl Rig {
+        async fn run_with_stderr(
+            &mut self,
+            options: &Options,
+            script: &mut Script,
+        ) -> (Result<Report>, String, String) {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let result = run_with(
+                &self.host,
+                options,
+                &mut self.daemon,
+                script,
+                &mut out,
+                &mut err,
+            )
+            .await;
+            (
+                result,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        }
+
         async fn run(
             &mut self,
             options: &Options,
             script: &mut Script,
         ) -> (Result<Report>, String) {
-            let mut out = Vec::new();
-            let result = run_with(&self.host, options, &mut self.daemon, script, &mut out).await;
-            (result, String::from_utf8(out).unwrap())
+            let (result, out, _) = self.run_with_stderr(options, script).await;
+            (result, out)
         }
 
         async fn run_yes(&mut self) -> (Report, String) {
@@ -2278,7 +2797,12 @@ mod tests {
             answers: vec![false],
             ..Script::default()
         };
-        let (result, out) = rig.run(&Options::default(), &mut script).await;
+        let options = Options {
+            new_owner: true,
+            no_recovery_phrase: true,
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&options, &mut script).await;
 
         assert!(result.unwrap().declined);
         assert_eq!(script.asked, ["Continue?"]);
@@ -2296,7 +2820,12 @@ mod tests {
             answers: vec![true],
             ..Script::default()
         };
-        let (result, out) = rig.run(&Options::default(), &mut script).await;
+        let options = Options {
+            new_owner: true,
+            no_recovery_phrase: true,
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&options, &mut script).await;
 
         assert!(result.unwrap().ready);
         assert_eq!(script.pauses, 1, "the backup notice waits for Enter");
@@ -3076,6 +3605,7 @@ mod tests {
         OwnerProfile {
             user_id: hex::encode(kp_a.user_id().as_bytes()),
             human_name: None,
+            key_source: None,
         }
         .save_to(&owner_path)
         .await
@@ -3105,5 +3635,430 @@ mod tests {
         );
         assert_eq!(rig.daemon.starts, 0);
         assert_eq!(rig.daemon.restarts, 0);
+    }
+
+    #[tokio::test]
+    async fn setup_new_owner_phrase_uses_secret_sink_only_never_out_or_json() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        let mut script = Script {
+            answers: vec![true],
+            secret: FakeSecretPrompter::with_tty(),
+            ..Script::default()
+        };
+        let options = Options {
+            new_owner: true,
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&options, &mut script).await;
+        let report = result.unwrap();
+        assert!(report.ready);
+        assert!(report.owner.as_ref().unwrap().created);
+        assert_eq!(script.secret.show_calls, 1);
+        let phrase = script.secret.secret_sink[0].clone();
+        assert_eq!(phrase.split_whitespace().count(), 24);
+
+        assert!(!out.contains(&phrase), "phrase leaked into setup out");
+        let report_json = serde_json::to_string(&report).unwrap();
+        assert!(
+            !report_json.contains(&phrase),
+            "phrase leaked into JSON report"
+        );
+        let words: Vec<&str> = phrase.split_whitespace().collect();
+        for pair in words.windows(2) {
+            let two = format!("{} {}", pair[0], pair[1]);
+            assert!(!out.contains(&two), "setup out leaked {two:?}");
+            assert!(!report_json.contains(&two), "JSON report leaked {two:?}");
+        }
+
+        let inspected = user_id::inspect(Some(rig.host.user_key.clone()))
+            .await
+            .unwrap();
+        assert_eq!(inspected.recoverable_from_phrase, "yes");
+    }
+
+    #[tokio::test]
+    async fn setup_new_owner_wrong_confirmation_aborts_with_no_key() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        let mut script = Script {
+            answers: vec![true],
+            secret: FakeSecretPrompter {
+                has_tty: true,
+                confirm_reply: ConfirmReply::AlwaysWrong,
+                ..FakeSecretPrompter::default()
+            },
+            ..Script::default()
+        };
+        let options = Options {
+            new_owner: true,
+            ..Options::default()
+        };
+        let (result, _) = rig.run(&options, &mut script).await;
+        let err = format!(
+            "{:#}",
+            result.expect_err("3 wrong confirmations must abort")
+        );
+        assert!(err.contains("3 attempts"), "{err}");
+        assert_eq!(script.secret.show_calls, 3);
+        assert!(!rig.host.user_key.exists());
+        assert!(!OwnerProfile::path_for_key(&rig.host.user_key).exists());
+        assert_eq!((rig.daemon.starts, rig.daemon.restarts), (0, 0));
+
+        // 1 wrong confirmation triggers a re-show and succeeds on attempt 2.
+        let mut retry_script = Script {
+            answers: vec![true],
+            secret: FakeSecretPrompter {
+                has_tty: true,
+                confirm_reply: ConfirmReply::WrongCountThenMatch(1),
+                ..FakeSecretPrompter::default()
+            },
+            ..Script::default()
+        };
+        let (retry_res, _) = rig.run(&options, &mut retry_script).await;
+        assert!(retry_res.unwrap().ready);
+        assert_eq!(retry_script.secret.show_calls, 2);
+        assert!(rig.host.user_key.exists());
+    }
+
+    #[tokio::test]
+    async fn setup_new_owner_no_terminal_refuses_unless_no_recovery_phrase() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        let mut script = Script {
+            answers: vec![true],
+            secret: FakeSecretPrompter::default(),
+            ..Script::default()
+        };
+        let options = Options {
+            new_owner: true,
+            ..Options::default()
+        };
+        let (result, _) = rig.run(&options, &mut script).await;
+        let err = format!("{:#}", result.expect_err("no tty must refuse"));
+        assert!(err.contains("terminal"), "{err}");
+        assert!(!rig.host.user_key.exists());
+
+        // With --no-recovery-phrase, headless --new-owner --yes succeeds (random key).
+        let headless = Options {
+            yes: true,
+            new_owner: true,
+            no_recovery_phrase: true,
+            ..Options::default()
+        };
+        let (res, _) = rig.run(&headless, &mut Script::default()).await;
+        assert!(res.unwrap().ready);
+        assert_eq!(
+            user_id::inspect(Some(rig.host.user_key.clone()))
+                .await
+                .unwrap()
+                .recoverable_from_phrase,
+            "no"
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_new_owner_refuses_when_key_exists_or_daemon_holds_owner() {
+        // Case 1: existing key on disk.
+        let mut rig1 = rig(&["claude", "gemini", "x0x"]).await;
+        user_id::create(Some(rig1.host.user_key.clone()), None, false)
+            .await
+            .unwrap();
+        let before = std::fs::read(&rig1.host.user_key).unwrap();
+        let options = Options {
+            yes: true,
+            new_owner: true,
+            ..Options::default()
+        };
+        let (res1, _) = rig1.run(&options, &mut Script::default()).await;
+        assert!(format!("{:#}", res1.unwrap_err()).contains("already has owner"));
+        assert_eq!(std::fs::read(&rig1.host.user_key).unwrap(), before);
+
+        // Case 2: no key on disk, but running daemon already holds an owner.
+        let mut rig2 = rig(&["claude", "gemini", "x0x"]).await;
+        rig2.world.lock().unwrap().owner = Some("cd".repeat(32));
+        let (res2, _) = rig2.run(&options, &mut Script::default()).await;
+        let err2 = format!("{:#}", res2.unwrap_err());
+        assert!(
+            err2.contains("running daemon already holds owner"),
+            "{err2}"
+        );
+        assert!(!rig2.host.user_key.exists());
+    }
+
+    #[tokio::test]
+    async fn setup_recover_daemon_owner_mismatch_refuses_and_same_id_writes_nothing_stray() {
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let entropy = recovery::parse(phrase).unwrap();
+        let expected_id = hex::encode(
+            recovery::derive_owner(&entropy)
+                .unwrap()
+                .user_id()
+                .as_bytes(),
+        );
+
+        // Mismatch: daemon holds a different owner, no key on disk -> refuses, writes nothing.
+        let mut rig_bad = rig(&["claude", "gemini", "x0x"]).await;
+        rig_bad.world.lock().unwrap().owner = Some("ef".repeat(32));
+        let mut script_bad = Script {
+            secret: FakeSecretPrompter {
+                recover_phrase: Some(phrase.to_string()),
+                ..FakeSecretPrompter::default()
+            },
+            ..Script::default()
+        };
+        let options = Options {
+            yes: true,
+            recover: true,
+            ..Options::default()
+        };
+        let (res_bad, _) = rig_bad.run(&options, &mut script_bad).await;
+        let err_bad = format!(
+            "{:#}",
+            res_bad.expect_err("daemon owner mismatch must refuse")
+        );
+        assert!(err_bad.contains("efefefefefef"), "{err_bad}");
+        assert!(err_bad.contains("0deee5c515e8"), "{err_bad}");
+        assert!(!rig_bad.host.user_key.exists());
+        assert!(!OwnerProfile::path_for_key(&rig_bad.host.user_key).exists());
+
+        // Match: daemon already holds recovered owner, no key on disk -> idempotent, writes nothing stray.
+        let mut rig_ok = rig(&["claude", "gemini", "x0x"]).await;
+        rig_ok.world.lock().unwrap().owner = Some(expected_id.clone());
+        let mut script_ok = Script {
+            secret: FakeSecretPrompter {
+                recover_phrase: Some(phrase.to_string()),
+                ..FakeSecretPrompter::default()
+            },
+            ..Script::default()
+        };
+        let (res_ok, _) = rig_ok.run(&options, &mut script_ok).await;
+        let report_ok = res_ok.unwrap();
+        assert!(report_ok.ready);
+        assert_eq!(report_ok.owner.as_ref().unwrap().user_id, expected_id);
+        assert!(!report_ok.owner.as_ref().unwrap().created);
+        assert!(
+            !rig_ok.host.user_key.exists(),
+            "must write nothing stray on disk"
+        );
+        assert!(!OwnerProfile::path_for_key(&rig_ok.host.user_key).exists());
+    }
+
+    #[tokio::test]
+    async fn setup_recover_owner_key_lost_restores_matching_and_refuses_mismatch() {
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let other_phrase = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+        let expected_id = hex::encode(
+            recovery::derive_owner(&recovery::parse(phrase).unwrap())
+                .unwrap()
+                .user_id()
+                .as_bytes(),
+        );
+
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        std::fs::create_dir_all(rig.host.user_key.parent().unwrap()).unwrap();
+        let owner_path = OwnerProfile::path_for_key(&rig.host.user_key);
+        OwnerProfile {
+            user_id: expected_id.clone(),
+            human_name: Some("Alice".to_string()),
+            key_source: Some(KEY_SOURCE_PHRASE_V1.to_string()),
+        }
+        .save_to(&owner_path)
+        .await
+        .unwrap();
+
+        let options = Options {
+            yes: true,
+            recover: true,
+            ..Options::default()
+        };
+        let mut wrong = Script {
+            secret: FakeSecretPrompter {
+                recover_phrase: Some(other_phrase.to_string()),
+                ..FakeSecretPrompter::default()
+            },
+            ..Script::default()
+        };
+        let (res_wrong, _) = rig.run(&options, &mut wrong).await;
+        let err = format!("{:#}", res_wrong.expect_err("Lost mismatch must refuse"));
+        assert!(err.contains("owner.json records"), "{err}");
+        assert!(!rig.host.user_key.exists());
+
+        let mut right = Script {
+            secret: FakeSecretPrompter {
+                recover_phrase: Some(phrase.to_string()),
+                ..FakeSecretPrompter::default()
+            },
+            ..Script::default()
+        };
+        let (res_ok, _) = rig.run(&options, &mut right).await;
+        let report = res_ok.unwrap();
+        assert!(report.ready);
+        assert!(report.owner.as_ref().unwrap().created);
+        assert!(rig.host.user_key.exists());
+        assert_eq!(
+            user_id::inspect(Some(rig.host.user_key.clone()))
+                .await
+                .unwrap()
+                .user_id,
+            expected_id
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_interactive_asks_owner_intent_new_or_existing() {
+        // Interactive new owner flow.
+        let mut rig1 = rig(&["claude", "gemini", "x0x"]).await;
+        let mut script1 = Script {
+            intent: Some(OwnerIntent::NewOwner),
+            answers: vec![true],
+            secret: FakeSecretPrompter::with_tty(),
+            ..Script::default()
+        };
+        let (res1, _) = rig1.run(&Options::default(), &mut script1).await;
+        assert!(res1.unwrap().ready);
+        assert_eq!(script1.intent_asked, 1);
+        assert_eq!(script1.secret.show_calls, 1);
+        let phrase = script1.secret.secret_sink[0].clone();
+
+        // Interactive existing owner flow on a second machine derives identical UserId.
+        let mut rig2 = rig(&["claude", "gemini", "x0x"]).await;
+        let mut script2 = Script {
+            intent: Some(OwnerIntent::ExistingOwner),
+            answers: vec![true, true],
+            secret: FakeSecretPrompter {
+                recover_phrase: Some(phrase),
+                ..FakeSecretPrompter::default()
+            },
+            ..Script::default()
+        };
+        let (res2, _) = rig2.run(&Options::default(), &mut script2).await;
+        let report2 = res2.unwrap();
+        assert!(report2.ready);
+        assert_eq!(script2.intent_asked, 1);
+        assert_eq!(script2.secret.read_calls, 1);
+        assert_eq!(
+            user_id::inspect(Some(rig1.host.user_key))
+                .await
+                .unwrap()
+                .user_id,
+            user_id::inspect(Some(rig2.host.user_key))
+                .await
+                .unwrap()
+                .user_id
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_dry_run_never_reads_or_shows_phrase() {
+        for opts in [
+            Options {
+                dry_run: true,
+                new_owner: true,
+                ..Options::default()
+            },
+            Options {
+                dry_run: true,
+                recover: true,
+                ..Options::default()
+            },
+            Options {
+                dry_run: true,
+                ..Options::default()
+            },
+        ] {
+            let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+            let mut script = Script::default();
+            let (res, _) = rig.run(&opts, &mut script).await;
+            let report = res.unwrap();
+            assert!(report.dry_run);
+            assert_eq!(script.intent_asked, 0);
+            assert_eq!(script.secret.show_calls, 0);
+            assert_eq!(script.secret.read_calls, 0);
+            assert!(!rig.host.user_key.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_named_instance_recovery_and_ownerless_managed_daemon_restart() {
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.host.instance = Some("alice".to_string());
+        // Managed daemon is running ownerless before setup.
+        assert!(rig.daemon.up);
+        assert!(rig.world.lock().unwrap().owner.is_none());
+
+        let mut script = Script {
+            secret: FakeSecretPrompter {
+                recover_phrase: Some(phrase.to_string()),
+                ..FakeSecretPrompter::default()
+            },
+            ..Script::default()
+        };
+        let options = Options {
+            yes: true,
+            recover: true,
+            ..Options::default()
+        };
+        let (res, out) = rig.run(&options, &mut script).await;
+        let report = res.unwrap();
+        assert!(report.ready);
+        assert_eq!((rig.daemon.starts, rig.daemon.restarts), (0, 1));
+        assert!(report.daemon.as_ref().unwrap().restarted);
+        assert!(out.contains("x0x --name alice harness send"));
+        assert!(rig.world.lock().unwrap().owner.is_some());
+    }
+
+    #[tokio::test]
+    async fn setup_yes_with_no_key_creates_random_owner_and_warns_to_stderr_not_json() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        assert!(!rig.host.user_key.exists());
+
+        let options = Options {
+            yes: true,
+            ..Options::default()
+        };
+        let (result, _, err) = rig.run_with_stderr(&options, &mut Script::default()).await;
+        let report = result.unwrap();
+        assert!(report.ready);
+        assert!(report.owner.as_ref().is_some_and(|o| o.created));
+
+        let owner_path = OwnerProfile::path_for_key(&rig.host.user_key);
+        let owner = OwnerProfile::load_from(&owner_path)
+            .await
+            .unwrap()
+            .expect("owner.json written");
+        assert_eq!(owner.key_source.as_deref(), Some(KEY_SOURCE_RANDOM));
+
+        let inspected = user_id::inspect(Some(rig.host.user_key.clone()))
+            .await
+            .unwrap();
+        assert_eq!(inspected.recoverable_from_phrase, "no");
+
+        assert!(err.contains("not recoverable from a phrase"), "{err}");
+        assert!(
+            err.contains("losing user.key means losing the owner"),
+            "{err}"
+        );
+        assert!(err.contains("user-id create --phrase"), "{err}");
+
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|w| w.contains("phrase") || w.contains("recoverable")),
+            "warning must stay on stderr, not report.warnings: {:?}",
+            report.warnings
+        );
+        let report_json = serde_json::to_string(&report).unwrap();
+        assert!(
+            !report_json.contains("not recoverable from a phrase"),
+            "warning must not appear in JSON report: {report_json}"
+        );
+
+        let (second_res, _, second_err) =
+            rig.run_with_stderr(&options, &mut Script::default()).await;
+        assert!(second_res.unwrap().ready);
+        assert!(
+            second_err.is_empty(),
+            "no key-creation warning on subsequent run: {second_err}"
+        );
     }
 }

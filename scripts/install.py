@@ -333,7 +333,7 @@ def main():
     print()
     print("Next steps:")
     print("  1. Review SKILL.md: cat", str(INSTALL_DIR / "SKILL.md"))
-    print("  2. Start the daemon (creates your identity on first run):")
+    print("  2. Start the daemon (creates machine and agent keys on first run; owner key is separate):")
     print("       x0xd")
     print()
     print(f"Learn more: https://github.com/{REPO}")

@@ -473,6 +473,7 @@ async fn enforce_owner_singleton_prebuild(
             let adopted = x0x::profile::OwnerProfile {
                 user_id: loaded_id,
                 human_name: None,
+                key_source: None,
             };
             adopted.save_to(&owner_path).await.with_context(|| {
                 format!("failed to record adopted owner at {}", owner_path.display())
@@ -7622,6 +7623,18 @@ mod owner_singleton_tests {
                     .as_bytes()
             )
         );
+        assert_eq!(adopted.key_source, None);
+
+        // Prebuild check also loads owner.json carrying key_source ("phrase-v1").
+        let with_source = x0x::profile::OwnerProfile {
+            user_id: adopted.user_id.clone(),
+            human_name: None,
+            key_source: Some("phrase-v1".to_string()),
+        };
+        with_source.save_to(&owner_path).await.unwrap();
+        enforce_owner_singleton_prebuild(&config, &None)
+            .await
+            .expect("x0xd prebuild must accept owner.json with key_source");
 
         let second = x0x::identity::UserKeypair::generate().unwrap();
         save_user_keypair_to(&second, &key_path).await.unwrap();
