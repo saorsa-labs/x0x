@@ -11521,6 +11521,16 @@ impl Agent {
         self.authenticated_binding_tx.subscribe()
     }
 
+    #[cfg(test)]
+    pub async fn upsert_discovered_agent_for_test(&self, agent: DiscoveredAgent) -> bool {
+        upsert_discovered_agent(
+            &self.identity_discovery_cache,
+            &self.verified_cert_tx,
+            agent,
+        )
+        .await
+    }
+
     /// Snapshot of every authenticated `(agent_id, certificate)` pair
     /// currently held in the identity-discovery cache — the authoritative
     /// hydration source for digest-only member seats. A full reconcile

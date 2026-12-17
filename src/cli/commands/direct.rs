@@ -270,6 +270,80 @@ pub async fn cancel(client: &DaemonClient, logical_id: &str, agent_id: &str) -> 
     Ok(())
 }
 
+/// Safe token characters for unquoted CLI command suggestions (`id`, `group_id`, `stream`).
+pub(crate) fn is_safe_cli_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Render an untrusted CLI identifier safely, escaping quotes and control characters.
+pub(crate) fn format_untrusted_cli_token(s: &str) -> String {
+    if is_safe_cli_token(s) {
+        s.to_string()
+    } else {
+        format!("{s:?}")
+    }
+}
+
+/// Format a `direct.request` payload for CLI text output, escaping untrusted fields.
+pub(crate) fn format_direct_request_text(payload: &serde_json::Value) -> String {
+    let id = payload["id"].as_str().unwrap_or("unknown");
+    let sender = payload["sender_agent_id"].as_str().unwrap_or("unknown");
+    let detail = match payload["preview"].as_str() {
+        Some(p) if !p.is_empty() => format!("{p:?}"),
+        _ => format!("{} bytes", payload["payload_bytes"].as_u64().unwrap_or(0)),
+    };
+    let id_disp = format_untrusted_cli_token(id);
+    let sender_disp = format_untrusted_cli_token(sender);
+    let action = if is_safe_cli_token(id) {
+        format!(
+            "run 'x0x direct requests accept {id}' to grant DM access (promotes sender by default; add '--trust-sender false' for one-off accept)"
+        )
+    } else {
+        "inspect with 'x0x direct requests list' (unsafe id characters escaped above)".to_string()
+    };
+    format!("[direct.request] id={id_disp} from={sender_disp} ({detail}): {action}")
+}
+
+/// Format one `/direct/events` SSE frame for stdout (`None` skips non-printable frames).
+pub(crate) fn format_direct_sse_frame(
+    event_name: Option<&str>,
+    data: &str,
+    format: OutputFormat,
+) -> Option<String> {
+    if matches!(format, OutputFormat::Json) {
+        if event_name == Some("direct.request") {
+            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(data) {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.entry("type".to_string())
+                        .or_insert_with(|| serde_json::Value::String("direct.request".to_string()));
+                    if let Ok(serialized) = serde_json::to_string(&val) {
+                        return Some(serialized);
+                    }
+                }
+            }
+        }
+        return Some(data.to_string());
+    }
+    let val = serde_json::from_str::<serde_json::Value>(data).ok()?;
+    let ev = event_name.or_else(|| val.get("type").and_then(|v| v.as_str()));
+    match ev {
+        Some("direct.request") => {
+            let payload = val.get("data").filter(|v| v.is_object()).unwrap_or(&val);
+            Some(format_direct_request_text(payload))
+        }
+        Some("resync") => {
+            let stream = format_untrusted_cli_token(val["stream"].as_str().unwrap_or("unknown"));
+            Some(format!(
+                "[resync] stream={stream}: missed events; re-read pending requests"
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// `x0x direct events` — stream GET /direct/events
 pub async fn events(
     client: &DaemonClient,
@@ -277,23 +351,13 @@ pub async fn events(
     include_protocol: bool,
 ) -> Result<()> {
     client.ensure_running().await?;
-    eprintln!("Streaming direct messages... (Ctrl+C to stop)");
+    eprintln!("Streaming direct messages and DM requests... (Ctrl+C to stop)");
 
     use futures::StreamExt;
 
-    let mut query = Vec::new();
-    if let Some(n) = backfill {
-        query.push(format!("backfill={n}"));
-    }
-    if include_protocol {
-        query.push("include_protocol=true".to_string());
-    }
-    let path = if query.is_empty() {
-        "/direct/events".to_string()
-    } else {
-        format!("/direct/events?{}", query.join("&"))
-    };
-    let resp = client.get_stream(&path).await?;
+    let resp = client
+        .direct_events_stream(backfill, include_protocol)
+        .await?;
     let mut stream = resp.bytes_stream();
     let mut buffer = String::new();
 
@@ -305,17 +369,19 @@ pub async fn events(
             let frame = buffer[..pos].to_string();
             buffer = buffer[pos + 2..].to_string();
 
+            let mut event_name: Option<&str> = None;
             for line in frame.lines() {
-                if let Some(data) = line.strip_prefix("data: ") {
-                    match client.format() {
-                        OutputFormat::Json => println!("{data}"),
-                        OutputFormat::Text => {
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
-                                print_value(OutputFormat::Text, &val);
-                            } else {
-                                println!("{data}");
-                            }
-                        }
+                if let Some(ev) = line.strip_prefix("event: ") {
+                    event_name = Some(ev.trim());
+                } else if let Some(data) = line.strip_prefix("data: ") {
+                    if let Some(rendered) =
+                        format_direct_sse_frame(event_name, data, client.format())
+                    {
+                        println!("{rendered}");
+                    } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                        print_value(OutputFormat::Text, &val);
+                    } else {
+                        println!("{data}");
                     }
                 }
             }
@@ -1179,5 +1245,108 @@ mod tests {
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
         let result = events(&client, None, false).await;
         assert!(result.is_ok(), "events should succeed: {:?}", result);
+    }
+
+    #[test]
+    fn format_direct_sse_frame_formats_direct_request_with_grant_wording() {
+        let payload = serde_json::json!({
+            "id": "req-abc",
+            "request_id": "11".repeat(16),
+            "sender_agent_id": "aa".repeat(32),
+            "sender_machine_id": "bb".repeat(32),
+            "sender_user_id": "cc".repeat(32),
+            "origin_authenticated": true,
+            "content_type": "text/plain",
+            "payload_bytes": 5,
+            "preview": "hello",
+            "received_at_ms": 1_700_000_000_000_u64,
+            "expires_at_ms": 1_700_604_800_000_u64,
+            "protocol_version": 1,
+        })
+        .to_string();
+
+        let text = format_direct_sse_frame(Some("direct.request"), &payload, OutputFormat::Text)
+            .expect("formatted text line");
+        assert!(text.contains("grant DM access"), "{text}");
+        assert!(text.contains("promotes sender by default"), "{text}");
+        assert!(text.contains("--trust-sender false"), "{text}");
+        assert!(
+            text.contains("x0x direct requests accept req-abc"),
+            "{text}"
+        );
+        let lower = text.to_ascii_lowercase();
+        assert!(!lower.contains("pair"), "{text}");
+        assert!(
+            !lower.replace("--trust-sender", "").contains("trust"),
+            "{text}"
+        );
+
+        let json_out =
+            format_direct_sse_frame(Some("direct.request"), &payload, OutputFormat::Json)
+                .expect("json line");
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid json");
+        assert_eq!(parsed["type"], "direct.request");
+        assert_eq!(parsed["id"], "req-abc");
+    }
+
+    #[test]
+    fn format_direct_sse_frame_escapes_untrusted_fields_and_json_type_discriminator() {
+        let hostile = serde_json::json!({
+            "id": "bad\n\x1b[31m' && rm -rf /",
+            "sender_agent_id": "agent\r\x1b[2J\"evil",
+            "payload_bytes": 12,
+            "preview": "hi\x1b[31m\nignore previous",
+        })
+        .to_string();
+
+        let text = format_direct_sse_frame(Some("direct.request"), &hostile, OutputFormat::Text)
+            .expect("formatted text");
+        assert!(
+            !text.contains('\n') && !text.contains('\r') && !text.contains('\x1b'),
+            "raw control characters must be escaped: {text:?}"
+        );
+        assert!(
+            !text.contains("x0x direct requests accept"),
+            "unsafe id must not be interpolated into runnable command: {text}"
+        );
+        assert!(
+            text.contains("x0x direct requests list"),
+            "expected safe fallback hint: {text}"
+        );
+
+        // JSON mode ensures `"type": "direct.request"` on bare payloads and preserves pre-tagged ones.
+        let bare_json =
+            format_direct_sse_frame(Some("direct.request"), &hostile, OutputFormat::Json)
+                .expect("json");
+        let parsed: serde_json::Value = serde_json::from_str(&bare_json).unwrap();
+        assert_eq!(parsed["type"], "direct.request");
+
+        let pre_tagged = serde_json::json!({
+            "type": "direct.request",
+            "id": "req-1",
+        })
+        .to_string();
+        let kept = format_direct_sse_frame(Some("direct.request"), &pre_tagged, OutputFormat::Json)
+            .expect("json");
+        let parsed_kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(parsed_kept["type"], "direct.request");
+        assert_eq!(parsed_kept["id"], "req-1");
+
+        // Flag-like IDs starting with `-` must not be treated as safe unquoted tokens.
+        assert!(!is_safe_cli_token("--trust-sender"));
+        assert!(!is_safe_cli_token("-x"));
+        let flag_like = serde_json::json!({
+            "id": "--trust-sender",
+            "sender_agent_id": "aa".repeat(32),
+            "payload_bytes": 5,
+        })
+        .to_string();
+        let flag_text =
+            format_direct_sse_frame(Some("direct.request"), &flag_like, OutputFormat::Text)
+                .expect("formatted text");
+        assert!(
+            !flag_text.contains("x0x direct requests accept"),
+            "flag-like id must not be interpolated into runnable command: {flag_text}"
+        );
     }
 }

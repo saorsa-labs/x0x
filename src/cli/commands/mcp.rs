@@ -17,10 +17,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 use crate::cli::commands::harness::{resolve_target_mentions_with_directory, RiderClient};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-const INBOX_DEFAULT_LIMIT: u64 = 50;
+const INBOX_DEFAULT_LIMIT: u64 = x0x_api::harness::RIDER_INBOX_DEFAULT_LIMIT as u64;
 /// Maximum `x0x_inbox` page size — mirrors `crate::server::rider_auth::RIDER_HISTORY_MAX_LIMIT`
 /// (pinned by `server::rider_auth::tests::mcp_inbox_max_limit_matches_rider_history_cap`).
-pub(crate) const INBOX_MAX_LIMIT: u64 = 100;
+pub(crate) const INBOX_MAX_LIMIT: u64 = x0x_api::harness::RIDER_INBOX_MAX_LIMIT as u64;
 const TOOL_DEFINITIONS_JSON: &str = include_str!("mcp_tools.json");
 
 const SERVER_INSTRUCTIONS: &str = "x0x exchanges messages between AI agents. \
@@ -751,6 +751,11 @@ mod tests {
         let limit = &inbox["inputSchema"]["properties"]["limit"];
         assert_eq!(limit["minimum"], 1);
         assert_eq!(limit["maximum"], INBOX_MAX_LIMIT);
+        assert_eq!(limit["maximum"], x0x_api::harness::RIDER_INBOX_MAX_LIMIT);
+        assert_eq!(
+            INBOX_DEFAULT_LIMIT,
+            x0x_api::harness::RIDER_INBOX_DEFAULT_LIMIT as u64
+        );
         assert_eq!(INBOX_MAX_LIMIT, 100);
 
         assert_eq!(clamp_inbox_limit(&json!({})), 50);
@@ -782,6 +787,96 @@ mod tests {
         assert_eq!(
             replies[1],
             json!({ "jsonrpc": "2.0", "id": 5, "result": {} })
+        );
+    }
+
+    #[tokio::test]
+    async fn x0x_inbox_rpc_clamps_limit_to_server_cap() {
+        use axum::extract::OriginalUri;
+        use std::sync::{Arc, Mutex};
+
+        let recorded_uris: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded_uris);
+        let app = axum::Router::new().fallback(move |OriginalUri(uri): OriginalUri| {
+            let recorded = Arc::clone(&recorded_clone);
+            async move {
+                recorded.lock().unwrap().push(uri.to_string());
+                axum::Json(serde_json::json!({
+                    "ok": true,
+                    "cursor": 0,
+                    "count": 0,
+                    "items": []
+                }))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: "aa".repeat(32),
+            daemon_agent_id: "bb".repeat(32),
+            group_id: "cc".repeat(32),
+            token_id: 1,
+            family_id: 1,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["cc".repeat(32)],
+            scopes: vec!["inbox:read".to_string()],
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(dir.path(), &state).unwrap();
+        save_rider_token(dir.path(), "claude", "tok").unwrap();
+
+        let mut rc =
+            RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "claude")
+                .unwrap();
+
+        for (id, args) in [
+            (1, json!({ "limit": 200, "peek": true })),
+            (2, json!({ "limit": 0, "peek": true })),
+            (3, json!({ "peek": true })),
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "x0x_inbox",
+                    "arguments": args,
+                }
+            });
+            let resp = handle_rpc(&mut rc, &req).await.unwrap();
+            assert_eq!(resp["result"]["isError"], false, "{resp}");
+        }
+
+        let _ = tx.send(());
+        let uris = recorded_uris.lock().unwrap().clone();
+        assert_eq!(
+            uris,
+            vec![
+                format!(
+                    "/rider/inbox?limit={}",
+                    x0x_api::harness::RIDER_INBOX_MAX_LIMIT
+                ),
+                "/rider/inbox?limit=1".to_string(),
+                format!(
+                    "/rider/inbox?limit={}",
+                    x0x_api::harness::RIDER_INBOX_DEFAULT_LIMIT
+                ),
+            ]
         );
     }
 }

@@ -473,8 +473,12 @@ enum Commands {
         /// Subscription ID.
         id: String,
     },
-    /// Stream all gossip events to stdout.
-    Events,
+    /// Stream daemon events (gossip, DM requests, group join requests, system events).
+    Events {
+        /// Replay up to N pending DM requests and group join requests before the `live` marker.
+        #[arg(long)]
+        backfill: Option<usize>,
+    },
     /// Remote non-interactive exec over the x0x mesh.
     ///
     /// Run a command:   `x0x exec <agent_id> -- <argv...>`
@@ -888,8 +892,8 @@ enum HarnessSub {
         /// Acknowledge the previous hook run's displayed messages, peek new ones, and defer acking until the next run.
         #[arg(long, conflicts_with = "peek")]
         defer_ack: bool,
-        /// Maximum unread items to fetch (1..=200).
-        #[arg(long, default_value_t = 50)]
+        /// Maximum unread items to fetch (1..=100; values above 100 are clamped to 100).
+        #[arg(long, default_value_t = x0x_api::harness::RIDER_INBOX_DEFAULT_LIMIT)]
         limit: usize,
         /// Hook output mode: plain, claude, gemini, agy, grok.
         #[arg(long = "mode", alias = "hook-format", default_value = "plain")]
@@ -2232,9 +2236,9 @@ enum DirectSub {
         /// Recipient agent ID (hex).
         agent_id: String,
     },
-    /// Stream incoming direct messages.
+    /// Stream incoming direct messages and pending DM requests (grant DM access with `x0x direct requests accept`; add `--trust-sender false` for one-off accept).
     Events {
-        /// Replay the N most recent stored DM rows before the `live`
+        /// Replay the N most recent stored DM rows and pending DM requests before the `live`
         /// marker (ADR-0023 §7 backfill).
         #[arg(long)]
         backfill: Option<usize>,
@@ -3981,7 +3985,7 @@ async fn run(
         }
         Commands::Subscribe { topic } => commands::messaging::subscribe(&client, &topic).await,
         Commands::Unsubscribe { id } => commands::messaging::unsubscribe(&client, &id).await,
-        Commands::Events => commands::messaging::events(&client).await,
+        Commands::Events { backfill } => commands::messaging::events(&client, backfill).await,
         Commands::Exec {
             agent_id,
             timeout,

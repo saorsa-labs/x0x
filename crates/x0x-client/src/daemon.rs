@@ -707,6 +707,36 @@ impl DaemonClient {
         Ok(resp)
     }
 
+    /// Stream `GET /events` (gossip, DM requests, group join requests, and system events).
+    pub async fn events_stream(&self, backfill: Option<usize>) -> Result<reqwest::Response> {
+        let path = match backfill {
+            Some(n) => format!("/events?backfill={n}"),
+            None => "/events".to_string(),
+        };
+        self.get_stream(&path).await
+    }
+
+    /// Stream `GET /direct/events` (incoming direct messages and pending DM requests).
+    pub async fn direct_events_stream(
+        &self,
+        backfill: Option<usize>,
+        include_protocol: bool,
+    ) -> Result<reqwest::Response> {
+        let mut query = Vec::new();
+        if let Some(n) = backfill {
+            query.push(format!("backfill={n}"));
+        }
+        if include_protocol {
+            query.push("include_protocol=true".to_string());
+        }
+        let path = if query.is_empty() {
+            "/direct/events".to_string()
+        } else {
+            format!("/direct/events?{}", query.join("&"))
+        };
+        self.get_stream(&path).await
+    }
+
     /// #477: GET that returns the parsed body even for non-2xx (the
     /// join-status 404 carries the terminal outcome).
     pub async fn get_with_error_body(&self, path: &str) -> Result<serde_json::Value> {
@@ -2854,5 +2884,80 @@ mod tests {
             .resolve_harnesses(&["claude".to_string()])
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn events_stream_and_direct_events_stream_reconnect_with_backfill() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let paths_srv = Arc::clone(&recorded_paths);
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let attempt_srv = Arc::clone(&attempt);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                paths_srv.lock().unwrap().push(path.clone());
+                let idx = attempt_srv.fetch_add(1, Ordering::SeqCst);
+                let sse_body = if idx == 0 {
+                    // Simulate abrupt connection drop after live marker.
+                    "event: live\ndata: {}\n\n"
+                } else if path.starts_with("/direct/events") {
+                    "event: direct.request\ndata: {\"id\":\"req-1\"}\n\nevent: live\ndata: {}\n\n"
+                } else {
+                    "event: group.join_request\ndata: {\"type\":\"group.join_request\",\"data\":{\"request_id\":\"jr-1\"}}\n\nevent: live\ndata: {\"type\":\"live\",\"data\":{}}\n\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+
+        let first = client.direct_events_stream(Some(50), false).await.unwrap();
+        let body1 = first.text().await.unwrap();
+        assert!(body1.contains("event: live"));
+
+        let reconnected_direct = client.direct_events_stream(Some(50), false).await.unwrap();
+        let body2 = reconnected_direct.text().await.unwrap();
+        assert!(body2.contains("event: direct.request"));
+        assert!(body2.contains("req-1"));
+
+        let reconnected_events = client.events_stream(Some(25)).await.unwrap();
+        let body3 = reconnected_events.text().await.unwrap();
+        assert!(body3.contains("event: group.join_request"));
+        assert!(body3.contains("jr-1"));
+
+        srv.await.unwrap();
+        let paths = recorded_paths.lock().unwrap().clone();
+        assert_eq!(
+            paths,
+            vec![
+                "/direct/events?backfill=50".to_string(),
+                "/direct/events?backfill=50".to_string(),
+                "/events?backfill=25".to_string(),
+            ]
+        );
     }
 }
