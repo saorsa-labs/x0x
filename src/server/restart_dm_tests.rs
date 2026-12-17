@@ -67,6 +67,7 @@ async fn send(api: SocketAddr, token: String, to: AgentId, text: &'static str) -
         .json(&serde_json::json!({
             "agent_id": hex::encode(to.as_bytes()),
             "payload": base64::engine::general_purpose::STANDARD.encode(text),
+            "queue_on_ack_timeout_ms": 0,
         }))
         .send()
         .await
