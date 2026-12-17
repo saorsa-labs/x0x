@@ -8,7 +8,7 @@ your agents. In prose, this page calls it "grant DM access". It is not
 "pairing": pairing binds an agent to a machine. It is not "trust" either:
 trust is the local contact level of one agent on one daemon.
 
-Your own machines do not need a grant. After enrolling them under one owner key with `x0x sync enroll`, each sending machine also needs `x0x announce --include-user --consent` (or explicit `x0x trust set <AGENT_ID> trusted` on the receiver) so the receiver holds its owner certificate; after that, same-owner DMs deliver automatically.
+Your own machines do not need a grant. After enrolling them under one owner key with `x0x sync enroll`, run `x0x announce --include-user --consent` once on each sending machine so receivers obtain its owner certificate; once a receiver holds both the enrollment and the owner certificate, same-owner DMs deliver automatically. Running `x0x trust set <AGENT_ID> trusted` on the receiver is only a per-receiver alternative that lets plain DMs through as a `Trusted` contact; it does not provide the sender's owner certificate, so harness/rider DM wakes from that sender stay deferred (owner unverified).
 
 ## Before you start
 

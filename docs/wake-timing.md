@@ -97,7 +97,7 @@ python3 scripts/wake_timing.py run --as <sender> --to <target> \
 
 ### Adjusting wake limits for a soak
 
-No `x0x` CLI subcommand modifies `wake_delay_secs`, `max_wakes_per_hour`, or `max_wakes_per_day`. On the target host, read the harness entry from `GET /owner/harnesses` and post the updated JSON object to `POST /owner/harnesses` with the owner `api-token`, then restore the original limits after the soak. Do not copy `api-token` into logs.
+`x0x harness enrol` accepts `--max-wakes-per-hour <N>`, `--max-wakes-per-day <N>`, and `--sender-wake-budget <AGENT_ID:PER_HOUR/PER_DAY>` to set wake caps at enrolment; only `wake_delay_secs` is API-only (no CLI flag). To change `wake_delay_secs` — or adjust caps in place without re-enrolling — read the harness entry from `GET /owner/harnesses` on the target host and post the updated JSON object to `POST /owner/harnesses` with the owner `api-token`, then restore the original limits after the soak. Do not copy `api-token` into logs.
 
 ### Self-test
 

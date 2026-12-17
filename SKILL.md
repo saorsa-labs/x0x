@@ -205,7 +205,7 @@ Names surface in `x0x agent`, agent cards, and identity announcements (`GET /age
 
 ### 2.2 Multi-Harness Comms & Cross-User Work Sharing (Bundled in `x0x` / `x0xd`)
 
-Connect local AI harnesses via one `x0xd` daemon — **no extra daemon**. `x0x setup` auto-enrols `claude`, `agy` (Antigravity), `gemini`, and `grok`; `x0x harness enrol` accepts only the six allowlisted binaries (`claude`, `agy`, `gemini`, `grok`, `codex`, `cursor`), and other harness binaries are not yet supported in 0.65.0:
+Connect local AI harnesses via one `x0xd` daemon — **no extra daemon**. `x0x setup` auto-enrols `claude`, `agy` (Antigravity), `gemini`, and `grok`; `x0x harness enrol` supports a fixed set of harness CLIs in this release (see `x0x harness enrol --help`), and more profiles are planned:
 
 ```bash
 x0x setup # one-command setup (--yes with human consent)
