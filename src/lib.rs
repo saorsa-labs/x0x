@@ -1117,6 +1117,7 @@ pub struct Agent {
     /// ADR-0070 §1 owner trust (local owner + owner device set), consulted
     /// by the stream gates; see [`owner_trust`].
     owner_trust: owner_trust::OwnerTrust,
+    same_owner_warm_dedupe: std::sync::Arc<std::sync::Mutex<crate::dm_inbox::SameOwnerWarmDedupe>>,
     /// ADR-0043 §2.1: this machine's ML-KEM-768 enrollment keypair — the
     /// export-envelope recipient key. Generated at first start, persisted
     /// beside the machine key (`machine-kem.key`); `None` when no
@@ -11591,21 +11592,37 @@ impl Agent {
         .await
     }
 
-    /// When a live Direct path exists to a Trusted peer, join reverse-ACK
-    /// topics before the caller can POST the first durable send (#380 C2).
-    async fn maybe_warm_reverse_ack_topics(&self, peer: &identity::AgentId) {
-        let trusted = {
-            let contacts = self.contact_store.read().await;
-            contacts.is_trusted(peer)
-        };
-        if !crate::dm_inbox::should_warm_reverse_ack(trusted, &self.agent_id(), peer) {
-            return;
-        }
+    /// When a live Direct path exists to a Trusted or verified same-owner peer,
+    /// join reverse-ACK topics before the caller can POST the first durable send (#380 C2).
+    async fn maybe_warm_reverse_ack_topics(
+        &self,
+        peer: &identity::AgentId,
+        machine_id: Option<&identity::MachineId>,
+    ) {
         let Some(runtime) = self.gossip_runtime.as_ref() else {
             return;
         };
-        crate::dm_inbox::warm_reverse_ack_topics(runtime.pubsub().as_ref(), &self.agent_id(), peer)
-            .await;
+        let dm_machine_id = if machine_id.is_none() {
+            self.direct_messaging.get_machine_id(peer).await
+        } else {
+            None
+        };
+        let self_agent = self.agent_id();
+        let ctx = crate::dm_inbox::ReverseAckWarmContext {
+            pubsub: runtime.pubsub().as_ref(),
+            contact_store: &self.contact_store,
+            discovery_cache: &self.identity_discovery_cache,
+            revocation_set: &self.revocation_set,
+            owner_trust: &self.owner_trust,
+            same_owner_dedupe: &self.same_owner_warm_dedupe,
+            self_agent: &self_agent,
+        };
+        crate::dm_inbox::maybe_warm_reverse_ack_for_peer(
+            &ctx,
+            peer,
+            machine_id.or(dm_machine_id.as_ref()),
+        )
+        .await;
     }
 
     /// Attempt to connect to an agent by its identity.
@@ -11657,7 +11674,7 @@ impl Agent {
             .connect_to_agent_inner(agent_id, cold, selection_skew_recorded)
             .await?;
         if outcome.is_live_path() {
-            self.maybe_warm_reverse_ack_topics(agent_id).await;
+            self.maybe_warm_reverse_ack_topics(agent_id, None).await;
         }
         Ok(outcome)
     }
@@ -12534,7 +12551,8 @@ impl Agent {
                     .unwrap_or_default()
             };
             for agent_id in agent_ids {
-                self.maybe_warm_reverse_ack_topics(&agent_id).await;
+                self.maybe_warm_reverse_ack_topics(&agent_id, Some(machine_id))
+                    .await;
             }
         }
         Ok(outcome)
@@ -24981,6 +24999,9 @@ impl Agent {
         let cache = std::sync::Arc::clone(&self.identity_discovery_cache);
         let dm = std::sync::Arc::clone(&self.direct_messaging);
         let contact_store = std::sync::Arc::clone(&self.contact_store);
+        let revocation_set = std::sync::Arc::clone(&self.revocation_set);
+        let owner_trust = self.owner_trust.clone();
+        let same_owner_warm_dedupe = std::sync::Arc::clone(&self.same_owner_warm_dedupe);
         let gossip_runtime = self.gossip_runtime.clone();
         let self_agent_id = self.agent_id();
 
@@ -25049,23 +25070,22 @@ impl Agent {
                             dm.mark_connected(agent_id, machine_id).await;
                             // Inbound / equivalent live Direct path: warm
                             // reverse-ACK topics before the first durable POST.
-                            let trusted = {
-                                let contacts = contact_store.read().await;
-                                contacts.is_trusted(&agent_id)
-                            };
                             if let Some(runtime) = gossip_runtime.as_ref() {
-                                if crate::dm_inbox::should_warm_reverse_ack(
-                                    trusted,
-                                    &self_agent_id,
+                                let ctx = crate::dm_inbox::ReverseAckWarmContext {
+                                    pubsub: runtime.pubsub().as_ref(),
+                                    contact_store: &contact_store,
+                                    discovery_cache: &cache,
+                                    revocation_set: &revocation_set,
+                                    owner_trust: &owner_trust,
+                                    same_owner_dedupe: &same_owner_warm_dedupe,
+                                    self_agent: &self_agent_id,
+                                };
+                                crate::dm_inbox::maybe_warm_reverse_ack_for_peer(
+                                    &ctx,
                                     &agent_id,
-                                ) {
-                                    crate::dm_inbox::warm_reverse_ack_topics(
-                                        runtime.pubsub().as_ref(),
-                                        &self_agent_id,
-                                        &agent_id,
-                                    )
-                                    .await;
-                                }
+                                    Some(&machine_id),
+                                )
+                                .await;
                             }
                         }
                         // A stale PeerConnected can arrive after the peer has already
@@ -31795,6 +31815,9 @@ impl AgentBuilder {
             ),
             plumbing_validator: std::sync::Arc::new(std::sync::RwLock::new(None)),
             network_event_listener_started: std::sync::atomic::AtomicBool::new(false),
+            same_owner_warm_dedupe: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::dm_inbox::SameOwnerWarmDedupe::new(),
+            )),
             revocation_snapshot_gate: std::sync::Arc::new(std::sync::Mutex::new(
                 RevocationSnapshotGate::new(std::time::Instant::now()),
             )),
@@ -60868,6 +60891,270 @@ mod peer_connected_handler_integration_tests {
             "machine_discovery_cache entry for bob must carry at least one address \
              so the proactive-reconnect candidate loop finds a non-empty dial set"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_connected_warms_reverse_ack_for_verified_same_owner_not_in_contacts() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let owner = identity::UserKeypair::generate().expect("owner");
+        let owner_user_id = owner.user_id();
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+
+        let bob = Agent::builder()
+            .with_machine_key(dir.path().join("bob-machine.key"))
+            .with_agent_key_path(dir.path().join("bob-agent.key"))
+            .with_agent_cert_path(dir.path().join("bob-agent.cert"))
+            .with_user_key_path(dir.path().join("bob-user.key"))
+            .with_contact_store_path(dir.path().join("bob-contacts.json"))
+            .with_identity_dir(dir.path().join("bob-id"))
+            .with_peer_cache_dir(dir.path().join("bob-peers"))
+            .with_peer_cache_disabled()
+            .with_network_config(network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                ..network::NetworkConfig::default()
+            })
+            .build()
+            .await
+            .expect("bob");
+
+        let now_secs = dm::now_unix_ms() / 1000;
+        let now_ms = now_secs.saturating_mul(1000);
+        let devices = std::sync::Arc::new(
+            owner_sync::OwnerSyncStore::load(dir.path())
+                .await
+                .expect("device store"),
+        );
+        let bob_machine_id = MachineId(bob.machine_id().0);
+        devices
+            .enroll(
+                owner_sync::OwnerEnrollment::sign(bob_machine_id, &owner, now_ms, None)
+                    .expect("enroll bob"),
+            )
+            .await
+            .expect("store enroll bob");
+        let bob_cert = identity::AgentCertificate::issue(&owner, bob.identity.agent_keypair())
+            .expect("bob cert");
+
+        let unenrolled_agent_kp = identity::AgentKeypair::generate().expect("unenrolled agent");
+        let unenrolled_machine_kp =
+            identity::MachineKeypair::generate().expect("unenrolled machine");
+        let unenrolled_cert = identity::AgentCertificate::issue(&owner, &unenrolled_agent_kp)
+            .expect("unenrolled cert");
+
+        let alice = Agent::builder()
+            .with_machine_key(dir.path().join("alice-machine.key"))
+            .with_agent_key_path(dir.path().join("alice-agent.key"))
+            .with_agent_cert_path(dir.path().join("alice-agent.cert"))
+            .with_contact_store_path(dir.path().join("alice-contacts.json"))
+            .with_identity_dir(dir.path().join("alice-id"))
+            .with_peer_cache_dir(dir.path().join("alice-peers"))
+            .with_user_key(owner)
+            .with_peer_cache_disabled()
+            .with_network_config(network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                ..network::NetworkConfig::default()
+            })
+            .build()
+            .await
+            .expect("alice");
+
+        alice.owner_trust.install_device_store(devices);
+
+        dm_inbox::record_authenticated_machine_binding(
+            &alice.authenticated_machine_bindings,
+            bob.agent_id(),
+            bob_machine_id,
+            now_secs,
+        )
+        .await;
+        alice.identity_discovery_cache.write().await.insert(
+            bob.agent_id(),
+            DiscoveredAgent {
+                agent_id: bob.agent_id(),
+                machine_id: bob_machine_id,
+                user_id: Some(owner_user_id),
+                addresses: Vec::new(),
+                announced_at: now_secs,
+                last_seen: now_secs,
+                machine_public_key: bob
+                    .identity
+                    .machine_keypair()
+                    .public_key()
+                    .as_bytes()
+                    .to_vec(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: bob_cert.not_after(),
+                agent_certificate: Some(bob_cert),
+                cert_digest: None,
+                agent_public_key: bob
+                    .identity
+                    .agent_keypair()
+                    .public_key()
+                    .as_bytes()
+                    .to_vec(),
+                self_name: None,
+            },
+        );
+        assert!(
+            !alice.contact_store.read().await.is_trusted(&bob.agent_id()),
+            "bob must not be a contact"
+        );
+
+        dm_inbox::record_authenticated_machine_binding(
+            &alice.authenticated_machine_bindings,
+            unenrolled_agent_kp.agent_id(),
+            unenrolled_machine_kp.machine_id(),
+            now_secs,
+        )
+        .await;
+        alice.identity_discovery_cache.write().await.insert(
+            unenrolled_agent_kp.agent_id(),
+            DiscoveredAgent {
+                agent_id: unenrolled_agent_kp.agent_id(),
+                machine_id: unenrolled_machine_kp.machine_id(),
+                user_id: Some(owner_user_id),
+                addresses: Vec::new(),
+                announced_at: now_secs,
+                last_seen: now_secs,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: unenrolled_cert.not_after(),
+                agent_certificate: Some(unenrolled_cert),
+                cert_digest: None,
+                agent_public_key: unenrolled_agent_kp.public_key().as_bytes().to_vec(),
+                self_name: None,
+            },
+        );
+
+        let foreign_agent_kp = identity::AgentKeypair::generate().expect("foreign agent");
+        let foreign_machine_kp = identity::MachineKeypair::generate().expect("foreign machine");
+        let foreign_cert = identity::AgentCertificate::issue(&foreign_owner, &foreign_agent_kp)
+            .expect("foreign cert");
+        dm_inbox::record_authenticated_machine_binding(
+            &alice.authenticated_machine_bindings,
+            foreign_agent_kp.agent_id(),
+            foreign_machine_kp.machine_id(),
+            now_secs,
+        )
+        .await;
+        alice.identity_discovery_cache.write().await.insert(
+            foreign_agent_kp.agent_id(),
+            DiscoveredAgent {
+                agent_id: foreign_agent_kp.agent_id(),
+                machine_id: foreign_machine_kp.machine_id(),
+                user_id: Some(foreign_owner.user_id()),
+                addresses: Vec::new(),
+                announced_at: now_secs,
+                last_seen: now_secs,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: foreign_cert.not_after(),
+                agent_certificate: Some(foreign_cert),
+                cert_digest: None,
+                agent_public_key: foreign_agent_kp.public_key().as_bytes().to_vec(),
+                self_name: None,
+            },
+        );
+
+        let alice_net = alice.network().expect("alice network");
+        let bob_net = bob.network().expect("bob network");
+        let alice_addr = {
+            let raw = alice_net.bound_addr().await.expect("alice bound addr");
+            if raw.ip().is_unspecified() {
+                std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    raw.port(),
+                )
+            } else {
+                raw
+            }
+        };
+
+        alice.start_network_event_listener();
+        tokio::task::yield_now().await;
+
+        bob_net
+            .connect_addr(alice_addr)
+            .await
+            .expect("bob must connect to alice");
+
+        let pubsub = alice
+            .gossip_runtime
+            .as_ref()
+            .expect("gossip runtime")
+            .pubsub();
+        let bob_topic_id = dm::dm_inbox_topic(&bob.agent_id());
+        let bob_topic_name = dm_inbox::DmInboxService::inbox_topic_name(&bob.agent_id());
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if pubsub.plumtree_topic_ids().await.contains(&bob_topic_id)
+                && pubsub.is_topic_subscribed(&bob_topic_name).await
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                assert!(
+                    pubsub.plumtree_topic_ids().await.contains(&bob_topic_id),
+                    "PeerConnected must warm dm_inbox_topic(bob) for verified same-owner non-contact"
+                );
+                assert!(
+                    pubsub.is_topic_subscribed(&bob_topic_name).await,
+                    "PeerConnected must subscribe bob inbox topic name"
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        alice
+            .maybe_warm_reverse_ack_topics(
+                &unenrolled_agent_kp.agent_id(),
+                Some(&unenrolled_machine_kp.machine_id()),
+            )
+            .await;
+        assert!(
+            !pubsub
+                .plumtree_topic_ids()
+                .await
+                .contains(&dm::dm_inbox_topic(&unenrolled_agent_kp.agent_id())),
+            "unenrolled peer must not be warmed"
+        );
+
+        alice
+            .maybe_warm_reverse_ack_topics(
+                &foreign_agent_kp.agent_id(),
+                Some(&foreign_machine_kp.machine_id()),
+            )
+            .await;
+        assert!(
+            !pubsub
+                .plumtree_topic_ids()
+                .await
+                .contains(&dm::dm_inbox_topic(&foreign_agent_kp.agent_id())),
+            "foreign-owner peer must not be warmed"
+        );
+
+        bob.shutdown().await;
+        alice.shutdown().await;
     }
     /// #398: a stale announcement (signed announced_at older than the TTL)
     /// must not refresh discovery caches — echoes of dead peers' announcements

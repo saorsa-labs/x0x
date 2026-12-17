@@ -3362,7 +3362,7 @@ pub(crate) async fn warm_reverse_ack_topics(
     self_agent: &AgentId,
     peer: &AgentId,
 ) {
-    if !should_warm_reverse_ack(true, self_agent, peer) {
+    if !should_warm_reverse_ack(ReverseAckWarmEligibility::TrustedContact, self_agent, peer) {
         return;
     }
     pubsub
@@ -3390,10 +3390,152 @@ pub(crate) async fn warm_reverse_ack_topics(
         .await;
 }
 
-/// Reverse-ACK pre-warm is for a Trusted *other* peer. Self and untrusted
-/// peers must not join extra inbox topics on connect.
-pub(crate) fn should_warm_reverse_ack(trusted: bool, self_agent: &AgentId, peer: &AgentId) -> bool {
-    trusted && self_agent != peer
+pub(crate) const SAME_OWNER_WARM_DEDUPE_CAP: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReverseAckWarmEligibility {
+    Ineligible,
+    TrustedContact,
+    VerifiedSameOwner,
+}
+
+#[derive(Debug)]
+pub(crate) struct SameOwnerWarmDedupe {
+    order: std::collections::VecDeque<AgentId>,
+    members: std::collections::HashSet<AgentId>,
+    cap: usize,
+}
+
+impl Default for SameOwnerWarmDedupe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SameOwnerWarmDedupe {
+    pub(crate) fn new() -> Self {
+        Self::with_cap(SAME_OWNER_WARM_DEDUPE_CAP)
+    }
+
+    pub(crate) fn with_cap(cap: usize) -> Self {
+        Self {
+            order: std::collections::VecDeque::with_capacity(cap.min(SAME_OWNER_WARM_DEDUPE_CAP)),
+            members: std::collections::HashSet::with_capacity(cap.min(SAME_OWNER_WARM_DEDUPE_CAP)),
+            cap,
+        }
+    }
+
+    pub(crate) fn contains(&self, agent_id: &AgentId) -> bool {
+        self.members.contains(agent_id)
+    }
+
+    pub(crate) fn record(&mut self, agent_id: AgentId) {
+        if self.cap == 0 || self.members.contains(&agent_id) {
+            return;
+        }
+        while self.members.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.members.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(agent_id);
+        self.members.insert(agent_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.members.len()
+    }
+}
+
+/// Reverse-ACK pre-warm is for a Trusted or verified same-owner *other* peer.
+/// Self and ineligible peers must not join extra inbox topics on connect.
+pub(crate) fn should_warm_reverse_ack(
+    eligibility: ReverseAckWarmEligibility,
+    self_agent: &AgentId,
+    peer: &AgentId,
+) -> bool {
+    !matches!(eligibility, ReverseAckWarmEligibility::Ineligible) && self_agent != peer
+}
+
+pub(crate) struct ReverseAckWarmContext<'a> {
+    pub(crate) pubsub: &'a PubSubManager,
+    pub(crate) contact_store: &'a RwLock<ContactStore>,
+    pub(crate) discovery_cache: &'a RwLock<HashMap<AgentId, crate::DiscoveredAgent>>,
+    pub(crate) revocation_set: &'a RwLock<RevocationSet>,
+    pub(crate) owner_trust: &'a crate::owner_trust::OwnerTrust,
+    pub(crate) same_owner_dedupe: &'a std::sync::Mutex<SameOwnerWarmDedupe>,
+    pub(crate) self_agent: &'a AgentId,
+}
+
+pub(crate) async fn maybe_warm_reverse_ack_for_peer(
+    ctx: &ReverseAckWarmContext<'_>,
+    peer: &AgentId,
+    machine_id: Option<&MachineId>,
+) -> bool {
+    if ctx.self_agent == peer {
+        return false;
+    }
+    let (trusted, blocked) = {
+        let contacts = ctx.contact_store.read().await;
+        (contacts.is_trusted(peer), contacts.is_blocked(peer))
+    };
+    let eligibility = if trusted {
+        ReverseAckWarmEligibility::TrustedContact
+    } else if blocked {
+        ReverseAckWarmEligibility::Ineligible
+    } else {
+        let already_warmed = ctx
+            .same_owner_dedupe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(peer);
+        if already_warmed {
+            return false;
+        }
+        let resolved_machine_id = match machine_id {
+            Some(m) if m.0 != [0u8; 32] => Some(*m),
+            _ => {
+                let cache = ctx.discovery_cache.read().await;
+                cache
+                    .get(peer)
+                    .map(|entry| entry.machine_id)
+                    .filter(|m| m.0 != [0u8; 32])
+            }
+        };
+        let same_owner = match resolved_machine_id {
+            Some(mid) => {
+                ctx.owner_trust
+                    .is_cached_same_owner(
+                        ctx.discovery_cache,
+                        ctx.revocation_set,
+                        peer,
+                        &mid,
+                        false,
+                    )
+                    .await
+            }
+            None => false,
+        };
+        if same_owner {
+            ReverseAckWarmEligibility::VerifiedSameOwner
+        } else {
+            ReverseAckWarmEligibility::Ineligible
+        }
+    };
+    if !should_warm_reverse_ack(eligibility, ctx.self_agent, peer) {
+        return false;
+    }
+    warm_reverse_ack_topics(ctx.pubsub, ctx.self_agent, peer).await;
+    if eligibility == ReverseAckWarmEligibility::VerifiedSameOwner {
+        ctx.same_owner_dedupe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(*peer);
+    }
+    true
 }
 
 /// #1964: how long the bus waits for the Direct ACK send before it is
@@ -7879,17 +8021,458 @@ pub(crate) mod tests {
         let self_id = AgentId([1; 32]);
         let peer = AgentId([2; 32]);
         assert!(
-            should_warm_reverse_ack(true, &self_id, &peer),
-            "a Trusted other peer is the Direct-connect pre-warm case"
+            should_warm_reverse_ack(ReverseAckWarmEligibility::TrustedContact, &self_id, &peer),
+            "a Trusted other peer is eligible for reverse-ACK pre-warm"
         );
         assert!(
-            !should_warm_reverse_ack(false, &self_id, &peer),
-            "untrusted peers must not join extra inbox topics on connect"
+            should_warm_reverse_ack(
+                ReverseAckWarmEligibility::VerifiedSameOwner,
+                &self_id,
+                &peer
+            ),
+            "a verified same-owner other peer is eligible for reverse-ACK pre-warm"
         );
         assert!(
-            !should_warm_reverse_ack(true, &self_id, &self_id),
+            !should_warm_reverse_ack(ReverseAckWarmEligibility::Ineligible, &self_id, &peer),
+            "ineligible peers must not join extra inbox topics on connect"
+        );
+        assert!(
+            !should_warm_reverse_ack(
+                ReverseAckWarmEligibility::TrustedContact,
+                &self_id,
+                &self_id
+            ),
             "self-connect must not pre-warm"
         );
+        assert!(
+            !should_warm_reverse_ack(
+                ReverseAckWarmEligibility::VerifiedSameOwner,
+                &self_id,
+                &self_id
+            ),
+            "self-connect must not pre-warm even as verified same-owner"
+        );
+    }
+
+    #[test]
+    fn same_owner_warm_dedupe_bounds_and_evicts_oldest() {
+        assert_eq!(SAME_OWNER_WARM_DEDUPE_CAP, 256);
+        let mut dedupe = SameOwnerWarmDedupe::with_cap(3);
+        let a = AgentId([1; 32]);
+        let b = AgentId([2; 32]);
+        let c = AgentId([3; 32]);
+        let d = AgentId([4; 32]);
+        dedupe.record(a);
+        dedupe.record(b);
+        dedupe.record(a);
+        dedupe.record(c);
+        assert_eq!(dedupe.len(), 3);
+        assert!(dedupe.contains(&a));
+        assert!(dedupe.contains(&b));
+        assert!(dedupe.contains(&c));
+
+        dedupe.record(d);
+        assert_eq!(dedupe.len(), 3);
+        assert!(!dedupe.contains(&a));
+        assert!(dedupe.contains(&b));
+        assert!(dedupe.contains(&c));
+        assert!(dedupe.contains(&d));
+    }
+
+    #[tokio::test]
+    async fn reverse_ack_prewarm_warms_verified_same_owner_not_in_contacts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = Arc::new(
+            NetworkNode::new(test_network_config(), None, None)
+                .await
+                .expect("network node"),
+        );
+        let pubsub =
+            PubSubManager::new(node, crate::gossip::pubsub::test_support::signing_context())
+                .expect("pubsub");
+
+        let local_owner = crate::identity::UserKeypair::generate().expect("owner");
+        let self_id = AgentId([0xE1; 32]);
+        let peer_agent = test_keypair();
+        let peer_id = peer_agent.agent_id();
+        let peer_machine = MachineKeypair::generate().expect("machine");
+        let peer_machine_id = peer_machine.machine_id();
+        let peer2_agent = test_keypair();
+        let peer2_id = peer2_agent.agent_id();
+        let peer2_machine = MachineKeypair::generate().expect("machine 2");
+        let peer2_machine_id = peer2_machine.machine_id();
+
+        let now_secs = now_unix_ms() / 1000;
+        let now_ms = now_secs.saturating_mul(1000);
+        let cert1 =
+            crate::identity::AgentCertificate::issue(&local_owner, &peer_agent).expect("cert1");
+        let cert2 =
+            crate::identity::AgentCertificate::issue(&local_owner, &peer2_agent).expect("cert2");
+
+        let devices = Arc::new(
+            crate::owner_sync::OwnerSyncStore::load(dir.path())
+                .await
+                .expect("device store"),
+        );
+        devices
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    peer_machine_id,
+                    &local_owner,
+                    now_ms,
+                    None,
+                )
+                .expect("enroll 1"),
+            )
+            .await
+            .expect("store enroll 1");
+        devices
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    peer2_machine_id,
+                    &local_owner,
+                    now_ms,
+                    None,
+                )
+                .expect("enroll 2"),
+            )
+            .await
+            .expect("store enroll 2");
+
+        let bindings = Arc::new(RwLock::new(AuthenticatedMachineBindingCache::default()));
+        record_authenticated_machine_binding(&bindings, peer_id, peer_machine_id, now_secs).await;
+        record_authenticated_machine_binding(&bindings, peer2_id, peer2_machine_id, now_secs).await;
+
+        let owner_trust =
+            crate::owner_trust::OwnerTrust::new(Some(local_owner.user_id()), bindings);
+        owner_trust.install_device_store(devices);
+
+        let discovery_cache = Arc::new(RwLock::new(HashMap::new()));
+        {
+            let mut cache = discovery_cache.write().await;
+            cache.insert(
+                peer_id,
+                make_discovered_agent(&peer_agent, peer_machine_id, Some(cert1)),
+            );
+            cache.insert(
+                peer2_id,
+                make_discovered_agent(&peer2_agent, peer2_machine_id, Some(cert2)),
+            );
+        }
+
+        let contacts = Arc::new(RwLock::new(ContactStore::new(
+            dir.path().join("contacts.json"),
+        )));
+        let revocation_set = Arc::new(RwLock::new(RevocationSet::new()));
+        let dedupe = std::sync::Mutex::new(SameOwnerWarmDedupe::new());
+        let ctx = ReverseAckWarmContext {
+            pubsub: &pubsub,
+            contact_store: &contacts,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocation_set,
+            owner_trust: &owner_trust,
+            same_owner_dedupe: &dedupe,
+            self_agent: &self_id,
+        };
+
+        assert!(
+            !contacts.read().await.is_trusted(&peer_id),
+            "peer must not be a trusted contact"
+        );
+        assert!(
+            maybe_warm_reverse_ack_for_peer(&ctx, &peer_id, Some(&peer_machine_id)).await,
+            "verified same-owner non-contact must warm"
+        );
+        assert!(
+            pubsub
+                .is_topic_subscribed(&DmInboxService::inbox_topic_name(&peer_id))
+                .await,
+            "sender must subscribe to dm_inbox_topic(peer) after warm"
+        );
+        assert!(
+            pubsub
+                .plumtree_topic_ids()
+                .await
+                .contains(&dm_inbox_topic(&peer_id)),
+            "plumtree topics must contain dm_inbox_topic(peer)"
+        );
+        assert!(
+            !maybe_warm_reverse_ack_for_peer(&ctx, &peer_id, Some(&peer_machine_id)).await,
+            "repeat warm for same verified same-owner peer must be deduplicated"
+        );
+        assert!(
+            pubsub
+                .is_topic_subscribed(&DmInboxService::inbox_topic_name(&peer_id))
+                .await
+        );
+
+        assert!(
+            maybe_warm_reverse_ack_for_peer(&ctx, &peer2_id, None).await,
+            "verified same-owner non-contact must also warm when machine_id resolves from cache"
+        );
+        assert!(
+            pubsub
+                .is_topic_subscribed(&DmInboxService::inbox_topic_name(&peer2_id))
+                .await
+        );
+        assert!(pubsub
+            .plumtree_topic_ids()
+            .await
+            .contains(&dm_inbox_topic(&peer2_id)));
+    }
+
+    #[tokio::test]
+    async fn reverse_ack_prewarm_skips_unenrolled_foreign_unauthenticated_and_revoked_peers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = Arc::new(
+            NetworkNode::new(test_network_config(), None, None)
+                .await
+                .expect("network node"),
+        );
+        let pubsub =
+            PubSubManager::new(node, crate::gossip::pubsub::test_support::signing_context())
+                .expect("pubsub");
+
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = crate::identity::UserKeypair::generate().expect("foreign owner");
+        let self_id = AgentId([0xE2; 32]);
+        let now_secs = now_unix_ms() / 1000;
+        let now_ms = now_secs.saturating_mul(1000);
+
+        let devices = Arc::new(
+            crate::owner_sync::OwnerSyncStore::load(dir.path())
+                .await
+                .expect("device store"),
+        );
+        let bindings = Arc::new(RwLock::new(AuthenticatedMachineBindingCache::default()));
+        let discovery_cache = Arc::new(RwLock::new(HashMap::new()));
+        let contacts = Arc::new(RwLock::new(ContactStore::new(
+            dir.path().join("contacts.json"),
+        )));
+        let revocation_set = Arc::new(RwLock::new(RevocationSet::new()));
+
+        let unenrolled_agent = test_keypair();
+        let unenrolled_machine = MachineKeypair::generate().expect("unenrolled machine");
+        let unenrolled_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &unenrolled_agent)
+                .expect("unenrolled cert");
+        record_authenticated_machine_binding(
+            &bindings,
+            unenrolled_agent.agent_id(),
+            unenrolled_machine.machine_id(),
+            now_secs,
+        )
+        .await;
+        discovery_cache.write().await.insert(
+            unenrolled_agent.agent_id(),
+            make_discovered_agent(
+                &unenrolled_agent,
+                unenrolled_machine.machine_id(),
+                Some(unenrolled_cert),
+            ),
+        );
+
+        let foreign_agent = test_keypair();
+        let foreign_machine = MachineKeypair::generate().expect("foreign machine");
+        let foreign_cert = crate::identity::AgentCertificate::issue(&foreign_owner, &foreign_agent)
+            .expect("foreign cert");
+        devices
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    foreign_machine.machine_id(),
+                    &local_owner,
+                    now_ms,
+                    None,
+                )
+                .expect("enroll foreign machine"),
+            )
+            .await
+            .expect("store enroll");
+        record_authenticated_machine_binding(
+            &bindings,
+            foreign_agent.agent_id(),
+            foreign_machine.machine_id(),
+            now_secs,
+        )
+        .await;
+        discovery_cache.write().await.insert(
+            foreign_agent.agent_id(),
+            make_discovered_agent(
+                &foreign_agent,
+                foreign_machine.machine_id(),
+                Some(foreign_cert),
+            ),
+        );
+
+        let unauth_agent = test_keypair();
+        let unauth_machine = MachineKeypair::generate().expect("unauth machine");
+        let unauth_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &unauth_agent).expect("cert");
+        devices
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    unauth_machine.machine_id(),
+                    &local_owner,
+                    now_ms,
+                    None,
+                )
+                .expect("enroll unauth"),
+            )
+            .await
+            .expect("store enroll");
+        discovery_cache.write().await.insert(
+            unauth_agent.agent_id(),
+            make_discovered_agent(
+                &unauth_agent,
+                unauth_machine.machine_id(),
+                Some(unauth_cert),
+            ),
+        );
+
+        let revoked_agent = test_keypair();
+        let revoked_machine = MachineKeypair::generate().expect("revoked machine");
+        let revoked_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &revoked_agent).expect("cert");
+        devices
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    revoked_machine.machine_id(),
+                    &local_owner,
+                    now_ms,
+                    None,
+                )
+                .expect("enroll revoked"),
+            )
+            .await
+            .expect("store enroll");
+        record_authenticated_machine_binding(
+            &bindings,
+            revoked_agent.agent_id(),
+            revoked_machine.machine_id(),
+            now_secs,
+        )
+        .await;
+        discovery_cache.write().await.insert(
+            revoked_agent.agent_id(),
+            make_discovered_agent(
+                &revoked_agent,
+                revoked_machine.machine_id(),
+                Some(revoked_cert),
+            ),
+        );
+        let rev_rec = crate::revocation::RevocationRecord::sign(
+            crate::revocation::RevokedSubject::Agent(revoked_agent.agent_id()),
+            revoked_agent.public_key(),
+            revoked_agent.secret_key(),
+            now_secs,
+            Some("revoked".to_string()),
+        )
+        .expect("revocation sign");
+        revocation_set
+            .write()
+            .await
+            .verify_and_insert(rev_rec, None)
+            .expect("insert revocation");
+
+        let blocked_agent = test_keypair();
+        let blocked_machine = MachineKeypair::generate().expect("blocked machine");
+        let blocked_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &blocked_agent).expect("cert");
+        devices
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    blocked_machine.machine_id(),
+                    &local_owner,
+                    now_ms,
+                    None,
+                )
+                .expect("enroll blocked"),
+            )
+            .await
+            .expect("store enroll");
+        record_authenticated_machine_binding(
+            &bindings,
+            blocked_agent.agent_id(),
+            blocked_machine.machine_id(),
+            now_secs,
+        )
+        .await;
+        discovery_cache.write().await.insert(
+            blocked_agent.agent_id(),
+            make_discovered_agent(
+                &blocked_agent,
+                blocked_machine.machine_id(),
+                Some(blocked_cert),
+            ),
+        );
+        contacts
+            .write()
+            .await
+            .set_trust(&blocked_agent.agent_id(), TrustLevel::Blocked);
+
+        let owner_trust =
+            crate::owner_trust::OwnerTrust::new(Some(local_owner.user_id()), bindings);
+        owner_trust.install_device_store(devices);
+        let dedupe = std::sync::Mutex::new(SameOwnerWarmDedupe::new());
+        let ctx = ReverseAckWarmContext {
+            pubsub: &pubsub,
+            contact_store: &contacts,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocation_set,
+            owner_trust: &owner_trust,
+            same_owner_dedupe: &dedupe,
+            self_agent: &self_id,
+        };
+
+        for (label, agent_id, machine_id) in [
+            (
+                "unenrolled",
+                unenrolled_agent.agent_id(),
+                unenrolled_machine.machine_id(),
+            ),
+            (
+                "foreign owner",
+                foreign_agent.agent_id(),
+                foreign_machine.machine_id(),
+            ),
+            (
+                "unauthenticated binding",
+                unauth_agent.agent_id(),
+                unauth_machine.machine_id(),
+            ),
+            (
+                "revoked",
+                revoked_agent.agent_id(),
+                revoked_machine.machine_id(),
+            ),
+            (
+                "blocked",
+                blocked_agent.agent_id(),
+                blocked_machine.machine_id(),
+            ),
+        ] {
+            assert!(
+                !maybe_warm_reverse_ack_for_peer(&ctx, &agent_id, Some(&machine_id)).await,
+                "{label} peer must not warm reverse-ACK topics"
+            );
+            assert!(
+                !pubsub
+                    .is_topic_subscribed(&DmInboxService::inbox_topic_name(&agent_id))
+                    .await,
+                "{label} peer inbox topic must stay unsubscribed"
+            );
+            assert!(
+                !pubsub
+                    .plumtree_topic_ids()
+                    .await
+                    .contains(&dm_inbox_topic(&agent_id)),
+                "{label} peer inbox TopicId must not be joined"
+            );
+            assert!(
+                !dedupe.lock().expect("dedupe lock").contains(&agent_id),
+                "{label} peer must not enter dedupe cache"
+            );
+        }
     }
 
     /// Invariant: first durable send to a Direct-connected peer must not be
