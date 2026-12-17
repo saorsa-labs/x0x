@@ -489,11 +489,9 @@ async fn classify_rider_dm_row(
                 SenderOwner::Verified(_) => {
                     RiderDmVisibility::Hidden(RiderDmHideReason::SenderOwnerMismatch)
                 }
-                SenderOwner::Unverified => {
-                    RiderDmVisibility::DeferredUnverified {
-                        sender_sub_agent_id: env.rider_provenance.sub_agent_id,
-                    }
-                }
+                SenderOwner::Unverified => RiderDmVisibility::DeferredUnverified {
+                    sender_sub_agent_id: env.rider_provenance.sub_agent_id,
+                },
                 SenderOwner::Busy => RiderDmVisibility::Busy,
             }
         }
