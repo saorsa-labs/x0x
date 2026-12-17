@@ -6,7 +6,7 @@ An adapter only controls the wake launch. Hooks are separate and are still insta
 
 There are two kinds of adapter:
 
-- **Built-in adapters** ship with x0x. They have been checked against a specific CLI version, except amp.
+- **Built-in adapters** ship with x0x. They have been checked against a specific CLI version, except amp and legacy.
 - **Custom adapters** are TOML files that you write. They wake for your own messages only.
 
 ## Built-in adapters
@@ -32,6 +32,7 @@ Notes:
 - gemini runs with `--approval-mode default` (pinning deny-on-ask in headless `-p` mode against a user `settings.json` that sets `yolo` or `auto_edit`) and agy runs with `--disable-slash-commands` (no verified lockdown flag for tools, shell, or edit).
 - In amp's execute mode, amp runs tools without asking for approval. x0x has not tested amp. Its row comes from amp's published docs only.
 - `legacy` exists only so that existing `cursor` entries keep working. It is never chosen for a new CLI.
+- agy, amp and legacy same-owner wakes have no verified tool, shell or edit lockdown. For agy, "verified" means its flags were checked, not that tools are off. Follow-up: [#2744](https://github.com/saorsa-labs/x0x/issues/2744).
 - gemini, grok, agy, codex, droid and amp have no mode that turns all tools off. pi and omp do document such flags. They will get a cross-owner mode only after those flags pass the tests in [Adding a verified spec](#adding-a-verified-spec).
 
 ## Choosing an adapter at enrol
@@ -295,11 +296,7 @@ This section is for contributors. A spec is one row in `src/harness_adapter/buil
 3. **Never-pass check.** None of the spec's auth variables are on the never-pass list. The unit tests enforce this.
 4. **Version pin.** Record the CLI version you tested. It is shown in `x0x harness status`.
 
-The live tests need the real CLIs installed and are ignored by default:
-
-```
-cargo test -p x0x --lib harness_adapter::live -- --ignored
-```
+Steps 1, 2 and 4 are manual probes against the real CLI; there is no automated live test yet. Record the commands you ran and their output in the PR that adds the spec.
 
 If the spec's CLI has no flag that turns settings off, set the config-dir variable. Then the CLI reads an empty config directory inside the temp cwd, and that directory is the only entry there.
 
@@ -308,6 +305,7 @@ If the spec's CLI has no flag that turns settings off, set the config-dir variab
 - **Existing entries load unchanged.** They have no `adapter` field, so the adapter is inferred from `bin` on each wake.
 - **claude and grok** launch with exactly the same argv, env and cwd as before. **gemini** adds `--approval-mode default` (pinning deny-on-ask in headless mode) and **agy** adds `--disable-slash-commands`.
 - **cursor** maps to `legacy`, which is also unchanged.
+- **Old entries set to `text-only`.** Before 0.65 the daemon accepted `text_only` for any CLI and refused it only at wake. Renewing such an entry for an adapter with no verified text-only spec now fails; run `x0x harness foreign-wake <label> off` first.
 - **codex changes behaviour.** Earlier releases ran `codex -p <prompt>`, but codex reads `-p` as `--profile`, so those wakes did not work. The `codex` adapter now runs `codex exec … -` with the prompt on stdin.
 - **New bins:** `pi`, `omp`, `droid` and `amp` are now accepted. amp still needs `--adapter amp --accept-unverified`.
 - **An upgrade never widens an existing entry.** Entries keep their stored `allow_foreign_wake` and `foreign_wake_profile` values. The new "open when a spec exists" default applies only to new enrols.

@@ -221,7 +221,7 @@ x0x harness inbox --as antigravity [--peek]               # durable cursor; ML-D
 x0x mcp --as claude          # bundled stdio JSON-RPC 2.0 MCP server (rider token only; never reads api-token)
 ```
 
-- **Any CLI can be woken:** claude, gemini, grok, agy, pi, omp, codex, droid (amp: `--accept-unverified`); the adapter is inferred from `--bin`, or pass `x0x harness enrol <label> --adapter <name>`.
+- **Supported CLIs:** claude, gemini, grok, agy, pi, omp, codex, droid (amp: `--accept-unverified`); the adapter is inferred from `--bin`, or pass `x0x harness enrol <label> --adapter <name>`.
 - **Custom CLIs:** add `<data_dir>/harness-profiles/<name>.toml` (owner-only, argv only, never a shell). Custom adapters wake for the same owner only.
 - **Other owners** reach a harness only if its adapter has a verified text-only mode (claude today). See `docs/harness-adapters.md`.
 - **Refresh & vetoes:** Riders rotate tokens via `POST /rider/refresh` within 7 d of expiry (30 d default, 90 d max) and notify owner. Peers pause anomalous families via `x0x harness veto --as <me> <sub_id> <family_id> <reason>`; owner clears (`x0x owner riders clear-vetoes <id>`) or revokes (`x0x owner riders revoke <id>`).

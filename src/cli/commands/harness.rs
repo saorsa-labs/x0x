@@ -851,7 +851,7 @@ pub(crate) async fn enrol_rider(
         && !resolved_adapter.has_foreign_text_only
     {
         bail!(
-            "adapter {:?} has no verified text-only spec for cross-owner wake",
+            "adapter {:?} has no verified text-only spec for cross-owner wake; if this entry was set to text-only before 0.65, run `x0x harness foreign-wake {label} off` first",
             resolved_adapter.name
         );
     }
@@ -2987,7 +2987,7 @@ mod enrol_owner_tests {
             .unwrap();
             assert_eq!(resolved_explicit.explicit_adapter, None);
 
-            // Also verify resolve_enrol_bin_path accepts explicit paths for pi/omp/droid/codex/amp/custom.
+            // Also verify resolve_enrol_bin_path accepts explicit paths for each inferred built-in.
             let exe = make_dummy_exec(bin_dir.path(), bin);
             let (bp, warn) = resolve_enrol_bin_path(bin, exe.to_str()).unwrap();
             assert_eq!(bp.as_deref(), exe.to_str());
