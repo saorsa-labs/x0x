@@ -218,9 +218,12 @@ impl WakeActionExecutor for ProdAuthRecordedExecutor {
         &self,
         registry: &Arc<Mutex<HarnessRegistry>>,
         job: &WakeJob,
+        auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) {
-        self.recorded.execute_wake(registry, job, shutdown_rx).await;
+        self.recorded
+            .execute_wake(registry, job, auth_witness, shutdown_rx)
+            .await;
     }
 
     async fn send_failure_notice(&self, notice: WakeFailureNotice) {
@@ -278,13 +281,17 @@ async fn untrusted_and_known_foreign_senders_do_not_wake_while_trusted_wakes() {
     rig.announce_and_bind(&trusted).await;
     rig.set_contact(trusted.daemon_id, TrustLevel::Trusted)
         .await;
-    assert_eq!(
-        rig.authorize(&entry, &trusted, None).await,
+    match rig.authorize(&entry, &trusted, None).await {
         ForeignWakeDecision::Allow {
-            sender_user_id: Some(trusted.user_hex.clone()),
-            auth_source: ForeignWakeAuthSource::Trusted,
+            sender_user_id,
+            auth_source,
+            ..
+        } => {
+            assert_eq!(sender_user_id, Some(trusted.user_hex.clone()));
+            assert_eq!(auth_source, ForeignWakeAuthSource::Trusted);
         }
-    );
+        other => panic!("expected Allow, got {other:?}"),
+    }
 
     // End-to-end supervisor loop with ProdAuthRecordedExecutor:
     let harnesses_path = rig.dir.path().join("loop-harnesses.json");
@@ -466,15 +473,22 @@ async fn share_grant_dm_scopes_per_harness_and_does_not_fan_out_from_daemon_gran
         now + 3_600,
     )
     .await;
-    assert_eq!(
-        rig.authorize(&entry, &agent_grantee, None).await,
+    match rig.authorize(&entry, &agent_grantee, None).await {
         ForeignWakeDecision::Allow {
-            sender_user_id: Some(agent_grantee.user_hex.clone()),
-            auth_source: ForeignWakeAuthSource::Grant {
-                grant_ids: vec![hex::encode([0x14; 32])],
-            },
+            sender_user_id,
+            auth_source,
+            ..
+        } => {
+            assert_eq!(sender_user_id, Some(agent_grantee.user_hex.clone()));
+            assert_eq!(
+                auth_source,
+                ForeignWakeAuthSource::Grant {
+                    grant_ids: vec![hex::encode([0x14; 32])],
+                }
+            );
         }
-    );
+        other => panic!("expected Allow, got {other:?}"),
+    }
 
     // 5. Grant with ShareCap::Dm explicitly naming claude_sub (Grantee::User) wakes claude_sub.
     let user_grantee = rig.peer();
@@ -488,15 +502,22 @@ async fn share_grant_dm_scopes_per_harness_and_does_not_fan_out_from_daemon_gran
         now + 3_600,
     )
     .await;
-    assert_eq!(
-        rig.authorize(&entry, &user_grantee, None).await,
+    match rig.authorize(&entry, &user_grantee, None).await {
         ForeignWakeDecision::Allow {
-            sender_user_id: Some(user_grantee.user_hex.clone()),
-            auth_source: ForeignWakeAuthSource::Grant {
-                grant_ids: vec![hex::encode([0x15; 32])],
-            },
+            sender_user_id,
+            auth_source,
+            ..
+        } => {
+            assert_eq!(sender_user_id, Some(user_grantee.user_hex.clone()));
+            assert_eq!(
+                auth_source,
+                ForeignWakeAuthSource::Grant {
+                    grant_ids: vec![hex::encode([0x15; 32])],
+                }
+            );
         }
-    );
+        other => panic!("expected Allow, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -2613,15 +2634,22 @@ async fn grant_dm_with_harness_flag_wakes_only_named_harness_and_errors_on_unkno
     assert!(issued[0].agents.contains(&rig.claude_sub.agent_id()));
     assert!(!issued[0].agents.contains(&rig.other_sub.agent_id()));
 
-    assert_eq!(
-        rig.authorize(&claude_entry, &grantee, None).await,
+    match rig.authorize(&claude_entry, &grantee, None).await {
         ForeignWakeDecision::Allow {
-            sender_user_id: Some(grantee.user_hex.clone()),
-            auth_source: ForeignWakeAuthSource::Grant {
-                grant_ids: vec![hex::encode(issued[0].grant_id)],
-            },
+            sender_user_id,
+            auth_source,
+            ..
+        } => {
+            assert_eq!(sender_user_id, Some(grantee.user_hex.clone()));
+            assert_eq!(
+                auth_source,
+                ForeignWakeAuthSource::Grant {
+                    grant_ids: vec![hex::encode(issued[0].grant_id)],
+                }
+            );
         }
-    );
+        other => panic!("expected Allow, got {other:?}"),
+    }
     assert_eq!(
         rig.authorize(&other_entry, &grantee, None).await,
         ForeignWakeDecision::Deny {
@@ -2785,15 +2813,22 @@ fn grant_dm_with_harness_flag_refuses_revoked_local_harness_with_audit_and_no_wa
         let issued = rig.grants.grants(x0x::share_grant::GrantRole::Issued);
         assert_eq!(issued.len(), 1);
         assert!(issued[0].agents.contains(&rig.claude_sub.agent_id()));
-        assert_eq!(
-            rig.authorize(&claude_entry, &grantee, None).await,
+        match rig.authorize(&claude_entry, &grantee, None).await {
             ForeignWakeDecision::Allow {
-                sender_user_id: Some(grantee.user_hex.clone()),
-                auth_source: ForeignWakeAuthSource::Grant {
-                    grant_ids: vec![hex::encode(issued[0].grant_id)],
-                },
+                sender_user_id,
+                auth_source,
+                ..
+            } => {
+                assert_eq!(sender_user_id, Some(grantee.user_hex.clone()));
+                assert_eq!(
+                    auth_source,
+                    ForeignWakeAuthSource::Grant {
+                        grant_ids: vec![hex::encode(issued[0].grant_id)],
+                    }
+                );
             }
-        );
+            other => panic!("expected Allow, got {other:?}"),
+        }
 
         {
             let rev_set = rig.state.agent.revocation_set();

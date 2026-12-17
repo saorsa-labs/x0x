@@ -398,57 +398,28 @@ where
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ForeignTextOnlyCliSpec {
-    tools_off_flags: &'static [&'static str],
-    auth_env_vars: &'static [&'static str],
+/// Verified text-only launch spec from `harness_adapter`.
+pub(crate) type ForeignTextOnlyCliSpec = crate::harness_adapter::ForeignTextOnlySpec;
+
+impl<'a> From<&'a LocalHarnessEntry> for crate::harness_adapter::AdapterEntry<'a> {
+    fn from(entry: &'a LocalHarnessEntry) -> Self {
+        Self {
+            label: &entry.label,
+            bin: &entry.bin,
+            adapter: None,
+            allow_foreign_wake: entry.allow_foreign_wake,
+            foreign_wake_profile: entry.foreign_wake_profile,
+        }
+    }
 }
 
-/// Single per-profile capability table and runtime gate for cross-owner wakes
-/// (both DM and group).
-///
-/// A cross-owner wake of any harness is permitted iff the sender passes
-/// [`authorize_foreign_wake_in_state`], the local entry has
-/// `allow_foreign_wake && foreign_wake_profile == ForeignWakeProfile::TextOnly`,
-/// and this gate returns `Some(spec)`. Returning `None` fails closed
-/// (`refused_unsupported_cli` / `ForeignWakeUnsupported` + audit).
-///
-/// Policy decisions (decided by David, Q1/Q2, 16 Dec 2026):
-/// - Q1-A: Cross-owner wakes are always text-only with no full-tools opt-in
-///   (`Off | TextOnly` only).
-/// - Q2-A: Any profile with a verified, tested text-only spec is open to
-///   cross-owner wake by default (`text_only`). Only `claude` has a verified spec
-///   today; additional verified specs are added by the generic harness adapter
-///   track.
-pub(crate) fn harness_profile_foreign_spec(bin_or_profile: &str) -> Option<ForeignTextOnlyCliSpec> {
-    match bin_or_profile {
-        "claude" => Some(ForeignTextOnlyCliSpec {
-            tools_off_flags: &[
-                "--safe-mode",
-                "--setting-sources",
-                "",
-                "--tools",
-                "",
-                "--strict-mcp-config",
-                "--disable-slash-commands",
-                "--no-session-persistence",
-                "--permission-mode",
-                "plan",
-            ],
-            auth_env_vars: &[
-                "ANTHROPIC_API_KEY",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CONFIG_DIR",
-            ],
-        }),
-        _ => None,
-    }
+fn adapter_name_for_entry(entry: &LocalHarnessEntry) -> &str {
+    crate::harness_adapter::adapter_name(&crate::harness_adapter::AdapterEntry::from(entry))
 }
 
 #[cfg(test)]
 fn foreign_text_only_spec(bin: &str) -> Option<ForeignTextOnlyCliSpec> {
-    harness_profile_foreign_spec(bin)
+    crate::harness_adapter::foreign_text_only_spec_for_bin(bin)
 }
 
 fn same_owner_lockdown_args(bin: &str) -> &'static [&'static str] {
@@ -612,6 +583,7 @@ impl ForeignWakeAuthSource {
 struct ForeignWakeAuditMeta<'a> {
     harness_label: &'a str,
     bin: &'a str,
+    adapter: &'a str,
     sender_agent_id: &'a str,
     profile: ForeignWakeProfile,
     tools_off_flags: &'a [&'a str],
@@ -641,6 +613,7 @@ fn emit_foreign_wake_audit_event_with_meta(
             target: "x0x::harness::audit",
             harness = %meta.harness_label,
             bin = %meta.bin,
+            adapter = %meta.adapter,
             sender_agent_id = %meta.sender_agent_id,
             profile = %meta.profile.as_str(),
             isolation = %isolation,
@@ -657,6 +630,7 @@ fn emit_foreign_wake_audit_event_with_meta(
             target: "x0x::harness::audit",
             harness = %meta.harness_label,
             bin = %meta.bin,
+            adapter = %meta.adapter,
             sender_agent_id = %meta.sender_agent_id,
             profile = %meta.profile.as_str(),
             isolation = %isolation,
@@ -683,6 +657,7 @@ fn emit_foreign_wake_audit_event(
         ForeignWakeAuditMeta {
             harness_label,
             bin: "",
+            adapter: "unknown",
             sender_agent_id,
             profile,
             tools_off_flags,
@@ -732,6 +707,7 @@ async fn emit_foreign_wake_audit(
         ForeignWakeAuditMeta {
             harness_label,
             bin: "",
+            adapter: "unknown",
             sender_agent_id,
             profile,
             tools_off_flags,
@@ -3412,15 +3388,44 @@ struct WakeJob {
     wake_not_before: tokio::time::Instant,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum ForeignWakeDecision {
     Allow {
         sender_user_id: Option<String>,
         auth_source: ForeignWakeAuthSource,
+        witness: crate::harness_adapter::AuthorizedForeignSender,
     },
     Deny {
         reason: &'static str,
     },
+}
+
+impl PartialEq for ForeignWakeDecision {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Allow {
+                    sender_user_id: a_uid,
+                    auth_source: a_src,
+                    ..
+                },
+                Self::Allow {
+                    sender_user_id: b_uid,
+                    auth_source: b_src,
+                    ..
+                },
+            ) => a_uid == b_uid && a_src == b_src,
+            (Self::Deny { reason: a }, Self::Deny { reason: b }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ForeignWakeDecision {}
+
+#[cfg(test)]
+fn test_auth_witness() -> crate::harness_adapter::AuthorizedForeignSender {
+    crate::harness_adapter::AuthorizedForeignSender::new_unchecked_for_supervisor()
 }
 
 #[async_trait::async_trait]
@@ -3429,6 +3434,7 @@ trait WakeActionExecutor: Send + Sync + 'static {
         &self,
         registry: &Arc<Mutex<HarnessRegistry>>,
         job: &WakeJob,
+        auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
     );
 
@@ -3862,6 +3868,9 @@ async fn authorize_foreign_wake_in_state(
                 return ForeignWakeDecision::Allow {
                     sender_user_id,
                     auth_source,
+                    witness:
+                        crate::harness_adapter::AuthorizedForeignSender::new_unchecked_for_supervisor(
+                        ),
                 };
             }
             Some(None) => {
@@ -3967,6 +3976,9 @@ async fn authorize_foreign_wake_in_state(
                 return ForeignWakeDecision::Allow {
                     sender_user_id,
                     auth_source: ForeignWakeAuthSource::Trusted,
+                    witness:
+                        crate::harness_adapter::AuthorizedForeignSender::new_unchecked_for_supervisor(
+                        ),
                 };
             }
             None => {
@@ -4057,6 +4069,7 @@ impl WakeActionExecutor for ProdWakeExecutor {
         &self,
         registry: &Arc<Mutex<HarnessRegistry>>,
         job: &WakeJob,
+        auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) {
         execute_headless_wake_for_channel(
@@ -4065,6 +4078,7 @@ impl WakeActionExecutor for ProdWakeExecutor {
             &job.entry,
             &job.sender,
             &job.foreign_auth_source,
+            auth_witness,
             job.row_id,
             job.attempt,
             &job.body,
@@ -4382,6 +4396,7 @@ async fn run_harness_worker(
         let data_dir = registry.lock().await.data_dir();
         let mut active_entry = job.entry.clone();
         let mut active_auth_source = job.foreign_auth_source.clone();
+        let mut active_auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender> = None;
         let acquired = loop {
             if *shutdown_rx.borrow() {
                 return;
@@ -4419,8 +4434,10 @@ async fn run_harness_worker(
                     ForeignWakeDecision::Allow {
                         sender_user_id,
                         auth_source,
+                        witness,
                     } => {
                         active_auth_source = auth_source;
+                        active_auth_witness = Some(witness);
                         Some(sender_user_id)
                     }
                     ForeignWakeDecision::Deny { reason } => {
@@ -4429,6 +4446,7 @@ async fn run_harness_worker(
                             ForeignWakeAuditMeta {
                                 harness_label: &current_entry.label,
                                 bin: &current_entry.bin,
+                                adapter: adapter_name_for_entry(&current_entry),
                                 sender_agent_id: job.sender.full_id(),
                                 profile: current_entry.foreign_wake_profile,
                                 tools_off_flags: &[],
@@ -4486,6 +4504,7 @@ async fn run_harness_worker(
                             ForeignWakeAuditMeta {
                                 harness_label: &active_entry.label,
                                 bin: &active_entry.bin,
+                                adapter: adapter_name_for_entry(&active_entry),
                                 sender_agent_id: job.sender.full_id(),
                                 profile: active_entry.foreign_wake_profile,
                                 tools_off_flags: &[],
@@ -4558,7 +4577,12 @@ async fn run_harness_worker(
             ..job
         };
         executor
-            .execute_wake(&registry, &effective_job, shutdown_rx.clone())
+            .execute_wake(
+                &registry,
+                &effective_job,
+                active_auth_witness,
+                shutdown_rx.clone(),
+            )
             .await;
         registry
             .lock()
@@ -4755,6 +4779,7 @@ async fn recover_in_flight_wakes(
                 ForeignWakeAuditMeta {
                     harness_label: &entry.label,
                     bin: &entry.bin,
+                    adapter: adapter_name_for_entry(&entry),
                     sender_agent_id: sender.full_id(),
                     profile: entry.foreign_wake_profile,
                     tools_off_flags: &[],
@@ -4820,6 +4845,7 @@ async fn recover_in_flight_wakes(
                         ForeignWakeDecision::Allow {
                             sender_user_id,
                             auth_source,
+                            ..
                         } => {
                             let pending_agent = count_batch_foreign_agent(
                                 &to_requeue,
@@ -4849,6 +4875,7 @@ async fn recover_in_flight_wakes(
                                     ForeignWakeAuditMeta {
                                         harness_label: &entry.label,
                                         bin: &entry.bin,
+                                        adapter: adapter_name_for_entry(&entry),
                                         sender_agent_id: sender.full_id(),
                                         profile: entry.foreign_wake_profile,
                                         tools_off_flags: &[],
@@ -4876,6 +4903,7 @@ async fn recover_in_flight_wakes(
                                 ForeignWakeAuditMeta {
                                     harness_label: &entry.label,
                                     bin: &entry.bin,
+                                    adapter: adapter_name_for_entry(&entry),
                                     sender_agent_id: sender.full_id(),
                                     profile: entry.foreign_wake_profile,
                                     tools_off_flags: &[],
@@ -5203,6 +5231,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                             ForeignWakeAuditMeta {
                                 harness_label: &target_entry.label,
                                 bin: &target_entry.bin,
+                                adapter: adapter_name_for_entry(target_entry),
                                 sender_agent_id: sender_id,
                                 profile: target_entry.foreign_wake_profile,
                                 tools_off_flags: &[],
@@ -5294,6 +5323,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                                     ForeignWakeAuditMeta {
                                         harness_label: &target_entry.label,
                                         bin: &target_entry.bin,
+                                        adapter: adapter_name_for_entry(target_entry),
                                         sender_agent_id: sender_id,
                                         profile: target_entry.foreign_wake_profile,
                                         tools_off_flags: &[],
@@ -5462,6 +5492,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     ForeignWakeAuditMeta {
                         harness_label: &entry.label,
                         bin: &entry.bin,
+                        adapter: adapter_name_for_entry(entry),
                         sender_agent_id: item.sender.full_id(),
                         profile: entry.foreign_wake_profile,
                         tools_off_flags: &[],
@@ -5485,6 +5516,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                 Some(ForeignWakeDecision::Allow {
                     sender_user_id,
                     auth_source,
+                    ..
                 }) => (sender_user_id.clone(), auth_source.clone()),
                 Some(ForeignWakeDecision::Deny { reason }) => {
                     emit_foreign_wake_audit_with_meta(
@@ -5492,6 +5524,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                         ForeignWakeAuditMeta {
                             harness_label: &entry.label,
                             bin: &entry.bin,
+                            adapter: adapter_name_for_entry(entry),
                             sender_agent_id: item.sender.full_id(),
                             profile: entry.foreign_wake_profile,
                             tools_off_flags: &[],
@@ -5510,6 +5543,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                         ForeignWakeAuditMeta {
                             harness_label: &entry.label,
                             bin: &entry.bin,
+                            adapter: adapter_name_for_entry(entry),
                             sender_agent_id: item.sender.full_id(),
                             profile: entry.foreign_wake_profile,
                             tools_off_flags: &[],
@@ -5553,6 +5587,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     ForeignWakeAuditMeta {
                         harness_label: &entry.label,
                         bin: &entry.bin,
+                        adapter: adapter_name_for_entry(entry),
                         sender_agent_id: item.sender.full_id(),
                         profile: entry.foreign_wake_profile,
                         tools_off_flags: &[],
@@ -6455,6 +6490,7 @@ where
         entry,
         sender,
         &ForeignWakeAuthSource::Unknown,
+        (!sender.same_owner).then(test_auth_witness),
         &ReplyChannel::Group,
         row_id,
         attempt,
@@ -6470,6 +6506,7 @@ where
             ForeignWakeDecision::Allow {
                 sender_user_id: None,
                 auth_source: ForeignWakeAuthSource::Unknown,
+                witness: test_auth_witness(),
             }
         },
         send_failure_notice,
@@ -6496,6 +6533,7 @@ async fn execute_headless_wake_checked_for_channel<
     entry: &'a LocalHarnessEntry,
     sender: &WakeSender,
     initial_auth_source: &ForeignWakeAuthSource,
+    auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
     reply_channel: &ReplyChannel,
     row_id: u64,
     attempt: u32,
@@ -6525,25 +6563,8 @@ where
 {
     let channel = reply_channel.audit_channel();
     let mut auth_source = initial_auth_source.clone();
-    if !sender.same_owner && !entry.allows_foreign_wake() {
-        emit_foreign_wake_audit_with_meta(
-            registry,
-            ForeignWakeAuditMeta {
-                harness_label: &entry.label,
-                bin: &entry.bin,
-                sender_agent_id: sender.full_id(),
-                profile: entry.foreign_wake_profile,
-                tools_off_flags: &[],
-                channel,
-                auth_source: &auth_source,
-            },
-            "refused_profile_off",
-            now_unix,
-        )
-        .await;
-        let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
-        return false;
-    }
+    let adapter_entry = crate::harness_adapter::AdapterEntry::from(entry);
+    let adapter = crate::harness_adapter::adapter_name(&adapter_entry);
     let foreign_spec = if sender.same_owner {
         if !validate_harness_bin(&entry.bin) {
             tracing::warn!(harness = %entry.label, bin = %entry.bin, "refusing non-allowlisted harness binary");
@@ -6552,25 +6573,66 @@ where
         }
         None
     } else {
-        match harness_profile_foreign_spec(&entry.bin) {
-            Some(spec) => Some(spec),
-            None => {
-                let reason = format!(
-                    "bin={:?} has no verified tools-off flags for foreign text-only wake",
-                    entry.bin
-                );
+        let Some(ref witness) = auth_witness else {
+            emit_foreign_wake_audit_with_meta(
+                registry,
+                ForeignWakeAuditMeta {
+                    harness_label: &entry.label,
+                    bin: &entry.bin,
+                    adapter,
+                    sender_agent_id: sender.full_id(),
+                    profile: entry.foreign_wake_profile,
+                    tools_off_flags: &[],
+                    channel,
+                    auth_source: &auth_source,
+                },
+                "refused_untrusted_sender",
+                now_unix,
+            )
+            .await;
+            let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
+            return false;
+        };
+        match crate::harness_adapter::cross_owner_gate(&adapter_entry, witness) {
+            Ok(spec) => Some(spec),
+            Err(r @ crate::harness_adapter::CrossOwnerRefusal::ProfileOff) => {
                 emit_foreign_wake_audit_with_meta(
                     registry,
                     ForeignWakeAuditMeta {
                         harness_label: &entry.label,
                         bin: &entry.bin,
+                        adapter,
                         sender_agent_id: sender.full_id(),
                         profile: entry.foreign_wake_profile,
                         tools_off_flags: &[],
                         channel,
                         auth_source: &auth_source,
                     },
-                    "refused_unsupported_cli",
+                    r.audit_outcome(),
+                    now_unix,
+                )
+                .await;
+                let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
+                return false;
+            }
+            Err(r @ crate::harness_adapter::CrossOwnerRefusal::UnsupportedCli) => {
+                let reason = format!(
+                    "bin={:?} adapter={:?} has no verified tools-off flags for foreign text-only wake",
+                    entry.bin, adapter
+                );
+                emit_foreign_wake_audit_with_meta(
+                    registry,
+                    ForeignWakeAuditMeta {
+                        harness_label: &entry.label,
+                        bin: &entry.bin,
+                        adapter,
+                        sender_agent_id: sender.full_id(),
+                        profile: entry.foreign_wake_profile,
+                        tools_off_flags: &[],
+                        channel,
+                        auth_source: &auth_source,
+                    },
+                    r.audit_outcome(),
                     now_unix,
                 )
                 .await;
@@ -6609,6 +6671,7 @@ where
                     ForeignWakeAuditMeta {
                         harness_label: &entry.label,
                         bin: &entry.bin,
+                        adapter,
                         sender_agent_id: sender.full_id(),
                         profile: entry.foreign_wake_profile,
                         tools_off_flags: spec.tools_off_flags,
@@ -6652,6 +6715,7 @@ where
                     ForeignWakeAuditMeta {
                         harness_label: &entry.label,
                         bin: &entry.bin,
+                        adapter,
                         sender_agent_id: sender.full_id(),
                         profile: entry.foreign_wake_profile,
                         tools_off_flags: spec.tools_off_flags,
@@ -6691,6 +6755,7 @@ where
                 ForeignWakeAuditMeta {
                     harness_label: &entry.label,
                     bin: &entry.bin,
+                    adapter,
                     sender_agent_id: sender.full_id(),
                     profile: entry.foreign_wake_profile,
                     tools_off_flags: spec.tools_off_flags,
@@ -6861,6 +6926,7 @@ where
                     ForeignWakeAuditMeta {
                         harness_label: &entry.label,
                         bin: &entry.bin,
+                        adapter,
                         sender_agent_id: sender.full_id(),
                         profile: entry.foreign_wake_profile,
                         tools_off_flags: spec.tools_off_flags,
@@ -6892,6 +6958,7 @@ where
                     ForeignWakeAuditMeta {
                         harness_label: &entry.label,
                         bin: &entry.bin,
+                        adapter,
                         sender_agent_id: sender.full_id(),
                         profile: entry.foreign_wake_profile,
                         tools_off_flags: spec.tools_off_flags,
@@ -6948,6 +7015,7 @@ where
                 ForeignWakeAuditMeta {
                     harness_label: &entry.label,
                     bin: &entry.bin,
+                    adapter,
                     sender_agent_id: sender.full_id(),
                     profile: entry.foreign_wake_profile,
                     tools_off_flags: spec.tools_off_flags,
@@ -6969,10 +7037,9 @@ where
     }
 
     if let Some(spec) = foreign_spec {
-        let still_enabled = registry
-            .lock()
-            .await
-            .get(&entry.label)
+        let fresh_entry = registry.lock().await.get(&entry.label).cloned();
+        let still_enabled = fresh_entry
+            .as_ref()
             .is_some_and(|e| e.auto_wake && e.allows_foreign_wake());
         if !still_enabled {
             emit_foreign_wake_audit_with_meta(
@@ -6980,6 +7047,7 @@ where
                 ForeignWakeAuditMeta {
                     harness_label: &entry.label,
                     bin: &entry.bin,
+                    adapter,
                     sender_agent_id: sender.full_id(),
                     profile: entry.foreign_wake_profile,
                     tools_off_flags: spec.tools_off_flags,
@@ -6996,10 +7064,42 @@ where
         match reauthorize_foreign_reply().await {
             ForeignWakeDecision::Allow {
                 auth_source: fresh_source,
+                witness: fresh_witness,
                 ..
             } => {
                 if fresh_source != ForeignWakeAuthSource::Unknown {
                     auth_source = fresh_source;
+                }
+                if let Some(ref fresh) = fresh_entry {
+                    if let Err(refusal) = crate::harness_adapter::cross_owner_gate(
+                        &crate::harness_adapter::AdapterEntry::from(fresh),
+                        &fresh_witness,
+                    ) {
+                        emit_foreign_wake_audit_with_meta(
+                            registry,
+                            ForeignWakeAuditMeta {
+                                harness_label: &fresh.label,
+                                bin: &fresh.bin,
+                                adapter: adapter_name_for_entry(fresh),
+                                sender_agent_id: sender.full_id(),
+                                profile: fresh.foreign_wake_profile,
+                                tools_off_flags: spec.tools_off_flags,
+                                channel,
+                                auth_source: &auth_source,
+                            },
+                            refusal.audit_outcome(),
+                            unix_now_secs(),
+                        )
+                        .await;
+                        let _ = clear_in_flight_unlocked(
+                            registry,
+                            row_id,
+                            &entry.label,
+                            unix_now_secs(),
+                        )
+                        .await;
+                        return false;
+                    }
                 }
             }
             ForeignWakeDecision::Deny { reason } => {
@@ -7008,6 +7108,7 @@ where
                     ForeignWakeAuditMeta {
                         harness_label: &entry.label,
                         bin: &entry.bin,
+                        adapter,
                         sender_agent_id: sender.full_id(),
                         profile: entry.foreign_wake_profile,
                         tools_off_flags: spec.tools_off_flags,
@@ -7040,6 +7141,7 @@ where
                 ForeignWakeAuditMeta {
                     harness_label: &entry.label,
                     bin: &entry.bin,
+                    adapter,
                     sender_agent_id: sender.full_id(),
                     profile: entry.foreign_wake_profile,
                     tools_off_flags: spec.tools_off_flags,
@@ -7059,6 +7161,7 @@ where
                 ForeignWakeAuditMeta {
                     harness_label: &entry.label,
                     bin: &entry.bin,
+                    adapter,
                     sender_agent_id: sender.full_id(),
                     profile: entry.foreign_wake_profile,
                     tools_off_flags: spec.tools_off_flags,
@@ -7083,6 +7186,7 @@ where
                 ForeignWakeAuditMeta {
                     harness_label: &entry.label,
                     bin: &entry.bin,
+                    adapter,
                     sender_agent_id: sender.full_id(),
                     profile: entry.foreign_wake_profile,
                     tools_off_flags: spec.tools_off_flags,
@@ -7139,6 +7243,7 @@ async fn execute_headless_wake_for_channel(
     entry: &LocalHarnessEntry,
     sender: &WakeSender,
     initial_auth_source: &ForeignWakeAuthSource,
+    auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
     row_id: u64,
     attempt: u32,
     body: &str,
@@ -7152,6 +7257,7 @@ async fn execute_headless_wake_for_channel(
         entry,
         sender,
         initial_auth_source,
+        auth_witness,
         row_id,
         attempt,
         body,
@@ -7181,6 +7287,7 @@ async fn execute_headless_wake_with_x0x_bin(
         entry,
         sender,
         &ForeignWakeAuthSource::Unknown,
+        (!sender.same_owner).then(test_auth_witness),
         row_id,
         attempt,
         body,
@@ -7198,6 +7305,7 @@ async fn execute_headless_wake_with_x0x_bin_for_channel(
     entry: &LocalHarnessEntry,
     sender: &WakeSender,
     initial_auth_source: &ForeignWakeAuthSource,
+    auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
     row_id: u64,
     attempt: u32,
     body: &str,
@@ -7210,7 +7318,13 @@ async fn execute_headless_wake_with_x0x_bin_for_channel(
     let fallback_dirs = fallback_bin_dirs(home.as_deref());
     let data_dir = registry.lock().await.data_dir();
     let foreign_reply_secrets = if !sender.same_owner {
-        match harness_profile_foreign_spec(&entry.bin) {
+        match auth_witness.as_ref().and_then(|witness| {
+            crate::harness_adapter::cross_owner_gate(
+                &crate::harness_adapter::AdapterEntry::from(entry),
+                witness,
+            )
+            .ok()
+        }) {
             Some(spec) => collect_foreign_reply_secrets(state, registry, spec).await,
             None => Vec::new(),
         }
@@ -7233,6 +7347,7 @@ async fn execute_headless_wake_with_x0x_bin_for_channel(
         entry,
         sender,
         initial_auth_source,
+        auth_witness,
         reply_channel,
         row_id,
         attempt,
@@ -8843,6 +8958,7 @@ mod tests {
             &self,
             registry: &Arc<Mutex<HarnessRegistry>>,
             job: &WakeJob,
+            _auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
             mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
         ) {
             use std::sync::atomic::Ordering;
@@ -8979,6 +9095,7 @@ mod tests {
                             grant_ids: Vec::new(),
                         }
                     },
+                    witness: test_auth_witness(),
                 }
             } else {
                 ForeignWakeDecision::Deny {
@@ -11741,6 +11858,7 @@ mod tests {
             &self,
             registry: &Arc<Mutex<HarnessRegistry>>,
             job: &WakeJob,
+            _auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
             mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
         ) {
             let data_dir = registry.lock().await.data_dir();
@@ -11810,6 +11928,7 @@ mod tests {
                 ForeignWakeDecision::Allow {
                     sender_user_id: None,
                     auth_source: ForeignWakeAuthSource::Trusted,
+                    witness: test_auth_witness(),
                 }
             } else {
                 ForeignWakeDecision::Deny {
@@ -14361,6 +14480,7 @@ mod tests {
                 &self,
                 _registry: &Arc<Mutex<HarnessRegistry>>,
                 job: &WakeJob,
+                _auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
                 _shutdown_rx: tokio::sync::watch::Receiver<bool>,
             ) {
                 self.wakes.lock().unwrap().push(job.row_id);

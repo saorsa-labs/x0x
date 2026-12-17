@@ -352,10 +352,13 @@ impl WakeActionExecutor for DmProdRecordedExecutor {
         &self,
         registry: &Arc<Mutex<HarnessRegistry>>,
         job: &WakeJob,
+        auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) {
         self.jobs.lock().unwrap().push(job.clone());
-        self.recorded.execute_wake(registry, job, shutdown_rx).await;
+        self.recorded
+            .execute_wake(registry, job, auth_witness, shutdown_rx)
+            .await;
     }
 
     async fn send_failure_notice(&self, notice: WakeFailureNotice) {
@@ -405,6 +408,7 @@ fn prime_audit_callsite() {
             ForeignWakeAuditMeta {
                 harness_label: "prime",
                 bin: "claude",
+                adapter: "claude",
                 sender_agent_id: "prime",
                 profile: ForeignWakeProfile::TextOnly,
                 tools_off_flags: &[],
@@ -540,6 +544,7 @@ fn cross_owner_dm_wake_via_trusted_contact_sets_dm_reply_and_audits() {
             ForeignWakeAuditMeta {
                 harness_label: "claude",
                 bin: "claude",
+                adapter: "claude",
                 sender_agent_id: &peer.daemon_hex,
                 profile: ForeignWakeProfile::TextOnly,
                 tools_off_flags: &["--tools", "\"\""],
@@ -554,6 +559,11 @@ fn cross_owner_dm_wake_via_trusted_contact_sets_dm_reply_and_audits() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].get("channel").map(String::as_str), Some("dm"));
     assert_eq!(events[0].get("bin").map(String::as_str), Some("claude"));
+    assert_eq!(events[0].get("adapter").map(String::as_str), Some("claude"));
+    assert_eq!(
+        events[0].get("profile").map(String::as_str),
+        Some("text_only")
+    );
     assert_eq!(
         events[0].get("auth_source").map(String::as_str),
         Some("trusted")
@@ -687,6 +697,7 @@ fn cross_owner_dm_wake_via_share_grant_naming_harness_audits_grant_id() {
             ForeignWakeAuditMeta {
                 harness_label: "claude",
                 bin: "claude",
+                adapter: "claude",
                 sender_agent_id: "peer",
                 profile: ForeignWakeProfile::TextOnly,
                 tools_off_flags: &[],
@@ -966,6 +977,7 @@ fn revoke_during_child_execution_drops_foreign_reply_and_audits() {
                 &entry,
                 &foreign_sender,
                 &ForeignWakeAuthSource::Trusted,
+                Some(test_auth_witness()),
                 &ReplyChannel::Dm {
                     daemon: foreign_sender.daemon_agent_id.clone(),
                     sub_agent: foreign_sender.sub_agent_id.clone(),
@@ -1101,7 +1113,8 @@ async fn shared_budget_between_group_and_dm_wakes() {
         .unwrap()
         .unwrap();
 
-    let jobs = exec.jobs.lock().unwrap().clone();
+    let mut jobs = exec.jobs.lock().unwrap().clone();
+    jobs.sort_by_key(|j| j.row_id);
     assert_eq!(jobs.len(), 2);
     assert_eq!(jobs[0].body, "group wake 1");
     assert_eq!(jobs[0].reply_channel, ReplyChannel::Group);
@@ -1283,12 +1296,31 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
     use tracing_subscriber::prelude::*;
 
     for bin in ["grok", "agy", "gemini", "pi", "custom"] {
-        assert!(
-            harness_profile_foreign_spec(bin).is_none(),
-            "{bin} must have no foreign spec today"
+        let mut e = test_entry(bin, &"44".repeat(32), DM_TEST_GROUP, true);
+        e.bin = bin.to_string();
+        assert_eq!(
+            crate::harness_adapter::cross_owner_gate(
+                &crate::harness_adapter::AdapterEntry::from(&e),
+                &test_auth_witness(),
+            ),
+            Err(crate::harness_adapter::CrossOwnerRefusal::UnsupportedCli),
+            "{bin} must refuse via cross_owner_gate"
         );
     }
-    assert!(harness_profile_foreign_spec("claude").is_some());
+    let claude_ok = test_entry("claude", &"44".repeat(32), DM_TEST_GROUP, true);
+    assert!(crate::harness_adapter::cross_owner_gate(
+        &crate::harness_adapter::AdapterEntry::from(&claude_ok),
+        &test_auth_witness(),
+    )
+    .is_ok());
+    let claude_off = test_entry("claude", &"44".repeat(32), DM_TEST_GROUP, false);
+    assert_eq!(
+        crate::harness_adapter::cross_owner_gate(
+            &crate::harness_adapter::AdapterEntry::from(&claude_off),
+            &test_auth_witness(),
+        ),
+        Err(crate::harness_adapter::CrossOwnerRefusal::ProfileOff)
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let bin_dir = tempfile::tempdir().unwrap();
@@ -1334,6 +1366,7 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
                 &grok_entry,
                 &foreign_sender,
                 &ForeignWakeAuthSource::Trusted,
+                Some(test_auth_witness()),
                 &ReplyChannel::Dm {
                     daemon: foreign_sender.daemon_agent_id.clone(),
                     sub_agent: foreign_sender.sub_agent_id.clone(),
@@ -1352,6 +1385,7 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
                     ForeignWakeDecision::Allow {
                         sender_user_id: None,
                         auth_source: ForeignWakeAuthSource::Trusted,
+                        witness: test_auth_witness(),
                     }
                 },
                 |n| async move {
@@ -1364,6 +1398,42 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
     });
 
     assert!(!sent);
+    assert!(!sentinel.exists());
+
+    // Missing witness on a foreign wake also fails closed without spawning.
+    let no_witness_sent = rt.block_on(async {
+        let reg = Arc::new(Mutex::new(
+            HarnessRegistry::load(dir.path().join("no-witness.json")).await,
+        ));
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        execute_headless_wake_checked_for_channel(
+            &reg,
+            &claude_ok,
+            &foreign_sender,
+            &ForeignWakeAuthSource::Unknown,
+            None,
+            &ReplyChannel::Group,
+            89,
+            1,
+            "must fail closed",
+            Some(bin_dir.path().as_os_str()),
+            &[],
+            &[],
+            1_000,
+            &mut rx,
+            |_| async { None },
+            || async { false },
+            || async {
+                ForeignWakeDecision::Deny {
+                    reason: "refused_untrusted_sender",
+                }
+            },
+            |_| async {},
+            |_, _, _| async { panic!("missing witness must never send reply") },
+        )
+        .await
+    });
+    assert!(!no_witness_sent);
     assert!(!sentinel.exists());
 
     let argv_log = dir.path().join("x0x-argv.log");
@@ -1409,6 +1479,8 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
         e.get("outcome").map(String::as_str) == Some("refused_unsupported_cli")
             && e.get("channel").map(String::as_str) == Some("dm")
             && e.get("bin").map(String::as_str) == Some("grok")
+            && e.get("adapter").map(String::as_str) == Some("grok")
+            && e.get("profile").map(String::as_str) == Some("text_only")
     }));
 }
 
@@ -1494,7 +1566,8 @@ async fn same_owner_dm_wake_works_for_any_bin_and_both_envelope_types() {
         .unwrap()
         .unwrap();
 
-    let jobs = exec.jobs.lock().unwrap().clone();
+    let mut jobs = exec.jobs.lock().unwrap().clone();
+    jobs.sort_by_key(|j| j.row_id);
     assert_eq!(jobs.len(), 2);
     assert_eq!(jobs[0].entry.label, "grok");
     assert!(jobs[0].sender.same_owner);
@@ -1931,4 +2004,180 @@ fn dm_reply_cli_argv_propagates_instance_name_and_auto_flag() {
             "claude [auto]: direct reply",
         ]
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn foreign_group_reply_passes_same_redaction_as_dm() {
+    use std::os::unix::fs::PermissionsExt;
+    use tracing_subscriber::prelude::*;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    prime_audit_callsite();
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_claude = bin_dir.path().join("claude");
+    std::fs::write(
+        &fake_claude,
+        "#!/bin/sh\nprintf '%s\\n' \\\n\
+\"Normal foreign reply line.\" \\\n\
+\"API token: daemon-api-secret-token-12345\" \\\n\
+\"Rider: rider-secret-token-98765\" \\\n\
+\"Anthropic: sk-ant-api03-secret999 and OpenAI: sk-proj1234567890abcdef\" \\\n\
+\"Header: Bearer supersecretbearerval\" \\\n\
+\"-----BEGIN OPENSSH PRIVATE KEY-----\" \\\n\
+\"b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\" \\\n\
+\"-----END OPENSSH PRIVATE KEY-----\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let capture = AuditEventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+
+    let (group_reply, dm_reply) = tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let rig = DmWakeRig::new().await;
+            let peer = rig.foreign_peer();
+            rig.announce_and_bind(&peer).await;
+            rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+            let mut entry = rig.claude_entry();
+            entry.bin_path = Some(fake_claude.display().to_string());
+            let reg = Arc::new(Mutex::new(
+                HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await,
+            ));
+            reg.lock().await.upsert(entry.clone()).await.unwrap();
+
+            let sender_sub = AgentKeypair::generate().unwrap();
+            let sender_sub_hex = hex::encode(sender_sub.agent_id().as_bytes());
+            let foreign_sender = WakeSender {
+                label: peer.daemon_hex[..12].to_string(),
+                reply_target: sender_sub_hex.clone(),
+                same_owner: false,
+                daemon_agent_id: peer.daemon_hex.clone(),
+                sub_agent_id: Some(sender_sub_hex.clone()),
+            };
+
+            let known_secrets = vec![
+                "daemon-api-secret-token-12345".to_string(),
+                "rider-secret-token-98765".to_string(),
+            ];
+
+            let run_once = |channel: ReplyChannel, row_id: u64| {
+                let reg = Arc::clone(&reg);
+                let rig = &rig;
+                let entry = &entry;
+                let foreign_sender = &foreign_sender;
+                let known_secrets = &known_secrets;
+                let bin_dir = bin_dir.path();
+                async move {
+                    let initial_witness = match authorize_foreign_wake_in_state(
+                        &rig.state,
+                        entry,
+                        foreign_sender,
+                        Duration::from_millis(200),
+                    )
+                    .await
+                    {
+                        ForeignWakeDecision::Allow { witness, .. } => witness,
+                        other => panic!("expected trusted foreign peer Allow, got {other:?}"),
+                    };
+                    let captured = Arc::new(Mutex::new(Option::<String>::None));
+                    let captured_inner = Arc::clone(&captured);
+                    let (_tx, mut rx) = tokio::sync::watch::channel(false);
+                    tracing::callsite::rebuild_interest_cache();
+                    let sent = execute_headless_wake_checked_for_channel(
+                        &reg,
+                        entry,
+                        foreign_sender,
+                        &ForeignWakeAuthSource::Trusted,
+                        Some(initial_witness),
+                        &channel,
+                        row_id,
+                        1,
+                        "hello",
+                        Some(bin_dir.as_os_str()),
+                        &[],
+                        known_secrets,
+                        1_000,
+                        &mut rx,
+                        |_| async { None },
+                        || async { false },
+                        || async {
+                            authorize_foreign_wake_in_state(
+                                &rig.state,
+                                entry,
+                                foreign_sender,
+                                Duration::from_millis(200),
+                            )
+                            .await
+                        },
+                        |notice| async move {
+                            panic!("unexpected failure notice: {notice:?}");
+                        },
+                        |_, _, text| async move {
+                            *captured_inner.lock().await = Some(text);
+                            true
+                        },
+                    )
+                    .await;
+                    assert!(sent, "expected {channel:?} reply to send");
+                    let reply = captured.lock().await.clone().unwrap();
+                    reply
+                }
+            };
+
+            let group_out = run_once(ReplyChannel::Group, 201).await;
+            let dm_out = run_once(
+                ReplyChannel::Dm {
+                    daemon: peer.daemon_hex.clone(),
+                    sub_agent: Some(sender_sub_hex),
+                },
+                202,
+            )
+            .await;
+            (group_out, dm_out)
+        })
+    });
+
+    assert_eq!(group_reply, dm_reply);
+    assert!(group_reply.contains("Normal foreign reply line."));
+    assert!(group_reply.contains("[redacted]"));
+    for forbidden in [
+        "daemon-api-secret-token-12345",
+        "rider-secret-token-98765",
+        "sk-ant-api03-secret999",
+        "sk-proj1234567890abcdef",
+        "supersecretbearerval",
+        "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=",
+    ] {
+        assert!(
+            !group_reply.contains(forbidden),
+            "group reply leaked {forbidden:?}: {group_reply}"
+        );
+        assert!(
+            !dm_reply.contains(forbidden),
+            "dm reply leaked {forbidden:?}: {dm_reply}"
+        );
+    }
+
+    let events = capture.events.lock().unwrap();
+    for chan in ["group", "dm"] {
+        assert!(
+            events.iter().any(|e| {
+                e.get("channel").map(String::as_str) == Some(chan)
+                    && e.get("adapter").map(String::as_str) == Some("claude")
+                    && e.get("profile").map(String::as_str) == Some("text_only")
+                    && e.get("isolation").map(String::as_str) == Some("text_only")
+                    && e.get("auth_source").map(String::as_str) == Some("trusted")
+                    && e.get("outcome").map(String::as_str) == Some("ok")
+            }),
+            "missing ok audit event for channel={chan}; events={events:?}"
+        );
+    }
 }
