@@ -27,9 +27,10 @@ Example lines:
 
 Used only for testing. `X0X_INSTALL_TEST_BASE_URL` points the step 2 download at a server on this computer.
 
-- Step 2 checks the value before any download: a line break or `..` is refused; it must be an `http(s)` loopback URL (`127.0.0.1`, `localhost` or `[::1]`); trailing slashes are stripped. This is the same check as `install.sh` itself. If a check fails, the script exits and prints "refused". Stop and report it.
+- Step 2 checks the value before any download: a line break or `..` is refused; it must be an `http(s)` loopback URL (`127.0.0.1`, `localhost` or `[::1]`); trailing slashes are stripped. This uses the same loopback rule as `install.sh` (the prompt is a little stricter about `..`). If a check fails, the script exits and prints "refused". Stop and report it.
 - The override changes only the download URL. Everything else still applies: the step 1 yes, the step 4 dry run and the fresh yes before `--yes`.
 - `curl --max-redirs 0 --proto =http,https` stops a local server from sending the download elsewhere.
+- The copy must be a properly signed build: all signature checks stay on. On macOS it needs the Apple Developer ID signature. An unsigned or self-signed local build only gets through on a fresh Linux host with no `gpg` and no earlier `x0x`. See [docs/install-local-test.md](install-local-test.md) for how to make a test copy.
 - The installer prints a "TEST-ONLY OVERRIDE" warning. That is expected. It checks the checksums and the signed release manifest, and on macOS the Apple Developer ID signature. On Linux without `gpg` it skips the GPG check and prints a warning, so a test copy on Linux is then not independently verified. Say so in the report details.
 - The files come from the copy, whatever version it holds: the installed version may be older than `X0X_RELEASE`. That is not a failure.
 
@@ -37,7 +38,7 @@ Used only for testing. `X0X_INSTALL_TEST_BASE_URL` points the step 2 download at
 
 `install.sh` and `install.sh.sha256` are attached to releases from v0.65.0 on. v0.64.0 and older have none, so the download returns 404 (a stop, unless a test copy supplies them).
 
-`install.sh.sha256` holds one line, `<sha256>  install.sh`. The script stops unless `sha256sum -c` (or `shasum -a 256 -c`) prints exactly `install.sh: OK`. The checksum comes from the same release as the installer, so it shows the download arrived intact, not that it is genuine. The installer checks authenticity itself before it installs anything: the release's checksums, its signed release manifest, the Apple Developer ID signature on macOS, and the GPG signature when `gpg` is present. On Linux without `gpg` it prints a warning box and skips GPG. That warning is real: show it to the person in the report, in plain words.
+`install.sh.sha256` holds one line, `<sha256>  install.sh`. The script runs `LC_ALL=C sha256sum -c` (or `LC_ALL=C shasum -a 256 -c`) so `OK` is not translated by the locale, and stops unless it prints exactly `install.sh: OK`. The checksum comes from the same release as the installer, so it shows the download arrived intact, not that it is genuine. The installer checks authenticity itself before it installs anything: the release's checksums, its signed release manifest, the Apple Developer ID signature on macOS, and the GPG signature when `gpg` is present. On Linux without `gpg` it prints a warning box and skips GPG. That warning is real: show it to the person in the report, in plain words.
 
 The release-attached `install.sh` contains its own tag, so it installs `X0X_RELEASE` and no other version. `--autostart` makes it run `x0x autostart` after the daemon starts. On a box with **no systemd**, `--autostart` fails (exit 1), so the script leaves it out; the installer still installs both binaries and starts the daemon in the background.
 
@@ -55,7 +56,7 @@ The release-attached `install.sh` contains its own tag, so it installs `X0X_RELE
 | `Darwin`, `arm64` or `x86_64` | macOS | Main platform. Autostart uses launchd. |
 | `Linux`, `x86_64` or `aarch64` (glibc) | Linux | Less tested than macOS. Autostart uses a systemd user unit. |
 | `Linux` + `WSL` | Linux under WSL2 | Untested. Autostart needs systemd inside WSL. |
-| no `uname` (PowerShell) | Windows | Not supported. |
+| no `uname` (PowerShell) | Windows | Not covered by this guided install; the README has separate manual steps. |
 | musl/Alpine, 32-bit, other | Not supported | Stop and print the result. |
 
 ## Setup details
