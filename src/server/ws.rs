@@ -341,6 +341,12 @@ enum WsOutbound {
         /// address. Never gossiped, never announced, never on `/peers`.
         #[serde(skip_serializing_if = "Option::is_none")]
         observed_origin: Option<crate::connectivity::ObservedOrigin>,
+        /// 32-lowercase-hex sender request id when carried by the inbox/history row.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// 64-lowercase-hex durable history `msg_id` when known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        msg_id: Option<String>,
     },
     #[serde(rename = "subscribed")]
     Subscribed { topics: Vec<String> },
@@ -1210,6 +1216,8 @@ async fn feed_direct_backfill_rows(
             ),
             trust_decision: None,
             observed_origin: None,
+            request_id: record.logical_request_id.map(hex::encode),
+            msg_id: Some(hex::encode(record.msg_id)),
         };
         if !feed_droppable(outbound_tx, out, stats) {
             break;
@@ -1683,7 +1691,9 @@ async fn handle_ws_connection(
                     received_at: msg.received_at,
                     verified: msg.verified,
                     trust_decision: msg.trust_decision.map(|d| d.to_string()),
-                    observed_origin: msg.observed_origin,
+                    observed_origin: msg.observed_origin.clone(),
+                    request_id: msg.request_id().map(str::to_string),
+                    msg_id: msg.msg_id().map(str::to_string),
                 };
                 // DMs are fire-and-forget (DirectSubscriberQueue, drop-oldest,
                 // 8192 deep — no retaining inbox behind subscribe_direct), so a
@@ -4853,6 +4863,8 @@ mod tests {
             verified: true,
             trust_decision: None,
             observed_origin,
+            request_id: None,
+            msg_id: None,
         }
     }
 
@@ -4899,6 +4911,31 @@ mod tests {
         );
         assert_eq!(v["type"], "direct_message");
         assert_eq!(v["payload"], "aGVsbG8=");
+    }
+
+    #[test]
+    fn ws_direct_message_frame_serializes_ids_when_present_and_omits_when_absent() {
+        let bare = serde_json::to_value(ws_dm_frame(None)).expect("serialize bare frame");
+        assert!(bare.get("request_id").is_none());
+        assert!(bare.get("msg_id").is_none());
+
+        let req_id = "ab".repeat(16);
+        let msg_id = "cd".repeat(32);
+        let with_ids = serde_json::to_value(WsOutbound::DirectMessage {
+            sender: hex::encode([0x8a; 32]),
+            machine_id: hex::encode([0xb2; 32]),
+            payload: "aGVsbG8=".to_string(),
+            content_type: "chat".to_string(),
+            received_at: 1_774_860_000,
+            verified: true,
+            trust_decision: None,
+            observed_origin: None,
+            request_id: Some(req_id.clone()),
+            msg_id: Some(msg_id.clone()),
+        })
+        .expect("serialize frame with ids");
+        assert_eq!(with_ids["request_id"], req_id);
+        assert_eq!(with_ids["msg_id"], msg_id);
     }
 
     #[tokio::test]
@@ -6153,6 +6190,72 @@ mod tests {
             vec!["chat", "file_transfer", "binary", "protocol/control_blob"]
         );
         assert!(opt_in_hashes.contains(blake3::hash(&protocol_payload).as_bytes()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_ws_backfill_emits_msg_id_and_optional_request_id() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state().await?;
+        let sender = crate::identity::AgentKeypair::generate()?;
+        let machine = crate::identity::MachineKeypair::generate()?;
+        let sender_hex = hex::encode(sender.agent_id().as_bytes());
+        let machine_hex = hex::encode(machine.machine_id().as_bytes());
+        let store = state.agent.history().context("history")?.store();
+
+        let mut without_req = dm_history_row(
+            &sender_hex,
+            sender_hex.clone(),
+            machine_hex.clone(),
+            "one",
+            1_001,
+        );
+        without_req.msg_id =
+            crate::history::HistoryRecord::compute_msg_id(None, &without_req.payload);
+        store.insert(&without_req)?;
+
+        let mut with_req =
+            dm_history_row(&sender_hex, sender_hex.clone(), machine_hex, "two", 1_002);
+        let req_bytes = [0x33; 16];
+        with_req.ingress_sender_agent = Some(sender_hex);
+        with_req.logical_request_id = Some(req_bytes);
+        with_req.msg_id = crate::history::HistoryRecord::compute_msg_id(None, &with_req.payload);
+        store.insert(&with_req)?;
+
+        let query = crate::history::HistoryQuery {
+            scope_kind: Some(crate::history::Scope::Dm(String::new()).kind()),
+            limit: 20,
+            ..Default::default()
+        };
+        let mut rows = store.query(&query)?;
+        rows.reverse();
+
+        let (tx, mut rx) = mpsc::channel::<WsOutbound>(16);
+        let stats = WsOutboundStats::default();
+        let _ = feed_direct_backfill_rows(&state, &rows, false, &tx, &stats).await;
+        drop(tx);
+
+        let mut ids = Vec::new();
+        while let Some(frame) = rx.recv().await {
+            if let WsOutbound::DirectMessage {
+                request_id, msg_id, ..
+            } = frame
+            {
+                ids.push((request_id, msg_id));
+            }
+        }
+        assert_eq!(
+            ids,
+            vec![
+                (None, Some(hex::encode(without_req.msg_id))),
+                (
+                    Some(hex::encode(req_bytes)),
+                    Some(hex::encode(with_req.msg_id))
+                ),
+            ]
+        );
         Ok(())
     }
 }

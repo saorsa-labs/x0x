@@ -2177,10 +2177,13 @@ Two consequences worth planning for:
 - A durable send never uses the raw-QUIC fast path, because raw QUIC yields a
   transport receipt that cannot certify a durable commit. `prefer_raw_quic_if_connected`
   is therefore ignored unless you also pass `require_durable_app_ack: false`.
-- Durable delivery is **at-least-once across a recipient restart** (ADR 0030
-  §1). It never implies read, and never implies exactly-once application
-  delivery. Applications needing restart-spanning exactly-once dedupe on
-  `(sender, request_id)`.
+- A committed durable DM is never re-emitted live after a recipient restart
+  (owner decision 2026-12-17, #2733): a sender retry that matches an
+  already-committed row re-ACKs `Accepted` without pushing a second live frame.
+  Consumers recover missed deliveries via [`GET /history`](#durable-history-adr-0023),
+  `GET /direct/events?backfill=N`, `GET /ws/direct?backfill=N`, or the rider
+  inbox; DM frames carry optional `request_id` (32 hex) and `msg_id` (64 hex)
+  for deduplication.
 
 Optional field `logical_id` (string): a caller-supplied idempotency key for
 this logical send, **valid only on a durable send**. 1–128 characters of
@@ -2473,9 +2476,16 @@ Direct messages arrive flat — no `data` envelope:
   "content_type": "chat",
   "received_at": 1774860000,
   "verified": true,
-  "trust_decision": "Accept"
+  "trust_decision": "Accept",
+  "request_id": "0123...",
+  "msg_id": "4567..."
 }
 ```
+
+`request_id` (32-hex sender request id) and `msg_id` (64-hex durable history
+`msg_id`) are omitted when the delivery path has no id (for example, raw QUIC);
+`history_direct_message` backfill events always carry `msg_id` and carry
+`request_id` when the stored row recorded `logical_request_id`.
 
 `content_type` classifies each payload as `"chat"`, `"file_transfer"`,
 `"binary"`, or `"protocol/<kind>"` (`treekem_catchup`, `control_blob`,
@@ -4958,7 +4968,7 @@ Server → client (complete outbound frame set):
 |---|---|---|
 | `connected` | `session_id`, `agent_id` | Session registered (`/ws` and `/ws/direct`) |
 | `message` | `topic`, `payload` (base64), `origin?`, `transport_msg_id?` | Gossip arrives on a subscribed topic. Home/delegation group traffic arrives here as opaque base64 — decode `GroupPublicMessage` payloads yourself. `transport_msg_id` is the validated legacy v2 gossip `MessageHeader.msg_id` (64 lowercase hex) when x0x bound that id to this delivery. The key is absent when the metadata is absent. A key-cache v3 frame does not supply it: x0x cannot check that header, so a live frame between 0.47.x or 0.48.0 peers usually omits the key. It is not `HistoryRecord.msg_id` and not the ADR 0029 application `msg_id` |
-| `direct_message` | `sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?` | DM arrives (`/ws/direct` only; protocol frames omitted by default unless `?include_protocol=true`; `?backfill=N` requests best-effort history rows first) |
+| `direct_message` | `sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?`, `request_id?`, `msg_id?` | DM arrives (`/ws/direct` only; protocol frames omitted by default unless `?include_protocol=true`; `?backfill=N` requests best-effort history rows first; `request_id` is 32 hex and `msg_id` is 64 hex when available, omitted otherwise) |
 | `live` | `topic` (`"direct"` on `/ws/direct?backfill=N`) | A requested best-effort backfill attempt has transitioned to live frames (ADR-0023); this does not confirm that history existed, its query succeeded, or every replay row reached the client |
 | `subscribed` / `unsubscribed` | `topics[]` | After the corresponding client command |
 | `mention` | `topic`, `group_id`, `msg_id`, `author_agent_id`, `reason` (`"mention"` \| `"delegation"`), `mentions[]` (omitted when empty), `timestamp` | An ingested, validated group message names the local agent (ADR-0040). **Emitted only on the group's shared topic channel — the session must be subscribed to the group's topic; an unsubscribed `/ws` session gets nothing (routing still happens daemon-side).** A delegation carrier directed at the local agent produces the same frame with `reason: "delegation"` — there is no separate `delegation` event type |
@@ -5113,7 +5123,7 @@ structured push.
 | `GET /events` | `system.health_verdict` | (#1351) `{"type":"system.health_verdict","data":{"verdict":"ok"\|"degraded"\|"error","previous":"<verdict>","reasons":["..."],"at_unix":<secs>}}` — the M1 `/health` verdict changed. Checked every 5 s by the health refresher; the first check after start is the baseline and emits nothing, so read `GET /health` for the current value. `reasons` use the redacted wording (no measured values) |
 | `GET /events` | `system.upgrade_state` | (#1351) `{"type":"system.upgrade_state","data":{"state":"ok"\|"degraded"\|"error","previous_state":"<state>","update_available":<bool\|null>,"latest_version":"<v>"\|null,"handoff_pending":<bool>,"failed_artifact":<bool>,"at_unix":<secs>}}` — the M1 upgrade input of `/health` changed (its state, `update_available`, `latest_version`, `handoff_pending` or `failed_artifact`; the check age alone is not a change). Same cadence and baseline rule as `system.health_verdict` |
 | `GET /presence/events` | `presence` | `{"event":"online","agent_id","reachable"}` / `{"event":"offline","agent_id"}` |
-| `GET /direct/events` | `direct_message` | flat DM row (`sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?`); omits protocol frames by default (`?include_protocol=true` opts in); `?backfill=N` attempts to replay `history_direct_message` rows then emits `live` `{}` even when history is unavailable or its query fails; 15 s keepalive is a `ping` comment |
+| `GET /direct/events` | `direct_message` | flat DM row (`sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?`, `request_id?`, `msg_id?`); omits protocol frames by default (`?include_protocol=true` opts in); `?backfill=N` attempts to replay `history_direct_message` rows (`msg_id` plus `request_id?`) then emits `live` `{}` even when history is unavailable or its query fails; 15 s keepalive is a `ping` comment |
 | `GET /peers/events` | `peer-lifecycle` | `{"peer_id","event","at_ms"}` — `event` is the Debug text of the transition (`Established`, `Replaced`, `Closing`, `Closed`, `ReaderExited`); treat as open string |
 
 ## Voice and calls (ADR-0042, ADR-0073)
@@ -5389,7 +5399,7 @@ All diagnostics endpoints require the normal local daemon bearer token and retur
 | GET | `/diagnostics/relay` | `x0x diagnostics relay` | ADR-0035 relay-decentralization metering: advert census + inbound-dialer evidence |
 | GET | `/diagnostics/history` | `x0x diagnostics history` | Durable-history writer/reaper counters (ADR-0023), including the ADR-0068 D1 quarantine-pin pair |
 | GET | `/diagnostics/sidecar-quarantine` | `x0x diagnostics sidecar-quarantine` | Read-only list of the ADR 0108 §5a quarantined sidecar copies, with their sizes (D148); see [below](#get-diagnosticssidecar-quarantine) |
-| GET | `/diagnostics/webhooks` | `x0x diagnostics webhooks` | Opt-in outbound webhook push status (`[[notify.webhook]]`), secret SHA-256 prefixes (never secrets), queue depth, and delivery counters (durable owner token only; riders and session tokens `403`) |
+| GET | `/diagnostics/webhooks` | `x0x diagnostics webhooks` | Opt-in outbound webhook push status (`[[notify.webhook]]`), secret SHA-256 prefixes (never secrets), queue depth, and delivery counters (durable owner token only; riders and session tokens `403`). Outbound `kind: "dm"` items carry optional `request_id` (32 hex) and `msg_id` (64 hex) when available |
 
 The inner-envelope verification fields are independent lock-free samples.
 Derived failure ratios and mean durations are approximate, especially over

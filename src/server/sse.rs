@@ -175,10 +175,49 @@ fn direct_message_event_data_with_type(
         "verified": msg.verified,
         "trust_decision": msg.trust_decision.as_ref().map(|d| d.to_string())
     });
-    if let Some(origin) = &msg.observed_origin {
-        if let (Some(obj), Ok(value)) = (data.as_object_mut(), serde_json::to_value(origin)) {
-            obj.insert("observed_origin".to_string(), value);
+    if let Some(obj) = data.as_object_mut() {
+        if let Some(origin) = &msg.observed_origin {
+            if let Ok(value) = serde_json::to_value(origin) {
+                obj.insert("observed_origin".to_string(), value);
+            }
         }
+        if let Some(request_id) = msg.request_id() {
+            obj.insert(
+                "request_id".to_string(),
+                serde_json::Value::String(request_id.to_string()),
+            );
+        }
+        if let Some(msg_id) = msg.msg_id() {
+            obj.insert(
+                "msg_id".to_string(),
+                serde_json::Value::String(msg_id.to_string()),
+            );
+        }
+    }
+    data
+}
+
+fn history_direct_message_event_data(
+    record: &crate::history::HistoryRecord,
+    content_type: &'static str,
+) -> serde_json::Value {
+    let mut data = serde_json::json!({
+        "sender": record.author_agent,
+        "machine_id": record.author_machine,
+        "payload": BASE64.encode(&record.payload),
+        "content_type": content_type,
+        "received_at": record.seen_at_ms,
+        "verified": matches!(
+            record.provenance,
+            crate::history::Provenance::VerifiedEnvelope
+        ),
+        "msg_id": hex::encode(record.msg_id),
+    });
+    if let (Some(obj), Some(request_id)) = (data.as_object_mut(), record.logical_request_id) {
+        obj.insert(
+            "request_id".to_string(),
+            serde_json::Value::String(hex::encode(request_id)),
+        );
     }
     data
 }
@@ -276,17 +315,7 @@ pub(super) async fn direct_events_sse(
                 if let Some(hashes) = dedupe.as_mut() {
                     hashes.insert(*blake3::hash(&record.payload).as_bytes());
                 }
-                let data = serde_json::json!({
-                    "sender": record.author_agent,
-                    "machine_id": record.author_machine,
-                    "payload": BASE64.encode(&record.payload),
-                    "content_type": class.content_type,
-                    "received_at": record.seen_at_ms,
-                    "verified": matches!(
-                        record.provenance,
-                        crate::history::Provenance::VerifiedEnvelope
-                    ),
-                });
+                let data = history_direct_message_event_data(&record, class.content_type);
                 yield Ok(Event::default()
                     .event("history_direct_message")
                     .data(data.to_string()));
@@ -572,5 +601,56 @@ mod tests {
             accept_live_direct_message(&fresh_chat, true, &mut dedupe),
             Some("chat")
         );
+    }
+
+    #[test]
+    fn direct_message_event_data_includes_ids_when_present_and_omits_when_absent() {
+        let bare = dm_with_origin(None);
+        let bare_data = direct_message_event_data(&bare);
+        assert!(bare_data.get("request_id").is_none());
+        assert!(bare_data.get("msg_id").is_none());
+
+        let req_id = "ab".repeat(16);
+        let msg_id = "cd".repeat(32);
+        let with_ids = bare.with_ids(Some(req_id.clone()), Some(msg_id.clone()));
+        let with_ids_data = direct_message_event_data(&with_ids);
+        assert_eq!(with_ids_data["request_id"], req_id);
+        assert_eq!(with_ids_data["msg_id"], msg_id);
+    }
+
+    #[test]
+    fn history_direct_message_event_data_emits_msg_id_and_optional_request_id() {
+        let payload = b"backfill body".to_vec();
+        let msg_bytes = [0x42; 32];
+        let mut record = crate::history::HistoryRecord {
+            msg_id: msg_bytes,
+            scope: crate::history::Scope::Dm("aa".repeat(32)),
+            author_agent: Some("aa".repeat(32)),
+            author_machine: Some("bb".repeat(32)),
+            author_pubkey: None,
+            sent_at_ms: 1_774_860_000,
+            seen_at_ms: 1_774_860_001,
+            direction: crate::history::Direction::Inbound,
+            content_type: "text/plain".to_string(),
+            payload,
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: crate::history::Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+        let without_req = history_direct_message_event_data(&record, "chat");
+        assert_eq!(without_req["msg_id"], hex::encode(msg_bytes));
+        assert!(without_req.get("request_id").is_none());
+
+        record.ingress_sender_agent = Some("aa".repeat(32));
+        record.logical_request_id = Some([0x19; 16]);
+        let with_req = history_direct_message_event_data(&record, "chat");
+        assert_eq!(with_req["msg_id"], hex::encode(msg_bytes));
+        assert_eq!(with_req["request_id"], hex::encode([0x19; 16]));
     }
 }

@@ -194,7 +194,7 @@ Documented explicitly so we don't overclaim:
 |---|---|---|---|
 | 1 | Transport accepted | — | Gossip `publish()` returned Ok. We don't expose this as a receipt. |
 | 2 | **Recipient agent accepted** | **YES** | Recipient's process decrypted, verified, passed policy, enqueued to the DM handler. This is what `send_direct` returns on success. |
-| 3 | Durable locally stored | v2 | Recipient committed the DM to ADR-0023 history (SQLite transaction awaited) and completed dispatch, before ACKing. Reached only by a v2 send to a v2-advertising receiver; at-least-once across restart. |
+| 3 | Durable locally stored | v2 | Recipient committed the DM to ADR-0023 history (SQLite transaction awaited) and completed dispatch, before ACKing. Reached only by a v2 send to a v2-advertising receiver; no live re-emit after commit (consumers recover from history). |
 | 4 | User read | future/never | Human read the DM in a UI. Out of scope. |
 
 `DmReceipt::delivered_at` corresponds to **level 2**. Docs and API
@@ -421,31 +421,25 @@ inbox loop on an ACK nobody is still listening for. It is a receiver-side
 liveness bound, not a correctness one: a timeout withholds and the sender
 retries.
 
-#### At-least-once across restart
+#### No live re-emit after commit; recover from history
 
-The replay cache is memory-only, so a restart can re-dispatch an
-already-committed envelope. The step-3 lookup holds it to exactly one
-history row. Applications needing restart-spanning exactly-once must dedupe
-on `(sender, request_id)`.
+The replay cache (`RecentDeliveryCache`) is memory-only, so after a receiver
+restart a sender retry misses the cache and hits step 3's durable-history
+lookup (`DurableLogicalRequestLookup::Exact`). Under owner decision 2026-12-17
+(#2733), when `Exact` matches an already-committed row for any trust decision
+(including `TrustDecision::Accept`), the receiver populates
+`cache.complete_durable` and publishes the `Accepted` ACK **without** calling
+`handle_incoming` or `record_committed` again.
 
-Concretely, on a `DurableLogicalRequestLookup::Exact` after restart — the
-row is already committed and binds the same bytes — the receiver **still
-dispatches to the application again**, then re-commits (the store returns
-`Duplicate`, satisfying `exact_durable_history_outcome`) and re-ACKs v2.
-This is deliberate and ADR-0030-allowed, not an oversight:
+A restart therefore never re-pushes an already-committed DM as a fresh live
+event on `/direct/events`, `/ws/direct`, or webhooks. Instead:
 
-- The alternative, skipping dispatch on `Exact`, would silently drop the
-  message whenever the crash happened *between* the history commit and the
-  application actually finishing with it — the exact window this protocol
-  exists to close. A duplicate the application can dedupe is strictly safer
-  than a loss it cannot detect.
-- The receipt stays honest either way: the sender's `Accepted` means
-  committed **and** dispatched, and both are true on the replay.
-
-So the guarantee is precisely: **exactly one history row, at least one
-dispatch.** Anything an application does on receipt that is not idempotent
-must dedupe on `(sender, request_id)` — the same obligation §1 places on
-applications requiring restart-spanning exactly-once.
+- Consumers that disconnect or restart recover missed deliveries from durable
+  state via `/history`, `/direct/events?backfill=N`, `/ws/direct?backfill=N`,
+  or the rider inbox (`/rider/inbox`).
+- Live and backfill DM frames carry optional `request_id` (32 hex of the
+  16-byte sender request id) and `msg_id` (64 hex durable history key) when
+  available so consumers can deduplicate across live and backfill/history views.
 
 ## Capability negotiation
 

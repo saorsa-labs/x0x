@@ -5080,6 +5080,7 @@ impl InboxPipeline {
         }
 
         if !is_typed_payload {
+            let mut msg_id_hex = None;
             // Only `Accept` traffic enters DM history; exempt internal plumbing
             // from non-Trusted peers never lands in `history.db` (and SSE/WS/
             // webhooks filter non-`Accept` frames on the live bus).
@@ -5092,6 +5093,7 @@ impl InboxPipeline {
                     typed_route_outcome == TypedRouteOutcome::RejectedPrefix,
                 ) {
                     Ok(Some(record)) => {
+                        msg_id_hex = Some(hex::encode(record.msg_id));
                         if let Some(history) = self.history.as_ref() {
                             history.record(record);
                         }
@@ -5105,7 +5107,7 @@ impl InboxPipeline {
                 }
             }
             self.dm
-                .handle_incoming(
+                .handle_incoming_with_ids(
                     sender_machine_id,
                     sender_agent_id,
                     plaintext.payload,
@@ -5114,6 +5116,8 @@ impl InboxPipeline {
                     // Gossip-inbox deliveries carry no point-to-point
                     // transport observation (issue #120).
                     None,
+                    Some(hex::encode(envelope.request_id)),
+                    msg_id_hex,
                 )
                 .await;
 
@@ -5391,11 +5395,12 @@ impl InboxPipeline {
             };
         }
 
-        // 3. Durable-history lookup before the allowlist gate so a request
-        //    already accepted via `/direct/requests/:id/accept` with
-        //    `trust_sender = false` before a restart replays `Accepted` instead
-        //    of re-queuing and delivering a second time.
-        let lookup = match durable_history_logical_request(
+        // 3. Durable-history lookup before the allowlist gate: a logical
+        //    request that is already committed (`Exact`, for any trust
+        //    decision including `Accept` as well as prior `/direct/requests`
+        //    accepts) replays `Accepted` without re-committing or re-emitting
+        //    live (owner decision 2026-12-17, #2733).
+        match durable_history_logical_request(
             &history,
             sender_agent_id,
             request_id,
@@ -5403,9 +5408,39 @@ impl InboxPipeline {
         )
         .await
         {
-            Ok(
-                found @ (DurableLogicalRequestLookup::Missing | DurableLogicalRequestLookup::Exact),
-            ) => found,
+            Ok(DurableLogicalRequestLookup::Missing) => {}
+            Ok(DurableLogicalRequestLookup::Exact) => {
+                // Already committed; populate the replay cache and acknowledge
+                // without re-queuing, re-committing, or re-emitting live.
+                if let Err(error) = self.cache.complete_durable(
+                    dedupe,
+                    DmAckOutcome::Accepted,
+                    envelope.protocol_version,
+                    binding,
+                ) {
+                    tracing::warn!(
+                        target: "dm.trace",
+                        stage = "inbound_durable_replay_publish_failed",
+                        request_id = %hex::encode(request_id),
+                        ?error,
+                        "v2 ACK withheld: durable completion could not be made replay-safe"
+                    );
+                    return DurableAckDecision::Withheld("replay_publish_failed");
+                }
+                let _ = self
+                    .publish_ack_for_protocol(
+                        sender_agent_id,
+                        request_id,
+                        DmAckOutcome::Accepted,
+                        envelope.protocol_version,
+                        ack_legacy_bus,
+                    )
+                    .await;
+                return DurableAckDecision::Acked {
+                    protocol_version: envelope.protocol_version,
+                    accepted: true,
+                };
+            }
             Ok(DurableLogicalRequestLookup::Conflict) => {
                 tracing::warn!(
                     target: "dm.trace",
@@ -5441,42 +5476,9 @@ impl InboxPipeline {
                 );
                 return DurableAckDecision::Withheld("history_lookup_failed");
             }
-        };
+        }
 
         if evidence_busy || decision != TrustDecision::Accept {
-            if lookup == DurableLogicalRequestLookup::Exact {
-                // Already committed (e.g. accepted with `trust_sender = false`
-                // before restart); complete the replay cache and acknowledge
-                // without re-queuing or re-dispatching live.
-                if let Err(error) = self.cache.complete_durable(
-                    dedupe,
-                    DmAckOutcome::Accepted,
-                    envelope.protocol_version,
-                    binding,
-                ) {
-                    tracing::warn!(
-                        target: "dm.trace",
-                        stage = "inbound_durable_replay_publish_failed",
-                        request_id = %hex::encode(request_id),
-                        ?error,
-                        "v2 ACK withheld: durable completion could not be made replay-safe"
-                    );
-                    return DurableAckDecision::Withheld("replay_publish_failed");
-                }
-                let _ = self
-                    .publish_ack_for_protocol(
-                        sender_agent_id,
-                        request_id,
-                        DmAckOutcome::Accepted,
-                        envelope.protocol_version,
-                        ack_legacy_bus,
-                    )
-                    .await;
-                return DurableAckDecision::Acked {
-                    protocol_version: envelope.protocol_version,
-                    accepted: true,
-                };
-            }
             if self.is_internal_plumbing(&application_payload) {
                 tracing::warn!(
                     target: "dm.trace",
@@ -5551,19 +5553,11 @@ impl InboxPipeline {
 
         // ADR 0116 §3 / ADR 0030 §1: a generic durable DM is never
         // acknowledged without its commit. Under `dm_recording =
-        // "ephemeral"` the commit is suppressed, so a request with no
-        // committed row (`Missing`) is withheld here, BEFORE dispatch. The
-        // reason is counted locally only. No typed refusal is sent (no
-        // `AckSemanticsUnavailable`), no weaker ACK, and the v2 advert
-        // stays; the sender sees its ordinary bounded retry or timeout.
-        //
-        // Ruling Q4 (an interpretation of the Validation "pre-policy
-        // committed duplicate" cell): an `Exact` lookup means the commit
-        // was made before the policy, so the request is not suppressed. It
-        // takes main's path below: re-dispatch (at-least-once) and a v2
-        // ACK from the existing row, with no new commit attempted.
-        let policy_suppresses_commit = history.policy().suppresses_ordinary_dms();
-        if policy_suppresses_commit && lookup == DurableLogicalRequestLookup::Missing {
+        // "ephemeral"` the commit is suppressed, so a missing request is
+        // withheld here BEFORE dispatch (any pre-policy `Exact` request
+        // already short-circuited at step 3 above). No typed refusal is sent,
+        // no weaker ACK, and the v2 advert stays.
+        if history.policy().suppresses_ordinary_dms() {
             history
                 .counters()
                 .policy_durable_receipt_withheld_total
@@ -5577,9 +5571,12 @@ impl InboxPipeline {
             return DurableAckDecision::Withheld("history_policy_ephemeral");
         }
 
+        let request_id_hex = hex::encode(request_id);
+        let msg_id_hex = hex::encode(record.msg_id);
+
         // 4. Dispatch.
         self.dm
-            .handle_incoming(
+            .handle_incoming_with_ids(
                 sender_machine_id,
                 sender_agent_id,
                 application_payload.clone(),
@@ -5588,38 +5585,34 @@ impl InboxPipeline {
                 // Gossip-inbox deliveries carry no point-to-point transport
                 // observation (issue #120).
                 None,
+                Some(request_id_hex),
+                Some(msg_id_hex),
             )
             .await;
 
         // 5. Commit awaited. This is the step the v2 receipt is actually
         //    about: the ACK below may not exist unless this returned.
-        //    ADR 0116 §3 (ruling Q4): under an ephemeral DM policy only an
-        //    `Exact` lookup reaches this point. Its pre-policy row is the
-        //    commit the receipt needs, so no new commit is attempted; the
-        //    handle would refuse one, and none is fabricated.
-        if !policy_suppresses_commit {
-            match history.record_committed(record).await {
-                Ok(outcome) if exact_durable_history_outcome(outcome) => {}
-                Ok(outcome) => {
-                    tracing::warn!(
-                        target: "dm.trace",
-                        stage = "inbound_durable_commit_inexact",
-                        request_id = %hex::encode(request_id),
-                        ?outcome,
-                        "v2 ACK withheld: history commit did not yield exactly one durable row"
-                    );
-                    return DurableAckDecision::Withheld("commit_inexact");
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        target: "dm.trace",
-                        stage = "inbound_durable_commit_failed",
-                        request_id = %hex::encode(request_id),
-                        %error,
-                        "v2 ACK withheld: durable history commit failed"
-                    );
-                    return DurableAckDecision::Withheld("commit_failed");
-                }
+        match history.record_committed(record).await {
+            Ok(outcome) if exact_durable_history_outcome(outcome) => {}
+            Ok(outcome) => {
+                tracing::warn!(
+                    target: "dm.trace",
+                    stage = "inbound_durable_commit_inexact",
+                    request_id = %hex::encode(request_id),
+                    ?outcome,
+                    "v2 ACK withheld: history commit did not yield exactly one durable row"
+                );
+                return DurableAckDecision::Withheld("commit_inexact");
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "dm.trace",
+                    stage = "inbound_durable_commit_failed",
+                    request_id = %hex::encode(request_id),
+                    %error,
+                    "v2 ACK withheld: durable history commit failed"
+                );
+                return DurableAckDecision::Withheld("commit_failed");
             }
         }
 
@@ -13608,13 +13601,12 @@ pub(crate) mod tests {
         assert!(committed_rows(&history, &sender, 0xE3).is_empty());
     }
 
-    /// Ruling Q4, an interpretation of the Validation cell "a pre-policy
-    /// committed duplicate without fabricating a new commit". A DM
+    /// Ruling Q4, amended by owner decision 2026-12-17 (#2733): a DM
     /// committed before the policy was set already has its required commit,
     /// so it is not "suppressed". After a restart under `ephemeral`, its
-    /// retry takes main's Exact path: re-dispatched (at-least-once, ADR 0030
-    /// §1) and re-ACKed v2 from the existing row. No new row is written and
-    /// no commit is attempted.
+    /// retry takes the `Exact` short-circuit: re-ACKed `Accepted` v2 from
+    /// the existing row without re-emitting live, writing a new row, or
+    /// attempting a new commit.
     #[tokio::test]
     async fn adr0116_c_pre_policy_committed_duplicate_keeps_mains_exact_path() {
         let sender = test_keypair();
@@ -13650,10 +13642,7 @@ pub(crate) mod tests {
             acked,
             "the pre-policy commit still backs a v2 receipt"
         );
-        tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
-            .await
-            .expect("Exact re-dispatch")
-            .expect("delivery stream");
+        assert_no_delivery(&mut harness.receiver).await;
         assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
         let history = harness.pipeline.history.clone().expect("history handle");
         assert_eq!(
@@ -13667,6 +13656,113 @@ pub(crate) mod tests {
             0,
             "no commit was attempted"
         );
+    }
+
+    /// Issue #2733 (owner decision 2026-12-17): after committing a durable DM
+    /// and replacing the in-memory `RecentDeliveryCache` with a cold one,
+    /// redelivering the identical envelope must ACK `Accepted`, emit no live
+    /// delivery, keep exactly one history row, and repopulate the cache.
+    #[tokio::test]
+    async fn durable_exact_replay_after_cold_cache_acks_without_live_reemit() {
+        let sender = test_keypair();
+        let machine = MachineId([0xE7; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let envelope = signed_durable_envelope(&harness, &sender, machine, 0xE7, b"durable hello");
+        let acked = DurableAckDecision::Acked {
+            protocol_version: DM_PROTOCOL_DURABLE_ACK,
+            accepted: true,
+        };
+        assert_eq!(
+            deliver_durable(
+                &harness,
+                envelope.clone(),
+                b"durable hello",
+                machine,
+                &sender
+            )
+            .await,
+            acked
+        );
+        let delivered = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("initial dispatch")
+            .expect("delivery stream");
+        let history = harness.pipeline.history.clone().expect("history handle");
+        let rows = committed_rows(&history, &sender, 0xE7);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            delivered.request_id(),
+            Some(hex::encode([0xE7; 16]).as_str())
+        );
+        assert_eq!(
+            delivered.msg_id(),
+            Some(hex::encode(rows[0].record.msg_id).as_str())
+        );
+
+        harness.pipeline.cache = Arc::new(crate::dm::RecentDeliveryCache::with_defaults());
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        assert_eq!(
+            deliver_durable(&harness, envelope, b"durable hello", machine, &sender).await,
+            acked
+        );
+        assert_no_delivery(&mut harness.receiver).await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        assert_eq!(committed_rows(&history, &sender, 0xE7).len(), 1);
+        assert!(harness
+            .pipeline
+            .cache
+            .lookup(&crate::dm::DedupeKey::new(
+                *sender.agent_id().as_bytes(),
+                [0xE7; 16]
+            ))
+            .is_some());
+    }
+
+    /// Issue #2733 side-bug check: a sender retry using a fresh signed
+    /// envelope (distinct wire bytes / `msg_id`, same `request_id` and
+    /// payload) against a cold cache hits `DurableLogicalRequestLookup::Exact`
+    /// and short-circuits before `history.record_committed`, so no second
+    /// history row is inserted.
+    #[tokio::test]
+    async fn durable_fresh_envelope_retry_after_cold_cache_keeps_single_history_row() {
+        let sender = test_keypair();
+        let machine = MachineId([0xE8; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let envelope1 = signed_durable_envelope(&harness, &sender, machine, 0xE8, b"durable retry");
+        let wire1 = envelope1.to_wire_bytes().expect("wire1");
+        let acked = DurableAckDecision::Acked {
+            protocol_version: DM_PROTOCOL_DURABLE_ACK,
+            accepted: true,
+        };
+        assert_eq!(
+            deliver_durable(&harness, envelope1, b"durable retry", machine, &sender).await,
+            acked
+        );
+        tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("initial dispatch")
+            .expect("delivery stream");
+
+        harness.pipeline.cache = Arc::new(crate::dm::RecentDeliveryCache::with_defaults());
+        let envelope2 = signed_durable_envelope(&harness, &sender, machine, 0xE8, b"durable retry");
+        let wire2 = envelope2.to_wire_bytes().expect("wire2");
+        assert_ne!(
+            blake3::hash(&wire1),
+            blake3::hash(&wire2),
+            "fresh envelope must produce distinct signed-artifact msg_id"
+        );
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        assert_eq!(
+            deliver_durable(&harness, envelope2, b"durable retry", machine, &sender).await,
+            acked
+        );
+        assert_no_delivery(&mut harness.receiver).await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        let history = harness.pipeline.history.clone().expect("history handle");
+        assert_eq!(committed_rows(&history, &sender, 0xE8).len(), 1);
     }
 
     /// Validation "Receipts": a typed durable route keeps its own receipt
