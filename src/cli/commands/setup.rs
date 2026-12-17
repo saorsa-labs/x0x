@@ -1367,7 +1367,7 @@ async fn connect_agent(
                 .and_then(|cli| wake_path(cli, &agent.bin));
             let mut notes = Vec::new();
             let (allow_foreign_wake, foreign_wake_profile) =
-                x0x_api::harness::default_foreign_wake_for_bin(&agent.bin);
+                crate::harness_adapter::default_cross_owner(&agent.bin);
             let state = harness::enrol_rider(
                 client,
                 &host.data_dir,
@@ -1382,6 +1382,7 @@ async fn connect_agent(
                 foreign_wake_profile,
                 &[],
                 &harness::EnrolWakeBudgets::default(),
+                &harness::EnrolAdapterOptions::default(),
                 true,
                 &mut |note| notes.push(note),
             )

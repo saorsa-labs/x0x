@@ -18,8 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{DaemonClient, OutputFormat};
 use x0x_api::harness::{
-    harness_bin_name_matches, is_executable_file, ForeignSenderWakeOverride, ForeignWakeProfile,
-    RIDER_INBOX_MAX_LIMIT,
+    is_executable_file, ForeignSenderWakeOverride, ForeignWakeProfile, RIDER_INBOX_MAX_LIMIT,
 };
 pub use x0x_client::rider::{
     harness_dir, load_local_state, load_rider_token, resolve_daemon_base_url, resolve_data_dir,
@@ -84,6 +83,264 @@ pub fn default_bin_for_label(label: &str) -> String {
     }
 }
 
+fn profile_bin_name_matches_for_platform(
+    file_name: &str,
+    expected_bin: &str,
+    windows: bool,
+) -> bool {
+    if expected_bin.is_empty() {
+        return false;
+    }
+    if file_name == expected_bin {
+        return true;
+    }
+    if !windows {
+        return false;
+    }
+    if file_name.eq_ignore_ascii_case(expected_bin) {
+        return true;
+    }
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("exe") && stem.eq_ignore_ascii_case(expected_bin)
+}
+
+fn profile_bin_name_matches(path: &Path, expected_bin: &str) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    profile_bin_name_matches_for_platform(file_name, expected_bin, cfg!(windows))
+}
+
+fn builtin_adapters_display() -> String {
+    crate::harness_adapter::BUILTIN_PROFILES
+        .iter()
+        .map(|p| match p.verification {
+            crate::harness_adapter::Verification::Unverified { .. } => {
+                format!("{} (requires --accept-unverified)", p.name)
+            }
+            crate::harness_adapter::Verification::Legacy => {
+                format!("{} (bin: {})", p.name, p.bin)
+            }
+            _ => p.name.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn custom_profiles_hint(data_dir: &Path) -> String {
+    format!(
+        "{}/<name>.toml",
+        data_dir
+            .join(crate::harness_adapter::custom::CUSTOM_PROFILES_DIR)
+            .display()
+    )
+}
+
+fn is_safe_workdir_leaf(label: &str) -> bool {
+    !label.is_empty()
+        && label != "default"
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+/// Optional adapter selection flags for `x0x harness enrol`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnrolAdapterOptions<'a> {
+    /// Explicit `--adapter <name>` (built-in or custom `<data_dir>/harness-profiles/<name>.toml`).
+    pub adapter: Option<&'a str>,
+    /// Explicit `--accept-unverified` opt-in (required for unverified built-ins like `amp`).
+    pub accept_unverified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedEnrolAdapter {
+    profile: crate::harness_adapter::ResolvedProfile,
+    /// Value to send as `"adapter"` on `POST /owner/harnesses`; `None` when inferred from `bin`.
+    explicit_adapter: Option<String>,
+    warnings: Vec<String>,
+}
+
+fn resolve_enrol_adapter(
+    data_dir: &Path,
+    label: &str,
+    explicit_adapter: Option<&str>,
+    explicit_bin: Option<&str>,
+    explicit_bin_path: Option<&str>,
+    accept_unverified: bool,
+) -> Result<ResolvedEnrolAdapter> {
+    use crate::harness_adapter::{
+        builtin, custom, find_builtin, infer_builtin_for_bin, load_custom_profile,
+        CustomProfileError, ResolvedProfile, Verification,
+    };
+
+    if let Some(raw_adapter) = explicit_adapter {
+        if raw_adapter.is_empty() {
+            bail!(
+                "--adapter cannot be empty; built-in adapters: {}; custom profiles live at {}",
+                builtin_adapters_display(),
+                custom_profiles_hint(data_dir)
+            );
+        }
+        if let Some(builtin_profile) = find_builtin(raw_adapter) {
+            if let Some(bin_override) = explicit_bin {
+                if bin_override != builtin_profile.bin {
+                    bail!(
+                        "adapter {:?} expects bin {:?}, got {:?}",
+                        builtin_profile.name,
+                        builtin_profile.bin,
+                        bin_override
+                    );
+                }
+            }
+            let mut warnings = Vec::new();
+            if let Verification::Unverified { docs_url } = builtin_profile.verification {
+                if !accept_unverified {
+                    bail!(
+                        "adapter {:?} is unverified (docs: {docs_url}) and runs tools without asking for approval in execute mode; re-run with --adapter {} --accept-unverified to proceed",
+                        builtin_profile.name,
+                        builtin_profile.name
+                    );
+                }
+                warnings.push(format!(
+                    "warning: adapter {:?} is unverified (docs: {docs_url}); in execute mode it runs tools without asking for approval",
+                    builtin_profile.name
+                ));
+            }
+            let inferred_same = infer_builtin_for_bin(builtin_profile.bin)
+                .is_some_and(|p| p.name == builtin_profile.name);
+            let explicit_adapter = (!inferred_same).then(|| builtin_profile.name.to_string());
+            return Ok(ResolvedEnrolAdapter {
+                profile: ResolvedProfile::from_builtin(builtin_profile),
+                explicit_adapter,
+                warnings,
+            });
+        }
+
+        match load_custom_profile(data_dir, raw_adapter) {
+            Ok(custom) => {
+                if !is_safe_workdir_leaf(label) {
+                    bail!(
+                        "custom adapter {:?} requires a safe harness label for its workdir (1..=32 lowercase ASCII alphanumeric, '-', or '_', and not \"default\"); got {:?}",
+                        custom.name,
+                        label
+                    );
+                }
+                if let Some(bin_override) = explicit_bin {
+                    if bin_override != custom.bin {
+                        bail!(
+                            "adapter {:?} expects bin {:?}, got {:?}",
+                            custom.name,
+                            custom.bin,
+                            bin_override
+                        );
+                    }
+                }
+                let mut warnings = Vec::new();
+                if explicit_bin_path.is_some() {
+                    warnings.push(format!(
+                        "warning: custom adapter {:?} ignores --bin-path and uses bin_path {:?} from its profile",
+                        custom.name,
+                        custom.bin_path.display()
+                    ));
+                }
+                let explicit_name = custom.name.clone();
+                return Ok(ResolvedEnrolAdapter {
+                    profile: ResolvedProfile::from_custom(custom),
+                    explicit_adapter: Some(explicit_name),
+                    warnings,
+                });
+            }
+            Err(CustomProfileError::NotFound(path)) => {
+                bail!(
+                    "unknown harness adapter {raw_adapter:?} (no custom profile at {}); built-in adapters: {}; custom profiles live at {}",
+                    path.display(),
+                    builtin_adapters_display(),
+                    custom_profiles_hint(data_dir)
+                );
+            }
+            Err(CustomProfileError::Validation {
+                field: "name",
+                detail,
+            }) => {
+                bail!(
+                    "unknown harness adapter {raw_adapter:?} ({detail}); built-in adapters: {}; custom profiles live at {}",
+                    builtin_adapters_display(),
+                    custom_profiles_hint(data_dir)
+                );
+            }
+            Err(other) => return Err(other.into()),
+        }
+    }
+
+    let bin = explicit_bin
+        .map(str::to_string)
+        .unwrap_or_else(|| default_bin_for_label(label));
+    if let Some(builtin_profile) = infer_builtin_for_bin(&bin) {
+        return Ok(ResolvedEnrolAdapter {
+            profile: ResolvedProfile::from_builtin(builtin_profile),
+            explicit_adapter: None,
+            warnings: Vec::new(),
+        });
+    }
+    if builtin::is_builtin_bin(&bin) {
+        bail!(
+            "harness bin {bin:?} is unverified and is never inferred automatically; re-run with --adapter {bin} --accept-unverified (warning: {bin} runs tools without asking for approval in execute mode)"
+        );
+    }
+    let _ = custom::CUSTOM_PROFILES_DIR;
+    bail!(
+        "unsupported harness bin {bin:?}; built-in adapters: {}; or add a custom profile at {} and pass --adapter <name>",
+        builtin_adapters_display(),
+        custom_profiles_hint(data_dir)
+    );
+}
+
+/// Resolve `(allow_foreign_wake, foreign_wake_profile)` for `x0x harness enrol`.
+///
+/// Uses `harness_adapter::default_cross_owner`: defaults ON (`TextOnly`) only when the
+/// adapter has a verified cross-owner text-only spec (`claude` in 0.65), else OFF.
+/// Rejects invalid profile names (there is no `full` / full-tools mode) and rejects
+/// `--foreign-wake-profile text-only` for adapters without a verified text-only spec.
+pub fn resolve_enrol_foreign_wake(
+    adapter_or_bin: &str,
+    allow_foreign_wake: bool,
+    no_foreign_wake: bool,
+    foreign_wake_profile: Option<&str>,
+) -> Result<(bool, ForeignWakeProfile)> {
+    let canonical = crate::harness_adapter::find_builtin(adapter_or_bin)
+        .or_else(|| crate::harness_adapter::infer_builtin_for_bin(adapter_or_bin))
+        .map_or(adapter_or_bin, |p| p.name);
+    let (default_allow, default_profile) = crate::harness_adapter::default_cross_owner(canonical);
+    let effective_allow = if allow_foreign_wake {
+        true
+    } else if no_foreign_wake {
+        false
+    } else {
+        default_allow
+    };
+    let effective_profile = match foreign_wake_profile {
+        Some(raw) => ForeignWakeProfile::parse_cli(raw).ok_or_else(|| {
+            anyhow::anyhow!("invalid --foreign-wake-profile {raw:?}: expected 'off' or 'text-only'")
+        })?,
+        None if no_foreign_wake => ForeignWakeProfile::Off,
+        None => default_profile,
+    };
+    if effective_profile == ForeignWakeProfile::TextOnly {
+        let has_spec = crate::harness_adapter::find_builtin(canonical)
+            .and_then(|p| p.foreign_text_only)
+            .is_some();
+        if !has_spec {
+            bail!(
+                "adapter {canonical:?} has no verified text-only spec for cross-owner wake; only adapters with a verified text-only spec (claude) support --foreign-wake-profile text-only"
+            );
+        }
+    }
+    Ok((effective_allow, effective_profile))
+}
+
 fn resolve_enrol_bin_path(
     bin: &str,
     explicit: Option<&str>,
@@ -99,7 +356,7 @@ fn resolve_enrol_bin_path(
         {
             bail!("--bin-path must not contain parent-directory traversal: {raw:?}");
         }
-        if !harness_bin_name_matches(path, bin) {
+        if !profile_bin_name_matches(path, bin) {
             bail!("--bin-path file name must match harness bin {bin:?}: {raw:?}");
         }
         if !is_executable_file(path) {
@@ -110,7 +367,7 @@ fn resolve_enrol_bin_path(
     match which::which(bin) {
         Ok(found)
             if found.is_absolute()
-                && harness_bin_name_matches(&found, bin)
+                && profile_bin_name_matches(&found, bin)
                 && is_executable_file(&found) =>
         {
             Ok((Some(found.to_string_lossy().into_owned()), None))
@@ -414,6 +671,7 @@ pub async fn enrol(
     foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
     wake_budgets: &EnrolWakeBudgets,
+    adapter_opts: &EnrolAdapterOptions<'_>,
 ) -> Result<()> {
     let data_dir = resolve_data_dir(instance)?;
     enrol_in_dir(
@@ -430,6 +688,7 @@ pub async fn enrol(
         foreign_wake_profile,
         extra_scopes,
         wake_budgets,
+        adapter_opts,
         bin_path.is_none(),
     )
     .await
@@ -450,6 +709,7 @@ async fn enrol_in_dir(
     foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
     wake_budgets: &EnrolWakeBudgets,
+    adapter_opts: &EnrolAdapterOptions<'_>,
     allow_drop_bin_path: bool,
 ) -> Result<()> {
     let state = enrol_rider(
@@ -466,6 +726,7 @@ async fn enrol_in_dir(
         foreign_wake_profile,
         extra_scopes,
         wake_budgets,
+        adapter_opts,
         allow_drop_bin_path,
         &mut |warning| eprintln!("{warning}"),
     )
@@ -559,6 +820,7 @@ pub(crate) async fn enrol_rider(
     foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
     wake_budgets: &EnrolWakeBudgets,
+    adapter_opts: &EnrolAdapterOptions<'_>,
     allow_drop_bin_path: bool,
     warn: &mut (dyn FnMut(String) + Send),
 ) -> Result<HarnessLocalState> {
@@ -567,14 +829,35 @@ pub(crate) async fn enrol_rider(
         .ok()
         .map(|s| s.group_id)
         .filter(|g| !g.is_empty());
-    let resolved_bin = bin
-        .map(str::to_string)
-        .unwrap_or_else(|| default_bin_for_label(label));
-    let (resolved_bin_path, bin_warning) = resolve_enrol_bin_path(&resolved_bin, bin_path)?;
+    let resolved_adapter = resolve_enrol_adapter(
+        data_dir,
+        label,
+        adapter_opts.adapter,
+        bin,
+        bin_path,
+        adapter_opts.accept_unverified,
+    )?;
+    if foreign_wake_profile == ForeignWakeProfile::TextOnly
+        && resolved_adapter.profile.foreign_text_only.is_none()
+    {
+        bail!(
+            "adapter {:?} has no verified text-only spec for cross-owner wake",
+            resolved_adapter.profile.name
+        );
+    }
+    let resolved_bin = resolved_adapter.profile.bin.clone();
+    let (resolved_bin_path, bin_warning) = if resolved_adapter.profile.custom_bin_path.is_some() {
+        (None, None)
+    } else {
+        resolve_enrol_bin_path(&resolved_bin, bin_path)?
+    };
     client
         .get("/owner/riders")
         .await
         .map_err(|e| enrol_step_error(e, "GET /owner/riders", label))?;
+    for warning in resolved_adapter.warnings {
+        warn(warning);
+    }
     if let Some(warning) = bin_warning {
         warn(warning);
     }
@@ -738,6 +1021,9 @@ pub(crate) async fn enrol_rider(
         "allow_foreign_wake": allow_foreign_wake,
         "foreign_wake_profile": foreign_wake_profile,
     });
+    if let Some(ref explicit_adapter) = resolved_adapter.explicit_adapter {
+        reg_body["adapter"] = serde_json::Value::String(explicit_adapter.clone());
+    }
     if let Some(ref bp) = resolved_bin_path {
         reg_body["bin_path"] = serde_json::Value::String(bp.clone());
     }
@@ -945,6 +1231,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::Off,
             &[],
             &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
         )
         .await
@@ -1099,6 +1386,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::TextOnly,
             &[],
             &noop_budgets,
+            &EnrolAdapterOptions::default(),
             true,
             &mut |w| noop_warnings.push(w),
         )
@@ -1131,6 +1419,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::TextOnly,
             &[],
             &raised_budgets,
+            &EnrolAdapterOptions::default(),
             true,
             &mut |w| raised_warnings.push(w),
         )
@@ -1669,6 +1958,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::Off,
             &[],
             &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
             &mut |w| warnings.push(w),
         )
@@ -1747,6 +2037,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::Off,
             &[],
             &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
             &mut |w| warnings.push(w),
         )
@@ -1811,6 +2102,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::Off,
             &[],
             &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
             &mut |w| warnings.push(w),
         )
@@ -1931,6 +2223,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::Off,
             &[],
             &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
             &mut |w| warnings.push(w),
         )
@@ -2008,6 +2301,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::Off,
             &[],
             &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
             &mut |w| warnings.push(w),
         )
@@ -2063,6 +2357,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::Off,
             &[],
             &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
             &mut |w| warnings_fail.push(w),
         )
@@ -2165,6 +2460,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::Off,
             &[],
             &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
             &mut |w| warnings.push(w),
         )
@@ -2202,6 +2498,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::Off,
             &[],
             &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
             &mut |_| {},
         )
@@ -2304,6 +2601,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::TextOnly,
             &[],
             &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
         )
         .await
@@ -2334,6 +2632,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::TextOnly,
             &[],
             &budgets,
+            &EnrolAdapterOptions::default(),
             true,
         )
         .await
@@ -2366,6 +2665,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::TextOnly,
             &[],
             &preserved,
+            &EnrolAdapterOptions::default(),
             true,
         )
         .await
@@ -2461,6 +2761,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::Off,
             &[],
             &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
             &mut |_| {},
         )
@@ -2498,6 +2799,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::Off,
             &[],
             &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
             &mut |_| {},
         )
@@ -2526,6 +2828,7 @@ mod enrol_owner_tests {
             ForeignWakeProfile::Off,
             &[],
             &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
             &mut |_| {},
         )
@@ -2543,6 +2846,514 @@ mod enrol_owner_tests {
         assert_eq!(posted[2]["cwd"].as_str(), Some(explicit_str.as_str()));
         drop(tx);
     }
+
+    async fn spawn_capturing_harness_server() -> (
+        String,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_post = Arc::clone(&captured);
+        let routes: HashMap<&'static str, (u16, String)> = healthy_routes()
+            .into_iter()
+            .map(|(k, s, b)| (k, (s, b)))
+            .collect();
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap_post = Arc::clone(&cap_post);
+            let routes = routes.clone();
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                let body_bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                if key == "POST /owner/harnesses" {
+                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                        cap_post.lock().unwrap().push(json);
+                    }
+                }
+                let (status, body) = routes
+                    .get(key.as_str())
+                    .cloned()
+                    .unwrap_or((500, r#"{"ok":false}"#.to_string()));
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+        (format!("http://{addr}"), captured, tx)
+    }
+
+    fn make_dummy_exec(dir: &Path, name: &str) -> PathBuf {
+        let bin = dir.join(name);
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        bin
+    }
+
+    fn write_custom_profile_toml(data_dir: &Path, name: &str, bin: &str, bin_path: &Path) {
+        let profiles_dir = data_dir.join(crate::harness_adapter::custom::CUSTOM_PROFILES_DIR);
+        std::fs::create_dir_all(&profiles_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&profiles_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let toml_path = profiles_dir.join(format!("{name}.toml"));
+        let content = format!(
+            "schema_version = 1\n\
+             name = {name:?}\n\
+             bin = {bin:?}\n\
+             bin_path = {:?}\n\
+             pre_args = []\n\
+             same_owner_args = [\"--read-only\"]\n\
+             \n\
+             [prompt]\n\
+             kind = \"argv\"\n\
+             flag = \"--prompt\"\n\
+             \n\
+             [reply]\n\
+             kind = \"stdout\"\n",
+            bin_path.to_string_lossy()
+        );
+        std::fs::write(&toml_path, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&toml_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_enrol_infers_from_bin_and_omits_field_when_inferred() {
+        let (base_url, captured, tx) = spawn_capturing_harness_server().await;
+        let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+
+        for (label, bin, expected_adapter) in [
+            ("claude", "claude", "claude"),
+            ("gemini", "gemini", "gemini"),
+            ("grok", "grok", "grok"),
+            ("antigravity", "agy", "agy"),
+            ("pi", "pi", "pi"),
+            ("omp", "omp", "omp"),
+            ("codex", "codex", "codex"),
+            ("droid", "droid", "droid"),
+            ("cursor", "cursor", "legacy"),
+        ] {
+            let data_dir = tempfile::tempdir().unwrap();
+            let resolved =
+                resolve_enrol_adapter(data_dir.path(), label, None, None, None, false).unwrap();
+            assert_eq!(resolved.profile.name, expected_adapter);
+            assert_eq!(resolved.profile.bin, bin);
+            assert_eq!(resolved.explicit_adapter, None);
+
+            // Also verify explicit --adapter for an inferred profile omits "adapter".
+            let resolved_explicit = resolve_enrol_adapter(
+                data_dir.path(),
+                label,
+                Some(expected_adapter),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(resolved_explicit.explicit_adapter, None);
+
+            // Also verify resolve_enrol_bin_path accepts explicit paths for pi/omp/droid/codex/amp/custom.
+            let exe = make_dummy_exec(bin_dir.path(), bin);
+            let (bp, warn) = resolve_enrol_bin_path(bin, exe.to_str()).unwrap();
+            assert_eq!(bp.as_deref(), exe.to_str());
+            assert!(warn.is_none());
+            assert!(resolve_enrol_bin_path(bin, Some("/bin/sh")).is_err());
+        }
+
+        // End-to-end enrol_rider for pi, omp, droid, codex omits "adapter" and sends correct bin.
+        for bin in ["pi", "omp", "droid", "codex"] {
+            let data_dir = tempfile::tempdir().unwrap();
+            let exe = make_dummy_exec(bin_dir.path(), bin);
+            let state = enrol_rider(
+                &client,
+                data_dir.path(),
+                bin,
+                None,
+                None,
+                exe.to_str(),
+                None,
+                30,
+                true,
+                false,
+                ForeignWakeProfile::Off,
+                &[],
+                &EnrolWakeBudgets::default(),
+                &EnrolAdapterOptions::default(),
+                true,
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.bin, bin);
+            assert_eq!(state.bin_path.as_deref(), exe.to_str());
+        }
+
+        let posted = captured.lock().unwrap();
+        assert_eq!(posted.len(), 4);
+        for (idx, bin) in ["pi", "omp", "droid", "codex"].iter().enumerate() {
+            assert_eq!(posted[idx]["bin"].as_str(), Some(*bin));
+            assert!(
+                posted[idx].get("adapter").is_none(),
+                "inferred adapter for {bin} must omit adapter field: {}",
+                posted[idx]
+            );
+        }
+        drop(tx);
+    }
+
+    #[test]
+    fn adapter_enrol_adapter_bin_mismatch_rejected() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let err = resolve_enrol_adapter(
+            data_dir.path(),
+            "claude",
+            Some("claude"),
+            Some("gemini"),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("expects bin"), "{err}");
+
+        let bin_dir = tempfile::tempdir().unwrap();
+        let exe = make_dummy_exec(bin_dir.path(), "mycli");
+        write_custom_profile_toml(data_dir.path(), "mycli", "mycli", &exe);
+        let custom_err = resolve_enrol_adapter(
+            data_dir.path(),
+            "mycli",
+            Some("mycli"),
+            Some("otherbin"),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            custom_err.to_string().contains("expects bin"),
+            "{custom_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn adapter_enrol_amp_requires_accept_unverified() {
+        let data_dir = tempfile::tempdir().unwrap();
+
+        // amp is never inferred without --adapter.
+        let inferred_err =
+            resolve_enrol_adapter(data_dir.path(), "amp", None, None, None, false).unwrap_err();
+        assert!(
+            inferred_err
+                .to_string()
+                .contains("--adapter amp --accept-unverified"),
+            "{inferred_err}"
+        );
+
+        // --adapter amp without --accept-unverified is refused.
+        let no_flag_err =
+            resolve_enrol_adapter(data_dir.path(), "amp", Some("amp"), None, None, false)
+                .unwrap_err();
+        assert!(
+            no_flag_err.to_string().contains("--accept-unverified"),
+            "{no_flag_err}"
+        );
+
+        // --adapter amp --accept-unverified succeeds, warns, and sends "adapter": "amp".
+        let (base_url, captured, tx) = spawn_capturing_harness_server().await;
+        let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let amp_exe = make_dummy_exec(bin_dir.path(), "amp");
+        let mut warnings = Vec::new();
+        let state = enrol_rider(
+            &client,
+            data_dir.path(),
+            "amp",
+            None,
+            None,
+            amp_exe.to_str(),
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions {
+                adapter: Some("amp"),
+                accept_unverified: true,
+            },
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.bin, "amp");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("unverified") && w.contains("without asking for approval")),
+            "{warnings:?}"
+        );
+        let posted = captured.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0]["adapter"].as_str(), Some("amp"));
+        assert_eq!(posted[0]["bin"].as_str(), Some("amp"));
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn adapter_enrol_custom_profile_succeeds_and_ignores_bin_path() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let custom_exe = make_dummy_exec(bin_dir.path(), "mycli");
+        write_custom_profile_toml(data_dir.path(), "mycli", "mycli", &custom_exe);
+
+        // Also check resolve_enrol_bin_path accepts custom bin names (never 6-bin allowlist error).
+        let (bp, warn) = resolve_enrol_bin_path("mycli", custom_exe.to_str()).unwrap();
+        assert_eq!(bp.as_deref(), custom_exe.to_str());
+        assert!(warn.is_none());
+
+        let (base_url, captured, tx) = spawn_capturing_harness_server().await;
+        let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).unwrap();
+        let mut warnings = Vec::new();
+        let state = enrol_rider(
+            &client,
+            data_dir.path(),
+            "my-custom-agent",
+            None,
+            None,
+            Some("/tmp/ignored-override"),
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions {
+                adapter: Some("mycli"),
+                accept_unverified: false,
+            },
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.bin, "mycli");
+        assert!(state.bin_path.is_none());
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("ignores --bin-path") && w.contains("mycli")),
+            "{warnings:?}"
+        );
+        let posted = captured.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0]["adapter"].as_str(), Some("mycli"));
+        assert_eq!(posted[0]["bin"].as_str(), Some("mycli"));
+        assert!(posted[0].get("bin_path").is_none());
+        drop(tx);
+    }
+
+    #[test]
+    fn adapter_enrol_custom_rejects_unsafe_label_leaf() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let custom_exe = make_dummy_exec(bin_dir.path(), "mycli");
+        write_custom_profile_toml(data_dir.path(), "mycli", "mycli", &custom_exe);
+
+        for bad_label in ["", "default", "../evil", "MyCli", "a/b"] {
+            let err =
+                resolve_enrol_adapter(data_dir.path(), bad_label, Some("mycli"), None, None, false)
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("safe harness label"),
+                "expected safe label rejection for {bad_label:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn adapter_enrol_unknown_bin_or_adapter_names_builtins_and_custom_path() {
+        let data_dir = tempfile::tempdir().unwrap();
+
+        let unknown_bin =
+            resolve_enrol_adapter(data_dir.path(), "mysterycli", None, None, None, false)
+                .unwrap_err();
+        let msg = unknown_bin.to_string();
+        for expected in ["claude", "pi", "omp", "codex", "droid", "harness-profiles"] {
+            assert!(msg.contains(expected), "missing {expected:?} in: {msg}");
+        }
+
+        let unknown_adapter = resolve_enrol_adapter(
+            data_dir.path(),
+            "mysterycli",
+            Some("mysterycli"),
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        let msg2 = unknown_adapter.to_string();
+        for expected in ["claude", "pi", "omp", "codex", "droid", "harness-profiles"] {
+            assert!(msg2.contains(expected), "missing {expected:?} in: {msg2}");
+        }
+    }
+
+    #[test]
+    fn resolve_enrol_foreign_wake_defaults_and_validation() {
+        assert_eq!(
+            resolve_enrol_foreign_wake("claude", false, false, None).unwrap(),
+            (true, ForeignWakeProfile::TextOnly)
+        );
+        assert_eq!(
+            resolve_enrol_foreign_wake("claude", false, true, None).unwrap(),
+            (false, ForeignWakeProfile::Off)
+        );
+        for name in [
+            "gemini", "grok", "agy", "pi", "omp", "codex", "droid", "amp", "legacy", "cursor",
+            "mycli",
+        ] {
+            assert_eq!(
+                resolve_enrol_foreign_wake(name, false, false, None).unwrap(),
+                (false, ForeignWakeProfile::Off),
+                "{name} must default cross-owner wake off"
+            );
+            assert!(
+                resolve_enrol_foreign_wake(name, false, false, Some("text-only")).is_err(),
+                "{name} must reject text-only without a verified spec"
+            );
+        }
+        assert!(resolve_enrol_foreign_wake("claude", false, false, Some("full")).is_err());
+    }
+
+    #[test]
+    fn harness_status_and_list_show_adapter_and_flag_unverified() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let custom_exe = make_dummy_exec(bin_dir.path(), "mycli");
+        write_custom_profile_toml(data_dir.path(), "mycli", "mycli", &custom_exe);
+
+        let mut payload = serde_json::json!({
+            "ok": true,
+            "harnesses": [
+                {
+                    "label": "claude",
+                    "bin": "claude",
+                    "allow_foreign_wake": true,
+                    "foreign_wake_profile": "text_only"
+                },
+                {
+                    "label": "pi",
+                    "bin": "pi",
+                    "allow_foreign_wake": false,
+                    "foreign_wake_profile": "off"
+                },
+                {
+                    "label": "amp",
+                    "bin": "amp",
+                    "adapter": "amp",
+                    "allow_foreign_wake": false,
+                    "foreign_wake_profile": "off"
+                },
+                {
+                    "label": "amp-legacy",
+                    "bin": "amp",
+                    "allow_foreign_wake": false,
+                    "foreign_wake_profile": "off"
+                },
+                {
+                    "label": "my-agent",
+                    "bin": "mycli",
+                    "adapter": "mycli",
+                    "allow_foreign_wake": false,
+                    "foreign_wake_profile": "off"
+                },
+                {
+                    "label": "cursor",
+                    "bin": "cursor",
+                    "allow_foreign_wake": false,
+                    "foreign_wake_profile": "off"
+                }
+            ]
+        });
+
+        enrich_harness_list_response(&mut payload, Some(data_dir.path()));
+        let rows = payload["harnesses"].as_array().unwrap();
+
+        // claude: verified, text_only
+        assert_eq!(rows[0]["adapter"], "claude");
+        assert_eq!(rows[0]["adapter_verified"], true);
+        assert_eq!(rows[0]["adapter_verified_version"], "2.1.319");
+        assert_eq!(rows[0]["cross_owner_mode"], "text_only");
+        assert!(rows[0].get("adapter_warning").is_none());
+
+        // pi: verified, off
+        assert_eq!(rows[1]["adapter"], "pi");
+        assert_eq!(rows[1]["adapter_verified"], true);
+        assert_eq!(rows[1]["adapter_verified_version"], "0.80.3");
+        assert_eq!(rows[1]["cross_owner_mode"], "off");
+        assert!(rows[1].get("adapter_warning").is_none());
+
+        // amp (explicit): unverified and flagged
+        assert_eq!(rows[2]["adapter"], "amp");
+        assert_eq!(rows[2]["adapter_verified"], false);
+        assert!(rows[2]["adapter_verification"]
+            .as_str()
+            .unwrap()
+            .contains("unverified"));
+        assert!(rows[2]["adapter_warning"]
+            .as_str()
+            .unwrap()
+            .contains("UNVERIFIED"));
+        assert_eq!(rows[2]["cross_owner_mode"], "off");
+
+        // amp without explicit adapter: flagged as unverified
+        assert_eq!(rows[3]["adapter"], "unknown");
+        assert_eq!(rows[3]["adapter_verified"], false);
+        assert!(rows[3]["adapter_warning"]
+            .as_str()
+            .unwrap()
+            .contains("UNVERIFIED"));
+
+        // custom profile: unverified custom, same-owner only
+        assert_eq!(rows[4]["adapter"], "mycli");
+        assert_eq!(rows[4]["adapter_verified"], false);
+        assert_eq!(rows[4]["adapter_verification"], "unverified (custom)");
+        assert!(rows[4]["adapter_warning"]
+            .as_str()
+            .unwrap()
+            .contains("same-owner only"));
+        assert_eq!(rows[4]["cross_owner_mode"], "off");
+
+        // cursor: inferred legacy
+        assert_eq!(rows[5]["adapter"], "legacy");
+        assert_eq!(rows[5]["adapter_verification"], "legacy (frozen)");
+        assert_eq!(rows[5]["cross_owner_mode"], "off");
+    }
 }
 
 /// `x0x harness renew <label>` — owner-signed renewal when revoked or envelope exhausted.
@@ -2557,62 +3368,90 @@ pub async fn renew(
     validate_label(label)?;
     let data_dir = resolve_data_dir(instance)?;
     let prev = load_local_state(&data_dir, label)?;
-    let (auto_wake, allow_foreign_wake, foreign_wake_profile, existing_bin_path, wake_budgets) =
-        client
-            .get("/owner/harnesses")
-            .await
-            .ok()
-            .and_then(|v| {
-                v["harnesses"].as_array().and_then(|arr| {
-                    arr.iter()
-                        .find(|h| h["label"].as_str() == Some(label))
-                        .map(|h| {
-                            let profile = h
-                                .get("foreign_wake_profile")
-                                .and_then(|p| {
-                                    serde_json::from_value::<ForeignWakeProfile>(p.clone()).ok()
-                                })
-                                .unwrap_or_default();
-                            let overrides = h
-                                .get("foreign_sender_overrides")
-                                .and_then(|v| {
-                                    serde_json::from_value::<Vec<ForeignSenderWakeOverride>>(
-                                        v.clone(),
-                                    )
+    let (
+        auto_wake,
+        allow_foreign_wake,
+        foreign_wake_profile,
+        existing_adapter,
+        existing_bin_path,
+        wake_budgets,
+    ) = client
+        .get("/owner/harnesses")
+        .await
+        .ok()
+        .and_then(|v| {
+            v["harnesses"].as_array().and_then(|arr| {
+                arr.iter()
+                    .find(|h| h["label"].as_str() == Some(label))
+                    .map(|h| {
+                        let profile = h
+                            .get("foreign_wake_profile")
+                            .and_then(|p| {
+                                serde_json::from_value::<ForeignWakeProfile>(p.clone()).ok()
+                            })
+                            .unwrap_or_default();
+                        let overrides = h
+                            .get("foreign_sender_overrides")
+                            .and_then(|v| {
+                                serde_json::from_value::<Vec<ForeignSenderWakeOverride>>(v.clone())
                                     .ok()
-                                })
-                                .unwrap_or_default();
-                            let budgets = EnrolWakeBudgets {
-                                max_wakes_per_hour: h["max_wakes_per_hour"]
-                                    .as_u64()
-                                    .and_then(|n| usize::try_from(n).ok()),
-                                max_wakes_per_day: h["max_wakes_per_day"]
-                                    .as_u64()
-                                    .and_then(|n| usize::try_from(n).ok()),
-                                foreign_sender_overrides: overrides,
-                            };
-                            (
-                                h["auto_wake"].as_bool().unwrap_or(false),
-                                h["allow_foreign_wake"].as_bool().unwrap_or(false),
-                                profile,
-                                h["bin_path"].as_str().map(str::to_string),
-                                budgets,
-                            )
-                        })
-                })
+                            })
+                            .unwrap_or_default();
+                        let budgets = EnrolWakeBudgets {
+                            max_wakes_per_hour: h["max_wakes_per_hour"]
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok()),
+                            max_wakes_per_day: h["max_wakes_per_day"]
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok()),
+                            foreign_sender_overrides: overrides,
+                        };
+                        (
+                            h["auto_wake"].as_bool().unwrap_or(false),
+                            h["allow_foreign_wake"].as_bool().unwrap_or(false),
+                            profile,
+                            h["adapter"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string),
+                            h["bin_path"].as_str().map(str::to_string),
+                            budgets,
+                        )
+                    })
             })
-            .unwrap_or_else(|| {
-                (
-                    false,
-                    false,
-                    ForeignWakeProfile::Off,
-                    None,
-                    EnrolWakeBudgets::default(),
-                )
-            });
-    let carry_bin_path = existing_bin_path
-        .or(prev.bin_path)
-        .filter(|p| is_executable_file(Path::new(p)));
+        })
+        .unwrap_or_else(|| {
+            (
+                false,
+                false,
+                ForeignWakeProfile::Off,
+                None,
+                None,
+                EnrolWakeBudgets::default(),
+            )
+        });
+    let is_custom_adapter = existing_adapter
+        .as_deref()
+        .is_some_and(|a| crate::harness_adapter::find_builtin(a).is_none());
+    let carry_bin_path = if is_custom_adapter {
+        None
+    } else {
+        existing_bin_path
+            .or(prev.bin_path)
+            .filter(|p| is_executable_file(Path::new(p)))
+    };
+    let accept_unverified = existing_adapter.as_deref().is_some_and(|a| {
+        crate::harness_adapter::find_builtin(a).is_some_and(|p| {
+            matches!(
+                p.verification,
+                crate::harness_adapter::Verification::Unverified { .. }
+            )
+        })
+    });
+    let adapter_opts = EnrolAdapterOptions {
+        adapter: existing_adapter.as_deref(),
+        accept_unverified,
+    };
     enrol_in_dir(
         client,
         &data_dir,
@@ -2627,6 +3466,7 @@ pub async fn renew(
         foreign_wake_profile,
         &prev.scopes,
         &wake_budgets,
+        &adapter_opts,
         true,
     )
     .await?;
@@ -2714,9 +3554,205 @@ pub async fn foreign_wake(
     Ok(())
 }
 
+fn enrich_harness_list_response(resp: &mut serde_json::Value, data_dir: Option<&Path>) {
+    use crate::harness_adapter::{
+        adapter_name as resolve_adapter_name, builtin, find_builtin, infer_builtin_for_bin,
+        load_custom_profile, AdapterEntry, Verification,
+    };
+
+    let Some(items) = resp.get_mut("harnesses").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+
+    for item in items {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let label = obj
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let bin = obj
+            .get("bin")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let explicit_adapter = obj
+            .get("adapter")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let allow_foreign_wake = obj
+            .get("allow_foreign_wake")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let foreign_wake_profile = obj
+            .get("foreign_wake_profile")
+            .and_then(|v| serde_json::from_value::<ForeignWakeProfile>(v.clone()).ok())
+            .unwrap_or_default();
+
+        let entry_view = AdapterEntry {
+            label: &label,
+            bin: &bin,
+            adapter: explicit_adapter.as_deref(),
+            allow_foreign_wake,
+            foreign_wake_profile,
+        };
+        let resolved_name = resolve_adapter_name(&entry_view).to_string();
+
+        let mut verified = false;
+        let mut verified_version: Option<&'static str> = None;
+        let mut has_verified_spec = false;
+        let verification_label: String;
+        let mut warning: Option<String> = None;
+
+        if let Some(ref name) = explicit_adapter {
+            if let Some(b) = find_builtin(name) {
+                if b.bin != bin {
+                    verification_label = format!(
+                        "unverified [WARNING: adapter/bin mismatch: expects {:?}, got {:?}]",
+                        b.bin, bin
+                    );
+                    warning = Some(format!(
+                        "adapter {name:?} expects bin {:?}, got {bin:?}; wakes will be refused",
+                        b.bin
+                    ));
+                } else {
+                    has_verified_spec = b.foreign_text_only.is_some();
+                    match b.verification {
+                        Verification::Verified { version, .. } => {
+                            verified = true;
+                            verified_version = Some(version);
+                            verification_label = format!("verified ({version})");
+                        }
+                        Verification::Unverified { docs_url } => {
+                            verification_label = "unverified [WARNING]".to_string();
+                            warning = Some(format!(
+                                "UNVERIFIED adapter {:?}: runs tools without asking for approval in execute mode (docs: {docs_url})",
+                                b.name
+                            ));
+                        }
+                        Verification::Legacy => {
+                            verification_label = "legacy (frozen)".to_string();
+                        }
+                        Verification::Custom => {
+                            verification_label = "unverified (custom)".to_string();
+                        }
+                    }
+                }
+            } else if let Some(dir) = data_dir {
+                match load_custom_profile(dir, name) {
+                    Ok(custom) if custom.bin == bin => {
+                        verification_label = "unverified (custom)".to_string();
+                        warning = Some(format!(
+                            "unverified custom adapter {name:?} (same-owner only)"
+                        ));
+                    }
+                    Ok(custom) => {
+                        verification_label = format!(
+                            "unverified [WARNING: adapter/bin mismatch: expects {:?}, got {:?}]",
+                            custom.bin, bin
+                        );
+                        warning = Some(format!(
+                            "custom adapter {name:?} expects bin {:?}, got {bin:?}; wakes will be refused",
+                            custom.bin
+                        ));
+                    }
+                    Err(err) => {
+                        verification_label =
+                            "unverified [WARNING: invalid custom profile]".to_string();
+                        warning =
+                            Some(format!("UNVERIFIED/INVALID custom adapter {name:?}: {err}"));
+                    }
+                }
+            } else {
+                verification_label = "unverified (custom)".to_string();
+                warning = Some(format!(
+                    "unverified custom adapter {name:?} (same-owner only)"
+                ));
+            }
+        } else if let Some(b) = infer_builtin_for_bin(&bin) {
+            has_verified_spec = b.foreign_text_only.is_some();
+            match b.verification {
+                Verification::Verified { version, .. } => {
+                    verified = true;
+                    verified_version = Some(version);
+                    verification_label = format!("verified ({version})");
+                }
+                Verification::Legacy => {
+                    verification_label = "legacy (frozen)".to_string();
+                }
+                Verification::Unverified { docs_url } => {
+                    verification_label = "unverified [WARNING]".to_string();
+                    warning = Some(format!(
+                        "UNVERIFIED adapter {:?}: runs tools without asking for approval in execute mode (docs: {docs_url})",
+                        b.name
+                    ));
+                }
+                Verification::Custom => {
+                    verification_label = "unverified (custom)".to_string();
+                }
+            }
+        } else if builtin::is_builtin_bin(&bin) {
+            verification_label = "unverified [WARNING]".to_string();
+            warning = Some(format!(
+                "UNVERIFIED binary {bin:?} registered without explicit adapter; wakes will be refused until re-enrolled with --adapter {bin} --accept-unverified"
+            ));
+        } else {
+            verification_label = "unverified [WARNING: unknown]".to_string();
+            warning = Some(format!(
+                "UNVERIFIED/UNKNOWN binary {bin:?}: no matching built-in adapter"
+            ));
+        }
+
+        let cross_owner_mode = if allow_foreign_wake
+            && foreign_wake_profile == ForeignWakeProfile::TextOnly
+            && has_verified_spec
+        {
+            "text_only"
+        } else if allow_foreign_wake && foreign_wake_profile == ForeignWakeProfile::TextOnly {
+            "off (unsupported)"
+        } else {
+            "off"
+        };
+
+        obj.insert(
+            "adapter".to_string(),
+            serde_json::Value::String(resolved_name),
+        );
+        obj.insert(
+            "adapter_verified".to_string(),
+            serde_json::Value::Bool(verified),
+        );
+        obj.insert(
+            "adapter_verification".to_string(),
+            serde_json::Value::String(verification_label),
+        );
+        obj.insert(
+            "cross_owner_mode".to_string(),
+            serde_json::Value::String(cross_owner_mode.to_string()),
+        );
+        if let Some(ver) = verified_version {
+            obj.insert(
+                "adapter_verified_version".to_string(),
+                serde_json::Value::String(ver.to_string()),
+            );
+        }
+        if let Some(warn) = warning {
+            obj.insert(
+                "adapter_warning".to_string(),
+                serde_json::Value::String(warn),
+            );
+        }
+    }
+}
+
 /// `x0x harness list` — list local harnesses registered with x0xd's supervisor (`GET /owner/harnesses`).
-pub async fn list(client: &DaemonClient) -> Result<()> {
-    let resp = client.get("/owner/harnesses").await?;
+pub async fn list(client: &DaemonClient, instance: Option<&str>) -> Result<()> {
+    let mut resp = client.get("/owner/harnesses").await?;
+    let data_dir = resolve_data_dir(instance).ok();
+    enrich_harness_list_response(&mut resp, data_dir.as_deref());
     crate::cli::print_value(client.format(), &resp);
     Ok(())
 }
@@ -4410,7 +5446,7 @@ fn find_bin_in_search_dirs(bin: &str, path_env: Option<&OsStr>, fallback_dirs: &
     for dir in dirs {
         for name in &candidates {
             let candidate = dir.join(name);
-            if harness_bin_name_matches(&candidate, bin) && is_executable_file(&candidate) {
+            if profile_bin_name_matches(&candidate, bin) && is_executable_file(&candidate) {
                 return true;
             }
         }

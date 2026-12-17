@@ -778,6 +778,13 @@ enum AiModelsSub {
 struct HarnessEnrolArgs {
     /// Short harness label (e.g. claude, antigravity, gemini, grok).
     label: String,
+    /// Harness adapter name (built-in or custom `<data_dir>/harness-profiles/<name>.toml`).
+    /// Inferred from `--bin` / `<label>` when omitted (never inferred for `amp`).
+    #[arg(long, value_name = "NAME")]
+    adapter: Option<String>,
+    /// Accept an unverified built-in adapter (required for `amp`, which runs tools without approval).
+    #[arg(long)]
+    accept_unverified: bool,
     /// Target group id (defaults to the `harnesses` group, creating one if absent).
     #[arg(long)]
     group: Option<String>,
@@ -925,12 +932,14 @@ enum HarnessSub {
         #[arg(long)]
         after_id: Option<u64>,
     },
-    /// Report closed-enum adapter state (`idle`, `busy`, `error`) to `POST /rider/status`.
+    /// Show enrolled harness status (adapter, verification, cross-owner mode), or
+    /// report closed-enum rider state (`--as <LABEL> <idle|busy|error>`) to `POST /rider/status`.
     Status {
-        #[arg(long = "as", value_name = "LABEL")]
-        label: String,
-        /// Adapter state: idle, busy, or error.
-        state: String,
+        #[arg(long = "as", value_name = "LABEL", requires = "state")]
+        label: Option<String>,
+        /// Adapter state (`idle`, `busy`, or `error`) when reporting with `--as <LABEL>`.
+        #[arg(requires = "label")]
+        state: Option<String>,
     },
     /// Record an advisory anomaly veto pausing auto-refresh for a peer rider family.
     Veto {
@@ -3043,30 +3052,6 @@ fn reset_sigpipe_to_default() {
     }
 }
 
-fn resolve_enrol_foreign_wake(
-    bin: &str,
-    allow_foreign_wake: bool,
-    no_foreign_wake: bool,
-    foreign_wake_profile: Option<&str>,
-) -> anyhow::Result<(bool, x0x_api::harness::ForeignWakeProfile)> {
-    let (default_allow, default_profile) = x0x_api::harness::default_foreign_wake_for_bin(bin);
-    let effective_allow = if allow_foreign_wake {
-        true
-    } else if no_foreign_wake {
-        false
-    } else {
-        default_allow
-    };
-    let effective_profile = match foreign_wake_profile {
-        Some(raw) => x0x_api::harness::ForeignWakeProfile::parse_cli(raw).ok_or_else(|| {
-            anyhow::anyhow!("invalid --foreign-wake-profile {raw:?}: expected 'off' or 'text-only'")
-        })?,
-        None if no_foreign_wake => x0x_api::harness::ForeignWakeProfile::Off,
-        None => default_profile,
-    };
-    Ok((effective_allow, effective_profile))
-}
-
 fn parse_enrol_wake_budgets(
     raw_overrides: &[String],
     max_wakes_per_hour: Option<usize>,
@@ -3433,7 +3418,10 @@ async fn run(
             HarnessSub::Events { label, after_id } => {
                 return commands::harness::events(name, api, label, *after_id).await;
             }
-            HarnessSub::Status { label, state } => {
+            HarnessSub::Status {
+                label: Some(label),
+                state: Some(state),
+            } => {
                 return commands::harness::status(name, api, label, state, format).await;
             }
             HarnessSub::Veto {
@@ -3458,7 +3446,14 @@ async fn run(
             | HarnessSub::ForeignWake { .. }
             | HarnessSub::Renew { .. }
             | HarnessSub::Remove { .. }
-            | HarnessSub::List => {}
+            | HarnessSub::List
+            | HarnessSub::Status {
+                label: None,
+                state: None,
+            } => {}
+            HarnessSub::Status { .. } => {
+                anyhow::bail!("`x0x harness status` requires either no arguments or both `--as <LABEL>` and `<STATE>`");
+            }
         },
         _ => {}
     }
@@ -4861,6 +4856,8 @@ async fn run(
             HarnessSub::Enrol(args) => {
                 let HarnessEnrolArgs {
                     label,
+                    adapter,
+                    accept_unverified,
                     group,
                     bin,
                     bin_path,
@@ -4879,17 +4876,23 @@ async fn run(
                     .as_deref()
                     .map(str::to_string)
                     .unwrap_or_else(|| commands::harness::default_bin_for_label(&label));
-                let (effective_allow_foreign_wake, profile) = resolve_enrol_foreign_wake(
-                    &effective_bin,
-                    allow_foreign_wake,
-                    no_foreign_wake,
-                    foreign_wake_profile.as_deref(),
-                )?;
+                let adapter_for_default = adapter.as_deref().unwrap_or(&effective_bin);
+                let (effective_allow_foreign_wake, profile) =
+                    commands::harness::resolve_enrol_foreign_wake(
+                        adapter_for_default,
+                        allow_foreign_wake,
+                        no_foreign_wake,
+                        foreign_wake_profile.as_deref(),
+                    )?;
                 let wake_budgets = parse_enrol_wake_budgets(
                     &sender_wake_budgets,
                     max_wakes_per_hour,
                     max_wakes_per_day,
                 )?;
+                let adapter_opts = commands::harness::EnrolAdapterOptions {
+                    adapter: adapter.as_deref(),
+                    accept_unverified,
+                };
                 commands::harness::enrol(
                     &client,
                     name,
@@ -4904,6 +4907,7 @@ async fn run(
                     profile,
                     &scopes,
                     &wake_budgets,
+                    &adapter_opts,
                 )
                 .await
             }
@@ -4920,7 +4924,11 @@ async fn run(
                 commands::harness::renew(&client, name, &label, ttl_days).await
             }
             HarnessSub::Remove { label } => commands::harness::remove(&client, name, &label).await,
-            HarnessSub::List => commands::harness::list(&client).await,
+            HarnessSub::List
+            | HarnessSub::Status {
+                label: None,
+                state: None,
+            } => commands::harness::list(&client, name).await,
             _ => {
                 anyhow::bail!("harness subcommand dispatched earlier — dispatch table out of sync")
             }
@@ -5805,8 +5813,23 @@ mod tests {
         }
     }
 
+    #[inline(never)]
+    fn with_parsed_cli(
+        args: &[&str],
+        check: impl FnOnce(Cli) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from(args)?;
+        check(cli)
+    }
+
+    #[inline(never)]
+    fn cli_parse_fails(args: &[&str]) -> bool {
+        Cli::try_parse_from(args).is_err()
+    }
+
     #[test]
     fn resolve_enrol_foreign_wake_defaults_claude_on_and_non_claude_off() -> anyhow::Result<()> {
+        use commands::harness::resolve_enrol_foreign_wake;
         use x0x_api::harness::ForeignWakeProfile;
 
         assert_eq!(
@@ -5821,27 +5844,94 @@ mod tests {
             resolve_enrol_foreign_wake("claude", false, false, Some("off"))?,
             (true, ForeignWakeProfile::Off)
         );
-        for bin in ["gemini", "agy", "grok", "codex", "cursor"] {
+        for bin in [
+            "gemini", "agy", "grok", "pi", "omp", "codex", "droid", "amp", "legacy", "cursor",
+            "mycli",
+        ] {
             assert_eq!(
                 resolve_enrol_foreign_wake(bin, false, false, None)?,
                 (false, ForeignWakeProfile::Off),
                 "{bin} must default to foreign wake off"
             );
+            assert!(
+                resolve_enrol_foreign_wake(bin, false, false, Some("text-only")).is_err(),
+                "{bin} has no verified text-only spec"
+            );
         }
         assert!(resolve_enrol_foreign_wake("claude", false, false, Some("invalid")).is_err());
+        assert!(resolve_enrol_foreign_wake("claude", false, false, Some("full")).is_err());
 
-        assert!(Cli::try_parse_from([
-            "x0x",
-            "harness",
-            "enrol",
-            "claude",
-            "--allow-foreign-wake",
-            "--no-foreign-wake",
-        ])
-        .is_err());
-        assert!(
-            Cli::try_parse_from(["x0x", "harness", "enrol", "claude", "--no-foreign-wake"]).is_ok()
-        );
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| -> anyhow::Result<()> {
+                assert!(cli_parse_fails(&[
+                    "x0x",
+                    "harness",
+                    "enrol",
+                    "claude",
+                    "--allow-foreign-wake",
+                    "--no-foreign-wake",
+                ]));
+                with_parsed_cli(
+                    &["x0x", "harness", "enrol", "claude", "--no-foreign-wake"],
+                    |_| Ok(()),
+                )?;
+                with_parsed_cli(
+                    &[
+                        "x0x",
+                        "harness",
+                        "enrol",
+                        "amp",
+                        "--adapter",
+                        "amp",
+                        "--accept-unverified",
+                    ],
+                    |cli| match cli.command {
+                        Commands::Harness {
+                            sub: HarnessSub::Enrol(args),
+                        } => {
+                            assert_eq!(args.adapter.as_deref(), Some("amp"));
+                            assert!(args.accept_unverified);
+                            Ok(())
+                        }
+                        _ => anyhow::bail!("expected HarnessSub::Enrol"),
+                    },
+                )?;
+                with_parsed_cli(&["x0x", "harness", "status"], |cli| match cli.command {
+                    Commands::Harness {
+                        sub:
+                            HarnessSub::Status {
+                                label: None,
+                                state: None,
+                            },
+                    } => Ok(()),
+                    _ => anyhow::bail!("expected bare HarnessSub::Status"),
+                })?;
+                with_parsed_cli(
+                    &["x0x", "harness", "status", "--as", "claude", "busy"],
+                    |cli| match cli.command {
+                        Commands::Harness {
+                            sub:
+                                HarnessSub::Status {
+                                    label: Some(label),
+                                    state: Some(state),
+                                },
+                        } => {
+                            assert_eq!(label, "claude");
+                            assert_eq!(state, "busy");
+                            Ok(())
+                        }
+                        _ => anyhow::bail!("expected rider HarnessSub::Status"),
+                    },
+                )?;
+                assert!(cli_parse_fails(&[
+                    "x0x", "harness", "status", "--as", "claude"
+                ]));
+                assert!(cli_parse_fails(&["x0x", "harness", "status", "busy"]));
+                Ok(())
+            })?
+            .join()
+            .map_err(|_| anyhow::anyhow!("clap parse test thread panicked"))??;
         Ok(())
     }
 
