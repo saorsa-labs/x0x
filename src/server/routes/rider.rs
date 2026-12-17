@@ -368,6 +368,7 @@ pub(in crate::server) enum RiderDmHideReason {
     UnknownTargetSubAgent,
     OtherRiderTarget,
     ScopeMismatch,
+    OwnerRiderOwnerMismatch,
     InvalidEnvelopeOrProvenance,
     SenderRevoked,
     LocalRevoked,
@@ -381,6 +382,7 @@ impl RiderDmHideReason {
             Self::UnknownTargetSubAgent => "target_sub_agent_mismatch",
             Self::OtherRiderTarget => "other_rider_target",
             Self::ScopeMismatch => "scope_mismatch",
+            Self::OwnerRiderOwnerMismatch => "owner_rider_owner_mismatch",
             Self::InvalidEnvelopeOrProvenance => "invalid_envelope_or_provenance",
             Self::SenderRevoked => "sender_revoked",
             Self::LocalRevoked => "local_revoked",
@@ -398,6 +400,9 @@ impl RiderDmHideReason {
             Self::UnknownTargetSubAgent | Self::ScopeMismatch => {
                 Some("target_sub_agent_id does not match any rider on this daemon")
             }
+            Self::OwnerRiderOwnerMismatch => Some(
+                "owner-to-rider DMs (--to-rider) require the same owner; for another owner use 'x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id>'",
+            ),
             Self::OtherRiderTarget
             | Self::InvalidEnvelopeOrProvenance
             | Self::SenderRevoked
@@ -1098,14 +1103,21 @@ pub(in crate::server) fn parse_and_verify_inbox_dm_envelope_classified(
             .as_deref()
             .ok_or(RiderDmHideReason::InvalidEnvelopeOrProvenance)?;
         let seen_at_secs = u64::try_from(row.record.seen_at_ms.max(0)).unwrap_or(0) / 1_000;
-        let verified = x0x::dm::verify_owner_rider_dm_envelope(
+        let verified = x0x::dm::verify_owner_rider_dm_envelope_classified(
             &row.record.payload,
             target_sub_agent_id,
             author_agent,
             local_owner_hex,
             seen_at_secs,
         )
-        .map_err(|_| RiderDmHideReason::InvalidEnvelopeOrProvenance)?;
+        .map_err(|err| match err {
+            x0x::dm::OwnerRiderDmVerifyError::OwnerMismatch => {
+                RiderDmHideReason::OwnerRiderOwnerMismatch
+            }
+            x0x::dm::OwnerRiderDmVerifyError::Invalid(_) => {
+                RiderDmHideReason::InvalidEnvelopeOrProvenance
+            }
+        })?;
         Ok(VerifiedRiderInboxDm::Owner(verified))
     } else {
         match verify_rider_dm_classified(row, target_sub_agent_id) {
@@ -3771,6 +3783,151 @@ mod tests {
         let (status2, body2) = read_json_response(resp2).await;
         assert_eq!(status2, StatusCode::OK, "{body2}");
         assert_eq!(body2["items"].as_array().unwrap().len(), 0, "{body2}");
+    }
+
+    #[tokio::test]
+    async fn owner_rider_dm_owner_mismatch_classifies_with_remedy() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let other_owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let owner_hex = hex::encode(owner_kp.user_id().as_bytes());
+        let other_owner_hex = hex::encode(other_owner_kp.user_id().as_bytes());
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+
+        let sender_own = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_own_hex = hex::encode(sender_own.agent_id().as_bytes());
+        let own_cert = x0x::identity::AgentCertificate::issue(&owner_kp, &sender_own).unwrap();
+
+        let sender_other = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_other_hex = hex::encode(sender_other.agent_id().as_bytes());
+        let other_cert =
+            x0x::identity::AgentCertificate::issue(&other_owner_kp, &sender_other).unwrap();
+
+        let sub_hex = "ab".repeat(32);
+        let wrong_sub_hex = "cd".repeat(32);
+        let rider = issue_rider_token_for_test(&state, &sub_hex, &["inbox:read", "dm:read"]).await;
+        let now = unix_now_secs();
+
+        let own_payload = build_owner_rider_dm_payload(
+            &own_cert,
+            &owner_hex,
+            &sender_own_hex,
+            &sub_hex,
+            b"same owner",
+        );
+        let other_payload = build_owner_rider_dm_payload(
+            &other_cert,
+            &other_owner_hex,
+            &sender_other_hex,
+            &sub_hex,
+            b"other owner",
+        );
+        let wrong_target_payload = build_owner_rider_dm_payload(
+            &own_cert,
+            &owner_hex,
+            &sender_own_hex,
+            &wrong_sub_hex,
+            b"wrong rider",
+        );
+
+        insert_dm_history_row(
+            &state,
+            10,
+            &sender_own_hex,
+            Some(&sender_own_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            own_payload.clone(),
+        )
+        .await;
+        insert_dm_history_row(
+            &state,
+            11,
+            &sender_other_hex,
+            Some(&sender_other_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            other_payload.clone(),
+        )
+        .await;
+        insert_dm_history_row(
+            &state,
+            12,
+            &sender_own_hex,
+            Some(&sender_own_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            wrong_target_payload.clone(),
+        )
+        .await;
+
+        let store = state.agent.history().unwrap().store();
+        let own_rows = store
+            .query(&x0x::history::HistoryQuery {
+                scope: Some(Scope::Dm(sender_own_hex.clone())),
+                ..Default::default()
+            })
+            .unwrap();
+        let other_rows = store
+            .query(&x0x::history::HistoryQuery {
+                scope: Some(Scope::Dm(sender_other_hex.clone())),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let same_owner_row = own_rows
+            .iter()
+            .find(|r| r.record.payload == own_payload)
+            .expect("same owner row");
+        assert_eq!(
+            rider_dm_hide_reason_for_row(&state, &rider, same_owner_row).await,
+            None
+        );
+
+        let wrong_target_row = own_rows
+            .iter()
+            .find(|r| r.record.payload == wrong_target_payload)
+            .expect("wrong target row");
+        assert_eq!(
+            rider_dm_hide_reason_for_row(&state, &rider, wrong_target_row).await,
+            Some(RiderDmHideReason::InvalidEnvelopeOrProvenance)
+        );
+        assert_eq!(
+            RiderDmHideReason::InvalidEnvelopeOrProvenance.remedy(),
+            None
+        );
+
+        let mismatch_row = other_rows
+            .iter()
+            .find(|r| r.record.payload == other_payload)
+            .expect("mismatch row");
+        let reason = rider_dm_hide_reason_for_row(&state, &rider, mismatch_row).await;
+        assert_eq!(reason, Some(RiderDmHideReason::OwnerRiderOwnerMismatch));
+        let reason = reason.unwrap();
+        assert_eq!(reason.code(), "owner_rider_owner_mismatch");
+        let remedy = reason
+            .remedy()
+            .expect("OwnerRiderOwnerMismatch must emit a remedy");
+        assert!(remedy.contains("x0x harness dm"), "{remedy}");
+
+        let resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider)),
+            Query(RiderInboxParams {
+                after_id: None,
+                limit: None,
+                scope: None,
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (status, body) = read_json_response(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1, "{body}");
+        assert_eq!(items[0]["body_b64"], BASE64.encode(b"same owner"));
     }
 
     #[tokio::test]

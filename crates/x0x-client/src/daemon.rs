@@ -1141,7 +1141,7 @@ fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> any
             ),
         }
     }
-    if msg == "recipient_rejected" {
+    if msg == "recipient_rejected" || msg == "owner_rider_requires_same_owner" {
         if let Some(hint) = body
             .get("hint")
             .and_then(|h| h.as_str())
@@ -1149,8 +1149,10 @@ fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> any
             .filter(|h| !h.is_empty())
         {
             rendered.push_str(&format!("\n  hint: {hint}"));
-        } else if let Some(hint) = reason.and_then(recipient_gate_hint) {
-            rendered.push_str(hint);
+        } else if msg == "recipient_rejected" {
+            if let Some(hint) = reason.and_then(recipient_gate_hint) {
+                rendered.push_str(hint);
+            }
         }
     }
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -1876,6 +1878,26 @@ mod tests {
             rendered.contains(
                 "next: Home provisioning is still waiting for owner sync; rename works once 'x0x home' shows state: local"
             ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn owner_rider_requires_same_owner_prints_detail_and_hint() {
+        let body = serde_json::json!({
+            "ok": false,
+            "error": "owner_rider_requires_same_owner",
+            "detail": "owner-to-rider direct messages (--to-rider / target_sub_agent_id) require the same owner; the recipient daemon belongs to a different verified owner",
+            "hint": "for a rider on another owner's daemon, use: x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> (POST /rider/dm/send)",
+        });
+        let rendered = error_from_body(reqwest::StatusCode::FORBIDDEN, &body).to_string();
+        assert!(
+            rendered.starts_with("owner_rider_requires_same_owner (HTTP 403)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("\n  detail: "), "{rendered}");
+        assert!(
+            rendered.contains("\n  hint: for a rider on another owner's daemon, use: x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id>"),
             "{rendered}"
         );
     }
