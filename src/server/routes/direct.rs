@@ -790,12 +790,64 @@ async fn check_owner_rider_same_owner(
     }
     let cache = state.agent.identity_discovery_cache();
     let owner_trust = state.agent.owner_trust();
+    let authority_machine = match owner_trust.try_authority_machine(recipient).await {
+        x0x::owner_trust::NonblockingEval::Busy => return Ok(()),
+        x0x::owner_trust::NonblockingEval::Done(machine) => machine,
+    };
+    let cutoff = now_secs.saturating_sub(x0x::IDENTITY_TTL_SECS);
+    let (live_discovery, discovery_entry_expired) = {
+        let guard = cache.read().await;
+        match guard.get(recipient) {
+            Some(entry)
+                if x0x::discovery_record_is_live(entry.announced_at, entry.last_seen, cutoff) =>
+            {
+                (
+                    Some((
+                        entry.machine_id,
+                        entry.agent_certificate.clone(),
+                        entry.cert_digest.is_some(),
+                    )),
+                    false,
+                )
+            }
+            Some(_) => (None, true),
+            None => (None, false),
+        }
+    };
+    if owner_trust.local_owner() == Some(*local_owner) {
+        if let Some(machine) = authority_machine {
+            if owner_trust
+                .is_enrolled_owner_machine(revoked_set.as_ref(), &machine)
+                .await
+            {
+                return Ok(());
+            }
+        }
+        if let Some((machine, _, _)) = &live_discovery {
+            if authority_machine != Some(*machine)
+                && owner_trust
+                    .is_enrolled_owner_machine(revoked_set.as_ref(), machine)
+                    .await
+            {
+                return Ok(());
+            }
+        }
+    }
+    // Live entry dropped its stale cert pending blob refetch; avoid trusting an older evidence-store cert.
+    if matches!(live_discovery, Some((_, None, true))) {
+        return Ok(());
+    }
     let mut verified_owner = None;
-    if let x0x::owner_trust::NonblockingEval::Done(Some(machine)) =
-        owner_trust.try_authority_machine(recipient).await
-    {
+    if let Some(machine) = authority_machine {
+        let empty_cache;
+        let eval_cache = if discovery_entry_expired {
+            empty_cache = tokio::sync::RwLock::new(std::collections::HashMap::new());
+            &empty_cache
+        } else {
+            cache.as_ref()
+        };
         match owner_trust
-            .try_verified_sender_owner(cache.as_ref(), revoked_set.as_ref(), recipient, &machine)
+            .try_verified_sender_owner(eval_cache, revoked_set.as_ref(), recipient, &machine)
             .await
         {
             x0x::owner_trust::NonblockingEval::Done(Some(uid)) => verified_owner = Some(uid),
@@ -815,16 +867,7 @@ async fn check_owner_rider_same_owner(
         }
     }
     if verified_owner.is_none() {
-        let cached = {
-            let guard = cache.read().await;
-            guard.get(recipient).and_then(|entry| {
-                entry
-                    .agent_certificate
-                    .clone()
-                    .map(|cert| (cert, entry.machine_id))
-            })
-        };
-        if let Some((cert, machine)) = cached {
+        if let Some((machine, Some(cert), _)) = live_discovery {
             let revoked = {
                 let r = revoked_set.read().await;
                 r.revocation_resync_required()
@@ -848,7 +891,7 @@ async fn check_owner_rider_same_owner(
                 "ok": false,
                 "error": "owner_rider_requires_same_owner",
                 "detail": "owner-to-rider direct messages (--to-rider / target_sub_agent_id) require the same owner; the recipient daemon belongs to a different verified owner",
-                "hint": "for a rider on another owner's daemon, use: x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> (POST /rider/dm/send)",
+                "hint": "for a rider on another owner's daemon, use: x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> <message> (POST /rider/dm/send)",
             })),
         ));
     }
@@ -6272,7 +6315,7 @@ mod tests {
         assert_eq!(body["error"], "owner_rider_requires_same_owner", "{body}");
         let hint = body["hint"].as_str().expect("hint");
         assert!(
-            hint.contains("x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id>"),
+            hint.contains("x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> <message>"),
             "{hint}"
         );
         assert!(state.direct_send_outbox.snapshot().await.is_empty());
@@ -6378,5 +6421,338 @@ mod tests {
         .await;
         assert_eq!(status_same, StatusCode::ACCEPTED, "{body_same}");
         assert_eq!(body_same["outcome"], "queued", "{body_same}");
+    }
+
+    async fn owner_rider_guard_test_state(
+        dir: &std::path::Path,
+        local_owner: x0x::identity::UserKeypair,
+    ) -> Arc<AppState> {
+        let agent = Arc::new(
+            x0x::Agent::builder()
+                .with_identity_dir(dir)
+                .with_machine_key(dir.join("machine.key"))
+                .with_agent_key(x0x::identity::AgentKeypair::generate().expect("agent"))
+                .with_agent_cert_path(dir.join("agent.cert"))
+                .with_user_key(local_owner)
+                .with_peer_cache_disabled()
+                .with_contact_store_path(dir.join("contacts.json"))
+                .with_history(x0x::history::HistoryConfig {
+                    enabled: true,
+                    db_path: Some(dir.join("history.db")),
+                    ..x0x::history::HistoryConfig::default()
+                })
+                .build()
+                .await
+                .expect("agent"),
+        );
+        crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(dir, agent)
+            .await
+            .expect("state")
+    }
+
+    async fn insert_discovered_peer_for_guard_test(
+        state: &AppState,
+        agent_kp: &x0x::identity::AgentKeypair,
+        machine_kp: &x0x::identity::MachineKeypair,
+        user_id: Option<x0x::identity::UserId>,
+        cert: Option<x0x::identity::AgentCertificate>,
+        cert_digest: Option<[u8; 32]>,
+        ts_secs: u64,
+    ) {
+        state.agent.identity_discovery_cache().write().await.insert(
+            agent_kp.agent_id(),
+            x0x::DiscoveredAgent {
+                self_name: None,
+                cert_digest,
+                agent_id: agent_kp.agent_id(),
+                machine_id: machine_kp.machine_id(),
+                user_id,
+                addresses: Vec::new(),
+                announced_at: ts_secs,
+                last_seen: ts_secs,
+                machine_public_key: machine_kp.public_key().as_bytes().to_vec(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: cert
+                    .as_ref()
+                    .and_then(x0x::identity::AgentCertificate::not_after),
+                agent_certificate: cert,
+                agent_public_key: agent_kp.public_key().as_bytes().to_vec(),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn check_owner_rider_same_owner_allows_when_authority_machine_is_busy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_owner = x0x::identity::UserKeypair::generate().expect("local owner");
+        let local_owner_id = local_owner.user_id();
+        let other_owner = x0x::identity::UserKeypair::generate().expect("other owner");
+        let state = owner_rider_guard_test_state(dir.path(), local_owner).await;
+
+        let now_ms = now_unix_ms();
+        let now_secs = now_ms / 1_000;
+        let other_agent = x0x::identity::AgentKeypair::generate().expect("other agent");
+        let other_machine = x0x::identity::MachineKeypair::generate().expect("other machine");
+        let other_cert =
+            x0x::identity::AgentCertificate::issue(&other_owner, &other_agent).expect("other cert");
+        insert_discovered_peer_for_guard_test(
+            &state,
+            &other_agent,
+            &other_machine,
+            Some(other_owner.user_id()),
+            Some(other_cert),
+            None,
+            now_secs,
+        )
+        .await;
+
+        let policy = Arc::new(x0x::peer_evidence::RuntimePolicy::new(
+            state.agent.agent_id(),
+            state.agent.owner_trust().clone(),
+            state.agent.revocation_set(),
+        ));
+        let evidence_store = Arc::new(
+            x0x::peer_evidence::PeerEvidenceStore::open(
+                dir.path(),
+                x0x::peer_evidence::EvidenceConfig::default(),
+                policy,
+                now_ms,
+            )
+            .expect("open evidence store"),
+        );
+        let (runtime, ready) =
+            x0x::peer_evidence::EvidenceRuntime::loading_store_for_test(evidence_store);
+        state.agent.owner_trust().install_evidence(&runtime);
+
+        assert!(matches!(
+            state
+                .agent
+                .owner_trust()
+                .try_authority_machine(&other_agent.agent_id())
+                .await,
+            x0x::owner_trust::NonblockingEval::Busy
+        ));
+        assert!(check_owner_rider_same_owner(
+            &state,
+            &other_agent.agent_id(),
+            &local_owner_id,
+            now_secs,
+        )
+        .await
+        .is_ok());
+
+        ready.cancel();
+        let err = check_owner_rider_same_owner(
+            &state,
+            &other_agent.agent_id(),
+            &local_owner_id,
+            now_secs,
+        )
+        .await
+        .expect_err("once evidence is ready, foreign owner must be refused");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert_eq!(err.1 .0["error"], "owner_rider_requires_same_owner");
+    }
+
+    #[tokio::test]
+    async fn check_owner_rider_same_owner_allows_enrolled_same_owner_machine_despite_stale_foreign_cert(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_owner = x0x::identity::UserKeypair::generate().expect("local owner");
+        let local_owner_id = local_owner.user_id();
+        let other_owner = x0x::identity::UserKeypair::generate().expect("other owner");
+        let peer_agent = x0x::identity::AgentKeypair::generate().expect("peer agent");
+        let peer_machine = x0x::identity::MachineKeypair::generate().expect("peer machine");
+        let now_ms = now_unix_ms();
+        let now_secs = now_ms / 1_000;
+        let enrollment = x0x::owner_sync::OwnerEnrollment::sign(
+            peer_machine.machine_id(),
+            &local_owner,
+            now_ms,
+            None,
+        )
+        .expect("enrollment");
+
+        let state = owner_rider_guard_test_state(dir.path(), local_owner).await;
+        let devices = Arc::new(
+            x0x::owner_sync::OwnerSyncStore::load(&dir.path().join("owner-sync"))
+                .await
+                .expect("owner sync store"),
+        );
+        devices.enroll(enrollment).await.expect("enroll");
+        state.agent.install_owner_device_store(Arc::clone(&devices));
+
+        let foreign_cert = x0x::identity::AgentCertificate::issue(&other_owner, &peer_agent)
+            .expect("foreign cert");
+        insert_discovered_peer_for_guard_test(
+            &state,
+            &peer_agent,
+            &peer_machine,
+            Some(other_owner.user_id()),
+            Some(foreign_cert),
+            None,
+            now_secs,
+        )
+        .await;
+
+        // Discovery-cache path must allow an enrolled machine of local_owner despite stale foreign cert.
+        assert!(check_owner_rider_same_owner(
+            &state,
+            &peer_agent.agent_id(),
+            &local_owner_id,
+            now_secs,
+        )
+        .await
+        .is_ok());
+
+        // Authority-machine path must also allow it.
+        state
+            .agent
+            .record_authenticated_machine_binding_for_testing(
+                peer_agent.agent_id(),
+                peer_machine.machine_id(),
+            )
+            .await;
+        assert!(check_owner_rider_same_owner(
+            &state,
+            &peer_agent.agent_id(),
+            &local_owner_id,
+            now_secs,
+        )
+        .await
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn check_owner_rider_same_owner_allows_cert_pending_discovery_entry_over_stale_evidence_cert(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_owner = x0x::identity::UserKeypair::generate().expect("local owner");
+        let local_owner_id = local_owner.user_id();
+        let other_owner = x0x::identity::UserKeypair::generate().expect("other owner");
+        let state = owner_rider_guard_test_state(dir.path(), local_owner).await;
+
+        let now_ms = now_unix_ms();
+        let now_secs = now_ms / 1_000;
+        let pending_agent = x0x::identity::AgentKeypair::generate().expect("pending agent");
+        let pending_machine = x0x::identity::MachineKeypair::generate().expect("pending machine");
+        let other_cert = x0x::identity::AgentCertificate::issue(&other_owner, &pending_agent)
+            .expect("other cert");
+        let rec = x0x::peer_evidence::record_with_certificate_for_test(
+            &pending_agent,
+            &pending_machine,
+            Some(&other_cert),
+            now_ms,
+            now_ms,
+        );
+        let policy = Arc::new(x0x::peer_evidence::RuntimePolicy::new(
+            state.agent.agent_id(),
+            state.agent.owner_trust().clone(),
+            state.agent.revocation_set(),
+        ));
+        policy.set_groups(Arc::new(|_| Some(true)));
+        let evidence_store = Arc::new(
+            x0x::peer_evidence::PeerEvidenceStore::open(
+                dir.path(),
+                x0x::peer_evidence::EvidenceConfig::default(),
+                policy,
+                now_ms,
+            )
+            .expect("open evidence store"),
+        );
+        evidence_store
+            .ingest(rec, x0x::peer_evidence::IngestSource::Hello, now_ms)
+            .expect("ingest evidence");
+        let (runtime, ready) =
+            x0x::peer_evidence::EvidenceRuntime::loading_store_for_test(evidence_store);
+        ready.cancel();
+        state.agent.owner_trust().install_evidence(&runtime);
+
+        // Sanity check: before a cert-pending discovery entry lands, the evidence-store cert refuses.
+        let before = check_owner_rider_same_owner(
+            &state,
+            &pending_agent.agent_id(),
+            &local_owner_id,
+            now_secs,
+        )
+        .await
+        .expect_err("evidence store foreign cert must refuse before pending entry");
+        assert_eq!(before.0, StatusCode::FORBIDDEN);
+        assert_eq!(before.1 .0["error"], "owner_rider_requires_same_owner");
+
+        insert_discovered_peer_for_guard_test(
+            &state,
+            &pending_agent,
+            &pending_machine,
+            Some(local_owner_id),
+            None,
+            Some([0xAB; 32]),
+            now_secs,
+        )
+        .await;
+        assert!(check_owner_rider_same_owner(
+            &state,
+            &pending_agent.agent_id(),
+            &local_owner_id,
+            now_secs,
+        )
+        .await
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn check_owner_rider_same_owner_ignores_expired_discovery_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_owner = x0x::identity::UserKeypair::generate().expect("local owner");
+        let local_owner_id = local_owner.user_id();
+        let other_owner = x0x::identity::UserKeypair::generate().expect("other owner");
+        let state = owner_rider_guard_test_state(dir.path(), local_owner).await;
+
+        let now_secs = now_unix_ms() / 1_000;
+        let expired_ts = now_secs.saturating_sub(x0x::IDENTITY_TTL_SECS + 10);
+        let expired_agent = x0x::identity::AgentKeypair::generate().expect("expired agent");
+        let expired_machine = x0x::identity::MachineKeypair::generate().expect("expired machine");
+        let other_cert = x0x::identity::AgentCertificate::issue(&other_owner, &expired_agent)
+            .expect("other cert");
+        insert_discovered_peer_for_guard_test(
+            &state,
+            &expired_agent,
+            &expired_machine,
+            Some(other_owner.user_id()),
+            Some(other_cert),
+            None,
+            expired_ts,
+        )
+        .await;
+
+        assert!(check_owner_rider_same_owner(
+            &state,
+            &expired_agent.agent_id(),
+            &local_owner_id,
+            now_secs,
+        )
+        .await
+        .is_ok());
+
+        state
+            .agent
+            .record_authenticated_machine_binding_for_testing(
+                expired_agent.agent_id(),
+                expired_machine.machine_id(),
+            )
+            .await;
+        assert!(check_owner_rider_same_owner(
+            &state,
+            &expired_agent.agent_id(),
+            &local_owner_id,
+            now_secs,
+        )
+        .await
+        .is_ok());
     }
 }

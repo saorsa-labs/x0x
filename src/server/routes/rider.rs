@@ -401,7 +401,7 @@ impl RiderDmHideReason {
                 Some("target_sub_agent_id does not match any rider on this daemon")
             }
             Self::OwnerRiderOwnerMismatch => Some(
-                "owner-to-rider DMs (--to-rider) require the same owner; for another owner use 'x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id>'",
+                "owner-to-rider DMs (--to-rider) require the same owner; for another owner use 'x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> <message>'",
             ),
             Self::OtherRiderTarget
             | Self::InvalidEnvelopeOrProvenance
@@ -3910,7 +3910,11 @@ mod tests {
         let remedy = reason
             .remedy()
             .expect("OwnerRiderOwnerMismatch must emit a remedy");
-        assert!(remedy.contains("x0x harness dm"), "{remedy}");
+        assert!(
+            remedy
+                .contains("x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> <message>"),
+            "{remedy}"
+        );
 
         let resp = rider_inbox(
             State(Arc::clone(&state)),

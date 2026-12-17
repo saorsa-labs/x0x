@@ -1888,7 +1888,7 @@ mod tests {
             "ok": false,
             "error": "owner_rider_requires_same_owner",
             "detail": "owner-to-rider direct messages (--to-rider / target_sub_agent_id) require the same owner; the recipient daemon belongs to a different verified owner",
-            "hint": "for a rider on another owner's daemon, use: x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> (POST /rider/dm/send)",
+            "hint": "for a rider on another owner's daemon, use: x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> <message> (POST /rider/dm/send)",
         });
         let rendered = error_from_body(reqwest::StatusCode::FORBIDDEN, &body).to_string();
         assert!(
@@ -1897,7 +1897,7 @@ mod tests {
         );
         assert!(rendered.contains("\n  detail: "), "{rendered}");
         assert!(
-            rendered.contains("\n  hint: for a rider on another owner's daemon, use: x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id>"),
+            rendered.contains("\n  hint: for a rider on another owner's daemon, use: x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> <message>"),
             "{rendered}"
         );
     }
