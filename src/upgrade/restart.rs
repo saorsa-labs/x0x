@@ -1988,7 +1988,7 @@ fn parse_systemd_timespan_us(value: &str) -> Option<u64> {
 /// `getppid`, `isatty`, `_exit`).
 #[cfg(unix)]
 #[cfg(any(test, target_os = "linux"))]
-fn collect_child_output_bounded(
+pub(crate) fn collect_child_output_bounded(
     child: std::process::Child,
     bound: Duration,
     cap: usize,
