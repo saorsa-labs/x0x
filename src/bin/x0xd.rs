@@ -138,7 +138,29 @@ fn resolve_instance_startup(
     Ok((instance_name, connect_acl_path))
 }
 
-fn main() -> anyhow::Result<()> {
+fn exit_status_for_error(err: &anyhow::Error) -> u8 {
+    if x0x::server::is_owner_mismatch_error(err) {
+        x0x::server::EXIT_CODE_CONFIG_ERROR
+    } else {
+        1
+    }
+}
+
+fn exit_code_for_error(err: &anyhow::Error) -> std::process::ExitCode {
+    std::process::ExitCode::from(exit_status_for_error(err))
+}
+
+fn main() -> std::process::ExitCode {
+    match run_main() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            exit_code_for_error(&err)
+        }
+    }
+}
+
+fn run_main() -> anyhow::Result<()> {
     if let Some(result) = x0x::upgrade::verification_probe::run_if_requested(x0x::VERSION) {
         return result;
     }
@@ -1620,5 +1642,34 @@ mod tests {
         for i in 0..5 {
             assert!(contents.contains(&format!("audit-line-{i}-payload-xxxxxxxx")));
         }
+    }
+
+    #[test]
+    fn exit_code_maps_owner_mismatch_to_78_and_other_errors_to_1() {
+        let mismatch = anyhow::Error::new(x0x::server::OwnerMismatchError {
+            recorded_owner: "aa".repeat(32),
+            key_path: PathBuf::from("/tmp/user.key"),
+            loaded_user_id: "bb".repeat(32),
+        });
+        assert_eq!(exit_status_for_error(&mismatch), 78);
+        assert_eq!(
+            format!("{:?}", exit_code_for_error(&mismatch)),
+            format!("{:?}", std::process::ExitCode::from(78))
+        );
+
+        let wrapped = anyhow::Error::new(x0x::server::OwnerMismatchError {
+            recorded_owner: "aa".repeat(32),
+            key_path: PathBuf::from("/tmp/user.key"),
+            loaded_user_id: "bb".repeat(32),
+        })
+        .context("startup failed");
+        assert_eq!(exit_status_for_error(&wrapped), 78);
+
+        let other = anyhow::anyhow!("other startup failure");
+        assert_eq!(exit_status_for_error(&other), 1);
+        assert_eq!(
+            format!("{:?}", exit_code_for_error(&other)),
+            format!("{:?}", std::process::ExitCode::from(1))
+        );
     }
 }

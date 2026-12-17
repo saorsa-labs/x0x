@@ -832,6 +832,8 @@ Local key lifecycle CLI commands (daemonless):
 - `x0x user-id inspect [PATH]` — validates a `user.key` file and prints its `user_id` and four-word form.
 - `x0x user-id adopt [<SOURCE_KEY>] [--yes]` — refuses while `x0xd` is running; validates the existing `user.key` or `<SOURCE_KEY>` before writing (copying `<SOURCE_KEY>` to `user.key` with mode `0600`), quarantines foreign-owner Tier-1 sync entries, and updates `owner.json` (`human_name: null`). Idempotent when `owner.json` already matches; switching from a different recorded owner requires TTY confirmation or `--yes`.
 
+When `x0xd` refuses to start because `owner.json` disagrees with `user.key`, it exits with status `78` (`EX_CONFIG`). Generated Linux systemd user units (`x0x autostart`, `X0X_TEMPLATE_VERSION=2`) and `.deployment/systemd/x0xd*.service` templates include `RestartPreventExitStatus=78` so systemd does not restart-loop on this mismatch; existing Linux user units refresh on re-running `x0x autostart`. macOS `launchd` plists still restart on exit `78` (`KeepAlive: true`).
+
 ### Agent or human: the trusted signal (#2417)
 
 A human-backed agent shows two things together: a consented `user_id` on its

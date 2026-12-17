@@ -188,8 +188,8 @@ For the full verification flow, see [verify.md](verify.md).
 
 `--autostart` configures a user-level service:
 
-- Linux: systemd user service
-- macOS: launchd user agent
+- Linux: systemd user service (sets `RestartPreventExitStatus=78` so `x0xd` exit `78` on an `owner.json`/`user.key` mismatch stops instead of crash-looping; re-run `x0x autostart` to refresh an existing `X0X_TEMPLATE_VERSION=1` user unit while keeping custom `Environment` / `EnvironmentFile` lines)
+- macOS: launchd user agent (`KeepAlive` has no exit-status exclusion, so launchd still restarts on exit `78`)
 
 You can also configure this later with:
 

@@ -1294,7 +1294,7 @@ pub async fn instances() -> Result<()> {
 /// (the loaded-policy readbacks) can tell a known template from a drifted
 /// one. Bump when the template's semantics change and teach repair about
 /// the migration.
-pub(crate) const AUTOSTART_TEMPLATE_VERSION: u32 = 1;
+pub(crate) const AUTOSTART_TEMPLATE_VERSION: u32 = 2;
 
 /// Escape one argument for a plist `<string>` element: the five XML
 /// predefined entities, so an install path or `--name` carrying `&`, `<`,
@@ -1405,7 +1405,7 @@ fn render_systemd_unit(executable: &str, args: &[String]) -> Result<String> {
             .join(" ")
     };
     Ok(format!(
-        "[Unit]\nDescription=x0x Agent Daemon\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={exec_start}\nEnvironment={env_key}={template_version}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=x0x Agent Daemon\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={exec_start}\nEnvironment={env_key}={template_version}\nRestart=always\nRestartSec=5\nRestartPreventExitStatus=78\n\n[Install]\nWantedBy=default.target\n",
         env_key = crate::upgrade::restart::SYSTEMD_TEMPLATE_ENV_KEY,
         template_version = AUTOSTART_TEMPLATE_VERSION,
     ))
@@ -6321,6 +6321,18 @@ mod tests {
         }));
         assert!(unit.lines().any(|line| line == "Type=simple"));
         assert!(unit.lines().any(|line| line == "Restart=always"));
+    }
+
+    #[test]
+    fn systemd_template_prevents_restart_on_exit_78() {
+        let unit = render_systemd_unit("/opt/x0x/x0xd", &[]).expect("render unit");
+        assert_eq!(AUTOSTART_TEMPLATE_VERSION, 2);
+        assert!(unit
+            .lines()
+            .any(|line| line == "RestartPreventExitStatus=78"));
+        assert!(unit
+            .lines()
+            .any(|line| line == "Environment=X0X_TEMPLATE_VERSION=2"));
     }
 
     /// `$`-bearing executables render the proven `@` argv[0]-override form:

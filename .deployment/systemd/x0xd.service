@@ -15,6 +15,7 @@ Type=simple
 ExecStart=/opt/x0x/x0xd --config /etc/x0x/config.toml
 Restart=always
 RestartSec=5
+RestartPreventExitStatus=78
 User=root
 WorkingDirectory=/var/lib/x0x
 
