@@ -70,7 +70,10 @@ const COMMAND_HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         "Identity, Owner & Access",
         &[
             ("agent", "Show agent identity, user ID, cards, and signing"),
-            ("user-id", "Create or inspect user identity keypairs"),
+            (
+                "user-id",
+                "Create, inspect, or adopt user identity keypairs",
+            ),
             ("profile", "Show or update self-profile names"),
             ("announce", "Announce identity to the network"),
             (
@@ -1535,6 +1538,15 @@ enum UserIdSub {
     Inspect {
         /// Path of the key file to inspect.
         path: Option<PathBuf>,
+    },
+    /// Adopt an existing user.key (or copy SOURCE_KEY) as this install's owner identity.
+    Adopt {
+        /// Source key file to validate and copy into the install's user.key (mode 0600).
+        #[arg(value_name = "SOURCE_KEY")]
+        source_key: Option<PathBuf>,
+        /// Confirm switching away from a different recorded owner non-interactively.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -3226,6 +3238,42 @@ async fn run(
                 }
                 return Ok(());
             }
+            UserIdSub::Adopt { source_key, yes } => {
+                let report = commands::user_id::adopt(source_key.as_deref(), name, *yes).await?;
+                match format {
+                    OutputFormat::Json => {
+                        x0x::cli::print_value(format, &serde_json::to_value(&report)?)
+                    }
+                    OutputFormat::Text => {
+                        if report.already_matched {
+                            println!(
+                                "Owner identity already matches {} at {}",
+                                report.user_id, report.path
+                            );
+                        } else {
+                            println!(
+                                "Adopted user identity {} at {}",
+                                report.user_id, report.path
+                            );
+                        }
+                        if let Some(words) = &report.user_words {
+                            println!("user_words: {words}");
+                        }
+                        let total_quarantined = report.quarantined_records
+                            + report.quarantined_enrollments
+                            + report.quarantined_pending_applies
+                            + report.quarantined_journal_intents;
+                        if total_quarantined > 0 {
+                            if let Some(dir) = &report.quarantine_dir {
+                                println!(
+                                    "Quarantined {total_quarantined} foreign-owner sync item(s) to {dir}"
+                                );
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
         },
         Commands::Mcp { label } => {
             return commands::mcp::run_stdio(name, api, label).await;
@@ -4860,6 +4908,7 @@ x0x (v{VERSION})
 |   +-- onboard            Recipe teaching another agent to install + DM you
 |   +-- user-id create     Create user identity keypair
 |   +-- user-id inspect    Validate a user identity file (daemonless)
+|   +-- user-id adopt      Adopt an existing or copied user identity keypair
 |   +-- profile           Show stored self-profile names
 |   +-- profile set       Update self-profile names (partial update)
 |   +-- owner agents      List agents certified by this install's owner

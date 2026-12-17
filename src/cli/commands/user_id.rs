@@ -1,7 +1,8 @@
 //! User identity CLI commands.
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 
 use x0x_identity::identity::UserKeypair;
 use x0x_identity::profile::OwnerProfile;
@@ -294,9 +295,10 @@ pub async fn create_with_data_dir(
     if let Some(owner) = &existing_owner {
         if owner.user_id != new_user_id && !rotate_owner {
             anyhow::bail!(
-                "refusing to replace owner {} with {}: one owner per install \
-                 (ADR-0036). Pass --rotate-owner to replace the owner; agent \
-                 certificates are re-issued on the next daemon start.",
+                "refusing to replace owner {} with {}: one owner per install (ADR-0036). \
+                 To adopt an already-copied user.key, run `x0x user-id adopt`. \
+                 To generate a NEW owner key and overwrite user.key, pass --rotate-owner; \
+                 agent certificates are re-issued on the next daemon start.",
                 owner.user_id,
                 new_user_id
             );
@@ -312,17 +314,19 @@ pub async fn create_with_data_dir(
         // cannot read is exactly what rotation is FOR.)
         let existing_key = load_user_keypair_from(&path).await.map_err(|e| {
             anyhow::anyhow!(
-                "existing user key at {} is unreadable ({e}); pass --rotate-owner \
-                 to replace it deliberately",
+                "existing user key at {} is unreadable ({e}); if replacing with an \
+                 already-copied key use `x0x user-id adopt <SOURCE_KEY>`, or pass \
+                 --rotate-owner to generate a NEW key and overwrite user.key",
                 path.display()
             )
         })?;
         let existing_id = hex::encode(existing_key.user_id().as_bytes());
         if existing_id != new_user_id && !rotate_owner {
             anyhow::bail!(
-                "refusing to overwrite user key {} with a different identity \
-                 {}: one owner per install (ADR-0036). Pass --rotate-owner; \
-                 agent certificates are re-issued on the next daemon start.",
+                "refusing to overwrite user key {} with a different identity {}: \
+                 one owner per install (ADR-0036). To adopt an already-copied user.key, \
+                 run `x0x user-id adopt`. To generate a NEW key and overwrite user.key, \
+                 pass --rotate-owner; agent certificates are re-issued on the next daemon start.",
                 existing_id,
                 new_user_id
             );
@@ -408,6 +412,199 @@ pub async fn inspect(input: Option<PathBuf>) -> Result<InspectReport> {
         user_id,
         user_words,
         valid: true,
+    })
+}
+
+/// Report produced by `x0x user-id adopt`.
+#[derive(Debug, serde::Serialize)]
+pub struct AdoptReport {
+    /// Target `user.key` path.
+    pub path: String,
+    /// Full hex-encoded adopted UserId.
+    pub user_id: String,
+    /// Four-word speakable form of the UserId, when derivable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_words: Option<String>,
+    /// Previous recorded owner UserId when switching owners.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_user_id: Option<String>,
+    /// Whether `owner.json` already recorded `user_id`.
+    pub already_matched: bool,
+    /// Whether a `<SOURCE_KEY>` file was copied into `path`.
+    pub copied_source: bool,
+    /// Quarantine directory path when foreign-owner sync state was moved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quarantine_dir: Option<String>,
+    /// Number of foreign register records quarantined.
+    pub quarantined_records: usize,
+    /// Number of foreign device enrollments quarantined.
+    pub quarantined_enrollments: usize,
+    /// Number of foreign pending-apply entries quarantined.
+    pub quarantined_pending_applies: usize,
+    /// Number of foreign journal-intent entries quarantined.
+    pub quarantined_journal_intents: usize,
+}
+
+fn confirm_owner_switch_tty(old_id: &str, new_id: &str, instance: Option<&str>) -> Result<bool> {
+    confirm_owner_switch_with_tty(old_id, new_id, instance, std::io::stdin().is_terminal())
+}
+
+fn confirm_owner_switch_with_tty(
+    old_id: &str,
+    new_id: &str,
+    instance: Option<&str>,
+    is_tty: bool,
+) -> Result<bool> {
+    if !is_tty {
+        let sel = instance
+            .map(|name| format!(" --name {name}"))
+            .unwrap_or_default();
+        anyhow::bail!(
+            "refusing to switch owner from {old_id} to {new_id} without an interactive terminal; \
+             re-run `x0x{sel} user-id adopt --yes` to confirm"
+        );
+    }
+    let mut stderr = std::io::stderr();
+    writeln!(
+        stderr,
+        "This will switch install owner from {old_id} to {new_id} and quarantine foreign-owner sync state."
+    )?;
+    write!(stderr, "Continue? [y/N] ")?;
+    stderr.flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let trimmed = line.trim().to_ascii_lowercase();
+    Ok(matches!(trimmed.as_str(), "y" | "yes"))
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Adopt an existing `user.key` or copy `<SOURCE_KEY>` as this install's owner identity.
+pub async fn adopt(
+    source_key: Option<&Path>,
+    instance: Option<&str>,
+    yes: bool,
+) -> Result<AdoptReport> {
+    let target_key_path = match instance {
+        Some(name) => instance_user_key_path(name)?,
+        None => default_user_key_path()?,
+    };
+    let data_dir = x0x_client::rider::resolve_data_dir(instance)?;
+    adopt_with(
+        target_key_path,
+        data_dir,
+        source_key,
+        instance,
+        yes,
+        daemon_listening,
+        |old_id, new_id| confirm_owner_switch_tty(old_id, new_id, instance),
+    )
+    .await
+}
+
+pub(crate) async fn adopt_with<F, C>(
+    target_key_path: PathBuf,
+    data_dir: PathBuf,
+    source_key: Option<&Path>,
+    instance: Option<&str>,
+    yes: bool,
+    is_daemon_listening: F,
+    confirm_switch: C,
+) -> Result<AdoptReport>
+where
+    F: FnOnce(Option<&str>) -> bool,
+    C: FnOnce(&str, &str) -> Result<bool>,
+{
+    if is_daemon_listening(instance) {
+        let sel = instance
+            .map(|name| format!(" --name {name}"))
+            .unwrap_or_default();
+        anyhow::bail!(
+            "cannot adopt user identity while x0xd is running; stop it first with `x0x{sel} stop`"
+        );
+    }
+
+    let read_path = source_key.unwrap_or(target_key_path.as_path());
+    let keypair = load_user_keypair_from(read_path)
+        .await
+        .with_context(|| format!("invalid user identity file {}", read_path.display()))?;
+    let new_user_id = hex::encode(keypair.user_id().as_bytes());
+    let user_words = four_word_networking::IdentityEncoder::new()
+        .encode_hex(&new_user_id)
+        .ok()
+        .map(|w| w.to_string());
+
+    let _rotate_lock = RotateLock::acquire(&target_key_path).await?;
+
+    let owner_path = OwnerProfile::path_for_key(&target_key_path);
+    let existing_owner = OwnerProfile::load_from(&owner_path)
+        .await
+        .with_context(|| format!("failed to read owner profile at {}", owner_path.display()))?;
+
+    let already_matched = existing_owner
+        .as_ref()
+        .is_some_and(|owner| owner.user_id == new_user_id);
+    let previous_user_id = existing_owner
+        .as_ref()
+        .filter(|owner| owner.user_id != new_user_id)
+        .map(|owner| owner.user_id.clone());
+
+    if let Some(old_id) = previous_user_id.as_deref() {
+        if !yes && !confirm_switch(old_id, &new_user_id)? {
+            anyhow::bail!("aborted owner switch from {old_id} to {new_user_id}");
+        }
+    }
+
+    let copied_source = match source_key {
+        Some(src) if !same_file_path(src, &target_key_path) => {
+            save_user_keypair_to(&keypair, &target_key_path)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to write user keypair to {}",
+                        target_key_path.display()
+                    )
+                })?;
+            true
+        }
+        _ => false,
+    };
+
+    let quarantined =
+        crate::owner_sync::quarantine_foreign_owner_state(&data_dir, &keypair.user_id())
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to quarantine foreign owner sync state: {e}"))?;
+
+    if !already_matched {
+        let owner = OwnerProfile {
+            user_id: new_user_id.clone(),
+            human_name: None,
+        };
+        owner.save_to(&owner_path).await.with_context(|| {
+            format!("failed to write owner profile to {}", owner_path.display())
+        })?;
+    }
+
+    Ok(AdoptReport {
+        path: target_key_path.display().to_string(),
+        user_id: new_user_id,
+        user_words,
+        previous_user_id,
+        already_matched,
+        copied_source,
+        quarantine_dir: quarantined.quarantine_dir.map(|p| p.display().to_string()),
+        quarantined_records: quarantined.records_moved,
+        quarantined_enrollments: quarantined.enrollments_moved,
+        quarantined_pending_applies: quarantined.pending_applies_moved,
+        quarantined_journal_intents: quarantined.journal_intents_moved,
     })
 }
 
@@ -793,5 +990,264 @@ mod tests {
                 )
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn adopt_existing_and_source_key_and_refuses_when_daemon_running_or_unconfirmed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let key_path = temp_dir.path().join("user.key");
+        let data_dir = temp_dir.path().join("data");
+        let source_path = temp_dir.path().join("source.key");
+
+        create_with_data_dir(
+            Some(key_path.clone()),
+            Some(data_dir.clone()),
+            Some(SEED_A),
+            false,
+        )
+        .await
+        .unwrap();
+        let owner_a = load_user_keypair_from(&key_path).await.unwrap();
+        let owner_path = OwnerProfile::path_for_key(&key_path);
+        let mut prof_a = OwnerProfile::load_from(&owner_path).await.unwrap().unwrap();
+        prof_a.human_name = Some("Old Owner".to_string());
+        prof_a.save_to(&owner_path).await.unwrap();
+
+        let seed_b_bytes = hex::decode(SEED_B).unwrap();
+        let owner_b = UserKeypair::from_seed(seed_b_bytes.as_slice().try_into().unwrap()).unwrap();
+        save_user_keypair_to(&owner_b, &source_path).await.unwrap();
+
+        let err_running = adopt_with(
+            key_path.clone(),
+            data_dir.clone(),
+            Some(&source_path),
+            None,
+            true,
+            |_| true,
+            |_, _| Ok(true),
+        )
+        .await
+        .expect_err("must refuse while daemon is listening");
+        assert!(err_running.to_string().contains("stop"), "{err_running}");
+
+        let bad_source = temp_dir.path().join("bad.key");
+        tokio::fs::write(&bad_source, b"not-a-key").await.unwrap();
+        let err_corrupt = adopt_with(
+            key_path.clone(),
+            data_dir.clone(),
+            Some(&bad_source),
+            None,
+            true,
+            |_| false,
+            |_, _| Ok(true),
+        )
+        .await
+        .expect_err("corrupt source key must fail before write");
+        assert!(err_corrupt.to_string().contains("invalid"), "{err_corrupt}");
+        assert_eq!(
+            load_user_keypair_from(&key_path).await.unwrap().user_id(),
+            owner_a.user_id()
+        );
+
+        let err_unconfirmed = adopt_with(
+            key_path.clone(),
+            data_dir.clone(),
+            Some(&source_path),
+            None,
+            false,
+            |_| false,
+            |old, new| {
+                assert_eq!(old, hex::encode(owner_a.user_id().as_bytes()));
+                assert_eq!(new, hex::encode(owner_b.user_id().as_bytes()));
+                Ok(false)
+            },
+        )
+        .await
+        .expect_err("declined switch must refuse");
+        assert!(err_unconfirmed.to_string().contains("aborted"));
+        assert_eq!(
+            OwnerProfile::load_from(&owner_path)
+                .await
+                .unwrap()
+                .unwrap()
+                .user_id,
+            hex::encode(owner_a.user_id().as_bytes())
+        );
+
+        let err_non_tty = adopt_with(
+            key_path.clone(),
+            data_dir.clone(),
+            Some(&source_path),
+            None,
+            false,
+            |_| false,
+            |old, new| confirm_owner_switch_with_tty(old, new, None, false),
+        )
+        .await
+        .expect_err("non-TTY without --yes must refuse switch");
+        assert!(err_non_tty.to_string().contains("--yes"), "{err_non_tty}");
+
+        let store = crate::owner_sync::OwnerSyncStore::load(&data_dir)
+            .await
+            .unwrap();
+        let foreign_names = crate::owner_sync::VersionedRecord::sign(
+            crate::owner_sync::SyncKind::MachineNames,
+            &hex::encode([0x11u8; 32]),
+            &crate::owner_sync::SyncValue::MachineNames {
+                display_name: Some("old-machine".to_string()),
+                machine_name: None,
+            },
+            crate::owner_sync::RecordClock {
+                version: 1,
+                signed_at_ms: 1_000,
+                writer_machine: [0x11; 32],
+            },
+            &owner_a,
+        )
+        .unwrap();
+        let foreign_home = crate::owner_sync::VersionedRecord::sign(
+            crate::owner_sync::SyncKind::HomePointer,
+            crate::owner_sync::HOME_POINTER_KEY,
+            &crate::owner_sync::SyncValue::HomePointer {
+                group_id: "old-home".to_string(),
+                policy: crate::groups::GroupPolicy::default(),
+                roster: Vec::new(),
+                primary_agent: "old-agent".to_string(),
+                provisioned_at_ms: 1_000,
+            },
+            crate::owner_sync::RecordClock {
+                version: 1,
+                signed_at_ms: 1_000,
+                writer_machine: [0x11; 32],
+            },
+            &owner_a,
+        )
+        .unwrap();
+        store
+            .commit_batch(vec![foreign_names, foreign_home], &owner_a.user_id())
+            .await
+            .unwrap();
+        store
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    x0x_identity::identity::MachineId([0x22; 32]),
+                    &owner_b,
+                    2_000,
+                    None,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        drop(store);
+
+        let report = adopt_with(
+            key_path.clone(),
+            data_dir.clone(),
+            Some(&source_path),
+            None,
+            true,
+            |_| false,
+            |_, _| Ok(false),
+        )
+        .await
+        .unwrap();
+        assert!(!report.already_matched);
+        assert!(report.copied_source);
+        assert_eq!(report.user_id, hex::encode(owner_b.user_id().as_bytes()));
+        assert_eq!(
+            report.previous_user_id.as_deref(),
+            Some(hex::encode(owner_a.user_id().as_bytes()).as_str())
+        );
+        assert_eq!(report.quarantined_records, 2);
+        assert!(report.quarantine_dir.is_some());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let updated_owner = OwnerProfile::load_from(&owner_path).await.unwrap().unwrap();
+        assert_eq!(
+            updated_owner.user_id,
+            hex::encode(owner_b.user_id().as_bytes())
+        );
+        assert!(updated_owner.human_name.is_none());
+
+        let reloaded = crate::owner_sync::OwnerSyncStore::load(&data_dir)
+            .await
+            .unwrap();
+        assert!(
+            reloaded
+                .is_enrolled(
+                    &x0x_identity::identity::MachineId([0x22; 32]),
+                    &owner_b.user_id(),
+                )
+                .await
+        );
+        assert!(reloaded
+            .stored_value(
+                crate::owner_sync::SyncKind::HomePointer,
+                crate::owner_sync::HOME_POINTER_KEY,
+            )
+            .await
+            .is_none());
+
+        let idempotent = adopt_with(
+            key_path.clone(),
+            data_dir.clone(),
+            None,
+            None,
+            false,
+            |_| false,
+            |_, _| panic!("matching adopt must not prompt"),
+        )
+        .await
+        .unwrap();
+        assert!(idempotent.already_matched);
+        assert!(!idempotent.copied_source);
+        assert_eq!(idempotent.quarantined_records, 0);
+
+        tokio::fs::remove_file(&owner_path).await.unwrap();
+        let adopted_missing_owner = adopt_with(
+            key_path,
+            data_dir,
+            None,
+            None,
+            false,
+            |_| false,
+            |_, _| panic!("missing owner.json must not prompt"),
+        )
+        .await
+        .unwrap();
+        assert!(!adopted_missing_owner.already_matched);
+        assert_eq!(
+            OwnerProfile::load_from(&owner_path)
+                .await
+                .unwrap()
+                .unwrap()
+                .user_id,
+            hex::encode(owner_b.user_id().as_bytes())
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatch_create_wording_names_adopt_first_and_explains_rotate_overwrites() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("user.key");
+        create(Some(path.clone()), Some(SEED_A), false)
+            .await
+            .unwrap();
+
+        let err = create(Some(path), Some(SEED_B), false)
+            .await
+            .expect_err("different owner refuses")
+            .to_string();
+        let adopt_pos = err.find("x0x user-id adopt").expect("names adopt");
+        let rotate_pos = err.find("--rotate-owner").expect("names rotate");
+        assert!(adopt_pos < rotate_pos, "adopt must precede rotate: {err}");
+        assert!(err.contains("NEW") && err.contains("overwrite"), "{err}");
     }
 }

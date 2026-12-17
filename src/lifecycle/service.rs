@@ -262,6 +262,14 @@ impl DoctorCheck {
             evidence: None,
         }
     }
+
+    fn fail_with(detail: impl Into<String>, evidence: serde_json::Value) -> Self {
+        Self {
+            status: DoctorCheckStatus::Fail,
+            detail: detail.into(),
+            evidence: Some(evidence),
+        }
+    }
 }
 
 /// Machine-readable `x0x doctor` summary (#1382 / M1).
@@ -919,8 +927,53 @@ pub(crate) fn doctor_unreachable_with_output(
     bundle: Option<Option<&Path>>,
     out: &mut dyn Write,
 ) -> Result<()> {
+    let key_path = match name {
+        Some(instance) => crate::cli::commands::user_id::instance_user_key_path(instance).ok(),
+        None => crate::cli::commands::user_id::default_user_key_path().ok(),
+    };
+    doctor_unreachable_with_key_path(format, name, err, bundle, key_path.as_deref(), out)
+}
+
+fn down_key_health_check(key_path: &Path, name: Option<&str>) -> Option<DoctorCheck> {
+    let owner_path = x0x_identity::profile::OwnerProfile::path_for_key(key_path);
+    let owner_bytes = std::fs::read(&owner_path).ok()?;
+    let owner: x0x_identity::profile::OwnerProfile = serde_json::from_slice(&owner_bytes).ok()?;
+    let key_bytes = std::fs::read(key_path).ok()?;
+    let keypair = x0x_identity::storage::deserialize_user_keypair(&key_bytes).ok()?;
+    let key_user_id = hex::encode(keypair.user_id().as_bytes());
+    if owner.user_id == key_user_id {
+        return None;
+    }
+    let sel = name.map(|n| format!(" --name {n}")).unwrap_or_default();
+    Some(DoctorCheck::fail_with(
+        format!(
+            "owner.json ({}) disagrees with {} ({}); run `x0x{sel} user-id adopt` to adopt the key on disk",
+            owner.user_id,
+            key_path.display(),
+            key_user_id
+        ),
+        serde_json::json!({
+            "owner_user_id": owner.user_id,
+            "key_user_id": key_user_id,
+            "user_key_path": key_path,
+            "owner_profile_path": owner_path,
+        }),
+    ))
+}
+
+pub(crate) fn doctor_unreachable_with_key_path(
+    format: OutputFormat,
+    name: Option<&str>,
+    err: &anyhow::Error,
+    bundle: Option<Option<&Path>>,
+    key_path: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<()> {
     let detail = format!("daemon not reachable: {err:#}");
     let mut report = unreachable_doctor_report(detail.clone());
+    if let Some(check) = key_path.and_then(|path| down_key_health_check(path, name)) {
+        report.key_health = check;
+    }
     let instance_dir = dirs::data_dir().map(|data| match name {
         Some(name) => data.join(format!("x0x-{name}")),
         None => data.join("x0x"),
@@ -4230,6 +4283,50 @@ mod tests {
                 "stdout report matches the bundle"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn doctor_unreachable_prints_read_only_adopt_hint_on_owner_mismatch() {
+        let err = match DaemonClient::new(
+            Some("absent-instance-doctor-adopt-hint"),
+            None,
+            crate::cli::OutputFormat::Text,
+        ) {
+            Ok(_) => panic!("named instance without api.port must fail discovery"),
+            Err(e) => e,
+        };
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let key_path = dir.path().join("user.key");
+        let kp_a = x0x_identity::identity::UserKeypair::from_seed(&[0x31; 32]).unwrap();
+        let kp_b = x0x_identity::identity::UserKeypair::from_seed(&[0x32; 32]).unwrap();
+        x0x_identity::storage::save_user_keypair_to(&kp_b, &key_path)
+            .await
+            .unwrap();
+        let owner_path = x0x_identity::profile::OwnerProfile::path_for_key(&key_path);
+        x0x_identity::profile::OwnerProfile {
+            user_id: hex::encode(kp_a.user_id().as_bytes()),
+            human_name: None,
+        }
+        .save_to(&owner_path)
+        .await
+        .unwrap();
+
+        let key_before = std::fs::read(&key_path).unwrap();
+        let owner_before = std::fs::read(&owner_path).unwrap();
+        let mut stdout = Vec::new();
+        let result = doctor_unreachable_with_key_path(
+            crate::cli::OutputFormat::Text,
+            None,
+            &err,
+            None,
+            Some(&key_path),
+            &mut stdout,
+        );
+        assert!(result.is_err());
+        let text = String::from_utf8(stdout).expect("utf-8");
+        assert!(text.contains("x0x user-id adopt"), "{text}");
+        assert_eq!(std::fs::read(&key_path).unwrap(), key_before);
+        assert_eq!(std::fs::read(&owner_path).unwrap(), owner_before);
     }
 
     /// #1997 review finding 2: when the bundle write fails (unwritable
