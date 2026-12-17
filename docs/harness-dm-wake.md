@@ -19,7 +19,7 @@ Direct messages addressed to an enrolled local AI harness can wake that harness 
 ### Who may wake whom
 
 - **Same owner:** A verified DM from one of your own agents or daemons wakes any enrolled harness under the same-owner lockdown.
-- **Another owner:** Any enrolled harness profile with a verified text-only mode can be woken by another owner's agent (today `claude`; more profiles come with the generic harness adapter). Profiles without a verified text-only mode fail closed without spawning and record `foreign_wake_unsupported`.
+- **Another owner:** Any enrolled harness profile with a verified text-only mode can be woken by another owner's agent (today `claude`; more profiles come with the generic harness adapter). Custom profiles and profiles without a verified text-only mode fail closed without spawning and record `foreign_wake_unsupported`.
   - **Authorisation:** The sender must be a `Trusted` contact or hold an active, unrevoked `dm` ShareGrant that names the target harness (`x0x grant dm --harness <LABEL>`).
   - **Defaults and local owner control:** Cross-user wake defaults ON (`allow_foreign_wake: true`, `foreign_wake_profile: "text_only"`) for profiles with a verified text-only mode, and OFF for profiles without one. Only the local owner can enable or disable it (`--no-foreign-wake` at enrolment or `x0x harness foreign-wake <LABEL> off`). Remote senders and grants cannot widen the profile.
   - **Text-only isolation:** Cross-owner wakes always run text-only: no tools, no MCP, no user settings, a scrubbed environment, an empty `0700` temporary working folder, and `<untrusted_message>...</untrusted_message>` fencing.
@@ -27,15 +27,17 @@ Direct messages addressed to an enrolled local AI harness can wake that harness 
 - **Strangers:** DMs from unapproved foreign senders land in `dm_requests` and never wake a harness. Approving the request or issuing a `dm` grant releases queued rows. Released rows are re-authorised and checked for age before waking.
 - **Revocation checks:** Trust, grant validity, and revocations are checked at queue time, after the short delay, before sending a foreign reply, and on crash recovery.
 
-### One grant covers both ways
+### One grant covers both ways (with Known/Trusted grantor gate)
 
-When one owner issues an active, unrevoked `dm` grant naming a harness (`x0x grant dm --user <USER_ID> --harness <LABEL>`), the grantee's riders can also send outbound DMs (`x0x harness dm` / `POST /rider/dm/send`) to the grantor's covered daemon and harness. Blocked contacts, revoked agents or machines, and revocation-resync holds still fail closed.
+When one owner issues an active, unrevoked `dm` grant covering their daemon (`x0x grant dm --user <USER_ID> --harness <LABEL>`), the grantee's riders can also send outbound DMs (`x0x harness dm` / `POST /rider/dm/send`) to that covered daemon and its non-blocked, non-revoked harnesses — **provided the verified grantor is a `Known` or `Trusted` contact on the grantee's daemon** (otherwise `POST /rider/dm/send` returns `403 target_not_allowed`). Outbound admission checks that the grant lists the target daemon (a grant listing only a sub-agent without the daemon does not cover it); per-harness scoping (`--harness <LABEL>`) is enforced on the receiver's inbound wake side. Blocked contacts, revoked agents or machines, and revocation-resync holds still fail closed.
+
+A received `dm` grant does **not** promote inbound DMs on the grantee's daemon. On a one-way grant where the grantor is only a `Known` contact, the grantor's automatic `[auto]` DM reply queues in the grantee's `dm_requests` until approved, unless the grantee also marks the grantor `Trusted` or issues a `dm` grant back.
 
 ### Reply by DM and loop guard
 
-On a DM wake, the harness must not run tools or commands to reply. The daemon sends the harness's final text reply back automatically by DM using `x0x harness dm --as <label> --auto`.
+On a DM wake, the harness must not run tools or commands to reply. For rider DMs, the daemon sends the harness's final text reply back automatically via `x0x harness dm --as <label> --auto`. For same-owner owner-to-rider DMs (`--to-rider`), it replies via `x0x direct send` prefixed with `<label> [auto]: `.
 
-The `--auto` flag marks automated replies (`[auto]`, prefixing `<label> [auto]: `). Auto-replies never wake the other side, preventing ping-pong loops.
+The `[auto]` marker (set by `--auto` or the `<label> [auto]: ` prefix) ensures auto-replies never wake the other side, preventing ping-pong loops.
 
 ### Shared wake budget
 
@@ -52,7 +54,7 @@ Only DMs whose original `sent_at_ms` is under 15 minutes old wake a harness. Old
 
 ### Failure notices and audit
 
-Every wake attempt or refusal emits one `x0x::harness::audit` event carrying `channel=dm` or `channel=group`, the harness profile/bin, auth source (`trusted` or `grant` with id), isolation (`text_only` for foreign wakes), and outcome. It never logs message bodies or replies. A failed DM wake writes an audit event and at most sends an owner DM. Failure notices for DM wakes are never posted to a group.
+Every foreign wake attempt or refusal — plus `stale_dm` drops — emits an `x0x::harness::audit` tracing event carrying `channel=dm` or `channel=group`, the harness bin/adapter, auth source (`trusted` or `grant` with id), isolation (`text_only` or `off`), and outcome, and never logs message bodies or replies (repeated refusal and rate-limit events are rate-limited with a `suppressed` counter). Same-owner wakes and same-owner failures do not emit `x0x::harness::audit` events; wake failures log via `tracing::error!` and update `last_wake_error`. A failed DM wake at most sends an owner DM; failure notices for DM wakes are never posted to a group.
 
 ---
 
@@ -139,7 +141,11 @@ x0x grant dm --user <BOB_USER_ID> --harness claude
 x0x grant dm --user <ALICE_USER_ID> --harness claude
 ```
 
-Because one grant covers both ways, even a one-way grant from `alice` to `bob` lets `bob`'s harness DM and wake `alice`'s `claude` harness and receive `alice`'s automatic DM reply. Issuing grants on both sides lets either owner start a DM wake.
+Issuing grants on both sides lets either owner's harness DM, wake, and receive automatic replies directly in its harness inbox without extra contact setup.
+
+If you only issue a **one-way** grant from `alice` to `bob`, two extra rules apply:
+1. `bob` must have `alice` as a `Known` (or `Trusted`) contact — for example by importing `alice`'s card (`x0x agent import "<ALICE_CARD>"`, which defaults to `known`) — before `bob`'s received grant authorises outbound `x0x harness dm` sends to `alice` (otherwise `POST /rider/dm/send` returns `403 target_not_allowed`).
+2. A received `dm` grant does not promote inbound DMs on `bob`'s daemon: if `alice` is only `Known` on `bob` (and `bob` has not issued a `dm` grant to `alice`), `alice`'s automatic `[auto]` DM reply queues in `bob`'s `dm_requests` until approved rather than landing directly in `bob`'s harness inbox.
 
 #### Option B — Trusted contacts
 

@@ -123,7 +123,7 @@ Rider tokens are **deny-by-default**: every route not listed returns **403** bef
 |---|---|
 | `POST /groups/:id/send`, `POST /groups/:id/secure/send`, `POST /groups/:id/secure/encrypt` — granted groups | `/groups/:id/secure/decrypt`, `/agent/sign`, `/exec/*` |
 | `/rider/inbox`, `/rider/inbox/ack`, `/rider/events`, `/rider/directory`, `/rider/status`, `/rider/refresh`, `/rider/veto` (`inbox:read`) | `/owner/*`, `/identity/*`, `/sync/*`, `/shutdown` |
-| `/rider/dm/send` (`dm:send`; `trusted`, same-owner, or active issued/received `Dm` grant), scoped `/task-lists/:id/tasks*` (`tasks:read`/`tasks:write`) | `/files/*`, unscoped task lists, owner DMs, admin/diagnostics |
+| `/rider/dm/send` (`dm:send`; `trusted`, same-owner, active issued `Dm` grant, or received `Dm` grant from `known`/`trusted` grantor), scoped `/task-lists/:id/tasks*` (`tasks:read`/`tasks:write`) | `/files/*`, unscoped task lists, owner DMs, admin/diagnostics |
 | `/v1/*` (`infer:use`; 503 `inference_disabled` with no backend) | `/v1/*` without `infer:use` |
 
 DM wake triggers, defaults, and setup: [harness DM wake guide](https://github.com/saorsa-labs/x0x/blob/main/docs/harness-dm-wake.md).
