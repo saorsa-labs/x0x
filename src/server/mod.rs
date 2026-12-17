@@ -141,10 +141,11 @@ use routes::{
     KV_STORE_DELTA_DM_PREFIX,
 };
 use sse::{direct_events_sse, events_sse, peer_events_handler, presence_events, SseEvent};
+pub(crate) use state::resolve_daemon_data_dir_in;
 pub use state::{
-    default_api_address, default_bind_address, default_data_dir, validate_instance_name,
-    DaemonConfig, DaemonGroupsConfig, DaemonReportConfig, InstanceName, ServeOptions, ServerHandle,
-    DEFAULT_QUIC_PORT,
+    default_api_address, default_bind_address, default_data_dir, default_data_dir_for_instance,
+    resolve_daemon_data_dir, validate_instance_name, DaemonConfig, DaemonGroupsConfig,
+    DaemonReportConfig, InstanceName, ServeOptions, ServerHandle, DEFAULT_QUIC_PORT,
 };
 use state::{effective_self_update_enabled, AppState};
 

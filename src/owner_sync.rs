@@ -4513,6 +4513,25 @@ impl From<std::io::Error> for ClassifiedSyncError {
     }
 }
 
+async fn record_session_outcome(
+    store: &OwnerSyncStore,
+    peer: &MachineId,
+    result: &Result<SessionSummary, ClassifiedSyncError>,
+) {
+    match result {
+        Ok(_) => {
+            store
+                .set_session_status_with_error_class(peer, true, None)
+                .await;
+        }
+        Err(e) => {
+            store
+                .set_session_status_with_error_class(peer, false, Some(e.class()))
+                .await;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_sync_session_with_recheck<S, R, F>(
     budget: Duration,
@@ -5704,7 +5723,7 @@ impl OwnerSyncService {
                 &peer,
             )
             .await;
-        match result {
+        match &result {
             Ok(summary) => {
                 tracing::debug!(
                     target: "x0x::owner_sync",
@@ -5715,24 +5734,18 @@ impl OwnerSyncService {
                     shipped = summary.shipped,
                     "Tier-1 sync session complete"
                 );
-                self.store
-                    .set_session_status_with_error_class(&peer, true, None)
-                    .await;
             }
             Err(e) => {
-                let error_class = e.class();
                 tracing::warn!(
                     target: "x0x::owner_sync",
                     machine = %hex::encode(peer.0),
-                    error_class = error_class,
+                    error_class = e.class(),
                     error = %e.error,
                     "Tier-1 sync session failed (fail closed)"
                 );
-                self.store
-                    .set_session_status_with_error_class(&peer, false, Some(error_class))
-                    .await;
             }
         }
+        record_session_outcome(&self.store, &peer, &result).await;
     }
 
     /// Dial the enrolled `machine` by its id, on the verified enrollment
@@ -5845,25 +5858,18 @@ impl OwnerSyncService {
                 &peer,
             )
             .await;
+        record_session_outcome(&self.store, &peer, &result).await;
         match result {
-            Ok(summary) => {
-                self.store
-                    .set_session_status_with_error_class(&peer, true, None)
-                    .await;
-                Ok(summary)
-            }
+            Ok(summary) => Ok(summary),
             Err(e) => {
                 let error_class = e.class();
-                tracing::warn!(
+                tracing::debug!(
                     target: "x0x::owner_sync",
                     machine = %hex::encode(peer.0),
                     error_class = error_class,
                     error = %e.error,
                     "Tier-1 sync session failed (fail closed)"
                 );
-                self.store
-                    .set_session_status_with_error_class(&peer, false, Some(error_class))
-                    .await;
                 Err((error_class, e.error.to_string()))
             }
         }
@@ -12637,16 +12643,48 @@ mod issue_1055_tests {
         let (mut rb, mut wb) = tokio::io::split(sb);
         let m1 = machine(1);
         let m2 = machine(2);
+        reloaded_a
+            .set_session_status_with_error_class(&m2, false, Some("record_owner_mismatch"))
+            .await;
         let (res_a, res_b) = tokio::join!(
-            run_sync_session(&mut wa, &mut ra, &reloaded_a, &new_owner, &m1, &m2, |_| {}),
-            run_sync_session(&mut wb, &mut rb, &store_b, &new_owner, &m2, &m1, |_| {})
+            run_sync_session_with_recheck_classified(
+                Duration::from_secs(5),
+                &mut wa,
+                &mut ra,
+                &reloaded_a,
+                None,
+                &new_owner,
+                &m1,
+                &m2,
+                |_| {}
+            ),
+            run_sync_session_with_recheck_classified(
+                Duration::from_secs(5),
+                &mut wb,
+                &mut rb,
+                &store_b,
+                None,
+                &new_owner,
+                &m2,
+                &m1,
+                |_| {}
+            )
         );
+        record_session_outcome(&reloaded_a, &m2, &res_a).await;
         assert!(res_a.is_ok(), "session a must succeed: {res_a:?}");
         assert!(res_b.is_ok(), "session b must succeed: {res_b:?}");
-        reloaded_a
-            .set_session_status_with_error_class(&machine(2), true, None)
-            .await;
-        assert!(reloaded_a.session_statuses().await[&machine(2).0].last_session_ok);
+        assert_eq!(
+            store_b
+                .stored_value(SyncKind::MachineNames, &hex::encode(m2.0))
+                .await,
+            Some(names_value("new-name"))
+        );
+        assert!(reloaded_a.session_statuses().await[&m2.0].last_session_ok);
+        assert!(reloaded_a
+            .session_error_classes()
+            .await
+            .get(&m2.0)
+            .is_none());
     }
 
     #[tokio::test]
