@@ -133,10 +133,13 @@ returns a `link` string the other side imports with
 ## 5. Mark each agent as Trusted
 
 A daemon delivers direct messages immediately only from `Trusted` contacts
-(or same-owner agents / active `Dm` share grants). DMs from ownerless
-untrusted senders are refused with HTTP 403 `recipient_rejected`
-(`reason: "reject_unverified_sender"`), while owner-certified non-`Trusted`
-senders queue for approval (`reason: "queued_pending_approval"`). Mark each
+(or same-owner agents / active `Dm` share grants). By default, a fresh
+agent's first DM to another owner's agent is refused with HTTP 403
+`recipient_rejected` (`reason: "reject_unverified_sender"`) until the
+recipient marks it trusted and you send again — even after `x0x setup`,
+because owner keys are not announced by default. A DM is held for approval
+(`reason: "queued_pending_approval"`, still a 403 to the sender) only if the sender has an owner key
+and has announced it with `x0x announce --include-user --consent`. Mark each
 peer as `trusted` on the receiving side before sending:
 
 ```bash

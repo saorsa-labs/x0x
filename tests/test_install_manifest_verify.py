@@ -474,6 +474,10 @@ class InstallManifestVerifyTests(unittest.TestCase):
             fake_bin / "uname",
             '#!/usr/bin/env sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n',
         )
+        write_executable(
+            fake_bin / "getconf",
+            '#!/usr/bin/env sh\ncase "$1" in GNU_LIBC_VERSION) echo "glibc 2.39" ;; *) exit 1 ;; esac\n',
+        )
         if fast_sleep:
             write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
 

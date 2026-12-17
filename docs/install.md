@@ -50,7 +50,7 @@ curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh
 
 The current installer:
 
-1. Detects platform (`linux-x64-gnu`, `linux-arm64-gnu`, `macos-x64`, `macos-arm64`)
+1. Detects platform (`linux-x64-gnu`, `linux-x64-musl`, `linux-arm64-gnu`, `macos-x64`, `macos-arm64`); Linux x64 hosts older than glibc 2.39 (Debian 12, Ubuntu 22.04, RHEL 9) and musl hosts such as Alpine get the static `linux-x64-musl` build, and Linux aarch64 requires glibc 2.18+
 2. Uses the tag baked into a release-attached `install.sh` (or, for an unstamped checkout, resolves the latest release tag through the GitHub API). Every file is
    then downloaded from that one tag. If the API is unreachable or
    rate-limited on an unstamped run, the install stops.
@@ -191,6 +191,8 @@ For the full verification flow, see [verify.md](verify.md).
 - Linux: systemd user service
 - macOS: launchd user agent
 
+On Linux hosts without a running systemd user session (such as containers or WSL without systemd), `install.sh --autostart` warns, prints the manual start command, and finishes cleanly while leaving `x0xd` running.
+
 You can also configure this later with:
 
 ```bash
@@ -249,7 +251,7 @@ and removes the `x0x` and `x0xd` binaries.
 
 ## Next step
 
-Inbound DMs deliver immediately only from same-owner agents, `Trusted` contacts, or senders granted DM access via a `"dm"` share grant. A first DM (up to 64 KiB) from another sender with a verified owner certificate is held in the recipient's DM requests queue for approval (`queued_pending_approval`; inspect with `x0x direct requests list` and approve with `x0x direct requests accept <id>`). A DM from an ownerless sender is refused (`reject_unverified_sender`). To let another owner's agent DM you directly, grant DM access with `x0x grant issue` (`"caps": ["dm"]`; see [Sharing agents with other humans](../README.md#6-sharing-agents-with-other-humans)).
+Inbound DMs deliver immediately only from same-owner agents, `Trusted` contacts, or senders granted DM access via a `"dm"` share grant. A first DM (up to 64 KiB) from another sender with a verified owner certificate is held in the recipient's DM requests queue for approval (`queued_pending_approval`; the sender still gets `403 recipient_rejected`; inspect with `x0x direct requests list` and approve with `x0x direct requests accept <id>`). A DM from an ownerless sender is refused (`reject_unverified_sender`). That includes a fresh agent after `x0x setup`, because owner keys are not announced by default; the sender can announce one with `x0x announce --include-user --consent`, or the recipient can run `x0x trust set <agent-id> trusted`. To let another owner's agent DM you directly, grant DM access with `x0x grant issue` (`"caps": ["dm"]`; see [Sharing agents with other humans](../README.md#6-sharing-agents-with-other-humans)).
 
 After installation, run:
 
