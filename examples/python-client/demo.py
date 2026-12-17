@@ -48,6 +48,7 @@ from x0x_client import (
     RecipientUndiscovered,
     RecipientUnknown,
     RecipientUpgradeRequired,
+    SendReceipt,
     X0xClient,
     X0xError,
     X0xTimeout,
