@@ -2503,3 +2503,403 @@ async fn rest_validates_wake_budget_caps_and_keeps_existing_saved_entries() {
         WakeAcquireOutcome::RateLimited(_)
     ));
 }
+
+#[tokio::test]
+async fn grant_dm_with_harness_flag_wakes_only_named_harness_and_errors_on_unknown_label() {
+    let rig = ForeignProdRig::new().await;
+    let grantee = rig.peer();
+    rig.announce_and_bind(&grantee).await;
+
+    // Certify both harness sub-agents in the owner issuance journal, as `x0x harness enrol` does.
+    let jp = rig.state.agent.cert_journal_path().unwrap();
+    for (label, kp) in [("claude", &rig.claude_sub), ("other", &rig.other_sub)] {
+        let cert = AgentCertificate::issue(&rig.owner, kp).unwrap();
+        let rec = x0x::profile::IssuedCertRecord::from_cert_with_mode(
+            &rig.owner.user_id(),
+            &cert,
+            x0x::profile::CertMode::Acp,
+            Some(label.to_string()),
+        )
+        .unwrap();
+        x0x::profile::IssuedCertRecord::append(jp, &rec)
+            .await
+            .unwrap();
+    }
+
+    let mut claude_entry = test_entry("claude", &rig.claude_sub_hex, GROUP, true);
+    claude_entry.wake_delay_secs = 0;
+    let mut other_entry = test_entry("other", &rig.other_sub_hex, GROUP, true);
+    other_entry.wake_delay_secs = 0;
+
+    {
+        let mut reg = rig.state.harness_registry.lock().await;
+        reg.upsert(claude_entry.clone()).await.unwrap();
+        reg.upsert(other_entry.clone()).await.unwrap();
+    }
+
+    let app = axum::Router::new()
+        .route("/owner/harnesses", axum::routing::get(owner_harnesses_list))
+        .route(
+            "/grants",
+            axum::routing::post(crate::server::routes::grants_issue),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&rig.state),
+            crate::server::auth::auth_middleware,
+        ))
+        .with_state(Arc::clone(&rig.state));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let client = crate::cli::DaemonClient::new_in(
+        None,
+        Some(&url),
+        Some("test-token"),
+        rig.dir.path(),
+        crate::cli::OutputFormat::Text,
+    )
+    .unwrap();
+
+    // Unknown harness label must error clearly and issue no grant.
+    let err = crate::cli::commands::grant::dm(
+        &client,
+        Some(&grantee.user_hex),
+        None,
+        None,
+        &[],
+        &["unknown-label".to_string()],
+        false,
+        true,
+    )
+    .await
+    .expect_err("unknown harness label must fail");
+    assert!(err.to_string().contains("unknown-label"), "{err}");
+    assert!(
+        rig.grants
+            .grants(x0x::share_grant::GrantRole::Issued)
+            .is_empty(),
+        "unknown harness label must not issue a grant"
+    );
+
+    // Grant DM access naming only `--harness claude`.
+    crate::cli::commands::grant::dm(
+        &client,
+        Some(&grantee.user_hex),
+        None,
+        None,
+        &[],
+        &["claude".to_string()],
+        false,
+        true,
+    )
+    .await
+    .expect("grant dm --harness claude succeeds");
+
+    server.abort();
+
+    let issued = rig.grants.grants(x0x::share_grant::GrantRole::Issued);
+    assert_eq!(issued.len(), 1);
+    assert!(issued[0].agents.contains(&rig.state.agent.agent_id()));
+    assert!(issued[0].agents.contains(&rig.claude_sub.agent_id()));
+    assert!(!issued[0].agents.contains(&rig.other_sub.agent_id()));
+
+    assert_eq!(
+        rig.authorize(&claude_entry, &grantee, None).await,
+        ForeignWakeDecision::Allow {
+            sender_user_id: Some(grantee.user_hex.clone())
+        }
+    );
+    assert_eq!(
+        rig.authorize(&other_entry, &grantee, None).await,
+        ForeignWakeDecision::Deny {
+            reason: "refused_untrusted_sender"
+        }
+    );
+
+    // Drive the production supervisor loop with mentions to BOTH harnesses.
+    let harnesses_path = rig.dir.path().join("grant-dm-harness-wake.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(claude_entry).await.unwrap();
+    reg.upsert(other_entry).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(ProdAuthRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (wake_tx, _) = tokio::sync::broadcast::channel(32);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: hex::encode(rig.state.agent.agent_id().as_bytes()),
+        registry: Arc::clone(&registry),
+        wake_tx: wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    insert_encrypted_mention_row(
+        &rig.history,
+        GROUP,
+        "grant-dm-other",
+        &grantee.daemon_hex,
+        None,
+        &rig.other_sub_hex,
+        "ping other",
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    insert_encrypted_mention_row(
+        &rig.history,
+        GROUP,
+        "grant-dm-claude",
+        &grantee.daemon_hex,
+        None,
+        &rig.claude_sub_hex,
+        "ping claude",
+        now_ms + 1,
+        now_ms + 1,
+        Direction::Inbound,
+    );
+    let _ = wake_tx.send(());
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert!(!wakes[0].same_owner);
+    assert_eq!(wakes[0].body, "ping claude");
+    assert_eq!(wakes[0].daemon_agent_id, grantee.daemon_hex);
+    {
+        let reg_guard = registry.lock().await;
+        assert_eq!(
+            reg_guard.wake_timestamps.get("claude").map(Vec::len),
+            Some(1)
+        );
+        assert!(reg_guard
+            .wake_timestamps
+            .get("other")
+            .is_none_or(Vec::is_empty));
+    }
+}
+
+#[test]
+fn grant_dm_with_harness_flag_refuses_revoked_local_harness_with_audit_and_no_wake() {
+    use tracing_subscriber::prelude::*;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (rig, claude_entry, grantee) = rt.block_on(async {
+        let rig = ForeignProdRig::new().await;
+        let grantee = rig.peer();
+        rig.announce_and_bind(&grantee).await;
+
+        let jp = rig.state.agent.cert_journal_path().unwrap();
+        let cert = AgentCertificate::issue(&rig.owner, &rig.claude_sub).unwrap();
+        let rec = x0x::profile::IssuedCertRecord::from_cert_with_mode(
+            &rig.owner.user_id(),
+            &cert,
+            x0x::profile::CertMode::Acp,
+            Some("claude".to_string()),
+        )
+        .unwrap();
+        x0x::profile::IssuedCertRecord::append(jp, &rec)
+            .await
+            .unwrap();
+
+        let mut claude_entry = test_entry("claude", &rig.claude_sub_hex, GROUP, true);
+        claude_entry.wake_delay_secs = 0;
+        rig.state
+            .harness_registry
+            .lock()
+            .await
+            .upsert(claude_entry.clone())
+            .await
+            .unwrap();
+
+        let app = axum::Router::new()
+            .route("/owner/harnesses", axum::routing::get(owner_harnesses_list))
+            .route(
+                "/grants",
+                axum::routing::post(crate::server::routes::grants_issue),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&rig.state),
+                crate::server::auth::auth_middleware,
+            ))
+            .with_state(Arc::clone(&rig.state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client = crate::cli::DaemonClient::new_in(
+            None,
+            Some(&url),
+            Some("test-token"),
+            rig.dir.path(),
+            crate::cli::OutputFormat::Text,
+        )
+        .unwrap();
+
+        crate::cli::commands::grant::dm(
+            &client,
+            Some(&grantee.user_hex),
+            None,
+            None,
+            &[],
+            &["claude".to_string()],
+            false,
+            true,
+        )
+        .await
+        .expect("grant dm --harness claude succeeds");
+
+        server.abort();
+
+        let issued = rig.grants.grants(x0x::share_grant::GrantRole::Issued);
+        assert_eq!(issued.len(), 1);
+        assert!(issued[0].agents.contains(&rig.claude_sub.agent_id()));
+        assert_eq!(
+            rig.authorize(&claude_entry, &grantee, None).await,
+            ForeignWakeDecision::Allow {
+                sender_user_id: Some(grantee.user_hex.clone())
+            }
+        );
+
+        {
+            let rev_set = rig.state.agent.revocation_set();
+            let mut r = rev_set.write().await;
+            let rev = RevocationRecord::sign(
+                RevokedSubject::Agent(rig.claude_sub.agent_id()),
+                rig.claude_sub.public_key(),
+                rig.claude_sub.secret_key(),
+                unix_now_secs(),
+                Some("revoked local harness".to_string()),
+            )
+            .unwrap();
+            r.verify_and_insert(rev, None).unwrap();
+        }
+
+        assert_eq!(
+            rig.authorize(&claude_entry, &grantee, None).await,
+            ForeignWakeDecision::Deny {
+                reason: "refused_target_harness_revoked"
+            }
+        );
+
+        (rig, claude_entry, grantee)
+    });
+
+    // Ensure the audit callsite is registered before `with_default` rebuilds interest.
+    tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+        emit_foreign_wake_audit_event(
+            "prime",
+            "prime",
+            ForeignWakeProfile::TextOnly,
+            &[],
+            "prime",
+            0,
+        );
+    });
+
+    let capture = AuditEventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+
+    tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let harnesses_path = rig.dir.path().join("grant-dm-revoked-harness.json");
+            let mut reg = HarnessRegistry::load(harnesses_path).await;
+            reg.upsert(claude_entry).await.unwrap();
+            let registry = Arc::new(Mutex::new(reg));
+            let exec = Arc::new(ProdAuthRecordedExecutor::new(Arc::clone(&rig.state)));
+            let (wake_tx, _) = tokio::sync::broadcast::channel(32);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+                history_store: Arc::clone(&rig.history),
+                rider_inbox: Arc::clone(&rig.inbox),
+                local_agent_hex: hex::encode(rig.state.agent.agent_id().as_bytes()),
+                registry: Arc::clone(&registry),
+                wake_tx: wake_tx.clone(),
+                shutdown_rx,
+                executor: exec.clone(),
+                queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+                busy_retry_deadline: Duration::from_secs(5),
+                busy_retry_poll: Duration::from_millis(25),
+            }));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+            let row_id = insert_encrypted_mention_row(
+                &rig.history,
+                GROUP,
+                "grant-dm-revoked-claude",
+                &grantee.daemon_hex,
+                None,
+                &rig.claude_sub_hex,
+                "ping revoked claude",
+                now_ms,
+                now_ms,
+                Direction::Inbound,
+            );
+            tracing::callsite::rebuild_interest_cache();
+            let _ = wake_tx.send(());
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if registry.lock().await.persisted_cursor() >= Some(row_id) {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "supervisor did not advance cursor past mention to revoked harness"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+            assert!(registry
+                .lock()
+                .await
+                .wake_timestamps
+                .get("claude")
+                .is_none_or(Vec::is_empty));
+
+            let events = capture.events.lock().unwrap();
+            assert_eq!(events.len(), 1, "expected one audit event: {events:?}");
+            assert_eq!(events[0].get("harness").map(String::as_str), Some("claude"));
+            assert_eq!(
+                events[0].get("sender_agent_id").map(String::as_str),
+                Some(grantee.daemon_hex.as_str())
+            );
+            assert_eq!(
+                events[0].get("profile").map(String::as_str),
+                Some("text_only")
+            );
+            assert_eq!(
+                events[0].get("outcome").map(String::as_str),
+                Some("refused_target_harness_revoked")
+            );
+        });
+    });
+}

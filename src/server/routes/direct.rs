@@ -1739,6 +1739,224 @@ pub(super) async fn release_queued_dms_for_trusted_sender(
     outcome.accepted_ids.len()
 }
 
+async fn grant_admits_queued_entry(
+    state: &Arc<AppState>,
+    grant: &x0x::share_grant::ShareGrant,
+    entry: &x0x::dm_requests::DmRequestEntry,
+    now_secs: u64,
+) -> bool {
+    if !entry.origin_authenticated {
+        return false;
+    }
+    let Ok(entry_sender) = parse_agent_id_hex(&entry.sender_agent_id) else {
+        return false;
+    };
+    let Ok(entry_machine) = parse_machine_id_hex(&entry.sender_machine_id) else {
+        return false;
+    };
+    if let Some(bound) = x0x::dm_inbox::authenticated_machine_binding(
+        state.agent.owner_trust().authenticated_bindings(),
+        &entry_sender,
+    )
+    .await
+    {
+        if bound != entry_machine {
+            return false;
+        }
+    }
+    {
+        let contacts = state.contacts.read().await;
+        if contacts.is_revoked(&entry_sender) {
+            return false;
+        }
+        let decision =
+            x0x::trust::TrustEvaluator::new(&contacts).evaluate(&x0x::trust::TrustContext {
+                agent_id: &entry_sender,
+                machine_id: &entry_machine,
+            });
+        if matches!(
+            decision,
+            x0x::trust::TrustDecision::RejectBlocked
+                | x0x::trust::TrustDecision::RejectMachineMismatch
+        ) {
+            return false;
+        }
+    }
+    {
+        let revoked_arc = state.agent.revocation_set();
+        let revoked = revoked_arc.read().await;
+        if revoked.revocation_resync_required()
+            || revoked.is_agent_revoked(&entry_sender)
+            || revoked.is_machine_revoked(&entry_machine)
+            || revoked.is_binding_revoked(&entry_sender, &entry_machine)
+            || revoked.is_share_grant_revoked(&grant.grant_id, &grant.owner)
+        {
+            return false;
+        }
+    }
+    match grant.grantee {
+        x0x::share_grant::Grantee::Agent(grantee_agent) => entry_sender == grantee_agent,
+        x0x::share_grant::Grantee::User(grantee_user) => {
+            let cached = {
+                let cache_arc = state.agent.identity_discovery_cache();
+                let cache = cache_arc.read().await;
+                cache.get(&entry_sender).cloned()
+            };
+            if let Some(seen) = cached {
+                return seen.agent_certificate.as_ref().is_some_and(|cert| {
+                    x0x::owner_trust::certificate_chains_to_owner(
+                        &grantee_user,
+                        &entry_sender,
+                        cert,
+                        false,
+                        now_secs,
+                    )
+                });
+            }
+            let Some(rt) = state.agent.owner_trust().evidence() else {
+                return false;
+            };
+            if !rt.ready_now() {
+                return false;
+            }
+            match rt.try_usable(entry_sender, entry_machine, now_secs.saturating_mul(1000)) {
+                Ok(Some(view)) => view.certificate.as_ref().is_some_and(|cert| {
+                    x0x::owner_trust::certificate_chains_to_owner(
+                        &grantee_user,
+                        &entry_sender,
+                        cert,
+                        false,
+                        now_secs,
+                    )
+                }),
+                Ok(None) | Err(()) => false,
+            }
+        }
+    }
+}
+
+/// Drain and accept queued DM requests in `dm_requests.db` from senders newly
+/// admitted by an active `dm` ShareGrant issued with the durable owner token.
+pub(super) async fn release_queued_dms_for_grant(
+    state: &Arc<AppState>,
+    actor: &crate::server::rider_auth::ActorContext,
+    grant: &x0x::share_grant::ShareGrant,
+) -> usize {
+    if !actor.is_durable_owner()
+        || !grant.caps.contains(&x0x::share_grant::ShareCap::Dm)
+        || !grant.agents.contains(&state.agent.agent_id())
+    {
+        return 0;
+    }
+    let now_ms = now_unix_ms();
+    let now_secs = now_ms / 1000;
+    if now_secs == 0 || !grant.is_active_at(now_secs) {
+        return 0;
+    }
+    {
+        let revoked_arc = state.agent.revocation_set();
+        let revoked = revoked_arc.read().await;
+        if revoked.revocation_resync_required()
+            || revoked.is_agent_revoked(&state.agent.agent_id())
+            || revoked.is_share_grant_revoked(&grant.grant_id, &grant.owner)
+        {
+            return 0;
+        }
+    }
+    let store = Arc::clone(&state.dm_requests);
+    let grantee = grant.grantee;
+    let candidates = match crate::history::run_blocking(move || match grantee {
+        x0x::share_grant::Grantee::Agent(agent_id) => {
+            store.list_for_sender_oldest_first(&hex::encode(agent_id.0), now_ms)
+        }
+        x0x::share_grant::Grantee::User(user_id) => {
+            let mut rows = store.list(
+                None,
+                Some(&hex::encode(user_id.0)),
+                x0x::dm_requests::MAX_TOTAL_REQUESTS,
+                now_ms,
+            )?;
+            rows.reverse();
+            Ok(rows)
+        }
+    })
+    .await
+    {
+        Ok(Ok(entries)) => entries,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                grant_id = %hex::encode(grant.grant_id),
+                error = %err,
+                "failed to query queued dm_requests on grant issue"
+            );
+            return 0;
+        }
+        Err(err) => {
+            tracing::warn!(
+                grant_id = %hex::encode(grant.grant_id),
+                error = %err,
+                "failed to join query task for queued dm_requests on grant issue"
+            );
+            return 0;
+        }
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+    let mut admitted_ids = Vec::new();
+    for entry in &candidates {
+        if grant_admits_queued_entry(state, grant, entry, now_secs).await {
+            admitted_ids.push(entry.id.clone());
+        }
+    }
+    if admitted_ids.is_empty() {
+        return 0;
+    }
+    let claim_store = Arc::clone(&state.dm_requests);
+    let claimed = match crate::history::run_blocking(move || {
+        let mut out = Vec::with_capacity(admitted_ids.len());
+        for id in admitted_ids {
+            if let Some(entry) = claim_store.take_by_id(&id, now_ms)? {
+                out.push(entry);
+            }
+        }
+        Ok::<Vec<x0x::dm_requests::DmRequestEntry>, String>(out)
+    })
+    .await
+    {
+        Ok(Ok(entries)) => entries,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                grant_id = %hex::encode(grant.grant_id),
+                error = %err,
+                "failed to claim queued dm_requests on grant issue"
+            );
+            return 0;
+        }
+        Err(err) => {
+            tracing::warn!(
+                grant_id = %hex::encode(grant.grant_id),
+                error = %err,
+                "failed to join claim task for queued dm_requests on grant issue"
+            );
+            return 0;
+        }
+    };
+    if claimed.is_empty() {
+        return 0;
+    }
+    let outcome = accept_claimed_requests(state, claimed, None).await;
+    if !outcome.failed_entries.is_empty() {
+        tracing::warn!(
+            grant_id = %hex::encode(grant.grant_id),
+            accepted = outcome.accepted_ids.len(),
+            failed = outcome.failed_entries.len(),
+            "some queued dm_requests could not be released on grant issue and remain queued"
+        );
+    }
+    outcome.accepted_ids.len()
+}
+
 /// `POST /direct/requests/:id/accept` — approve a pending DM request,
 /// optionally promoting the sender to `Contact::Trusted`, committing the
 /// payload to `history.db`, and fanning it out to live DM subscribers

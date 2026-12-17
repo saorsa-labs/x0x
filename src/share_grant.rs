@@ -2202,6 +2202,22 @@ impl crate::Agent {
             .share_grant_store()
             .ok_or_else(|| ShareGrantError::Store("no grant store installed".into()))?;
         let owner = owner_key.user_id();
+        {
+            let revoked = self.revocation_set.read().await;
+            if revoked.revocation_resync_required() {
+                return Err(ShareGrantError::Invalid(
+                    "cannot issue share grant while revocation resync is required".into(),
+                ));
+            }
+            for agent in &agents {
+                if revoked.is_agent_revoked(agent) {
+                    return Err(ShareGrantError::Invalid(format!(
+                        "agent {} is revoked",
+                        hex::encode(agent.as_bytes())
+                    )));
+                }
+            }
+        }
         for agent in &agents {
             if !self.agent_is_certified_by(agent, &owner).await {
                 return Err(ShareGrantError::Invalid(format!(
@@ -2366,6 +2382,11 @@ impl crate::Agent {
 
         let revoked_candidates: BTreeSet<[u8; 32]> = {
             let revoked = self.revocation_set.read().await;
+            if revoked.revocation_resync_required() {
+                return Err(ShareGrantError::Invalid(
+                    "cannot resolve own agents while revocation resync is required".into(),
+                ));
+            }
             candidates
                 .iter()
                 .copied()

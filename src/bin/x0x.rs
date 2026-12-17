@@ -1032,7 +1032,7 @@ enum GrantSub {
         no_names: bool,
     },
     /// Grant another user (or single agent) DM access to all of your
-    /// certified daemons.
+    /// certified daemons, plus any local harnesses named via `--harness`.
     Dm {
         /// Grantee owner user id (64 hex chars from `x0x agent user-id`).
         #[arg(
@@ -1056,6 +1056,10 @@ enum GrantSub {
         /// More agents (64 hex chars) to deliver the grant to; repeatable.
         #[arg(long = "deliver-to", value_name = "AGENT_ID")]
         deliver_to: Vec<String>,
+        /// Local harness label to include in the grant so the grantee's @mentions
+        /// can wake it (resolved via `GET /owner/harnesses`); repeatable.
+        #[arg(long = "harness", value_name = "LABEL")]
+        harness: Vec<String>,
         /// Announce user identity with explicit consent on this daemon before
         /// issuing the grant (`POST /announce`).
         #[arg(long)]
@@ -4735,6 +4739,7 @@ async fn run(
                 agent,
                 ttl_secs,
                 deliver_to,
+                harness,
                 announce,
                 no_names,
             } => {
@@ -4744,6 +4749,7 @@ async fn run(
                     agent.as_deref(),
                     ttl_secs,
                     &deliver_to,
+                    &harness,
                     announce,
                     no_names,
                 )
@@ -5969,6 +5975,10 @@ mod tests {
                     "3600",
                     "--deliver-to",
                     &extra,
+                    "--harness",
+                    "claude",
+                    "--harness",
+                    "codex",
                     "--no-names",
                 ])?;
                 let Commands::Grant {
@@ -5978,6 +5988,7 @@ mod tests {
                             agent,
                             ttl_secs,
                             deliver_to,
+                            harness,
                             announce,
                             no_names,
                         },
@@ -5989,6 +6000,7 @@ mod tests {
                 assert_eq!(agent, None);
                 assert_eq!(ttl_secs, Some(3600));
                 assert_eq!(deliver_to, vec![extra]);
+                assert_eq!(harness, vec!["claude", "codex"]);
                 assert!(announce);
                 assert!(no_names);
 
@@ -6000,6 +6012,7 @@ mod tests {
                             agent,
                             ttl_secs,
                             deliver_to,
+                            harness,
                             announce,
                             no_names,
                         },
@@ -6011,6 +6024,7 @@ mod tests {
                 assert_eq!(agent.as_deref(), Some(agent_id.as_str()));
                 assert_eq!(ttl_secs, None);
                 assert!(deliver_to.is_empty());
+                assert!(harness.is_empty());
                 assert!(!announce);
                 assert!(!no_names);
 
