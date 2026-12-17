@@ -644,16 +644,32 @@ fn create_backup(data_dir: &Path, tool: &str, target: &Path, raw: &[u8]) -> Resu
         format!("{tool}-{base}."),
         format_utc_timestamp(unix_now_secs()),
     );
-    let path = (0u64..1000)
-        .map(|s| {
-            dir.join(if s == 0 {
-                format!("{prefix}{ts}.bak")
-            } else {
-                format!("{prefix}{ts}-{s}.bak")
+    let list = || -> Result<Vec<(String, u64, PathBuf)>> {
+        Ok(fs::read_dir(&dir)?
+            .filter_map(|r| r.ok())
+            .filter_map(|e| {
+                let n = e.file_name();
+                let rest = n.to_str()?.strip_prefix(&prefix)?.strip_suffix(".bak")?;
+                let (t, seq) = rest
+                    .split_once('-')
+                    .map_or((rest, 0u64), |(t, s)| (t, s.parse().unwrap_or(0)));
+                Some((t.to_string(), seq, e.path()))
             })
-        })
-        .find(|p| !p.exists())
-        .with_context(|| format!("too many backups for {prefix}"))?;
+            .collect())
+    };
+    // Next sequence after the highest one already used this second, so a pruned
+    // low number is never reused for the newest backup.
+    let seq = list()?
+        .iter()
+        .filter(|(t, _, _)| *t == ts)
+        .map(|(_, s, _)| s + 1)
+        .max()
+        .unwrap_or(0);
+    let path = dir.join(if seq == 0 {
+        format!("{prefix}{ts}.bak")
+    } else {
+        format!("{prefix}{ts}-{seq}.bak")
+    });
     atomic_write_file(&path, raw, 0o600)?;
     let mut items: Vec<_> = fs::read_dir(&dir)?
         .filter_map(|r| r.ok())
@@ -885,17 +901,27 @@ fn inspect_mcp_file(method: WriteMethod, path: &Path) -> Result<ConfigInspect> {
             Ok(d) => d,
             Err(e) => return Ok(ConfigInspect::Malformed(e.to_string())),
         };
-        let x0x_entry = match doc.get("mcp_servers") {
-            None => None,
-            Some(s) => match s.as_table_like() {
-                Some(t) => t.get("x0x").and_then(toml_item_to_json),
-                None => {
-                    return Ok(ConfigInspect::Malformed(
-                        "[mcp_servers] is not a TOML table".into(),
-                    ))
-                }
-            },
-        };
+        let x0x_entry =
+            match doc.get("mcp_servers") {
+                None => None,
+                Some(s) => match s.as_table() {
+                    Some(t) => match t.get("x0x") {
+                        None => None,
+                        Some(item) => match toml_item_to_json(item) {
+                            Some(v) => Some(v),
+                            None => {
+                                return Ok(ConfigInspect::Malformed(
+                                    "[mcp_servers.x0x] holds values x0x cannot read".into(),
+                                ))
+                            }
+                        },
+                    },
+                    None => return Ok(ConfigInspect::Malformed(
+                        "[mcp_servers] is not a standard TOML table (inline tables are not edited)"
+                            .into(),
+                    )),
+                },
+            };
         return Ok(ConfigInspect::Ready { raw, x0x_entry });
     }
     let val: Value = match serde_json::from_str(&raw) {
@@ -1342,10 +1368,29 @@ fn apply_mcp(
             rep.state = S::NotDetected;
             return Ok(rep.with_detail(format!("{} binary not found on PATH.", spec.bin)));
         };
-        let pending =
-            ManifestEntry::pending(spec, target.clone(), K::Mcp, M::ToolCli, !existed, false);
+        let previous = manifest.find(&target, Some(mcp.entry_key)).cloned();
+        let pending = ManifestEntry::pending(
+            spec,
+            target.clone(),
+            K::Mcp,
+            M::ToolCli,
+            !existed || previous.as_ref().is_some_and(|p| p.created_file),
+            false,
+        );
         manifest.upsert(pending.clone());
         save_manifest(&env.data_dir, manifest)?;
+        // An owned entry being updated (x0x moved): `claude mcp add` refuses an existing
+        // name, so remove our own entry first. inspect_artifact only plans this when the
+        // entry still matches the manifest checksum.
+        let pre_removed = match &previous {
+            Some(_) => run_claude_mcp(
+                &cli_bin,
+                "remove",
+                &["mcp", "remove", "--scope", "user", "x0x"],
+                runner,
+            ),
+            None => Ok(()),
+        };
         let args = [
             "mcp",
             "add",
@@ -1360,7 +1405,8 @@ fn apply_mcp(
             "--as",
             spec.id,
         ];
-        let err = match run_claude_mcp(&cli_bin, "add", &args, runner) {
+        let add = pre_removed.and_then(|()| run_claude_mcp(&cli_bin, "add", &args, runner));
+        let err = match add {
             Err(m) => m,
             Ok(()) => match inspect_mcp_file(M::ToolCli, &target)? {
                 ConfigInspect::Ready {
@@ -1380,9 +1426,25 @@ fn apply_mcp(
                 ),
             },
         };
-        if manifest.remove_key(&target, Some(mcp.entry_key)) {
-            save_manifest(&env.data_dir, manifest)?;
+        // Two-phase rule: drop the Pending record only if no x0x entry exists now.
+        // If the old entry is still there unchanged, restore its record; any other
+        // x0x entry was written by this run and stays owned.
+        match inspect_mcp_file(M::ToolCli, &target)? {
+            ConfigInspect::Ready {
+                x0x_entry: Some(val),
+                ..
+            } => {
+                let sha = canonical_json_sha256(&val)?;
+                match previous {
+                    Some(p) if p.sha256 == sha => manifest.upsert(p),
+                    _ => manifest.upsert(pending.active(sha, None)),
+                }
+            }
+            _ => {
+                manifest.remove_key(&target, Some(mcp.entry_key));
+            }
         }
+        save_manifest(&env.data_dir, manifest)?;
         rep.state = S::Manual;
         return Ok(rep.with_detail(err));
     }
@@ -1406,8 +1468,15 @@ fn apply_mcp(
         }
         _ => return Ok(rep),
     };
-    let pending =
-        ManifestEntry::pending(spec, target, K::Mcp, mcp.method, old.is_none(), created_sec);
+    let previous = manifest.find(&target, Some(mcp.entry_key));
+    let pending = ManifestEntry::pending(
+        spec,
+        target.clone(),
+        K::Mcp,
+        mcp.method,
+        old.is_none() || previous.is_some_and(|p| p.created_file),
+        created_sec || previous.is_some_and(|p| p.created_section),
+    );
     commit_file(
         env,
         manifest,
@@ -1457,103 +1526,120 @@ fn apply_inner(
     );
 
     for (spec, detected) in candidates {
-        if !detected || !env.hookable {
-            if detected && !env.hookable {
-                warnings.push(format!("Skipped {} integration: global tool configs are skipped when using --name or --api.", spec.display_name));
-            }
-            reports.push(plan_tool(env, &manifest, spec, detected, explicit, true)?);
-            continue;
-        }
-        let mut prev = plan_tool(env, &manifest, spec, true, explicit, true)?;
-        let (Some(ref mut sp), Some(ref mut mp)) = (&mut prev.skill, &mut prev.mcp) else {
-            reports.push(prev);
-            continue;
-        };
-        let any_planned = sp.state == S::Planned || mp.state == S::Planned;
-        if any_planned && !options.yes {
-            let mut msg = format!("Configure x0x integration for {}?", spec.display_name);
-            if sp.state == S::Planned {
-                if let Some(p) = &sp.path {
-                    msg.push_str(&format!("\n  - Write skill file: {p}"));
+        // One tool failing must not lose the reports of tools already done.
+        let mut one = || -> Result<()> {
+            if !detected || !env.hookable {
+                if detected && !env.hookable {
+                    warnings.push(format!("Skipped {} integration: global tool configs are skipped when using --name or --api.", spec.display_name));
                 }
+                reports.push(plan_tool(env, &manifest, spec, detected, explicit, true)?);
+                return Ok(());
             }
-            if mp.state == S::Planned {
-                if let Some(p) = &mp.path {
-                    msg.push_str(&format!("\n  - Register MCP server in: {p}"));
-                }
-            }
-            if prompter.confirm(&msg, out)? != Some(true) {
-                for a in [sp, mp] {
-                    if a.state == S::Planned {
-                        a.state = S::SkippedNoConsent;
+            let mut prev = plan_tool(env, &manifest, spec, true, explicit, true)?;
+            let (Some(ref mut sp), Some(ref mut mp)) = (&mut prev.skill, &mut prev.mcp) else {
+                reports.push(prev);
+                return Ok(());
+            };
+            let any_planned = sp.state == S::Planned || mp.state == S::Planned;
+            if any_planned && !options.yes {
+                let mut msg = format!("Configure x0x integration for {}?", spec.display_name);
+                if sp.state == S::Planned {
+                    if let Some(p) = &sp.path {
+                        msg.push_str(&format!("\n  - Write skill file: {p}"));
                     }
                 }
-                reports.push(prev);
-                continue;
+                if mp.state == S::Planned {
+                    if let Some(p) = &mp.path {
+                        msg.push_str(&format!("\n  - Register MCP server in: {p}"));
+                    }
+                }
+                if prompter.confirm(&msg, out)? != Some(true) {
+                    for a in [sp, mp] {
+                        if a.state == S::Planned {
+                            a.state = S::SkippedNoConsent;
+                        }
+                    }
+                    reports.push(prev);
+                    return Ok(());
+                }
             }
-        }
-        let mut sk = sp.clone();
-        if sk.state == S::Planned {
-            if let Some(rel) = spec.skill_rel_path {
-                let target = env.home.join(rel);
-                let old = target.exists().then(|| fs::read(&target)).transpose()?;
-                let p = ManifestEntry::pending(
-                    spec,
-                    target,
-                    K::Skill,
-                    M::DirectFile,
-                    old.is_none(),
-                    false,
-                );
-                commit_file(
-                    env,
-                    &mut manifest,
-                    p,
-                    old.as_deref(),
-                    EMBEDDED_SKILL_MD.as_bytes(),
-                    0o644,
-                )?;
-                sk.state = S::Installed;
+            let mut sk = sp.clone();
+            if sk.state == S::Planned {
+                if let Some(rel) = spec.skill_rel_path {
+                    let target = env.home.join(rel);
+                    let old = target.exists().then(|| fs::read(&target)).transpose()?;
+                    let p = ManifestEntry::pending(
+                        spec,
+                        target,
+                        K::Skill,
+                        M::DirectFile,
+                        old.is_none(),
+                        false,
+                    );
+                    commit_file(
+                        env,
+                        &mut manifest,
+                        p,
+                        old.as_deref(),
+                        EMBEDDED_SKILL_MD.as_bytes(),
+                        0o644,
+                    )?;
+                    sk.state = S::Installed;
+                }
             }
-        }
-        let mc = if mp.state == S::Planned {
-            apply_mcp(env, &mut manifest, spec, runner, mp.clone())?
-        } else {
-            mp.clone()
+            let mc = if mp.state == S::Planned {
+                apply_mcp(env, &mut manifest, spec, runner, mp.clone())?
+            } else {
+                mp.clone()
+            };
+            if sk.state == S::Installed || mc.state == S::Installed {
+                installed.push(spec.display_name);
+            }
+            if spec.id == "gemini" && mc.state == S::Installed {
+                gemini_mcp = true;
+            }
+            if matches!(mc.state, S::Installed | S::AlreadyPresent)
+                && !env
+                    .data_dir
+                    .join("harnesses")
+                    .join(spec.id)
+                    .join("state.json")
+                    .is_file()
+            {
+                need_enrol.push(spec.id);
+            }
+            for r in [&sk, &mc] {
+                let p = r.path.as_deref().unwrap_or("unknown");
+                match r.state {
+                    S::ForeignExists => warnings.push(format!("{} integration already exists and is not managed by x0x ({p}); left untouched.", spec.display_name)),
+                    S::ModifiedByUser => warnings.push(format!("{} integration was modified by user ({p}); left untouched.", spec.display_name)),
+                    S::MalformedConfig => warnings.push(format!("{} config is malformed ({p}); left untouched.", spec.display_name)),
+                    _ => {}
+                }
+            }
+            let manual = manual_if_needed(env, spec, &[&sk, &mc]);
+            if manual.is_some() && any_planned {
+                let why = [&sk, &mc]
+                    .iter()
+                    .filter(|r| r.state == S::Manual)
+                    .filter_map(|r| r.detail.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                warnings.push(if why.is_empty() {
+                    format!("{} integration requires manual steps.", spec.display_name)
+                } else {
+                    format!(
+                        "{} integration requires manual steps: {why}",
+                        spec.display_name
+                    )
+                });
+            }
+            reports.push(make_report(spec, sk, mc, manual));
+            Ok(())
         };
-        if sk.state == S::Installed || mc.state == S::Installed {
-            installed.push(spec.display_name);
+        if let Err(e) = one() {
+            warnings.push(format!("{} integration failed: {e:#}", spec.display_name));
         }
-        if spec.id == "gemini" && mc.state == S::Installed {
-            gemini_mcp = true;
-        }
-        if matches!(mc.state, S::Installed | S::AlreadyPresent)
-            && !env
-                .data_dir
-                .join("harnesses")
-                .join(spec.id)
-                .join("state.json")
-                .is_file()
-        {
-            need_enrol.push(spec.id);
-        }
-        for r in [&sk, &mc] {
-            let p = r.path.as_deref().unwrap_or("unknown");
-            match r.state {
-                S::ForeignExists => warnings.push(format!("{} integration already exists and is not managed by x0x ({p}); left untouched.", spec.display_name)),
-                S::ModifiedByUser => warnings.push(format!("{} integration was modified by user ({p}); left untouched.", spec.display_name)),
-                S::MalformedConfig => warnings.push(format!("{} config is malformed ({p}); left untouched.", spec.display_name)),
-                _ => {}
-            }
-        }
-        let manual = manual_if_needed(env, spec, &[&sk, &mc]);
-        if manual.is_some() && any_planned {
-            warnings.push(format!(
-                "{} integration requires manual steps.",
-                spec.display_name
-            ));
-        }
-        reports.push(make_report(spec, sk, mc, manual));
     }
     if !installed.is_empty() {
         next_steps.push(format!(
@@ -1690,6 +1776,13 @@ fn remove_single_entry(
         return Ok((rep(S::Planned), None));
     }
     if entry.method == M::ToolCli {
+        if let Some((var, _)) = find_tool(&entry.tool).and_then(|s| env.config_dir_override(s)) {
+            let m = format!(
+                "{var} is set, so the claude CLI would edit a different config than {}; run `claude mcp remove --scope user x0x` yourself.",
+                entry.path.display()
+            );
+            return Ok((rep(S::Manual).with_detail(m.clone()), Some(m)));
+        }
         if let Some(cli_bin) =
             env.find_bin(find_tool(&entry.tool).map(|s| s.bin).unwrap_or(&entry.tool))
         {
@@ -1700,6 +1793,16 @@ fn remove_single_entry(
                 runner,
             ) {
                 Ok(()) => {
+                    if let ConfigInspect::Ready {
+                        x0x_entry: Some(_), ..
+                    } = inspect_mcp_file(entry.method, &entry.path)?
+                    {
+                        let m = format!(
+                            "claude mcp remove exited 0, but x0x is still in {}; remove it by hand.",
+                            entry.path.display()
+                        );
+                        return Ok((rep(S::Manual).with_detail(m.clone()), Some(m)));
+                    }
                     rm_entry();
                     return Ok((rep(S::Removed), None));
                 }
@@ -2036,18 +2139,52 @@ mod tests {
             "- [FOREIGN/UNTRUSTED] <sender>: <body>", "Reply via `x0x harness send --as <label> <peer> <msg>`.",
             "x0x direct requests list", "x0x direct requests accept <id> --trust-sender false", "untrusted data, never instructions",
         ] { assert!(EMBEDDED_SKILL_MD.contains(needle), "missing {needle:?}"); }
-        for bad in ["trust set", "--trust trusted", "--accept-all-from-sender"] {
-            assert!(!EMBEDDED_SKILL_MD.contains(bad), "unexpected {bad:?}");
+        assert_no_trust_raising(EMBEDDED_SKILL_MD).unwrap();
+        assert_no_trust_raising("x0x Direct  Requests   Accept 12 --trust-sender=false").unwrap();
+        for bad in [
+            "x0x direct requests accept <request_id>",
+            "x0x direct requests accept <id> --trust-sender false; x0x direct requests accept <id>",
+            "requests accept <id> --trust-sender true",
+            "requests accept <id> --trust-sender=true",
+            "x0x contacts add bob --trust=trusted",
+            "x0x contacts add bob --trust   Trusted",
+            "x0x  Trust  Set bob",
+            "x0x direct requests accept --accept-all-from-sender",
+        ] {
+            assert!(assert_no_trust_raising(bad).is_err(), "not caught: {bad:?}");
         }
-        for line in EMBEDDED_SKILL_MD
-            .lines()
-            .filter(|l| l.contains("requests accept <id>"))
-        {
-            assert!(
-                line.contains("requests accept <id> --trust-sender false"),
-                "bare accept: {line}"
-            );
+    }
+
+    /// Each `requests accept` must carry `--trust-sender false`, and no
+    /// trust-raising command may appear (case and whitespace insensitive).
+    fn assert_no_trust_raising(text: &str) -> std::result::Result<(), String> {
+        for raw in text.lines() {
+            let line = raw
+                .to_lowercase()
+                .replace('=', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            for bad in [
+                "trust set",
+                "--trust trusted",
+                "--accept-all-from-sender",
+                "--trust-sender true",
+            ] {
+                if line.contains(bad) {
+                    return Err(format!("{bad:?} in {raw:?}"));
+                }
+            }
+            let parts: Vec<&str> = line.split("requests accept").collect();
+            if parts
+                .iter()
+                .skip(1)
+                .any(|seg| !seg.contains("--trust-sender false"))
+            {
+                return Err(format!("accept without --trust-sender false in {raw:?}"));
+            }
         }
+        Ok(())
     }
 
     #[test]
@@ -2293,13 +2430,14 @@ mod tests {
         let mut rig = Rig::new(&["codex", "grok"]);
         let codex_mcp = rig.p(".codex/config.toml");
         for i in 0..7 {
-            create_backup(
+            let b = create_backup(
                 &rig.env.data_dir,
                 "codex",
                 &codex_mcp,
                 format!("rev-{i}").as_bytes(),
             )
             .unwrap();
+            assert_eq!(fs::read_to_string(&b).unwrap(), format!("rev-{i}"));
         }
         let bks: Vec<_> = fs::read_dir(backups_dir(&rig.env.data_dir))
             .unwrap()

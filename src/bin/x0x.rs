@@ -3272,6 +3272,14 @@ async fn run(
             integrate,
             remove_integrations,
         } => {
+            if remove_integrations
+                .as_ref()
+                .is_some_and(|v| !v.is_empty() && v.iter().all(|s| s.trim().is_empty()))
+            {
+                anyhow::bail!(
+                    "--remove-integrations got an empty tool list; omit the value to remove all"
+                );
+            }
             let options = commands::setup::Options {
                 yes: *yes,
                 agents: agents.clone(),
