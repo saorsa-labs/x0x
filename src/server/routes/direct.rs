@@ -1689,6 +1689,7 @@ async fn accept_claimed_requests(
             }));
             continue;
         }
+        let mut msg_id_hex = None;
         if let Some(history) = state.agent.history() {
             if !history.policy().suppresses_ordinary_dms() {
                 let record = x0x::history::HistoryRecord {
@@ -1717,6 +1718,7 @@ async fn accept_claimed_requests(
                     ingress_sender_agent: Some(entry.sender_agent_id.clone()),
                     logical_request_id: Some(entry.request_id),
                 };
+                let computed_msg_id = hex::encode(record.msg_id);
                 if let Err(err) = history.record_committed(record).await {
                     let restored = restore_claimed_request(
                         Arc::clone(&state.dm_requests),
@@ -1732,6 +1734,7 @@ async fn accept_claimed_requests(
                     }));
                     continue;
                 }
+                msg_id_hex = Some(computed_msg_id);
             }
         }
         if let Some(sender_agent_id) = promote_sender {
@@ -1749,13 +1752,15 @@ async fn accept_claimed_requests(
         state
             .agent
             .direct_messaging()
-            .handle_incoming(
+            .handle_incoming_with_ids(
                 entry_machine,
                 entry_sender,
                 entry.payload,
                 entry.origin_authenticated,
                 Some(x0x::trust::TrustDecision::Accept),
                 None,
+                Some(hex::encode(entry.request_id)),
+                msg_id_hex,
             )
             .await;
         accepted_ids.push(entry.id);

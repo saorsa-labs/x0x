@@ -1026,6 +1026,8 @@ pub(crate) struct WebhookPayloadItem {
     pub(crate) text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) msg_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) request_id: Option<String>,
     pub(crate) flags: Vec<String>,
 }
 
@@ -2159,13 +2161,16 @@ fn try_enqueue_to_target(
     }
 }
 
-fn build_dm_queued_item(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_dm_queued_item(
     cfg: &ValidatedWebhook,
     sender_hex: &str,
     from_name: Option<String>,
     received_at: u64,
     payload: &[u8],
     verified: bool,
+    request_id: Option<String>,
+    msg_id: Option<String>,
 ) -> Option<QueuedWebhookItem> {
     if !verified {
         return None;
@@ -2188,7 +2193,8 @@ fn build_dm_queued_item(
             topic: None,
             ts: received_at,
             text,
-            msg_id: None,
+            msg_id,
+            request_id,
             flags: Vec::new(),
         },
     })
@@ -2259,6 +2265,8 @@ async fn run_dm_source(
                         received_at,
                         &record.payload,
                         true,
+                        record.logical_request_id.map(hex::encode),
+                        Some(hex::encode(record.msg_id)),
                     ) else {
                         continue;
                     };
@@ -2320,6 +2328,8 @@ async fn run_dm_source(
                         msg.received_at,
                         &msg.payload,
                         true,
+                        msg.request_id().map(str::to_string),
+                        msg.msg_id().map(str::to_string),
                     ) else {
                         continue;
                     };
@@ -2389,6 +2399,7 @@ async fn run_mention_source(
                             ts: ev.timestamp,
                             text,
                             msg_id: Some(ev.msg_id.clone()),
+                            request_id: None,
                             flags: Vec::new(),
                         },
                     };
@@ -2451,6 +2462,7 @@ async fn emit_group_public_message(
                 ts: pm.timestamp,
                 text,
                 msg_id: Some(msg_id.clone()),
+                request_id: None,
                 flags: Vec::new(),
             },
         };
@@ -2699,6 +2711,7 @@ async fn run_topic_source(
                             ts: now_ms,
                             text,
                             msg_id: None,
+                            request_id: None,
                             flags: Vec::new(),
                         },
                     };
