@@ -3,7 +3,15 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 /// Closed allowlist of bare harness executable names.
-pub const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
+pub const ALLOWED_HARNESS_BINS: [&str; 10] = [
+    "claude", "agy", "gemini", "grok", "codex", "cursor", "pi", "omp", "droid", "amp",
+];
+
+/// Directory name under `<data_dir>` holding custom TOML harness profiles.
+pub const CUSTOM_PROFILES_DIR: &str = "harness-profiles";
+
+/// Built-in adapters that have a verified, tested cross-owner text-only spec.
+pub const FOREIGN_TEXT_ONLY_ADAPTERS: &[&str] = &["claude"];
 
 /// Default per-harness hourly wake cap.
 pub const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
@@ -135,7 +143,47 @@ impl ForeignSenderWakeOverride {
 /// today); profiles without a verified spec default to
 /// `(false, ForeignWakeProfile::Off)` and fail closed.
 pub fn default_foreign_wake_for_bin(bin: &str) -> (bool, ForeignWakeProfile) {
-    if bin == "claude" {
+    match infer_adapter_for_bin(bin) {
+        Some(adapter) => cross_owner_default(adapter),
+        None => (false, ForeignWakeProfile::Off),
+    }
+}
+
+/// Returns whether `bin` exactly matches any built-in executable name.
+pub fn is_builtin_bin_exact(bin: &str) -> bool {
+    ALLOWED_HARNESS_BINS.contains(&bin)
+}
+
+/// Returns all built-in executable names formatted as a comma-separated list.
+pub fn builtin_bins_display() -> String {
+    ALLOWED_HARNESS_BINS.join(", ")
+}
+
+/// Infers the canonical built-in adapter name for a bare executable `bin`.
+///
+/// Unverified built-ins (such as `amp`) are never inferred and return `None`.
+pub fn infer_adapter_for_bin(bin: &str) -> Option<&'static str> {
+    match bin {
+        "claude" => Some("claude"),
+        "gemini" => Some("gemini"),
+        "grok" => Some("grok"),
+        "agy" => Some("agy"),
+        "pi" => Some("pi"),
+        "omp" => Some("omp"),
+        "codex" => Some("codex"),
+        "droid" => Some("droid"),
+        "cursor" => Some("legacy"),
+        _ => None,
+    }
+}
+
+/// Enrol-time cross-owner default `(allow_foreign_wake, foreign_wake_profile)` for `adapter`.
+///
+/// Policy decision Q2-A (decided 16 Dec 2026): any adapter in
+/// [`FOREIGN_TEXT_ONLY_ADAPTERS`] defaults to `(true, ForeignWakeProfile::TextOnly)`;
+/// all others fail closed to `(false, ForeignWakeProfile::Off)`.
+pub fn cross_owner_default(adapter: &str) -> (bool, ForeignWakeProfile) {
+    if FOREIGN_TEXT_ONLY_ADAPTERS.contains(&adapter) {
         (true, ForeignWakeProfile::TextOnly)
     } else {
         (false, ForeignWakeProfile::Off)
@@ -144,7 +192,7 @@ pub fn default_foreign_wake_for_bin(bin: &str) -> (bool, ForeignWakeProfile) {
 
 /// Returns whether `bin` is in [`ALLOWED_HARNESS_BINS`].
 pub fn validate_harness_bin(bin: &str) -> bool {
-    ALLOWED_HARNESS_BINS.contains(&bin)
+    is_builtin_bin_exact(bin)
 }
 
 /// Returns whether `file_name` matches `expected_bin` under Unix or Windows naming rules.
@@ -356,6 +404,62 @@ mod tests {
             default_foreign_wake_for_bin("unknown"),
             (false, ForeignWakeProfile::Off)
         );
+    }
+
+    #[test]
+    fn custom_profiles_dir_and_builtin_bin_helpers_match_contract() {
+        assert_eq!(CUSTOM_PROFILES_DIR, "harness-profiles");
+        for bin in ALLOWED_HARNESS_BINS {
+            assert!(is_builtin_bin_exact(bin));
+        }
+        assert!(!is_builtin_bin_exact("CLAUDE"));
+        assert!(!is_builtin_bin_exact("claude.exe"));
+        assert!(!is_builtin_bin_exact("sh"));
+        assert!(!is_builtin_bin_exact(""));
+        assert_eq!(builtin_bins_display(), ALLOWED_HARNESS_BINS.join(", "));
+    }
+
+    #[test]
+    fn infer_adapter_for_bin_maps_known_bins_and_skips_amp() {
+        for (bin, expected) in [
+            ("claude", Some("claude")),
+            ("gemini", Some("gemini")),
+            ("grok", Some("grok")),
+            ("agy", Some("agy")),
+            ("pi", Some("pi")),
+            ("omp", Some("omp")),
+            ("codex", Some("codex")),
+            ("droid", Some("droid")),
+            ("cursor", Some("legacy")),
+            ("amp", None),
+            ("unknown", None),
+            ("", None),
+            ("CLAUDE", None),
+        ] {
+            assert_eq!(
+                infer_adapter_for_bin(bin),
+                expected,
+                "unexpected inferred adapter for bin={bin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_owner_default_enables_claude_only() {
+        assert_eq!(
+            cross_owner_default("claude"),
+            (true, ForeignWakeProfile::TextOnly)
+        );
+        for adapter in [
+            "gemini", "grok", "agy", "pi", "omp", "codex", "droid", "amp", "legacy", "unknown",
+            "custom", "",
+        ] {
+            assert_eq!(
+                cross_owner_default(adapter),
+                (false, ForeignWakeProfile::Off),
+                "unexpected cross_owner_default for adapter={adapter:?}"
+            );
+        }
     }
 
     #[test]
