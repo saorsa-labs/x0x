@@ -29,6 +29,11 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - **Saorsa Labs metadata and signing key selection:** crate `authors` in `Cargo.toml` and `crates/*/Cargo.toml` list only `"Saorsa Labs Ltd"`, and the release/skill-signing workflows export the single imported GPG secret key by fingerprint rather than personal e-mail; no behaviour change.
+- **`x0x mcp` answers the handshake before setup, documents tools, and trims tool payloads — BEHAVIOUR CHANGE:**
+  - `x0x mcp --as <label>` now reads stdin and answers `initialize`, `ping`, and `tools/list` immediately without opening the rider token or contacting `x0xd` (malformed `--as` labels still fail at startup). Opening the rider client happens lazily on the first `tools/call`: if the harness is not set up, the call returns an MCP tool error (`isError: true`) instructing the user to run `x0x setup` or `x0x start`, and subsequent tool calls retry without restarting the MCP client.
+  - Moves the tool catalogue to `src/cli/commands/mcp_tools.json` with `title`, fuller descriptions (covering limits and failure cases), per-parameter descriptions, and MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), and adds `instructions` to the `initialize` result (protocol revision stays `2024-11-05`, tools only).
+  - `x0x_send` now strips `ciphertext_b64` from the daemon send response.
+  - `x0x_inbox` aligns its `limit` JSON schema and clamp to `1..=100` (`RIDER_HISTORY_MAX_LIMIT`, default `50`) instead of `200`.
 - **`x0x direct send` says what to do when the recipient's DM gate does not deliver (#2496):** for `403 recipient_rejected` with `reason: "reject_unverified_sender"`, the CLI prints the cause and the two fixes: the recipient runs `x0x trust set <sender> trusted`, or the sender announces an owner identity. For `reason: "queued_pending_approval"`, it says that the recipient holds the message, where the recipient approves it, and not to send it again. The first line of the error and the exit code are the same. The gate runs on the recipient: before relying on DMs, on each daemon mark the agents it must accept DMs from as Trusted (`x0x trust set <agent> trusted`); a trust level the sender sets does not change the result.
 ### Fixed
 

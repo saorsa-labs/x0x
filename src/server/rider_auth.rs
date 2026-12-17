@@ -2104,4 +2104,12 @@ mod tests {
         assert!(store.validate(&tok2, 2_201).is_none());
         assert!(store.lookup_for_refresh(&tok2, 2_201).is_none());
     }
+
+    #[test]
+    fn mcp_inbox_max_limit_matches_rider_history_cap() {
+        assert_eq!(
+            crate::cli::commands::mcp::INBOX_MAX_LIMIT,
+            RIDER_HISTORY_MAX_LIMIT as u64
+        );
+    }
 }
