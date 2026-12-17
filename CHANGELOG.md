@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Foreign-owner Tier-1 sync hygiene, HomePointer owner verification, and `last_session_error_class` (#2714):** `OwnerSyncService::canonical_home()`, `should_mint_home_pointer()`, and `OwnerSyncStore::mint_when()` now require `verify_owner(&current_owner)` so a `HomePointer` or record signed by another owner is ignored and re-minted cleanly. Adds `quarantine_foreign_owner_state` (invoked on `x0x user-id create --rotate-owner` under `RotateLock`) to move strictly `SyncError::OwnerMismatch` records, pending applies, journal intents, and `devices.json` enrollments into `<data_dir>/sync/quarantine-<unix_ts>/` while preserving valid current-owner state, tombstones, and fail-closed handling of `BadSignature`/corrupt data. `GET /sync/devices` and `x0x sync devices` now include the optional additive field `last_session_error_class` when `last_session_ok` is `false` (distinguishing `hello_owner_mismatch` from `record_owner_mismatch`). No wire or Rust API break.
 ### Added
 
 - **`scripts/wake_timing.py` and `docs/wake-timing.md` for measuring harness wake timing:** adds a Python 3.9+ standard-library-only CLI (`run`, `collect`, `analyze`, `--self-test`, and `--exclude-rate-limited`) that reads soak pings (`[x0x-soak] seq=<n> tx=<unix_ms>`) and replies (`pong seq=<n> rx=<unix_ms>`) from the sending agent's local `x0x harness events` stream. Computes sender-side latency (`seen_at_ms(reply) - tx(ping)`) for `[auto]` wake replies across `same-owner` and `cross-owner` classes, calculates nearest-rank p95 treating unanswered pings as longest, enforces a 20-wake-ping minimum and zero pending pings for quotable headlines (exiting `0` with a headline or `3` without), and runs `python3 -B scripts/wake_timing.py --self-test` in CI.

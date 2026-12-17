@@ -361,9 +361,7 @@ async fn run_daemon() -> anyhow::Result<()> {
     if let Some(ref name) = instance_name {
         let default_data_dir = x0x::server::default_data_dir();
         if config.data_dir == default_data_dir {
-            config.data_dir = dirs::data_dir()
-                .map(|d| d.join(format!("x0x-{}", name.as_str())))
-                .unwrap_or_else(|| PathBuf::from(format!("/var/lib/x0x-{}", name.as_str())));
+            config.data_dir = x0x::server::default_data_dir_for_instance(Some(name.as_str()));
         }
         if config.api_address == x0x::server::default_api_address() {
             config.api_address = SocketAddr::from(([127, 0, 0, 1], 0));

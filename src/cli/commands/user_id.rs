@@ -78,12 +78,46 @@ fn daemon_listening(name: Option<&str>) -> bool {
 }
 
 pub(crate) fn port_file_path(name: Option<&str>) -> Result<std::path::PathBuf> {
-    let data_dir = dirs::data_dir().context("cannot determine data directory")?;
-    let dir_name = match name {
-        Some(instance) => format!("x0x-{instance}"),
-        None => "x0x".to_string(),
-    };
-    Ok(data_dir.join(dir_name).join("api.port"))
+    Ok(crate::server::default_data_dir_for_instance(name).join("api.port"))
+}
+
+pub fn resolve_sync_data_dir(
+    path: Option<&std::path::Path>,
+    name: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_sync_data_dir_in(
+        path,
+        name,
+        default_user_key_path().ok().as_deref(),
+        name.and_then(|instance| instance_user_key_path(instance).ok())
+            .as_deref(),
+        dirs::config_dir().as_deref(),
+        dirs::data_dir().as_deref(),
+    )
+}
+
+fn resolve_sync_data_dir_in(
+    path: Option<&std::path::Path>,
+    name: Option<&str>,
+    default_key_path: Option<&std::path::Path>,
+    instance_key_path: Option<&std::path::Path>,
+    config_base: Option<&std::path::Path>,
+    data_base: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    match (path, name) {
+        (Some(p), None) if default_key_path == Some(p) => Some(
+            crate::server::resolve_daemon_data_dir_in(config_base, data_base, None),
+        ),
+        (Some(p), Some(instance)) if instance_key_path == Some(p) => Some(
+            crate::server::resolve_daemon_data_dir_in(config_base, data_base, Some(instance)),
+        ),
+        (Some(p), _) => p.parent().map(std::path::Path::to_path_buf),
+        (None, _) => Some(crate::server::resolve_daemon_data_dir_in(
+            config_base,
+            data_base,
+            name,
+        )),
+    }
 }
 
 /// Inter-process lock around the `user.key` + `owner.json` two-file update
@@ -199,10 +233,68 @@ pub async fn create(
     from_seed_hex: Option<&str>,
     rotate_owner: bool,
 ) -> Result<PathBuf> {
+    create_with_data_dir(output, None, from_seed_hex, rotate_owner)
+        .await
+        .map(|(path, _)| path)
+}
+
+/// Summary of foreign-owner sync entries quarantined during an owner change.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct QuarantineReport {
+    /// Quarantine directory path when one or more items were moved.
+    pub quarantine_dir: Option<PathBuf>,
+    /// Number of register records moved.
+    pub records_moved: usize,
+    /// Number of device enrollments moved.
+    pub enrollments_moved: usize,
+    /// Number of pending profile-apply entries moved.
+    pub pending_applies_moved: usize,
+    /// Number of pending journal-intent entries moved.
+    pub journal_intents_moved: usize,
+}
+
+impl QuarantineReport {
+    /// Total number of quarantined items across all sync files.
+    #[must_use]
+    pub fn total_moved(&self) -> usize {
+        self.records_moved
+            + self.enrollments_moved
+            + self.pending_applies_moved
+            + self.journal_intents_moved
+    }
+}
+
+impl From<crate::owner_sync::QuarantineSummary> for QuarantineReport {
+    fn from(s: crate::owner_sync::QuarantineSummary) -> Self {
+        Self {
+            quarantine_dir: s.quarantine_dir,
+            records_moved: s.records_moved,
+            enrollments_moved: s.enrollments_moved,
+            pending_applies_moved: s.pending_applies_moved,
+            journal_intents_moved: s.journal_intents_moved,
+        }
+    }
+}
+
+/// Create or rotate a user identity keypair, quarantining foreign-owner sync state under `data_dir` on `--rotate-owner`.
+pub async fn create_with_data_dir(
+    output: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    from_seed_hex: Option<&str>,
+    rotate_owner: bool,
+) -> Result<(PathBuf, Option<QuarantineReport>)> {
+    let custom_output = output.is_some();
     let path = match output {
         Some(path) => path,
         None => default_user_key_path()?,
     };
+    let sync_data_dir = data_dir.or_else(|| {
+        if custom_output {
+            path.parent().map(std::path::Path::to_path_buf)
+        } else {
+            Some(crate::server::resolve_daemon_data_dir(None))
+        }
+    });
 
     let keypair = match from_seed_hex {
         Some(hex_seed) => {
@@ -281,6 +373,22 @@ pub async fn create(
         .await
         .with_context(|| format!("failed to write user keypair to {}", path.display()))?;
 
+    let quarantined = if rotate_owner {
+        match sync_data_dir.as_deref() {
+            Some(dir) => Some(
+                crate::owner_sync::quarantine_foreign_owner_state(dir, &keypair.user_id())
+                    .await
+                    .map(QuarantineReport::from)
+                    .map_err(|e| {
+                        anyhow::anyhow!("failed to quarantine foreign owner sync state: {e}")
+                    })?,
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
+
     // Record (or re-affirm) the owner. A rotation keeps the recorded
     // human_name — the name belongs to whoever manages the install and can
     // be changed separately via `PUT /profile`.
@@ -293,7 +401,7 @@ pub async fn create(
         .await
         .with_context(|| format!("failed to write owner profile to {}", owner_path.display()))?;
 
-    Ok(path)
+    Ok((path, quarantined))
 }
 
 /// Report produced by `x0x user-id inspect`.
@@ -669,5 +777,346 @@ mod tests {
             notice.contains("`x0x --name alice stop`, then `x0x --name alice start`"),
             "{notice}"
         );
+    }
+
+    #[tokio::test]
+    async fn rotate_owner_quarantines_foreign_sync_state_and_preserves_new_owner_enrollments() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let key_path = temp_dir.path().join("user.key");
+        let data_dir = temp_dir.path().join("data");
+        create_with_data_dir(
+            Some(key_path.clone()),
+            Some(data_dir.clone()),
+            Some(SEED_A),
+            false,
+        )
+        .await
+        .unwrap();
+        let old_owner = load_user_keypair_from(&key_path).await.unwrap();
+        let new_owner_seed = hex::decode(SEED_B).unwrap();
+        let new_owner =
+            UserKeypair::from_seed(new_owner_seed.as_slice().try_into().unwrap()).unwrap();
+
+        let store = crate::owner_sync::OwnerSyncStore::load(&data_dir)
+            .await
+            .unwrap();
+        let foreign_rec = crate::owner_sync::VersionedRecord::sign(
+            crate::owner_sync::SyncKind::MachineNames,
+            &hex::encode([0x11u8; 32]),
+            &crate::owner_sync::SyncValue::MachineNames {
+                display_name: Some("old".to_string()),
+                machine_name: None,
+            },
+            crate::owner_sync::RecordClock {
+                version: 1,
+                signed_at_ms: 1_000,
+                writer_machine: [0x11; 32],
+            },
+            &old_owner,
+        )
+        .unwrap();
+        store
+            .commit_batch(vec![foreign_rec], &old_owner.user_id())
+            .await
+            .unwrap();
+        store
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    x0x_identity::identity::MachineId([0x22; 32]),
+                    &new_owner,
+                    2_000,
+                    None,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        drop(store);
+
+        let (_, quarantined) =
+            create_with_data_dir(Some(key_path), Some(data_dir.clone()), Some(SEED_B), true)
+                .await
+                .unwrap();
+        let summary = quarantined.expect("rotate returns summary");
+        assert_eq!(summary.records_moved, 1);
+        assert_eq!(summary.enrollments_moved, 0);
+
+        let reloaded = crate::owner_sync::OwnerSyncStore::load(&data_dir)
+            .await
+            .unwrap();
+        assert!(reloaded
+            .stored_value(
+                crate::owner_sync::SyncKind::MachineNames,
+                &hex::encode([0x11u8; 32]),
+            )
+            .await
+            .is_none());
+        assert!(
+            reloaded
+                .is_enrolled(
+                    &x0x_identity::identity::MachineId([0x22; 32]),
+                    &new_owner.user_id(),
+                )
+                .await
+        );
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_sync_data_dir_ignores_x0x_home_and_honors_name_and_config() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let x0x_home = temp_dir.path().join("x0x-home");
+        let default_key = x0x_home.join("user.key");
+        let alice_key = temp_dir.path().join(".x0x-alice").join("user.key");
+        let custom_key = temp_dir.path().join("custom").join("user.key");
+        let config_base = temp_dir.path().join("config");
+        let data_base = temp_dir.path().join("data");
+
+        assert_eq!(
+            resolve_sync_data_dir_in(
+                None,
+                None,
+                Some(&default_key),
+                None,
+                Some(&config_base),
+                Some(&data_base),
+            ),
+            Some(data_base.join("x0x"))
+        );
+        assert_eq!(
+            resolve_sync_data_dir_in(
+                None,
+                Some("alice"),
+                Some(&default_key),
+                Some(&alice_key),
+                Some(&config_base),
+                Some(&data_base),
+            ),
+            Some(data_base.join("x0x-alice"))
+        );
+        assert_eq!(
+            resolve_sync_data_dir_in(
+                Some(&default_key),
+                None,
+                Some(&default_key),
+                None,
+                Some(&config_base),
+                Some(&data_base),
+            ),
+            Some(data_base.join("x0x"))
+        );
+        assert_eq!(
+            resolve_sync_data_dir_in(
+                Some(&alice_key),
+                Some("alice"),
+                Some(&default_key),
+                Some(&alice_key),
+                Some(&config_base),
+                Some(&data_base),
+            ),
+            Some(data_base.join("x0x-alice"))
+        );
+        assert_eq!(
+            resolve_sync_data_dir_in(
+                Some(&custom_key),
+                None,
+                Some(&default_key),
+                None,
+                Some(&config_base),
+                Some(&data_base),
+            ),
+            Some(temp_dir.path().join("custom"))
+        );
+
+        let alice_config = config_base.join("x0x-alice").join("config.toml");
+        std::fs::create_dir_all(alice_config.parent().unwrap()).unwrap();
+        let custom_alice_data = temp_dir.path().join("custom-alice-data");
+        std::fs::write(
+            &alice_config,
+            format!("data_dir = \"{}\"\n", custom_alice_data.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_sync_data_dir_in(
+                None,
+                Some("alice"),
+                Some(&default_key),
+                Some(&alice_key),
+                Some(&config_base),
+                Some(&data_base),
+            ),
+            Some(custom_alice_data)
+        );
+
+        let unnamed_config = config_base.join("x0x").join("config.toml");
+        std::fs::create_dir_all(unnamed_config.parent().unwrap()).unwrap();
+        std::fs::write(&unnamed_config, "instance_name = \"carol\"\n").unwrap();
+        assert_eq!(
+            resolve_sync_data_dir_in(
+                None,
+                None,
+                Some(&default_key),
+                None,
+                Some(&config_base),
+                Some(&data_base),
+            ),
+            Some(data_base.join("x0x-carol"))
+        );
+
+        let _guard = EnvVarGuard::set("X0X_HOME", &x0x_home);
+        let resolved_unnamed = resolve_sync_data_dir(None, None);
+        let resolved_alice = resolve_sync_data_dir(None, Some("alice"));
+        assert_eq!(
+            resolved_unnamed,
+            Some(crate::server::resolve_daemon_data_dir(None))
+        );
+        assert_eq!(
+            resolved_alice,
+            Some(crate::server::resolve_daemon_data_dir(Some("alice")))
+        );
+        assert_ne!(resolved_unnamed.as_deref(), Some(x0x_home.as_path()));
+        assert_ne!(resolved_alice.as_deref(), Some(x0x_home.as_path()));
+    }
+
+    #[tokio::test]
+    async fn rotate_owner_with_name_and_x0x_home_quarantines_daemon_data_dir() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let x0x_home = temp_dir.path().join("x0x-home");
+        let config_base = temp_dir.path().join("config");
+        let data_base = temp_dir.path().join("data");
+        let unnamed_key = x0x_home.join("user.key");
+        let alice_key = temp_dir.path().join(".x0x-alice").join("user.key");
+
+        let unnamed_data_dir = resolve_sync_data_dir_in(
+            Some(&unnamed_key),
+            None,
+            Some(&unnamed_key),
+            None,
+            Some(&config_base),
+            Some(&data_base),
+        )
+        .unwrap();
+        let alice_data_dir = resolve_sync_data_dir_in(
+            Some(&alice_key),
+            Some("alice"),
+            Some(&unnamed_key),
+            Some(&alice_key),
+            Some(&config_base),
+            Some(&data_base),
+        )
+        .unwrap();
+        assert_eq!(unnamed_data_dir, data_base.join("x0x"));
+        assert_eq!(alice_data_dir, data_base.join("x0x-alice"));
+
+        create_with_data_dir(
+            Some(unnamed_key.clone()),
+            Some(unnamed_data_dir.clone()),
+            Some(SEED_A),
+            false,
+        )
+        .await
+        .unwrap();
+        create_with_data_dir(
+            Some(alice_key.clone()),
+            Some(alice_data_dir.clone()),
+            Some(SEED_A),
+            false,
+        )
+        .await
+        .unwrap();
+        let old_owner = load_user_keypair_from(&unnamed_key).await.unwrap();
+
+        for (dir, label) in [
+            (&x0x_home, "decoy"),
+            (&unnamed_data_dir, "unnamed"),
+            (&alice_data_dir, "alice"),
+        ] {
+            let store = crate::owner_sync::OwnerSyncStore::load(dir).await.unwrap();
+            let rec = crate::owner_sync::VersionedRecord::sign(
+                crate::owner_sync::SyncKind::MachineNames,
+                &hex::encode([0x11u8; 32]),
+                &crate::owner_sync::SyncValue::MachineNames {
+                    display_name: Some(label.to_string()),
+                    machine_name: None,
+                },
+                crate::owner_sync::RecordClock {
+                    version: 1,
+                    signed_at_ms: 1_000,
+                    writer_machine: [0x11; 32],
+                },
+                &old_owner,
+            )
+            .unwrap();
+            store
+                .commit_batch(vec![rec], &old_owner.user_id())
+                .await
+                .unwrap();
+        }
+
+        let (_, q_unnamed) = create_with_data_dir(
+            Some(unnamed_key),
+            Some(unnamed_data_dir.clone()),
+            Some(SEED_B),
+            true,
+        )
+        .await
+        .unwrap();
+        let (_, q_alice) = create_with_data_dir(
+            Some(alice_key),
+            Some(alice_data_dir.clone()),
+            Some(SEED_B),
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(q_unnamed.unwrap().records_moved, 1);
+        assert_eq!(q_alice.unwrap().records_moved, 1);
+
+        let key = hex::encode([0x11u8; 32]);
+        let reloaded_unnamed = crate::owner_sync::OwnerSyncStore::load(&unnamed_data_dir)
+            .await
+            .unwrap();
+        assert!(reloaded_unnamed
+            .stored_value(crate::owner_sync::SyncKind::MachineNames, &key)
+            .await
+            .is_none());
+
+        let reloaded_alice = crate::owner_sync::OwnerSyncStore::load(&alice_data_dir)
+            .await
+            .unwrap();
+        assert!(reloaded_alice
+            .stored_value(crate::owner_sync::SyncKind::MachineNames, &key)
+            .await
+            .is_none());
+
+        let reloaded_decoy = crate::owner_sync::OwnerSyncStore::load(&x0x_home)
+            .await
+            .unwrap();
+        assert!(reloaded_decoy
+            .stored_value(crate::owner_sync::SyncKind::MachineNames, &key)
+            .await
+            .is_some());
     }
 }
