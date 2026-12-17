@@ -1,6 +1,8 @@
 //! Supervisor state check for `x0x doctor` (#2696).
 
 use std::path::Path;
+#[cfg(all(unix, any(test, target_os = "linux")))]
+use std::time::Duration;
 
 #[cfg(any(test, target_os = "linux"))]
 use crate::cli::commands::purge::{
@@ -10,6 +12,9 @@ use crate::cli::commands::purge::{
 #[cfg(target_os = "linux")]
 use crate::lifecycle::service::instance_of_data_dir;
 use crate::lifecycle::service::DoctorCheck;
+
+#[cfg(all(unix, any(test, target_os = "linux")))]
+const SYSTEMCTL_OUTPUT_CAP: usize = 16 * 1024;
 
 /// Inspect the host service supervisor for the target `x0xd` instance.
 /// Never returns `Fail` so supervisor warnings preserve exit code `0`.
@@ -25,6 +30,23 @@ pub(crate) fn supervisor_check(instance_dir: Option<&Path>) -> DoctorCheck {
             "not checked on this platform",
             serde_json::json!({ "checked": false, "platform": std::env::consts::OS }),
         )
+    }
+}
+
+/// Async wrapper around [`supervisor_check`] that offloads the bounded
+/// `systemctl` probe onto Tokio's blocking pool so async worker threads are
+/// never stalled if `systemd --user` or D-Bus is slow or wedged.
+pub(crate) async fn supervisor_check_async(instance_dir: Option<&Path>) -> DoctorCheck {
+    #[cfg(target_os = "linux")]
+    {
+        let dir = instance_dir.map(Path::to_path_buf);
+        tokio::task::spawn_blocking(move || probe_linux_supervisor(dir.as_deref()))
+            .await
+            .unwrap_or_else(|_| skipped_no_unit())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        supervisor_check(instance_dir)
     }
 }
 
@@ -98,10 +120,12 @@ pub(crate) fn evaluate_systemd_supervisor(
     if absent {
         return skipped_no_unit();
     }
-    if matches!(
+    let disabled = matches!(
         s.unit_file_state.as_str(),
         "disabled" | "masked" | "masked-runtime"
-    ) {
+    );
+    let actively_looping = s.active_state == "activating" || s.sub_state == "auto-restart";
+    if disabled && !actively_looping {
         return DoctorCheck::ok_with(
             "skipped: no x0xd systemd user unit (unit disabled)",
             serde_json::json!({ "checked": false, "unit_file_state": s.unit_file_state }),
@@ -122,6 +146,21 @@ pub(crate) fn evaluate_systemd_supervisor(
         "enabled" | "enabled-runtime" | "static" | "linked" | "linked-runtime"
     );
     let other_pid = lock_pid.filter(|&pid| pid != s.main_pid);
+    if disabled && actively_looping {
+        let detail = match other_pid {
+            Some(pid) => format!(
+                "x0xd.service is {} but still crash-looping ({}/{}, NRestarts={}); \
+                 data-dir lock is held by another x0xd (pid {pid}). Fix: systemctl --user stop x0xd",
+                s.unit_file_state, s.active_state, s.sub_state, s.n_restarts
+            ),
+            None => format!(
+                "x0xd.service is {} but still restarting ({}/{}, NRestarts={}). \
+                 Fix: systemctl --user stop x0xd",
+                s.unit_file_state, s.active_state, s.sub_state, s.n_restarts
+            ),
+        };
+        return DoctorCheck::warn(detail, Some(evidence));
+    }
     let failed = s.active_state == "failed";
     let looping = s.sub_state == "auto-restart"
         || s.active_state == "activating"
@@ -162,9 +201,9 @@ pub(crate) fn evaluate_systemd_supervisor(
         if let Some(pid) = other_pid {
             return DoctorCheck::warn(
                 format!(
-                    "x0xd.service is enabled ({}/{}, MainPID={}), but running x0xd (pid {pid}) \
+                    "x0xd.service is {} ({}/{}, MainPID={}), but running x0xd (pid {pid}) \
                      is not the unit's MainPID. Fix: x0x stop && systemctl --user start x0xd",
-                    s.active_state, s.sub_state, s.main_pid
+                    s.unit_file_state, s.active_state, s.sub_state, s.main_pid
                 ),
                 Some(evidence),
             );
@@ -185,6 +224,40 @@ pub(crate) fn evaluate_systemd_supervisor(
     DoctorCheck::ok_with(detail, evidence)
 }
 
+/// Spawn `cmd` with null stdin/stderr and piped stdout, collecting stdout
+/// within `bound` and `cap` bytes via `collect_child_output_bounded`.
+/// Kills and reaps the child on timeout or cap overflow and returns `None`
+/// on any failure so callers degrade cleanly without hanging or panicking.
+#[cfg(all(unix, any(test, target_os = "linux")))]
+fn run_command_bounded(
+    mut cmd: std::process::Command,
+    bound: Duration,
+    cap: usize,
+) -> Option<String> {
+    let child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    crate::upgrade::restart::collect_child_output_bounded(child, bound, cap)
+        .ok()
+        .flatten()
+}
+
+#[cfg(all(unix, any(test, target_os = "linux")))]
+fn probe_systemd_with_command(
+    cmd: std::process::Command,
+    bound: Duration,
+    cap: usize,
+    lock_pid: Option<u32>,
+) -> DoctorCheck {
+    let Some(stdout) = run_command_bounded(cmd, bound, cap) else {
+        return skipped_no_unit();
+    };
+    evaluate_systemd_supervisor(&parse_systemd_show(&stdout), lock_pid)
+}
+
 #[cfg(target_os = "linux")]
 fn probe_linux_supervisor(instance_dir: Option<&Path>) -> DoctorCheck {
     let Some(dir) = instance_dir else {
@@ -198,18 +271,12 @@ fn probe_linux_supervisor(instance_dir: Option<&Path>) -> DoctorCheck {
     }
     let show_args =
         "--user show x0xd -p ActiveState -p SubState -p NRestarts -p MainPID -p UnitFileState";
-    let Ok(out) = std::process::Command::new("systemctl")
-        .args(show_args.split(' '))
-        .stdin(std::process::Stdio::null())
-        .output()
-    else {
-        return skipped_no_unit();
-    };
-    if !out.status.success() {
-        return skipped_no_unit();
-    }
-    evaluate_systemd_supervisor(
-        &parse_systemd_show(&String::from_utf8_lossy(&out.stdout)),
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(show_args.split(' '));
+    probe_systemd_with_command(
+        cmd,
+        crate::lifecycle::service::DOCTOR_HEALTH_TIMEOUT,
+        SYSTEMCTL_OUTPUT_CAP,
         read_live_lock_holder_pid(dir),
     )
 }
@@ -364,5 +431,134 @@ mod tests {
             c.evidence,
             Some(serde_json::json!({ "checked": false, "platform": std::env::consts::OS }))
         );
+    }
+
+    #[test]
+    fn masked_units_skip_ok() {
+        for state in ["masked", "masked-runtime"] {
+            let c = check("inactive", "dead", 0, 0, state, Some(9));
+            assert!(
+                c.status == Ok && c.detail.starts_with("skipped: no x0xd systemd user unit"),
+                "expected skip for {state}: {c:?}"
+            );
+            assert_eq!(
+                c.evidence
+                    .as_ref()
+                    .and_then(|e| e["unit_file_state"].as_str()),
+                Some(state)
+            );
+        }
+    }
+
+    #[test]
+    fn static_linked_and_enabled_runtime_lock_mismatch_interpolate_state() {
+        for state in ["static", "linked", "linked-runtime", "enabled-runtime"] {
+            let c = check("inactive", "dead", 0, 0, state, Some(5198));
+            assert_warn(
+                c.clone(),
+                &[
+                    &format!("x0xd.service is {state} ("),
+                    "pid 5198",
+                    "not the unit's MainPID",
+                ],
+            );
+            assert!(
+                !c.detail.contains("is enabled ("),
+                "must interpolate {state}, not hardcode enabled: {}",
+                c.detail
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_unit_activating_or_auto_restarting_warns_to_stop() {
+        let with_holder = check("activating", "auto-restart", 3, 0, "disabled", Some(6001));
+        assert_warn(
+            with_holder.clone(),
+            &[
+                "disabled",
+                "crash-looping",
+                "pid 6001",
+                "systemctl --user stop x0xd",
+            ],
+        );
+        let ev = with_holder.evidence.expect("evidence");
+        assert_eq!(ev["checked"], true);
+        assert_eq!(ev["lock_holder_pid"], 6001);
+
+        let without_holder = check("activating", "start-pre", 1, 0, "disabled", None);
+        assert_warn(without_holder, &["disabled", "systemctl --user stop x0xd"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_probe_kills_slow_command_and_degrades_to_skipped() {
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("10");
+        let start = std::time::Instant::now();
+        let c =
+            probe_systemd_with_command(cmd, Duration::from_millis(120), SYSTEMCTL_OUTPUT_CAP, None);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "slow probe must be killed within bound, took {elapsed:?}"
+        );
+        assert_eq!(c.status, Ok);
+        assert_eq!(c.detail, "skipped: no x0xd systemd user unit");
+        assert_eq!(c.evidence, Some(serde_json::json!({ "checked": false })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_probe_caps_oversized_output_and_degrades_to_skipped() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "i=0; while [ $i -lt 50 ]; do printf '0123456789'; i=$((i+1)); done",
+        ]);
+        let c = probe_systemd_with_command(cmd, Duration::from_secs(2), 64, None);
+        assert_eq!(c.status, Ok);
+        assert_eq!(c.detail, "skipped: no x0xd systemd user unit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_probe_parses_valid_output_and_degrades_on_errors() {
+        let mut ok_cmd = std::process::Command::new("sh");
+        ok_cmd.args([
+            "-c",
+            "printf 'ActiveState=active\\nSubState=running\\nNRestarts=0\\nMainPID=4242\\nUnitFileState=enabled\\n'",
+        ]);
+        let ok_check = probe_systemd_with_command(
+            ok_cmd,
+            Duration::from_secs(2),
+            SYSTEMCTL_OUTPUT_CAP,
+            Some(4242),
+        );
+        assert!(
+            ok_check.status == Ok && ok_check.detail.contains("MainPID=4242"),
+            "{ok_check:?}"
+        );
+
+        let mut fail_cmd = std::process::Command::new("sh");
+        fail_cmd.args(["-c", "exit 1"]);
+        let fail_check = probe_systemd_with_command(
+            fail_cmd,
+            Duration::from_secs(2),
+            SYSTEMCTL_OUTPUT_CAP,
+            None,
+        );
+        assert_eq!(fail_check.status, Ok);
+        assert_eq!(fail_check.detail, "skipped: no x0xd systemd user unit");
+
+        let missing_cmd = std::process::Command::new("/nonexistent-x0x-supervisor-probe-bin");
+        let missing_check = probe_systemd_with_command(
+            missing_cmd,
+            Duration::from_secs(2),
+            SYSTEMCTL_OUTPUT_CAP,
+            None,
+        );
+        assert_eq!(missing_check.status, Ok);
+        assert_eq!(missing_check.detail, "skipped: no x0xd systemd user unit");
     }
 }

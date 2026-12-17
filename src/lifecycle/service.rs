@@ -24,7 +24,7 @@ use crate::cli::commands::purge::{
 use crate::cli::{DaemonClient, OutputFormat};
 
 /// Bounded timeout for doctor's first `/health` probe (matches `ensure_running`).
-const DOCTOR_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const DOCTOR_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Doctor's single `/health` fetch, shared by the connectivity check and
 /// the #1354 bundle's `health` section (#1997 review). `?detail=redacted`
@@ -340,7 +340,8 @@ pub(crate) async fn collect_doctor_report(
     } else {
         down_upgrade_check(client.instance_dir())
     };
-    let supervisor = crate::lifecycle::supervisor::supervisor_check(client.instance_dir());
+    let supervisor =
+        crate::lifecycle::supervisor::supervisor_check_async(client.instance_dir()).await;
 
     DoctorReport::from_checks(
         connectivity,
@@ -876,8 +877,9 @@ fn write_doctor_text(report: &DoctorReport, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-/// Four-check failure summary when the daemon cannot be addressed at all
-/// (named instance with no `api.port`, or equivalent discovery failure).
+/// Five-check summary when the daemon cannot be addressed at all
+/// (named instance with no `api.port`, or equivalent discovery failure):
+/// the four daemon checks fail while `supervisor` stays non-failing.
 pub(crate) fn unreachable_doctor_report(detail: impl Into<String>) -> DoctorReport {
     let detail = detail.into();
     DoctorReport::from_checks(
@@ -917,7 +919,8 @@ pub(crate) fn finish_doctor_write(
 /// exists. Still emits the JSON/text summary; does not fall back to default.
 /// With `bundle` (the raw `--bundle` flag value), also writes the diagnostic
 /// bundle (#1354) — its `health` section records the discovery failure, its
-/// `doctor` section is the four-fail unreachable report (including the
+/// `doctor` section is the five-check unreachable report (four daemon checks
+/// fail plus `supervisor`; including the
 /// launcher-refusal check from #2019 when a refusal record is present).
 pub fn doctor_unreachable(
     format: OutputFormat,
@@ -959,7 +962,7 @@ pub(crate) fn doctor_unreachable_with_output(
 /// `x0x doctor` — run diagnostics against the daemon.
 ///
 /// With `--json`, prints one summary object (connectivity, key health, store
-/// integrity, upgrade). Exits non-zero when any check is `fail`. With
+/// integrity, upgrade, supervisor). Exits non-zero when any check is `fail`. With
 /// `--bundle` (#1354), writes the redacted diagnostic bundle before the
 /// summary; a bundle write failure is an error but never empties stdout.
 pub async fn doctor(client: &DaemonClient, bundle: Option<Option<&Path>>) -> Result<()> {
@@ -3812,7 +3815,7 @@ mod tests {
         assert_eq!(parsed["connectivity"]["status"], "fail");
     }
 
-    /// Named instance with no api.port: emit four-check JSON and exit non-zero.
+    /// Named instance with no api.port: emit five-check JSON and exit non-zero.
     #[test]
     fn doctor_json_named_instance_missing_port_emits_report() {
         let err = match DaemonClient::new(
@@ -4056,7 +4059,7 @@ mod tests {
     }
 
     /// The bundle round-trips the #1354 schema (envelope, redacted health
-    /// body, four-check doctor report) and — against a daemon that serves
+    /// body, five-check doctor report) and — against a daemon that serves
     /// the full body — none of the #1480 gated detail reaches the written
     /// bytes: neither the gated `verdict.inputs` values nor the
     /// measurements inside the full-audience reason sentences, which are
@@ -4232,7 +4235,8 @@ mod tests {
     }
 
     /// Named instance with no api.port plus `--bundle`: the bundle carries
-    /// the four-fail unreachable report and `health` = discovery error —
+    /// the five-check unreachable report (four daemon checks fail,
+    /// `supervisor` stays non-failing) and `health` = discovery error —
     /// and the summary still reaches stdout before the non-zero exit
     /// (#1997 review finding 2).
     #[test]
@@ -4316,7 +4320,7 @@ mod tests {
         assert_eq!(parsed["ok"], true, "the report itself passed: {parsed}");
         assert!(
             parsed["connectivity"].is_object() && parsed["upgrade"].is_object(),
-            "the four-check summary is emitted: {parsed}"
+            "the five-check summary is emitted: {parsed}"
         );
     }
 
