@@ -837,6 +837,18 @@ fn issue1350_sign_refuses_a_grant_longer_than_90_days() {
     ));
 }
 
+#[test]
+fn client_and_cli_default_dm_grant_ttl_match_core_max() {
+    assert_eq!(
+        x0x_client::MAX_SHARE_GRANT_LIFETIME_SECS,
+        MAX_SHARE_GRANT_LIFETIME_SECS
+    );
+    assert_eq!(
+        crate::cli::commands::grant::DEFAULT_DM_GRANT_TTL_SECS,
+        MAX_SHARE_GRANT_LIFETIME_SECS
+    );
+}
+
 /// WHY (#1350): a longer grant from an older peer verifies (its signature
 /// is good) but is not accepted as is. The store refuses it, the typed DM
 /// completes with `Err` (no ACK), and nothing is stored. A 90-day grant

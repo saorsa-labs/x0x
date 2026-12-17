@@ -773,6 +773,16 @@ mod enrol_owner_tests {
         let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Text).unwrap();
         let sender = "aa".repeat(32);
 
+        let bin_dir = tempfile::tempdir().unwrap();
+        let fake_bin = bin_dir.path().join("claude");
+        std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fake_bin_path = fake_bin.to_str().unwrap();
+
         let dir_noop = tempfile::tempdir().unwrap();
         let mut noop_warnings = Vec::new();
         let noop_budgets = EnrolWakeBudgets {
@@ -789,7 +799,7 @@ mod enrol_owner_tests {
             "claude",
             None,
             None,
-            None,
+            Some(fake_bin_path),
             None,
             30,
             true,
@@ -821,7 +831,7 @@ mod enrol_owner_tests {
             "claude",
             None,
             None,
-            None,
+            Some(fake_bin_path),
             None,
             30,
             true,
