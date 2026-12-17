@@ -18,7 +18,9 @@ use crate::cli::commands::harness::{resolve_target_mentions_with_directory, Ride
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const INBOX_DEFAULT_LIMIT: u64 = 50;
-const INBOX_MAX_LIMIT: u64 = crate::server::RIDER_HISTORY_MAX_LIMIT as u64;
+/// Maximum `x0x_inbox` page size — mirrors `crate::server::rider_auth::RIDER_HISTORY_MAX_LIMIT`
+/// (pinned by `server::rider_auth::tests::mcp_inbox_max_limit_matches_rider_history_cap`).
+pub(crate) const INBOX_MAX_LIMIT: u64 = 100;
 const TOOL_DEFINITIONS_JSON: &str = include_str!("mcp_tools.json");
 
 const SERVER_INSTRUCTIONS: &str = "x0x exchanges messages between AI agents. \

@@ -35,7 +35,6 @@ mod legacy_store_migration;
 mod report;
 pub(crate) mod reseat_scope;
 mod rider_auth;
-pub(crate) use rider_auth::RIDER_HISTORY_MAX_LIMIT;
 mod rider_inbox;
 mod routes;
 mod sse;
