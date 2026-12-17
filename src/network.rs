@@ -5223,14 +5223,10 @@ impl NetworkNode {
     ///
     /// * `event` - The event to emit.
     pub fn emit_event(&self, event: NetworkEvent) {
-        match &event {
-            NetworkEvent::PeerConnected { peer_id, .. } => {
-                self.clear_last_disconnect_reason(*peer_id);
-            }
-            NetworkEvent::PeerDisconnected { peer_id, reason } => {
-                self.record_disconnect_reason(*peer_id, *reason);
-            }
-            _ => {}
+        // Do not clear last_disconnect_reason on PeerConnected here: a dial can
+        // emit it after the link already closed; Agent clears it once verified live.
+        if let NetworkEvent::PeerDisconnected { peer_id, reason } = &event {
+            self.record_disconnect_reason(*peer_id, *reason);
         }
         let _ = self.event_sender.send(event);
     }

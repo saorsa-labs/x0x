@@ -24707,14 +24707,16 @@ impl Agent {
                                 }
                             }
                         }
-                        // Cancel any pending proactive reconnect for this peer
-                        // — the connection is back, no need to keep trying.
-                        if let Ok(mut tracker) = active_reconnects.lock() {
-                            if let Some(handle) = tracker.remove(&peer_id) {
-                                handle.abort();
+                        // A stale PeerConnected can arrive after the peer has already
+                        // closed; only cancel the redial and clear the reason while live.
+                        if network.is_connected(&ant_quic::PeerId(peer_id)).await {
+                            if let Ok(mut tracker) = active_reconnects.lock() {
+                                if let Some(handle) = tracker.remove(&peer_id) {
+                                    handle.abort();
+                                }
                             }
+                            network.clear_last_disconnect_reason(peer_id);
                         }
-                        network.clear_last_disconnect_reason(peer_id);
                         event_online_wake.notify_one();
                         if let Ok(mut gate) = revocation_snapshot_gate.lock() {
                             match gate.enqueue(peer_id, std::time::Instant::now()) {
@@ -42495,6 +42497,130 @@ mod tests {
             .await
             .expect("DM should succeed over the recovered connection");
         assert_eq!(receipt.path, dm::DmPath::RawQuic);
+    }
+
+    /// Regression (issue #2692): a stale `PeerConnected` arriving after a peer
+    /// has already disconnected must not cancel the in-flight bounded redial or
+    /// clear the transport disconnect reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stale_peer_connected_preserves_pending_redial_and_disconnect_reason() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = Agent::builder()
+            .with_machine_key(dir.path().join("alice-machine.key"))
+            .with_agent_key_path(dir.path().join("alice-agent.key"))
+            .with_contact_store_path(dir.path().join("alice-contacts.json"))
+            .with_peer_cache_dir(dir.path().join("alice-peers"))
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("build alice");
+        let bob = Agent::builder()
+            .with_machine_key(dir.path().join("bob-machine.key"))
+            .with_agent_key_path(dir.path().join("bob-agent.key"))
+            .with_contact_store_path(dir.path().join("bob-contacts.json"))
+            .with_peer_cache_dir(dir.path().join("bob-peers"))
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("build bob");
+
+        let alice_net = std::sync::Arc::clone(alice.network().expect("alice network"));
+        let bob_net = std::sync::Arc::clone(bob.network().expect("bob network"));
+        let raw_bob_addr = bob_net.bound_addr().await.expect("bob bound");
+        let bob_addr = normalize_loopback_addr(raw_bob_addr);
+        let bob_machine = bob.machine_id();
+        let bob_peer = ant_quic::PeerId(bob_machine.0);
+        let alice_peer = ant_quic::PeerId(alice.machine_id().0);
+
+        let connected = alice_net.connect_addr(bob_addr).await.expect("connect");
+        assert_eq!(connected.0, bob_machine.0);
+
+        let connect_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        loop {
+            let alice_up = alice_net.is_connected(&bob_peer).await;
+            let bob_up = bob_net.is_connected(&alice_peer).await;
+            if alice_up && bob_up {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < connect_deadline,
+                "initial connection did not register on both peers"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        alice.start_network_event_listener();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        bob_net.disconnect(&alice_peer).await.expect("disconnect");
+
+        let has_live_redial = || {
+            let tracker = alice.active_reconnects.lock().expect("lock");
+            tracker
+                .get(&bob_machine.0)
+                .is_some_and(|handle| !handle.is_finished())
+        };
+        let redial_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        while !has_live_redial() {
+            assert!(
+                tokio::time::Instant::now() < redial_deadline,
+                "remote close must schedule a bounded redial"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        alice.machine_discovery_cache.write().await.clear();
+        alice_net.emit_event(network::NetworkEvent::PeerConnected {
+            peer_id: bob_machine.0,
+            address: bob_addr,
+        });
+
+        let handle_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        loop {
+            let handled = {
+                let cache = alice.machine_discovery_cache.read().await;
+                cache.contains_key(&bob_machine)
+            };
+            if handled {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < handle_deadline,
+                "PeerConnected handler did not process the stale event"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+
+        assert!(
+            has_live_redial(),
+            "stale PeerConnected must not abort an active redial"
+        );
+        assert_eq!(
+            alice_net.last_disconnect_reason(bob_machine.0),
+            Some(network::DisconnectReason::Transport),
+            "stale PeerConnected must not clear the transport disconnect reason"
+        );
+
+        let recover_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(15) * test_time_multiplier();
+        loop {
+            let reconnected = alice_net.is_connected(&bob_peer).await;
+            let cleared = alice_net.last_disconnect_reason(bob_machine.0).is_none();
+            if reconnected && cleared {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < recover_deadline,
+                "preserved redial must reconnect and clear the disconnect reason"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        alice.shutdown().await;
+        bob.shutdown().await;
     }
 
     /// Regression (issue #295): `connect_cached_peer` now dials with the known
