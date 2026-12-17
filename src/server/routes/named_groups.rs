@@ -62335,6 +62335,7 @@ pub(in crate::server) mod tests {
             // default-off posture is covered by key_move::tests gate tests.
             key_move_ceremony_enabled: true,
             agent,
+            instance_name: None,
             history_record_topics: Vec::new(),
             history_config: x0x::history::HistoryConfig::default(),
             groups_config: crate::server::DaemonGroupsConfig::default(),
