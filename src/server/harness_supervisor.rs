@@ -7763,7 +7763,7 @@ where
                     return false;
                 };
                 match crate::harness_workdir::ensure_harness_workdir(
-                    &data_dir,
+                    data_dir,
                     &entry.label,
                     &entry.bin,
                 ) {

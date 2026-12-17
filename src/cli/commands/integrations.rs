@@ -1990,6 +1990,7 @@ mod tests {
         }
     }
     /// Integration tests never reach the owner-key phrase flow.
+    #[derive(Default)]
     struct UnusedSecretPrompter;
     impl SecretPrompter for UnusedSecretPrompter {
         fn has_secret_terminal(&self) -> bool {
