@@ -5305,9 +5305,10 @@ impl NetworkNode {
     ///
     /// * `event` - The event to emit.
     pub fn emit_event(&self, event: NetworkEvent) {
+        // Do not clear last_disconnect_reason on PeerConnected here: a dial can
+        // emit it after the link already closed; Agent clears it once verified live.
         match &event {
             NetworkEvent::PeerConnected { peer_id, .. } => {
-                self.clear_last_disconnect_reason(*peer_id);
                 self.clear_feeler_probe_close(*peer_id);
             }
             NetworkEvent::PeerDisconnected { peer_id, reason } => {
@@ -9460,10 +9461,6 @@ impl NetworkNode {
                             .await;
                             continue;
                         };
-                        last_disconnect_reasons
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&peer_conn.peer_id.0);
                         feeler_probe_closes
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)

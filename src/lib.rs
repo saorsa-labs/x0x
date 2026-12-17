@@ -24884,14 +24884,16 @@ impl Agent {
                                 }
                             }
                         }
-                        // Cancel any pending proactive reconnect for this peer
-                        // — the connection is back, no need to keep trying.
-                        if let Ok(mut tracker) = active_reconnects.lock() {
-                            if let Some(handle) = tracker.remove(&peer_id) {
-                                handle.abort();
+                        // A stale PeerConnected can arrive after the peer has already
+                        // closed; only cancel the redial and clear the reason while live.
+                        if network.is_connected(&ant_quic::PeerId(peer_id)).await {
+                            if let Ok(mut tracker) = active_reconnects.lock() {
+                                if let Some(handle) = tracker.remove(&peer_id) {
+                                    handle.abort();
+                                }
                             }
+                            network.clear_last_disconnect_reason(peer_id);
                         }
-                        network.clear_last_disconnect_reason(peer_id);
                         event_online_wake.notify_one();
                         if let Ok(mut gate) = revocation_snapshot_gate.lock() {
                             match gate.enqueue(peer_id, std::time::Instant::now()) {
@@ -43522,6 +43524,247 @@ mod tests {
             .await
             .expect("DM should succeed over the recovered connection");
         assert_eq!(receipt.path, dm::DmPath::RawQuic);
+    }
+
+    /// Regression (issue #2692): a stale `PeerConnected` arriving after a peer
+    /// has already disconnected must not cancel the in-flight bounded redial or
+    /// clear the transport disconnect reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stale_peer_connected_preserves_pending_redial_and_disconnect_reason() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = Agent::builder()
+            .with_machine_key(dir.path().join("alice-machine.key"))
+            .with_agent_key_path(dir.path().join("alice-agent.key"))
+            .with_contact_store_path(dir.path().join("alice-contacts.json"))
+            .with_peer_cache_dir(dir.path().join("alice-peers"))
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("build alice");
+        let bob = Agent::builder()
+            .with_machine_key(dir.path().join("bob-machine.key"))
+            .with_agent_key_path(dir.path().join("bob-agent.key"))
+            .with_contact_store_path(dir.path().join("bob-contacts.json"))
+            .with_peer_cache_dir(dir.path().join("bob-peers"))
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("build bob");
+
+        let alice_net = std::sync::Arc::clone(alice.network().expect("alice network"));
+        let bob_net = std::sync::Arc::clone(bob.network().expect("bob network"));
+        let raw_bob_addr = bob_net.bound_addr().await.expect("bob bound");
+        let bob_addr = normalize_loopback_addr(raw_bob_addr);
+        let bob_machine = bob.machine_id();
+        let bob_peer = ant_quic::PeerId(bob_machine.0);
+        let alice_peer = ant_quic::PeerId(alice.machine_id().0);
+
+        let connected = alice_net.connect_addr(bob_addr).await.expect("connect");
+        assert_eq!(connected.0, bob_machine.0);
+
+        let connect_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        loop {
+            let alice_up = alice_net.is_connected(&bob_peer).await;
+            let bob_up = bob_net.is_connected(&alice_peer).await;
+            if alice_up && bob_up {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < connect_deadline,
+                "initial connection did not register on both peers"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        alice.start_network_event_listener();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        bob_net.disconnect(&alice_peer).await.expect("disconnect");
+
+        let has_live_redial = || {
+            let tracker = alice.active_reconnects.lock().expect("lock");
+            tracker
+                .get(&bob_machine.0)
+                .is_some_and(|handle| !handle.is_finished())
+        };
+        let redial_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        while !has_live_redial() {
+            assert!(
+                tokio::time::Instant::now() < redial_deadline,
+                "remote close must schedule a bounded redial"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        alice.machine_discovery_cache.write().await.clear();
+        alice_net.emit_event(network::NetworkEvent::PeerConnected {
+            peer_id: bob_machine.0,
+            address: bob_addr,
+        });
+
+        let handle_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        loop {
+            let handled = {
+                let cache = alice.machine_discovery_cache.read().await;
+                cache.contains_key(&bob_machine)
+            };
+            if handled {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < handle_deadline,
+                "PeerConnected handler did not process the stale event"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+
+        assert!(
+            has_live_redial(),
+            "stale PeerConnected must not abort an active redial"
+        );
+        assert_eq!(
+            alice_net.last_disconnect_reason(bob_machine.0),
+            Some(network::DisconnectReason::Transport),
+            "stale PeerConnected must not clear the transport disconnect reason"
+        );
+
+        let recover_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(15) * test_time_multiplier();
+        loop {
+            let reconnected = alice_net.is_connected(&bob_peer).await;
+            let cleared = alice_net.last_disconnect_reason(bob_machine.0).is_none();
+            if reconnected && cleared {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < recover_deadline,
+                "preserved redial must reconnect and clear the disconnect reason"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn inbound_accept_preserves_disconnect_reason_until_live_listener_clears_it() {
+        async fn wait_for_peer_connected(
+            rx: &mut tokio::sync::broadcast::Receiver<network::NetworkEvent>,
+            expected_peer: [u8; 32],
+            timeout: std::time::Duration,
+            label: &str,
+        ) {
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for inbound PeerConnected for {label}"
+                );
+                match tokio::time::timeout(remaining, rx.recv()).await {
+                    Ok(Ok(network::NetworkEvent::PeerConnected { peer_id, .. })) => {
+                        if peer_id == expected_peer {
+                            return;
+                        }
+                    }
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                        panic!("event channel closed while waiting for {label}");
+                    }
+                    Err(_) => {
+                        panic!("timed out waiting for inbound PeerConnected for {label}");
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let host = build_isolated_loopback_agent(dir.path(), "host").await;
+        let peer_a = build_isolated_loopback_agent(dir.path(), "peer-a").await;
+        let peer_b = build_isolated_loopback_agent(dir.path(), "peer-b").await;
+
+        let host_net = std::sync::Arc::clone(host.network().expect("host net"));
+        let a_net = std::sync::Arc::clone(peer_a.network().expect("peer_a net"));
+        let b_net = std::sync::Arc::clone(peer_b.network().expect("peer_b net"));
+
+        let raw_addr = host_net.bound_addr().await.expect("host bound");
+        let host_addr = normalize_loopback_addr(raw_addr);
+        let host_peer = ant_quic::PeerId(host.machine_id().0);
+        let a_id = peer_a.machine_id().0;
+        let a_peer = ant_quic::PeerId(a_id);
+        let b_id = peer_b.machine_id().0;
+        let transport = network::DisconnectReason::Transport;
+
+        let mut events = host_net.subscribe();
+        host_net.record_disconnect_reason(a_id, transport);
+
+        let connected_a = a_net.connect_addr(host_addr).await.expect("a connect");
+        assert_eq!(connected_a.0, host.machine_id().0);
+        let event_timeout = std::time::Duration::from_secs(5) * test_time_multiplier();
+        wait_for_peer_connected(&mut events, a_id, event_timeout, "peer_a").await;
+
+        // A second accepted peer proves spawn_accept_loop finished peer_a's iteration.
+        let connected_b = b_net.connect_addr(host_addr).await.expect("b connect");
+        assert_eq!(connected_b.0, host.machine_id().0);
+        wait_for_peer_connected(&mut events, b_id, event_timeout, "peer_b").await;
+
+        assert_eq!(
+            host_net.last_disconnect_reason(a_id),
+            Some(transport),
+            "spawn_accept_loop must not unconditionally clear last_disconnect_reasons"
+        );
+
+        a_net.disconnect(&host_peer).await.expect("a disconnect");
+        let disconnect_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        loop {
+            let receiver_down = !host_net.is_connected(&a_peer).await;
+            let peer_a_down = !a_net.is_connected(&host_peer).await;
+            if receiver_down && peer_a_down {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < disconnect_deadline,
+                "peer_a disconnect did not settle on both peers"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        host.start_network_event_listener();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        assert_eq!(
+            host_net.last_disconnect_reason(a_id),
+            Some(transport),
+            "disconnect reason must remain set until a live inbound connect is handled"
+        );
+
+        let reconnected = a_net.connect_addr(host_addr).await.expect("a redial");
+        assert_eq!(reconnected.0, host.machine_id().0);
+
+        let clear_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(15) * test_time_multiplier();
+        loop {
+            let live = host_net.is_connected(&a_peer).await;
+            let cleared = host_net.last_disconnect_reason(a_id).is_none();
+            if live && cleared {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < clear_deadline,
+                "live inbound PeerConnected must clear last_disconnect_reason via Agent listener"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        host.shutdown().await;
+        peer_a.shutdown().await;
+        peer_b.shutdown().await;
     }
 
     /// Regression (issue #295): `connect_cached_peer` now dials with the known
