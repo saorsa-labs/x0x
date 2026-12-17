@@ -175,7 +175,7 @@ pub(in crate::server) async fn owner_agents_issue(
 fn owner_missing() -> (StatusCode, Json<serde_json::Value>) {
     api_error(
         StatusCode::CONFLICT,
-        "no owner: this daemon has no user identity (run `x0x user-id create`, then restart the daemon so it loads the key)",
+        "no owner: this daemon has no user identity (run `x0x user-id create --phrase` for a new owner or `x0x user-id create --recover` for an existing owner, then restart the daemon so it loads the key)",
     )
 }
 

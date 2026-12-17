@@ -500,7 +500,7 @@ if ($Start) {
 
 Write-Host ""
 if (-not $Start) {
-    Write-Host "Start:  x0xd                      Run the daemon (creates your identity on first run)"
+    Write-Host "Start:  x0xd                      Run the daemon (creates machine and agent keys on first run; owner key is separate)"
 }
 Write-Host "Try:    x0x health                Check the daemon"
 Write-Host "        x0x gui                   Open the web GUI"

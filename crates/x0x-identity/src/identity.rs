@@ -407,7 +407,8 @@ impl UserKeypair {
         let (pk, sk) = fips204::ml_dsa_65::KG::keygen_from_seed(seed);
         let public_key = MlDsaPublicKey::from_bytes(&pk.into_bytes())
             .map_err(|e| crate::error::KeyError::KeyGeneration(format!("{e:?}")))?;
-        let secret_key = MlDsaSecretKey::from_bytes(&sk.into_bytes())
+        let sk_bytes = zeroize::Zeroizing::new(sk.into_bytes());
+        let secret_key = MlDsaSecretKey::from_bytes(&*sk_bytes)
             .map_err(|e| crate::error::KeyError::KeyGeneration(format!("{e:?}")))?;
         Ok(Self {
             public_key,

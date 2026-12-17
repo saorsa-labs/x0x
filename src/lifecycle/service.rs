@@ -4556,6 +4556,7 @@ mod tests {
         x0x_identity::profile::OwnerProfile {
             user_id: hex::encode(kp_a.user_id().as_bytes()),
             human_name: None,
+            key_source: None,
         }
         .save_to(&owner_path)
         .await

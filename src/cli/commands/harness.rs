@@ -380,7 +380,8 @@ fn is_owner_missing(err: &anyhow::Error) -> bool {
 fn enrol_step_error(err: anyhow::Error, step: &'static str, label: &str) -> anyhow::Error {
     if is_owner_missing(&err) {
         anyhow::anyhow!(
-            "this daemon has no owner identity. Run `x0x user-id create` and back up the key it writes, \
+            "this daemon has no owner identity. Run `x0x user-id create --phrase` (new owner) or \
+             `x0x user-id create --recover` (existing owner), \
              restart the daemon so it loads the key (`x0x stop`, then `x0x start`, \
              with `--name <instance>` on both for a named instance), \
              then re-run `x0x harness enrol {label}`"
@@ -836,7 +837,7 @@ mod enrol_owner_tests {
 
     use super::*;
 
-    const NO_OWNER_BODY: &str = r#"{"ok":false,"error":"no owner: this daemon has no user identity (run `x0x user-id create`, then restart the daemon so it loads the key)"}"#;
+    const NO_OWNER_BODY: &str = r#"{"ok":false,"error":"no owner: this daemon has no user identity (run `x0x user-id create --phrase` for a new owner or `x0x user-id create --recover` for an existing owner, then restart the daemon so it loads the key)"}"#;
     const NOT_OWNER_BODY: &str = r#"{"ok":false,"error":"harness label already enrolled"}"#;
     const DAEMON_AGENT_ID: &str =
         "1111111111111111111111111111111111111111111111111111111111111111";
@@ -972,8 +973,8 @@ mod enrol_owner_tests {
         let rendered = format!("{:#}", run_enrol(&mock, dir.path()).await);
         assert!(
             rendered.contains("this daemon has no owner identity")
-                && rendered.contains("Run `x0x user-id create`")
-                && rendered.contains("back up the key")
+                && rendered.contains("Run `x0x user-id create --phrase`")
+                && rendered.contains("`x0x user-id create --recover`")
                 && rendered.contains("restart the daemon")
                 && rendered.contains("`x0x stop`, then `x0x start`")
                 && rendered.contains("then re-run `x0x harness enrol claude`"),

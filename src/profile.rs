@@ -40,6 +40,9 @@ pub struct OwnerProfile {
     /// Human-readable owner name, e.g. "David Irvine".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_name: Option<String>,
+    /// Local provenance tag (`"phrase-v1"`, `"random"`, `"seed"`). Absent means `"unknown"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_source: Option<String>,
 }
 
 impl OwnerProfile {
@@ -957,10 +960,21 @@ mod tests {
         let owner = OwnerProfile {
             user_id: "ab".repeat(32),
             human_name: Some("David Irvine".to_string()),
+            key_source: Some("phrase-v1".to_string()),
         };
         owner.save_to(&path).await.unwrap();
         let loaded = OwnerProfile::load_from(&path).await.unwrap();
         assert_eq!(loaded.as_ref(), Some(&owner));
+
+        // Legacy owner.json without key_source must still deserialize.
+        crate::w3h_inline::fs::write(
+            &path,
+            format!("{{\"user_id\":\"{}\"}}", "cd".repeat(32)).as_bytes(),
+        )
+        .await
+        .unwrap();
+        let legacy = OwnerProfile::load_from(&path).await.unwrap().unwrap();
+        assert_eq!(legacy.key_source, None);
     }
 
     #[tokio::test]

@@ -280,6 +280,15 @@ enum Commands {
         /// Print the plan and change nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Create a brand-new owner key (with a 24-word recovery phrase unless `--no-recovery-phrase`).
+        #[arg(long, conflicts_with = "recover")]
+        new_owner: bool,
+        /// Recover an existing owner key from a 24-word recovery phrase (via TTY or stdin).
+        #[arg(long, conflicts_with = "new_owner")]
+        recover: bool,
+        /// With `--new-owner`, generate a random owner key without a recovery phrase (headless/CI).
+        #[arg(long, requires = "new_owner")]
+        no_recovery_phrase: bool,
     },
     /// Start the x0xd daemon.
     Start {
@@ -1608,10 +1617,23 @@ enum UserIdSub {
         /// global `--name <instance>` selector, into that named instance's
         /// identity directory (`.x0x-<instance>`, issue #456).
         path: Option<PathBuf>,
-        /// Derive the keypair deterministically from a 32-byte hex seed
-        /// (64 hex chars) via FIPS 204 seeded KeyGen. Same seed, same keypair.
-        #[arg(long, value_name = "HEX")]
+        /// Create a new owner identity backed by a 24-word recovery phrase
+        /// (shown once on the terminal and confirmed before writing).
+        #[arg(long, conflicts_with_all = ["recover", "from_seed", "from_seed_stdin", "rotate_owner"])]
+        phrase: bool,
+        /// Recover an existing owner identity from a 24-word recovery phrase
+        /// (read from the controlling terminal with echo off, or from stdin).
+        #[arg(long, conflicts_with_all = ["phrase", "from_seed", "from_seed_stdin", "rotate_owner"])]
+        recover: bool,
+        /// Deprecated: derive the keypair deterministically from a 32-byte hex seed
+        /// (64 hex chars) via FIPS 204 seeded KeyGen. Exposes the seed in argv/history;
+        /// prefer `--recover` or `--from-seed-stdin`.
+        #[arg(long, hide = true, value_name = "HEX", conflicts_with_all = ["phrase", "recover", "from_seed_stdin"])]
         from_seed: Option<String>,
+        /// Derive the keypair deterministically from a 32-byte hex seed
+        /// read from the terminal (echo off) or stdin.
+        #[arg(long, hide = true, conflicts_with_all = ["phrase", "recover", "from_seed"])]
+        from_seed_stdin: bool,
         /// ADR-0036: explicitly replace a different recorded owner for this
         /// install. Without this flag a second create refuses (one owner per
         /// install). Rotation re-issues the agent certificates on the next
@@ -1624,6 +1646,9 @@ enum UserIdSub {
     Inspect {
         /// Path of the key file to inspect.
         path: Option<PathBuf>,
+        /// Verify a 24-word recovery phrase (read from TTY/stdin) against this key.
+        #[arg(long)]
+        verify_phrase: bool,
     },
     /// Adopt an existing user.key (or copy SOURCE_KEY) as this install's owner identity.
     Adopt {
@@ -3256,6 +3281,9 @@ async fn run(
             no_auto_wake,
             no_test,
             dry_run,
+            new_owner,
+            recover,
+            no_recovery_phrase,
         } => {
             let options = commands::setup::Options {
                 yes: *yes,
@@ -3264,6 +3292,9 @@ async fn run(
                 no_auto_wake: *no_auto_wake,
                 no_test: *no_test,
                 dry_run: *dry_run,
+                new_owner: *new_owner,
+                recover: *recover,
+                no_recovery_phrase: *no_recovery_phrase,
             };
             return commands::setup::run(name, api, format, &options).await;
         }
@@ -3305,7 +3336,10 @@ async fn run(
         Commands::UserId { sub } => match sub {
             UserIdSub::Create {
                 path,
+                phrase,
+                recover,
                 from_seed,
+                from_seed_stdin,
                 rotate_owner,
             } => {
                 // Issue #456: honor the global `--name <instance>`
@@ -3321,16 +3355,78 @@ async fn run(
                     (None, None) => None,
                 };
                 let data_dir = commands::user_id::resolve_sync_data_dir(path.as_deref(), name);
-                let (resolved, quarantined) = commands::user_id::create_with_data_dir(
-                    output,
-                    data_dir,
-                    from_seed.as_deref(),
-                    *rotate_owner,
-                )
-                .await?;
+                let mut tty_secret = commands::recovery_io::TtySecretPrompter;
+                let (source, (resolved, quarantined)) = if *phrase {
+                    (
+                        x0x_identity::profile::KeySource::NewPhrase,
+                        commands::user_id::create_phrase_with_data_dir(
+                            output,
+                            data_dir,
+                            &mut tty_secret,
+                        )
+                        .await?,
+                    )
+                } else if *recover {
+                    (
+                        x0x_identity::profile::KeySource::RecoverPhrase,
+                        commands::user_id::create_recover_with_data_dir(
+                            output,
+                            data_dir,
+                            &mut tty_secret,
+                        )
+                        .await?,
+                    )
+                } else if *from_seed_stdin {
+                    (
+                        x0x_identity::profile::KeySource::Seed,
+                        commands::user_id::create_from_seed_stdin_with_data_dir(
+                            output,
+                            data_dir,
+                            *rotate_owner,
+                            &mut tty_secret,
+                        )
+                        .await?,
+                    )
+                } else {
+                    if from_seed.is_some() {
+                        eprintln!(
+                            "warning: `--from-seed` on the command line is deprecated and exposes the seed in shell history and process listings; use `--recover` (24-word phrase) or `--from-seed-stdin` instead. `--from-seed` will be removed in 0.66."
+                        );
+                    } else {
+                        eprintln!(
+                            "warning: bare `x0x user-id create` makes a NEW random owner key with no recovery phrase; use `--phrase` for a recoverable new owner, or `--recover` to add this machine to an existing owner."
+                        );
+                    }
+                    let src = if from_seed.is_some() {
+                        x0x_identity::profile::KeySource::Seed
+                    } else {
+                        x0x_identity::profile::KeySource::Random
+                    };
+                    (
+                        src,
+                        commands::user_id::create_with_data_dir(
+                            output,
+                            data_dir,
+                            from_seed.as_deref(),
+                            *rotate_owner,
+                        )
+                        .await?,
+                    )
+                };
                 // x0xd loads the key only at start-up, so say
                 // when a running daemon needs a restart, and ask for a backup.
                 let running = commands::user_id::daemon_running(name);
+                let recovered_user_id = if source == x0x_identity::profile::KeySource::RecoverPhrase
+                {
+                    let owner_path = x0x_identity::profile::OwnerProfile::path_for_key(&resolved);
+                    x0x_identity::profile::OwnerProfile::load_from(&owner_path)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|o| o.user_id)
+                } else {
+                    None
+                };
                 match format {
                     OutputFormat::Json => {
                         let mut obj = serde_json::json!({
@@ -3345,7 +3441,13 @@ async fn run(
                     OutputFormat::Text => {
                         println!(
                             "{}",
-                            commands::user_id::post_create_notice(&resolved, name, running)
+                            commands::user_id::post_create_notice_for_source(
+                                &resolved,
+                                name,
+                                running,
+                                source,
+                                recovered_user_id.as_deref(),
+                            )
                         );
                         if let Some(q) = quarantined.as_ref().filter(|q| q.total_moved() > 0) {
                             if let Some(dir) = &q.quarantine_dir {
@@ -3364,7 +3466,10 @@ async fn run(
                 }
                 return Ok(());
             }
-            UserIdSub::Inspect { path } => {
+            UserIdSub::Inspect {
+                path,
+                verify_phrase,
+            } => {
                 // Issue #456: honor the global `--name <instance>` selector
                 // symmetrically with create.
                 let input = match (path, name) {
@@ -3374,16 +3479,29 @@ async fn run(
                     }
                     (None, None) => None,
                 };
-                let report = commands::user_id::inspect(input).await?;
+                let mut tty_secret = commands::recovery_io::TtySecretPrompter;
+                let report =
+                    commands::user_id::inspect_with_verify(input, *verify_phrase, &mut tty_secret)
+                        .await?;
                 match format {
                     OutputFormat::Json => {
                         x0x::cli::print_value(format, &serde_json::to_value(&report)?)
                     }
                     OutputFormat::Text => {
                         println!("User identity at {}:", report.path);
-                        println!("user_id:    {}", report.user_id);
+                        println!("user_id:                 {}", report.user_id);
                         if let Some(words) = &report.user_words {
-                            println!("user_words: {words}");
+                            println!("user_words:              {words}");
+                        }
+                        println!(
+                            "recoverable from phrase: {}",
+                            report.recoverable_from_phrase
+                        );
+                        if let Some(matched) = report.phrase_matches {
+                            println!(
+                                "phrase match:            {}",
+                                if matched { "yes" } else { "no" }
+                            );
                         }
                     }
                 }
@@ -5096,7 +5214,7 @@ x0x (v{VERSION})
 |   |   +-- card           Generate shareable identity card
 |   |   +-- import         Import an agent card to contacts
 |   +-- onboard            Recipe teaching another agent to install + DM you
-|   +-- user-id create     Create user identity keypair
+|   +-- user-id create     Create or recover owner identity (--phrase / --recover)
 |   +-- user-id inspect    Validate a user identity file (daemonless)
 |   +-- user-id adopt      Adopt an existing or copied user identity keypair
 |   +-- profile           Show stored self-profile names
@@ -5860,6 +5978,9 @@ mod tests {
                 no_auto_wake: false,
                 no_test: false,
                 dry_run: false,
+                new_owner: false,
+                recover: false,
+                no_recovery_phrase: false,
             } if agents.is_empty() => {}
             _ => anyhow::bail!("bare setup must leave every flag off"),
         }
@@ -5878,6 +5999,8 @@ mod tests {
             "--no-auto-wake",
             "--no-test",
             "--dry-run",
+            "--new-owner",
+            "--no-recovery-phrase",
         ])?;
         anyhow::ensure!(cli.instance.as_deref() == Some("alice"));
         match cli.command {
@@ -5888,6 +6011,9 @@ mod tests {
                 no_auto_wake: true,
                 no_test: true,
                 dry_run: true,
+                new_owner: true,
+                recover: false,
+                no_recovery_phrase: true,
             } => {
                 anyhow::ensure!(agents == ["claude", "gemini"]);
                 Ok(())

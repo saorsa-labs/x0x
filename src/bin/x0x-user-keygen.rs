@@ -8,7 +8,8 @@ use std::path::PathBuf;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    eprintln!("warning: x0x-user-keygen is deprecated; use `x0x user-id create [PATH]` instead.");
+    eprintln!("warning: x0x-user-keygen is deprecated; use `x0x user-id create --phrase` (new owner) or `--recover` (existing owner) instead.");
+    eprintln!("warning: x0x-user-keygen makes a NEW random owner key with no recovery phrase; to add a machine to an existing owner use `x0x user-id create --recover`.");
 
     let output = std::env::args()
         .nth(1)
