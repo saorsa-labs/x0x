@@ -223,6 +223,15 @@ pub(crate) fn ingest_verified_capability_advert(
     self_agent_id: AgentId,
     message: &PubSubMessage,
 ) -> bool {
+    ingest_verified_capability_advert_inner(store, self_agent_id, message, true)
+}
+
+fn ingest_verified_capability_advert_inner(
+    store: &CapabilityStore,
+    self_agent_id: AgentId,
+    message: &PubSubMessage,
+    observe_evidence: bool,
+) -> bool {
     let (pubsub_sender, sender_pubkey) =
         match (message.sender, message.sender_public_key.as_deref()) {
             (Some(sender), Some(public_key)) if message.verified => (sender, public_key),
@@ -283,13 +292,15 @@ pub(crate) fn ingest_verified_capability_advert(
         advert.created_at_unix_ms,
     );
     if inserted {
-        store
-            .evidence
-            .observe_advert(&message.payload, sender_pubkey);
-        store.evidence_wire.capture(
+        if observe_evidence {
+            store
+                .evidence
+                .observe_advert(&message.payload, sender_pubkey);
+        }
+        store.evidence_wire.capture_advert(
             AgentId(advert.agent_id),
-            false,
             &message.payload,
+            sender_pubkey,
             advert.created_at_unix_ms,
             now_unix_ms(),
         );
@@ -353,23 +364,45 @@ pub(crate) fn ingest_unicast_capability_response(
         Ok(decoded) if decoded.machine_id == *transport_machine.as_bytes() => {}
         _ => return false,
     }
-    let message = PubSubMessage {
-        topic: DM_CAPABILITY_TARGETED_RESPONSE_TOPIC.to_string(),
-        payload: Bytes::copy_from_slice(advert),
-        sender: Some(claimed_sender),
-        sender_public_key: Some(public_key.to_vec()),
-        // The key derives to the sender, as a verified envelope's would;
-        // the advert signature is checked under it below.
-        verified: true,
-        trust_level: None,
-        raw_envelope: None,
-    };
-    let ingested = ingest_verified_capability_advert(store, self_agent_id, &message);
+    let ingested = ingest_keyed_capability_advert(store, self_agent_id, public_key, advert, true);
     #[cfg(test)]
     if ingested {
         UNICAST_INGESTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     ingested
+}
+
+/// Verify and ingest a signed capability advert outside a pubsub envelope (a
+/// unicast direct frame or a persisted advert loaded across a restart).
+///
+/// The sender `AgentId` is derived from `public_key` just as a verified pubsub
+/// envelope would, so [`ingest_verified_capability_advert_inner`] runs all live
+/// checks: agent ID match, ML-DSA-65 advert signature, optional registry
+/// trailer signature, and signed-timestamp freshness.
+///
+/// When `observe_evidence` is `false` (startup reload), the call skips
+/// `PeerEvidenceStore::observe_advert` so a stale stored advert cannot mutate
+/// persisted peer evidence.
+pub(crate) fn ingest_keyed_capability_advert(
+    store: &CapabilityStore,
+    self_agent_id: AgentId,
+    public_key: &[u8],
+    advert: &[u8],
+    observe_evidence: bool,
+) -> bool {
+    let Ok(key) = ant_quic::MlDsaPublicKey::from_bytes(public_key) else {
+        return false;
+    };
+    let message = PubSubMessage {
+        topic: DM_CAPABILITY_TARGETED_RESPONSE_TOPIC.to_string(),
+        payload: Bytes::copy_from_slice(advert),
+        sender: Some(AgentId::from_public_key(&key)),
+        sender_public_key: Some(public_key.to_vec()),
+        verified: true,
+        trust_level: None,
+        raw_envelope: None,
+    };
+    ingest_verified_capability_advert_inner(store, self_agent_id, &message, observe_evidence)
 }
 
 #[cfg(test)]
