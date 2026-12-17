@@ -8,7 +8,7 @@ description = "Embedded web GUI asset and API coverage checker for x0x"
 repository = "https://github.com/saorsa-labs/x0x"
 homepage = "https://saorsalabs.com"
 documentation = "https://docs.rs/x0x-gui"
-authors = ["Saorsa Labs Ltd", "David Irvine <david@saorsalabs.com>"]
+authors = ["Saorsa Labs Ltd"]
 
 [dependencies]
 x0x-api = { path = "../x0x-api", version = "=0.64.0" }

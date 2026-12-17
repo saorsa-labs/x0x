@@ -1944,10 +1944,157 @@ async fn resync_hold_fails_closed_in_is_owner_trusted_and_try_verified_sender_ow
             )
             .await
     );
+    assert!(
+        !fix.trust
+            .is_cached_same_owner_dm(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await
+    );
     assert_eq!(
         fix.trust
             .try_verified_sender_owner(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
             .await,
         NonblockingEval::Done(None)
+    );
+}
+
+#[tokio::test]
+async fn same_owner_autolink_rule5_intact_unenrolled_not_owner_trusted() {
+    let owner = UserKeypair::generate().expect("owner");
+    let fix = Fixture::new(&owner, Some(&owner), None, Enrollment::None).await;
+
+    assert_eq!(
+        fix.trust
+            .is_same_owner_certified_dm_eval(
+                &fix.cache,
+                &fix.revocations,
+                &fix.agent_id,
+                &fix.machine_id,
+                false,
+            )
+            .await,
+        NonblockingEval::Done(true)
+    );
+    assert!(
+        fix.trust
+            .is_cached_same_owner_dm(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await
+    );
+    assert!(
+        !fix.trust
+            .is_cached_same_owner(
+                &fix.cache,
+                &fix.revocations,
+                &fix.agent_id,
+                &fix.machine_id,
+                true,
+            )
+            .await,
+        "public v0.64 is_cached_same_owner must retain enrolment-required semantics"
+    );
+
+    assert!(
+        !fix.trust
+            .is_owner_trusted(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        "rule 5 must remain intact for exec/connect/sync/harness wake"
+    );
+    assert_eq!(
+        fix.trust
+            .is_owner_trusted_nonblocking(
+                &fix.cache,
+                &fix.revocations,
+                &fix.agent_id,
+                &fix.machine_id,
+            )
+            .await,
+        NonblockingEval::Done(false)
+    );
+    let pair = fix
+        .trust
+        .evaluate_pair(
+            &fix.contacts,
+            &fix.cache,
+            &fix.revocations,
+            &fix.agent_id,
+            &fix.machine_id,
+        )
+        .await;
+    assert!(!pair.owner_trusted);
+    assert_eq!(pair.decision, TrustDecision::Unknown);
+    assert!(matches!(
+        fix.inbound_gate().await,
+        Err(NetworkError::PeerTrustRejected { .. })
+    ));
+}
+
+#[tokio::test]
+async fn same_owner_autolink_cached_same_owner_requires_attestation() {
+    let owner = UserKeypair::generate().expect("owner");
+    let mut fix = Fixture::new(&owner, Some(&owner), None, Enrollment::None).await;
+
+    // 1. Matching authenticated binding -> true.
+    assert!(
+        fix.trust
+            .is_cached_same_owner_dm(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await
+    );
+
+    // 2. Binding pointing to a different machine -> false.
+    let wrong_bindings = AuthenticatedMachineBindings::default();
+    crate::dm_inbox::record_authenticated_machine_binding(
+        &wrong_bindings,
+        fix.agent_id,
+        MachineId([0x77; 32]),
+        unix_now_secs(),
+    )
+    .await;
+    fix.with_bindings(wrong_bindings);
+    assert!(
+        !fix.trust
+            .is_cached_same_owner_dm(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await
+    );
+
+    // 3. No binding and no evidence -> false.
+    fix.with_bindings(AuthenticatedMachineBindings::default());
+    assert!(
+        !fix.trust
+            .is_cached_same_owner_dm(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await
+    );
+
+    // 4. No binding, but usable ADR 0089 evidence for (agent, machine) -> true.
+    let now_ms = unix_now_secs().saturating_mul(1000);
+    let mut rec =
+        crate::peer_evidence::record_for_test(&fix.agent_kp, &fix.machine_kp, now_ms, now_ms);
+    let cert = AgentCertificate::issue(&owner, &fix.agent_kp).expect("cert");
+    rec.certificate = Some(cert.to_storage_bytes().expect("cert bytes"));
+    let policy = Arc::new(crate::peer_evidence::RuntimePolicy::new(
+        AgentId([0xAA; 32]),
+        fix.trust.clone(),
+        Arc::clone(&fix.revocations),
+    ));
+    policy.set_groups(Arc::new(|_| Some(true)));
+    let evidence_store = Arc::new(
+        crate::peer_evidence::PeerEvidenceStore::open(
+            fix._dir.path(),
+            crate::peer_evidence::EvidenceConfig::default(),
+            policy,
+            now_ms,
+        )
+        .expect("open evidence store"),
+    );
+    evidence_store
+        .ingest(rec, crate::peer_evidence::IngestSource::Hello, now_ms)
+        .expect("ingest");
+    let (runtime, ready) =
+        crate::peer_evidence::EvidenceRuntime::loading_store_for_test(evidence_store);
+    ready.cancel();
+    fix.trust.install_evidence(&runtime);
+
+    assert!(
+        fix.trust
+            .is_cached_same_owner_dm(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await
     );
 }

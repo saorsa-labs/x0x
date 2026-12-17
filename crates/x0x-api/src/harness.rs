@@ -20,6 +20,11 @@ pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY: usize = 10;
 /// Maximum configurable hourly or daily wake cap accepted by CLI and REST.
 pub const MAX_WAKE_BUDGET_CEILING: usize = 10_000;
 
+/// Maximum rows returned per `GET /rider/inbox` (and rider `GET /history`) request.
+pub const RIDER_INBOX_MAX_LIMIT: usize = 100;
+/// Default rows requested by CLI/MCP/SDK rider inbox reads when `--limit` is omitted.
+pub const RIDER_INBOX_DEFAULT_LIMIT: usize = 50;
+
 /// Per-harness security profile governing cross-user headless wakes.
 ///
 /// Policy decision Q1-A (decided 16 Dec 2026): cross-owner wakes
@@ -399,6 +404,15 @@ mod tests {
                 ForeignSenderWakeOverride::parse_cli(&bad).is_err(),
                 "expected error for {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn rider_inbox_limit_constants_are_consistent() {
+        assert_eq!(RIDER_INBOX_MAX_LIMIT, 100);
+        const {
+            assert!(RIDER_INBOX_DEFAULT_LIMIT >= 1);
+            assert!(RIDER_INBOX_DEFAULT_LIMIT <= RIDER_INBOX_MAX_LIMIT);
         }
     }
 }

@@ -184,7 +184,7 @@ send_dm() {
             -H "Content-Type: application/json" \
             -d "{\"agent_id\":\"$to\",\"payload\":\"$payload\"}" "$api/direct/send" || true)
         code=${resp##*$'\n'}; body=${resp%$'\n'*}
-        if [ "$code" = 200 ] && [ "$(printf '%s' "$body" | json "['ok']")" = True ]; then
+        if { [ "$code" = 200 ] || [ "$code" = 202 ]; } && [ "$(printf '%s' "$body" | json "['ok']")" = True ]; then
             return 0
         fi
         case "$code" in

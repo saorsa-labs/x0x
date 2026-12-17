@@ -947,6 +947,18 @@ fn print_looked(
     Ok(())
 }
 
+fn daemon_dm_block(x0x: &str, indent: &str) -> String {
+    format!(
+        "The daemon's own agent can already exchange DMs without an owner key or an agent CLI:\n\
+         {indent}{x0x} agent — show this daemon's agent id\n\
+         {indent}{x0x} agent card — make a card link to share\n\
+         {indent}x0x agent import <link> --trust known — import the card on the other machine\n\
+         {indent}x0x trust set <agent_id> trusted — allow DMs (Known alone does not allow DMs)\n\
+         {indent}{x0x} direct send <agent_id> \"hello\" — send a DM\n\
+         {indent}{x0x} direct events — watch incoming DMs (the payload field is base64)"
+    )
+}
+
 fn print_plan(
     out: &mut dyn Write,
     host: &Host,
@@ -1032,6 +1044,10 @@ fn print_plan(
             )?;
         }
     }
+    if looked.enrolments.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "{}", daemon_dm_block(&host.x0x_command(), "  "))?;
+    }
     writeln!(out)?;
     Ok(())
 }
@@ -1087,6 +1103,10 @@ pub(crate) async fn run_with<D: DaemonControl>(
     if options.dry_run {
         report.dry_run = true;
         report.agents = planned_agents(host, &selection, &looked, options);
+        if selection.agents.is_empty() {
+            let x0x = host.x0x_command();
+            report.next_steps.push(daemon_dm_block(&x0x, "  "));
+        }
         writeln!(out, "Dry run: nothing was changed.")?;
         return Ok(report);
     }
@@ -1634,19 +1654,22 @@ fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Repo
         ));
     }
     match labels.as_slice() {
-        [] => steps.push(format!(
-            "Install an agent CLI, then run `{x0x} setup` again. Setup looks on your PATH \
-             for: {}. If one is installed elsewhere, name it: `{x0x} setup --agent claude`.",
-            harness::HOOK_TARGETS
-                .iter()
-                .map(|target| format!(
-                    "{} ({})",
-                    harness::default_bin_for_label(target.label),
-                    target.tool
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
+        [] => {
+            steps.push(format!(
+                "Install an agent CLI, then run `{x0x} setup` again. Setup looks on your PATH \
+                 for: {}. If one is installed elsewhere, name it: `{x0x} setup --agent claude`.",
+                harness::HOOK_TARGETS
+                    .iter()
+                    .map(|target| format!(
+                        "{} ({})",
+                        harness::default_bin_for_label(target.label),
+                        target.tool
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            steps.push(daemon_dm_block(&x0x, "       "));
+        }
         [only] => steps.push(format!(
             "Connect a second agent, because {only} has nobody to message yet. Install \
              another agent CLI and run `{x0x} setup` again. If one is installed but is not \
@@ -1790,6 +1813,9 @@ mod tests {
                 }
                 ("GET", "/groups") => ok(serde_json::json!({
                     "ok": true, "groups": [{ "name": "harnesses", "group_id": "g1" }],
+                })),
+                ("GET", "/groups/g1/members") => ok(serde_json::json!({
+                    "ok": true, "members": [],
                 })),
                 ("POST", "/owner/agents/issue") | ("POST", "/groups/g1/members") => {
                     ok(serde_json::json!({ "ok": true }))
@@ -2479,6 +2505,93 @@ mod tests {
             "gemini (Gemini CLI)",
         ] {
             assert!(steps.contains(name), "{steps}");
+        }
+    }
+
+    fn assert_daemon_dm_block(text: &str) {
+        let mut cursor = 0;
+        for needle in [
+            "without an owner key or an agent CLI",
+            "x0x agent —",
+            "x0x agent card",
+            "x0x agent import <link> --trust known",
+            "x0x trust set <agent_id> trusted",
+            "Known alone does not allow DMs",
+            "x0x direct send <agent_id> \"hello\"",
+            "x0x direct events",
+            "base64",
+        ] {
+            let Some(offset) = text[cursor..].find(needle) else {
+                panic!("missing {needle:?} after byte {cursor} in:\n{text}");
+            };
+            cursor += offset + needle.len();
+        }
+    }
+
+    #[tokio::test]
+    async fn no_agent_prints_daemon_dm_commands_in_order() {
+        let mut rig = rig(&["x0x"]).await;
+
+        let (result, out) = rig.run(&Options::default(), &mut Script::default()).await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("--yes"), "{error}");
+        assert_daemon_dm_block(&out);
+        assert!(!rig.host.user_key.exists());
+        assert!(rig.world.lock().unwrap().writes().is_empty());
+
+        let dry_run = Options {
+            dry_run: true,
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&dry_run, &mut Script::default()).await;
+        let report = result.unwrap();
+        assert!(report.dry_run && !report.ready);
+        assert!(out.contains("Dry run: nothing was changed."));
+        assert_daemon_dm_block(&out);
+        assert_daemon_dm_block(&report.next_steps.join("\n"));
+        assert!(!rig.host.user_key.exists());
+
+        let (report, out) = rig.run_yes().await;
+        assert_daemon_dm_block(&out);
+        let next_steps_at = out.find("Next steps:").unwrap();
+        assert_daemon_dm_block(&out[next_steps_at..]);
+        assert_daemon_dm_block(&report.next_steps.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn found_agent_omits_daemon_dm_commands() {
+        let mut rig = rig(&["claude", "x0x"]).await;
+        let forbidden = [
+            "without an owner key or an agent CLI",
+            "x0x direct send",
+            "x0x direct events",
+        ];
+
+        let (result, out) = rig.run(&Options::default(), &mut Script::default()).await;
+        assert!(result.is_err());
+        for needle in forbidden {
+            assert!(!out.contains(needle), "unexpected {needle:?} in:\n{out}");
+        }
+
+        let dry_run = Options {
+            dry_run: true,
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&dry_run, &mut Script::default()).await;
+        let report = result.unwrap();
+        assert!(report.next_steps.is_empty());
+        for needle in forbidden {
+            assert!(!out.contains(needle), "unexpected {needle:?} in:\n{out}");
+        }
+
+        let (report, out) = rig.run_yes().await;
+        let steps = report.next_steps.join("\n");
+        for needle in forbidden {
+            assert!(!out.contains(needle), "unexpected {needle:?} in:\n{out}");
+            assert!(
+                !steps.contains(needle),
+                "unexpected {needle:?} in:\n{steps}"
+            );
         }
     }
 

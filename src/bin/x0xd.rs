@@ -953,7 +953,7 @@ fn open_file_sink(
 ///
 /// Filter resolution order:
 /// 1. `RUST_LOG` env var if set (supports targets like `ant_quic=debug,x0x=info`)
-/// 2. Falls back to the `log_level` config value applied as a global directive
+/// 2. Falls back to `log_flush::default_filter_directive` for the `log_level` config value
 ///
 /// The effective filter string is logged at startup so operators can verify
 /// what ended up active.
@@ -962,23 +962,18 @@ fn open_file_sink(
 fn init_logging(level: &str, format: &str, data_dir: &Path) -> Result<Vec<log_flush::LogGuard>> {
     use tracing_subscriber::EnvFilter;
 
-    let fallback = level.to_lowercase();
-    let fallback_directive = match fallback.as_str() {
-        "trace" | "debug" | "info" | "warn" | "error" => fallback.as_str(),
-        // Unknown values fall back to the privacy-preserving default (#85).
-        _ => "warn",
-    };
+    let fallback_directive = log_flush::default_filter_directive(level);
 
     let (filter, source) = match std::env::var("RUST_LOG") {
         Ok(val) if !val.trim().is_empty() => match EnvFilter::try_new(&val) {
             Ok(f) => (f, format!("RUST_LOG={val}")),
             Err(e) => (
-                EnvFilter::new(fallback_directive),
+                EnvFilter::new(&fallback_directive),
                 format!("RUST_LOG invalid ({e}), falling back to {fallback_directive}"),
             ),
         },
         _ => (
-            EnvFilter::new(fallback_directive),
+            EnvFilter::new(&fallback_directive),
             format!("config log_level={fallback_directive}"),
         ),
     };

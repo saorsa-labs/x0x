@@ -707,6 +707,36 @@ impl DaemonClient {
         Ok(resp)
     }
 
+    /// Stream `GET /events` (gossip, DM requests, group join requests, and system events).
+    pub async fn events_stream(&self, backfill: Option<usize>) -> Result<reqwest::Response> {
+        let path = match backfill {
+            Some(n) => format!("/events?backfill={n}"),
+            None => "/events".to_string(),
+        };
+        self.get_stream(&path).await
+    }
+
+    /// Stream `GET /direct/events` (incoming direct messages and pending DM requests).
+    pub async fn direct_events_stream(
+        &self,
+        backfill: Option<usize>,
+        include_protocol: bool,
+    ) -> Result<reqwest::Response> {
+        let mut query = Vec::new();
+        if let Some(n) = backfill {
+            query.push(format!("backfill={n}"));
+        }
+        if include_protocol {
+            query.push("include_protocol=true".to_string());
+        }
+        let path = if query.is_empty() {
+            "/direct/events".to_string()
+        } else {
+            format!("/direct/events?{}", query.join("&"))
+        };
+        self.get_stream(&path).await
+    }
+
     /// #477: GET that returns the parsed body even for non-2xx (the
     /// join-status 404 carries the terminal outcome).
     pub async fn get_with_error_body(&self, path: &str) -> Result<serde_json::Value> {
@@ -1112,6 +1142,13 @@ fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> any
     }
     if msg == "recipient_rejected" {
         if let Some(hint) = body
+            .get("hint")
+            .and_then(|h| h.as_str())
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            rendered.push_str(&format!("\n  hint: {hint}"));
+        } else if let Some(hint) = body
             .get("reason")
             .and_then(|r| r.as_str())
             .and_then(recipient_gate_hint)
@@ -1585,6 +1622,124 @@ mod tests {
         );
     }
 
+    #[test]
+    fn recipient_rejected_server_hint_is_printed_directly() {
+        let queued_hint = "the recipient holds this message pending their approval; do not resend (a resend queues a second copy); on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>";
+        let queued_body = serde_json::json!({
+            "ok": false,
+            "error": "recipient_rejected",
+            "reason": "queued_pending_approval",
+            "detail": "recipient rejected: queued_pending_approval",
+            "hint": queued_hint,
+        });
+        let queued_rendered =
+            error_from_body(reqwest::StatusCode::FORBIDDEN, &queued_body).to_string();
+        assert_eq!(
+            queued_rendered,
+            format!(
+                "recipient_rejected (HTTP 403, reason: queued_pending_approval)\n  \
+                 detail: recipient rejected: queued_pending_approval\n  \
+                 hint: {queued_hint}"
+            )
+        );
+        for fragment in [
+            "holds this message",
+            "do not resend",
+            "second copy",
+            "x0x direct requests list",
+            "x0x direct requests accept <id>",
+        ] {
+            assert!(
+                queued_rendered.contains(fragment),
+                "missing {fragment:?} in {queued_rendered}"
+            );
+        }
+
+        let unverified_hint = "this message was NOT held; on the recipient, run: x0x trust set <id of this agent> trusted (x0x agent shows the id) or grant dm; or on this side, run: x0x announce --include-user --consent (needs a user key) so subsequent sends queue pending approval";
+        let unverified_body = serde_json::json!({
+            "ok": false,
+            "error": "recipient_rejected",
+            "reason": "reject_unverified_sender",
+            "detail": "recipient rejected: reject_unverified_sender",
+            "hint": unverified_hint,
+        });
+        let unverified_rendered =
+            error_from_body(reqwest::StatusCode::FORBIDDEN, &unverified_body).to_string();
+        assert_eq!(
+            unverified_rendered,
+            format!(
+                "recipient_rejected (HTTP 403, reason: reject_unverified_sender)\n  \
+                 detail: recipient rejected: reject_unverified_sender\n  \
+                 hint: {unverified_hint}"
+            )
+        );
+        for fragment in [
+            "NOT held",
+            "x0x announce --include-user --consent",
+            "(needs a user key)",
+            "x0x trust set <id of this agent> trusted",
+            "(x0x agent shows the id)",
+            "grant dm",
+        ] {
+            assert!(
+                unverified_rendered.contains(fragment),
+                "missing {fragment:?} in {unverified_rendered}"
+            );
+        }
+
+        let whitespace_hint_body = serde_json::json!({
+            "ok": false,
+            "error": "recipient_rejected",
+            "reason": "queued_pending_approval",
+            "detail": "recipient rejected: queued_pending_approval",
+            "hint": "   ",
+        });
+        let fallback_rendered =
+            error_from_body(reqwest::StatusCode::FORBIDDEN, &whitespace_hint_body).to_string();
+        assert!(
+            fallback_rendered.contains("next:  on the recipient, run: x0x direct requests list"),
+            "empty/whitespace hint must fall back to recipient_gate_hint: {fallback_rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recipient_rejected_server_hint_through_response_body() {
+        let queued = rendered_error(
+            403,
+            r#"{"ok":false,"error":"recipient_rejected","reason":"queued_pending_approval","detail":"recipient rejected: queued_pending_approval","hint":"the recipient holds this message pending their approval; do not resend (a resend queues a second copy); on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>"}"#,
+            None,
+        )
+        .await;
+        for fragment in [
+            "do not resend",
+            "x0x direct requests list",
+            "x0x direct requests accept <id>",
+        ] {
+            assert!(
+                queued.contains(fragment),
+                "missing {fragment:?} in {queued}"
+            );
+        }
+
+        let unverified = rendered_error(
+            403,
+            r#"{"ok":false,"error":"recipient_rejected","reason":"reject_unverified_sender","detail":"recipient rejected: reject_unverified_sender","hint":"this message was NOT held; on the recipient, run: x0x trust set <id of this agent> trusted (x0x agent shows the id) or grant dm; or on this side, run: x0x announce --include-user --consent (needs a user key) so subsequent sends queue pending approval"}"#,
+            None,
+        )
+        .await;
+        for fragment in [
+            "x0x announce --include-user --consent",
+            "(needs a user key)",
+            "x0x trust set <id of this agent> trusted",
+            "(x0x agent shows the id)",
+        ] {
+            assert!(
+                unverified.contains(fragment),
+                "missing {fragment:?} in {unverified}"
+            );
+        }
+    }
+
     /// #2376: a durable send outlives the 30 s client default; only
     /// `POST /direct/send` gets the longer timeout.
     #[test]
@@ -1631,6 +1786,32 @@ mod tests {
         assert_eq!(
             override_req.timeout().copied(),
             Some(Duration::from_secs(125))
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_send_202_queued_is_returned_as_non_error() {
+        let client = DaemonClient {
+            client: reqwest::Client::new(),
+            base_url: "http://127.0.0.1:1".into(),
+            format: OutputFormat::Json,
+            api_token: None,
+            dump: false,
+            instance_dir: None,
+        };
+        let body = client
+            .handle_response(canned(
+                202,
+                r#"{"ok":true,"outcome":"queued","queued_after":"ack_timeout","logical_id":"auto:11111111-1111-4111-8111-111111111111","deliver_until_ms":1800000900000}"#,
+            ))
+            .await
+            .expect("202 queued must succeed as non-error");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["outcome"], "queued");
+        assert_eq!(body["queued_after"], "ack_timeout");
+        assert_eq!(
+            body["logical_id"],
+            "auto:11111111-1111-4111-8111-111111111111"
         );
     }
 
@@ -2838,5 +3019,80 @@ mod tests {
             .resolve_harnesses(&["claude".to_string()])
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn events_stream_and_direct_events_stream_reconnect_with_backfill() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let paths_srv = Arc::clone(&recorded_paths);
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let attempt_srv = Arc::clone(&attempt);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                paths_srv.lock().unwrap().push(path.clone());
+                let idx = attempt_srv.fetch_add(1, Ordering::SeqCst);
+                let sse_body = if idx == 0 {
+                    // Simulate abrupt connection drop after live marker.
+                    "event: live\ndata: {}\n\n"
+                } else if path.starts_with("/direct/events") {
+                    "event: direct.request\ndata: {\"id\":\"req-1\"}\n\nevent: live\ndata: {}\n\n"
+                } else {
+                    "event: group.join_request\ndata: {\"type\":\"group.join_request\",\"data\":{\"request_id\":\"jr-1\"}}\n\nevent: live\ndata: {\"type\":\"live\",\"data\":{}}\n\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+
+        let first = client.direct_events_stream(Some(50), false).await.unwrap();
+        let body1 = first.text().await.unwrap();
+        assert!(body1.contains("event: live"));
+
+        let reconnected_direct = client.direct_events_stream(Some(50), false).await.unwrap();
+        let body2 = reconnected_direct.text().await.unwrap();
+        assert!(body2.contains("event: direct.request"));
+        assert!(body2.contains("req-1"));
+
+        let reconnected_events = client.events_stream(Some(25)).await.unwrap();
+        let body3 = reconnected_events.text().await.unwrap();
+        assert!(body3.contains("event: group.join_request"));
+        assert!(body3.contains("jr-1"));
+
+        srv.await.unwrap();
+        let paths = recorded_paths.lock().unwrap().clone();
+        assert_eq!(
+            paths,
+            vec![
+                "/direct/events?backfill=50".to_string(),
+                "/direct/events?backfill=50".to_string(),
+                "/events?backfill=25".to_string(),
+            ]
+        );
     }
 }

@@ -18,8 +18,8 @@ use std::time::Duration;
 use x0x::contacts::TrustLevel;
 
 use super::direct_outbox::{
-    now_unix_ms, CancelOutcome, DirectSendObligation, DirectSendOptions, DirectSendOutbox,
-    DirectSendReceipt, EnqueueOutcome, LedgerReceipt, DIRECT_SEND_MAX_HORIZON_MS,
+    is_retryable, now_unix_ms, CancelOutcome, DirectSendObligation, DirectSendOptions,
+    DirectSendOutbox, DirectSendReceipt, EnqueueOutcome, LedgerReceipt, DIRECT_SEND_MAX_HORIZON_MS,
 };
 
 pub(in crate::server) fn direct_message_send_config() -> x0x::dm::DmSendConfig {
@@ -137,11 +137,16 @@ pub(in crate::server) struct DirectSendRequest {
     /// owns its attempt budget.
     #[serde(default)]
     pub(in crate::server) ack_timeout_ms: Option<u64>,
-    /// #2378, opt-in: when this durable synchronous send times out after its
-    /// envelope was published (`ack_wait_ms > 0`), queue it under the same
-    /// `logical_id` until now plus this many ms (at most 24 h) and answer
-    /// 202 `outcome: "queued"` instead of the 504. 0 or absent: off. Refused
-    /// with `require_durable_app_ack: false` and with `deliver_until_ms`.
+    /// Durable sends (`require_durable_app_ack` true/omitted) without
+    /// `deliver_until_ms` default to [`DIRECT_SEND_MAX_HORIZON_MS`] (24 h):
+    /// when the synchronous send fails with any error accepted by
+    /// `direct_outbox::is_retryable`, the daemon queues it under the same
+    /// `logical_id` and answers 202 `outcome: "queued"`. Pass `0` to opt out
+    /// (preserving the synchronous error), or a positive ms value (clamped to
+    /// 24 h) to override the horizon. Non-durable sends and internal protocol
+    /// payloads stay unqueued unless explicitly opted in (and explicit non-zero
+    /// values are refused with `require_durable_app_ack: false` or
+    /// `deliver_until_ms`).
     #[serde(default)]
     pub(in crate::server) queue_on_ack_timeout_ms: Option<u64>,
     /// #2469: optional target rider sub-agent ID (64-hex). When set, wraps
@@ -419,7 +424,7 @@ fn direct_send_config_for_request(
         }
         config.timeout_per_attempt = x0x::dm::direct_send_ack_timeout(ack_timeout_ms);
     }
-    if queue_on_ack_timeout_horizon_ms(req).is_some() {
+    if explicit_queue_on_ack_timeout_horizon_ms(req).is_some() {
         if !config.require_durable_app_ack {
             return Err(DirectSendRequestRejection {
                 status: StatusCode::BAD_REQUEST,
@@ -500,26 +505,61 @@ fn configured_ack_window_ms(config: &x0x::dm::DmSendConfig) -> u64 {
     u64::try_from(config.ack_window().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// #2378: the queue horizon `queue_on_ack_timeout_ms` asks for, clamped to
-/// [`DIRECT_SEND_MAX_HORIZON_MS`]; `None` when the field is absent or 0.
-fn queue_on_ack_timeout_horizon_ms(req: &DirectSendRequest) -> Option<u64> {
+/// Explicit positive queue horizon requested via `queue_on_ack_timeout_ms`,
+/// clamped to [`DIRECT_SEND_MAX_HORIZON_MS`]; `None` when absent or 0.
+///
+/// Validation uses this instead of the implicit default so `require_durable_app_ack: false`
+/// and `deliver_until_ms` requests without an explicit non-zero override stay valid.
+fn explicit_queue_on_ack_timeout_horizon_ms(req: &DirectSendRequest) -> Option<u64> {
     req.queue_on_ack_timeout_ms
         .filter(|ms| *ms > 0)
         .map(|ms| ms.min(DIRECT_SEND_MAX_HORIZON_MS))
 }
 
-/// #2378: what an opted-in send keeps to queue itself after an ACK timeout.
+/// Internal protocol frames (exec frames and daemon control/plumbing families
+/// classified by `classify_dm_content`) carry their own retry or time bounds and
+/// must not be silently deferred up to 24 h by default queueing.
+fn is_internal_protocol_payload(payload: &[u8]) -> bool {
+    payload.starts_with(x0x::exec::EXEC_DM_PREFIX)
+        || x0x::history::classify::classify_dm_content(payload).is_protocol
+}
+
+/// Effective queue horizon after a retryable synchronous failure:
+/// - non-durable sends and `deliver_until_ms` sends never auto-queue here;
+/// - explicit `0` opts out;
+/// - explicit positive values override (clamped to 24 h);
+/// - omitted defaults to 24 h (`DIRECT_SEND_MAX_HORIZON_MS`) for user DMs and
+///   `None` for internal protocol frames.
+fn effective_queue_on_ack_timeout_horizon_ms(
+    req: &DirectSendRequest,
+    durable: bool,
+    is_internal_protocol: bool,
+) -> Option<u64> {
+    if !durable || req.deliver_until_ms.is_some() {
+        return None;
+    }
+    match req.queue_on_ack_timeout_ms {
+        Some(0) => None,
+        Some(ms) => Some(ms.min(DIRECT_SEND_MAX_HORIZON_MS)),
+        None => (!is_internal_protocol).then_some(DIRECT_SEND_MAX_HORIZON_MS),
+    }
+}
+
+/// #2378: what a queued-on-failure send keeps to enqueue itself after a
+/// retryable failure.
 struct QueueOnAckTimeout {
     horizon_ms: u64,
     payload: Vec<u8>,
     options: DirectSendOptions,
+    makes_contact: bool,
 }
 
-/// #2378: queue an opted-in durable send that timed out after its envelope
-/// was published, under the same `logical_id` and request id, and answer
-/// the 202 `outcome: "queued"` with `queued_after: "ack_timeout"` and the
-/// 504's stage timers. `None` keeps the plain 504: the send was not opted
-/// in, `e` is not a published-then-waited timeout, or the outbox refused.
+/// #2378: queue a durable send that failed with a retryable error under the
+/// same `logical_id` and request id, and answer 202 `outcome: "queued"` with
+/// `queued_after` (`"ack_timeout"` plus any present timeout stage timers, or
+/// the route's error code for other retryable errors). `None` keeps the
+/// original error response: queueing was disabled/inapplicable, `e` is not
+/// retryable, or the outbox refused.
 async fn queue_after_ack_timeout(
     state: &AppState,
     e: &x0x::dm::DmError,
@@ -531,14 +571,7 @@ async fn queue_after_ack_timeout(
     let (Some(queue), Some(logical_id), Some(request_id)) = (queue, logical_id, request_id) else {
         return None;
     };
-    let x0x::dm::DmError::Timeout {
-        stages: Some(stages),
-        ..
-    } = e
-    else {
-        return None;
-    };
-    if stages.ack_wait_ms == 0 {
+    if !is_retryable(e) {
         return None;
     }
     let now_ms = now_unix_ms();
@@ -551,27 +584,62 @@ async fn queue_after_ack_timeout(
         now_ms,
     );
     let ledger = LedgerReceipt::of(&state.agent.dm_inflight_acks(), &request_id);
+    let history_row = state
+        .agent
+        .record_requeued_dm(&recipient, &obligation.payload, request_id)
+        .await;
     let (status, Json(mut body)) =
         queue_direct_send(&state.direct_send_outbox, obligation, ledger).await;
     if status != StatusCode::ACCEPTED {
+        if let Some((msg_id, created)) = history_row {
+            let is_in_flight = body.get("error").and_then(|v| v.as_str()) == Some("send_in_flight");
+            if created {
+                state.agent.remove_queued_dm(msg_id);
+            } else if !is_in_flight {
+                // `mirror_dm_delivery_for_row` targets `msg_id` (bound to
+                // `request_id` + payload), so an `idempotency_conflict` rollback
+                // settles only this conflicting send's row without corrupting the
+                // earlier send's row. Only `send_in_flight` skips rollback because
+                // the live attempt owns this exact `(request_id, payload)` row.
+                let fallback_state = if matches!(e, x0x::dm::DmError::Timeout { .. }) {
+                    x0x::history::DmDeliveryState::AckUnknown
+                } else {
+                    x0x::history::DmDeliveryState::Failed
+                };
+                state
+                    .agent
+                    .mirror_dm_delivery_for_row(request_id, msg_id, fallback_state);
+            }
+        }
         tracing::warn!(
             logical_id,
             status = status.as_u16(),
-            "queue_on_ack_timeout_ms: the outbox refused the timed-out send; answering 504"
+            "queue_on_ack_timeout_ms: the outbox refused the failed send; keeping error response"
         );
         return None;
     }
-    body["queued_after"] = serde_json::json!("ack_timeout");
-    let timeout_body = dm_error_body("timeout", e);
-    for key in [
-        "reason",
-        "strict_gate_ms",
-        "publish_ms",
-        "ack_wait_ms",
-        "elapsed_ms",
-        "budget_stage",
-    ] {
-        body[key] = timeout_body[key].clone();
+    let (_, err_kind) = dm_error_status_code(e);
+    if queue.makes_contact && err_kind != "recipient_key_unavailable" {
+        super::contacts::note_dm_interaction(state, recipient).await;
+    }
+    state.agent.wake_online_reconnector();
+    if matches!(e, x0x::dm::DmError::Timeout { .. }) {
+        body["queued_after"] = serde_json::json!("ack_timeout");
+        let timeout_body = dm_error_body(err_kind, e);
+        for key in [
+            "reason",
+            "strict_gate_ms",
+            "publish_ms",
+            "ack_wait_ms",
+            "elapsed_ms",
+            "budget_stage",
+        ] {
+            if let Some(value) = timeout_body.get(key) {
+                body[key] = value.clone();
+            }
+        }
+    } else {
+        body["queued_after"] = serde_json::json!(err_kind);
     }
     Some((status, Json(body)))
 }
@@ -791,6 +859,8 @@ pub(in crate::server) async fn direct_send(
     // #2384: a message makes its recipient a contact. An exec frame is not
     // a message.
     let makes_contact = !payload.starts_with(x0x::exec::EXEC_DM_PREFIX);
+    let is_internal_protocol =
+        req.target_sub_agent_id.is_none() && is_internal_protocol_payload(&payload);
 
     if req.target_sub_agent_id.is_none() && x0x::dm::is_reserved_owner_rider_dm_payload(&payload) {
         return (
@@ -889,15 +959,21 @@ pub(in crate::server) async fn direct_send(
         if makes_contact && queued.0.is_success() {
             super::contacts::note_dm_interaction(&state, agent_id).await;
         }
+        if queued.0 == StatusCode::ACCEPTED {
+            state.agent.wake_online_reconnector();
+        }
         return queued;
     }
 
     let queue_on_timeout =
-        queue_on_ack_timeout_horizon_ms(&req).map(|horizon_ms| QueueOnAckTimeout {
-            horizon_ms,
-            payload: payload.clone(),
-            options: direct_send_options(&req),
-        });
+        effective_queue_on_ack_timeout_horizon_ms(&req, durable, is_internal_protocol).map(
+            |horizon_ms| QueueOnAckTimeout {
+                horizon_ms,
+                payload: payload.clone(),
+                options: direct_send_options(&req),
+                makes_contact,
+            },
+        );
     let result = state
         .agent
         .send_direct_with_config_with_provenance(&agent_id, payload, send_config)
@@ -1362,6 +1438,10 @@ async fn cancel_queued_send(
     }
 }
 
+fn recipient_rejected_hint(reason: &str) -> Option<&'static str> {
+    x0x_api::dm_hints::recipient_rejected_hint(reason)
+}
+
 fn dm_error_body(err_kind: &str, e: &x0x::dm::DmError) -> serde_json::Value {
     let mut body = serde_json::json!({
         "ok": false,
@@ -1370,6 +1450,9 @@ fn dm_error_body(err_kind: &str, e: &x0x::dm::DmError) -> serde_json::Value {
     });
     if let x0x::dm::DmError::RecipientRejected { reason } = e {
         body["reason"] = serde_json::json!(reason);
+        if let Some(hint) = recipient_rejected_hint(reason) {
+            body["hint"] = serde_json::json!(hint);
+        }
     }
     if let x0x::dm::DmError::Timeout { reason, stages, .. } = e {
         body["reason"] = serde_json::json!(reason.as_str());
@@ -2239,6 +2322,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn recipient_rejected_hint_reason_constants_match_dm_inbox() {
+        assert_eq!(
+            x0x_api::dm_hints::DM_ACK_REASON_QUEUED_PENDING_APPROVAL,
+            x0x::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL
+        );
+        assert_eq!(
+            x0x_api::dm_hints::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER,
+            x0x::dm_inbox::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER
+        );
+        assert_eq!(
+            recipient_rejected_hint(x0x::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL),
+            x0x_api::dm_hints::recipient_rejected_hint("queued_pending_approval")
+        );
+        assert_eq!(
+            recipient_rejected_hint(x0x::dm_inbox::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER),
+            x0x_api::dm_hints::recipient_rejected_hint("reject_unverified_sender")
+        );
+        assert_eq!(recipient_rejected_hint("reject_blocked"), None);
+    }
 
     #[test]
     fn direct_message_send_config_prefers_receive_acked_raw_quic() {
@@ -3233,7 +3337,9 @@ mod tests {
                 logical_id: None,
                 deliver_until_ms: None,
                 ack_timeout_ms: None,
-                queue_on_ack_timeout_ms: None,
+                // Opt out of default 24 h queueing so the 409 refusal path is
+                // exercised synchronously before checking `/diagnostics/dm`.
+                queue_on_ack_timeout_ms: Some(0),
                 target_sub_agent_id: None,
             }),
         )
@@ -3607,7 +3713,8 @@ mod tests {
         assert_eq!(blocked_accept.status(), StatusCode::CONFLICT);
         assert!(live_rx.try_recv().is_none());
 
-        // 5. Sender-side HTTP 403 `recipient_rejected` carries the exact reason string.
+        // 5. Sender-side HTTP 403 `recipient_rejected` carries the exact reason string
+        // and actionable `hint` only for the two DM-gate reasons.
         let queued_err = x0x::dm::DmError::RecipientRejected {
             reason: x0x::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
         };
@@ -3620,8 +3727,77 @@ mod tests {
             24_000,
         );
         assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(err_body["ok"], false);
         assert_eq!(err_body["error"], "recipient_rejected");
         assert_eq!(err_body["reason"], "queued_pending_approval");
+        assert!(err_body["detail"].as_str().is_some());
+        let queued_hint = err_body["hint"].as_str().expect("queued hint");
+        assert!(queued_hint.contains("holds this message"), "{queued_hint}");
+        assert!(queued_hint.contains("do not resend"), "{queued_hint}");
+        assert!(queued_hint.contains("second copy"), "{queued_hint}");
+        assert!(
+            queued_hint.contains("x0x direct requests list"),
+            "{queued_hint}"
+        );
+        assert!(
+            queued_hint.contains("x0x direct requests accept <id>"),
+            "{queued_hint}"
+        );
+
+        let unverified_err = x0x::dm::DmError::RecipientRejected {
+            reason: x0x::dm_inbox::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER.to_string(),
+        };
+        let (status, Json(unverified_body)) = direct_send_error_response(
+            &state,
+            &unverified_err,
+            true,
+            Some("logical-2470-unverified"),
+            sender_kp.agent_id(),
+            24_000,
+        );
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(unverified_body["error"], "recipient_rejected");
+        assert_eq!(unverified_body["reason"], "reject_unverified_sender");
+        let unverified_hint = unverified_body["hint"].as_str().expect("unverified hint");
+        assert!(unverified_hint.contains("NOT held"), "{unverified_hint}");
+        assert!(
+            unverified_hint.contains("x0x announce --include-user --consent"),
+            "{unverified_hint}"
+        );
+        assert!(
+            unverified_hint.contains("(needs a user key)"),
+            "{unverified_hint}"
+        );
+        assert!(
+            unverified_hint.contains("x0x trust set <id of this agent> trusted"),
+            "{unverified_hint}"
+        );
+        assert!(
+            unverified_hint.contains("(x0x agent shows the id)"),
+            "{unverified_hint}"
+        );
+        assert!(unverified_hint.contains("trust"), "{unverified_hint}");
+        assert!(unverified_hint.contains("grant dm"), "{unverified_hint}");
+
+        for other_reason in ["reject_blocked", "reject_machine_mismatch"] {
+            let other_err = x0x::dm::DmError::RecipientRejected {
+                reason: other_reason.to_string(),
+            };
+            let (status, Json(other_body)) = direct_send_error_response(
+                &state,
+                &other_err,
+                true,
+                None,
+                sender_kp.agent_id(),
+                24_000,
+            );
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(other_body["reason"], other_reason);
+            assert!(
+                other_body.get("hint").is_none(),
+                "unexpected hint for {other_reason}: {other_body}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4219,9 +4395,12 @@ mod tests {
 
         // Loopback returns before strict-send diagnostics; a durable send to a
         // remote peer records a `last_durable_send` entry named with `auto:`.
+        // Opt out of default 24 h queueing so the unqueued remote 404 still
+        // returns synchronously while recording `last_durable_send` with `auto:`.
         let remote_req = parse_request(serde_json::json!({
             "agent_id": hex::encode(test_agent_id(9).as_bytes()),
             "payload": base64::engine::general_purpose::STANDARD.encode(b"remote"),
+            "queue_on_ack_timeout_ms": 0,
         }));
         let remote_resp = direct_send(
             State(Arc::clone(&state)),
@@ -4457,12 +4636,13 @@ mod tests {
         assert_eq!(v1.timeout_per_attempt, Duration::from_secs(12));
     }
 
-    /// WHY: #2378 `queue_on_ack_timeout_ms` is opt-in: 0 is off, the
-    /// horizon is clamped to 24 h, and it is refused where it cannot mean
-    /// what it says (non-durable, or a send `deliver_until_ms` already queues).
+    /// Default durable user DMs receive the 24 h horizon unless `0`, non-durable,
+    /// `deliver_until_ms`, or internal protocol payload; explicit non-zero values
+    /// clamp to 24 h and are refused only when explicitly paired with
+    /// non-durable or `deliver_until_ms`.
     #[test]
     fn issue2378_queue_on_ack_timeout_validation_and_horizon_clamp() {
-        let horizon = |extra| queue_on_ack_timeout_horizon_ms(&durable_request(extra));
+        let horizon = |extra| explicit_queue_on_ack_timeout_horizon_ms(&durable_request(extra));
         assert_eq!(horizon(serde_json::json!({})), None);
         assert_eq!(
             horizon(serde_json::json!({"queue_on_ack_timeout_ms": 0})),
@@ -4477,6 +4657,51 @@ mod tests {
             Some(DIRECT_SEND_MAX_HORIZON_MS)
         );
 
+        let effective = |extra, durable, internal| {
+            effective_queue_on_ack_timeout_horizon_ms(&durable_request(extra), durable, internal)
+        };
+        assert_eq!(
+            effective(serde_json::json!({}), true, false),
+            Some(DIRECT_SEND_MAX_HORIZON_MS)
+        );
+        assert_eq!(effective(serde_json::json!({}), true, true), None);
+        assert_eq!(effective(serde_json::json!({}), false, false), None);
+        assert_eq!(
+            effective(
+                serde_json::json!({"queue_on_ack_timeout_ms": 0}),
+                true,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            effective(
+                serde_json::json!({"queue_on_ack_timeout_ms": 60_000}),
+                true,
+                true
+            ),
+            Some(60_000)
+        );
+        assert_eq!(
+            effective(
+                serde_json::json!({"queue_on_ack_timeout_ms": u64::MAX}),
+                true,
+                false
+            ),
+            Some(DIRECT_SEND_MAX_HORIZON_MS)
+        );
+        assert_eq!(
+            effective(
+                serde_json::json!({
+                    "logical_id": "order-1",
+                    "deliver_until_ms": 1_800_000_000_000u64,
+                }),
+                true,
+                false
+            ),
+            None
+        );
+
         let refusal = |extra| {
             direct_send_config_for_request(
                 &durable_request(extra),
@@ -4486,6 +4711,19 @@ mod tests {
             .map(|_| ())
             .map_err(|r| (r.status, r.code))
         };
+        assert_eq!(
+            refusal(serde_json::json!({"require_durable_app_ack": false})),
+            Ok(()),
+            "omitting queue_on_ack_timeout_ms on non-durable send must not trigger 400"
+        );
+        assert_eq!(
+            refusal(serde_json::json!({
+                "logical_id": "order-1",
+                "deliver_until_ms": 1_800_000_000_000u64,
+            })),
+            Ok(()),
+            "omitting queue_on_ack_timeout_ms with deliver_until_ms must not trigger 400"
+        );
         assert_eq!(
             refusal(serde_json::json!({
                 "require_durable_app_ack": false,
@@ -4540,6 +4778,7 @@ mod tests {
             horizon_ms,
             payload: b"hello".to_vec(),
             options: DirectSendOptions::default(),
+            makes_contact: true,
         })
     }
 
@@ -4610,9 +4849,9 @@ mod tests {
         assert_eq!(receipt.status, "queued");
     }
 
-    /// WHY: #2378 only an opted-in, published-then-waited timeout queues.
-    /// Without the field, before the ACK wait, and on a strict-gate refusal
-    /// the plain error stands and nothing is stored.
+    /// WHY: #2378 without opt-in (`queue_on_ack_timeout_ms` absent or 0)
+    /// and on non-retryable policy/content errors, the plain error stands
+    /// and nothing is stored.
     #[tokio::test]
     async fn issue2378_queue_on_ack_timeout_keeps_the_error_when_not_eligible() {
         let (state, _dir) =
@@ -4623,15 +4862,53 @@ mod tests {
         let rid = [0x23; 16];
         let cases = [
             (published_timeout(24_000), None),
-            (published_timeout(0), queue_for(60_000)),
             (
-                x0x::dm::DmError::RecipientKeyUnavailable("no advert".to_string()),
+                x0x::dm::DmError::PeerLikelyOffline {
+                    phi: 9.5,
+                    last_seen_ms_ago: Some(5_000_000),
+                },
+                None,
+            ),
+            (
+                x0x::dm::DmError::RecipientRejected {
+                    reason: "reject_blocked".to_string(),
+                },
+                queue_for(60_000),
+            ),
+            (
+                x0x::dm::DmError::RecipientPairingDenied {
+                    denial: x0x::key_move::PairingDenial::BindingRevoked,
+                },
+                queue_for(60_000),
+            ),
+            (
+                x0x::dm::DmError::RecipientMachineRevoked {
+                    machine: x0x::identity::MachineId([0xaa; 32]),
+                },
+                queue_for(60_000),
+            ),
+            (
+                x0x::dm::DmError::IdempotencyConflict("different bytes".to_string()),
                 queue_for(60_000),
             ),
             (
                 x0x::dm::DmError::RecipientUpgradeRequired {
                     capability: "durable_ack",
                 },
+                queue_for(60_000),
+            ),
+            (
+                x0x::dm::DmError::RecipientCapabilityUnavailable {
+                    capability: "durable_ack",
+                },
+                queue_for(60_000),
+            ),
+            (
+                x0x::dm::DmError::PayloadTooLarge { len: 100, max: 50 },
+                queue_for(60_000),
+            ),
+            (
+                x0x::dm::DmError::EnvelopeConstruction("bad key".to_string()),
                 queue_for(60_000),
             ),
         ];
@@ -4642,6 +4919,752 @@ mod tests {
             assert!(queued.is_none(), "{err:?} must not queue");
         }
         assert!(state.direct_send_outbox.snapshot().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn opt_in_queue_widens_to_retryable_errors_and_pre_publish_timeouts() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let me = state.agent.agent_id();
+        let peer = test_agent_id(11);
+
+        let cases = [
+            (
+                "pre-pub-zero",
+                published_timeout(0),
+                "ack_timeout",
+                true,
+                true,
+            ),
+            (
+                "pre-pub-none",
+                x0x::dm::DmError::Timeout {
+                    retries: 0,
+                    elapsed: Duration::from_secs(3),
+                    reason: x0x::dm::TimeoutReason::NoLivePath,
+                    stages: None,
+                },
+                "ack_timeout",
+                true,
+                false,
+            ),
+            (
+                "offline",
+                x0x::dm::DmError::PeerLikelyOffline {
+                    phi: 9.0,
+                    last_seen_ms_ago: Some(4_900_000),
+                },
+                "peer_likely_offline",
+                false,
+                false,
+            ),
+            (
+                "disconnected",
+                x0x::dm::DmError::PeerDisconnected {
+                    reason: "connection closed".to_string(),
+                },
+                "peer_disconnected",
+                false,
+                false,
+            ),
+            (
+                "undiscovered",
+                x0x::dm::DmError::RecipientUndiscovered("no card".to_string()),
+                "recipient_undiscovered",
+                false,
+                false,
+            ),
+            (
+                "no-conn",
+                x0x::dm::DmError::NoConnectivity("sender offline".to_string()),
+                "no_connectivity",
+                false,
+                false,
+            ),
+            (
+                "pub-fail",
+                x0x::dm::DmError::PublishFailed("transport error".to_string()),
+                "publish_failed",
+                false,
+                false,
+            ),
+            (
+                "ack-sem",
+                x0x::dm::DmError::AckSemanticsUnavailable("no v2 advert".to_string()),
+                "recipient_ack_semantics_unavailable",
+                false,
+                false,
+            ),
+            (
+                "key-unavail",
+                x0x::dm::DmError::RecipientKeyUnavailable("no kem".to_string()),
+                "recipient_key_unavailable",
+                false,
+                false,
+            ),
+            (
+                "key-invalid",
+                x0x::dm::DmError::RecipientKeyInvalid("bad kem".to_string()),
+                "recipient_key_invalid",
+                false,
+                false,
+            ),
+            (
+                "gossip-unavail",
+                x0x::dm::DmError::LocalGossipUnavailable("mesh cold".to_string()),
+                "local_gossip_unavailable",
+                false,
+                false,
+            ),
+            (
+                "backpressure",
+                x0x::dm::DmError::ReceiverBackpressured {
+                    reason: "queue full".to_string(),
+                },
+                "receiver_backpressured",
+                false,
+                false,
+            ),
+            (
+                "cap-pending",
+                x0x::dm::DmError::RecipientCapabilityPending {
+                    capability: "durable_ack",
+                },
+                "recipient_capability_pending",
+                false,
+                false,
+            ),
+        ];
+
+        let expected_len = cases.len();
+        for (lid, err, expected_after, is_timeout, has_stages) in cases {
+            let rid = x0x::dm::DmLogicalId::parse(lid)
+                .expect("valid")
+                .request_id(me, peer);
+            let (status, Json(body)) = queue_after_ack_timeout(
+                &state,
+                &err,
+                queue_for(60_000),
+                Some(lid),
+                Some(rid),
+                peer,
+            )
+            .await
+            .unwrap_or_else(|| panic!("{lid} ({err:?}) must queue when opted in"));
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["outcome"], "queued");
+            assert_eq!(body["queued_after"], expected_after, "{lid}");
+            if is_timeout {
+                assert!(body.get("reason").is_some(), "{lid} should keep reason");
+                assert_eq!(body.get("strict_gate_ms").is_some(), has_stages, "{lid}");
+            } else {
+                assert!(body.get("strict_gate_ms").is_none(), "{lid}");
+            }
+        }
+        assert_eq!(
+            state.direct_send_outbox.snapshot().await.len(),
+            expected_len
+        );
+    }
+
+    #[tokio::test]
+    async fn opt_in_queue_keeps_history_delivery_state_consistent_and_restores_on_refusal() {
+        use x0x::history::DmDeliveryState;
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let history = state.agent.history().expect("history").clone();
+        state.direct_send_outbox.mirror_outcomes_to(history.clone());
+        let me = state.agent.agent_id();
+        let peer = test_agent_id(12);
+
+        let state_of = |rid: [u8; 16]| {
+            let msg_id = x0x::history::HistoryRecord::compute_local_send_msg_id(&rid, b"hello");
+            history
+                .store()
+                .dm_delivery_states(&[msg_id])
+                .expect("states")
+                .get(&msg_id)
+                .copied()
+        };
+
+        // 1. Existing row in AckUnknown transitions to Pending on opt-in queue.
+        let rid_timeout = x0x::dm::DmLogicalId::parse("hist-timeout")
+            .expect("valid")
+            .request_id(me, peer);
+        assert!(state
+            .agent
+            .record_requeued_dm(&peer, b"hello", rid_timeout)
+            .await
+            .is_some());
+        let msg_timeout =
+            x0x::history::HistoryRecord::compute_local_send_msg_id(&rid_timeout, b"hello");
+        state.agent.mirror_dm_delivery_for_row(
+            rid_timeout,
+            msg_timeout,
+            DmDeliveryState::AckUnknown,
+        );
+        // Wait for writer to apply AckUnknown.
+        let (status, _) = queue_after_ack_timeout(
+            &state,
+            &published_timeout(24_000),
+            queue_for(60_000),
+            Some("hist-timeout"),
+            Some(rid_timeout),
+            peer,
+        )
+        .await
+        .expect("queues");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(state_of(rid_timeout), Some(DmDeliveryState::Pending));
+
+        // 2. Existing row in Failed (e.g. PeerDisconnected) transitions to Pending.
+        let rid_disc = x0x::dm::DmLogicalId::parse("hist-disc")
+            .expect("valid")
+            .request_id(me, peer);
+        assert!(state
+            .agent
+            .record_requeued_dm(&peer, b"hello", rid_disc)
+            .await
+            .is_some());
+        let msg_disc = x0x::history::HistoryRecord::compute_local_send_msg_id(&rid_disc, b"hello");
+        state
+            .agent
+            .mirror_dm_delivery_for_row(rid_disc, msg_disc, DmDeliveryState::Failed);
+        let (status, _) = queue_after_ack_timeout(
+            &state,
+            &x0x::dm::DmError::PeerDisconnected {
+                reason: "closed".to_string(),
+            },
+            queue_for(60_000),
+            Some("hist-disc"),
+            Some(rid_disc),
+            peer,
+        )
+        .await
+        .expect("queues");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(state_of(rid_disc), Some(DmDeliveryState::Pending));
+
+        // 3. Existing row in Delivered stays Delivered.
+        let rid_deliv = x0x::dm::DmLogicalId::parse("hist-deliv")
+            .expect("valid")
+            .request_id(me, peer);
+        assert!(state
+            .agent
+            .record_requeued_dm(&peer, b"hello", rid_deliv)
+            .await
+            .is_some());
+        let msg_deliv =
+            x0x::history::HistoryRecord::compute_local_send_msg_id(&rid_deliv, b"hello");
+        state
+            .agent
+            .mirror_dm_delivery_for_row(rid_deliv, msg_deliv, DmDeliveryState::Delivered);
+        let (status, _) = queue_after_ack_timeout(
+            &state,
+            &published_timeout(24_000),
+            queue_for(60_000),
+            Some("hist-deliv"),
+            Some(rid_deliv),
+            peer,
+        )
+        .await
+        .expect("queues");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(state_of(rid_deliv), Some(DmDeliveryState::Delivered));
+
+        // 4. Outbox full on existing row restores fallback state (Failed / AckUnknown).
+        let caps = super::super::direct_outbox::DIRECT_SEND_OUTBOX_CAPS;
+        for i in 3..caps.per_partition {
+            let lid = format!("hist-fill-{i}");
+            let rid = x0x::dm::DmLogicalId::parse(&lid)
+                .expect("valid")
+                .request_id(me, peer);
+            let ob = queued_obligation(
+                &lid,
+                DirectSendOptions::default(),
+                peer,
+                b"hello".to_vec(),
+                (now_unix_ms() + 60_000, rid),
+                now_unix_ms(),
+            );
+            assert_eq!(
+                state
+                    .direct_send_outbox
+                    .enqueue(ob, no_ledger_record())
+                    .await,
+                EnqueueOutcome::Queued
+            );
+        }
+        let rid_full_existing = x0x::dm::DmLogicalId::parse("hist-full-existing")
+            .expect("valid")
+            .request_id(me, peer);
+        assert!(state
+            .agent
+            .record_requeued_dm(&peer, b"hello", rid_full_existing)
+            .await
+            .is_some());
+        let msg_full =
+            x0x::history::HistoryRecord::compute_local_send_msg_id(&rid_full_existing, b"hello");
+        state.agent.mirror_dm_delivery_for_row(
+            rid_full_existing,
+            msg_full,
+            DmDeliveryState::AckUnknown,
+        );
+        let refused = queue_after_ack_timeout(
+            &state,
+            &published_timeout(24_000),
+            queue_for(60_000),
+            Some("hist-full-existing"),
+            Some(rid_full_existing),
+            peer,
+        )
+        .await;
+        assert!(refused.is_none());
+        // Await FIFO writer drain via a committed barrier before reading store.
+        let _ = state
+            .agent
+            .record_requeued_dm(&peer, b"barrier", [0xee; 16])
+            .await;
+        assert_eq!(
+            state_of(rid_full_existing),
+            Some(DmDeliveryState::AckUnknown)
+        );
+    }
+
+    #[tokio::test]
+    async fn opt_in_queue_in_flight_refusal_preserves_pending_history_row() {
+        use super::super::direct_outbox::{DirectSendNow, DirectSendTransport, TransportFuture};
+        use x0x::history::DmDeliveryState;
+
+        struct BlockingTransport {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        impl DirectSendTransport for BlockingTransport {
+            fn recipient_blocked(
+                &self,
+                _recipient: x0x::identity::AgentId,
+            ) -> TransportFuture<'_, bool> {
+                Box::pin(async { false })
+            }
+
+            fn send(
+                &self,
+                _recipient: x0x::identity::AgentId,
+                _payload: Vec<u8>,
+                _config: x0x::dm::DmSendConfig,
+                _budget: Duration,
+            ) -> TransportFuture<'_, Result<(), x0x::dm::DmError>> {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(())
+                })
+            }
+        }
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let history = state.agent.history().expect("history").clone();
+        state.direct_send_outbox.mirror_outcomes_to(history.clone());
+        let me = state.agent.agent_id();
+        let peer = test_agent_id(13);
+
+        let state_of = |rid: [u8; 16]| {
+            let msg_id = x0x::history::HistoryRecord::compute_local_send_msg_id(&rid, b"hello");
+            history
+                .store()
+                .dm_delivery_states(&[msg_id])
+                .expect("states")
+                .get(&msg_id)
+                .copied()
+        };
+
+        let lid = "hist-inflight";
+        let rid = x0x::dm::DmLogicalId::parse(lid)
+            .expect("valid")
+            .request_id(me, peer);
+        assert!(state
+            .agent
+            .record_requeued_dm(&peer, b"hello", rid)
+            .await
+            .is_some());
+        assert_eq!(state_of(rid), Some(DmDeliveryState::Pending));
+
+        let obligation = queued_obligation(
+            lid,
+            DirectSendOptions::default(),
+            peer,
+            b"other".to_vec(),
+            (now_unix_ms() + 60_000, rid),
+            now_unix_ms(),
+        );
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(obligation, no_ledger_record())
+                .await,
+            super::super::direct_outbox::EnqueueOutcome::Queued
+        );
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let transport = BlockingTransport {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        };
+        let state_for_step = Arc::clone(&state);
+        let step_task = tokio::spawn(async move {
+            state_for_step
+                .direct_send_outbox
+                .step(
+                    DirectSendNow::current(),
+                    &|_| no_ledger_record(),
+                    &transport,
+                )
+                .await;
+        });
+        started.notified().await;
+
+        let refused_publish = queue_after_ack_timeout(
+            &state,
+            &x0x::dm::DmError::PublishFailed(
+                "in-flight ACK registry replaced our waiter".to_string(),
+            ),
+            queue_for(60_000),
+            Some(lid),
+            Some(rid),
+            peer,
+        )
+        .await;
+        assert!(refused_publish.is_none());
+
+        let refused_timeout = queue_after_ack_timeout(
+            &state,
+            &published_timeout(24_000),
+            queue_for(60_000),
+            Some(lid),
+            Some(rid),
+            peer,
+        )
+        .await;
+        assert!(refused_timeout.is_none());
+
+        let _ = state
+            .agent
+            .record_requeued_dm(&peer, b"barrier", [0xef; 16])
+            .await;
+        assert_eq!(state_of(rid), Some(DmDeliveryState::Pending));
+
+        release.notify_one();
+        step_task.await.expect("step task");
+        let _ = state
+            .agent
+            .record_requeued_dm(&peer, b"barrier-after", [0xed; 16])
+            .await;
+        assert_eq!(state_of(rid), Some(DmDeliveryState::Delivered));
+    }
+
+    #[tokio::test]
+    async fn queue_on_ack_timeout_conflict_refusal_rolls_back_pending_row() {
+        use x0x::history::DmDeliveryState;
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let history = state.agent.history().expect("history").clone();
+        let me = state.agent.agent_id();
+        let peer = test_agent_id(14);
+
+        let state_of = |rid: [u8; 16], payload: &[u8]| {
+            let msg_id = x0x::history::HistoryRecord::compute_local_send_msg_id(&rid, payload);
+            history
+                .store()
+                .dm_delivery_states(&[msg_id])
+                .expect("states")
+                .get(&msg_id)
+                .copied()
+        };
+
+        let lid = "hist-conflict-rollback";
+        let rid = x0x::dm::DmLogicalId::parse(lid)
+            .expect("valid")
+            .request_id(me, peer);
+        let original = b"original";
+        let different = b"different";
+
+        // `(logical_id, original)` exists in the outbox without a history row
+        // (e.g. history disabled earlier, pruned, or ephemeral).
+        let ob = queued_obligation(
+            lid,
+            DirectSendOptions::default(),
+            peer,
+            original.to_vec(),
+            (now_unix_ms() + 60_000, rid),
+            now_unix_ms(),
+        );
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(ob, no_ledger_record())
+                .await,
+            EnqueueOutcome::Queued
+        );
+
+        let timeout_row = state
+            .agent
+            .record_requeued_dm(&peer, different, rid)
+            .await
+            .expect("conflicting row exists");
+        assert!(
+            timeout_row.1,
+            "first record for conflicting payload creates its own row"
+        );
+        assert_eq!(state_of(rid, different), Some(DmDeliveryState::Pending));
+
+        let refused_timeout = queue_after_ack_timeout(
+            &state,
+            &published_timeout(24_000),
+            Some(QueueOnAckTimeout {
+                horizon_ms: 60_000,
+                payload: different.to_vec(),
+                options: DirectSendOptions::default(),
+                makes_contact: true,
+            }),
+            Some(lid),
+            Some(rid),
+            peer,
+        )
+        .await;
+        assert!(refused_timeout.is_none());
+
+        let _ = state
+            .agent
+            .record_requeued_dm(&peer, b"barrier-conflict-1", [0xe1; 16])
+            .await;
+        assert_eq!(
+            state_of(rid, different),
+            Some(DmDeliveryState::AckUnknown),
+            "conflicting send row must roll back from Pending to AckUnknown on timeout"
+        );
+
+        // Re-set the conflicting row to Pending and verify a non-timeout retryable
+        // error rolls it back to Failed.
+        assert!(state
+            .agent
+            .record_requeued_dm(&peer, different, rid)
+            .await
+            .is_some());
+        assert_eq!(state_of(rid, different), Some(DmDeliveryState::Pending));
+        let refused_publish = queue_after_ack_timeout(
+            &state,
+            &x0x::dm::DmError::PublishFailed("net".to_string()),
+            Some(QueueOnAckTimeout {
+                horizon_ms: 60_000,
+                payload: different.to_vec(),
+                options: DirectSendOptions::default(),
+                makes_contact: true,
+            }),
+            Some(lid),
+            Some(rid),
+            peer,
+        )
+        .await;
+        assert!(refused_publish.is_none());
+
+        let _ = state
+            .agent
+            .record_requeued_dm(&peer, b"barrier-conflict-2", [0xe2; 16])
+            .await;
+        assert_eq!(
+            state_of(rid, different),
+            Some(DmDeliveryState::Failed),
+            "conflicting send row must roll back from Pending to Failed on non-timeout error"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_send_default_queue_skips_contact_for_unknown_key_and_notes_known_peer() {
+        use base64::Engine as _;
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+
+        let unqueued_peer = x0x::identity::AgentKeypair::generate()
+            .expect("peer keygen")
+            .agent_id();
+        let queued_peer = x0x::identity::AgentKeypair::generate()
+            .expect("peer keygen")
+            .agent_id();
+        let non_retryable_peer = x0x::identity::AgentKeypair::generate().expect("peer keygen");
+        let non_retryable_machine =
+            x0x::identity::MachineKeypair::generate().expect("machine keygen");
+        let now = x0x::dm::now_unix_ms() / 1_000;
+        state
+            .agent
+            .insert_discovered_agent_for_testing(x0x::DiscoveredAgent {
+                self_name: None,
+                cert_digest: None,
+                agent_id: non_retryable_peer.agent_id(),
+                machine_id: non_retryable_machine.machine_id(),
+                user_id: None,
+                addresses: Vec::new(),
+                announced_at: now,
+                last_seen: now,
+                machine_public_key: non_retryable_machine.public_key().as_bytes().to_vec(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: None,
+                agent_certificate: None,
+                agent_public_key: Vec::new(),
+            })
+            .await;
+        assert!(state
+            .agent
+            .revocation_set()
+            .write()
+            .await
+            .union_bundle_retired(&[x0x::revocation::AgentMachineBinding {
+                agent: non_retryable_peer.agent_id(),
+                machine: non_retryable_machine.machine_id(),
+                move_epoch: 1,
+            }]));
+
+        let send = |peer: x0x::identity::AgentId, queue_on_ack_timeout_ms: Option<u64>| {
+            let state = Arc::clone(&state);
+            async move {
+                let response = direct_send(
+                    State(state),
+                    axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                        durable: true,
+                    }),
+                    Json(DirectSendRequest {
+                        agent_id: hex::encode(peer.as_bytes()),
+                        payload: base64::engine::general_purpose::STANDARD.encode(b"hi"),
+                        prefer_raw_quic_if_connected: None,
+                        raw_quic_receive_ack_ms: None,
+                        stop_fallback_on_raw_error: false,
+                        require_gossip: false,
+                        require_gossip_ack: None,
+                        require_ack_ms: None,
+                        require_durable_app_ack: None,
+                        logical_id: None,
+                        deliver_until_ms: None,
+                        ack_timeout_ms: None,
+                        queue_on_ack_timeout_ms,
+                        target_sub_agent_id: None,
+                    }),
+                )
+                .await
+                .into_response();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("read body");
+                let body: serde_json::Value =
+                    serde_json::from_slice(&bytes).expect("decode json body");
+                (status, body)
+            }
+        };
+
+        // 1. Explicit opt-out (`0`) preserves 404 and does not note interaction.
+        let (status, body) = send(unqueued_peer, Some(0)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "recipient_key_unavailable");
+        assert!(!state.contacts.read().await.contains(&unqueued_peer));
+
+        // 2. Default (omitted `queue_on_ack_timeout_ms`) to an unknown/typo'd
+        //    agent_id (`recipient_key_unavailable`) queues for 24 h WITHOUT
+        //    adding a contact entry.
+        let before_default = now_unix_ms();
+        let (status, body) = send(queued_peer, None).await;
+        let after_default = now_unix_ms();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["outcome"], "queued");
+        assert_eq!(body["queued_after"], "recipient_key_unavailable");
+        assert!(body["logical_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("auto:")));
+        let until = body["deliver_until_ms"].as_u64().expect("deliver_until_ms");
+        assert!(
+            (before_default + DIRECT_SEND_MAX_HORIZON_MS
+                ..=after_default + DIRECT_SEND_MAX_HORIZON_MS)
+                .contains(&until),
+            "default horizon must be 24 h: {body}"
+        );
+        assert!(
+            !state.contacts.read().await.contains(&queued_peer),
+            "queued recipient_key_unavailable must not create a contact entry"
+        );
+
+        // 3. Default (omitted `queue_on_ack_timeout_ms`) to a peer with known
+        //    capabilities whose send fails with a retryable error other than
+        //    `recipient_key_unavailable` queues AND notes DM interaction.
+        let known_key_peer = x0x::identity::AgentKeypair::generate()
+            .expect("peer keygen")
+            .agent_id();
+        let known_kem = x0x::groups::kem_envelope::AgentKemKeypair::generate().expect("kem");
+        state.agent.capability_store().insert(
+            known_key_peer,
+            x0x::identity::MachineId([0x77; 32]),
+            x0x::dm::DmCapabilities::v3_durable_gossip_ready(known_kem.public_bytes),
+            now_unix_ms(),
+        );
+        let (status, body) = send(known_key_peer, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+        assert_eq!(body["outcome"], "queued", "body: {body}");
+        assert_ne!(
+            body["queued_after"], "recipient_key_unavailable",
+            "body: {body}"
+        );
+        assert!(
+            state.contacts.read().await.has_interaction(&known_key_peer),
+            "queued send to known-key peer must note DM interaction"
+        );
+
+        // 4. Explicit override (`60_000`) queues with the requested 60 s horizon.
+        let override_peer = x0x::identity::AgentKeypair::generate()
+            .expect("peer keygen")
+            .agent_id();
+        let before_override = now_unix_ms();
+        let (status, body) = send(override_peer, Some(60_000)).await;
+        let after_override = now_unix_ms();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["outcome"], "queued");
+        let override_until = body["deliver_until_ms"].as_u64().expect("deliver_until_ms");
+        assert!(
+            (before_override + 60_000..=after_override + 60_000).contains(&override_until),
+            "override horizon must be 60 s: {body}"
+        );
+
+        // 5. Non-retryable 403 error is never queued (even under default) and does not note interaction.
+        let (status, body) = send(non_retryable_peer.agent_id(), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "recipient_pairing_denied");
+        assert!(!state
+            .contacts
+            .read()
+            .await
+            .contains(&non_retryable_peer.agent_id()));
     }
 
     /// WHY: #2378 a full outbox must not turn the timeout into a refusal the
@@ -4693,5 +5716,356 @@ mod tests {
             state.direct_send_outbox.snapshot().await.len(),
             caps.per_partition
         );
+    }
+
+    async fn call_direct_send(
+        state: Arc<AppState>,
+        durable: bool,
+        req: DirectSendRequest,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = direct_send(
+            State(state),
+            axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner { durable }),
+            Json(req),
+        )
+        .await
+        .into_response();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("decode json body");
+        (status, body)
+    }
+
+    struct CountingTransport {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl super::super::direct_outbox::DirectSendTransport for CountingTransport {
+        fn recipient_blocked(
+            &self,
+            _recipient: x0x::identity::AgentId,
+        ) -> super::super::direct_outbox::TransportFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+
+        fn send(
+            &self,
+            _recipient: x0x::identity::AgentId,
+            _payload: Vec<u8>,
+            _config: x0x::dm::DmSendConfig,
+            _budget: Duration,
+        ) -> super::super::direct_outbox::TransportFuture<'_, Result<(), x0x::dm::DmError>>
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn default_send_with_no_fields_queues_24h_and_expires_past_deadline() {
+        use base64::Engine as _;
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let peer = test_agent_id(21);
+        let peer_hex = hex::encode(peer.as_bytes());
+        let before = now_unix_ms();
+        let (status, body) = call_direct_send(
+            Arc::clone(&state),
+            true,
+            parse_request(serde_json::json!({
+                "agent_id": peer_hex,
+                "payload": base64::engine::general_purpose::STANDARD.encode(b"default-24h"),
+            })),
+        )
+        .await;
+        let after = now_unix_ms();
+        assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["outcome"], "queued");
+        let lid = body["logical_id"].as_str().expect("auto logical_id");
+        assert!(lid.starts_with("auto:"), "{body}");
+        assert!(body["request_id"].as_str().is_some(), "{body}");
+        let until = body["deliver_until_ms"].as_u64().expect("deliver_until_ms");
+        assert!(
+            (before + DIRECT_SEND_MAX_HORIZON_MS..=after + DIRECT_SEND_MAX_HORIZON_MS)
+                .contains(&until),
+            "expected 24 h deadline, got {body}"
+        );
+
+        let transport = CountingTransport {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let acks = state.agent.dm_inflight_acks();
+        let now = super::super::direct_outbox::DirectSendNow {
+            wall_ms: until,
+            mono_ms: DIRECT_SEND_MAX_HORIZON_MS,
+        };
+        state
+            .direct_send_outbox
+            .step(now, &|rid| LedgerReceipt::of(&acks, rid), &transport)
+            .await;
+        assert_eq!(
+            transport.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "expired default send must not attempt delivery past 24 h deadline"
+        );
+        assert!(state.direct_send_outbox.snapshot().await.is_empty());
+        let receipt_resp = direct_receipt(
+            State(Arc::clone(&state)),
+            axum::extract::Path(lid.to_string()),
+            axum::extract::Query(DirectReceiptQuery { agent_id: peer_hex }),
+        )
+        .await
+        .into_response();
+        assert_eq!(receipt_resp.status(), StatusCode::OK);
+        let receipt_bytes = axum::body::to_bytes(receipt_resp.into_body(), usize::MAX)
+            .await
+            .expect("receipt body");
+        let receipt_json: serde_json::Value =
+            serde_json::from_slice(&receipt_bytes).expect("receipt json");
+        assert_eq!(receipt_json["status"], "expired", "{receipt_json}");
+    }
+
+    #[tokio::test]
+    async fn non_durable_and_opt_out_zero_stay_unqueued_without_400() {
+        use base64::Engine as _;
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let peer = test_agent_id(22);
+        let peer_hex = hex::encode(peer.as_bytes());
+        let kem = x0x::groups::kem_envelope::AgentKemKeypair::generate().expect("kem");
+        state.agent.capability_store().insert(
+            peer,
+            x0x::identity::MachineId([0x22; 32]),
+            x0x::dm::DmCapabilities::v1_gossip_ready(kem.public_bytes),
+            now_unix_ms(),
+        );
+
+        let (status, body) = call_direct_send(
+            Arc::clone(&state),
+            true,
+            parse_request(serde_json::json!({
+                "agent_id": peer_hex,
+                "payload": base64::engine::general_purpose::STANDARD.encode(b"no-ack"),
+                "require_durable_app_ack": false,
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "non-durable send must surface original 503 (never 400 or 202): {body}"
+        );
+        assert_eq!(body["error"], "no_connectivity");
+        assert!(state.direct_send_outbox.snapshot().await.is_empty());
+
+        let (status, body) = call_direct_send(
+            Arc::clone(&state),
+            true,
+            parse_request(serde_json::json!({
+                "agent_id": hex::encode(test_agent_id(23).as_bytes()),
+                "payload": base64::engine::general_purpose::STANDARD.encode(b"opt-out"),
+                "queue_on_ack_timeout_ms": 0,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "opt-out 0: {body}");
+        assert_eq!(body["error"], "recipient_key_unavailable");
+        assert!(state.direct_send_outbox.snapshot().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn default_send_full_outbox_falls_back_to_original_error_and_conflict_never_queues() {
+        use base64::Engine as _;
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let me = state.agent.agent_id();
+        let peer = test_agent_id(24);
+        let peer_hex = hex::encode(peer.as_bytes());
+        let caps = super::super::direct_outbox::DIRECT_SEND_OUTBOX_CAPS;
+        for i in 0..caps.per_partition {
+            let lid = format!("full-default-{i}");
+            let rid = x0x::dm::DmLogicalId::parse(&lid)
+                .expect("valid")
+                .request_id(me, peer);
+            let ob = queued_obligation(
+                &lid,
+                DirectSendOptions::default(),
+                peer,
+                b"hello".to_vec(),
+                (now_unix_ms() + 60_000, rid),
+                now_unix_ms(),
+            );
+            assert_eq!(
+                state
+                    .direct_send_outbox
+                    .enqueue(ob, no_ledger_record())
+                    .await,
+                EnqueueOutcome::Queued
+            );
+        }
+
+        let (status, body) = call_direct_send(
+            Arc::clone(&state),
+            true,
+            parse_request(serde_json::json!({
+                "agent_id": peer_hex,
+                "payload": base64::engine::general_purpose::STANDARD.encode(b"overflow"),
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "outbox full on default send must fall back to original error (not 429/202): {body}"
+        );
+        assert_eq!(body["error"], "recipient_key_unavailable");
+        assert_eq!(
+            state.direct_send_outbox.snapshot().await.len(),
+            caps.per_partition
+        );
+
+        let conflict_peer = test_agent_id(25);
+        let conflict_lid = "conflict-default-1";
+        let conflict_rid = x0x::dm::DmLogicalId::parse(conflict_lid)
+            .expect("valid")
+            .request_id(me, conflict_peer);
+        let ob = queued_obligation(
+            conflict_lid,
+            DirectSendOptions::default(),
+            conflict_peer,
+            b"original-bytes".to_vec(),
+            (now_unix_ms() + 60_000, conflict_rid),
+            now_unix_ms(),
+        );
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(ob, no_ledger_record())
+                .await,
+            EnqueueOutcome::Queued
+        );
+        let (status, body) = call_direct_send(
+            Arc::clone(&state),
+            true,
+            parse_request(serde_json::json!({
+                "agent_id": hex::encode(conflict_peer.as_bytes()),
+                "payload": base64::engine::general_purpose::STANDARD.encode(b"different-bytes"),
+                "logical_id": conflict_lid,
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "retryable error with conflicting logical_id must not overwrite outbox: {body}"
+        );
+        assert_eq!(body["error"], "recipient_key_unavailable");
+    }
+
+    #[tokio::test]
+    async fn internal_protocol_sends_stay_unqueued_while_owner_rider_dm_queues() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = x0x::identity::UserKeypair::generate().expect("owner");
+        let agent = Arc::new(
+            x0x::Agent::builder()
+                .with_identity_dir(dir.path())
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key(x0x::identity::AgentKeypair::generate().expect("agent"))
+                .with_agent_cert_path(dir.path().join("agent.cert"))
+                .with_user_key(owner)
+                .with_peer_cache_disabled()
+                .with_contact_store_path(dir.path().join("contacts.json"))
+                .with_history(x0x::history::HistoryConfig {
+                    enabled: true,
+                    db_path: Some(dir.path().join("history.db")),
+                    ..x0x::history::HistoryConfig::default()
+                })
+                .build()
+                .await
+                .expect("agent"),
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            dir.path(),
+            agent,
+        )
+        .await
+        .expect("state");
+
+        let peer_hex = hex::encode(test_agent_id(26).as_bytes());
+        let mut exec_bytes = x0x::exec::EXEC_DM_PREFIX.to_vec();
+        exec_bytes.extend_from_slice(b"frame");
+        let (status, body) = call_direct_send(
+            Arc::clone(&state),
+            true,
+            parse_request(serde_json::json!({
+                "agent_id": peer_hex,
+                "payload": base64::engine::general_purpose::STANDARD.encode(exec_bytes),
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "exec frame must stay unqueued by default: {body}"
+        );
+        assert!(state.direct_send_outbox.snapshot().await.is_empty());
+
+        let proto_json = br#"{"message_type":"treekem_catchup_request","group_id":"aa"}"#;
+        let (status, body) = call_direct_send(
+            Arc::clone(&state),
+            true,
+            parse_request(serde_json::json!({
+                "agent_id": peer_hex,
+                "payload": base64::engine::general_purpose::STANDARD.encode(proto_json),
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "internal protocol frame must stay unqueued by default: {body}"
+        );
+        assert!(state.direct_send_outbox.snapshot().await.is_empty());
+
+        let rider_peer = test_agent_id(28);
+        let kem = x0x::groups::kem_envelope::AgentKemKeypair::generate().expect("kem");
+        state.agent.capability_store().insert(
+            rider_peer,
+            x0x::identity::MachineId([0x28; 32]),
+            x0x::dm::DmCapabilities::v3_durable_gossip_ready(kem.public_bytes),
+            now_unix_ms(),
+        );
+        let sub_hex = hex::encode(test_agent_id(27).as_bytes());
+        let (status, body) = call_direct_send(
+            Arc::clone(&state),
+            true,
+            parse_request(serde_json::json!({
+                "agent_id": hex::encode(rider_peer.as_bytes()),
+                "payload": base64::engine::general_purpose::STANDARD.encode(b"owner->rider"),
+                "target_sub_agent_id": sub_hex,
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "owner-to-rider DM must inherit default 24 h queue: {body}"
+        );
+        assert_eq!(body["outcome"], "queued");
+        assert_eq!(state.direct_send_outbox.snapshot().await.len(), 1);
     }
 }

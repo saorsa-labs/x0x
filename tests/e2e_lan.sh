@@ -626,7 +626,7 @@ R=$(s1_post /agents/connect "{\"agent_id\":\"$S2_AID\"}"); check_connect_outcome
 # Send unique PROOF message s1 → s2
 DM_PAYLOAD="${PROOF_TOKEN}-direct-s1-to-s2"
 DM_B64=$(b64 "$DM_PAYLOAD")
-R=$(s1_post /direct/send "{\"agent_id\":\"$S2_AID\",\"payload\":\"$DM_B64\"}")
+R=$(s1_post /direct/send "{\"agent_id\":\"$S2_AID\",\"payload\":\"$DM_B64\",\"queue_on_ack_timeout_ms\":0}")
 check_ok "studio1 direct send to peer" "$R"
 echo -e "  [PROOF: sent payload='$DM_PAYLOAD' (base64: ${DM_B64:0:20}...)]"
 
@@ -642,7 +642,7 @@ fi
 # Reverse: s2 → s1
 DM_PAYLOAD2="${PROOF_TOKEN}-direct-s2-to-s1"
 DM_B64_2=$(b64 "$DM_PAYLOAD2")
-R=$(s2_post /direct/send "{\"agent_id\":\"$S1_AID\",\"payload\":\"$DM_B64_2\"}")
+R=$(s2_post /direct/send "{\"agent_id\":\"$S1_AID\",\"payload\":\"$DM_B64_2\",\"queue_on_ack_timeout_ms\":0}")
 check_ok "peer direct send to studio1" "$R"
 echo -e "  [PROOF: sent payload='$DM_PAYLOAD2']"
 

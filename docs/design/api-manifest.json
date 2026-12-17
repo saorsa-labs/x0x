@@ -1786,7 +1786,15 @@
       "method": "GET",
       "path": "/events",
       "request": {
-        "kind": "none"
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "backfill",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {

@@ -1107,7 +1107,9 @@ async fn daemon_api_direct_send_not_found() -> Result<()> {
     let d = daemon().await;
     let r = ca(&d)
         .post(d.url("/direct/send"))
-        .json(&serde_json::json!({"agent_id": fake_id(), "payload": b64(b"hi")}))
+        // Opt out of default 24 h queueing so this integration test checks
+        // the synchronous 404 recipient_key_unavailable contract.
+        .json(&serde_json::json!({"agent_id": fake_id(), "payload": b64(b"hi"), "queue_on_ack_timeout_ms": 0}))
         .send()
         .await?;
     let status = r.status();

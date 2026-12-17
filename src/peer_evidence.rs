@@ -1611,8 +1611,9 @@ impl PeerEvidenceStore {
                 hook.release.wait();
             }
             f.sync_all()?;
+            drop(f);
             fs::rename(&tmp, &self.path)?;
-            File::open(parent)?.sync_all()?;
+            crate::durable_fs::sync_parent_dir(&self.path)?;
             #[cfg(test)]
             if self.fail_write.load(std::sync::atomic::Ordering::Relaxed) == 4 {
                 std::process::exit(89);

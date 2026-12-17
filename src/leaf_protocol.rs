@@ -1272,10 +1272,18 @@ impl LeafRelayClient {
         self.pending_requests.remove(&request_id);
     }
 
-    /// Remove a detached or unreachable relay.
+    /// Remove a detached or unreachable relay and drop its pending requests.
     pub fn remove_relay(&mut self, relay: &AgentId) {
         self.attached_relays.remove(relay);
         self.confirmed_topics.remove(relay);
+        self.pending_requests.retain(|_, (r, _, _)| r != relay);
+    }
+
+    pub(crate) fn retain_pending_relays<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&AgentId) -> bool,
+    {
+        self.pending_requests.retain(|_, (r, _, _)| keep(r));
     }
 
     /// Clear all attached relays and pending requests, returning the previously

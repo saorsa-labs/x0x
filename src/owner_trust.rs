@@ -95,6 +95,8 @@ pub(crate) enum InboundTrustRule {
 #[derive(Clone)]
 pub struct OwnerTrust {
     local_owner: Option<UserId>,
+    /// Local agent's owner-issued certificate for cert-only installs (no `user.key`).
+    local_owner_cert: Arc<std::sync::RwLock<Option<AgentCertificate>>>,
     evidence: Arc<std::sync::RwLock<std::sync::Weak<crate::peer_evidence::EvidenceRuntime>>>,
     devices: Arc<std::sync::RwLock<Option<Arc<OwnerSyncStore>>>>,
     /// The agent's authenticated agent→machine bindings (#890). The default
@@ -118,6 +120,7 @@ impl Default for OwnerTrust {
     fn default() -> Self {
         Self {
             local_owner: None,
+            local_owner_cert: Arc::new(std::sync::RwLock::new(None)),
             evidence: Default::default(),
             devices: Arc::new(std::sync::RwLock::new(None)),
             bindings: AuthenticatedMachineBindings::default(),
@@ -157,6 +160,7 @@ impl OwnerTrust {
     pub fn new(local_owner: Option<UserId>, bindings: AuthenticatedMachineBindings) -> Self {
         Self {
             local_owner,
+            local_owner_cert: Arc::new(std::sync::RwLock::new(None)),
             evidence: Default::default(),
             devices: Arc::new(std::sync::RwLock::new(None)),
             bindings,
@@ -180,6 +184,27 @@ impl OwnerTrust {
     #[must_use]
     pub(crate) fn now_unix_secs(&self) -> u64 {
         (self.clock)()
+    }
+
+    /// Install or update the local agent's owner-issued certificate for
+    /// cert-only installs (`local_owner` is `None`).
+    pub(crate) fn install_local_owner_cert(&self, cert: AgentCertificate) {
+        if let Ok(mut slot) = self.local_owner_cert.write() {
+            *slot = Some(cert);
+        }
+    }
+
+    fn effective_dm_owner(&self, revoked: &RevocationSet, now_secs: u64) -> Option<UserId> {
+        if let Some(owner) = self.local_owner {
+            return Some(owner);
+        }
+        let cert = self.local_owner_cert.read().ok()?.clone()?;
+        let owner = cert.user_id().ok()?;
+        let local_agent = cert.agent_id().ok()?;
+        let local_revoked =
+            revoked.revocation_resync_required() || revoked.is_agent_revoked(&local_agent);
+        certificate_chains_to_owner(&owner, &local_agent, &cert, local_revoked, now_secs)
+            .then_some(owner)
     }
 
     /// The shared authenticated-binding cache backing this owner-trust view.
@@ -894,9 +919,7 @@ impl OwnerTrust {
     }
 
     /// Cheap in-memory check for whether `(agent_id, machine_id)` is a cached
-    /// same-owner peer (no blocking evidence read, no grant scan). Used on the
-    /// pre-decrypt DM rate-limit exemption path so same-owner traffic never
-    /// spends stranger tokens.
+    /// same-owner peer (no blocking evidence read, no grant scan).
     pub async fn is_cached_same_owner(
         &self,
         discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
@@ -937,6 +960,179 @@ impl OwnerTrust {
             return false;
         }
         devices.is_enrolled(machine_id, &owner).await
+    }
+
+    /// Enrolment-free pre-decrypt DM rate-limit exemption check for
+    /// `(agent_id, machine_id)`. Requires agent↔machine attestation (binding
+    /// or usable evidence) so a spoofed `agent_id` cannot bypass the limiter.
+    pub(crate) async fn is_cached_same_owner_dm(
+        &self,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+    ) -> bool {
+        let now_secs = self.now_unix_secs();
+        let now_ms = now_secs.saturating_mul(1000);
+        let (owner, revoked) = {
+            let revoked_guard = revocation_set.read().await;
+            if revoked_guard.revocation_resync_required() {
+                return false;
+            }
+            let Some(owner) = self.effective_dm_owner(&revoked_guard, now_secs) else {
+                return false;
+            };
+            let revoked = revoked_guard.is_agent_revoked(agent_id)
+                || revoked_guard.is_machine_revoked(machine_id)
+                || revoked_guard.is_binding_revoked(agent_id, machine_id);
+            (owner, revoked)
+        };
+        if revoked {
+            return false;
+        }
+        if let Some(devices) = self.device_store() {
+            if devices.has_unenroll_tombstone(machine_id).await
+                && !devices.is_enrolled(machine_id, &owner).await
+            {
+                return false;
+            }
+        }
+        let mut evidence_cert = None;
+        let mut evidence_checked = false;
+        match crate::dm_inbox::authenticated_machine_binding(&self.bindings, agent_id).await {
+            Some(bound) if bound == *machine_id => {}
+            Some(_) => return false,
+            None => {
+                evidence_checked = true;
+                match self.evidence() {
+                    Some(runtime) if runtime.ready_now() => {
+                        match runtime.try_usable(*agent_id, *machine_id, now_ms) {
+                            Ok(Some(view)) => {
+                                evidence_cert = view.certificate.clone();
+                            }
+                            Ok(None) | Err(()) => return false,
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        let cert = {
+            let cache = discovery_cache.read().await;
+            cache
+                .get(agent_id)
+                .and_then(|entry| entry.agent_certificate.clone())
+        }
+        .or(evidence_cert);
+        let cert = match cert {
+            Some(cert) => Some(cert),
+            None if evidence_checked => None,
+            None => self.evidence().and_then(|runtime| {
+                runtime
+                    .ready_now()
+                    .then(|| runtime.try_usable(*agent_id, *machine_id, now_ms).ok())
+                    .flatten()
+                    .flatten()
+                    .and_then(|view| view.certificate.clone())
+            }),
+        };
+        let Some(cert) = cert else {
+            return false;
+        };
+        certificate_chains_to_owner(&owner, agent_id, &cert, false, now_secs)
+    }
+
+    /// Evaluate whether `(agent_id, machine_id)` is a same-owner peer for DM
+    /// acceptance on the strength of a valid, unexpired owner certificate
+    /// (without requiring `OwnerEnrollment` / rule 5). Never replaces
+    /// `is_owner_trusted_eval` for exec, connect, sync, or harness wake.
+    pub(crate) async fn is_same_owner_certified_dm_eval(
+        &self,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+        origin_authenticated: bool,
+    ) -> NonblockingEval<bool> {
+        let now_secs = self.now_unix_secs();
+        let now_ms = now_secs.saturating_mul(1000);
+        let owner = {
+            let revoked_guard = revocation_set.read().await;
+            if revoked_guard.revocation_resync_required() {
+                return NonblockingEval::Done(false);
+            }
+            let Some(owner) = self.effective_dm_owner(&revoked_guard, now_secs) else {
+                return NonblockingEval::Done(false);
+            };
+            if revoked_guard.is_agent_revoked(agent_id)
+                || revoked_guard.is_machine_revoked(machine_id)
+                || revoked_guard.is_binding_revoked(agent_id, machine_id)
+            {
+                return NonblockingEval::Done(false);
+            }
+            owner
+        };
+        if let Some(devices) = self.device_store() {
+            if devices.has_unenroll_tombstone(machine_id).await
+                && !devices.is_enrolled(machine_id, &owner).await
+            {
+                return NonblockingEval::Done(false);
+            }
+        }
+        let usable_view =
+            |runtime: &crate::peer_evidence::EvidenceRuntime| -> NonblockingEval<Option<_>> {
+                if !runtime.ready_now() {
+                    return NonblockingEval::Busy;
+                }
+                match runtime.try_usable(*agent_id, *machine_id, now_ms) {
+                    Ok(view) => NonblockingEval::Done(view),
+                    Err(()) => NonblockingEval::Busy,
+                }
+            };
+        let mut evidence_cert = None;
+        if !origin_authenticated {
+            match crate::dm_inbox::authenticated_machine_binding(&self.bindings, agent_id).await {
+                Some(bound) if bound == *machine_id => {}
+                None => match self.evidence().map(|e| usable_view(&e)) {
+                    None | Some(NonblockingEval::Done(None)) => {
+                        return NonblockingEval::Done(false);
+                    }
+                    Some(NonblockingEval::Busy) => return NonblockingEval::Busy,
+                    Some(NonblockingEval::Done(Some(view))) => {
+                        evidence_cert = view.certificate.clone();
+                    }
+                },
+                _ => return NonblockingEval::Done(false),
+            }
+        }
+        let cert = {
+            let cache = discovery_cache.read().await;
+            cache
+                .get(agent_id)
+                .and_then(|entry| entry.agent_certificate.clone())
+        }
+        .or(evidence_cert);
+        let cert = match cert {
+            Some(cert) => Some(cert),
+            None => match self.evidence().map(|e| usable_view(&e)) {
+                None => None,
+                Some(NonblockingEval::Busy) => return NonblockingEval::Busy,
+                Some(NonblockingEval::Done(view)) => view.and_then(|v| v.certificate.clone()),
+            },
+        };
+        let Some(cert) = cert else {
+            return NonblockingEval::Done(false);
+        };
+        let revoked = {
+            let revoked = revocation_set.read().await;
+            revoked.revocation_resync_required()
+                || revoked.is_agent_revoked(agent_id)
+                || revoked.is_machine_revoked(machine_id)
+                || revoked.is_binding_revoked(agent_id, machine_id)
+        };
+        NonblockingEval::Done(certificate_chains_to_owner(
+            &owner, agent_id, &cert, revoked, now_secs,
+        ))
     }
 
     /// The machine that an authority store names for `agent_id`: its

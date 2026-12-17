@@ -82,6 +82,7 @@ pub use x0x_identity::identity;
 /// persistent storage of MachineKeypair and AgentKeypair.
 pub mod storage;
 
+pub(crate) mod durable_fs;
 mod w3h_inline;
 
 /// Cross-process advisory file locks (instance lock, revocations-v3 writer).
@@ -997,6 +998,9 @@ pub struct Agent {
     /// reconcile from the cache instead.
     pub(crate) verified_cert_tx:
         std::sync::Arc<tokio::sync::broadcast::Sender<VerifiedCertificate>>,
+    /// Broadcast `(AgentId, MachineId)` when an authenticated machine binding lands or updates.
+    pub(crate) authenticated_binding_tx:
+        std::sync::Arc<tokio::sync::broadcast::Sender<(identity::AgentId, identity::MachineId)>>,
     /// ADR-0035 metering: relay/coordinator selection-skew counters.
     pub(crate) selection_skew: std::sync::Arc<SelectionSkew>,
     /// This daemon's live `(user_id, agent_certificate)` pair, served to
@@ -9749,6 +9753,48 @@ async fn evaluate_raw_direct_post_phase_a_trust(
     if matches!(
         decision,
         trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
+    ) {
+        match owner_trust
+            .is_same_owner_certified_dm_eval(
+                discovery_cache,
+                revocation_set,
+                sender,
+                machine_id,
+                verified,
+            )
+            .await
+        {
+            owner_trust::NonblockingEval::Done(true) => {
+                let fresh = {
+                    let contacts = contact_store.read().await;
+                    trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                        agent_id: sender,
+                        machine_id,
+                    })
+                };
+                if matches!(
+                    fresh,
+                    trust::TrustDecision::RejectBlocked
+                        | trust::TrustDecision::RejectMachineMismatch
+                ) {
+                    return (fresh, false);
+                }
+                decision = trust::TrustDecision::Accept;
+            }
+            owner_trust::NonblockingEval::Done(false) => {}
+            owner_trust::NonblockingEval::Busy => {
+                let non_accept_base = if base == trust::TrustDecision::Accept {
+                    trust::TrustDecision::Unknown
+                } else {
+                    base
+                };
+                return (non_accept_base, true);
+            }
+        }
+    }
+    if matches!(
+        decision,
+        trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
     ) && share_grant_gate
         .dm_allowed(contact_store, revocation_set, sender, machine_id)
         .await
@@ -9813,7 +9859,7 @@ impl Agent {
         ) {
             return (base, false);
         }
-        let decision = match self
+        let mut decision = match self
             .owner_trust
             .evaluate_pair_with_origin_eval(
                 &self.contact_store,
@@ -9834,6 +9880,45 @@ impl Agent {
                 | trust::TrustDecision::RejectBlocked
                 | trust::TrustDecision::RejectMachineMismatch
         ) {
+            return (decision, false);
+        }
+        if matches!(
+            decision,
+            trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
+        ) {
+            match self
+                .owner_trust
+                .is_same_owner_certified_dm_eval(
+                    &self.identity_discovery_cache,
+                    &self.revocation_set,
+                    agent,
+                    machine,
+                    false,
+                )
+                .await
+            {
+                owner_trust::NonblockingEval::Done(true) => {
+                    let fresh = {
+                        let contacts = self.contact_store.read().await;
+                        trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                            agent_id: agent,
+                            machine_id: machine,
+                        })
+                    };
+                    if matches!(
+                        fresh,
+                        trust::TrustDecision::RejectBlocked
+                            | trust::TrustDecision::RejectMachineMismatch
+                    ) {
+                        return (fresh, false);
+                    }
+                    decision = trust::TrustDecision::Accept;
+                }
+                owner_trust::NonblockingEval::Done(false) => {}
+                owner_trust::NonblockingEval::Busy => return (base, true),
+            }
+        }
+        if decision == trust::TrustDecision::Accept {
             return (decision, false);
         }
         match self
@@ -10939,6 +11024,9 @@ impl Agent {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             (self.identity.disclosed_user_id(), Some(renewal.clone()));
+        if self.identity.user_id().is_none() {
+            self.owner_trust.install_local_owner_cert(renewal.clone());
+        }
         tracing::info!(
             agent_id = %hex::encode(self.agent_id().as_bytes()),
             not_after = ?renewal.not_after(),
@@ -11425,6 +11513,22 @@ impl Agent {
         &self,
     ) -> tokio::sync::broadcast::Receiver<VerifiedCertificate> {
         self.verified_cert_tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_authenticated_bindings(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(identity::AgentId, identity::MachineId)> {
+        self.authenticated_binding_tx.subscribe()
+    }
+
+    #[cfg(test)]
+    pub async fn upsert_discovered_agent_for_test(&self, agent: DiscoveredAgent) -> bool {
+        upsert_discovered_agent(
+            &self.identity_discovery_cache,
+            &self.verified_cert_tx,
+            agent,
+        )
+        .await
     }
 
     /// Snapshot of every authenticated `(agent_id, certificate)` pair
@@ -13489,6 +13593,12 @@ impl Agent {
         (phi > 8.0).then_some((phi, Some(age_secs.saturating_mul(1000))))
     }
 
+    /// Wake the background [`connect::OnlineReconnector`] so a pending contact
+    /// or recently queued DM peer is scanned without waiting for the next tick.
+    pub fn wake_online_reconnector(&self) {
+        self.online_reconnector_wake.notify_one();
+    }
+
     /// Like [`Self::send_direct`] with caller-provided [`dm::DmSendConfig`].
     ///
     /// # Errors
@@ -14123,6 +14233,7 @@ impl Agent {
                 }
             }
         }
+        let require_durable = config.require_durable_app_ack;
         let result = self
             .send_direct_with_config_inner_with_provenance(
                 to,
@@ -14132,6 +14243,11 @@ impl Agent {
                 bound_machine,
             )
             .await;
+        if require_durable && result.is_err() {
+            // Durable sends skip the preferred raw-QUIC live-check branch, so
+            // `observed_live_direct` stays None and never wakes R1 on its own.
+            self.online_reconnector_wake.notify_one();
+        }
         if let Some(guard) = guard.as_mut() {
             let proven = match &result {
                 Ok((receipt, _)) => {
@@ -14245,6 +14361,48 @@ impl Agent {
     pub(crate) fn remove_queued_dm(&self, msg_id: [u8; 32]) {
         if let Some(history_handle) = self.history_handle.as_ref() {
             history_handle.remove_outbound_dm(msg_id);
+        }
+    }
+
+    /// Ensure an outbound DM row exists and returns to `pending` (unless
+    /// already `delivered`) before `queue_after_ack_timeout` stores the
+    /// obligation in the outbox. Returns `(msg_id, created_new_row)`.
+    /// Awaits the FIFO history writer so this runs after any preceding
+    /// `OutboundDmMirror::drop` update from the failed synchronous send.
+    pub(crate) async fn record_requeued_dm(
+        &self,
+        to: &identity::AgentId,
+        payload: &[u8],
+        request_id: [u8; 16],
+    ) -> Option<([u8; 32], bool)> {
+        let history_handle = self.history_handle.as_ref()?;
+        let (record, request_id) = self.outbound_dm_record(to, payload, || request_id)?;
+        let msg_id = record.msg_id;
+        match history_handle
+            .record_outbound_dm_committed(record, request_id, history::OutboundDmWrite::Attempt)
+            .await
+        {
+            Ok(Some(history::OutboundDmInsert::Created)) => Some((msg_id, true)),
+            Ok(Some(history::OutboundDmInsert::Existing)) => Some((msg_id, false)),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, "[history] requeued DM row not written");
+                None
+            }
+        }
+    }
+
+    /// Mirror a delivery state onto one outbound DM row (`msg_id`), used
+    /// when a `queue_on_ack_timeout_ms` enqueue is refused and an existing
+    /// row must return from `pending` to `ack_unknown` or `failed`.
+    pub(crate) fn mirror_dm_delivery_for_row(
+        &self,
+        request_id: [u8; 16],
+        msg_id: [u8; 32],
+        state: history::DmDeliveryState,
+    ) {
+        if let Some(history_handle) = self.history_handle.as_ref() {
+            history_handle.mirror_dm_delivery(request_id, Some(msg_id), state);
         }
     }
 
@@ -24650,6 +24808,19 @@ impl Agent {
         let lifecycle_reconnects = std::sync::Arc::clone(&active_reconnects);
         let event_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
         let lifecycle_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
+        let event_r1_handoff = R1ReconnectHandoff {
+            peer_source: std::sync::Arc::new(self.build_reconnect_peer_source(
+                std::sync::Arc::clone(&network),
+                connect::reconnector::DEFAULT_RECENT_DM_WINDOW,
+            )),
+            clock: std::sync::Arc::new(connect::reconnector::SystemReconnectClock::new()),
+            recent_dm_window_ms: u64::try_from(
+                connect::reconnector::DEFAULT_RECENT_DM_WINDOW.as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            online_reconnector_wake: std::sync::Arc::clone(&event_online_wake),
+        };
+        let lifecycle_r1_handoff = event_r1_handoff.clone();
         let revocation_snapshot_gate = std::sync::Arc::clone(&self.revocation_snapshot_gate);
         let revocation_snapshot_wake = std::sync::Arc::clone(&self.revocation_snapshot_wake);
         self.spawn_tracked(async move {
@@ -24803,12 +24974,13 @@ impl Agent {
                         // security/eviction decision (final review P1).
                         network.record_disconnect_reason(peer_id, reason);
                         if reason.reconnect_eligible() {
-                            schedule_reconnect(
+                            schedule_reconnect_with_r1_handoff(
                                 std::sync::Arc::clone(&network),
                                 std::sync::Arc::clone(&machine_cache),
                                 event_token.clone(),
                                 peer_id,
                                 std::sync::Arc::clone(&active_reconnects),
+                                Some(event_r1_handoff.clone()),
                             );
                         }
                         event_online_wake.notify_one();
@@ -24876,12 +25048,13 @@ impl Agent {
                             && !lifecycle_network.take_feeler_probe_close(peer_id.0)
                         {
                             lifecycle_network.record_transport_disconnect_if_clear(peer_id.0);
-                            schedule_reconnect(
+                            schedule_reconnect_with_r1_handoff(
                                 std::sync::Arc::clone(&lifecycle_network),
                                 std::sync::Arc::clone(&lifecycle_machine_cache),
                                 lifecycle_token.clone(),
                                 peer_id.0,
                                 std::sync::Arc::clone(&lifecycle_reconnects),
+                                Some(lifecycle_r1_handoff.clone()),
                             );
                         }
                         lifecycle_online_wake.notify_one();
@@ -25440,12 +25613,11 @@ impl Agent {
                 )
                 .await
                     || owner_trust
-                        .is_cached_same_owner(
+                        .is_cached_same_owner_dm(
                             &discovery_cache,
                             &revocation_set,
                             &sender,
                             &machine_id,
-                            verified,
                         )
                         .await;
                 if !rate_exempt
@@ -28161,6 +28333,158 @@ const RECONNECT_BACKOFF_DELAYS: &[std::time::Duration] = &[
 /// removes+aborts the entry, ending the cooldown immediately.
 const RECONNECT_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Outer bound on Phase 1 discovery-cache dials on the first reconnect
+/// attempt (`attempt == 0`) so a multi-address blackholed peer still reaches
+/// Phase 2 and hands off to [`connect::OnlineReconnector`] in ~45–60 s.
+const RECONNECT_PHASE1_FIRST_ATTEMPT_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(15);
+
+/// Outer bound on Phase 2 (`connect_cached_peer`) in [`schedule_reconnect`].
+/// Each candidate inside `connect_cached_peer` can otherwise burn the 30 s QUIC
+/// idle/connect timeout sequentially and stall `OnlineReconnector` past 200 s.
+const RECONNECT_PHASE2_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// For peers eligible for [`connect::OnlineReconnector`] (R1), hand off after
+/// this elapsed proactive-reconnect budget and hold only a short jittered
+/// cooldown (floored at [`RECONNECT_FAILURE_COOLDOWN_R1_FLOOR`]). Non-R1 peers
+/// keep the full 60 s [`RECONNECT_FAILURE_COOLDOWN`] to avoid tight hole-punch
+/// churn on dead endpoints; R1-eligible peers are already governed by R1's own
+/// exponential backoff, concurrency cap, and upload-cap pacing, and keeping a
+/// >=5 s floor prevents transport-close bursts from re-entering before R1 steps.
+const RECONNECT_R1_HANDOFF_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+const RECONNECT_R1_MAX_HOLD: std::time::Duration = std::time::Duration::from_secs(50);
+const RECONNECT_FAILURE_COOLDOWN_R1: std::time::Duration = std::time::Duration::from_secs(10);
+const RECONNECT_FAILURE_COOLDOWN_R1_FLOOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone)]
+struct R1ReconnectHandoff {
+    peer_source: std::sync::Arc<dyn connect::reconnector::ReconnectPeerSource>,
+    clock: std::sync::Arc<dyn connect::reconnector::ReconnectClock>,
+    recent_dm_window_ms: u64,
+    online_reconnector_wake: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl R1ReconnectHandoff {
+    async fn is_r1_eligible(&self, machine_id: identity::MachineId) -> bool {
+        let reading = self.clock.now();
+        let snapshot = self.peer_source.snapshot().await;
+        snapshot
+            .candidates
+            .iter()
+            .find(|cand| cand.machine_id == machine_id)
+            .is_some_and(|cand| {
+                connect::reconnector::candidate_is_eligible(
+                    cand,
+                    reading.unix_secs,
+                    reading.unix_ms,
+                    snapshot.announce_freshness_secs,
+                    self.recent_dm_window_ms,
+                )
+            })
+    }
+}
+
+async fn bound_phase2_connect<F, T, E>(fut: F) -> Result<Result<T, E>, tokio::time::error::Elapsed>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    tokio::time::timeout(RECONNECT_PHASE2_DIAL_TIMEOUT, fut).await
+}
+
+fn reconnect_r1_should_handoff(elapsed: std::time::Duration, attempt: usize) -> bool {
+    attempt > 0 && elapsed >= RECONNECT_R1_HANDOFF_BUDGET
+}
+
+fn reconnect_r1_should_handoff_before_phase2(elapsed: std::time::Duration) -> bool {
+    elapsed >= RECONNECT_R1_HANDOFF_BUDGET
+}
+
+#[async_trait::async_trait]
+trait ProactiveReconnectBackend: Send + Sync + 'static {
+    fn is_reconnect_suppressed(&self, peer_id: [u8; 32]) -> bool;
+    fn one_sided_repair_backoff_remaining(&self, peer_id: [u8; 32]) -> Option<std::time::Duration>;
+    fn one_sided_dial_gate(
+        &self,
+        peer_id: ant_quic::PeerId,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>>;
+    fn arm_one_sided_scheduler_attempt(
+        &self,
+        peer_id: &ant_quic::PeerId,
+    ) -> tokio_util::sync::CancellationToken;
+    async fn is_connected(&self, peer_id: &ant_quic::PeerId) -> bool;
+    async fn dial_discovery_addr(
+        &self,
+        peer_id: ant_quic::PeerId,
+        addr: std::net::SocketAddr,
+    ) -> Result<ant_quic::PeerId, String>;
+    async fn dial_cached_peer(&self, peer_id: ant_quic::PeerId) -> Result<(), String>;
+}
+
+#[async_trait::async_trait]
+impl ProactiveReconnectBackend for network::NetworkNode {
+    fn is_reconnect_suppressed(&self, peer_id: [u8; 32]) -> bool {
+        Self::is_reconnect_suppressed(self, peer_id)
+    }
+
+    fn one_sided_repair_backoff_remaining(&self, peer_id: [u8; 32]) -> Option<std::time::Duration> {
+        Self::one_sided_repair_backoff_remaining(self, peer_id)
+    }
+
+    fn one_sided_dial_gate(
+        &self,
+        peer_id: ant_quic::PeerId,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        Self::one_sided_dial_gate(self, peer_id)
+    }
+
+    fn arm_one_sided_scheduler_attempt(
+        &self,
+        peer_id: &ant_quic::PeerId,
+    ) -> tokio_util::sync::CancellationToken {
+        Self::arm_one_sided_scheduler_attempt(self, peer_id)
+    }
+
+    async fn is_connected(&self, peer_id: &ant_quic::PeerId) -> bool {
+        Self::is_connected(self, peer_id).await
+    }
+
+    async fn dial_discovery_addr(
+        &self,
+        peer_id: ant_quic::PeerId,
+        addr: std::net::SocketAddr,
+    ) -> Result<ant_quic::PeerId, String> {
+        Self::connect_peer_with_addrs(self, peer_id, vec![addr])
+            .await
+            .map(|(_, connected_peer)| connected_peer)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn dial_cached_peer(&self, peer_id: ant_quic::PeerId) -> Result<(), String> {
+        Self::connect_cached_peer(self, peer_id)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn reconnect_failure_cooldown(
+    r1_eligible: bool,
+    elapsed: std::time::Duration,
+    jitter_unit: f64,
+) -> std::time::Duration {
+    if !r1_eligible {
+        return RECONNECT_FAILURE_COOLDOWN;
+    }
+    let factor = 0.8 + jitter_unit.clamp(0.0, 1.0) * 0.4;
+    let nominal = RECONNECT_FAILURE_COOLDOWN_R1.mul_f64(factor);
+    let remaining_budget = RECONNECT_R1_MAX_HOLD
+        .saturating_sub(elapsed)
+        .max(RECONNECT_FAILURE_COOLDOWN_R1_FLOOR);
+    nominal
+        .min(remaining_budget)
+        .max(RECONNECT_FAILURE_COOLDOWN_R1_FLOOR)
+}
+
 /// Whether a discovered peer's identity announcement should trigger an
 /// auto-connect dial.
 ///
@@ -28289,6 +28613,7 @@ static RECONNECT_CACHE_WAITS: std::sync::LazyLock<
 ///   task.
 /// - Is **bounded** to `RECONNECT_BACKOFF_DELAYS.len()` attempts with
 ///   exponential backoff, preventing reconnect storms.
+#[cfg(test)]
 fn schedule_reconnect(
     network: std::sync::Arc<network::NetworkNode>,
     machine_cache: std::sync::Arc<
@@ -28297,6 +28622,46 @@ fn schedule_reconnect(
     shutdown_token: tokio_util::sync::CancellationToken,
     peer_id_bytes: [u8; 32],
     active_reconnects: ReconnectTracker,
+) {
+    schedule_reconnect_with_r1_handoff(
+        network,
+        machine_cache,
+        shutdown_token,
+        peer_id_bytes,
+        active_reconnects,
+        None,
+    );
+}
+
+fn schedule_reconnect_with_r1_handoff(
+    network: std::sync::Arc<network::NetworkNode>,
+    machine_cache: std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    shutdown_token: tokio_util::sync::CancellationToken,
+    peer_id_bytes: [u8; 32],
+    active_reconnects: ReconnectTracker,
+    r1_handoff: Option<R1ReconnectHandoff>,
+) {
+    schedule_reconnect_with_backend(
+        network,
+        machine_cache,
+        shutdown_token,
+        peer_id_bytes,
+        active_reconnects,
+        r1_handoff,
+    );
+}
+
+fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
+    network: std::sync::Arc<B>,
+    machine_cache: std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    shutdown_token: tokio_util::sync::CancellationToken,
+    peer_id_bytes: [u8; 32],
+    active_reconnects: ReconnectTracker,
+    r1_handoff: Option<R1ReconnectHandoff>,
 ) {
     // Defense in depth: never schedule a reconnect for a peer whose redial is
     // suppressed (revocation, policy rejection, admin teardown, capacity
@@ -28322,6 +28687,7 @@ fn schedule_reconnect(
         let peer_id = ant_quic::PeerId(peer_id_bytes);
         let machine_id = identity::MachineId(peer_id_bytes);
         let prefix = network::hex_prefix(&peer_id_bytes, 4);
+        let reconnect_started = tokio::time::Instant::now();
 
         // Candidate discovery-cache addresses are refreshed on every attempt
         // (see the per-attempt read inside the loop) so a named daemon that
@@ -28334,6 +28700,20 @@ fn schedule_reconnect(
         );
 
         'attempts: for (attempt, &delay) in RECONNECT_BACKOFF_DELAYS.iter().enumerate() {
+            if let Some(ref handoff) = r1_handoff {
+                if reconnect_r1_should_handoff(reconnect_started.elapsed(), attempt)
+                    && handoff.is_r1_eligible(machine_id).await
+                {
+                    tracing::debug!(
+                        target: "x0x::connect",
+                        peer_id_prefix = %prefix,
+                        attempt,
+                        elapsed_ms = reconnect_started.elapsed().as_millis(),
+                        "handing R1-eligible peer off from proactive reconnect to OnlineReconnector",
+                    );
+                    break 'attempts;
+                }
+            }
             // A one-sided repair disconnects with Transport, which reaches
             // this scheduler. That repair already dialled (or is dialling).
             // Wait out its backoff before this ladder's first dial so the
@@ -28490,8 +28870,31 @@ fn schedule_reconnect(
             let mut connected = false;
 
             // Phase 1: discovery-cache addresses (LAN/loopback for same-host).
+            let phase1_started = tokio::time::Instant::now();
             let mut repair_claimed = false;
+            let mut handed_off = false;
             for addr in &candidate_addrs {
+                if attempt == 0 && phase1_started.elapsed() >= RECONNECT_PHASE1_FIRST_ATTEMPT_BUDGET
+                {
+                    break;
+                }
+                if attempt > 0 {
+                    if let Some(ref handoff) = r1_handoff {
+                        if reconnect_r1_should_handoff(reconnect_started.elapsed(), attempt)
+                            && handoff.is_r1_eligible(machine_id).await
+                        {
+                            tracing::debug!(
+                                target: "x0x::connect",
+                                peer_id_prefix = %prefix,
+                                attempt,
+                                elapsed_ms = reconnect_started.elapsed().as_millis(),
+                                "handing R1-eligible peer off during Phase 1 to OnlineReconnector",
+                            );
+                            handed_off = true;
+                            break;
+                        }
+                    }
+                }
                 // Final suppression gate immediately before the dial: closes the
                 // TOCTOU window left open by the awaits above (and by prior dials
                 // in this same loop), so a peer revoked/evicted mid-backoff is
@@ -28516,6 +28919,16 @@ fn schedule_reconnect(
                     repair_claimed = true;
                     break;
                 }
+                let candidate_timeout = if attempt == 0 {
+                    let remaining = RECONNECT_PHASE1_FIRST_ATTEMPT_BUDGET
+                        .saturating_sub(phase1_started.elapsed());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    RECONNECT_CANDIDATE_DIAL_TIMEOUT.min(remaining)
+                } else {
+                    RECONNECT_CANDIDATE_DIAL_TIMEOUT
+                };
                 #[cfg(test)]
                 {
                     if let Ok(mut phase1_dials) = RECONNECT_PHASE1_DIALS.lock() {
@@ -28526,8 +28939,8 @@ fn schedule_reconnect(
                     biased;
                     _ = attempt_cancel.cancelled() => None,
                     result = tokio::time::timeout(
-                        RECONNECT_CANDIDATE_DIAL_TIMEOUT,
-                        network.connect_peer_with_addrs(peer_id, vec![*addr]),
+                        candidate_timeout,
+                        network.dial_discovery_addr(peer_id, *addr),
                     ) => Some(result),
                 };
                 let Some(dial_result) = dial_result else {
@@ -28535,7 +28948,7 @@ fn schedule_reconnect(
                     break;
                 };
                 match dial_result {
-                    Ok(Ok((_, connected_peer))) if connected_peer == peer_id => {
+                    Ok(Ok(connected_peer)) if connected_peer == peer_id => {
                         tracing::info!(
                             target: "x0x::connect",
                             peer_id_prefix = %prefix,
@@ -28546,7 +28959,7 @@ fn schedule_reconnect(
                         connected = true;
                         break;
                     }
-                    Ok(Ok((_, other))) => {
+                    Ok(Ok(other)) => {
                         tracing::warn!(
                             target: "x0x::connect",
                             peer_id_prefix = %prefix,
@@ -28575,6 +28988,10 @@ fn schedule_reconnect(
                 }
             }
 
+            if handed_off {
+                drop(permit);
+                break 'attempts;
+            }
             // Phase 2: bootstrap-cache fallback (public addresses for remote
             // peers that may have NAT-stable endpoints).
             if repair_claimed {
@@ -28612,6 +29029,21 @@ fn schedule_reconnect(
                     );
                     break 'attempts;
                 }
+                if let Some(ref handoff) = r1_handoff {
+                    if reconnect_r1_should_handoff_before_phase2(reconnect_started.elapsed())
+                        && handoff.is_r1_eligible(machine_id).await
+                    {
+                        tracing::debug!(
+                            target: "x0x::connect",
+                            peer_id_prefix = %prefix,
+                            attempt,
+                            elapsed_ms = reconnect_started.elapsed().as_millis(),
+                            "handing R1-eligible peer off after Phase 1 before Phase 2 to OnlineReconnector",
+                        );
+                        drop(permit);
+                        break 'attempts;
+                    }
+                }
                 // A claim during Phase 1 or during the connected check owns
                 // the permit. Do not start the fallback dial.
                 if attempt_cancel.is_cancelled()
@@ -28631,14 +29063,14 @@ fn schedule_reconnect(
                 let phase2_result = tokio::select! {
                     biased;
                     _ = attempt_cancel.cancelled() => None,
-                    result = network.connect_cached_peer(peer_id) => Some(result),
+                    result = bound_phase2_connect(network.dial_cached_peer(peer_id)) => Some(result),
                 };
                 let Some(phase2_result) = phase2_result else {
                     drop(permit);
                     continue;
                 };
                 match phase2_result {
-                    Ok(_) => {
+                    Ok(Ok(_)) => {
                         tracing::info!(
                             target: "x0x::connect",
                             peer_id_prefix = %prefix,
@@ -28647,12 +29079,20 @@ fn schedule_reconnect(
                         );
                         connected = true;
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         tracing::debug!(
                             target: "x0x::connect",
                             peer_id_prefix = %prefix,
                             error = %e,
                             "reconnect via bootstrap cache failed",
+                        );
+                    }
+                    Err(_elapsed) => {
+                        tracing::debug!(
+                            target: "x0x::connect",
+                            peer_id_prefix = %prefix,
+                            timeout_secs = RECONNECT_PHASE2_DIAL_TIMEOUT.as_secs(),
+                            "reconnect via bootstrap cache timed out",
                         );
                     }
                 }
@@ -28673,10 +29113,20 @@ fn schedule_reconnect(
         // present makes the existing single-flight guard suppress re-scheduling
         // for the window. A genuine recovery via any path (PeerConnected aborts
         // this task and removes the entry) ends the cooldown early.
+        let mut r1_eligible = false;
         if !network.is_connected(&peer_id).await {
+            r1_eligible = match r1_handoff.as_ref() {
+                Some(handoff) => handoff.is_r1_eligible(machine_id).await,
+                None => false,
+            };
+            let cooldown = reconnect_failure_cooldown(
+                r1_eligible,
+                reconnect_started.elapsed(),
+                rand::random::<f64>(),
+            );
             tokio::select! {
                 _ = shutdown_token.cancelled() => {}
-                _ = tokio::time::sleep(RECONNECT_FAILURE_COOLDOWN) => {}
+                _ = tokio::time::sleep(cooldown) => {}
             }
         }
 
@@ -28684,6 +29134,11 @@ fn schedule_reconnect(
         // event already aborted us and removed the entry, this is a no-op.
         if let Ok(mut t) = tracker_clone.lock() {
             t.remove(&peer_id_bytes);
+        }
+        if r1_eligible && !shutdown_token.is_cancelled() && !network.is_connected(&peer_id).await {
+            if let Some(handoff) = r1_handoff {
+                handoff.online_reconnector_wake.notify_one();
+            }
         }
     });
 
@@ -30404,15 +30859,24 @@ impl AgentBuilder {
         let direct_messaging = std::sync::Arc::new(direct::DirectMessaging::new());
         // ADR-0074 §4: authenticated + announced binding mutations wake
         // stream reauth (DM attestation, announcements, cert-landed expiry).
+        let authenticated_binding_tx = std::sync::Arc::new(tokio::sync::broadcast::Sender::new(
+            VERIFIED_CERT_EVENT_CAPACITY,
+        ));
         let authenticated_machine_bindings = {
             let mut cache = dm_inbox::AuthenticatedMachineBindingCache::default();
             cache.set_change_notify(std::sync::Arc::clone(&stream_reauth));
+            cache.set_binding_events((*authenticated_binding_tx).clone());
             std::sync::Arc::new(tokio::sync::RwLock::new(cache))
         };
         let owner_trust = owner_trust::OwnerTrust::new(
             identity.user_id(),
             std::sync::Arc::clone(&authenticated_machine_bindings),
         );
+        if identity.user_id().is_none() {
+            if let Some(cert) = identity.agent_certificate() {
+                owner_trust.install_local_owner_cert(cert.clone());
+            }
+        }
         // ADR 0115 §2: the announced-binding store is an
         // authority store for every OwnerTrust-held reader.
         let announced_machine_bindings = {
@@ -30656,6 +31120,7 @@ impl AgentBuilder {
             verified_cert_tx: std::sync::Arc::new(tokio::sync::broadcast::Sender::new(
                 VERIFIED_CERT_EVENT_CAPACITY,
             )),
+            authenticated_binding_tx,
             dm_inflight_acks,
             recent_delivery_cache: std::sync::Arc::new(dm::RecentDeliveryCache::with_defaults()),
             capability_advert_service: tokio::sync::Mutex::new(None),
@@ -36894,6 +37359,190 @@ mod tests {
         assert_eq!(grant_out, dm_inbox::TypedRouteOutcome::RejectedPrefix);
         assert!(grant_rx.try_recv().is_err());
         assert!(generic.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_raw_direct_and_allow_decision_accept_unenrolled_same_owner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_owner = identity::UserKeypair::from_seed(&[0x41; 32]).expect("local owner");
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+        let sender = identity::AgentKeypair::generate().expect("sender");
+        let sender_machine = identity::MachineId([0x81; 32]);
+
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("m.key"))
+            .with_agent_key_path(dir.path().join("a.key"))
+            .with_agent_cert_path(dir.path().join("a.cert"))
+            .with_user_key(identity::UserKeypair::from_seed(&[0x41; 32]).expect("local owner"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .build()
+            .await
+            .expect("offline agent");
+        let devices = std::sync::Arc::new(
+            owner_sync::OwnerSyncStore::load(&dir.path().join("sync"))
+                .await
+                .expect("store"),
+        );
+        agent.install_owner_device_store(std::sync::Arc::clone(&devices));
+
+        let same_cert = identity::AgentCertificate::issue(&local_owner, &sender).expect("cert");
+        agent.identity_discovery_cache.write().await.insert(
+            sender.agent_id(),
+            DiscoveredAgent {
+                agent_id: sender.agent_id(),
+                machine_id: sender_machine,
+                user_id: Some(local_owner.user_id()),
+                addresses: Vec::new(),
+                announced_at: 100,
+                last_seen: 100,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: None,
+                cert_digest: None,
+                agent_certificate: Some(same_cert.clone()),
+                agent_public_key: sender.public_key().0.to_vec(),
+                self_name: None,
+            },
+        );
+        let share_grant_gate = share_grant::ShareGrantDmGate::new(
+            agent.owner_trust.clone(),
+            std::sync::Arc::clone(&agent.identity_discovery_cache),
+        );
+
+        // Unattested (no binding and verified=false) must NOT accept.
+        assert_eq!(
+            evaluate_raw_direct_post_phase_a_trust(
+                &agent.contact_store,
+                &agent.owner_trust,
+                &agent.identity_discovery_cache,
+                &agent.revocation_set,
+                &share_grant_gate,
+                &sender.agent_id(),
+                &sender_machine,
+                false,
+            )
+            .await,
+            (trust::TrustDecision::Unknown, false)
+        );
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
+                .await,
+            (trust::TrustDecision::Unknown, false)
+        );
+
+        // With verified transport origin -> raw direct accepts without enrollment.
+        assert_eq!(
+            evaluate_raw_direct_post_phase_a_trust(
+                &agent.contact_store,
+                &agent.owner_trust,
+                &agent.identity_discovery_cache,
+                &agent.revocation_set,
+                &share_grant_gate,
+                &sender.agent_id(),
+                &sender_machine,
+                true,
+            )
+            .await,
+            (trust::TrustDecision::Accept, false)
+        );
+
+        // With authenticated binding -> both paths accept without enrollment, and rule 5 stays false.
+        agent
+            .record_authenticated_machine_binding_for_testing(sender.agent_id(), sender_machine)
+            .await;
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
+                .await,
+            (trust::TrustDecision::Accept, false)
+        );
+        assert!(
+            !agent
+                .is_owner_trusted_pair(&sender.agent_id(), &sender_machine)
+                .await
+        );
+
+        // Blocked overrides same-owner cert.
+        agent
+            .contact_store
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), contacts::TrustLevel::Blocked);
+        assert_eq!(
+            evaluate_raw_direct_post_phase_a_trust(
+                &agent.contact_store,
+                &agent.owner_trust,
+                &agent.identity_discovery_cache,
+                &agent.revocation_set,
+                &share_grant_gate,
+                &sender.agent_id(),
+                &sender_machine,
+                true,
+            )
+            .await,
+            (trust::TrustDecision::RejectBlocked, false)
+        );
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
+                .await,
+            (trust::TrustDecision::RejectBlocked, false)
+        );
+
+        // Clear block, test tombstoned, expired, and foreign cert -> none accepted.
+        agent.contact_store.write().await.remove(&sender.agent_id());
+        devices.unenroll(&sender_machine).await.expect("tombstone");
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
+                .await,
+            (trust::TrustDecision::Unknown, false)
+        );
+
+        let clean_machine = identity::MachineId([0x82; 32]);
+        agent
+            .record_authenticated_machine_binding_for_testing(sender.agent_id(), clean_machine)
+            .await;
+        let expired_cert =
+            identity::AgentCertificate::issue_with_expiry(&local_owner, &sender, Some(1))
+                .expect("expired");
+        if let Some(entry) = agent
+            .identity_discovery_cache
+            .write()
+            .await
+            .get_mut(&sender.agent_id())
+        {
+            entry.agent_certificate = Some(expired_cert);
+        }
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &clean_machine)
+                .await,
+            (trust::TrustDecision::Unknown, false)
+        );
+
+        let foreign_cert =
+            identity::AgentCertificate::issue(&foreign_owner, &sender).expect("foreign");
+        if let Some(entry) = agent
+            .identity_discovery_cache
+            .write()
+            .await
+            .get_mut(&sender.agent_id())
+        {
+            entry.agent_certificate = Some(foreign_cert);
+        }
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &clean_machine)
+                .await,
+            (trust::TrustDecision::Unknown, false)
+        );
     }
 
     #[tokio::test]
@@ -43495,6 +44144,641 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_phase2_timeout_bounds_hanging_connect_to_10s() {
+        let start = tokio::time::Instant::now();
+        let res = bound_phase2_connect(std::future::pending::<Result<(), ()>>()).await;
+        assert!(res.is_err(), "hanging Phase 2 connect must time out");
+        assert_eq!(start.elapsed(), RECONNECT_PHASE2_DIAL_TIMEOUT);
+        assert_eq!(
+            RECONNECT_PHASE2_DIAL_TIMEOUT,
+            std::time::Duration::from_secs(10)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r1_eligible_first_redial_fires_within_60s() {
+        use std::sync::Arc;
+
+        struct PausedClock {
+            epoch: tokio::time::Instant,
+            unix_base: u64,
+        }
+        impl connect::reconnector::ReconnectClock for PausedClock {
+            fn now(&self) -> connect::reconnector::ReconnectClockReading {
+                let mono = self.epoch.elapsed();
+                let secs = mono.as_secs();
+                connect::reconnector::ReconnectClockReading {
+                    mono,
+                    unix_secs: self.unix_base + secs,
+                    unix_ms: (self.unix_base + secs) * 1000 + u64::from(mono.subsec_millis()),
+                }
+            }
+        }
+
+        struct SinglePeerSource {
+            cand: connect::reconnector::ReconnectCandidate,
+        }
+        #[async_trait::async_trait]
+        impl connect::reconnector::ReconnectPeerSource for SinglePeerSource {
+            async fn snapshot(&self) -> connect::reconnector::ReconnectScanSnapshot {
+                connect::reconnector::ReconnectScanSnapshot {
+                    candidates: vec![self.cand.clone()],
+                    announce_freshness_secs: 1200,
+                    leaf_mode: false,
+                }
+            }
+        }
+
+        struct GatedDialer {
+            active_reconnects: ReconnectTracker,
+            dialed_at: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
+            epoch: tokio::time::Instant,
+        }
+        #[async_trait::async_trait]
+        impl connect::reconnector::ReconnectDialer for GatedDialer {
+            async fn pre_dial(
+                &self,
+                cand: &connect::reconnector::ReconnectCandidate,
+                _path: connect::reconnector::DialPath,
+                _shutdown: &tokio_util::sync::CancellationToken,
+            ) -> bool {
+                !self.active_reconnects.lock().ok().is_some_and(|tracker| {
+                    tracker
+                        .get(&cand.machine_id.0)
+                        .is_some_and(|handle| !handle.is_finished())
+                })
+            }
+
+            async fn dial(
+                &self,
+                _cand: &connect::reconnector::ReconnectCandidate,
+                _path: connect::reconnector::DialPath,
+                _shutdown: &tokio_util::sync::CancellationToken,
+            ) -> connect::reconnector::DialOutcome {
+                *self.dialed_at.lock().expect("lock") = Some(self.epoch.elapsed());
+                connect::reconnector::DialOutcome::Connected(
+                    connect::reconnector::EstablishedPath::Direct,
+                )
+            }
+        }
+
+        struct MockReconnectBackend {
+            blackhole: bool,
+            gates:
+                std::sync::Mutex<std::collections::HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>,
+        }
+        impl MockReconnectBackend {
+            fn new(blackhole: bool) -> Self {
+                Self {
+                    blackhole,
+                    gates: std::sync::Mutex::new(std::collections::HashMap::new()),
+                }
+            }
+        }
+        #[async_trait::async_trait]
+        impl ProactiveReconnectBackend for MockReconnectBackend {
+            fn is_reconnect_suppressed(&self, _peer_id: [u8; 32]) -> bool {
+                false
+            }
+
+            fn one_sided_repair_backoff_remaining(
+                &self,
+                _peer_id: [u8; 32],
+            ) -> Option<std::time::Duration> {
+                None
+            }
+
+            fn one_sided_dial_gate(
+                &self,
+                peer_id: ant_quic::PeerId,
+            ) -> Arc<tokio::sync::Mutex<()>> {
+                let mut map = self.gates.lock().expect("gates");
+                Arc::clone(
+                    map.entry(peer_id.0)
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                )
+            }
+
+            fn arm_one_sided_scheduler_attempt(
+                &self,
+                _peer_id: &ant_quic::PeerId,
+            ) -> tokio_util::sync::CancellationToken {
+                tokio_util::sync::CancellationToken::new()
+            }
+
+            async fn is_connected(&self, _peer_id: &ant_quic::PeerId) -> bool {
+                false
+            }
+
+            async fn dial_discovery_addr(
+                &self,
+                _peer_id: ant_quic::PeerId,
+                _addr: std::net::SocketAddr,
+            ) -> Result<ant_quic::PeerId, String> {
+                if self.blackhole {
+                    std::future::pending::<()>().await;
+                }
+                Err("connection refused".to_string())
+            }
+
+            async fn dial_cached_peer(&self, _peer_id: ant_quic::PeerId) -> Result<(), String> {
+                if self.blackhole {
+                    std::future::pending::<()>().await;
+                }
+                Err("connection refused".to_string())
+            }
+        }
+
+        // Non-R1 peers retain the full 60 s failure cooldown against NAT churn.
+        assert_eq!(
+            reconnect_failure_cooldown(false, std::time::Duration::from_secs(33), 0.5),
+            RECONNECT_FAILURE_COOLDOWN
+        );
+        assert_eq!(
+            RECONNECT_FAILURE_COOLDOWN,
+            std::time::Duration::from_secs(60)
+        );
+
+        // R1-eligible peers enforce the >=5 s floor and <=12 s jittered cap,
+        // bounded by RECONNECT_R1_MAX_HOLD (50 s).
+        for (elapsed_secs, jitter) in [(10u64, 0.0f64), (33, 1.0), (48, 1.0)] {
+            let cd = reconnect_failure_cooldown(
+                true,
+                std::time::Duration::from_secs(elapsed_secs),
+                jitter,
+            );
+            assert!(
+                cd >= RECONNECT_FAILURE_COOLDOWN_R1_FLOOR,
+                "cooldown below floor: {cd:?}"
+            );
+            assert!(cd <= std::time::Duration::from_secs(12), "cd={cd:?}");
+        }
+
+        // Drive the real `schedule_reconnect_with_backend` + `R1ReconnectHandoff`
+        // + `OnlineReconnector` across fast-fail and 1-, 3-, and 8-address blackholes
+        // (with real `jittered_backoff_delay` and `candidate_is_eligible`).
+        for (scenario, addr_count, blackhole) in [
+            ("fast-fail", 1usize, false),
+            ("1-addr-blackhole", 1usize, true),
+            ("3-addr-blackhole", 3usize, true),
+            ("8-addr-blackhole", 8usize, true),
+        ] {
+            let epoch = tokio::time::Instant::now();
+            let active_reconnects: ReconnectTracker =
+                Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+            let dialed_at = Arc::new(std::sync::Mutex::new(None));
+            let wake = Arc::new(tokio::sync::Notify::new());
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let machine_id = identity::MachineId([0x22; 32]);
+            let addrs: Vec<std::net::SocketAddr> = (0..addr_count)
+                .map(|i| {
+                    std::net::SocketAddr::from((
+                        std::net::Ipv4Addr::new(127, 0, 0, 1),
+                        12345 + i as u16,
+                    ))
+                })
+                .collect();
+
+            let cand = connect::reconnector::ReconnectCandidate {
+                agent_id: identity::AgentId([0x11; 32]),
+                machine_id,
+                addresses: addrs.clone(),
+                announced_at: 1_700_000_000,
+                last_seen: 1_700_000_000,
+                has_live_presence: true,
+                nat_type: Some("FullCone".to_string()),
+                can_receive_direct: Some(true),
+                reachable_via: Vec::new(),
+                is_contact: true,
+                last_outbound_dm_ms: Some(1_700_000_000_000),
+                last_disconnect_reason: Some(network::DisconnectReason::Transport),
+                is_connected: false,
+                is_revoked: false,
+                is_denied: false,
+                is_suppressed: false,
+            };
+
+            let clock = Arc::new(PausedClock {
+                epoch,
+                unix_base: 1_700_000_000,
+            });
+            let peer_source = Arc::new(SinglePeerSource { cand });
+            let reconnector = connect::OnlineReconnector::new(
+                connect::ReconnectorConfig::default(),
+                Arc::clone(&clock) as Arc<dyn connect::reconnector::ReconnectClock>,
+                Arc::clone(&peer_source) as Arc<dyn connect::reconnector::ReconnectPeerSource>,
+                Arc::new(GatedDialer {
+                    active_reconnects: Arc::clone(&active_reconnects),
+                    dialed_at: Arc::clone(&dialed_at),
+                    epoch,
+                }),
+                Arc::new(connect::ReconnectDiagnostics::new()),
+            )
+            .with_jitter(Arc::new(|| 1.0));
+            let r1_task = tokio::spawn(reconnector.run(Arc::clone(&wake), shutdown.clone()));
+
+            let machine_cache =
+                Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+            upsert_discovered_machine(
+                &machine_cache,
+                DiscoveredMachine {
+                    machine_id,
+                    addresses: addrs,
+                    announced_at: 1_700_000_000,
+                    last_seen: 1_700_000_000,
+                    machine_public_key: Vec::new(),
+                    nat_type: Some("FullCone".to_string()),
+                    can_receive_direct: Some(true),
+                    is_relay: None,
+                    is_coordinator: None,
+                    reachable_via: Vec::new(),
+                    relay_candidates: Vec::new(),
+                    machine_kem_public_key: None,
+                    placement_digests: Vec::new(),
+                    agent_ids: vec![identity::AgentId([0x11; 32])],
+                    user_ids: Vec::new(),
+                },
+            )
+            .await;
+
+            let handoff = R1ReconnectHandoff {
+                peer_source: Arc::clone(&peer_source)
+                    as Arc<dyn connect::reconnector::ReconnectPeerSource>,
+                clock: Arc::clone(&clock) as Arc<dyn connect::reconnector::ReconnectClock>,
+                recent_dm_window_ms: u64::try_from(
+                    connect::reconnector::DEFAULT_RECENT_DM_WINDOW.as_millis(),
+                )
+                .unwrap_or(u64::MAX),
+                online_reconnector_wake: Arc::clone(&wake),
+            };
+            let backend = Arc::new(MockReconnectBackend::new(blackhole));
+            schedule_reconnect_with_backend(
+                backend,
+                machine_cache,
+                shutdown.clone(),
+                machine_id.0,
+                Arc::clone(&active_reconnects),
+                Some(handoff),
+            );
+
+            for _ in 0..70 {
+                if dialed_at.lock().expect("lock").is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            shutdown.cancel();
+            let _ = r1_task.await;
+            let handle = active_reconnects
+                .lock()
+                .expect("lock")
+                .remove(&machine_id.0);
+            if let Some(h) = handle {
+                h.abort();
+                let _ = h.await;
+            }
+
+            let fired = dialed_at
+                .lock()
+                .expect("lock")
+                .unwrap_or_else(|| panic!("{scenario}: R1 never dialed within 70 s"));
+            assert!(
+                fired <= std::time::Duration::from_secs(60),
+                "{scenario}: R1 first redial must fire <= 60 s (got {fired:?})"
+            );
+            assert!(
+                fired >= std::time::Duration::from_secs(30),
+                "{scenario}: R1 first redial must respect floor+jitter (got {fired:?})"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_or_ineligible_contact_keeps_60s_cooldown_and_no_r1_handoff() {
+        use std::sync::Arc;
+
+        struct PausedClock {
+            epoch: tokio::time::Instant,
+            unix_base: u64,
+        }
+        impl connect::reconnector::ReconnectClock for PausedClock {
+            fn now(&self) -> connect::reconnector::ReconnectClockReading {
+                let mono = self.epoch.elapsed();
+                let secs = mono.as_secs();
+                connect::reconnector::ReconnectClockReading {
+                    mono,
+                    unix_secs: self.unix_base + secs,
+                    unix_ms: (self.unix_base + secs) * 1000 + u64::from(mono.subsec_millis()),
+                }
+            }
+        }
+
+        struct StaticPeerSource {
+            cand: connect::reconnector::ReconnectCandidate,
+        }
+        #[async_trait::async_trait]
+        impl connect::reconnector::ReconnectPeerSource for StaticPeerSource {
+            async fn snapshot(&self) -> connect::reconnector::ReconnectScanSnapshot {
+                connect::reconnector::ReconnectScanSnapshot {
+                    candidates: vec![self.cand.clone()],
+                    announce_freshness_secs: 1200,
+                    leaf_mode: false,
+                }
+            }
+        }
+
+        struct FastFailBackend {
+            gates:
+                std::sync::Mutex<std::collections::HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>,
+        }
+        impl FastFailBackend {
+            fn new() -> Self {
+                Self {
+                    gates: std::sync::Mutex::new(std::collections::HashMap::new()),
+                }
+            }
+        }
+        #[async_trait::async_trait]
+        impl ProactiveReconnectBackend for FastFailBackend {
+            fn is_reconnect_suppressed(&self, _peer_id: [u8; 32]) -> bool {
+                false
+            }
+            fn one_sided_repair_backoff_remaining(
+                &self,
+                _peer_id: [u8; 32],
+            ) -> Option<std::time::Duration> {
+                None
+            }
+            fn one_sided_dial_gate(
+                &self,
+                peer_id: ant_quic::PeerId,
+            ) -> Arc<tokio::sync::Mutex<()>> {
+                let mut map = self.gates.lock().expect("gates");
+                Arc::clone(
+                    map.entry(peer_id.0)
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                )
+            }
+            fn arm_one_sided_scheduler_attempt(
+                &self,
+                _peer_id: &ant_quic::PeerId,
+            ) -> tokio_util::sync::CancellationToken {
+                tokio_util::sync::CancellationToken::new()
+            }
+            async fn is_connected(&self, _peer_id: &ant_quic::PeerId) -> bool {
+                false
+            }
+            async fn dial_discovery_addr(
+                &self,
+                _peer_id: ant_quic::PeerId,
+                _addr: std::net::SocketAddr,
+            ) -> Result<ant_quic::PeerId, String> {
+                Err("refused".to_string())
+            }
+            async fn dial_cached_peer(&self, _peer_id: ant_quic::PeerId) -> Result<(), String> {
+                Err("refused".to_string())
+            }
+        }
+
+        let machine_id = identity::MachineId([0x33; 32]);
+        let base_cand = connect::reconnector::ReconnectCandidate {
+            agent_id: identity::AgentId([0x12; 32]),
+            machine_id,
+            addresses: vec!["127.0.0.1:19999".parse().expect("addr")],
+            announced_at: 1_700_000_000,
+            last_seen: 1_700_000_000,
+            has_live_presence: true,
+            nat_type: Some("FullCone".to_string()),
+            can_receive_direct: Some(true),
+            reachable_via: Vec::new(),
+            is_contact: true,
+            last_outbound_dm_ms: Some(1_700_000_000_000),
+            last_disconnect_reason: Some(network::DisconnectReason::Transport),
+            is_connected: false,
+            is_revoked: false,
+            is_denied: false,
+            is_suppressed: false,
+        };
+
+        let make_handoff = |cand| {
+            let epoch = tokio::time::Instant::now();
+            R1ReconnectHandoff {
+                peer_source: Arc::new(StaticPeerSource { cand }),
+                clock: Arc::new(PausedClock {
+                    epoch,
+                    unix_base: 1_700_000_000,
+                }),
+                recent_dm_window_ms: u64::try_from(
+                    connect::reconnector::DEFAULT_RECENT_DM_WINDOW.as_millis(),
+                )
+                .unwrap_or(u64::MAX),
+                online_reconnector_wake: Arc::new(tokio::sync::Notify::new()),
+            }
+        };
+
+        // 1. Fresh contact is eligible.
+        assert!(
+            make_handoff(base_cand.clone())
+                .is_r1_eligible(machine_id)
+                .await
+        );
+
+        // 2. Stale/dead contact (expired announcement + no live presence), revoked,
+        //    denied, or suppressed must NOT qualify for the short R1 cooldown.
+        let mut stale = base_cand.clone();
+        stale.announced_at = 1_699_990_000;
+        stale.last_seen = 1_699_990_000;
+        stale.has_live_presence = false;
+        assert!(!make_handoff(stale.clone()).is_r1_eligible(machine_id).await);
+
+        let mut revoked = base_cand.clone();
+        revoked.is_revoked = true;
+        assert!(!make_handoff(revoked).is_r1_eligible(machine_id).await);
+
+        let mut denied = base_cand.clone();
+        denied.is_denied = true;
+        assert!(!make_handoff(denied).is_r1_eligible(machine_id).await);
+
+        let mut suppressed = base_cand.clone();
+        suppressed.is_suppressed = true;
+        assert!(!make_handoff(suppressed).is_r1_eligible(machine_id).await);
+
+        // 3. Driving `schedule_reconnect_with_backend` on the stale contact keeps
+        //    `active_reconnects` held for the full 60 s cooldown (> 80 s total).
+        let epoch = tokio::time::Instant::now();
+        let active_reconnects: ReconnectTracker =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let machine_cache = Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let stale_handoff = R1ReconnectHandoff {
+            peer_source: Arc::new(StaticPeerSource { cand: stale }),
+            clock: Arc::new(PausedClock {
+                epoch,
+                unix_base: 1_700_000_000,
+            }),
+            recent_dm_window_ms: u64::try_from(
+                connect::reconnector::DEFAULT_RECENT_DM_WINDOW.as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            online_reconnector_wake: Arc::new(tokio::sync::Notify::new()),
+        };
+        schedule_reconnect_with_backend(
+            Arc::new(FastFailBackend::new()),
+            machine_cache,
+            shutdown.clone(),
+            machine_id.0,
+            Arc::clone(&active_reconnects),
+            Some(stale_handoff),
+        );
+
+        let mut released_at = None;
+        for _ in 0..120 {
+            if !active_reconnects
+                .lock()
+                .expect("lock")
+                .contains_key(&machine_id.0)
+            {
+                released_at = Some(epoch.elapsed());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        shutdown.cancel();
+        let released = released_at.expect("stale reconnect must finish within 120 s");
+        assert!(
+            released >= RECONNECT_FAILURE_COOLDOWN + std::time::Duration::from_secs(20),
+            "stale contact must retain full 60 s cooldown after ladder (released at {released:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_reconnect_peer_source_blocks_r1_handoff_when_sibling_agent_revoked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_dir(dir.path().join("peers"))
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("agent");
+
+        let network = agent.network().expect("network");
+        let machine = identity::MachineKeypair::generate().expect("machine");
+        let trusted_sibling = identity::AgentKeypair::generate().expect("trusted");
+        let revoked_sibling = identity::AgentKeypair::generate().expect("revoked");
+        let now_secs = dm::now_unix_ms() / 1000;
+
+        let make_discovered = |aid: identity::AgentId| DiscoveredAgent {
+            self_name: None,
+            cert_digest: None,
+            agent_id: aid,
+            machine_id: machine.machine_id(),
+            user_id: None,
+            addresses: vec!["127.0.0.1:19998".parse().expect("addr")],
+            announced_at: now_secs,
+            last_seen: now_secs,
+            machine_public_key: machine.public_key().as_bytes().to_vec(),
+            nat_type: Some("FullCone".to_string()),
+            can_receive_direct: Some(true),
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: Vec::new(),
+            relay_candidates: Vec::new(),
+            cert_not_after: None,
+            agent_certificate: None,
+            agent_public_key: Vec::new(),
+        };
+
+        agent
+            .insert_discovered_agent_for_testing(make_discovered(trusted_sibling.agent_id()))
+            .await;
+        agent
+            .insert_discovered_agent_for_testing(make_discovered(revoked_sibling.agent_id()))
+            .await;
+        {
+            let mut contacts = agent.contact_store.write().await;
+            contacts.add(contacts::Contact {
+                agent_id: trusted_sibling.agent_id(),
+                trust_level: contacts::TrustLevel::Trusted,
+                label: None,
+                added_at: now_secs,
+                last_seen: Some(now_secs),
+                identity_type: contacts::IdentityType::Known,
+                machines: Vec::new(),
+                dm_capabilities: None,
+            });
+        }
+        network.record_transport_disconnect_if_clear(machine.machine_id().0);
+
+        let handoff = R1ReconnectHandoff {
+            peer_source: std::sync::Arc::new(agent.build_reconnect_peer_source(
+                std::sync::Arc::clone(network),
+                connect::reconnector::DEFAULT_RECENT_DM_WINDOW,
+            )),
+            clock: std::sync::Arc::new(connect::reconnector::SystemReconnectClock::new()),
+            recent_dm_window_ms: u64::try_from(
+                connect::reconnector::DEFAULT_RECENT_DM_WINDOW.as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            online_reconnector_wake: std::sync::Arc::clone(&agent.online_reconnector_wake),
+        };
+
+        assert!(
+            handoff.is_r1_eligible(machine.machine_id()).await,
+            "fresh trusted contact with transport disconnect must be R1-eligible"
+        );
+
+        assert!(agent.revocation_set().write().await.union_bundle_retired(&[
+            revocation::AgentMachineBinding {
+                agent: revoked_sibling.agent_id(),
+                machine: machine.machine_id(),
+                move_epoch: 1,
+            }
+        ]));
+
+        assert!(
+            !handoff.is_r1_eligible(machine.machine_id()).await,
+            "revoked sibling agent on same machine must fail-closed R1 eligibility"
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_send_failure_wakes_online_reconnector() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_dir(dir.path().join("peers"))
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("agent");
+
+        let wake = std::sync::Arc::clone(&agent.online_reconnector_wake);
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        let peer = identity::AgentId([0x44; 32]);
+        let err = agent
+            .send_direct_with_config(
+                &peer,
+                b"wake-check".to_vec(),
+                dm::DmSendConfig {
+                    require_durable_app_ack: true,
+                    ..dm::DmSendConfig::default()
+                },
+            )
+            .await
+            .expect_err("unknown peer durable send must fail");
+        assert!(matches!(err, dm::DmError::RecipientKeyUnavailable(_)));
+        tokio::time::timeout(std::time::Duration::from_millis(200), notified)
+            .await
+            .expect("failing durable send must notify online_reconnector_wake");
     }
 
     /// A peer rejected by pinned-bootstrap policy must stay disconnected for

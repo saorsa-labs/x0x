@@ -1,9 +1,10 @@
 //! Per-harness locked-down working directories for headless wakes.
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+/// Subdirectory under the daemon data directory holding locked-down harness working directories.
 pub const HARNESS_WORKDIRS_DIR: &str = "harness-workdirs";
 
 fn is_safe_leaf(value: &str) -> bool {
@@ -23,6 +24,8 @@ fn workdir_leaf<'a>(label: &'a str, bin: &'a str) -> &'a str {
     }
 }
 
+/// Return `<data_dir>/harness-workdirs/<leaf>` for a harness label and binary name.
+#[must_use]
 pub fn harness_workdir_path(data_dir: &Path, label: &str, bin: &str) -> PathBuf {
     data_dir
         .join(HARNESS_WORKDIRS_DIR)
@@ -44,13 +47,13 @@ fn lockdown_file_spec(bin: &str) -> Option<(&'static str, &'static str)> {
 }
 
 #[cfg(unix)]
-fn set_dir_mode_0700(path: &Path) -> std::io::Result<()> {
+fn set_dir_mode_0700(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
 #[cfg(not(unix))]
-fn set_dir_mode_0700(_path: &Path) -> std::io::Result<()> {
+fn set_dir_mode_0700(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -59,7 +62,7 @@ fn set_dir_mode_0700(_path: &Path) -> std::io::Result<()> {
 ///
 /// Idempotent: never deletes user files and never overwrites an existing
 /// lockdown config file that the user may have edited.
-pub fn ensure_harness_workdir(data_dir: &Path, label: &str, bin: &str) -> std::io::Result<PathBuf> {
+pub fn ensure_harness_workdir(data_dir: &Path, label: &str, bin: &str) -> io::Result<PathBuf> {
     let root = data_dir.join(HARNESS_WORKDIRS_DIR);
     let dir = harness_workdir_path(data_dir, label, bin);
     std::fs::create_dir_all(&dir)?;
@@ -82,7 +85,7 @@ pub fn ensure_harness_workdir(data_dir: &Path, label: &str, bin: &str) -> std::i
         match opts.open(&target) {
             Ok(mut file) => file.write_all(content.as_bytes())?,
             // Atomic create_new avoids clobbering user edits to the lockdown file.
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
         }
     }
@@ -94,9 +97,34 @@ pub fn ensure_harness_workdir(data_dir: &Path, label: &str, bin: &str) -> std::i
 mod tests {
     use super::*;
 
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("x0x-api-{label}-{pid}-{nanos}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn workdir_creation_is_0700_idempotent_and_preserves_user_edits_and_files() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = TestTempDir::new("harness-workdir");
         let data_dir = tmp.path();
 
         let claude_dir = ensure_harness_workdir(data_dir, "claude", "claude").unwrap();
