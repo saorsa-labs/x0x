@@ -1366,8 +1366,10 @@ async fn connect_agent(
                 .as_deref()
                 .and_then(|cli| wake_path(cli, &agent.bin));
             let mut notes = Vec::new();
+            let adapter_name = crate::harness_adapter::builtin::infer_builtin_for_bin(&agent.bin)
+                .map_or("unknown", |p| p.name);
             let (allow_foreign_wake, foreign_wake_profile) =
-                crate::harness_adapter::default_cross_owner(&agent.bin);
+                crate::harness_adapter::default_cross_owner(adapter_name);
             let state = harness::enrol_rider(
                 client,
                 &host.data_dir,

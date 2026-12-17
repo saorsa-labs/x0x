@@ -16,9 +16,9 @@ In the table, `P` is the wake prompt and `S` is a private scratch directory that
 | Adapter | Bin | What x0x runs for a same-owner wake | Prompt in | Reply from | Cross-owner mode | Verified version |
 |---|---|---|---|---|---|---|
 | `claude` | `claude` | `claude --permission-mode dontAsk --disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent --strict-mcp-config -p P`, plus `.claude/settings.json` in the workdir | argv (`-p`) | stdout | **text-only** | 2.1.319 |
-| `gemini` | `gemini` | `gemini -p P` | argv (`-p`) | stdout | none (refused) | 0.46.0 |
+| `gemini` | `gemini` | `gemini --approval-mode plan -p P` | argv (`-p`) | stdout | none (refused) | 0.46.0 |
 | `grok` | `grok` | `grok --permission-mode dontAsk --disable-web-search --no-subagents --disallowed-tools run_terminal_command,search_replace,web_search,web_fetch,Agent --deny Bash --deny Edit --deny Write --deny WebFetch --deny WebSearch --deny MCPTool --max-turns 8 -p P`, plus `.grok/config.toml` in the workdir | argv (`-p`) | stdout | none (refused) | 1.0.3 |
-| `agy` | `agy` | `agy -p P` | argv (`-p`) | stdout | none (refused) | 1.5.32 |
+| `agy` | `agy` | `agy --mode plan --disable-slash-commands -p P` | argv (`-p`) | stdout | none (refused) | 1.5.32 |
 | `pi` | `pi` | `pi --mode text --no-session --no-approve --offline --tools read,grep,find,ls -p P` | argv (`-p`) | stdout | none (refused) | 0.80.3 |
 | `omp` | `omp` | `omp --mode=text --no-session --no-title --no-lsp --no-tools --tools=read,grep,glob -p P` | argv (`-p`) | stdout | none (refused) | 19.6.1 |
 | `codex` | `codex` | `codex exec --sandbox read-only --skip-git-repo-check --ephemeral --color never --output-last-message S/reply.txt -` | stdin | file (`--output-last-message`) | none (refused) | 0.159.2 |
@@ -29,7 +29,7 @@ In the table, `P` is the wake prompt and `S` is a private scratch directory that
 Notes:
 
 - **Verified** means every flag in the row was checked against that CLI version's `--help` output. If you run a different version, `x0x harness status` still shows the version the adapter was checked against.
-- gemini and agy keep the plain `-p P` launch from earlier releases, so existing entries work exactly as before.
+- gemini runs with `--approval-mode plan` (read-only mode) and agy runs with `--mode plan --disable-slash-commands` (read-only plan mode with slash commands disabled).
 - In amp's execute mode, amp runs tools without asking for approval. x0x has not tested amp. Its row comes from amp's published docs only.
 - `legacy` exists only so that existing `cursor` entries keep working. It is never chosen for a new CLI.
 - gemini, grok, agy, codex, droid and amp have no mode that turns all tools off. pi and omp do document such flags. They will get a cross-owner mode only after those flags pass the tests in [Adding a verified spec](#adding-a-verified-spec).
@@ -154,7 +154,7 @@ Every failure refuses the profile, and the error names the field.
   - `--approval-mode yolo`, `--permission-mode bypassPermissions`, `--sandbox danger-full-access`
 
   These checks catch obvious mistakes. They are not a sandbox, because you control the machine.
-- **Flags.** `prompt.flag` and `reply.flag` must start with `-` and must not contain `=`.
+- **Flags.** `prompt.flag` and `reply.flag` must start with `-`, must not contain `=`, and must not match the flag half of a denied bypass pair (`--approval-mode`, `--permission-mode`, `--sandbox`).
 - **`reply.pointer`.** Must be a valid JSON pointer.
 - **`session_marker_env`.** Each entry must match `^[A-Z][A-Z0-9_]{0,63}$`. Entries must not name:
   - `PATH`, `HOME`, `USER`, `XDG_CONFIG_HOME` or `X0X_HARNESS_WAKE`
@@ -306,7 +306,7 @@ If the spec's CLI has no flag that turns settings off, set the config-dir variab
 ## Migration notes
 
 - **Existing entries load unchanged.** They have no `adapter` field, so the adapter is inferred from `bin` on each wake.
-- **claude, grok, gemini and agy** launch with exactly the same argv, env and cwd as before.
+- **claude and grok** launch with exactly the same argv, env and cwd as before. **gemini** adds `--approval-mode plan` and **agy** adds `--mode plan --disable-slash-commands` for read-only same-owner wakes.
 - **cursor** maps to `legacy`, which is also unchanged.
 - **codex changes behaviour.** Earlier releases ran `codex -p <prompt>`, but codex reads `-p` as `--profile`, so those wakes did not work. The `codex` adapter now runs `codex exec … -` with the prompt on stdin.
 - **New bins:** `pi`, `omp`, `droid` and `amp` are now accepted. amp still needs `--adapter amp --accept-unverified`.

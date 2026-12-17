@@ -140,6 +140,7 @@ fn custom_profiles_hint(data_dir: &Path) -> String {
 
 fn is_safe_workdir_leaf(label: &str) -> bool {
     !label.is_empty()
+        && label.len() <= 32
         && label != "default"
         && label
             .bytes()
@@ -3185,7 +3186,8 @@ mod enrol_owner_tests {
         let custom_exe = make_dummy_exec(bin_dir.path(), "mycli");
         write_custom_profile_toml(data_dir.path(), "mycli", "mycli", &custom_exe);
 
-        for bad_label in ["", "default", "../evil", "MyCli", "a/b"] {
+        let too_long = "a".repeat(33);
+        for bad_label in ["", "default", "../evil", "MyCli", "a/b", too_long.as_str()] {
             let err =
                 resolve_enrol_adapter(data_dir.path(), bad_label, Some("mycli"), None, None, false)
                     .unwrap_err();
