@@ -1571,7 +1571,7 @@ A `state:"local"` response (the settled case):
   | `"provisioning_pending"` | #824: startup provisioning is waiting for owner sync (at most `(rank + 1) × 90 s`) before creating a Home; transient, so poll until another state | the `elsewhere` short body with `canonical_group_id` and `local_group_id` both `null` and **no** `next_step`; poll again |
 
   `next_step` is present on both `adoption_pending` and `elsewhere`, and absent
-  from `local` and `provisioning_pending`. `"elsewhere"` is a `200` rather than a `404` so a second device
+  from `local` and `provisioning_pending`. `"elsewhere"` is a `200` rather than a `404` so another owner device
   is not misread as Home-less and does not provision a duplicate.
 
   The two `404`s are distinct: `no Home provisioned (un-owned install)` when no
@@ -1666,12 +1666,13 @@ inferred, and never a rule acting on hosting mode. **#449 remains open**: it
 closes only once the seating command is shipped, reviewed and runtime-accepted.
 No multi-device convergence or roster-merge claim is made.
 
-**Second owner device joining (#447).** A single explicit
+**Another owner device joining (#447).** A single explicit
 `POST /announce` with body `{"include_user_identity":true,"human_consent":true}`
 on the joining device is sufficient — a bodyless announce publishes the
-anonymous certificate digest, which the owner can never resolve. The consent
-is durable (#1107): after a restart the device announces with the certificate
-again, with no second announce. A join that
+anonymous certificate digest, which the owner can never resolve. That announce
+publicly and persistently publishes the `user_id`→agent link on a public topic;
+the consent is durable (#1107) and survives restarts (`x0x announce --withdraw-consent`
+stops further announces, but cannot erase earlier broadcasts). A join that
 arrives before the certificate is visible is retained in a typed `pending`
 state (`retain_pending_owner_cert_join`) and retried when the evidence lands
 (`retry_pending_owner_cert_joins`), rather than wedging. There is no
@@ -1755,26 +1756,46 @@ ruling).
 }
 ```
 
-**The first session needs a bilateral enrollment.** A daemon dials sync only
-to machines in *its own* enrolled set (minus itself), and the receiving side
-accepts a stream only from a machine *it* has enrolled. Two machines sync
-when each holds the other's enrollment — run `enroll` on **both** machines,
-each naming the other's machine id (plus itself), or no session is ever
-established. After that, enrollments and removals sync (Tier-1 kind 0x05,
-SyncV1 protocol 3, #1107): a machine enrolled or removed on one device is
-enrolled or removed on every owner device that syncs with it. A peer on
-protocol 2 does not receive them. The hosting mode and label of an owner
-issuance sync as Tier-1 kind 0x06 (SyncV1 protocol 4, #2182); a peer on
-protocol 3 or 2 does not receive them.
+**Pairing a new machine into the set.** A daemon dials sync only to machines in
+*its own* enrolled set (minus itself), and the receiving side accepts a `SyncV1`
+stream only from a machine *it* has enrolled. To link a new machine into your
+owner device set, pair it once with **any one** already-linked machine: run
+`enroll` (`POST /sync/devices/enroll` / `x0x sync enroll <MACHINE_ID>`) on the
+new machine naming that existing machine, and on that existing machine naming
+the new machine. No pairwise steps are needed across the rest of your set: once
+that first session completes, enrollments and removals propagate automatically
+through owner sync (Tier-1 kind 0x05, SyncV1 protocol 3, #1107) — a machine
+enrolled or removed from any one linked machine is enrolled or removed on every
+other owner device that syncs with it (run nothing on your other existing
+machines). A peer on protocol 2 does not receive them. The hosting mode and
+label of an owner issuance sync as Tier-1 kind 0x06 (SyncV1 protocol 4, #2182);
+a peer on protocol 3 or 2 does not receive them.
 
-**Trust prerequisite:** SyncV1 rides ADR-0022 byte streams through the same
-stream gate as every other protocol — each side's peer-trust decision for the
-other's agent must be plain `Accept` (`trusted`), or the stream is refused with
-`stream peer trust rejected: agent […]`. Symptom of a missing trust mark: the
-dialer logs `Tier-1 dial skipped/failed until next pass` every sync pass and
-`GET /sync/devices` shows `last_session_ok: false` forever despite bilateral
-enrollment. Set trust on **both** sides (`x0x trust set <agent_id> trusted` /
-`POST /contacts/trust`).
+**Admission and trust (no manual `trust set` required).** Owner sync (`SyncV1`)
+does **not** require `x0x trust set <agent_id> trusted` (#1040, #1107). A
+`SyncV1` stream runs in either direction on the verified owner enrollment
+(`OwnerSyncStore::is_enrolled`) plus the mutual owner-key possession proof —
+both when no agent is known on the peer machine yet (#1040) and when its known
+agents lack contact trust (`Unknown` / `AcceptWithFlag`, e.g. after an
+anonymous restart, #1107). Explicit denials (`Blocked`, machine-pin mismatch,
+revocation or a pending revocation resync hold, an expired cached certificate,
+dead pairings, or an enabled connect ACL that rejects the peer) still refuse
+the stream. Same-owner DM acceptance (`OwnerTrust`) likewise needs no manual
+`trust set`: it evaluates automatically to `Accept` once the recipient holds
+both the sender machine's current enrollment (spread by owner sync) **and** a
+verified, unexpired owner-signed `AgentCertificate` for that agent bound to
+that machine. Enrollment alone is not enough because Tier 1 syncs issuance
+digests rather than certificate bytes; until the recipient holds the sender's
+certificate, `POST /direct/send` returns `403 recipient_rejected`
+(`reject_unverified_sender`). Run a consented identity announce once on the new
+machine (`x0x announce --include-user --consent` / `POST /announce` with
+`{"include_user_identity":true,"human_consent":true}`) so other machines
+receive its certificate — **warning:** this publicly and persistently publishes
+your `user_id` and its link to that machine's agent on a public topic, and
+`x0x announce --withdraw-consent` stops further announces without erasing
+earlier broadcasts. The private alternative (no network disclosure, but per
+machine and does not scale) is `x0x trust set <agent_id> trusted` on each
+receiving machine.
 
 **What Tier 1 actually applies today:** profile/names converge; the Home
 pointer is synced **and applied** — `OwnerSyncStore::canonical_home()` feeds
@@ -3918,7 +3939,7 @@ until the file is repaired or removed) rather than silently starting empty.
 While a snapshot write is failing, local mutations are refused
 (`durability-degraded`) until a snapshot succeeds; remote merges continue.
 
-**Joining from a second machine = create a list with the SAME topic.** There
+**Joining from another machine = create a list with the SAME topic.** There
 is no join verb: the list id derives from the topic alone (`TaskListId::from_topic`),
 so another replica runs `POST /task-lists {"name":…,"topic":"<same topic>"}` and
 converges via the state-sync side channel (cold-start bootstrap request, then
