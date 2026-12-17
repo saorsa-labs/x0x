@@ -20,6 +20,7 @@ pub mod harness;
 mod harness_custom_profile;
 pub mod history;
 pub mod identity;
+pub mod integrations;
 pub mod lifecycle;
 mod lifecycle_fallback;
 pub mod machines;

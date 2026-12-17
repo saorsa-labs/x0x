@@ -414,3 +414,29 @@ pub(crate) fn all_builtin_auth_env_vars() -> Vec<&'static str> {
 pub(crate) fn foreign_text_only_spec_for_bin(bin: &str) -> Option<ForeignTextOnlySpec> {
     infer_builtin_for_bin(bin).and_then(|p| p.foreign_text_only)
 }
+
+#[cfg(test)]
+mod integrations_profile_sync {
+    use super::*;
+    use crate::cli::commands::integrations::TOOLS;
+
+    #[test]
+    fn integrations_tools_map_to_existing_builtin_profiles() {
+        let mut seen_profiles = Vec::new();
+        for tool in TOOLS {
+            let profile = find_builtin(tool.adapter_profile).unwrap_or_else(|| {
+                panic!(
+                    "missing builtin profile {:?} for tool {:?}",
+                    tool.adapter_profile, tool.id
+                )
+            });
+            assert_eq!(tool.bin, profile.bin, "bin mismatch for tool {:?}", tool.id);
+            assert!(
+                !seen_profiles.contains(&tool.adapter_profile),
+                "duplicate adapter_profile {:?}",
+                tool.adapter_profile
+            );
+            seen_profiles.push(tool.adapter_profile);
+        }
+    }
+}

@@ -289,6 +289,19 @@ enum Commands {
         /// With `--new-owner`, generate a random owner key without a recovery phrase (headless/CI).
         #[arg(long, requires = "new_owner")]
         no_recovery_phrase: bool,
+        /// Opt-in: install x0x skill and MCP server for these AI tools (comma-separated or repeated).
+        #[arg(long = "integrate", value_name = "TOOL", value_delimiter = ',')]
+        integrate: Vec<String>,
+        /// Remove x0x-managed AI tool integrations (all, or comma-separated tool names).
+        #[arg(
+            long = "remove-integrations",
+            value_name = "TOOL",
+            num_args = 0..=1,
+            default_missing_value = "",
+            value_delimiter = ',',
+            conflicts_with_all = ["integrate", "agents", "no_hooks", "no_auto_wake", "no_test"]
+        )]
+        remove_integrations: Option<Vec<String>>,
     },
     /// Start the x0xd daemon.
     Start {
@@ -3271,7 +3284,14 @@ async fn run(
             new_owner,
             recover,
             no_recovery_phrase,
+            integrate,
+            remove_integrations,
         } => {
+            if remove_integrations_list_is_malformed(remove_integrations.as_ref()) {
+                anyhow::bail!(
+                    "--remove-integrations got only separators; pass tool names, or no value to remove all"
+                );
+            }
             let options = commands::setup::Options {
                 yes: *yes,
                 agents: agents.clone(),
@@ -3282,6 +3302,10 @@ async fn run(
                 new_owner: *new_owner,
                 recover: *recover,
                 no_recovery_phrase: *no_recovery_phrase,
+                integrate: integrate.clone(),
+                remove_integrations: remove_integrations
+                    .as_ref()
+                    .map(|v| v.iter().filter(|s| !s.trim().is_empty()).cloned().collect()),
             };
             return commands::setup::run(name, api, format, &options).await;
         }
@@ -5828,6 +5852,12 @@ fn validate_report_subcommand_flags(
     Ok(())
 }
 
+/// Bare `--remove-integrations` parses to `[""]` and means remove all. A value made only
+/// of separators, such as `,`, parses to two or more blanks and is refused.
+fn remove_integrations_list_is_malformed(v: Option<&Vec<String>>) -> bool {
+    v.is_some_and(|v| v.len() > 1 && v.iter().all(|s| s.trim().is_empty()))
+}
+
 #[cfg(test)]
 mod tests {
     include!(concat!(
@@ -5979,57 +6009,142 @@ mod tests {
 
     #[test]
     fn setup_parses_bare_and_with_every_flag() -> anyhow::Result<()> {
-        let cli = Cli::try_parse_from(["x0x", "setup"])?;
-        match cli.command {
-            Commands::Setup {
-                yes: false,
-                agents,
-                no_hooks: false,
-                no_auto_wake: false,
-                no_test: false,
-                dry_run: false,
-                new_owner: false,
-                recover: false,
-                no_recovery_phrase: false,
-            } if agents.is_empty() => {}
-            _ => anyhow::bail!("bare setup must leave every flag off"),
-        }
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| -> anyhow::Result<()> {
+                let cli = Cli::try_parse_from(["x0x", "setup"])?;
+                match cli.command {
+                    Commands::Setup {
+                        yes: false,
+                        agents,
+                        no_hooks: false,
+                        no_auto_wake: false,
+                        no_test: false,
+                        dry_run: false,
+                        integrate,
+                        remove_integrations: None,
+                        new_owner: false,
+                        recover: false,
+                        no_recovery_phrase: false,
+                    } if agents.is_empty() && integrate.is_empty() => {}
+                    _ => anyhow::bail!("bare setup must leave every flag off"),
+                }
 
-        let cli = Cli::try_parse_from([
-            "x0x",
-            "--name",
-            "alice",
-            "setup",
-            "--yes",
-            "--agent",
-            "claude",
-            "--agent",
-            "gemini",
-            "--no-hooks",
-            "--no-auto-wake",
-            "--no-test",
-            "--dry-run",
-            "--new-owner",
-            "--no-recovery-phrase",
-        ])?;
-        anyhow::ensure!(cli.instance.as_deref() == Some("alice"));
-        match cli.command {
-            Commands::Setup {
-                yes: true,
-                agents,
-                no_hooks: true,
-                no_auto_wake: true,
-                no_test: true,
-                dry_run: true,
-                new_owner: true,
-                recover: false,
-                no_recovery_phrase: true,
-            } => {
-                anyhow::ensure!(agents == ["claude", "gemini"]);
+                let cli = Cli::try_parse_from([
+                    "x0x",
+                    "--name",
+                    "alice",
+                    "setup",
+                    "--yes",
+                    "--agent",
+                    "claude",
+                    "--agent",
+                    "gemini",
+                    "--no-hooks",
+                    "--no-auto-wake",
+                    "--no-test",
+                    "--dry-run",
+                    "--integrate",
+                    "claude,codex",
+                    "--new-owner",
+                    "--no-recovery-phrase",
+                ])?;
+                anyhow::ensure!(cli.instance.as_deref() == Some("alice"));
+                match cli.command {
+                    Commands::Setup {
+                        yes: true,
+                        agents,
+                        no_hooks: true,
+                        no_auto_wake: true,
+                        no_test: true,
+                        dry_run: true,
+                        integrate,
+                        remove_integrations: None,
+                        new_owner: true,
+                        recover: false,
+                        no_recovery_phrase: true,
+                    } => {
+                        anyhow::ensure!(agents == ["claude", "gemini"]);
+                        anyhow::ensure!(integrate == ["claude", "codex"]);
+                        Ok(())
+                    }
+                    _ => anyhow::bail!("every setup flag must be set"),
+                }
+            })?
+            .join()
+            .map_err(|_| anyhow::anyhow!("setup parse test thread panicked"))?
+    }
+
+    #[test]
+    fn remove_integrations_guard_keeps_bare_form_and_rejects_separators() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!super::remove_integrations_list_is_malformed(None));
+        assert!(!super::remove_integrations_list_is_malformed(Some(&v(&[
+            ""
+        ]))));
+        assert!(!super::remove_integrations_list_is_malformed(Some(&v(&[
+            "claude", "gemini"
+        ]))));
+        assert!(super::remove_integrations_list_is_malformed(Some(&v(&[
+            "", ""
+        ]))));
+        assert!(super::remove_integrations_list_is_malformed(Some(&v(&[
+            " ", "", " "
+        ]))));
+    }
+
+    #[test]
+    fn setup_parses_remove_integrations_and_rejects_conflicts() -> anyhow::Result<()> {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| -> anyhow::Result<()> {
+                let bare = Cli::try_parse_from(["x0x", "setup", "--remove-integrations"])?;
+                match bare.command {
+                    Commands::Setup {
+                        remove_integrations: Some(list),
+                        ..
+                    } => anyhow::ensure!(list == [""]),
+                    _ => anyhow::bail!("expected bare --remove-integrations"),
+                }
+
+                let named = Cli::try_parse_from([
+                    "x0x",
+                    "setup",
+                    "--remove-integrations",
+                    "claude,gemini",
+                    "--dry-run",
+                ])?;
+                match named.command {
+                    Commands::Setup {
+                        remove_integrations: Some(list),
+                        dry_run: true,
+                        ..
+                    } => anyhow::ensure!(list == ["claude", "gemini"]),
+                    _ => anyhow::bail!("expected named --remove-integrations with --dry-run"),
+                }
+
+                for conflict in [
+                    vec![
+                        "x0x",
+                        "setup",
+                        "--remove-integrations",
+                        "--integrate",
+                        "claude",
+                    ],
+                    vec!["x0x", "setup", "--remove-integrations", "--agent", "claude"],
+                    vec!["x0x", "setup", "--remove-integrations", "--no-hooks"],
+                    vec!["x0x", "setup", "--remove-integrations", "--no-auto-wake"],
+                    vec!["x0x", "setup", "--remove-integrations", "--no-test"],
+                ] {
+                    anyhow::ensure!(
+                        Cli::try_parse_from(&conflict).is_err(),
+                        "expected clap conflict for {conflict:?}"
+                    );
+                }
                 Ok(())
-            }
-            _ => anyhow::bail!("every setup flag must be set"),
-        }
+            })?
+            .join()
+            .map_err(|_| anyhow::anyhow!("setup parse test thread panicked"))?
     }
 
     #[test]
