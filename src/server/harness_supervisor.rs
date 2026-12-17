@@ -69,7 +69,7 @@ pub(crate) const DM_WAKE_MAX_AGE_MS: u64 = 15 * 60 * 1_000;
 const MAX_FOREIGN_PROMPT_BODY_BYTES: usize = 16 * 1024;
 const FOREIGN_PROMPT_TRUNCATION_MARKER: &str = "\n...[truncated]";
 const MAX_PENDING_UNVERIFIED_DM_ROWS: usize = 256;
-const PENDING_UNVERIFIED_DM_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+const PENDING_UNVERIFIED_DM_MAX_AGE: Duration = Duration::from_millis(DM_WAKE_MAX_AGE_MS);
 const PENDING_UNVERIFIED_DM_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 const HISTORY_QUERY_PAGE_SIZE: usize = 50;
 const HARNESS_WAKE_QUEUE_CAPACITY: usize = 32;
@@ -887,6 +887,7 @@ struct WakeFailureNotice {
     sender_label: String,
     group_text: String,
     owner_dm: Option<(String, String, String)>,
+    owner_direct_dm: Option<(String, String)>,
     reply_channel: ReplyChannel,
 }
 
@@ -1601,6 +1602,12 @@ struct InFlightWakeRecord {
     started_unix: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedPendingDmRow {
+    row_id: i64,
+    target_sub_agent_id: String,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct WakeStateFile {
     #[serde(default)]
@@ -1613,6 +1620,8 @@ struct WakeStateFile {
     foreign_sender_user_wake_timestamps: BTreeMap<String, BTreeMap<String, Vec<u64>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     in_flight: Vec<InFlightWakeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_unverified_dm_rows: Vec<PersistedPendingDmRow>,
 }
 
 fn wake_state_path_for(harnesses_path: &Path) -> PathBuf {
@@ -1659,6 +1668,23 @@ struct LoadedWakeState {
     foreign_sender_agent_wake_timestamps: HashMap<String, HashMap<String, Vec<u64>>>,
     foreign_sender_user_wake_timestamps: HashMap<String, HashMap<String, Vec<u64>>>,
     in_flight: Vec<InFlightWakeRecord>,
+    pending_unverified_dm_rows: Vec<PersistedPendingDmRow>,
+}
+
+fn sanitize_pending_unverified_dm_rows(
+    rows: Vec<PersistedPendingDmRow>,
+) -> Vec<PersistedPendingDmRow> {
+    let mut by_id: BTreeMap<i64, PersistedPendingDmRow> = BTreeMap::new();
+    for rec in rows {
+        if rec.row_id <= 0 || rec.target_sub_agent_id.is_empty() {
+            continue;
+        }
+        by_id.insert(rec.row_id, rec);
+    }
+    while by_id.len() > MAX_PENDING_UNVERIFIED_DM_ROWS {
+        let _ = by_id.pop_first();
+    }
+    by_id.into_values().collect()
 }
 
 fn retain_nested_timestamps(
@@ -1723,12 +1749,15 @@ async fn load_wake_state(path: &Path, now_unix: u64) -> LoadedWakeState {
                     retain_nested_timestamps(state.foreign_sender_user_wake_timestamps, cutoff_day);
                 let cursor = state.cursor.filter(|&c| c >= 0);
                 let in_flight = sanitize_in_flight_records(state.in_flight, now_unix);
+                let pending_unverified_dm_rows =
+                    sanitize_pending_unverified_dm_rows(state.pending_unverified_dm_rows);
                 LoadedWakeState {
                     cursor,
                     wake_timestamps,
                     foreign_sender_agent_wake_timestamps,
                     foreign_sender_user_wake_timestamps,
                     in_flight,
+                    pending_unverified_dm_rows,
                 }
             }
             Err(e) => {
@@ -1743,6 +1772,7 @@ async fn load_wake_state(path: &Path, now_unix: u64) -> LoadedWakeState {
                     foreign_sender_agent_wake_timestamps: HashMap::new(),
                     foreign_sender_user_wake_timestamps: HashMap::new(),
                     in_flight: Vec::new(),
+                    pending_unverified_dm_rows: Vec::new(),
                 }
             }
         },
@@ -1752,6 +1782,7 @@ async fn load_wake_state(path: &Path, now_unix: u64) -> LoadedWakeState {
             foreign_sender_agent_wake_timestamps: HashMap::new(),
             foreign_sender_user_wake_timestamps: HashMap::new(),
             in_flight: Vec::new(),
+            pending_unverified_dm_rows: Vec::new(),
         },
         Err(e) => {
             tracing::warn!(
@@ -1765,6 +1796,7 @@ async fn load_wake_state(path: &Path, now_unix: u64) -> LoadedWakeState {
                 foreign_sender_agent_wake_timestamps: HashMap::new(),
                 foreign_sender_user_wake_timestamps: HashMap::new(),
                 in_flight: Vec::new(),
+                pending_unverified_dm_rows: Vec::new(),
             }
         }
     }
@@ -1780,6 +1812,7 @@ pub(super) struct HarnessRegistry {
     foreign_sender_user_wake_timestamps: HashMap<String, HashMap<String, Vec<u64>>>,
     persisted_cursor: Option<i64>,
     in_flight: Vec<InFlightWakeRecord>,
+    pending_unverified_dm_rows: Vec<PersistedPendingDmRow>,
     active: HashMap<String, Option<u64>>,
     last_wake_errors: HashMap<String, String>,
     last_failure_notices: HashMap<(String, WakeFailureKind), u64>,
@@ -1824,6 +1857,7 @@ impl HarnessRegistry {
             foreign_sender_user_wake_timestamps: loaded.foreign_sender_user_wake_timestamps,
             persisted_cursor: loaded.cursor,
             in_flight: loaded.in_flight,
+            pending_unverified_dm_rows: loaded.pending_unverified_dm_rows,
             active: HashMap::new(),
             last_wake_errors: HashMap::new(),
             last_failure_notices: HashMap::new(),
@@ -1881,6 +1915,7 @@ impl HarnessRegistry {
             foreign_sender_agent_wake_timestamps,
             foreign_sender_user_wake_timestamps,
             in_flight: self.in_flight.clone(),
+            pending_unverified_dm_rows: self.pending_unverified_dm_rows.clone(),
         };
         serde_json::to_vec_pretty(&file)
             .map_err(|e| std::io::Error::other(format!("serialize wake state: {e}")))
@@ -1894,6 +1929,22 @@ impl HarnessRegistry {
 
     fn in_flight_snapshot(&self) -> Vec<InFlightWakeRecord> {
         self.in_flight.clone()
+    }
+
+    fn pending_unverified_dm_rows_snapshot(&self) -> Vec<PersistedPendingDmRow> {
+        self.pending_unverified_dm_rows.clone()
+    }
+
+    fn set_pending_unverified_dm_rows_in_memory(
+        &mut self,
+        rows: Vec<PersistedPendingDmRow>,
+    ) -> bool {
+        let normalized = sanitize_pending_unverified_dm_rows(rows);
+        if self.pending_unverified_dm_rows == normalized {
+            return false;
+        }
+        self.pending_unverified_dm_rows = normalized;
+        true
     }
 
     fn record_in_flight_in_memory(&mut self, mut record: InFlightWakeRecord) {
@@ -2466,14 +2517,37 @@ fn validate_label(label: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
+fn is_auto_header_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && !tok.contains(':')
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
 fn is_auto_reply_body(body: &str) -> bool {
     body.lines().next().is_some_and(|line| {
         let trimmed = line.trim_start();
-        line.contains(" [auto]:")
-            || trimmed == "[auto]"
+        if trimmed == "[auto]"
             || trimmed.starts_with("[auto]:")
             || trimmed.starts_with("[auto] ")
             || trimmed.starts_with("[auto]\t")
+        {
+            return true;
+        }
+        let Some((prefix, _)) = trimmed.split_once(" [auto]:") else {
+            return false;
+        };
+        let parts: Vec<&str> = prefix.split_whitespace().collect();
+        match parts.as_slice() {
+            [sender] => is_auto_header_token(sender),
+            [sender, arrow, target] => {
+                matches!(*arrow, "→" | "->")
+                    && is_auto_header_token(sender)
+                    && is_auto_header_token(target)
+            }
+            _ => false,
+        }
     })
 }
 
@@ -3181,6 +3255,7 @@ fn fetch_seed_dm_rows_sync(
     cutoff_ms: i64,
     entries: &[LocalHarnessEntry],
     local_daemon_hex: &str,
+    excluded_row_ids: &HashSet<i64>,
     max_seed: usize,
 ) -> Vec<(i64, [u8; 32], String)> {
     if max_id <= 0 || max_seed == 0 || entries.is_empty() {
@@ -3212,7 +3287,10 @@ fn fetch_seed_dm_rows_sync(
         for row in batch {
             min_id = min_id.min(row.id);
             scanned_rows = scanned_rows.saturating_add(1);
-            if row.id <= max_id && row.record.seen_at_ms >= cutoff_ms {
+            if row.id <= max_id
+                && row.record.seen_at_ms >= cutoff_ms
+                && !excluded_row_ids.contains(&row.id)
+            {
                 if let Some((target_sub, sender_daemon_id, body)) =
                     extract_dm_seed_info(&row.record, local_daemon_hex)
                 {
@@ -3256,6 +3334,7 @@ fn fetch_seed_dm_rows_sync(
 async fn seed_dm_dedupe_from_history(
     ctx: &SupervisorContext,
     saved_cursor: i64,
+    excluded_row_ids: &HashSet<i64>,
     dedupe: &mut WakeDedupeTracker,
 ) {
     let seed_budget = dedupe.remaining_envelope_capacity();
@@ -3271,6 +3350,7 @@ async fn seed_dm_dedupe_from_history(
     let cutoff_ms = now_ms.saturating_sub(max_age_ms);
     let store = Arc::clone(&ctx.history_store);
     let local_hex = ctx.local_agent_hex.clone();
+    let excluded = excluded_row_ids.clone();
     let seeded = tokio::task::spawn_blocking(move || {
         fetch_seed_dm_rows_sync(
             &store,
@@ -3278,6 +3358,7 @@ async fn seed_dm_dedupe_from_history(
             cutoff_ms,
             &entries,
             &local_hex,
+            &excluded,
             seed_budget,
         )
     })
@@ -3710,6 +3791,7 @@ async fn wait_for_shutdown(shutdown_rx: &mut tokio::sync::watch::Receiver<bool>)
 struct WakeJob {
     entry: LocalHarnessEntry,
     row_id: u64,
+    row_msg_id: String,
     read_cursor_threshold: u64,
     sender: WakeSender,
     sender_user_id: Option<String>,
@@ -4412,6 +4494,7 @@ impl WakeActionExecutor for ProdWakeExecutor {
             &job.foreign_auth_source,
             auth_witness,
             job.row_id,
+            &job.row_msg_id,
             job.read_cursor_threshold,
             job.attempt,
             &job.body,
@@ -4698,6 +4781,26 @@ async fn effective_read_cursor(
     .unwrap_or(0)
 }
 
+async fn is_wake_row_already_read(
+    rider_inbox: &Arc<crate::server::rider_inbox::RiderInboxStore>,
+    data_dir: Option<&Path>,
+    label: &str,
+    sub_agent_id: &str,
+    row_id: u64,
+    read_cursor_threshold: u64,
+) -> bool {
+    if effective_read_cursor(rider_inbox, data_dir, label, sub_agent_id).await
+        >= read_cursor_threshold
+    {
+        return true;
+    }
+    let inbox = Arc::clone(rider_inbox);
+    let sub = sub_agent_id.to_string();
+    tokio::task::spawn_blocking(move || inbox.is_row_acked(&sub, row_id).unwrap_or(false))
+        .await
+        .unwrap_or(false)
+}
+
 async fn run_harness_worker(
     queue: HarnessQueue,
     rider_inbox: Arc<crate::server::rider_inbox::RiderInboxStore>,
@@ -4734,14 +4837,16 @@ async fn run_harness_worker(
             if *shutdown_rx.borrow() {
                 return;
             }
-            let cur = effective_read_cursor(
+            if is_wake_row_already_read(
                 &rider_inbox,
                 data_dir.as_deref(),
                 &active_entry.label,
                 &active_entry.sub_agent_id,
+                job.row_id,
+                job.read_cursor_threshold,
             )
-            .await;
-            if cur >= job.read_cursor_threshold {
+            .await
+            {
                 break false;
             }
 
@@ -5080,14 +5185,16 @@ async fn recover_in_flight_wakes(
             continue;
         }
 
-        let cur = effective_read_cursor(
+        if is_wake_row_already_read(
             &ctx.rider_inbox,
             data_dir.as_deref(),
             &entry.label,
             &entry.sub_agent_id,
+            rec.row_id,
+            rec.row_id,
         )
-        .await;
-        if cur >= rec.row_id {
+        .await
+        {
             let _ = clear_in_flight_unlocked(
                 &ctx.registry,
                 rec.row_id,
@@ -5330,12 +5437,17 @@ async fn recover_in_flight_wakes(
                 } else {
                     (None, ForeignWakeAuthSource::Unknown)
                 };
+                let row_msg_id = stored_row
+                    .as_ref()
+                    .map(|r| hex::encode(r.record.msg_id))
+                    .unwrap_or_default();
                 if rec.attempts == 0 {
                     let elapsed_secs = unix_now_secs().saturating_sub(rec.started_unix);
                     let remaining_secs = entry.wake_delay_secs.saturating_sub(elapsed_secs);
                     to_requeue.push(WakeJob {
                         entry,
                         row_id: rec.row_id,
+                        row_msg_id,
                         read_cursor_threshold: rec.row_id,
                         sender,
                         sender_user_id,
@@ -5376,6 +5488,7 @@ async fn recover_in_flight_wakes(
                     to_requeue.push(WakeJob {
                         entry,
                         row_id: rec.row_id,
+                        row_msg_id,
                         read_cursor_threshold: rec.row_id,
                         sender,
                         sender_user_id,
@@ -5422,6 +5535,78 @@ struct PendingUnverifiedDmRow {
     row: StoredRecord,
     target_sub_agent_id: String,
     deferred_at: tokio::time::Instant,
+}
+
+fn snapshot_pending_dm_rows(
+    pending: &BTreeMap<i64, PendingUnverifiedDmRow>,
+) -> Vec<PersistedPendingDmRow> {
+    pending
+        .iter()
+        .map(|(&row_id, p)| PersistedPendingDmRow {
+            row_id,
+            target_sub_agent_id: p.target_sub_agent_id.clone(),
+        })
+        .collect()
+}
+
+async fn restore_pending_dm_rows(
+    ctx: &SupervisorContext,
+    pending_dm_rows: &mut BTreeMap<i64, PendingUnverifiedDmRow>,
+) {
+    let (saved, entries) = {
+        let reg = ctx.registry.lock().await;
+        (reg.pending_unverified_dm_rows_snapshot(), reg.list())
+    };
+    if saved.is_empty() {
+        return;
+    }
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
+    let active_subs: Vec<String> = entries
+        .into_iter()
+        .filter(|e| e.auto_wake)
+        .map(|e| e.sub_agent_id)
+        .collect();
+    let row_ids: Vec<i64> = saved.iter().map(|r| r.row_id).collect();
+    let store = Arc::clone(&ctx.history_store);
+    let fetched = tokio::task::spawn_blocking(move || {
+        let mut by_id = HashMap::new();
+        for id in row_ids {
+            if let Some(row) = fetch_dm_row_by_id(&store, id) {
+                by_id.insert(id, row);
+            }
+        }
+        by_id
+    })
+    .await
+    .unwrap_or_default();
+
+    for rec in saved {
+        let Some(row) = fetched.get(&rec.row_id).cloned() else {
+            continue;
+        };
+        if !is_dm_within_wake_max_age(&row.record, now_ms) {
+            continue;
+        }
+        if !active_subs
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&rec.target_sub_agent_id))
+        {
+            continue;
+        }
+        insert_pending_dm_row(pending_dm_rows, row, rec.target_sub_agent_id);
+    }
+
+    let cleaned = snapshot_pending_dm_rows(pending_dm_rows);
+    let changed = ctx
+        .registry
+        .lock()
+        .await
+        .set_pending_unverified_dm_rows_in_memory(cleaned);
+    if changed {
+        if let Err(e) = persist_wake_state_unlocked(&ctx.registry, unix_now_secs()).await {
+            tracing::warn!(error = %e, "failed to persist pruned pending deferred DM rows");
+        }
+    }
 }
 
 fn insert_pending_dm_row(
@@ -5496,8 +5681,13 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
     );
 
     recover_in_flight_wakes(&ctx, &mut dedupe, &mut queue_manager).await;
+    restore_pending_dm_rows(&ctx, &mut pending_dm_rows).await;
+    if !pending_dm_rows.is_empty() {
+        first_iteration = true;
+    }
     if let Some(saved_cursor) = persisted_cursor {
-        seed_dm_dedupe_from_history(&ctx, saved_cursor, &mut dedupe).await;
+        let excluded_deferred_ids: HashSet<i64> = pending_dm_rows.keys().copied().collect();
+        seed_dm_dedupe_from_history(&ctx, saved_cursor, &excluded_deferred_ids, &mut dedupe).await;
     }
 
     loop {
@@ -5568,12 +5758,28 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         let entries = ctx.registry.lock().await.list();
         if entries.is_empty() {
             pending_dm_rows.clear();
+            let cleared = ctx
+                .registry
+                .lock()
+                .await
+                .set_pending_unverified_dm_rows_in_memory(Vec::new());
+            if cleared {
+                let _ = persist_wake_state_unlocked(&ctx.registry, unix_now_secs()).await;
+            }
             continue;
         }
 
         let any_auto_wake = entries.iter().any(|e| e.auto_wake);
         if !any_auto_wake {
             pending_dm_rows.clear();
+            let cleared = ctx
+                .registry
+                .lock()
+                .await
+                .set_pending_unverified_dm_rows_in_memory(Vec::new());
+            if cleared {
+                let _ = persist_wake_state_unlocked(&ctx.registry, unix_now_secs()).await;
+            }
             continue;
         }
         let group_ids: HashSet<String> = entries
@@ -5612,7 +5818,10 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         let mut unique_authors: Vec<(String, String)> = Vec::new();
         let mut seen_authors: HashSet<String> = HashSet::new();
 
-        pending_dm_rows.retain(|_, p| p.deferred_at.elapsed() < PENDING_UNVERIFIED_DM_MAX_AGE);
+        pending_dm_rows.retain(|_, p| {
+            p.deferred_at.elapsed() < PENDING_UNVERIFIED_DM_MAX_AGE
+                && is_dm_within_wake_max_age(&p.row.record, now_ms)
+        });
         let deferred_ids: Vec<i64> = pending_dm_rows.keys().copied().collect();
         for deferred_id in deferred_ids {
             let Some(pending) = pending_dm_rows.get(&deferred_id) else {
@@ -5942,6 +6151,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                 batch_jobs.push(WakeJob {
                     entry: entry.clone(),
                     row_id,
+                    row_msg_id: item.row_msg_id,
                     read_cursor_threshold,
                     sender: item.sender,
                     sender_user_id: None,
@@ -6097,6 +6307,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
             batch_jobs.push(WakeJob {
                 entry: entry.clone(),
                 row_id,
+                row_msg_id: item.row_msg_id,
                 read_cursor_threshold,
                 sender: item.sender,
                 sender_user_id,
@@ -6110,39 +6321,42 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
 
         let cursor_advanced = next_seen_id > last_seen_id;
         let has_queued_records = batch_jobs.iter().any(|job| job.row_id > 0);
-        if cursor_advanced || has_queued_records {
-            let mut needs_persist = false;
-            {
-                let mut reg = ctx.registry.lock().await;
-                for job in &batch_jobs {
-                    if job.row_id > 0 {
-                        reg.record_in_flight_in_memory(InFlightWakeRecord {
-                            row_id: job.row_id,
-                            harness_label: job.entry.label.clone(),
-                            sender_id: job.sender.full_id().to_string(),
-                            same_owner: job.sender.same_owner,
-                            sender_daemon_id: Some(job.sender.daemon_agent_id.clone()),
-                            sender_user_id: job.sender_user_id.clone(),
-                            reply_channel: job.reply_channel.clone(),
-                            attempts: 0,
-                            started_unix: now_unix,
-                        });
-                        needs_persist = true;
-                    }
-                }
-                if cursor_advanced && reg.advance_cursor_in_memory(next_seen_id) {
+        let pending_snapshot = snapshot_pending_dm_rows(&pending_dm_rows);
+        let mut needs_persist = false;
+        {
+            let mut reg = ctx.registry.lock().await;
+            for job in &batch_jobs {
+                if job.row_id > 0 {
+                    reg.record_in_flight_in_memory(InFlightWakeRecord {
+                        row_id: job.row_id,
+                        harness_label: job.entry.label.clone(),
+                        sender_id: job.sender.full_id().to_string(),
+                        same_owner: job.sender.same_owner,
+                        sender_daemon_id: Some(job.sender.daemon_agent_id.clone()),
+                        sender_user_id: job.sender_user_id.clone(),
+                        reply_channel: job.reply_channel.clone(),
+                        attempts: 0,
+                        started_unix: now_unix,
+                    });
                     needs_persist = true;
                 }
             }
-            if cursor_advanced {
-                last_seen_id = next_seen_id;
+            if cursor_advanced && reg.advance_cursor_in_memory(next_seen_id) {
+                needs_persist = true;
             }
-            if needs_persist {
-                if let Err(e) = persist_wake_state_unlocked(&ctx.registry, now_unix).await {
-                    tracing::warn!(error = %e, "failed to persist harness wake state");
-                }
+            if reg.set_pending_unverified_dm_rows_in_memory(pending_snapshot) {
+                needs_persist = true;
             }
         }
+        if cursor_advanced {
+            last_seen_id = next_seen_id;
+        }
+        if needs_persist {
+            if let Err(e) = persist_wake_state_unlocked(&ctx.registry, now_unix).await {
+                tracing::warn!(error = %e, "failed to persist harness wake state");
+            }
+        }
+        let _ = has_queued_records;
         if !skipped_duplicate_dm_acks.is_empty() {
             ack_skipped_duplicate_dm_rows(&ctx.rider_inbox, skipped_duplicate_dm_acks).await;
         }
@@ -6508,6 +6722,15 @@ async fn dispatch_wake_failure_notice(
             &detail_text,
         )
         .await;
+    } else if let Some((daemon_agent_id, detail_text)) = notice.owner_direct_dm {
+        let _ = send_harness_direct_auto_reply(
+            x0x_bin,
+            instance_name,
+            &notice.harness_label,
+            &daemon_agent_id,
+            &detail_text,
+        )
+        .await;
     }
 }
 
@@ -6516,6 +6739,29 @@ fn build_owner_dm(sender: &WakeSender, detail: Option<String>) -> Option<(String
         (true, Some(sub), Some(text)) if !sub.is_empty() && !sender.daemon_agent_id.is_empty() => {
             Some((sender.daemon_agent_id.clone(), sub.to_string(), text))
         }
+        _ => None,
+    }
+}
+
+fn build_owner_direct_dm(
+    sender: &WakeSender,
+    reply_channel: &ReplyChannel,
+    detail: Option<String>,
+) -> Option<(String, String)> {
+    let has_sub = sender
+        .sub_agent_id
+        .as_deref()
+        .is_some_and(|s| !s.is_empty());
+    match (sender.same_owner, has_sub, reply_channel, detail) {
+        (
+            true,
+            false,
+            ReplyChannel::Dm {
+                daemon,
+                sub_agent: None,
+            },
+            Some(text),
+        ) if !daemon.is_empty() => Some((daemon.clone(), text)),
         _ => None,
     }
 }
@@ -6534,22 +6780,26 @@ async fn report_wake_restart_retry_for_channel(
     if !allow_notice {
         return;
     }
-    let owner_dm = build_owner_dm(
-        sender,
-        if sender.same_owner {
-            Some(format!(
-                "[auto] harness {label}: x0xd restarted while handling this; retrying"
-            ))
-        } else {
-            None
-        },
-    );
+    let detail = if sender.same_owner {
+        Some(format!(
+            "[auto] harness {label}: x0xd restarted while handling this; retrying"
+        ))
+    } else {
+        None
+    };
+    let owner_dm = build_owner_dm(sender, detail.clone());
+    let owner_direct_dm = if owner_dm.is_none() {
+        build_owner_direct_dm(sender, reply_channel, detail)
+    } else {
+        None
+    };
     executor
         .send_failure_notice(WakeFailureNotice {
             harness_label: label.to_string(),
             sender_label: sender.reply_target.clone(),
             group_text: format!("harness {label} wake retrying on this machine"),
             owner_dm,
+            owner_direct_dm,
             reply_channel: reply_channel.clone(),
         })
         .await;
@@ -6595,12 +6845,18 @@ async fn report_wake_failure_with_channel<N, NFut>(
     if !allow_notice {
         return;
     }
-    let owner_dm = build_owner_dm(sender, report.owner_dm_text);
+    let owner_dm = build_owner_dm(sender, report.owner_dm_text.clone());
+    let owner_direct_dm = if owner_dm.is_none() {
+        build_owner_direct_dm(sender, reply_channel, report.owner_dm_text)
+    } else {
+        None
+    };
     send_notice(WakeFailureNotice {
         harness_label: label.to_string(),
         sender_label: sender.reply_target.clone(),
         group_text: report.group_notice_text,
         owner_dm,
+        owner_direct_dm,
         reply_channel: reply_channel.clone(),
     })
     .await;
@@ -7288,7 +7544,7 @@ where
                         clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
                     return false;
                 };
-                match crate::harness_workdir::ensure_harness_workdir(
+                match x0x_api::harness_workdir::ensure_harness_workdir(
                     &data_dir,
                     &entry.label,
                     &entry.bin,
@@ -7710,10 +7966,34 @@ where
     sent
 }
 
+#[cfg(test)]
 async fn send_reply_and_ack<F, Fut>(
     inbox: &Arc<crate::server::rider_inbox::RiderInboxStore>,
     sub_agent_id: &str,
     row_id: u64,
+    send: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    send_reply_and_ack_for_channel(
+        inbox,
+        sub_agent_id,
+        row_id,
+        None,
+        &ReplyChannel::Group,
+        send,
+    )
+    .await
+}
+
+async fn send_reply_and_ack_for_channel<F, Fut>(
+    inbox: &Arc<crate::server::rider_inbox::RiderInboxStore>,
+    sub_agent_id: &str,
+    row_id: u64,
+    row_msg_id: Option<&str>,
+    reply_channel: &ReplyChannel,
     send: F,
 ) -> bool
 where
@@ -7725,7 +8005,20 @@ where
         let inbox = Arc::clone(inbox);
         let sub = sub_agent_id.to_string();
         let now_ms = x0x::dm::now_unix_ms();
-        let _ = tokio::task::spawn_blocking(move || inbox.ack_up_to(&sub, row_id, now_ms)).await;
+        let per_msg_id = if reply_channel.is_dm() {
+            row_msg_id.filter(|s| !s.is_empty()).map(str::to_string)
+        } else {
+            None
+        };
+        let _ = tokio::task::spawn_blocking(move || match per_msg_id {
+            Some(msg_id) => {
+                let _ = inbox.ack_msg_ids(&sub, &[(msg_id, row_id)], now_ms);
+            }
+            None => {
+                let _ = inbox.ack_up_to(&sub, row_id, now_ms);
+            }
+        })
+        .await;
     }
     sent
 }
@@ -7739,6 +8032,7 @@ async fn execute_headless_wake_for_channel(
     initial_auth_source: &ForeignWakeAuthSource,
     auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
     row_id: u64,
+    row_msg_id: &str,
     read_cursor_threshold: u64,
     attempt: u32,
     body: &str,
@@ -7754,6 +8048,7 @@ async fn execute_headless_wake_for_channel(
         initial_auth_source,
         auth_witness,
         row_id,
+        row_msg_id,
         read_cursor_threshold,
         attempt,
         body,
@@ -7785,6 +8080,7 @@ async fn execute_headless_wake_with_x0x_bin(
         &ForeignWakeAuthSource::Unknown,
         (!sender.same_owner).then(test_auth_witness),
         row_id,
+        "",
         row_id,
         attempt,
         body,
@@ -7804,6 +8100,7 @@ async fn execute_headless_wake_with_x0x_bin_for_channel(
     initial_auth_source: &ForeignWakeAuthSource,
     auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
     row_id: u64,
+    row_msg_id: &str,
     read_cursor_threshold: u64,
     attempt: u32,
     body: &str,
@@ -7839,6 +8136,8 @@ async fn execute_headless_wake_with_x0x_bin_for_channel(
     let notice_bin = x0x_bin.to_path_buf();
     let reply_bin = x0x_bin.to_path_buf();
     let reply_channel_for_reply = reply_channel.clone();
+    let reply_channel_for_ack = reply_channel.clone();
+    let row_msg_id_for_ack = row_msg_id.to_string();
     let same_owner_for_reply = sender.same_owner;
     let _ = execute_headless_wake_checked_for_channel(
         registry,
@@ -7862,8 +8161,15 @@ async fn execute_headless_wake_with_x0x_bin_for_channel(
             let label = label_check.clone();
             let sub = sub_check.clone();
             async move {
-                effective_read_cursor(&inbox, data_dir.as_deref(), &label, &sub).await
-                    >= read_cursor_threshold
+                is_wake_row_already_read(
+                    &inbox,
+                    data_dir.as_deref(),
+                    &label,
+                    &sub,
+                    row_id,
+                    read_cursor_threshold,
+                )
+                .await
             }
         },
         |fresh_entry| async move {
@@ -7875,51 +8181,58 @@ async fn execute_headless_wake_with_x0x_bin_for_channel(
                 .await;
         },
         move |label, reply_target, reply| async move {
-            send_reply_and_ack(&inbox, &sub, row_id, || async move {
-                match reply_channel_for_reply {
-                    ReplyChannel::Group => {
-                        send_harness_auto_reply(
-                            &reply_bin,
-                            reply_instance_name.as_deref(),
-                            &label,
-                            &reply_target,
-                            &reply,
-                        )
-                        .await
-                    }
-                    ReplyChannel::Dm {
-                        daemon,
-                        sub_agent: Some(target_sub),
-                    } => {
-                        send_harness_dm_auto_reply(
-                            &reply_bin,
-                            reply_instance_name.as_deref(),
-                            &label,
-                            &daemon,
-                            &target_sub,
-                            &reply,
-                        )
-                        .await
-                    }
-                    ReplyChannel::Dm {
-                        daemon,
-                        sub_agent: None,
-                    } => {
-                        if !same_owner_for_reply {
-                            return false;
+            send_reply_and_ack_for_channel(
+                &inbox,
+                &sub,
+                row_id,
+                Some(row_msg_id_for_ack.as_str()),
+                &reply_channel_for_ack,
+                || async move {
+                    match reply_channel_for_reply {
+                        ReplyChannel::Group => {
+                            send_harness_auto_reply(
+                                &reply_bin,
+                                reply_instance_name.as_deref(),
+                                &label,
+                                &reply_target,
+                                &reply,
+                            )
+                            .await
                         }
-                        let auto_body = format!("{label} [auto]: {reply}");
-                        send_harness_direct_auto_reply(
-                            &reply_bin,
-                            reply_instance_name.as_deref(),
-                            &label,
-                            &daemon,
-                            &auto_body,
-                        )
-                        .await
+                        ReplyChannel::Dm {
+                            daemon,
+                            sub_agent: Some(target_sub),
+                        } => {
+                            send_harness_dm_auto_reply(
+                                &reply_bin,
+                                reply_instance_name.as_deref(),
+                                &label,
+                                &daemon,
+                                &target_sub,
+                                &reply,
+                            )
+                            .await
+                        }
+                        ReplyChannel::Dm {
+                            daemon,
+                            sub_agent: None,
+                        } => {
+                            if !same_owner_for_reply {
+                                return false;
+                            }
+                            let auto_body = format!("{label} [auto]: {reply}");
+                            send_harness_direct_auto_reply(
+                                &reply_bin,
+                                reply_instance_name.as_deref(),
+                                &label,
+                                &daemon,
+                                &auto_body,
+                            )
+                            .await
+                        }
                     }
-                }
-            })
+                },
+            )
             .await
         },
     )
@@ -9737,6 +10050,7 @@ mod tests {
             foreign_sender_agent_wake_timestamps: BTreeMap::new(),
             foreign_sender_user_wake_timestamps: BTreeMap::new(),
             in_flight: Vec::new(),
+            pending_unverified_dm_rows: Vec::new(),
         };
         std::fs::write(
             &wake_state_path,
@@ -14519,7 +14833,7 @@ mod tests {
             assert!(sent, "wake failed for {label}");
 
             let expected_workdir =
-                crate::harness_workdir::harness_workdir_path(dir.path(), label, bin);
+                x0x_api::harness_workdir::harness_workdir_path(dir.path(), label, bin);
             let actual_pwd = std::fs::read_to_string(&pwd_file).unwrap();
             assert_eq!(
                 std::fs::canonicalize(&actual_pwd).unwrap(),
@@ -15057,6 +15371,7 @@ mod tests {
             .push(WakeJob {
                 entry: entry.clone(),
                 row_id: 42,
+                row_msg_id: String::new(),
                 read_cursor_threshold: 42,
                 sender: sender.clone(),
                 sender_user_id: None,
@@ -15084,6 +15399,7 @@ mod tests {
             .push(WakeJob {
                 entry,
                 row_id: 42,
+                row_msg_id: String::new(),
                 read_cursor_threshold: 42,
                 sender,
                 sender_user_id: None,
@@ -15943,6 +16259,7 @@ mod tests {
                             sender_sub.clone(),
                             "owner detail".to_string(),
                         )),
+                        owner_direct_dm: None,
                         reply_channel: ReplyChannel::Group,
                     },
                 )
