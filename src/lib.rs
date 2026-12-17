@@ -18820,6 +18820,7 @@ impl Agent {
         // blob cache (hit) or fires a background fetch (miss) — never
         // blocking the discovery pipeline.
         let announce_blob_cache = std::sync::Arc::clone(&self.announce_blob_cache);
+        let own_cert_pair = std::sync::Arc::clone(&self.own_cert_pair);
         let blob_pubsub = std::sync::Arc::clone(runtime.pubsub());
         // ADR-0043 subscriptions: V3 machine announces (KEM enrollment +
         // placement digests), the binding-revocation v2 carrier, and
@@ -19500,7 +19501,29 @@ impl Agent {
                     if is_v31 && converted.self_name.is_none() {
                         converted.self_name = Some(String::new());
                     }
-                    if announce_blob::fetch_warranted(&cert_digest) {
+                    let needs_blob = announce_blob::fetch_warranted(&cert_digest);
+                    // Own-agent V3 announcements matching `own_cert_pair`
+                    // resolve locally so looped-back self-announces never
+                    // trigger a blob self-fetch or burn the responder's
+                    // coalescing window. Any other digest (including a renewed
+                    // cert for `own_agent_id` from another machine) still
+                    // falls through to the cache/fetch path below.
+                    let resolved_locally = if needs_blob && converted.agent_id == own_agent_id {
+                        let (own_user, own_cert) = own_cert_pair
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if announce_v3::cert_digest(&own_user, &own_cert) == cert_digest {
+                            converted.user_id = own_user;
+                            converted.agent_certificate = own_cert;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if needs_blob && !resolved_locally {
                         match announce_blob_cache.get(&cert_digest).await {
                             // SECURITY: the digest is attacker-choosable — any
                             // agent can copy another agent's digest into its
@@ -59577,5 +59600,102 @@ mod announce_blob_consent_tests {
 
         h.observer.abort();
         h.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn self_announce_does_not_spawn_a_blob_self_fetch() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let user_kp = identity::UserKeypair::generate().expect("user keypair");
+        let agent_kp = identity::AgentKeypair::generate().expect("agent keypair");
+        let now = Agent::unix_timestamp_secs();
+        let cert_v1 =
+            identity::AgentCertificate::issue_with_expiry(&user_kp, &agent_kp, Some(now + 3_600))
+                .expect("initial cert");
+        storage::save_user_keypair_to(&user_kp, dir.path().join("user.key"))
+            .await
+            .expect("save user key");
+        storage::save_agent_keypair_to(&agent_kp, dir.path().join("agent.key"))
+            .await
+            .expect("save agent key");
+        storage::save_agent_certificate_to(&cert_v1, dir.path().join("agent.cert"))
+            .await
+            .expect("save initial cert");
+
+        let config = network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().expect("loopback addr literal")),
+            bootstrap_nodes: Vec::new(),
+            network_id: Some(format!("blob-self-fetch-{}", rand::random::<u32>())),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..network::NetworkConfig::default()
+        };
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_agent_cert_path(dir.path().join("agent.cert"))
+            .with_user_key_path(dir.path().join("user.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .with_network_config(config)
+            .build()
+            .await
+            .expect("loopback agent builds");
+
+        let user_id = Some(user_kp.user_id());
+        let expected_not_after = cert_v1.not_after();
+        let digest_v1 = announce_v3::cert_digest(&user_id, &Some(cert_v1));
+        let own = agent.agent_id();
+
+        agent
+            .start_capability_advert_service()
+            .await
+            .expect("start capability advert service");
+
+        // `publish_identity_announcement` writes only to `identity_discovery_cache`;
+        // `announced_machine_bindings` is populated only when `start_identity_listener`
+        // processes the looped-back V3 announcement past its blob-resolution branch.
+        let pre = agent.announced_machine_bindings.read().await.peek(&own);
+        assert!(
+            pre.is_none(),
+            "announced_machine_bindings must be empty for own agent before announce"
+        );
+
+        agent
+            .announce_identity(true, true)
+            .await
+            .expect("consented announce");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let binding = loop {
+            let observed = agent.announced_machine_bindings.read().await.peek(&own);
+            if let Some(binding) = observed.filter(|b| b.cert_digest == Some(digest_v1)) {
+                break binding;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "identity listener did not process own V3 announcement within 5s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let stats = agent.announce_blob_cache.snapshot();
+        assert_eq!(
+            stats.diagnostics.fetches_spawned, 0,
+            "self-announcement must not spawn a blob self-fetch"
+        );
+        assert_eq!(
+            binding.cert_not_after, expected_not_after,
+            "own V3 announcement must resolve local certificate expiry without a blob fetch"
+        );
+
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let stats_after = agent.announce_blob_cache.snapshot();
+        assert_eq!(
+            stats_after.diagnostics.fetches_spawned, 0,
+            "self-announcement must still have zero spawned blob fetches after 1.5s"
+        );
+
+        agent.shutdown().await;
     }
 }
