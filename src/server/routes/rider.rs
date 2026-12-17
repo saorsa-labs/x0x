@@ -2005,10 +2005,10 @@ fn verify_refresh_v2_pop(
 }
 
 /// Policy switch for decision D3 (16 Dec 2026): one grant covers both ways —
-/// whether an active, unrevoked, accepted (non-stranger) received
-/// `ShareCap::Dm` grant authorizes outbound rider DMs (`POST /rider/dm/send`)
-/// to the grantor's covered target daemon. Setting this to `false` restores
-/// issued-only grant behaviour.
+/// whether an active, unrevoked received `ShareCap::Dm` grant from a verified
+/// grantor who is a Known or Trusted contact authorizes outbound rider DMs
+/// (`POST /rider/dm/send`) to the grantor's covered target daemon. Setting this
+/// to `false` restores issued-only grant behaviour.
 pub(crate) const RECEIVED_DM_GRANT_ALLOWS_OUTBOUND: bool = true;
 
 /// Matches the grantor's inbound `ShareGrantStore::candidates_in` check:
@@ -2068,6 +2068,106 @@ fn revocation_resync_error() -> Response {
     .into_response()
 }
 
+/// Mirrors ADR 0079's `names::owner_is_known_or_trusted_contact`, adding
+/// retained-evidence fallback so grantor standing survives restarts and
+/// returning `NonblockingEval::Busy` when evidence is not ready or contended.
+#[allow(clippy::result_large_err)]
+async fn grantor_is_known_or_trusted_contact(
+    state: &AppState,
+    owner: x0x::identity::UserId,
+    verified_target: &x0x::identity::AgentId,
+    now_unix: u64,
+) -> Result<crate::owner_trust::NonblockingEval<bool>, Response> {
+    let candidates: Vec<x0x::identity::AgentId> = {
+        let contacts = state.contacts.read().await;
+        contacts
+            .list()
+            .into_iter()
+            .filter(|c| {
+                !contacts.is_revoked(&c.agent_id)
+                    && matches!(
+                        c.trust_level,
+                        x0x::contacts::TrustLevel::Known | x0x::contacts::TrustLevel::Trusted
+                    )
+            })
+            .map(|c| c.agent_id)
+            .collect()
+    };
+    if candidates.is_empty() {
+        return Ok(crate::owner_trust::NonblockingEval::Done(false));
+    }
+    if candidates.contains(verified_target) {
+        return Ok(crate::owner_trust::NonblockingEval::Done(true));
+    }
+    let cached: Vec<(
+        x0x::identity::AgentId,
+        Option<(x0x::identity::AgentCertificate, x0x::identity::MachineId)>,
+    )> = {
+        let cache_arc = state.agent.identity_discovery_cache();
+        let cache = cache_arc.read().await;
+        candidates
+            .into_iter()
+            .map(|agent_id| {
+                let entry = cache.get(&agent_id).and_then(|e| {
+                    e.agent_certificate
+                        .as_ref()
+                        .map(|cert| (cert.clone(), e.machine_id))
+                });
+                (agent_id, entry)
+            })
+            .collect()
+    };
+    let evidence = state.agent.owner_trust().evidence();
+    let now_ms = now_unix.saturating_mul(1_000);
+    let mut saw_busy = false;
+    let mut resolved = Vec::new();
+    for (agent_id, entry) in cached {
+        if let Some((cert, machine_id)) = entry {
+            resolved.push((agent_id, cert, machine_id));
+            continue;
+        }
+        match evidence.as_deref() {
+            Some(runtime) if !runtime.ready_now() => {
+                saw_busy = true;
+            }
+            Some(runtime) => match runtime.try_usable_agent(agent_id, now_ms) {
+                Ok(Some(view)) => {
+                    if let Some(cert) = view.certificate.clone() {
+                        resolved.push((agent_id, cert, view.announcement.machine_id));
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    saw_busy = true;
+                }
+            },
+            None => {}
+        }
+    }
+    let matched = {
+        let revocation_arc = state.agent.revocation_set();
+        let revocations = revocation_arc.read().await;
+        if revocations.revocation_resync_required() {
+            return Err(revocation_resync_error());
+        }
+        resolved.into_iter().any(|(agent_id, cert, machine_id)| {
+            let revoked = revocations.is_agent_revoked(&agent_id)
+                || revocations.is_machine_revoked(&machine_id)
+                || revocations.is_binding_revoked(&agent_id, &machine_id);
+            x0x::owner_trust::certificate_chains_to_owner(
+                &owner, &agent_id, &cert, revoked, now_unix,
+            )
+        })
+    };
+    if matched {
+        Ok(crate::owner_trust::NonblockingEval::Done(true))
+    } else if saw_busy {
+        Ok(crate::owner_trust::NonblockingEval::Busy)
+    } else {
+        Ok(crate::owner_trust::NonblockingEval::Done(false))
+    }
+}
+
 #[allow(clippy::result_large_err)]
 async fn received_dm_grant_allows_outbound(
     state: &AppState,
@@ -2085,8 +2185,8 @@ async fn received_dm_grant_allows_outbound(
     }
     let evaluated_at = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + x0x::share_grant::EVIDENCE_READ_BUDGET;
-    let mut candidates = match store
-        .received_dm_candidates_before(now_unix, deadline)
+    let candidates = match store
+        .received_dm_candidates_before(*target, now_unix, deadline)
         .await
     {
         Ok(candidates) => candidates,
@@ -2094,16 +2194,6 @@ async fn received_dm_grant_allows_outbound(
     };
     let local_owner = store.local_owner();
     let local_agent = store.local_agent();
-    candidates.retain(|grant| {
-        let grantee_is_us = match grant.grantee {
-            x0x::share_grant::Grantee::Agent(agent) => agent == local_agent,
-            x0x::share_grant::Grantee::User(user) => local_owner == Some(user),
-        };
-        grantee_is_us
-            && grant.is_active_at(now_unix)
-            && grant.caps.contains(&x0x::share_grant::ShareCap::Dm)
-            && grant_covers_target(grant, target)
-    });
     if candidates.is_empty() {
         return Ok(crate::owner_trust::NonblockingEval::Done(false));
     }
@@ -2177,6 +2267,15 @@ async fn received_dm_grant_allows_outbound(
             return Ok(crate::owner_trust::NonblockingEval::Done(false));
         }
     }
+    match grantor_is_known_or_trusted_contact(state, target_owner, target, now_unix).await? {
+        crate::owner_trust::NonblockingEval::Done(true) => {}
+        crate::owner_trust::NonblockingEval::Done(false) => {
+            return Ok(crate::owner_trust::NonblockingEval::Done(false));
+        }
+        crate::owner_trust::NonblockingEval::Busy => {
+            return Ok(crate::owner_trust::NonblockingEval::Busy);
+        }
+    }
     // Final contact read, as in `OwnerTrust::grant_access_eval`: a `Blocked` or
     // re-pin that landed while the grant was being evaluated still wins.
     let contacts = state.contacts.read().await;
@@ -2217,9 +2316,9 @@ async fn received_dm_grant_allows_outbound(
 /// agent via owner trust, a `Trusted` or pinned contact, or a holder of a
 /// current issued `Dm` ShareGrant), plus — when
 /// [`RECEIVED_DM_GRANT_ALLOWS_OUTBOUND`] is enabled — an active, unrevoked,
-/// accepted (non-stranger) received `Dm` ShareGrant whose verified grantor
-/// owns `target` and whose scope covers `target` (covering its riders too,
-/// while blocked or revoked `target_sub_agent` still denies). Every other
+/// received `Dm` ShareGrant whose verified grantor is a Known or Trusted
+/// contact, owns `target`, and whose scope covers `target` (covering its riders
+/// too, while blocked or revoked `target_sub_agent` still denies). Every other
 /// target is refused with `403` and a reason. Returns the admitted target
 /// machine when an authority store names one, so `rider_dm_send` binds
 /// delivery to that machine.

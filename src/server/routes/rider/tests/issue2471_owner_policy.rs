@@ -1700,13 +1700,24 @@ async fn received_dm_grant_admits_outbound_rider_dm_and_leaves_inbound_unchanged
         .owner_trust()
         .install_share_grant_store(Arc::new(grants));
 
-    // Received User and Agent grants admit outbound rider DM to the covered daemon + sub-agent.
+    // Received User and Agent grants admit outbound rider DM to the covered daemon + sub-agent
+    // once the verified grantor has a Known or Trusted contact.
     assert_eq!(
         require_owner_allows_dm(&local.state, &grantor_daemon.id(), Some(&target_sub))
             .await
             .unwrap(),
         Some(grantor_daemon.machine)
     );
+    assert_eq!(
+        local
+            .refusal_with_policy(&agent_grantor_daemon, Some(&target_sub), true)
+            .await,
+        not_allowed,
+        "received Agent grant from an unknown grantor must deny until grantor is a Known/Trusted contact"
+    );
+    local
+        .set_trust(&agent_grantor_daemon, x0x::contacts::TrustLevel::Known)
+        .await;
     assert_eq!(
         local
             .refusal_with_policy(&agent_grantor_daemon, Some(&target_sub), true)
@@ -1949,11 +1960,39 @@ async fn received_dm_grant_denies_invalid_scoped_revoked_blocked_and_unverified_
         .await;
     local.bind(&revoked_sub_daemon).await;
 
-    let stranger_grant_daemon = Remote::new();
+    let known_grantor_contact = Remote::new();
     local
-        .announce(&stranger_grant_daemon, Some(&grantor_user))
+        .announce(&known_grantor_contact, Some(&grantor_user))
         .await;
-    local.bind(&stranger_grant_daemon).await;
+    local.bind(&known_grantor_contact).await;
+    local
+        .set_trust(&known_grantor_contact, x0x::contacts::TrustLevel::Known)
+        .await;
+
+    let expired_cert_daemon = Remote::new();
+    {
+        let expired_cert = AgentCertificate::issue_with_expiry(
+            &grantor_user,
+            &expired_cert_daemon.daemon,
+            Some(1),
+        )
+        .unwrap();
+        let mut seen =
+            crate::discovered_agent_fixture(0, unix_now_secs(), &[], Some(grantor_user.user_id()));
+        seen.agent_id = expired_cert_daemon.id();
+        seen.machine_id = expired_cert_daemon.machine;
+        seen.agent_public_key = expired_cert_daemon.daemon.public_key().as_bytes().to_vec();
+        seen.cert_not_after = expired_cert.not_after();
+        seen.agent_certificate = Some(expired_cert);
+        local
+            .state
+            .agent
+            .identity_discovery_cache()
+            .write()
+            .await
+            .insert(expired_cert_daemon.id(), seen);
+    }
+    local.bind(&expired_cert_daemon).await;
 
     let unrelated_daemon = Remote::new();
     local.announce(&unrelated_daemon, Some(&other_user)).await;
@@ -1978,6 +2017,7 @@ async fn received_dm_grant_denies_invalid_scoped_revoked_blocked_and_unverified_
             blocked_sub_daemon.id(),
             pinned_mismatch_daemon.id(),
             revoked_sub_daemon.id(),
+            expired_cert_daemon.id(),
             allowed_sub,
             blocked_sub,
             revoked_sub.agent_id(),
@@ -2047,16 +2087,6 @@ async fn received_dm_grant_denies_invalid_scoped_revoked_blocked_and_unverified_
         now + 3_600,
     )
     .unwrap();
-    let stranger_grant = x0x::share_grant::ShareGrant::sign(
-        &grantor_user,
-        [0x88; 32],
-        x0x::share_grant::Grantee::User(local.owner.user_id()),
-        vec![stranger_grant_daemon.id()],
-        vec![x0x::share_grant::ShareCap::Dm],
-        now.saturating_sub(10),
-        now + 3_600,
-    )
-    .unwrap();
 
     grants.accept(active_grant, now).await.unwrap();
     grants.accept(expired_grant, past).await.unwrap();
@@ -2065,10 +2095,6 @@ async fn received_dm_grant_denies_invalid_scoped_revoked_blocked_and_unverified_
     grants.accept(exec_only_grant, now).await.unwrap();
     grants.accept(daemon_only_grant, now).await.unwrap();
     grants.accept(sub_only_grant, now).await.unwrap();
-    grants
-        .accept_reporting_with_class(stranger_grant.clone(), now, true)
-        .await
-        .unwrap();
     let grants = Arc::new(grants);
     local
         .state
@@ -2149,18 +2175,10 @@ async fn received_dm_grant_denies_invalid_scoped_revoked_blocked_and_unverified_
     );
     assert_eq!(
         local
-            .refusal_with_policy(&stranger_grant_daemon, Some(&allowed_sub), true)
+            .refusal_with_policy(&expired_cert_daemon, Some(&allowed_sub), true)
             .await,
         not_allowed,
-        "stranger-held received grant must not admit outbound"
-    );
-    grants.accept(stranger_grant, now).await.unwrap();
-    assert_eq!(
-        local
-            .refusal_with_policy(&stranger_grant_daemon, Some(&allowed_sub), true)
-            .await,
-        None,
-        "accepted received grant must admit outbound"
+        "expired AgentCertificate on the grantor's target daemon must deny"
     );
     assert_eq!(
         local
@@ -2320,6 +2338,9 @@ async fn received_dm_grant_store_contention_returns_busy_503() {
     let grantor_daemon = Remote::new();
     local.announce(&grantor_daemon, Some(&grantor_user)).await;
     local.bind(&grantor_daemon).await;
+    local
+        .set_trust(&grantor_daemon, x0x::contacts::TrustLevel::Known)
+        .await;
 
     let now = unix_now_secs();
     // `local_owner = None` makes `candidates_in` short-circuit without taking
@@ -2383,4 +2404,283 @@ async fn received_dm_grant_store_contention_returns_busy_503() {
         local.refusal_with_policy(&grantor_daemon, None, true).await,
         None
     );
+}
+
+async fn deliver_share_grant_via_wire_handler(
+    store: &Arc<x0x::share_grant::ShareGrantStore>,
+    revocations: &Arc<tokio::sync::RwLock<x0x::revocation::RevocationSet>>,
+    sender: &Remote,
+    grant: &x0x::share_grant::ShareGrant,
+    decision: x0x::trust::TrustDecision,
+    now: u64,
+    request_id: [u8; 16],
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let typed = x0x::dm_inbox::DmTypedPayload {
+        sender: sender.id(),
+        machine_id: sender.machine,
+        payload: grant.to_dm_payload().unwrap(),
+        verified: true,
+        trust_decision: Some(decision),
+        received_at_unix_ms: now.saturating_mul(1_000),
+        request_id,
+        completion: Some(tx),
+    };
+    let outcome = x0x::share_grant::handle_share_grant_dm_checked(
+        Some(store.as_ref()),
+        Some(revocations.as_ref()),
+        typed,
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        Ok(x0x::dm_inbox::DmTypedPayloadCompletion::Inserted)
+    );
+    assert_eq!(
+        rx.await.unwrap(),
+        Ok(x0x::dm_inbox::DmTypedPayloadCompletion::Inserted)
+    );
+}
+
+#[tokio::test]
+async fn received_dm_grant_wire_ingestion_contact_gate_and_restart_persistence() {
+    let local = Local::new().await;
+    let evidence_store = local.start_evidence().await;
+    let grant_path = local._dir.path().join("share-grants.bin");
+    let grants = Arc::new(
+        x0x::share_grant::ShareGrantStore::load(
+            grant_path.clone(),
+            local.state.agent.agent_id(),
+            Some(local.owner.user_id()),
+        )
+        .await,
+    );
+    local
+        .state
+        .agent
+        .owner_trust()
+        .install_share_grant_store(Arc::clone(&grants));
+    let revocations = local.state.agent.revocation_set();
+    let now = unix_now_secs();
+    let not_allowed = Some((StatusCode::FORBIDDEN, "target_not_allowed".to_string()));
+    let blocked = Some((StatusCode::FORBIDDEN, "target_blocked".to_string()));
+
+    // 1. Unknown grantor delivered with TrustDecision::Unknown.
+    let unknown_owner = UserKeypair::generate().unwrap();
+    let unknown_daemon = Remote::new();
+    local.announce(&unknown_daemon, Some(&unknown_owner)).await;
+    local.bind(&unknown_daemon).await;
+    let unknown_grant = x0x::share_grant::ShareGrant::sign(
+        &unknown_owner,
+        [0xA1; 32],
+        x0x::share_grant::Grantee::User(local.owner.user_id()),
+        vec![unknown_daemon.id()],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .unwrap();
+    deliver_share_grant_via_wire_handler(
+        &grants,
+        &revocations,
+        &unknown_daemon,
+        &unknown_grant,
+        x0x::trust::TrustDecision::Unknown,
+        now,
+        [1; 16],
+    )
+    .await;
+
+    assert_eq!(
+        local.refusal(&unknown_daemon).await,
+        not_allowed,
+        "Unknown grantor with received Dm grant must deny outbound"
+    );
+    local
+        .set_trust(&unknown_daemon, x0x::contacts::TrustLevel::Unknown)
+        .await;
+    assert_eq!(local.refusal(&unknown_daemon).await, not_allowed);
+    local
+        .set_trust(&unknown_daemon, x0x::contacts::TrustLevel::Blocked)
+        .await;
+    assert_eq!(local.refusal(&unknown_daemon).await, blocked);
+    local
+        .set_trust(&unknown_daemon, x0x::contacts::TrustLevel::Known)
+        .await;
+    assert_eq!(
+        local.refusal(&unknown_daemon).await,
+        None,
+        "promoting unknown grantor to Known admits outbound via the already-stored grant"
+    );
+    local
+        .set_trust(&unknown_daemon, x0x::contacts::TrustLevel::Unknown)
+        .await;
+    assert_eq!(local.refusal(&unknown_daemon).await, not_allowed);
+
+    // 2. Known contact grantor delivered with TrustDecision::AcceptWithFlag.
+    let known_owner = UserKeypair::generate().unwrap();
+    let known_daemon = Remote::new();
+    local.announce(&known_daemon, Some(&known_owner)).await;
+    local.bind(&known_daemon).await;
+    local
+        .set_trust(&known_daemon, x0x::contacts::TrustLevel::Known)
+        .await;
+    Local::retain(&evidence_store, &known_daemon, &known_owner);
+
+    let known_second_daemon = Remote::new();
+    local
+        .announce(&known_second_daemon, Some(&known_owner))
+        .await;
+    local.bind(&known_second_daemon).await;
+    Local::retain(&evidence_store, &known_second_daemon, &known_owner);
+
+    let known_grant = x0x::share_grant::ShareGrant::sign(
+        &known_owner,
+        [0xA2; 32],
+        x0x::share_grant::Grantee::User(local.owner.user_id()),
+        vec![known_daemon.id(), known_second_daemon.id()],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .unwrap();
+    deliver_share_grant_via_wire_handler(
+        &grants,
+        &revocations,
+        &known_daemon,
+        &known_grant,
+        x0x::trust::TrustDecision::AcceptWithFlag,
+        now,
+        [2; 16],
+    )
+    .await;
+
+    assert_eq!(local.refusal(&known_daemon).await, None);
+    assert_eq!(
+        local.refusal(&known_second_daemon).await,
+        None,
+        "Known contact on one daemon of known_owner admits covered sibling daemon"
+    );
+    assert_eq!(
+        local.refusal_with_policy(&known_daemon, None, false).await,
+        not_allowed
+    );
+    assert_eq!(
+        local
+            .refusal_with_policy(&known_second_daemon, None, false)
+            .await,
+        not_allowed
+    );
+
+    // 3. Trusted contact grantor delivered with TrustDecision::Accept.
+    let trusted_owner = UserKeypair::generate().unwrap();
+    let trusted_contact_daemon = Remote::new();
+    local
+        .announce(&trusted_contact_daemon, Some(&trusted_owner))
+        .await;
+    local.bind(&trusted_contact_daemon).await;
+    local
+        .set_trust(&trusted_contact_daemon, x0x::contacts::TrustLevel::Trusted)
+        .await;
+
+    let trusted_other_daemon = Remote::new();
+    local
+        .announce(&trusted_other_daemon, Some(&trusted_owner))
+        .await;
+    local.bind(&trusted_other_daemon).await;
+
+    let trusted_grant = x0x::share_grant::ShareGrant::sign(
+        &trusted_owner,
+        [0xA3; 32],
+        x0x::share_grant::Grantee::User(local.owner.user_id()),
+        vec![trusted_other_daemon.id()],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .unwrap();
+    deliver_share_grant_via_wire_handler(
+        &grants,
+        &revocations,
+        &trusted_contact_daemon,
+        &trusted_grant,
+        x0x::trust::TrustDecision::Accept,
+        now,
+        [3; 16],
+    )
+    .await;
+
+    assert_eq!(local.refusal(&trusted_other_daemon).await, None);
+    assert_eq!(
+        local
+            .refusal_with_policy(&trusted_other_daemon, None, false)
+            .await,
+        not_allowed
+    );
+
+    let trusted_rev_rec = x0x::revocation::RevocationRecord::sign(
+        x0x::revocation::RevokedSubject::Agent(trusted_contact_daemon.id()),
+        trusted_contact_daemon.daemon.public_key(),
+        trusted_contact_daemon.daemon.secret_key(),
+        now,
+        None,
+    )
+    .unwrap();
+    assert!(revocations
+        .write()
+        .await
+        .verify_and_insert(trusted_rev_rec, None)
+        .unwrap());
+    assert_eq!(
+        local.refusal(&trusted_other_daemon).await,
+        not_allowed,
+        "revoking the only Trusted contact of trusted_owner must revoke grantor contact standing"
+    );
+
+    // 4. Restart simulation: clear discovery cache and authenticated bindings, reload ShareGrantStore.
+    local
+        .state
+        .agent
+        .identity_discovery_cache()
+        .write()
+        .await
+        .clear();
+    local
+        .state
+        .agent
+        .authenticated_machine_bindings()
+        .write()
+        .await
+        .clear_for_test();
+    let reloaded = Arc::new(
+        x0x::share_grant::ShareGrantStore::load(
+            grant_path,
+            local.state.agent.agent_id(),
+            Some(local.owner.user_id()),
+        )
+        .await,
+    );
+    local
+        .state
+        .agent
+        .owner_trust()
+        .install_share_grant_store(reloaded);
+
+    assert_eq!(
+        local.refusal(&known_daemon).await,
+        None,
+        "Known contact grantor survives ShareGrantStore::load restart via retained evidence"
+    );
+    assert_eq!(
+        local.refusal(&known_second_daemon).await,
+        None,
+        "sibling daemon under Known grantor survives restart via retained evidence"
+    );
+    assert_eq!(local.refusal(&unknown_daemon).await, not_allowed);
+
+    local
+        .set_trust(&known_daemon, x0x::contacts::TrustLevel::Unknown)
+        .await;
+    assert_eq!(local.refusal(&known_daemon).await, not_allowed);
+    assert_eq!(local.refusal(&known_second_daemon).await, not_allowed);
 }

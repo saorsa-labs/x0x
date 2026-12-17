@@ -1058,11 +1058,12 @@ impl ShareGrantStore {
         Ok(candidates)
     }
 
-    /// Bounded nonblocking snapshot of active, accepted (non-stranger) received
-    /// `ShareCap::Dm` grants naming this install's agent or owner as grantee
+    /// Bounded nonblocking snapshot of active received `ShareCap::Dm` grants
+    /// naming this install's agent or owner as grantee and covering `target`
     /// (#1239 pattern).
     pub(crate) async fn received_dm_candidates_before(
         &self,
+        target: AgentId,
         now_unix: u64,
         deadline: tokio::time::Instant,
     ) -> Result<Vec<ShareGrant>, ()> {
@@ -1085,7 +1086,9 @@ impl ShareGrantStore {
             if tokio::time::Instant::now() >= deadline {
                 return;
             }
-            let _ = send.send(received_dm_candidates_in(&state, owner, agent, now_unix));
+            let _ = send.send(received_dm_candidates_in(
+                &state, owner, agent, target, now_unix,
+            ));
         });
         let read = tokio::time::timeout_at(deadline, receive).await;
         if read.is_err() {
@@ -1382,12 +1385,13 @@ fn candidates_in(
         .collect()
 }
 
-/// [`ShareGrantStore::received_dm_candidates_before`]'s filter over `state.received`,
-/// excluding unaccepted stranger-held grants in `stranger_received_ids`.
+/// [`ShareGrantStore::received_dm_candidates_before`]'s filter over
+/// `state.received` for grants covering `target`.
 fn received_dm_candidates_in(
     state: &std::sync::RwLock<StoreState>,
     local_owner: Option<UserId>,
     local_agent: AgentId,
+    target: AgentId,
     now_unix: u64,
 ) -> Vec<ShareGrant> {
     let state = state
@@ -1402,9 +1406,9 @@ fn received_dm_candidates_in(
                 Grantee::User(user) => local_owner == Some(user),
             };
             grantee_is_us
-                && !state.stranger_received_ids.contains(&g.grant_id)
                 && g.is_active_at(now_unix)
                 && g.caps.contains(&ShareCap::Dm)
+                && g.agents.contains(&target)
         })
         .cloned()
         .collect()
