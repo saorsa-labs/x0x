@@ -2181,3 +2181,213 @@ fn foreign_group_reply_passes_same_redaction_as_dm() {
         );
     }
 }
+
+#[tokio::test]
+async fn group_mention_committed_after_wake_signal_still_wakes() {
+    let rig = DmWakeRig::new().await;
+    let harnesses_path = rig.dir.path().join("fault1-group.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = rig.state.rider_wake_tx.send(());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let row_id = insert_encrypted_mention_row(
+        &rig.history,
+        DM_TEST_GROUP,
+        "late-group-1",
+        &rig.local_hex(),
+        Some(&"55".repeat(32)),
+        &rig.claude_sub_hex,
+        "group row committed after signal",
+        now_ms,
+        now_ms,
+        Direction::Outbound,
+    );
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    wait_for_cursor(&registry, row_id).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].body, "group row committed after signal");
+    let jobs = exec.jobs.lock().unwrap().clone();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].reply_channel, ReplyChannel::Group);
+}
+
+#[tokio::test]
+async fn dm_committed_after_wake_signal_still_wakes() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("fault1-dm.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = rig.state.rider_wake_tx.send(());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "inbound dm committed after signal",
+    );
+    let row_id = insert_dm_history_row(
+        &rig.history,
+        "late-dm-1",
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    wait_for_cursor(&registry, row_id).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].body, "inbound dm committed after signal");
+    let jobs = exec.jobs.lock().unwrap().clone();
+    assert_eq!(jobs.len(), 1);
+    assert!(matches!(jobs[0].reply_channel, ReplyChannel::Dm { .. }));
+}
+
+#[tokio::test]
+async fn loopback_outbound_dm_committed_after_wake_signal_still_wakes() {
+    let rig = DmWakeRig::new().await;
+    let harnesses_path = rig.dir.path().join("fault1-loopback-dm.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = rig.state.rider_wake_tx.send(());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &rig.owner,
+        &rig.local_hex(),
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "loopback dm committed after signal",
+    );
+    let req_id = [0x77; 16];
+    let rec = HistoryRecord {
+        msg_id: HistoryRecord::compute_local_send_msg_id(&req_id, &payload),
+        scope: Scope::Dm(rig.local_hex()),
+        author_agent: Some(rig.local_hex()),
+        author_machine: Some(hex::encode(rig.state.agent.machine_id().as_bytes())),
+        author_pubkey: None,
+        sent_at_ms: now_ms,
+        seen_at_ms: now_ms,
+        direction: Direction::Outbound,
+        content_type: crate::server::routes::rider::RIDER_DM_CONTENT_TYPE.to_string(),
+        payload,
+        signed_artifact: None,
+        signature: None,
+        sig_context: None,
+        provenance: Provenance::LocalSend,
+        replace_key: None,
+        thread_root: None,
+        thread_parent: None,
+        ingress_sender_agent: None,
+        logical_request_id: None,
+    };
+    assert_eq!(
+        rig.history
+            .insert_outbound_dm(&rec, req_id, x0x::history::OutboundDmWrite::Attempt)
+            .unwrap(),
+        x0x::history::OutboundDmInsert::Created
+    );
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].body, "loopback dm committed after signal");
+    let jobs = exec.jobs.lock().unwrap().clone();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].sender.same_owner);
+    assert!(matches!(jobs[0].reply_channel, ReplyChannel::Dm { .. }));
+}

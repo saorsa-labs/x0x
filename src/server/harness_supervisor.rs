@@ -5059,6 +5059,9 @@ fn insert_pending_dm_row(
 
 async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
     let mut wake_rx = ctx.wake_tx.subscribe();
+    // Producers signal `wake_tx` when queueing a row, before the writer thread commits it.
+    // Subscribing to post-commit notifications ensures no group or DM wake is lost to that race.
+    let mut commit_rx = ctx.history_store.subscribe_wake_commits();
     let mut cert_rx = ctx.executor.subscribe_verified_certificates();
     let mut shutdown_rx = ctx.shutdown_rx.clone();
     if *shutdown_rx.borrow() {
@@ -5115,6 +5118,11 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                         break;
                     }
                 }
+                res = commit_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
             }
         } else {
             let recheck_sleep = tokio::time::sleep(PENDING_UNVERIFIED_DM_RECHECK_INTERVAL);
@@ -5124,6 +5132,11 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                 _ = wait_for_shutdown(&mut shutdown_rx) => break,
                 res = wake_rx.recv() => {
                     if matches!(res, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        break;
+                    }
+                }
+                res = commit_rx.changed() => {
+                    if res.is_err() {
                         break;
                     }
                 }
