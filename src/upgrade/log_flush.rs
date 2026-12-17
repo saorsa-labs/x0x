@@ -1030,7 +1030,10 @@ mod filter_tests {
     fn default_filter_directive_unknown_level_falls_back_to_warn_directive() {
         for input in ["", "   ", "verbose", "bogus", "warn,foo=debug"] {
             let directive = default_filter_directive(input);
-            assert_eq!(directive, "warn,ant_quic::connection=error", "input={input:?}");
+            assert_eq!(
+                directive, "warn,ant_quic::connection=error",
+                "input={input:?}"
+            );
             parses(&directive);
         }
     }
