@@ -59,43 +59,31 @@ Every foreign wake attempt or refusal — plus `stale_dm` drops — emits an `x0
 
 ---
 
-## Two machines of one owner
+## Multiple machines of one owner
 
-To share one `harnesses` room across two machines (Machine A and Machine B) under the same owner key, follow this order:
+To share one `harnesses` room across any number of machines under the same owner key (`~/.x0x/user.key`), follow this order:
 
-1. On Machine A, run `x0x setup --yes` (or `x0x setup` interactively). Do not run `x0x setup` on Machine B, or it creates a separate `harnesses` group.
-2. Copy Machine A's `~/.x0x/user.key` to Machine B (mode `0600`) and start Machine B (`x0x start`).
-3. Enroll both machines bilaterally for owner sync:
+1. **Initial machine only:** Run `x0x setup --yes` (or `x0x setup` interactively) on one machine to create `~/.x0x/user.key` and the shared `harnesses` group. Do not run `x0x setup` on additional machines, or each creates a separate `harnesses` group.
+2. **Link each new machine into your owner set:** Follow [Linking your machines](../README.md#linking-your-machines) (see also [Trust and connectivity](trust-and-connectivity.md)) — copy `~/.x0x/user.key` (mode `0600`, or re-derive with `x0x user-id create --from-seed <HEX>`), restart/start `x0xd`, pair the new machine once with any one already-linked machine so owner sync spreads the device set to every other machine automatically (run nothing on your other existing machines; no pairwise enrollment across every pair of machines and no per-machine manual `x0x trust set`), and run `x0x announce --include-user --consent` once on the new machine (note the public disclosure trade-off in [Linking your machines](../README.md#linking-your-machines)).
+3. **Add the new machine to the shared `harnesses` group** and wait for `keys_state` to become `ready`:
    ```bash
-   # On Machine A:
-   x0x sync enroll
-   x0x sync enroll <B_MACHINE_ID>
-
-   # On Machine B:
-   x0x sync enroll
-   x0x sync enroll <A_MACHINE_ID>
-   ```
-4. On both machines, announce your owner identity with explicit consent (without this, messages are dropped silently):
-   ```bash
-   x0x announce --include-user --consent
-   ```
-5. Share Machine A's `harnesses` group with Machine B and wait for `keys_state` to become `ready`:
-   ```bash
-   # On Machine A:
+   # On an admin machine in the harnesses group:
    x0x group invite <HARNESSES_GROUP_ID>
 
-   # On Machine B:
+   # On the new machine:
    x0x group join "<INVITE>"
    x0x group join-status <HARNESSES_GROUP_ID>
    ```
-6. On Machine A, promote Machine B's daemon agent to `admin` (without `admin`, Machine B's harness receives messages but cannot reply):
+4. **Promote the new machine's daemon agent to `admin`** (without `admin`, harnesses on that machine receive messages but cannot reply):
    ```bash
-   x0x group set-role <HARNESSES_GROUP_ID> <B_DAEMON_AGENT_ID> admin
+   # On an admin machine in the harnesses group:
+   x0x group set-role <HARNESSES_GROUP_ID> <NEW_DAEMON_AGENT_ID> admin
    ```
-7. On Machine B, enrol each local harness into that shared group:
+5. **Enrol each local harness on the new machine into that shared group:**
    ```bash
    x0x harness enrol claude --group <HARNESSES_GROUP_ID>
    ```
+   Repeat steps 2–5 for each further machine you add.
 
 Note that `x0x harness who` reads local files only; use `GET /rider/directory` to inspect the cross-machine same-owner harness directory.
 

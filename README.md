@@ -272,29 +272,46 @@ x0x home
 x0x home rename "Alice's Home"
 ```
 
-### Adding a second machine
+### Linking your machines
 
-Copy `~/.x0x/user.key` to the second machine (or re-derive it deterministically with `x0x user-id create --from-seed <HEX>`), start `x0xd`, and enroll both machines **bilaterally** (each daemon dials and accepts sync only from machines in its own device set):
+To add a machine to your set, copy `~/.x0x/user.key` to it (or re-derive it deterministically with `x0x user-id create --from-seed <HEX>`). `user.key` **is** the owner identity — it signs agent certificates, device enrollments, and share grants, and x0x cannot recover it if lost. Keep the file mode `600` and delete any temporary copies. If `x0xd` is already running on the new machine, stop it, **wait for the old daemon process to exit**, and then run `x0x start` — a running daemon does not pick up a copied `user.key` (`x0x agent user-id` stays `null`).
+
+Pair the new machine **once** with **any one** machine already in your set (each of the two machines in that one pairing must enroll the other for that first owner-sync session, since a sync session requires mutual enrollment). Once paired, `x0x sync enroll` writes one owner-signed record per machine and the device set spreads to every other machine automatically through owner sync — **run nothing on your other existing machines**. Repeat the same steps for each further machine you add (no pairwise steps per pair of machines).
+
+Example with concrete IDs — here **machine A** is any one machine already in your set and **machine B** is the new machine (this generalises to any number of machines):
 
 ```bash
-# On machine A (enroll A, then B's machine ID):
-x0x sync enroll
-x0x sync enroll <B_MACHINE_ID>
-
-# On machine B (enroll B, then A's machine ID):
-x0x sync enroll
+# 1. On the new machine (B), enroll that one existing machine:
 x0x sync enroll <A_MACHINE_ID>
 
-# Check enrolled devices and last-sync status on either machine:
+# 2. On that one existing machine (A), enroll the new machine:
+x0x sync enroll <B_MACHINE_ID>
+
+# 3. On the new machine (B), run a consented identity announce once (public — see warning below):
+x0x announce --include-user --consent
+
+# Check enrolled devices and last-sync status from any machine:
 x0x sync devices
+
+# Remove a machine from any one machine (or use `x0x owner lose-device <MACHINE_ID>`
+# for a lost or compromised machine to revoke its pinned agents and remove it):
+x0x sync revoke <MACHINE_ID>
 ```
 
-Once enrolled under the same owner key, your machines gain **owner trust** automatically — no manual contact entries needed between your own devices.
+Once other machines hold the new machine's enrollment (via owner sync) **and** its owner certificate, trust of the new machine across your set is automatic — same-owner DMs deliver with no `x0x trust set`, no request accept, and no grant. Enrollment alone (and the owner-certificate journal, which records digests only) is not enough; until a recipient holds that certificate, `x0x direct send` returns **403 `recipient_rejected`** (`reject_unverified_sender`). Today the certificate arrives in one of two ways:
 
-To bring the second machine into your canonical **Home** space:
+1. A consented identity announce (`x0x announce --include-user --consent`) run once on the new machine (and once on each machine that will send), or
+2. A direct connection between daemons, which is timing-dependent and must not be relied on — waiting or restarting alone does not reliably clear `403 reject_unverified_sender`.
+
+> **Public disclosure warning:** `x0x announce --include-user --consent` **publishes your `user_id` and its link to that machine's agent to the whole network on a public topic** (one public disclosure per machine linked). That consent persists across restarts. `x0x announce --withdraw-consent` stops further announces, **but cannot erase earlier broadcasts**. Treat this as the current workaround. If you want to avoid network disclosure, the private alternative today is to run `x0x trust set <AGENT_ID> trusted` on each **receiving** machine (note this is per machine and so does not scale).
+
+Note: `x0x trust evaluate <AGENT_ID> <MACHINE_ID>` reads the contact list only, so it shows `Unknown` for your own other machines even when same-owner DMs deliver — that is expected.
+
+To bring a newly linked machine into your canonical **Home** space, check `x0x home` first to see which machine holds canonical Home. Starting a daemon before sync can provision Home there first, in which case `x0x home seat` (`POST /home/seat`) on a non-canonical machine returns HTTP `409` (`elsewhere`) — follow the CLI hint printed by `x0x home` to run `x0x home seat` on the canonical machine and join from the new machine. For example, when machine A holds Home and machine B is the new machine (repeat for each further machine):
 
 ```bash
-# 1. On the new machine (B), announce once with your owner identity so A can verify your cert:
+# 1. On the new machine (B), run `x0x announce --include-user --consent` once if not already run above
+#    (publishes user_id + that agent's link publicly — see warning above; or trust B per-machine on A, which does not scale):
 x0x announce --include-user --consent
 
 # 2. On the machine holding Home (A), mint a single-agent Home invite:
@@ -304,17 +321,15 @@ x0x home seat <B_AGENT_ID>
 x0x group join <INVITE> --home --owner <YOUR_USER_ID>
 ```
 
-#### Sharing harnesses across two machines
+#### Sharing harnesses across your machines
 
-To let enrolled harnesses on Machine A and Machine B share one `harnesses` room:
+To let enrolled harnesses across any number of your machines share one `harnesses` room:
 
-1. On Machine A, run `x0x setup --yes` (or `x0x setup` interactively). Do not run `x0x setup` on Machine B, or it will create a separate `harnesses` group.
-2. Copy Machine A's `~/.x0x/user.key` to Machine B (mode `0600`) and start Machine B (`x0x start`).
-3. Enroll both machines bilaterally for owner sync: on each machine, run `x0x sync enroll` and then `x0x sync enroll <OTHER_MACHINE_ID>`.
-4. On both machines, run `x0x announce --include-user --consent` (without it, messages are dropped silently).
-5. Share Machine A's `harnesses` group: on Machine A run `x0x group invite <HARNESSES_GROUP_ID>`, on Machine B run `x0x group join "<INVITE>"`, and wait until `x0x group join-status <HARNESSES_GROUP_ID>` reports `keys_state` is `ready`.
-6. On Machine A, promote Machine B's daemon agent to `admin`: `x0x group set-role <HARNESSES_GROUP_ID> <B_AGENT_ID> admin` (without `admin`, Machine B's harness receives messages but cannot reply).
-7. On Machine B, enrol each local harness into that group: `x0x harness enrol claude --group <HARNESSES_GROUP_ID>` (repeat for each harness).
+1. On one initial machine only, run `x0x setup --yes` (or `x0x setup` interactively). Do not run `x0x setup` on additional machines, or each creates a separate `harnesses` group.
+2. Link each new machine into your owner set using [Linking your machines](#linking-your-machines) above (share `~/.x0x/user.key`, pair once with any one already-linked machine so owner sync spreads the device set to every other machine automatically without pairwise enrollment across the set, and run `x0x announce --include-user --consent` once on the new machine).
+3. Add the new machine to the shared `harnesses` group: on an admin machine run `x0x group invite <HARNESSES_GROUP_ID>`, on the new machine run `x0x group join "<INVITE>"`, and wait until `x0x group join-status <HARNESSES_GROUP_ID>` reports `keys_state` is `ready`.
+4. On an admin machine, promote the new machine's daemon agent to `admin`: `x0x group set-role <HARNESSES_GROUP_ID> <NEW_AGENT_ID> admin` (without `admin`, harnesses on that machine receive messages but cannot reply).
+5. On the new machine, enrol each local harness into that group: `x0x harness enrol claude --group <HARNESSES_GROUP_ID>` (repeat for each harness, and repeat steps 2–5 for each further machine). See [docs/harness-dm-wake.md](./docs/harness-dm-wake.md).
 
 ---
 
