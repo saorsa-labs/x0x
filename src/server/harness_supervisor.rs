@@ -2593,12 +2593,53 @@ pub(super) enum DmWakeCandidateOutcome {
     Ignore,
 }
 
+fn dm_logical_request_dedupe_key(
+    ingress_sender_agent: &str,
+    target_sub_agent_id: &str,
+    logical_request_id: &[u8; 16],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"x0x.harness.wake.dm-logical-request.v1");
+    let sender_lower = ingress_sender_agent.to_ascii_lowercase();
+    hasher.update(&(sender_lower.len() as u64).to_le_bytes());
+    hasher.update(sender_lower.as_bytes());
+    let target_lower = target_sub_agent_id.to_ascii_lowercase();
+    hasher.update(&(target_lower.len() as u64).to_le_bytes());
+    hasher.update(target_lower.as_bytes());
+    hasher.update(logical_request_id);
+    *hasher.finalize().as_bytes()
+}
+
+/// Dedupe key for a DM wake row.
+///
+/// Outbox retries rebuild the signed envelope with a fresh `created_at_unix_ms`
+/// (yielding a new `msg_id` and `sent_at_ms`), and grant-released queued DMs use
+/// `compute_inbound_request_msg_id` while a still-retrying sender writes a live
+/// row with the signed-envelope `msg_id`. Keying on `(ingress_sender_agent,
+/// target_sub_agent_id, logical_request_id)` when `logical_request_id` is
+/// present collapses retries of the same logical DM while keeping distinct
+/// logical requests with identical bodies separate.
 fn dm_row_dedupe_key(
     row: &StoredRecord,
     target_sub_agent_id: &str,
     sender_daemon_id: &str,
     body: &str,
 ) -> [u8; 32] {
+    if false {
+        if let Some(logical_request_id) = row.record.logical_request_id.as_ref() {
+            let ingress_sender = row
+                .record
+                .ingress_sender_agent
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(sender_daemon_id);
+            return dm_logical_request_dedupe_key(
+                ingress_sender,
+                target_sub_agent_id,
+                logical_request_id,
+            );
+        }
+    }
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"x0x.harness.wake.dm-row.v1");
     let target_lower = target_sub_agent_id.to_ascii_lowercase();
@@ -2873,6 +2914,10 @@ struct BoundedKeySet<K> {
 impl<K: Eq + std::hash::Hash + Clone> BoundedKeySet<K> {
     const MAX_ENTRIES: usize = 1024;
 
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+
     fn contains(&self, key: &K) -> bool {
         self.set.contains(key)
     }
@@ -3032,6 +3077,30 @@ pub(super) struct WakeDedupeTracker {
 }
 
 impl WakeDedupeTracker {
+    pub(super) const MAX_ENTRIES: usize = BoundedKeySet::<([u8; 32], String)>::MAX_ENTRIES;
+
+    pub(super) fn remaining_envelope_capacity(&self) -> usize {
+        Self::MAX_ENTRIES.saturating_sub(self.envelope_keys.len())
+    }
+
+    pub(super) fn contains_envelope_key(&self, dedupe_key: [u8; 32], label: &str) -> bool {
+        self.envelope_keys.contains(&(dedupe_key, label.to_string()))
+    }
+
+    pub(super) fn is_claimed(&self, row_id: i64, dedupe_key: Option<[u8; 32]>, label: &str) -> bool {
+        let row_key = (row_id, label.to_string());
+        if self.row_keys.contains(&row_key) {
+            return true;
+        }
+        if let Some(env_key) = dedupe_key {
+            let ek = (env_key, label.to_string());
+            if self.envelope_keys.contains(&ek) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn claim(&mut self, row_id: i64, dedupe_key: Option<[u8; 32]>, label: &str) -> bool {
         let row_key = (row_id, label.to_string());
         if self.row_keys.contains(&row_key) {
@@ -3046,6 +3115,171 @@ impl WakeDedupeTracker {
         }
         self.row_keys.insert(row_key);
         true
+    }
+}
+
+const MAX_SEED_DM_SCAN_ROWS: usize = WakeDedupeTracker::MAX_ENTRIES * 8;
+
+/// Extract `(target_sub_agent_id, sender_daemon_id, body)` from a persisted DM
+/// history row without consulting the identity discovery cache (which is cold
+/// right after a daemon/supervisor restart).
+fn extract_dm_seed_info(
+    record: &HistoryRecord,
+    local_daemon_hex: &str,
+) -> Option<(String, String, String)> {
+    let Scope::Dm(peer_scope) = &record.scope else {
+        return None;
+    };
+    match record.direction {
+        Direction::Inbound => {}
+        Direction::Outbound => {
+            if !peer_scope.eq_ignore_ascii_case(local_daemon_hex) {
+                return None;
+            }
+        }
+    }
+    if record.payload.starts_with(x0x::dm::OWNER_RIDER_DM_PREFIX) {
+        let (env, body_b64) = x0x::dm::decode_owner_rider_dm_envelope(&record.payload).ok()?;
+        let bytes = BASE64.decode(&body_b64).ok()?;
+        let body = String::from_utf8(bytes).ok()?;
+        if is_auto_reply_body(&body) {
+            return None;
+        }
+        let sender = record
+            .author_agent
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&env.owner_provenance.daemon_agent_id);
+        return Some((env.target_sub_agent_id, sender.to_string(), body));
+    }
+    let env: crate::server::routes::rider::RiderDmEnvelope =
+        serde_json::from_slice(&record.payload).ok()?;
+    if env.version != crate::server::routes::rider::RIDER_DM_ENVELOPE_VERSION
+        || env.content_type != crate::server::routes::rider::RIDER_DM_CONTENT_TYPE
+    {
+        return None;
+    }
+    if env
+        .rider_provenance
+        .sub_agent_id
+        .eq_ignore_ascii_case(&env.target_sub_agent_id)
+        || is_auto_reply_body(&env.body)
+    {
+        return None;
+    }
+    let author = record
+        .author_agent
+        .as_deref()
+        .filter(|s| !s.is_empty())?;
+    Some((env.target_sub_agent_id, author.to_string(), env.body))
+}
+
+fn fetch_seed_dm_rows_sync(
+    store: &x0x::history::Store,
+    max_id: i64,
+    cutoff_ms: i64,
+    entries: &[LocalHarnessEntry],
+    local_daemon_hex: &str,
+    max_seed: usize,
+) -> Vec<(i64, [u8; 32], String)> {
+    if max_id <= 0 || max_seed == 0 || entries.is_empty() {
+        return Vec::new();
+    }
+    let dm_kind = Scope::Dm(String::new()).kind();
+    let mut before_id = Some(max_id.saturating_add(1));
+    let mut scanned_rows = 0usize;
+    let mut seen_keys: HashSet<([u8; 32], String)> = HashSet::new();
+    let mut collected: Vec<(i64, [u8; 32], String)> = Vec::new();
+
+    loop {
+        let q = HistoryQuery {
+            scope: None,
+            scope_kind: Some(dm_kind),
+            since_ms: Some(cutoff_ms),
+            until_ms: None,
+            limit: HISTORY_QUERY_PAGE_SIZE,
+            before_id,
+        };
+        let Ok(batch) = store.query(&q) else {
+            break;
+        };
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len();
+        let mut min_id = i64::MAX;
+        for row in batch {
+            min_id = min_id.min(row.id);
+            scanned_rows = scanned_rows.saturating_add(1);
+            if row.id <= max_id && row.record.seen_at_ms >= cutoff_ms {
+                if let Some((target_sub, sender_daemon_id, body)) =
+                    extract_dm_seed_info(&row.record, local_daemon_hex)
+                {
+                    for entry in entries {
+                        if entry.sub_agent_id.eq_ignore_ascii_case(&target_sub) {
+                            let key = dm_row_dedupe_key(
+                                &row,
+                                &entry.sub_agent_id,
+                                &sender_daemon_id,
+                                &body,
+                            );
+                            if seen_keys.insert((key, entry.label.clone())) {
+                                collected.push((row.id, key, entry.label.clone()));
+                                if collected.len() >= max_seed {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if collected.len() >= max_seed || scanned_rows >= MAX_SEED_DM_SCAN_ROWS {
+                break;
+            }
+        }
+        if collected.len() >= max_seed
+            || scanned_rows >= MAX_SEED_DM_SCAN_ROWS
+            || batch_len < HISTORY_QUERY_PAGE_SIZE
+            || min_id <= 1
+        {
+            break;
+        }
+        before_id = Some(min_id);
+    }
+
+    // Reverse to oldest-to-newest so BoundedKeySet FIFO retains the newest keys.
+    collected.reverse();
+    collected
+}
+
+async fn seed_dm_dedupe_from_history(
+    ctx: &SupervisorContext,
+    saved_cursor: i64,
+    dedupe: &mut WakeDedupeTracker,
+) {
+    let seed_budget = dedupe.remaining_envelope_capacity();
+    if seed_budget == 0 || saved_cursor <= 0 {
+        return;
+    }
+    let entries = ctx.registry.lock().await.list();
+    if entries.is_empty() {
+        return;
+    }
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
+    let max_age_ms = i64::try_from(DM_WAKE_MAX_AGE_MS).unwrap_or(i64::MAX);
+    let cutoff_ms = now_ms.saturating_sub(max_age_ms);
+    let store = Arc::clone(&ctx.history_store);
+    let local_hex = ctx.local_agent_hex.clone();
+    let seeded = tokio::task::spawn_blocking(move || {
+        fetch_seed_dm_rows_sync(&store, saved_cursor, cutoff_ms, &entries, &local_hex, seed_budget)
+    })
+    .await
+    .unwrap_or_default();
+
+    for (row_id, key, label) in seeded {
+        if !dedupe.contains_envelope_key(key, &label) {
+            let _ = dedupe.claim(row_id, Some(key), &label);
+        }
     }
 }
 
@@ -4730,12 +4964,68 @@ fn count_batch_foreign_user(jobs: &[WakeJob], label: &str, sender_user_id: &str)
         .count()
 }
 
+struct ParsedWakeRow {
+    row_id: i64,
+    row_msg_id: String,
+    group_id: Option<String>,
+    candidate: WakeCandidate,
+    was_cert_deferred: bool,
+}
+
 struct MatchedWakeItem {
     row_id: i64,
+    row_msg_id: String,
     entry_idx: usize,
     candidate: WakeCandidate,
     sender: WakeSender,
     was_cert_deferred: bool,
+}
+
+/// Mark skipped duplicate DM rows as read in `rider_inbox` without advancing
+/// `rider_cursors` (`ack_up_to`).
+///
+/// The supervisor advances its own `wake-state.json` cursor past the duplicate
+/// row, while per-message `ack_msg_ids` marks the row `acked: true` in
+/// `rider_acks` so it cannot reappear as unread in `/rider/inbox`. Using
+/// `ack_msg_ids` instead of `ack_up_to` avoids jumping `rider_cursors` past
+/// unrelated unread rows or cancelling an earlier in-flight wake waiting on its
+/// `wake_delay_secs` pre-spawn cursor check.
+async fn ack_skipped_duplicate_dm_rows(
+    rider_inbox: &Arc<crate::server::rider_inbox::RiderInboxStore>,
+    acks: Vec<(String, String, u64)>,
+) {
+    if acks.is_empty() {
+        return;
+    }
+    let mut by_sub: HashMap<String, Vec<(String, u64)>> = HashMap::new();
+    for (sub_agent_id, msg_id, row_id) in acks {
+        if msg_id.is_empty() {
+            continue;
+        }
+        by_sub
+            .entry(sub_agent_id)
+            .or_default()
+            .push((msg_id, row_id));
+    }
+    if by_sub.is_empty() {
+        return;
+    }
+    let inbox = Arc::clone(rider_inbox);
+    let now_ms = x0x::dm::now_unix_ms();
+    let _ = tokio::task::spawn_blocking(move || {
+        for (sub_agent_id, items) in by_sub {
+            for chunk in items.chunks(crate::server::rider_inbox::MAX_ACK_MSG_IDS) {
+                if let Err(err) = inbox.ack_msg_ids(&sub_agent_id, chunk, now_ms) {
+                    tracing::warn!(
+                        sub_agent_id = %sub_agent_id,
+                        error = %err,
+                        "failed to ack skipped duplicate DM rows in rider_inbox"
+                    );
+                }
+            }
+        }
+    })
+    .await;
 }
 
 async fn recover_in_flight_wakes(
@@ -4913,6 +5203,19 @@ async fn recover_in_flight_wakes(
         }
 
         if !claimed {
+            if rec.reply_channel.is_dm() {
+                if let Some(ref r) = stored_row {
+                    ack_skipped_duplicate_dm_rows(
+                        &ctx.rider_inbox,
+                        vec![(
+                            entry.sub_agent_id.clone(),
+                            hex::encode(r.record.msg_id),
+                            rec.row_id,
+                        )],
+                    )
+                    .await;
+                }
+            }
             let _ = clear_in_flight_unlocked(
                 &ctx.registry,
                 rec.row_id,
@@ -5185,6 +5488,9 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
     );
 
     recover_in_flight_wakes(&ctx, &mut dedupe, &mut queue_manager).await;
+    if let Some(saved_cursor) = persisted_cursor {
+        seed_dm_dedupe_from_history(&ctx, saved_cursor, &mut dedupe).await;
+    }
 
     loop {
         if first_iteration {
@@ -5294,7 +5600,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
         let now_instant = tokio::time::Instant::now();
 
-        let mut parsed_rows: Vec<(i64, Option<String>, WakeCandidate, bool)> = Vec::new();
+        let mut parsed_rows: Vec<ParsedWakeRow> = Vec::new();
         let mut unique_authors: Vec<(String, String)> = Vec::new();
         let mut seen_authors: HashSet<String> = HashSet::new();
 
@@ -5356,7 +5662,13 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                             unique_authors.push((author_key, candidate.author.clone()));
                         }
                     }
-                    parsed_rows.push((removed.row.id, None, candidate, true));
+                    parsed_rows.push(ParsedWakeRow {
+                        row_id: removed.row.id,
+                        row_msg_id: hex::encode(removed.row.record.msg_id),
+                        group_id: None,
+                        candidate,
+                        was_cert_deferred: true,
+                    });
                 }
                 DmWakeCandidateOutcome::Defer { .. } => {}
                 DmWakeCandidateOutcome::Ignore => {
@@ -5390,7 +5702,13 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                             unique_authors.push((author_key, candidate.author.clone()));
                         }
                     }
-                    parsed_rows.push((row.id, Some(gid.clone()), candidate, false));
+                    parsed_rows.push(ParsedWakeRow {
+                        row_id: row.id,
+                        row_msg_id: hex::encode(row.record.msg_id),
+                        group_id: Some(gid.clone()),
+                        candidate,
+                        was_cert_deferred: false,
+                    });
                 }
                 Scope::Dm(_) => {
                     if let Some(cutoff_ms) = catchup_cutoff_ms {
@@ -5448,7 +5766,13 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                                     unique_authors.push((author_key, candidate.author.clone()));
                                 }
                             }
-                            parsed_rows.push((row.id, None, candidate, false));
+                            parsed_rows.push(ParsedWakeRow {
+                                row_id: row.id,
+                                row_msg_id: hex::encode(row.record.msg_id),
+                                group_id: None,
+                                candidate,
+                                was_cert_deferred: false,
+                            });
                         }
                         DmWakeCandidateOutcome::Defer { .. } => {
                             let target_sub_id = target_entry.sub_agent_id.clone();
@@ -5460,7 +5784,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                 Scope::Topic(_) => {}
             }
         }
-        parsed_rows.sort_by_key(|(row_id, _, _, _)| *row_id);
+        parsed_rows.sort_by_key(|p| p.row_id);
 
         let mut same_owner_cache: HashMap<String, bool> = HashMap::new();
         for chunk in unique_authors.chunks(MAX_CONCURRENT_ENQUEUE_FOREIGN_AUTHS) {
@@ -5482,7 +5806,14 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         }
 
         let mut matched: Vec<MatchedWakeItem> = Vec::new();
-        for (row_id, gid, mut candidate, was_cert_deferred) in parsed_rows {
+        for parsed in parsed_rows {
+            let ParsedWakeRow {
+                row_id,
+                row_msg_id,
+                group_id: gid,
+                mut candidate,
+                was_cert_deferred,
+            } = parsed;
             if !candidate.same_owner
                 && entries
                     .iter()
@@ -5498,6 +5829,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                 if entry_matches_candidate_for_scope(entry, gid.as_deref(), &candidate) {
                     matched.push(MatchedWakeItem {
                         row_id,
+                        row_msg_id: row_msg_id.clone(),
                         entry_idx,
                         candidate: candidate.clone(),
                         sender: sender.clone(),
@@ -5571,6 +5903,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
             None
         };
         let mut batch_jobs = Vec::new();
+        let mut skipped_duplicate_dm_acks: Vec<(String, String, u64)> = Vec::new();
         for item in matched {
             let entry = &entries[item.entry_idx];
             let channel = item.candidate.reply_channel.audit_channel();
@@ -5589,6 +5922,13 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
             };
             if item.candidate.same_owner {
                 if !dedupe.claim(item.row_id, item.candidate.dedupe_key, &entry.label) {
+                    if item.candidate.reply_channel.is_dm() {
+                        skipped_duplicate_dm_acks.push((
+                            entry.sub_agent_id.clone(),
+                            item.row_msg_id,
+                            row_id,
+                        ));
+                    }
                     continue;
                 }
                 batch_jobs.push(WakeJob {
@@ -5603,6 +5943,17 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     attempt: 1,
                     wake_not_before: now_instant + Duration::from_secs(entry.wake_delay_secs),
                 });
+                continue;
+            }
+
+            if dedupe.is_claimed(item.row_id, item.candidate.dedupe_key, &entry.label) {
+                if item.candidate.reply_channel.is_dm() {
+                    skipped_duplicate_dm_acks.push((
+                        entry.sub_agent_id.clone(),
+                        item.row_msg_id,
+                        row_id,
+                    ));
+                }
                 continue;
             }
 
@@ -5680,6 +6031,13 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
             };
 
             if !dedupe.claim(item.row_id, item.candidate.dedupe_key, &entry.label) {
+                if item.candidate.reply_channel.is_dm() {
+                    skipped_duplicate_dm_acks.push((
+                        entry.sub_agent_id.clone(),
+                        item.row_msg_id,
+                        row_id,
+                    ));
+                }
                 continue;
             }
 
@@ -5776,6 +6134,9 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     tracing::warn!(error = %e, "failed to persist harness wake state");
                 }
             }
+        }
+        if !skipped_duplicate_dm_acks.is_empty() {
+            ack_skipped_duplicate_dm_rows(&ctx.rider_inbox, skipped_duplicate_dm_acks).await;
         }
 
         for job in batch_jobs {

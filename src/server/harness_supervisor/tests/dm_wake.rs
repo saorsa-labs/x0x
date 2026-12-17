@@ -290,6 +290,52 @@ fn signed_owner_rider_dm_payload(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn insert_dm_history_row_with_logical_request(
+    store: &x0x::history::Store,
+    peer_daemon_hex: &str,
+    author_hex: &str,
+    author_machine_hex: &str,
+    content_type: &str,
+    payload: Vec<u8>,
+    signed_artifact: Vec<u8>,
+    request_id: [u8; 16],
+    sent_at_ms: i64,
+    seen_at_ms: i64,
+    direction: Direction,
+) -> (i64, String) {
+    let mut rec = test_history_record(
+        Scope::Dm(peer_daemon_hex.to_string()),
+        direction,
+        Provenance::VerifiedEnvelope,
+        Some(author_hex.to_string()),
+        None,
+        None,
+        payload,
+    );
+    rec.author_machine = Some(author_machine_hex.to_string());
+    rec.signed_artifact = Some(signed_artifact);
+    rec.msg_id = HistoryRecord::compute_msg_id(rec.signed_artifact.as_deref(), &rec.payload);
+    rec.content_type = content_type.to_string();
+    rec.sent_at_ms = sent_at_ms;
+    rec.seen_at_ms = seen_at_ms;
+    rec.ingress_sender_agent = Some(author_hex.to_string());
+    rec.logical_request_id = Some(request_id);
+    store.insert(&rec).unwrap();
+    let row_id = store
+        .query(&HistoryQuery {
+            scope: Some(Scope::Dm(peer_daemon_hex.to_string())),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .find(|r| r.record.msg_id == rec.msg_id)
+        .unwrap()
+        .id;
+    (row_id, hex::encode(rec.msg_id))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn insert_dm_history_row(
     store: &x0x::history::Store,
     _msg_tag: &str,
@@ -2799,4 +2845,649 @@ async fn cert_deferred_dm_not_suppressed_by_newer_group_wake_ack() {
     assert_eq!(wakes.len(), 2);
     assert_eq!(wakes[0].body, "@claude newer group mention");
     assert_eq!(wakes[1].body, "deferred foreign dm");
+}
+
+#[tokio::test]
+async fn dm_resend_same_request_id_new_timestamp_and_msg_id_wakes_once_and_acks_duplicate() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("dm-dedupe-live.json");
+    let mut reg = HarnessRegistry::load(harnesses_path.clone()).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let mut exec_inner = DmProdRecordedExecutor::new(Arc::clone(&rig.state));
+    exec_inner.recorded.persist_in_flight = true;
+    let exec = Arc::new(exec_inner);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "retry same request id",
+    );
+    let req_id = *b"req-live-resend1";
+    let (row1, _) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload.clone(),
+        b"signed-artifact-attempt-1".to_vec(),
+        req_id,
+        now_ms - 5_000,
+        now_ms - 5_000,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    wait_for_cursor(&registry, row1).await;
+
+    // Resend with the same logical_request_id but a re-signed artifact (new msg_id + sent_at_ms).
+    let (row2, row2_msg_id) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload,
+        b"signed-artifact-attempt-2".to_vec(),
+        req_id,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    assert_ne!(row1, row2);
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_cursor(&registry, row2).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].body, "retry same request id");
+
+    let persisted = read_wake_state_file(&wake_state_path_for(&harnesses_path)).unwrap();
+    assert!(persisted.cursor >= Some(row2));
+
+    let row2_u64 = u64::try_from(row2).unwrap();
+    let acked = rig
+        .inbox
+        .acked_msg_ids_in_range(&rig.claude_sub_hex, row2_u64, row2_u64)
+        .unwrap();
+    assert!(
+        acked.contains(&row2_msg_id),
+        "skipped duplicate row {row2} ({row2_msg_id}) must be acked in rider_inbox"
+    );
+}
+
+#[tokio::test]
+async fn dm_resend_same_request_id_across_supervisor_restart_wakes_once_and_acks_duplicate() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("dm-dedupe-restart.json");
+    let mut reg = HarnessRegistry::load(harnesses_path.clone()).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry1 = Arc::new(Mutex::new(reg));
+    let mut exec1_inner = DmProdRecordedExecutor::new(Arc::clone(&rig.state));
+    exec1_inner.recorded.persist_in_flight = true;
+    let exec1 = Arc::new(exec1_inner);
+    let (shutdown_tx1, shutdown_rx1) = tokio::sync::watch::channel(false);
+
+    let handle1 = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry1),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx: shutdown_rx1,
+        executor: exec1.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "restart resend body",
+    );
+    let req_id = *b"req-restart-0001";
+    let (row1, _) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload.clone(),
+        b"restart-artifact-1".to_vec(),
+        req_id,
+        now_ms - 5_000,
+        now_ms - 5_000,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_len(&exec1.recorded.wakes, &exec1.recorded.wake_notify, 1).await;
+    wait_for_cursor(&registry1, row1).await;
+
+    let _ = shutdown_tx1.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle1)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Clear discovery cache before supervisor #2 starts to verify startup seeding
+    // does not depend on warm peer discovery state.
+    rig.state
+        .agent
+        .identity_discovery_cache()
+        .write()
+        .await
+        .clear();
+
+    let registry2 = Arc::new(Mutex::new(HarnessRegistry::load(harnesses_path.clone()).await));
+    let exec2 = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx2, shutdown_rx2) = tokio::sync::watch::channel(false);
+
+    let handle2 = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry2),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx: shutdown_rx2,
+        executor: exec2.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Re-announce peer after seeding has completed, then land the retry row.
+    rig.announce_and_bind(&peer).await;
+    let (row2, row2_msg_id) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload,
+        b"restart-artifact-2".to_vec(),
+        req_id,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_cursor(&registry2, row2).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let _ = shutdown_tx2.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle2)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(exec2.recorded.wakes.lock().unwrap().is_empty());
+
+    let persisted = read_wake_state_file(&wake_state_path_for(&harnesses_path)).unwrap();
+    assert!(persisted.cursor >= Some(row2));
+
+    let row2_u64 = u64::try_from(row2).unwrap();
+    let acked = rig
+        .inbox
+        .acked_msg_ids_in_range(&rig.claude_sub_hex, row2_u64, row2_u64)
+        .unwrap();
+    assert!(
+        acked.contains(&row2_msg_id),
+        "skipped duplicate row {row2} ({row2_msg_id}) after restart must be acked in rider_inbox"
+    );
+}
+
+#[tokio::test]
+async fn grant_release_followed_by_live_retry_same_request_id_wakes_once_and_acks_duplicate() {
+    let rig = DmWakeRig::new().await;
+    let stranger = rig.foreign_peer();
+    rig.announce_and_bind(&stranger).await;
+
+    let harnesses_path = rig.dir.path().join("dm-dedupe-grant-release.json");
+    let mut reg = HarnessRegistry::load(harnesses_path.clone()).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let mut exec_inner = DmProdRecordedExecutor::new(Arc::clone(&rig.state));
+    exec_inner.recorded.persist_in_flight = true;
+    let exec = Arc::new(exec_inner);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &stranger.user,
+        &stranger.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "grant released then retried",
+    );
+    let req_id = *b"req-grant-live-1";
+    let now_ms_u64 = x0x::dm::now_unix_ms();
+    let pk_bytes = stranger.daemon_kp.public_key().as_bytes().to_vec();
+    rig.state
+        .dm_requests
+        .enqueue(
+            x0x::dm_requests::NewDmRequest {
+                request_id: req_id,
+                sender_agent_id: stranger.daemon_hex.clone(),
+                sender_machine_id: stranger.machine_hex.clone(),
+                sender_user_id: stranger.user_hex.clone(),
+                origin_authenticated: true,
+                sender_pubkey: pk_bytes,
+                payload: payload.clone(),
+                content_type: crate::server::routes::rider::RIDER_DM_CONTENT_TYPE.to_string(),
+                received_at_ms: now_ms_u64,
+                protocol_version: 2,
+            },
+            now_ms_u64,
+        )
+        .unwrap();
+
+    let grant = rig
+        .accept_grant(
+            [0x7c; 32],
+            Grantee::Agent(stranger.daemon_id),
+            vec![rig.state.agent.agent_id(), rig.claude_sub.agent_id()],
+            vec![ShareCap::Dm],
+        )
+        .await;
+    let released = crate::server::routes::release_queued_dms_for_grant(
+        &rig.state,
+        &crate::server::rider_auth::ActorContext::Owner { durable: true },
+        &grant,
+    )
+    .await;
+    assert_eq!(released, 1);
+
+    let committed_row1 = rig
+        .history
+        .query(&HistoryQuery {
+            scope: Some(Scope::Dm(stranger.daemon_hex.clone())),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("grant release must commit a DM history row");
+    assert_eq!(committed_row1.record.logical_request_id, Some(req_id));
+    assert_eq!(
+        committed_row1.record.ingress_sender_agent.as_deref(),
+        Some(stranger.daemon_hex.as_str())
+    );
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    wait_for_cursor(&registry, committed_row1.id).await;
+
+    // Live retry arrives with signed_artifact + different msg_id and the same logical_request_id.
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let (row2, row2_msg_id) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &stranger.daemon_hex,
+        &stranger.daemon_hex,
+        &stranger.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload,
+        b"live-retry-signed-artifact".to_vec(),
+        req_id,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    assert_ne!(committed_row1.id, row2);
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_cursor(&registry, row2).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].body, "grant released then retried");
+
+    let persisted = read_wake_state_file(&wake_state_path_for(&harnesses_path)).unwrap();
+    assert!(persisted.cursor >= Some(row2));
+
+    let row2_u64 = u64::try_from(row2).unwrap();
+    let acked = rig
+        .inbox
+        .acked_msg_ids_in_range(&rig.claude_sub_hex, row2_u64, row2_u64)
+        .unwrap();
+    assert!(
+        acked.contains(&row2_msg_id),
+        "live retry row {row2} ({row2_msg_id}) after grant release must be acked in rider_inbox"
+    );
+}
+
+#[tokio::test]
+async fn dm_different_logical_request_ids_with_equal_bodies_wake_separately() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("dm-distinct-req-ids.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "same body",
+    );
+    let (_row1, _) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload.clone(),
+        b"distinct-artifact-1".to_vec(),
+        *b"req-distinct-001",
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let (row2, _) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload,
+        b"distinct-artifact-2".to_vec(),
+        *b"req-distinct-002",
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 2).await;
+    wait_for_cursor(&registry, row2).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 2);
+    assert_eq!(wakes[0].body, "same body");
+    assert_eq!(wakes[1].body, "same body");
+}
+
+#[tokio::test]
+async fn legacy_wake_state_json_loads_and_seeds_dm_dedupe_across_restart() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "legacy wake-state seeded dm",
+    );
+    let req_id = *b"req-legacy-ws-01";
+    let (row1, _) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload.clone(),
+        b"legacy-ws-artifact-1".to_vec(),
+        req_id,
+        now_ms - 5_000,
+        now_ms - 5_000,
+        Direction::Inbound,
+    );
+
+    let harnesses_path = rig.dir.path().join("legacy-ws-seed.json");
+    let wake_state_path = wake_state_path_for(&harnesses_path);
+    let legacy_json = format!(r#"{{"cursor": {row1}, "wake_timestamps": {{}}}}"#);
+    std::fs::write(&wake_state_path, legacy_json).unwrap();
+
+    let mut reg = HarnessRegistry::load(harnesses_path.clone()).await;
+    assert_eq!(reg.persisted_cursor(), Some(row1));
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let (row2, row2_msg_id) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload,
+        b"legacy-ws-artifact-2".to_vec(),
+        req_id,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_cursor(&registry, row2).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+
+    let persisted = read_wake_state_file(&wake_state_path).unwrap();
+    assert!(persisted.cursor >= Some(row2));
+
+    let row2_u64 = u64::try_from(row2).unwrap();
+    let acked = rig
+        .inbox
+        .acked_msg_ids_in_range(&rig.claude_sub_hex, row2_u64, row2_u64)
+        .unwrap();
+    assert!(
+        acked.contains(&row2_msg_id),
+        "duplicate row {row2} ({row2_msg_id}) under legacy wake-state.json must be acked"
+    );
+}
+
+#[tokio::test]
+async fn skipped_duplicate_dm_acks_row_without_cancelling_earlier_in_flight_wake() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("dm-dedupe-delay-ack.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    let mut entry = rig.claude_entry();
+    entry.wake_delay_secs = 1;
+    reg.upsert(entry).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let mut exec_inner = DmProdRecordedExecutor::new(Arc::clone(&rig.state));
+    exec_inner.recorded.persist_in_flight = true;
+    let exec = Arc::new(exec_inner);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "delayed first delivery",
+    );
+    let req_id = *b"req-delay-ack-01";
+    let (row1, _) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload.clone(),
+        b"delay-ack-artifact-1".to_vec(),
+        req_id,
+        now_ms - 500,
+        now_ms - 500,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_cursor(&registry, row1).await;
+
+    // Duplicate arrives while row1 is still waiting in its 1s wake_delay_secs window.
+    let (row2, row2_msg_id) = insert_dm_history_row_with_logical_request(
+        &rig.history,
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload,
+        b"delay-ack-artifact-2".to_vec(),
+        req_id,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_cursor(&registry, row2).await;
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].body, "delayed first delivery");
+
+    let row2_u64 = u64::try_from(row2).unwrap();
+    let acked = rig
+        .inbox
+        .acked_msg_ids_in_range(&rig.claude_sub_hex, row2_u64, row2_u64)
+        .unwrap();
+    assert!(
+        acked.contains(&row2_msg_id),
+        "skipped duplicate row {row2} ({row2_msg_id}) must be acked without cancelling row1"
+    );
 }
