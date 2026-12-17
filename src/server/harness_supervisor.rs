@@ -27,10 +27,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use x0x::history::{Direction, HistoryQuery, HistoryRecord, Provenance, Scope, StoredRecord};
 use x0x_api::harness::{
-    harness_bin_name_matches, is_executable_file, validate_harness_bin, ForeignSenderWakeOverride,
-    ForeignWakeProfile, ALLOWED_HARNESS_BINS, DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
-    DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR, DEFAULT_MAX_WAKES_PER_DAY,
-    DEFAULT_MAX_WAKES_PER_HOUR, MAX_WAKE_BUDGET_CEILING,
+    harness_bin_name_matches, is_executable_file, ForeignSenderWakeOverride, ForeignWakeProfile,
+    DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY, DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+    DEFAULT_MAX_WAKES_PER_DAY, DEFAULT_MAX_WAKES_PER_HOUR, MAX_WAKE_BUDGET_CEILING,
 };
 
 use crate as x0x;
@@ -153,7 +152,7 @@ fn harness_bin_candidates_for_platform(bin: &str, windows: bool) -> Vec<String> 
 }
 
 fn validate_harness_bin_path(bin: &str, bin_path: &Path) -> bool {
-    if !validate_harness_bin(bin) || !bin_path.is_absolute() {
+    if !crate::harness_adapter::builtin::is_builtin_bin_exact(bin) || !bin_path.is_absolute() {
         return false;
     }
     if bin_path
@@ -196,7 +195,7 @@ fn resolve_harness_bin_in(
     path_env: Option<&OsStr>,
     fallback_dirs: &[PathBuf],
 ) -> Result<PathBuf, Vec<PathBuf>> {
-    if !validate_harness_bin(bin) {
+    if !crate::harness_adapter::builtin::is_builtin_bin_exact(bin) {
         return Err(Vec::new());
     }
     if let Some(explicit) = bin_path {
@@ -268,8 +267,32 @@ fn build_child_path(
 }
 
 #[cfg(any(test, unix))]
+fn is_safe_bare_bin_name(bin: &str) -> bool {
+    let bytes = bin.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+#[cfg(any(test, unix))]
+fn build_login_shell_probe_args(bin: &str) -> Option<Vec<OsString>> {
+    if !crate::harness_adapter::builtin::is_builtin_bin_exact(bin) || !is_safe_bare_bin_name(bin) {
+        return None;
+    }
+    Some(vec![
+        OsString::from("-lc"),
+        OsString::from(r#"command -v -- "$1""#),
+        OsString::from("x0x"),
+        OsString::from(bin),
+    ])
+}
+
+#[cfg(any(test, unix))]
 fn parse_login_shell_probe_output(bin: &str, stdout: &[u8]) -> Option<PathBuf> {
-    if !validate_harness_bin(bin) {
+    if !crate::harness_adapter::builtin::is_builtin_bin_exact(bin) {
         return None;
     }
     let text = std::str::from_utf8(stdout).ok()?;
@@ -299,7 +322,7 @@ where
     F: FnOnce(&'a str) -> Fut,
     Fut: std::future::Future<Output = Option<PathBuf>>,
 {
-    if !validate_harness_bin(bin) {
+    if !crate::harness_adapter::builtin::is_builtin_bin_exact(bin) {
         return None;
     }
     let cached = cache
@@ -347,11 +370,10 @@ fn resolve_login_shell() -> PathBuf {
 async fn probe_login_shell_bin(bin: &str) -> Option<PathBuf> {
     let cache = LOGIN_SHELL_BIN_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     probe_login_shell_bin_cached(cache, bin, |bin| async move {
+        let args = build_login_shell_probe_args(bin)?;
         let shell = resolve_login_shell();
-        let command_str = format!("command -v {bin}");
         let mut cmd = tokio::process::Command::new(&shell);
-        cmd.arg("-lc")
-            .arg(&command_str)
+        cmd.args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -385,6 +407,9 @@ where
     F: FnOnce(&'a str) -> Fut,
     Fut: std::future::Future<Output = Option<PathBuf>>,
 {
+    if !crate::harness_adapter::builtin::is_builtin_bin_exact(bin) {
+        return Err(Vec::new());
+    }
     match resolve_harness_bin_in(bin, bin_path, path_env, fallback_dirs) {
         Ok(path) => Ok(path),
         Err(searched) => {
@@ -406,7 +431,7 @@ impl<'a> From<&'a LocalHarnessEntry> for crate::harness_adapter::AdapterEntry<'a
         Self {
             label: &entry.label,
             bin: &entry.bin,
-            adapter: None,
+            adapter: entry.adapter.as_deref(),
             allow_foreign_wake: entry.allow_foreign_wake,
             foreign_wake_profile: entry.foreign_wake_profile,
         }
@@ -422,42 +447,27 @@ fn foreign_text_only_spec(bin: &str) -> Option<ForeignTextOnlyCliSpec> {
     crate::harness_adapter::foreign_text_only_spec_for_bin(bin)
 }
 
-fn same_owner_lockdown_args(bin: &str) -> &'static [&'static str] {
-    match bin {
-        // CLI flags are the primary lockdown and apply even with an explicit
-        // --cwd; the workdir .grok/config.toml is a second layer whose trust
-        // handling differs by Grok version.
-        "grok" => &[
-            "--permission-mode",
-            "dontAsk",
-            "--disable-web-search",
-            "--no-subagents",
-            "--disallowed-tools",
-            "run_terminal_command,search_replace,web_search,web_fetch,Agent",
-            "--deny",
-            "Bash",
-            "--deny",
-            "Edit",
-            "--deny",
-            "Write",
-            "--deny",
-            "WebFetch",
-            "--deny",
-            "WebSearch",
-            "--deny",
-            "MCPTool",
-            "--max-turns",
-            "8",
-        ],
-        "claude" => &[
-            "--permission-mode",
-            "dontAsk",
-            "--disallowedTools",
-            "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent",
-            "--strict-mcp-config",
-        ],
-        _ => &[],
+fn create_private_temp_dir(prefix: &str, err_msg: &str) -> std::io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    for _ in 0..8 {
+        let candidate = base.join(format!("{prefix}{}", uuid::Uuid::new_v4()));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        err_msg,
+    ))
 }
 
 struct ForeignWakeTempDir {
@@ -466,26 +476,11 @@ struct ForeignWakeTempDir {
 
 impl ForeignWakeTempDir {
     fn create() -> std::io::Result<Self> {
-        let base = std::env::temp_dir();
-        for _ in 0..8 {
-            let candidate = base.join(format!("x0x-foreign-wake-{}", uuid::Uuid::new_v4()));
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
+        create_private_temp_dir(
+            "x0x-foreign-wake-",
             "failed to allocate unique foreign wake temp directory",
-        ))
+        )
+        .map(|path| Self { path })
     }
 
     fn path(&self) -> &Path {
@@ -499,47 +494,126 @@ impl Drop for ForeignWakeTempDir {
     }
 }
 
+struct WakeScratchDir {
+    path: PathBuf,
+}
+
+impl WakeScratchDir {
+    fn create() -> std::io::Result<Self> {
+        create_private_temp_dir(
+            "x0x-wake-scratch-",
+            "failed to allocate unique wake scratch directory",
+        )
+        .map(|path| Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for WakeScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Debug)]
+enum CanonicalPlanError {
+    CanonicalizeCwd {
+        err: std::io::Error,
+        is_foreign: bool,
+    },
+    CanonicalizeScratch(std::io::Error),
+    Plan(crate::harness_adapter::PlanError),
+}
+
+impl CanonicalPlanError {
+    fn audit_outcome(&self) -> &'static str {
+        match self {
+            Self::CanonicalizeCwd {
+                is_foreign: true, ..
+            } => "temp_dir_error",
+            Self::CanonicalizeCwd {
+                is_foreign: false, ..
+            } => "cwd_error",
+            Self::CanonicalizeScratch(_) => "refused_invalid_scratch",
+            Self::Plan(err) => err.audit_outcome(),
+        }
+    }
+}
+
+impl std::fmt::Display for CanonicalPlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CanonicalizeCwd { err, .. } => write!(f, "cannot canonicalize cwd: {err}"),
+            Self::CanonicalizeScratch(err) => write!(f, "cannot canonicalize scratch dir: {err}"),
+            Self::Plan(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn canonicalize_and_plan_launch(
+    profile: &crate::harness_adapter::ResolvedProfile,
+    resolved_bin: &Path,
+    prompt: &str,
+    child_path: Option<&OsStr>,
+    foreign_spec: Option<ForeignTextOnlyCliSpec>,
+    raw_cwd: &Path,
+    raw_scratch: Option<&Path>,
+    env_lookup: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<crate::harness_adapter::LaunchPlan, CanonicalPlanError> {
+    let is_foreign = foreign_spec.is_some();
+    let canonical_cwd = std::fs::canonicalize(raw_cwd)
+        .map_err(|err| CanonicalPlanError::CanonicalizeCwd { err, is_foreign })?;
+    let canonical_scratch = match raw_scratch {
+        Some(path) => {
+            Some(std::fs::canonicalize(path).map_err(CanonicalPlanError::CanonicalizeScratch)?)
+        }
+        None => None,
+    };
+    let isolation = match foreign_spec {
+        Some(spec) => crate::harness_adapter::WakeIsolation::CrossOwnerTextOnly {
+            spec,
+            temp_cwd: &canonical_cwd,
+        },
+        None => crate::harness_adapter::WakeIsolation::SameOwner {
+            cwd: &canonical_cwd,
+        },
+    };
+    crate::harness_adapter::plan_launch(
+        profile,
+        &crate::harness_adapter::WakeInputs {
+            resolved_bin,
+            prompt,
+            child_path,
+            isolation,
+            scratch_dir: canonical_scratch.as_deref(),
+        },
+        env_lookup,
+    )
+    .map_err(CanonicalPlanError::Plan)
+}
+
+#[cfg(test)]
 fn build_foreign_scrubbed_env<F>(
     spec: ForeignTextOnlyCliSpec,
     child_path: Option<&OsStr>,
-    mut lookup_env: F,
+    lookup_env: F,
 ) -> Vec<(OsString, OsString)>
 where
-    F: FnMut(&str) -> Option<OsString>,
+    F: Fn(&str) -> Option<OsString>,
 {
-    let mut vars: Vec<(OsString, OsString)> = Vec::new();
-    let mut push_unique = |key: &str, value: OsString| {
-        let k = OsString::from(key);
-        if !vars.iter().any(|(existing, _)| existing == &k) {
-            vars.push((k, value));
-        }
-    };
-    if let Some(path) = child_path {
-        push_unique("PATH", path.to_os_string());
+    match crate::harness_adapter::env::cross_owner_env(
+        spec,
+        child_path,
+        Path::new("/tmp"),
+        &lookup_env,
+    ) {
+        Ok(crate::harness_adapter::EnvPlan::Cleared { set }) => set,
+        Ok(crate::harness_adapter::EnvPlan::Inherit { .. }) | Err(_) => Vec::new(),
     }
-    push_unique("X0X_HARNESS_WAKE", OsString::from("1"));
-    #[cfg(unix)]
-    const BASE_ENV_VARS: &[&str] = &["HOME", "USER", "XDG_CONFIG_HOME"];
-    #[cfg(windows)]
-    const BASE_ENV_VARS: &[&str] = &[
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "SYSTEMROOT",
-        "TEMP",
-        "TMP",
-    ];
-    for key in BASE_ENV_VARS {
-        if let Some(val) = lookup_env(key) {
-            push_unique(key, val);
-        }
-    }
-    for key in spec.auth_env_vars {
-        if let Some(val) = lookup_env(key) {
-            push_unique(key, val);
-        }
-    }
-    vars
 }
 
 fn is_rate_limited_audit_outcome(outcome: &str) -> bool {
@@ -1424,6 +1498,8 @@ pub(super) struct LocalHarnessEntry {
     pub group_id: String,
     pub bin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin_path: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
@@ -1457,6 +1533,8 @@ pub(super) struct RegisterHarnessRequest {
     pub group_id: String,
     pub bin: String,
     #[serde(default)]
+    pub adapter: Option<String>,
+    #[serde(default)]
     pub bin_path: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
@@ -1482,8 +1560,13 @@ pub(super) struct RegisterHarnessRequest {
 
 impl RegisterHarnessRequest {
     fn into_entry(self) -> LocalHarnessEntry {
+        let adapter = self.adapter.filter(|s| !s.is_empty());
+        let default_adapter_name = adapter.as_deref().unwrap_or_else(|| {
+            crate::harness_adapter::builtin::infer_builtin_for_bin(&self.bin)
+                .map_or("unknown", |p| p.name)
+        });
         let (default_allow, default_profile) =
-            x0x_api::harness::default_foreign_wake_for_bin(&self.bin);
+            crate::harness_adapter::default_cross_owner(default_adapter_name);
         let allow_foreign_wake = self.allow_foreign_wake.unwrap_or(default_allow);
         let foreign_wake_profile = match self.foreign_wake_profile {
             Some(profile) => profile,
@@ -1504,6 +1587,7 @@ impl RegisterHarnessRequest {
             sub_agent_id: self.sub_agent_id,
             group_id: self.group_id,
             bin: self.bin,
+            adapter,
             bin_path: self.bin_path,
             cwd: self.cwd,
             auto_wake: self.auto_wake,
@@ -4005,7 +4089,7 @@ fn check_foreign_contacts_with_machine(
         match sub_decision {
             x0x::trust::TrustDecision::RejectBlocked => return Err("refused_sender_blocked"),
             x0x::trust::TrustDecision::RejectMachineMismatch => {
-                return Err("refused_machine_mismatch")
+                return Err("refused_machine_mismatch");
             }
             _ => {}
         }
@@ -5698,7 +5782,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                 loop {
                     match rx.try_recv() {
                         Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
-                            continue
+                            continue;
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                         Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
@@ -6889,17 +6973,6 @@ async fn report_wake_failure_for_channel(
     .await;
 }
 
-enum HarnessLaunchMode<'a> {
-    SameOwner {
-        extra_args: &'static [&'static str],
-        cwd: &'a Path,
-    },
-    ForeignTextOnly {
-        spec: ForeignTextOnlyCliSpec,
-        temp_cwd: &'a Path,
-    },
-}
-
 #[cfg(test)]
 async fn run_harness_child(
     resolved_bin: &Path,
@@ -6910,27 +6983,48 @@ async fn run_harness_child(
 ) -> HarnessChildOutcome {
     let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let fallback = std::env::temp_dir();
-    run_harness_child_with_shutdown(
-        resolved_bin,
-        prompt,
-        child_path,
-        HarnessLaunchMode::SameOwner {
-            extra_args: &[],
-            cwd: cwd.unwrap_or(fallback.as_path()),
+    let profile = crate::harness_adapter::ResolvedProfile {
+        name: "test".to_string(),
+        bin: "claude".to_string(),
+        custom_bin_path: None,
+        verification: crate::harness_adapter::Verification::Legacy,
+        pre_args: Vec::new(),
+        same_owner_args: Vec::new(),
+        prompt: crate::harness_adapter::PromptInput::Argv {
+            flag: "-p".to_string(),
         },
-        timeout,
-        &mut shutdown_rx,
-        || async {},
-    )
-    .await
+        reply: crate::harness_adapter::ReplySource::Stdout,
+        session_marker_env: Vec::new(),
+        foreign_text_only: None,
+    };
+    let plan = match crate::harness_adapter::plan_launch(
+        &profile,
+        &crate::harness_adapter::WakeInputs {
+            resolved_bin,
+            prompt,
+            child_path,
+            isolation: crate::harness_adapter::WakeIsolation::SameOwner {
+                cwd: cwd.unwrap_or(fallback.as_path()),
+            },
+            scratch_dir: None,
+        },
+        &|_| None,
+    ) {
+        Ok(plan) => plan,
+        Err(e) => {
+            return HarnessChildOutcome::Failed {
+                kind: WakeFailureKind::SpawnError,
+                exit_code: None,
+                stderr: String::new(),
+                spawn_error: Some(e.to_string()),
+            };
+        }
+    };
+    run_harness_child_with_shutdown(&plan, timeout, &mut shutdown_rx, || async {}).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_harness_child_with_shutdown<S, SFut>(
-    resolved_bin: &Path,
-    prompt: &str,
-    child_path: Option<&OsStr>,
-    launch_mode: HarnessLaunchMode<'_>,
+    plan: &crate::harness_adapter::LaunchPlan,
     timeout: Duration,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
     on_spawn: S,
@@ -6939,32 +7033,30 @@ where
     S: FnOnce() -> SFut,
     SFut: std::future::Future<Output = ()>,
 {
-    let mut cmd = tokio::process::Command::new(resolved_bin);
-    match launch_mode {
-        HarnessLaunchMode::SameOwner { extra_args, cwd } => {
-            cmd.args(extra_args)
-                .arg("-p")
-                .arg(prompt)
-                .env("X0X_HARNESS_WAKE", "1")
-                .env_remove("CLAUDECODE")
-                .env_remove("CLAUDE_CODE_ENTRYPOINT");
-            if let Some(path) = child_path {
-                cmd.env("PATH", path);
-            }
-            cmd.current_dir(cwd);
-        }
-        HarnessLaunchMode::ForeignTextOnly { spec, temp_cwd } => {
-            cmd.args(spec.tools_off_flags).arg("-p").arg(prompt);
-            cmd.env_clear();
-            for (k, v) in build_foreign_scrubbed_env(spec, child_path, |key| std::env::var_os(key))
-            {
-                cmd.env(k, v);
-            }
-            cmd.current_dir(temp_cwd);
-        }
+    if *shutdown_rx.borrow() {
+        return HarnessChildOutcome::ShutdownInterrupted;
     }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+
+    if let Err(e) = plan.prepare_config_dir() {
+        return HarnessChildOutcome::Failed {
+            kind: WakeFailureKind::SpawnError,
+            exit_code: None,
+            stderr: String::new(),
+            spawn_error: Some(format!("failed to prepare config dir: {e}")),
+        };
+    }
+    if let Err(e) = plan.write_prompt_file() {
+        return HarnessChildOutcome::Failed {
+            kind: WakeFailureKind::SpawnError,
+            exit_code: None,
+            stderr: String::new(),
+            spawn_error: Some(format!("failed to write prompt file: {e}")),
+        };
+    }
+
+    let mut cmd = tokio::process::Command::new(&plan.program);
+    plan.apply(&mut cmd);
+    cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
@@ -6986,13 +7078,22 @@ where
 
     on_spawn().await;
 
+    let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let stdin_bytes = plan.stdin_bytes();
     let stderr_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let stderr_buf_reader = Arc::clone(&stderr_buf);
 
     let timed_outcome = {
         let wait_and_read = async {
+            let write_stdin = async {
+                if let (Some(mut pipe), Some(bytes)) = (stdin_pipe, stdin_bytes) {
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut pipe, bytes).await;
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut pipe).await;
+                    drop(pipe);
+                }
+            };
             let read_stdout = async {
                 let mut out = Vec::new();
                 if let Some(mut pipe) = stdout_pipe {
@@ -7021,7 +7122,8 @@ where
                     }
                 }
             };
-            let (status, stdout_bytes, ()) = tokio::join!(child.wait(), read_stdout, read_stderr);
+            let (status, (), stdout_bytes, ()) =
+                tokio::join!(child.wait(), write_stdin, read_stdout, read_stderr);
             (status, stdout_bytes)
         };
 
@@ -7056,16 +7158,72 @@ where
                     spawn_error: None,
                 };
             }
-            let reply = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
-            if reply.is_empty() {
-                return HarnessChildOutcome::Failed {
-                    kind: WakeFailureKind::EmptyOutput,
-                    exit_code: status.code(),
-                    stderr,
-                    spawn_error: None,
-                };
+            let file_bytes = if let Some(ref reply_path) = plan.reply_file {
+                let path = reply_path.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::harness_adapter::read_reply_file(&path)
+                })
+                .await
+                {
+                    Ok(Ok(bytes)) => Some(bytes),
+                    Ok(Err(err)) => {
+                        let combined = if stderr.is_empty() {
+                            err.to_string()
+                        } else {
+                            format!("{stderr}\n{err}")
+                        };
+                        return HarnessChildOutcome::Failed {
+                            kind: WakeFailureKind::EmptyOutput,
+                            exit_code: status.code(),
+                            stderr: combined,
+                            spawn_error: None,
+                        };
+                    }
+                    Err(join_err) => {
+                        let combined = if stderr.is_empty() {
+                            format!("reply reader task failed: {join_err}")
+                        } else {
+                            format!("{stderr}\nreply reader task failed: {join_err}")
+                        };
+                        return HarnessChildOutcome::Failed {
+                            kind: WakeFailureKind::EmptyOutput,
+                            exit_code: status.code(),
+                            stderr: combined,
+                            spawn_error: None,
+                        };
+                    }
+                }
+            } else {
+                None
+            };
+            match crate::harness_adapter::extract_reply(
+                &plan.reply_source,
+                &stdout_bytes,
+                file_bytes.as_deref(),
+            ) {
+                Ok(reply) => HarnessChildOutcome::Success { stdout: reply },
+                Err(crate::harness_adapter::ReplyError::EmptyOutput) => {
+                    HarnessChildOutcome::Failed {
+                        kind: WakeFailureKind::EmptyOutput,
+                        exit_code: status.code(),
+                        stderr,
+                        spawn_error: None,
+                    }
+                }
+                Err(err) => {
+                    let combined = if stderr.is_empty() {
+                        err.to_string()
+                    } else {
+                        format!("{stderr}\n{err}")
+                    };
+                    HarnessChildOutcome::Failed {
+                        kind: WakeFailureKind::EmptyOutput,
+                        exit_code: status.code(),
+                        stderr: combined,
+                        spawn_error: None,
+                    }
+                }
             }
-            HarnessChildOutcome::Success { stdout: reply }
         }
         Ok((Err(e), _)) => {
             let stderr = {
@@ -7096,27 +7254,9 @@ where
     }
 }
 
-enum HeadlessWakeLaunchProfile<'a> {
-    SameOwner {
-        cwd: &'a Path,
-    },
-    ForeignTextOnly {
-        spec: ForeignTextOnlyCliSpec,
-        temp_cwd: &'a Path,
-    },
-}
-
 /// Single headless harness launch seam shared by group and DM wakes.
-///
-/// The generic harness adapter track can swap the inner launcher behind this
-/// single function without duplicating group/DM wake orchestration.
-#[allow(clippy::too_many_arguments)]
 async fn launch_headless_harness<S, SFut>(
-    entry: &LocalHarnessEntry,
-    resolved_bin: &Path,
-    prompt: &str,
-    child_path: Option<&OsStr>,
-    profile: HeadlessWakeLaunchProfile<'_>,
+    plan: &crate::harness_adapter::LaunchPlan,
     timeout: Duration,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
     on_spawn: S,
@@ -7125,25 +7265,7 @@ where
     S: FnOnce() -> SFut,
     SFut: std::future::Future<Output = ()>,
 {
-    let launch_mode = match profile {
-        HeadlessWakeLaunchProfile::SameOwner { cwd } => HarnessLaunchMode::SameOwner {
-            extra_args: same_owner_lockdown_args(&entry.bin),
-            cwd,
-        },
-        HeadlessWakeLaunchProfile::ForeignTextOnly { spec, temp_cwd } => {
-            HarnessLaunchMode::ForeignTextOnly { spec, temp_cwd }
-        }
-    };
-    run_harness_child_with_shutdown(
-        resolved_bin,
-        prompt,
-        child_path,
-        launch_mode,
-        timeout,
-        shutdown_rx,
-        on_spawn,
-    )
-    .await
+    run_harness_child_with_shutdown(plan, timeout, shutdown_rx, on_spawn).await
 }
 
 #[cfg(test)]
@@ -7296,15 +7418,42 @@ where
 {
     let channel = reply_channel.audit_channel();
     let mut auth_source = initial_auth_source.clone();
+    let data_dir = registry.lock().await.data_dir();
     let adapter_entry = crate::harness_adapter::AdapterEntry::from(entry);
     let adapter = crate::harness_adapter::adapter_name(&adapter_entry);
-    let foreign_spec = if sender.same_owner {
-        if !validate_harness_bin(&entry.bin) {
-            tracing::warn!(harness = %entry.label, bin = %entry.bin, "refusing non-allowlisted harness binary");
-            let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
-            return false;
+    let (resolved_profile, foreign_spec) = if sender.same_owner {
+        match crate::harness_adapter::resolve_profile(&adapter_entry, data_dir.as_deref()) {
+            Ok(profile) => (profile, None),
+            Err(err) => {
+                let err_msg = err.to_string();
+                tracing::warn!(
+                    target: "x0x::harness::audit",
+                    harness = %entry.label,
+                    bin = %entry.bin,
+                    adapter = %adapter,
+                    sender_agent_id = %sender.full_id(),
+                    channel = %channel,
+                    outcome = %err.audit_outcome(),
+                    error = %err_msg,
+                    "refusing same-owner harness wake: adapter profile error"
+                );
+                report_wake_failure_with_channel(
+                    registry,
+                    &entry.label,
+                    sender,
+                    reply_channel,
+                    WakeFailureKind::SpawnError,
+                    None,
+                    "",
+                    Some(&err_msg),
+                    now_unix,
+                    send_failure_notice,
+                )
+                .await;
+                let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
+                return false;
+            }
         }
-        None
     } else {
         let Some(ref witness) = auth_witness else {
             emit_foreign_wake_audit_with_meta(
@@ -7326,8 +7475,8 @@ where
             let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
             return false;
         };
-        match crate::harness_adapter::cross_owner_gate(&adapter_entry, witness) {
-            Ok(spec) => Some(spec),
+        let spec = match crate::harness_adapter::cross_owner_gate(&adapter_entry, witness) {
+            Ok(spec) => spec,
             Err(r @ crate::harness_adapter::CrossOwnerRefusal::ProfileOff) => {
                 emit_foreign_wake_audit_with_meta(
                     registry,
@@ -7385,20 +7534,14 @@ where
                 let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
                 return false;
             }
-        }
-    };
-    let resolved_bin = match resolve_harness_bin_with_probe_in(
-        &entry.bin,
-        entry.bin_path.as_deref(),
-        path_env,
-        fallback_dirs,
-        probe,
-    )
-    .await
-    {
-        Ok(path) => path,
-        Err(searched_dirs) => {
-            if let Some(spec) = foreign_spec {
+        };
+        let profile = match crate::harness_adapter::resolve_profile(&adapter_entry, None) {
+            Ok(profile) => profile,
+            Err(err) => {
+                let reason = format!(
+                    "bin={:?} adapter={:?} failed profile resolution: {err}",
+                    entry.bin, adapter
+                );
                 emit_foreign_wake_audit_with_meta(
                     registry,
                     ForeignWakeAuditMeta {
@@ -7411,15 +7554,38 @@ where
                         channel,
                         auth_source: &auth_source,
                     },
-                    "binary_not_found",
+                    err.audit_outcome(),
                     now_unix,
                 )
                 .await;
+                report_wake_failure_with_channel(
+                    registry,
+                    &entry.label,
+                    sender,
+                    reply_channel,
+                    WakeFailureKind::ForeignWakeUnsupported,
+                    None,
+                    "",
+                    Some(&reason),
+                    now_unix,
+                    send_failure_notice,
+                )
+                .await;
+                let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
+                return false;
             }
+        };
+        (profile, Some(spec))
+    };
+    let resolved_bin = if let Some(ref custom_bin) = resolved_profile.custom_bin_path {
+        // Custom profiles require an explicit absolute bin_path and are never PATH-searched
+        // or login-shell probed (CROSS-OWNER item 7).
+        if is_executable_file(custom_bin) && is_safe_harness_bin_target(custom_bin) {
+            custom_bin.clone()
+        } else {
             let searched = format!(
-                "bin={:?}, searched={}",
-                entry.bin,
-                format_searched_dirs(&searched_dirs)
+                "custom bin_path={:?} is missing, not executable, or unsafe",
+                custom_bin.display()
             );
             report_wake_failure_with_channel(
                 registry,
@@ -7436,6 +7602,58 @@ where
             .await;
             let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
             return false;
+        }
+    } else {
+        match resolve_harness_bin_with_probe_in(
+            &entry.bin,
+            entry.bin_path.as_deref(),
+            path_env,
+            fallback_dirs,
+            probe,
+        )
+        .await
+        {
+            Ok(path) => path,
+            Err(searched_dirs) => {
+                if let Some(spec) = foreign_spec {
+                    emit_foreign_wake_audit_with_meta(
+                        registry,
+                        ForeignWakeAuditMeta {
+                            harness_label: &entry.label,
+                            bin: &entry.bin,
+                            adapter,
+                            sender_agent_id: sender.full_id(),
+                            profile: entry.foreign_wake_profile,
+                            tools_off_flags: spec.tools_off_flags,
+                            channel,
+                            auth_source: &auth_source,
+                        },
+                        "binary_not_found",
+                        now_unix,
+                    )
+                    .await;
+                }
+                let searched = format!(
+                    "bin={:?}, searched={}",
+                    entry.bin,
+                    format_searched_dirs(&searched_dirs)
+                );
+                report_wake_failure_with_channel(
+                    registry,
+                    &entry.label,
+                    sender,
+                    reply_channel,
+                    WakeFailureKind::BinaryNotFound,
+                    None,
+                    "",
+                    Some(&searched),
+                    now_unix,
+                    send_failure_notice,
+                )
+                .await;
+                let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
+                return false;
+            }
         }
     };
 
@@ -7526,7 +7744,7 @@ where
                         "configured harness cwd is missing or not a directory; falling back to locked-down workdir"
                     );
                 }
-                let Some(data_dir) = registry.lock().await.data_dir() else {
+                let Some(data_dir) = data_dir.as_deref() else {
                     report_wake_failure_with_channel(
                         registry,
                         &entry.label,
@@ -7545,7 +7763,7 @@ where
                     return false;
                 };
                 match x0x_client::harness_workdir::ensure_harness_workdir(
-                    &data_dir,
+                    data_dir,
                     &entry.label,
                     &entry.bin,
                 ) {
@@ -7584,18 +7802,13 @@ where
         reply_channel.is_dm(),
     );
     let child_path = build_child_path_with(&resolved_bin, path_env, fallback_dirs);
-    let launch_profile = match (
+    let raw_cwd = match (
         foreign_spec,
         foreign_temp_dir.as_ref(),
         same_owner_cwd.as_deref(),
     ) {
-        (Some(spec), Some(temp_dir), _) => HeadlessWakeLaunchProfile::ForeignTextOnly {
-            spec,
-            temp_cwd: temp_dir.path(),
-        },
-        (None, None, Some(cwd)) if sender.same_owner => {
-            HeadlessWakeLaunchProfile::SameOwner { cwd }
-        }
+        (Some(_), Some(temp_dir), _) => temp_dir.path(),
+        (None, None, Some(cwd)) if sender.same_owner => cwd,
         _ => {
             tracing::error!(
                 harness = %entry.label,
@@ -7606,6 +7819,109 @@ where
                 has_same_owner_cwd = same_owner_cwd.is_some(),
                 "unreachable harness launch-mode state; aborting wake without spawning"
             );
+            let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
+            return false;
+        }
+    };
+    let scratch_dir = if resolved_profile.needs_scratch() {
+        match WakeScratchDir::create() {
+            Ok(dir) => Some(dir),
+            Err(err) => {
+                if let Some(spec) = foreign_spec {
+                    emit_foreign_wake_audit_with_meta(
+                        registry,
+                        ForeignWakeAuditMeta {
+                            harness_label: &entry.label,
+                            bin: &entry.bin,
+                            adapter,
+                            sender_agent_id: sender.full_id(),
+                            profile: entry.foreign_wake_profile,
+                            tools_off_flags: spec.tools_off_flags,
+                            channel,
+                            auth_source: &auth_source,
+                        },
+                        "scratch_dir_error",
+                        now_unix,
+                    )
+                    .await;
+                }
+                let extra = format!("scratch_dir_error={err}");
+                report_wake_failure_with_channel(
+                    registry,
+                    &entry.label,
+                    sender,
+                    reply_channel,
+                    WakeFailureKind::SpawnError,
+                    None,
+                    "",
+                    Some(&extra),
+                    now_unix,
+                    send_failure_notice,
+                )
+                .await;
+                let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
+                return false;
+            }
+        }
+    } else {
+        None
+    };
+    let plan = match canonicalize_and_plan_launch(
+        &resolved_profile,
+        &resolved_bin,
+        &prompt,
+        child_path.as_deref(),
+        foreign_spec,
+        raw_cwd,
+        scratch_dir.as_ref().map(|d| d.path()),
+        &|key| std::env::var_os(key),
+    ) {
+        Ok(plan) => plan,
+        Err(err) => {
+            if let Some(spec) = foreign_spec {
+                emit_foreign_wake_audit_with_meta(
+                    registry,
+                    ForeignWakeAuditMeta {
+                        harness_label: &entry.label,
+                        bin: &entry.bin,
+                        adapter,
+                        sender_agent_id: sender.full_id(),
+                        profile: entry.foreign_wake_profile,
+                        tools_off_flags: spec.tools_off_flags,
+                        channel,
+                        auth_source: &auth_source,
+                    },
+                    err.audit_outcome(),
+                    now_unix,
+                )
+                .await;
+            } else {
+                tracing::warn!(
+                    target: "x0x::harness::audit",
+                    harness = %entry.label,
+                    bin = %entry.bin,
+                    adapter = %adapter,
+                    sender_agent_id = %sender.full_id(),
+                    channel = %channel,
+                    outcome = %err.audit_outcome(),
+                    error = %err,
+                    "refusing same-owner harness wake: launch planning failed"
+                );
+            }
+            let extra = format!("plan_error={err}");
+            report_wake_failure_with_channel(
+                registry,
+                &entry.label,
+                sender,
+                reply_channel,
+                WakeFailureKind::SpawnError,
+                None,
+                "",
+                Some(&extra),
+                now_unix,
+                send_failure_notice,
+            )
+            .await;
             let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
             return false;
         }
@@ -7622,11 +7938,7 @@ where
         started_unix: now_unix,
     };
     let child_outcome = launch_headless_harness(
-        entry,
-        &resolved_bin,
-        &prompt,
-        child_path.as_deref(),
-        launch_profile,
+        &plan,
         Duration::from_secs(WAKE_TIMEOUT_SECS),
         shutdown_rx,
         || async {
@@ -7645,6 +7957,7 @@ where
         },
     )
     .await;
+    drop(scratch_dir);
     drop(foreign_temp_dir);
 
     let mut reply = match child_outcome {
@@ -8380,6 +8693,41 @@ fn validate_wake_budget_pair(
     Ok(())
 }
 
+fn format_adapter_registration_error(
+    err: &crate::harness_adapter::AdapterError,
+    data_dir: Option<&Path>,
+) -> String {
+    use crate::harness_adapter::{AdapterError, CustomProfileError};
+    let builtins = crate::harness_adapter::builtin::builtin_bins_display();
+    let custom_hint = match data_dir {
+        Some(dir) => format!(
+            "{}/{}/<name>.toml",
+            dir.display(),
+            crate::harness_adapter::custom::CUSTOM_PROFILES_DIR
+        ),
+        None => format!(
+            "<data_dir>/{}/<name>.toml",
+            crate::harness_adapter::custom::CUSTOM_PROFILES_DIR
+        ),
+    };
+    match err {
+        AdapterError::UnsupportedBin(bin) => format!(
+            "unsupported harness bin {bin:?}; built-in bins are [{builtins}], or configure a custom profile at {custom_hint}"
+        ),
+        AdapterError::UnverifiedRequiresExplicitAdapter { bin } => format!(
+            "harness bin {bin:?} is unverified and requires explicit adapter = {bin:?}; built-in bins are [{builtins}], or configure a custom profile at {custom_hint}"
+        ),
+        AdapterError::UnknownAdapter(name) => format!(
+            "unknown harness adapter {name:?}; built-in bins are [{builtins}], or configure a custom profile at {custom_hint}"
+        ),
+        AdapterError::CustomProfile(CustomProfileError::NotFound(path)) => format!(
+            "custom harness profile not found at {} (expected {custom_hint}); built-in bins are [{builtins}]",
+            path.display()
+        ),
+        other => other.to_string(),
+    }
+}
+
 /// `POST /owner/harnesses` — register or update a local harness in the bundled supervisor.
 pub(super) async fn owner_harnesses_register(
     State(state): State<Arc<AppState>>,
@@ -8392,23 +8740,50 @@ pub(super) async fn owner_harnesses_register(
             "owner-admin endpoints require the durable API token",
         );
     }
-    let entry = req.into_entry();
+    let mut entry = req.into_entry();
     if !validate_label(&entry.label) {
         return api_error(StatusCode::BAD_REQUEST, "invalid harness label");
     }
     if crate::server::parse_agent_id_hex(&entry.sub_agent_id).is_err() {
         return api_error(StatusCode::BAD_REQUEST, "invalid sub_agent_id");
     }
-    if !validate_harness_bin(&entry.bin) {
+    let data_dir = state.harness_registry.lock().await.data_dir();
+    let resolved_profile = match crate::harness_adapter::resolve_profile(
+        &crate::harness_adapter::AdapterEntry::from(&entry),
+        data_dir.as_deref(),
+    ) {
+        Ok(profile) => profile,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format_adapter_registration_error(&err, data_dir.as_deref()),
+            );
+        }
+    };
+    if entry.foreign_wake_profile == ForeignWakeProfile::TextOnly
+        && resolved_profile.foreign_text_only.is_none()
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
             format!(
-                "harness bin must be one of the allowlisted bare names: {:?}",
-                ALLOWED_HARNESS_BINS
+                "harness adapter {:?} has no verified text-only spec for cross-owner wake",
+                resolved_profile.name
             ),
         );
     }
-    if let Some(ref bin_path) = entry.bin_path {
+    if let Some(ref custom_bin_path) = resolved_profile.custom_bin_path {
+        if !is_executable_file(custom_bin_path) || !is_safe_harness_bin_target(custom_bin_path) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "custom adapter {:?} bin_path {:?} must be an existing safe executable file",
+                    resolved_profile.name,
+                    custom_bin_path.display()
+                ),
+            );
+        }
+        entry.bin_path = None;
+    } else if let Some(ref bin_path) = entry.bin_path {
         if !validate_harness_bin_path(&entry.bin, Path::new(bin_path)) {
             return api_error(
                 StatusCode::BAD_REQUEST,
@@ -8531,8 +8906,9 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use x0x_api::harness::harness_bin_name_matches_for_platform;
+    use x0x_api::harness::{harness_bin_name_matches_for_platform, ALLOWED_HARNESS_BINS};
 
+    mod adapter_wire;
     mod dm_wake;
     mod foreign_wake_hardening;
     mod issue2474_same_owner;
@@ -8547,6 +8923,7 @@ mod tests {
             sub_agent_id: "aa".repeat(32),
             group_id: "g1".to_string(),
             bin: "claude".to_string(),
+            adapter: None,
             bin_path: None,
             cwd: None,
             auto_wake: true,
@@ -8885,6 +9262,7 @@ mod tests {
             sub_agent_id: "cc".repeat(32),
             group_id: "g1".to_string(),
             bin: "claude".to_string(),
+            adapter: None,
             bin_path: None,
             cwd: None,
             auto_wake: true,
@@ -9343,6 +9721,7 @@ mod tests {
             sub_agent_id: sub_agent_id.to_string(),
             group_id: group_id.to_string(),
             bin: "claude".to_string(),
+            adapter: None,
             bin_path: None,
             cwd: None,
             auto_wake: true,
@@ -9997,6 +10376,7 @@ mod tests {
             sub_agent_id: "aa".repeat(32),
             group_id: "g1".to_string(),
             bin: "claude".to_string(),
+            adapter: None,
             bin_path: None,
             cwd: None,
             auto_wake: true,
@@ -11090,6 +11470,7 @@ mod tests {
             sub_agent_id: "aa".repeat(32),
             group_id: "g1".to_string(),
             bin: "claude".to_string(),
+            adapter: None,
             bin_path: Some("/nonexistent/bin/claude".to_string()),
             cwd: None,
             auto_wake: true,
@@ -13730,6 +14111,7 @@ mod tests {
                         sub_agent_id: "aa".repeat(32),
                         group_id: "g1".to_string(),
                         bin: bin.to_string(),
+                        adapter: None,
                         bin_path: Some(bin_path),
                         cwd: None,
                         auto_wake: true,
@@ -13870,6 +14252,7 @@ mod tests {
                     sub_agent_id: "11".repeat(32),
                     group_id: "g1".to_string(),
                     bin: "claude".to_string(),
+                    adapter: None,
                     bin_path: Some(fake_claude.display().to_string()),
                     cwd: Some(configured_cwd.path().display().to_string()),
                     auto_wake: true,
@@ -13977,7 +14360,9 @@ mod tests {
         );
         assert_eq!(
             events[0].get("tools_off_flags").map(String::as_str),
-            Some("--safe-mode --setting-sources \"\" --tools \"\" --strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode plan")
+            Some(
+                "--safe-mode --setting-sources \"\" --tools \"\" --strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode plan"
+            )
         );
         assert_eq!(events[0].get("outcome").map(String::as_str), Some("ok"));
         let serialized = format!("{:?}", events[0]);
@@ -14036,6 +14421,7 @@ mod tests {
                     sub_agent_id: "33".repeat(32),
                     group_id: "g1".to_string(),
                     bin: "grok".to_string(),
+                    adapter: None,
                     bin_path: Some(fake_grok.display().to_string()),
                     cwd: Some(owner_cwd.path().display().to_string()),
                     auto_wake: true,
@@ -14083,7 +14469,9 @@ mod tests {
 
         let argv_raw = std::fs::read_to_string(&argv_file).unwrap();
         let argv_lines: Vec<&str> = argv_raw.lines().collect();
-        let expected_prefix = same_owner_lockdown_args("grok");
+        let expected_prefix = crate::harness_adapter::builtin::infer_builtin_for_bin("grok")
+            .unwrap()
+            .same_owner_args;
         assert!(argv_lines.len() > expected_prefix.len() + 1);
         assert_eq!(&argv_lines[..expected_prefix.len()], expected_prefix);
         assert!(
@@ -14686,6 +15074,7 @@ mod tests {
                     sub_agent_id: "aa".repeat(32),
                     group_id: "g1".to_string(),
                     bin: "grok".to_string(),
+                    adapter: None,
                     bin_path: None,
                     cwd: None,
                     auto_wake: true,
@@ -14792,6 +15181,7 @@ mod tests {
                 sub_agent_id: "33".repeat(32),
                 group_id: "g1".to_string(),
                 bin: bin.to_string(),
+                adapter: None,
                 bin_path: Some(fake_bin.display().to_string()),
                 cwd: configured_cwd_missing.then(|| missing_cwd.display().to_string()),
                 auto_wake: true,
@@ -14849,7 +15239,9 @@ mod tests {
 
             let argv_raw = std::fs::read_to_string(&argv_file).unwrap();
             let argv_lines: Vec<&str> = argv_raw.lines().collect();
-            let expected_prefix = same_owner_lockdown_args(bin);
+            let expected_prefix = crate::harness_adapter::builtin::infer_builtin_for_bin(bin)
+                .unwrap()
+                .same_owner_args;
             assert!(argv_lines.len() > expected_prefix.len() + 1);
             assert_eq!(&argv_lines[..expected_prefix.len()], expected_prefix);
             assert_eq!(argv_lines[expected_prefix.len()], "-p");
@@ -14912,6 +15304,7 @@ mod tests {
                 sub_agent_id: "33".repeat(32),
                 group_id: "g1".to_string(),
                 bin: "grok".to_string(),
+                adapter: None,
                 bin_path: Some(fake_grok.display().to_string()),
                 cwd: None,
                 auto_wake: true,
@@ -15038,6 +15431,7 @@ mod tests {
             sub_agent_id: target_sub.clone(),
             group_id: "g-foreign-recover".to_string(),
             bin: "claude".to_string(),
+            adapter: None,
             bin_path: Some(fake_claude.to_string_lossy().into_owned()),
             cwd: Some(configured_cwd.path().to_string_lossy().into_owned()),
             auto_wake: true,
@@ -15179,6 +15573,7 @@ mod tests {
             sub_agent_id,
             group_id: "g1".to_string(),
             bin: "claude".to_string(),
+            adapter: None,
             bin_path: None,
             cwd: None,
             auto_wake: true,

@@ -98,6 +98,8 @@ pub(crate) struct BuiltinProfile {
 /// Closed table of all 10 built-in adapter profiles (`claude`, `gemini`, `grok`,
 /// `agy`, `pi`, `omp`, `codex`, `droid`, `amp`, `legacy`).
 pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
+    // Lockdown: claude.help:151-154 (--permission-mode dontAsk), claude.help:81 (--disallowedTools),
+    // claude.help:230 (--strict-mcp-config), claude.help:171 (-p); plus workdir .claude/settings.json.
     BuiltinProfile {
         name: "claude",
         bin: "claude",
@@ -144,21 +146,29 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
             config_dir_env: None,
         }),
     },
+    // Lockdown: gemini.help:25 (--approval-mode default pins deny-on-ask in headless -p mode against
+    // a user settings.json that sets yolo or auto_edit; --approval-mode plan is avoided because
+    // plan mode can auto-exit to yolo in headless mode and is unverified headless), gemini.help:19 (-p).
+    // No verified CLI flag safely disables web/MCP/extensions (--allowed-mcp-server-names and
+    // --extensions at gemini.help:30,32 are yargs [array] flags without documented empty-list syntax).
     BuiltinProfile {
         name: "gemini",
         bin: "gemini",
         infer_from_bin: true,
         verification: Verification::Verified {
             version: "0.46.0",
-            help_citation: "gemini.help:19",
+            help_citation: "gemini.help:19,25",
         },
         pre_args: &[],
-        same_owner_args: &[],
+        same_owner_args: &["--approval-mode", "default"],
         prompt: StaticPromptInput::Argv { flag: "-p" },
         reply: StaticReplySource::Stdout,
         session_marker_env: &[],
         foreign_text_only: None,
     },
+    // Lockdown: grok.help:102-105 (--permission-mode dontAsk), grok.help:37 (--disable-web-search),
+    // grok.help:82 (--no-subagents), grok.help:40 (--disallowed-tools), grok.help:34 (--deny),
+    // grok.help:67 (--max-turns), grok.help:99 (-p); plus workdir .grok/config.toml.
     BuiltinProfile {
         name: "grok",
         bin: "grok",
@@ -195,21 +205,27 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         session_marker_env: &["GROK_HOOK_EVENT"],
         foreign_text_only: None,
     },
+    // Lockdown: agy.help:8 (--disable-slash-commands), agy.help:19-21 (-p, default text output);
+    // no verified lockdown flag for tools/shell/edit; mode plan unverified headless (and no verified
+    // CLI flag disables web or MCP tools, agy.help:1-50).
     BuiltinProfile {
         name: "agy",
         bin: "agy",
         infer_from_bin: true,
         verification: Verification::Verified {
             version: "1.5.32",
-            help_citation: "agy.help:19-21",
+            help_citation: "agy.help:8,19-21",
         },
         pre_args: &[],
-        same_owner_args: &[],
+        same_owner_args: &["--disable-slash-commands"],
         prompt: StaticPromptInput::Argv { flag: "-p" },
         reply: StaticReplySource::Stdout,
         session_marker_env: &[],
         foreign_text_only: None,
     },
+    // Lockdown: pi.help:22 (--mode text), pi.help:30 (--no-session), pi.help:54 (--no-approve),
+    // pi.help:55 (--offline), pi.help:36-37,109,164-171 (--tools read,grep,find,ls read-only allowlist),
+    // pi.help:23 (-p).
     BuiltinProfile {
         name: "pi",
         bin: "pi",
@@ -233,6 +249,9 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         session_marker_env: &[],
         foreign_text_only: None,
     },
+    // Lockdown: omp.help:31 (--mode=text), omp.help:43 (--no-session), omp.help:68 (--no-title),
+    // omp.help:49 (--no-lsp), omp.help:45 (--no-tools -> only --tools, no MCP/LSP/extensions),
+    // omp.help:51,250-256 (--tools=read,grep,glob read-only allowlist), omp.help:34 (-p).
     BuiltinProfile {
         name: "omp",
         bin: "omp",
@@ -255,6 +274,10 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         session_marker_env: &[],
         foreign_text_only: None,
     },
+    // Lockdown: codex.help:10 (exec), codex-exec.help:53-56 (--sandbox read-only),
+    // codex-exec.help:81 (--skip-git-repo-check), codex-exec.help:84 (--ephemeral),
+    // codex-exec.help:96-100 (--color never), codex-exec.help:105 (--output-last-message),
+    // codex-exec.help:13-16 (stdin '-'). No verified CLI flag disables MCP while keeping user model config.
     BuiltinProfile {
         name: "codex",
         bin: "codex",
@@ -281,6 +304,9 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         session_marker_env: &[],
         foreign_text_only: None,
     },
+    // Lockdown: droid.help:11 (exec), droid-exec.help:24-35 (default is read-only mode),
+    // droid-exec.help:9 (--output-format text), droid-exec.help:18,128 (--disabled-tools execute-cli),
+    // droid-exec.help:11 (-f). No verified CLI flag disables web or MCP tools.
     BuiltinProfile {
         name: "droid",
         bin: "droid",
@@ -296,6 +322,9 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         session_marker_env: &[],
         foreign_text_only: None,
     },
+    // Lockdown: no verified CLI lockdown flag — amp is not installed locally and docs state
+    // "Amp does not ask for approval before running tools" (amp.docs.md:10-26,649,723-725);
+    // never inferred from bin and requires explicit adapter = "amp".
     BuiltinProfile {
         name: "amp",
         bin: "amp",
@@ -310,6 +339,7 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         session_marker_env: &[],
         foreign_text_only: None,
     },
+    // Lockdown: no verified CLI lockdown flag (frozen legacy fallback for cursor; no cursor.help captured).
     BuiltinProfile {
         name: "legacy",
         bin: "cursor",
@@ -324,6 +354,8 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
     },
 ];
 
+pub(crate) use x0x_api::harness::{builtin_bins_display, is_builtin_bin_exact};
+
 /// Looks up a built-in profile by canonical adapter `name`.
 pub(crate) fn find_builtin(name: &str) -> Option<&'static BuiltinProfile> {
     BUILTIN_PROFILES.iter().find(|p| p.name == name)
@@ -333,9 +365,8 @@ pub(crate) fn find_builtin(name: &str) -> Option<&'static BuiltinProfile> {
 ///
 /// Unverified profiles (such as `amp`) have `infer_from_bin == false` and are never inferred.
 pub(crate) fn infer_builtin_for_bin(bin: &str) -> Option<&'static BuiltinProfile> {
-    BUILTIN_PROFILES
-        .iter()
-        .find(|p| p.infer_from_bin && p.bin == bin)
+    let name = x0x_api::harness::infer_adapter_for_bin(bin)?;
+    find_builtin(name).filter(|p| p.infer_from_bin && p.bin == bin)
 }
 
 /// Returns whether `name` matches any built-in adapter profile name.
@@ -345,9 +376,9 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
 
 /// Returns whether `bin` matches any built-in executable name (case-insensitive).
 pub(crate) fn is_builtin_bin(bin: &str) -> bool {
-    BUILTIN_PROFILES
+    x0x_api::harness::ALLOWED_HARNESS_BINS
         .iter()
-        .any(|p| p.bin.eq_ignore_ascii_case(bin))
+        .any(|b| b.eq_ignore_ascii_case(bin))
 }
 
 /// Returns the deduplicated union of `session_marker_env` across all built-in profiles.
@@ -379,6 +410,7 @@ pub(crate) fn all_builtin_auth_env_vars() -> Vec<&'static str> {
 }
 
 /// Looks up the cross-owner text-only spec for an inferred built-in `bin` name.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn foreign_text_only_spec_for_bin(bin: &str) -> Option<ForeignTextOnlySpec> {
     infer_builtin_for_bin(bin).and_then(|p| p.foreign_text_only)
 }
