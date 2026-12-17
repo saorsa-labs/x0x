@@ -198,10 +198,68 @@ pub async fn create(
     from_seed_hex: Option<&str>,
     rotate_owner: bool,
 ) -> Result<PathBuf> {
+    create_with_data_dir(output, None, from_seed_hex, rotate_owner)
+        .await
+        .map(|(path, _)| path)
+}
+
+/// Summary of foreign-owner sync entries quarantined during an owner change.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct QuarantineReport {
+    /// Quarantine directory path when one or more items were moved.
+    pub quarantine_dir: Option<PathBuf>,
+    /// Number of register records moved.
+    pub records_moved: usize,
+    /// Number of device enrollments moved.
+    pub enrollments_moved: usize,
+    /// Number of pending profile-apply entries moved.
+    pub pending_applies_moved: usize,
+    /// Number of pending journal-intent entries moved.
+    pub journal_intents_moved: usize,
+}
+
+impl QuarantineReport {
+    /// Total number of quarantined items across all sync files.
+    #[must_use]
+    pub fn total_moved(&self) -> usize {
+        self.records_moved
+            + self.enrollments_moved
+            + self.pending_applies_moved
+            + self.journal_intents_moved
+    }
+}
+
+impl From<crate::owner_sync::QuarantineSummary> for QuarantineReport {
+    fn from(s: crate::owner_sync::QuarantineSummary) -> Self {
+        Self {
+            quarantine_dir: s.quarantine_dir,
+            records_moved: s.records_moved,
+            enrollments_moved: s.enrollments_moved,
+            pending_applies_moved: s.pending_applies_moved,
+            journal_intents_moved: s.journal_intents_moved,
+        }
+    }
+}
+
+/// Create or rotate a user identity keypair, quarantining foreign-owner sync state under `data_dir` on `--rotate-owner`.
+pub async fn create_with_data_dir(
+    output: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    from_seed_hex: Option<&str>,
+    rotate_owner: bool,
+) -> Result<(PathBuf, Option<QuarantineReport>)> {
+    let custom_output = output.is_some();
     let path = match output {
         Some(path) => path,
         None => default_user_key_path()?,
     };
+    let sync_data_dir = data_dir.or_else(|| {
+        if custom_output {
+            path.parent().map(std::path::Path::to_path_buf)
+        } else {
+            x0x_client::rider::resolve_data_dir(None).ok()
+        }
+    });
 
     let keypair = match from_seed_hex {
         Some(hex_seed) => {
@@ -280,6 +338,22 @@ pub async fn create(
         .await
         .with_context(|| format!("failed to write user keypair to {}", path.display()))?;
 
+    let quarantined = if rotate_owner {
+        match sync_data_dir.as_deref() {
+            Some(dir) => Some(
+                crate::owner_sync::quarantine_foreign_owner_state(dir, &keypair.user_id())
+                    .await
+                    .map(QuarantineReport::from)
+                    .map_err(|e| {
+                        anyhow::anyhow!("failed to quarantine foreign owner sync state: {e}")
+                    })?,
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
+
     // Record (or re-affirm) the owner. A rotation keeps the recorded
     // human_name — the name belongs to whoever manages the install and can
     // be changed separately via `PUT /profile`.
@@ -292,7 +366,7 @@ pub async fn create(
         .await
         .with_context(|| format!("failed to write owner profile to {}", owner_path.display()))?;
 
-    Ok(path)
+    Ok((path, quarantined))
 }
 
 /// Report produced by `x0x user-id inspect`.
@@ -636,6 +710,88 @@ mod tests {
         assert!(
             notice.contains("`x0x --name alice stop`, then `x0x --name alice start`"),
             "{notice}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rotate_owner_quarantines_foreign_sync_state_and_preserves_new_owner_enrollments() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let key_path = temp_dir.path().join("user.key");
+        let data_dir = temp_dir.path().join("data");
+        create_with_data_dir(
+            Some(key_path.clone()),
+            Some(data_dir.clone()),
+            Some(SEED_A),
+            false,
+        )
+        .await
+        .unwrap();
+        let old_owner = load_user_keypair_from(&key_path).await.unwrap();
+        let new_owner_seed = hex::decode(SEED_B).unwrap();
+        let new_owner =
+            UserKeypair::from_seed(new_owner_seed.as_slice().try_into().unwrap()).unwrap();
+
+        let store = crate::owner_sync::OwnerSyncStore::load(&data_dir)
+            .await
+            .unwrap();
+        let foreign_rec = crate::owner_sync::VersionedRecord::sign(
+            crate::owner_sync::SyncKind::MachineNames,
+            &hex::encode([0x11u8; 32]),
+            &crate::owner_sync::SyncValue::MachineNames {
+                display_name: Some("old".to_string()),
+                machine_name: None,
+            },
+            crate::owner_sync::RecordClock {
+                version: 1,
+                signed_at_ms: 1_000,
+                writer_machine: [0x11; 32],
+            },
+            &old_owner,
+        )
+        .unwrap();
+        store
+            .commit_batch(vec![foreign_rec], &old_owner.user_id())
+            .await
+            .unwrap();
+        store
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    x0x_identity::identity::MachineId([0x22; 32]),
+                    &new_owner,
+                    2_000,
+                    None,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        drop(store);
+
+        let (_, quarantined) =
+            create_with_data_dir(Some(key_path), Some(data_dir.clone()), Some(SEED_B), true)
+                .await
+                .unwrap();
+        let summary = quarantined.expect("rotate returns summary");
+        assert_eq!(summary.records_moved, 1);
+        assert_eq!(summary.enrollments_moved, 0);
+
+        let reloaded = crate::owner_sync::OwnerSyncStore::load(&data_dir)
+            .await
+            .unwrap();
+        assert!(reloaded
+            .stored_value(
+                crate::owner_sync::SyncKind::MachineNames,
+                &hex::encode([0x11u8; 32]),
+            )
+            .await
+            .is_none());
+        assert!(
+            reloaded
+                .is_enrolled(
+                    &x0x_identity::identity::MachineId([0x22; 32]),
+                    &new_owner.user_id(),
+                )
+                .await
         );
     }
 }

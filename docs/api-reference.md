@@ -1719,6 +1719,12 @@ open the sync gate; non-enrolled machines are refused at stream accept.
 names that device), and `null` when no record holds this enrollment yet (the
 next sync pass writes it).
 
+When `last_session_ok` is `false`, each device entry may include the optional
+additive field `last_session_error_class` (omitted when none or when
+`last_session_ok` is `true` / `null`), distinguishing `"hello_owner_mismatch"`
+(peer `Hello` carried a different `UserId`) from `"record_owner_mismatch"`
+(inbound record failed `verify_owner`).
+
 **POST /sync/devices/enroll** request — `machine_id` optional (64-hex;
 omitted = enroll THIS machine), `ttl_secs` optional (bounds the enrollment's
 lifetime; omitted = until deleted). Response: `machine_id`, `enrolled_at_ms`,

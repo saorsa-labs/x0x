@@ -3140,24 +3140,63 @@ async fn run(
                     }
                     (None, None) => None,
                 };
-                let resolved =
-                    commands::user_id::create(output, from_seed.as_deref(), *rotate_owner).await?;
+                let data_dir = match (&path, name) {
+                    (Some(p), None)
+                        if commands::user_id::default_user_key_path().ok().as_deref()
+                            == Some(p.as_path()) =>
+                    {
+                        Some(x0x_client::rider::resolve_data_dir(None)?)
+                    }
+                    (Some(p), Some(instance))
+                        if commands::user_id::instance_user_key_path(instance)
+                            .ok()
+                            .as_deref()
+                            == Some(p.as_path()) =>
+                    {
+                        Some(x0x_client::rider::resolve_data_dir(Some(instance))?)
+                    }
+                    (Some(p), _) => p.parent().map(std::path::Path::to_path_buf),
+                    (None, _) => Some(x0x_client::rider::resolve_data_dir(name)?),
+                };
+                let (resolved, quarantined) = commands::user_id::create_with_data_dir(
+                    output,
+                    data_dir,
+                    from_seed.as_deref(),
+                    *rotate_owner,
+                )
+                .await?;
                 // x0xd loads the key only at start-up, so say
                 // when a running daemon needs a restart, and ask for a backup.
                 let running = commands::user_id::daemon_running(name);
                 match format {
-                    OutputFormat::Json => x0x::cli::print_value(
-                        format,
-                        &serde_json::json!({
+                    OutputFormat::Json => {
+                        let mut obj = serde_json::json!({
                             "path": resolved.to_string_lossy(),
                             "restart_required": running,
-                        }),
-                    ),
+                        });
+                        if let Some(q) = quarantined.as_ref().filter(|q| q.total_moved() > 0) {
+                            obj["quarantined"] = serde_json::to_value(q)?;
+                        }
+                        x0x::cli::print_value(format, &obj);
+                    }
                     OutputFormat::Text => {
                         println!(
                             "{}",
                             commands::user_id::post_create_notice(&resolved, name, running)
                         );
+                        if let Some(q) = quarantined.as_ref().filter(|q| q.total_moved() > 0) {
+                            if let Some(dir) = &q.quarantine_dir {
+                                println!(
+                                    "Quarantined {} foreign-owner sync item(s) (records: {}, enrollments: {}, pending applies: {}, journal intents: {}) to {}",
+                                    q.total_moved(),
+                                    q.records_moved,
+                                    q.enrollments_moved,
+                                    q.pending_applies_moved,
+                                    q.journal_intents_moved,
+                                    dir.display()
+                                );
+                            }
+                        }
                     }
                 }
                 return Ok(());
