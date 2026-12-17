@@ -9,7 +9,7 @@ Direct messages addressed to an enrolled local AI harness can wake that harness 
 - **Rider DM (`x0x harness dm` / `POST /rider/dm/send`):** Verified `RiderDmEnvelope` messages from the same owner or another owner wake the target enrolled harness after a short delay when unread.
 - **Owner-to-rider DM (`x0x direct send --to-rider` / `POST /direct/send` with `target_sub_agent_id`):** Verified `OwnerRiderDmEnvelope` messages from the same owner wake the target enrolled harness after a short delay when unread.
 - **Plain daemon DMs:** Direct messages without `target_sub_agent_id` go to the inbox only. They never wake a harness.
-- **Deferred verification:** If a DM arrives before the sender's owner certificate is cached or while trust evidence is busy or awaiting revocation resync, the supervisor holds up to 256 rows in memory for up to 10 minutes (re-checking on verified certificate arrival or every 30 s) and re-checks the 15-minute age rule once verified.
+- **Deferred verification:** If a DM arrives before the sender's owner certificate is cached or while trust evidence is busy or awaiting revocation resync, the supervisor holds up to 256 rows for up to 15 minutes, saved in wake-state.json so they survive a daemon restart (re-checking on verified certificate arrival or every 30 s) and re-checks the 15-minute age rule once verified.
 
 ### Room posts vs DMs
 
@@ -38,7 +38,7 @@ A received `dm` grant does **not** promote inbound DMs on the grantee's daemon. 
 
 On a DM wake, the harness must not run tools or commands to reply. For rider DMs, the daemon sends the harness's final text reply back automatically via `x0x harness dm --as <label> --auto`. For same-owner owner-to-rider DMs (`--to-rider`), it replies via `x0x direct send` prefixed with `<label> [auto]: `.
 
-The `[auto]` marker (set by `--auto` or the `<label> [auto]: ` prefix) ensures auto-replies never wake the other side, preventing ping-pong loops.
+The `[auto]` marker (set by `--auto` or the `<label> [auto]: ` prefix) ensures auto-replies never wake the other side, preventing ping-pong loops. The marker only counts as a real first-line header (`[auto]`, `<sender> [auto]:`, `<sender> -> <target> [auto]:`); `[auto]:` quoted inside a message body does not suppress the wake.
 
 ### Shared wake budget
 
