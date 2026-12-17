@@ -2438,6 +2438,39 @@ impl OwnerSyncStore {
         })
     }
 
+    pub(crate) async fn has_unenroll_tombstone(&self, machine: &MachineId) -> bool {
+        self.unenroll_tombstones
+            .read()
+            .await
+            .contains_key(&machine.0)
+    }
+
+    pub(crate) async fn current_enrollment(
+        &self,
+        machine: &MachineId,
+        owner: &UserId,
+        now_ms: u64,
+    ) -> Option<OwnerEnrollment> {
+        let tombstones = self.unenroll_tombstones.read().await;
+        let devices = self.devices.read().await;
+        devices.get(&machine.0).and_then(|e| {
+            (e.verify_owner(owner).is_ok()
+                && e.is_current_at(now_ms)
+                && tombstones
+                    .get(&machine.0)
+                    .is_none_or(|deleted_at| e.enrolled_at_ms > *deleted_at))
+            .then(|| e.clone())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn clear_device_without_tombstone_for_test(&self, machine: &MachineId) {
+        self.devices.write().await.remove(&machine.0);
+        if let Ok(mut verified) = self.evidence_owners.write() {
+            verified.remove(&machine.0);
+        }
+    }
+
     /// [`Self::evidence_enrolled`] without ever blocking (x0x #1150 r7c,
     /// synchronous seams): `None` while either lock is held.
     pub(crate) fn try_evidence_enrolled(
@@ -2513,6 +2546,24 @@ impl OwnerSyncStore {
     /// not durable — the mutation STAYS (disk already advanced) and the
     /// store refuses further sync until reload (review R5 finding 2).
     pub async fn enroll(&self, enrollment: OwnerEnrollment) -> Result<(), SyncError> {
+        self.enroll_inner(enrollment, false).await
+    }
+
+    /// Enroll `enrollment` only if the machine has never been tombstoned,
+    /// checking `unenroll_tombstones` under the same lock held across the
+    /// insert so an auto-enrollment cannot race a concurrent `unenroll`.
+    pub(crate) async fn enroll_if_never_tombstoned(
+        &self,
+        enrollment: OwnerEnrollment,
+    ) -> Result<(), SyncError> {
+        self.enroll_inner(enrollment, true).await
+    }
+
+    async fn enroll_inner(
+        &self,
+        enrollment: OwnerEnrollment,
+        refuse_any_tombstone: bool,
+    ) -> Result<(), SyncError> {
         if let Some(err) = self.poison_refusal() {
             return Err(err);
         }
@@ -2522,10 +2573,14 @@ impl OwnerSyncStore {
         // deletion are serialized by `unenroll_tombstones` (RC1; lock
         // order: tombstones → devices).
         let tombstones = Arc::clone(&self.unenroll_tombstones).read_owned().await;
-        if tombstones
-            .get(&enrollment.machine_id)
-            .is_some_and(|deleted_at| enrollment.enrolled_at_ms <= *deleted_at)
-        {
+        let tombstoned = if refuse_any_tombstone {
+            tombstones.contains_key(&enrollment.machine_id)
+        } else {
+            tombstones
+                .get(&enrollment.machine_id)
+                .is_some_and(|deleted_at| enrollment.enrolled_at_ms <= *deleted_at)
+        };
+        if tombstoned {
             return Err(SyncError::EnrollmentTombstoned {
                 machine: enrollment.machine_id,
             });
@@ -4830,6 +4885,32 @@ async fn write_paged_records<S: AsyncWrite + Unpin>(
 /// its provisioning deadline. Owner sync itself does not depend on it.
 pub const OWNER_REANNOUNCE_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Per-machine cooldown for automatic same-owner device enrollment.
+pub(crate) const OWNER_AUTO_ENROLL_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Maximum lifetime of an auto-enrolled owner device record (capped at `cert.not_after` if earlier).
+pub(crate) const AUTO_ENROLL_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Renew an auto-enrolled device when its expiry is within this window.
+pub(crate) const AUTO_ENROLL_RENEW_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+const AUTO_ENROLL_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const AUTO_ENROLL_BUSY_RETRY_DELAY: Duration = Duration::from_millis(250);
+const AUTO_ENROLL_BUSY_MAX_ATTEMPTS: u8 = 5;
+const AUTO_ENROLL_BUSY_MAX_PENDING: usize = 64;
+
+fn auto_enroll_busy_retry_delay(attempt: u8) -> Duration {
+    let shift = u32::from(attempt.saturating_sub(1).min(4));
+    AUTO_ENROLL_BUSY_RETRY_DELAY.saturating_mul(1u32 << shift)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoEnrollOutcome {
+    Enrolled,
+    Skipped,
+    Busy,
+}
+
 /// Per-machine rate limiter for owner-connect re-announcements (#1040):
 /// [`Self::allow`] returns `true` at most once per machine per interval.
 /// Expired entries are pruned on every call, so memory is bounded by the
@@ -4965,6 +5046,7 @@ pub struct OwnerSyncService {
     /// background (#1545, see [`Self::attach_daemon_view`]).
     persisted_names: std::sync::RwLock<Option<Arc<dyn PersistedNames>>>,
     tasks: tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    auto_enroll_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     session_permits: Arc<tokio::sync::Semaphore>,
 }
 
@@ -5008,10 +5090,12 @@ impl OwnerSyncService {
             view: std::sync::RwLock::new(None),
             persisted_names: std::sync::RwLock::new(None),
             tasks: tokio::sync::Mutex::new(Vec::new()),
+            auto_enroll_task: tokio::sync::Mutex::new(None),
             session_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SESSIONS)),
         });
         service.spawn_acceptor_loop(acceptor).await;
         service.spawn_reannounce_on_owner_connect().await;
+        service.spawn_same_owner_auto_enroll().await;
         Ok(service)
     }
 
@@ -5051,9 +5135,11 @@ impl OwnerSyncService {
             view: std::sync::RwLock::new(None),
             persisted_names: std::sync::RwLock::new(None),
             tasks: tokio::sync::Mutex::new(Vec::new()),
+            auto_enroll_task: tokio::sync::Mutex::new(None),
             session_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SESSIONS)),
         });
         service.spawn_acceptor_loop(acceptor).await;
+        service.spawn_same_owner_auto_enroll().await;
         Ok(service)
     }
 
@@ -5089,6 +5175,437 @@ impl OwnerSyncService {
             }
         });
         self.tasks.lock().await.push(task);
+    }
+
+    /// Auto-enrol remote machines that present a valid, unexpired same-owner
+    /// certificate over an authenticated machine binding or usable evidence.
+    async fn spawn_same_owner_auto_enroll(self: &Arc<Self>) {
+        self.spawn_same_owner_auto_enroll_with_interval(AUTO_ENROLL_SWEEP_INTERVAL)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn respawn_same_owner_auto_enroll_for_test(
+        self: &Arc<Self>,
+        sweep_period: Duration,
+    ) {
+        self.spawn_same_owner_auto_enroll_with_interval(sweep_period)
+            .await;
+    }
+
+    async fn spawn_same_owner_auto_enroll_with_interval(self: &Arc<Self>, sweep_period: Duration) {
+        if self.owner_kp().is_none() {
+            return;
+        }
+        let mut cert_events = self.agent.subscribe_verified_certificates();
+        let mut binding_events = self.agent.subscribe_authenticated_bindings();
+        let service = Arc::downgrade(self);
+        let task = tokio::spawn(async move {
+            let mut limiter = ReannounceLimiter::new(OWNER_AUTO_ENROLL_MIN_INTERVAL);
+            let mut pending_busy: std::collections::HashMap<
+                crate::identity::AgentId,
+                (Option<crate::identity::AgentCertificate>, u8),
+            > = std::collections::HashMap::new();
+            let retry_sleep = tokio::time::sleep(AUTO_ENROLL_BUSY_RETRY_DELAY);
+            tokio::pin!(retry_sleep);
+            let mut retry_armed = false;
+
+            let queue_busy =
+                |pending_busy: &mut std::collections::HashMap<
+                    crate::identity::AgentId,
+                    (Option<crate::identity::AgentCertificate>, u8),
+                >,
+                 retry_sleep: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+                 retry_armed: &mut bool,
+                 agent_id: crate::identity::AgentId,
+                 cert: Option<crate::identity::AgentCertificate>| {
+                    if let Some((slot_cert, _)) = pending_busy.get_mut(&agent_id) {
+                        if cert.is_some() {
+                            *slot_cert = cert;
+                        }
+                    } else if pending_busy.len() < AUTO_ENROLL_BUSY_MAX_PENDING {
+                        pending_busy.insert(agent_id, (cert, 1));
+                    }
+                    if !*retry_armed && !pending_busy.is_empty() {
+                        retry_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + AUTO_ENROLL_BUSY_RETRY_DELAY);
+                        *retry_armed = true;
+                    }
+                };
+
+            if let Some(svc) = service.upgrade() {
+                for (agent_id, cert) in svc.sweep_same_owner_auto_enroll(&mut limiter).await {
+                    queue_busy(
+                        &mut pending_busy,
+                        &mut retry_sleep,
+                        &mut retry_armed,
+                        agent_id,
+                        Some(cert),
+                    );
+                }
+            } else {
+                return;
+            }
+            let mut sweep_interval = tokio::time::interval(sweep_period);
+            sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            sweep_interval.tick().await;
+            loop {
+                tokio::select! {
+                    recv = cert_events.recv() => match recv {
+                        Ok(verified) => {
+                            let Some(svc) = service.upgrade() else { break; };
+                            let cert = verified.certificate;
+                            match svc
+                                .try_auto_enroll_same_owner_outcome(
+                                    verified.agent_id,
+                                    Some(cert.clone()),
+                                    &mut limiter,
+                                )
+                                .await
+                            {
+                                AutoEnrollOutcome::Busy => queue_busy(
+                                    &mut pending_busy,
+                                    &mut retry_sleep,
+                                    &mut retry_armed,
+                                    verified.agent_id,
+                                    Some(cert),
+                                ),
+                                AutoEnrollOutcome::Enrolled | AutoEnrollOutcome::Skipped => {
+                                    pending_busy.remove(&verified.agent_id);
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let Some(svc) = service.upgrade() else { break; };
+                            for (agent_id, cert) in svc.sweep_same_owner_auto_enroll(&mut limiter).await {
+                                queue_busy(
+                                    &mut pending_busy,
+                                    &mut retry_sleep,
+                                    &mut retry_armed,
+                                    agent_id,
+                                    Some(cert),
+                                );
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    recv = binding_events.recv() => match recv {
+                        Ok((agent_id, _machine_id)) => {
+                            let Some(svc) = service.upgrade() else { break; };
+                            match svc
+                                .try_auto_enroll_same_owner_outcome(agent_id, None, &mut limiter)
+                                .await
+                            {
+                                AutoEnrollOutcome::Busy => queue_busy(
+                                    &mut pending_busy,
+                                    &mut retry_sleep,
+                                    &mut retry_armed,
+                                    agent_id,
+                                    None,
+                                ),
+                                AutoEnrollOutcome::Enrolled | AutoEnrollOutcome::Skipped => {
+                                    pending_busy.remove(&agent_id);
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let Some(svc) = service.upgrade() else { break; };
+                            for (agent_id, cert) in svc.sweep_same_owner_auto_enroll(&mut limiter).await {
+                                queue_busy(
+                                    &mut pending_busy,
+                                    &mut retry_sleep,
+                                    &mut retry_armed,
+                                    agent_id,
+                                    Some(cert),
+                                );
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    _ = sweep_interval.tick() => {
+                        let Some(svc) = service.upgrade() else { break; };
+                        for (agent_id, cert) in svc.sweep_same_owner_auto_enroll(&mut limiter).await {
+                            queue_busy(
+                                &mut pending_busy,
+                                &mut retry_sleep,
+                                &mut retry_armed,
+                                agent_id,
+                                Some(cert),
+                            );
+                        }
+                    },
+                    () = &mut retry_sleep, if retry_armed => {
+                        retry_armed = false;
+                        let Some(svc) = service.upgrade() else { break; };
+                        let batch: Vec<_> = pending_busy.drain().collect();
+                        for (agent_id, (cert, attempts)) in batch {
+                            if svc
+                                .try_auto_enroll_same_owner_outcome(
+                                    agent_id,
+                                    cert.clone(),
+                                    &mut limiter,
+                                )
+                                .await
+                                == AutoEnrollOutcome::Busy
+                                && attempts < AUTO_ENROLL_BUSY_MAX_ATTEMPTS
+                            {
+                                pending_busy.insert(agent_id, (cert, attempts + 1));
+                            }
+                        }
+                        if !pending_busy.is_empty() {
+                            let min_attempts = pending_busy
+                                .values()
+                                .map(|(_, attempts)| *attempts)
+                                .min()
+                                .unwrap_or(1);
+                            retry_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + auto_enroll_busy_retry_delay(min_attempts));
+                            retry_armed = true;
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(prev) = self.auto_enroll_task.lock().await.replace(task) {
+            prev.abort();
+        }
+    }
+
+    async fn sweep_same_owner_auto_enroll(
+        &self,
+        limiter: &mut ReannounceLimiter,
+    ) -> Vec<(crate::identity::AgentId, crate::identity::AgentCertificate)> {
+        let mut busy = Vec::new();
+        for (agent_id, cert) in self.agent.cached_verified_certificates().await {
+            if self
+                .try_auto_enroll_same_owner_outcome(agent_id, Some(cert.clone()), limiter)
+                .await
+                == AutoEnrollOutcome::Busy
+            {
+                busy.push((agent_id, cert));
+            }
+        }
+        busy
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn sweep_same_owner_auto_enroll_for_test(
+        &self,
+        limiter: &mut ReannounceLimiter,
+    ) -> Vec<crate::identity::AgentId> {
+        self.sweep_same_owner_auto_enroll(limiter)
+            .await
+            .into_iter()
+            .map(|(agent_id, _)| agent_id)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn try_auto_enroll_same_owner(
+        &self,
+        agent_id: crate::identity::AgentId,
+        cert: Option<crate::identity::AgentCertificate>,
+        limiter: &mut ReannounceLimiter,
+    ) -> bool {
+        matches!(
+            self.try_auto_enroll_same_owner_outcome(agent_id, cert, limiter)
+                .await,
+            AutoEnrollOutcome::Enrolled
+        )
+    }
+
+    async fn try_auto_enroll_same_owner_outcome(
+        &self,
+        agent_id: crate::identity::AgentId,
+        cert: Option<crate::identity::AgentCertificate>,
+        limiter: &mut ReannounceLimiter,
+    ) -> AutoEnrollOutcome {
+        let Some(owner_kp) = self.owner_kp() else {
+            return AutoEnrollOutcome::Skipped;
+        };
+        let owner = owner_kp.user_id();
+        let now_secs = self.agent.owner_trust().now_unix_secs();
+        let verified_cert = match cert {
+            Some(cert) => Some(cert),
+            None => {
+                let cache_arc = self.agent.identity_discovery_cache();
+                let cache = cache_arc.read().await;
+                cache
+                    .get(&agent_id)
+                    .and_then(|entry| entry.agent_certificate.clone())
+            }
+        };
+        // Reject foreign or invalid certs before querying authority/evidence so they
+        // cannot occupy the bounded Busy retry queue.
+        if let Some(ref cert) = verified_cert {
+            if !crate::owner_trust::certificate_chains_to_owner(
+                &owner, &agent_id, cert, false, now_secs,
+            ) {
+                return AutoEnrollOutcome::Skipped;
+            }
+        }
+        let local_machine = self.agent.machine_id();
+        let machine_id = match self
+            .agent
+            .owner_trust()
+            .try_authority_machine(&agent_id)
+            .await
+        {
+            crate::owner_trust::NonblockingEval::Done(Some(machine)) if machine.0 != [0u8; 32] => {
+                machine
+            }
+            crate::owner_trust::NonblockingEval::Busy => return AutoEnrollOutcome::Busy,
+            _ => return AutoEnrollOutcome::Skipped,
+        };
+        if machine_id == local_machine {
+            return AutoEnrollOutcome::Skipped;
+        }
+        if self.store.has_unenroll_tombstone(&machine_id).await {
+            return AutoEnrollOutcome::Skipped;
+        }
+        let check_now_ms = now_unix_ms();
+        let renew_window_ms =
+            u64::try_from(AUTO_ENROLL_RENEW_WINDOW.as_millis()).unwrap_or(u64::MAX);
+        let renewal_target: Option<(u64, u64)> = match self
+            .store
+            .current_enrollment(&machine_id, &owner, check_now_ms)
+            .await
+        {
+            None => None,
+            Some(existing) => match existing.expires_at_ms {
+                // Indefinite manual enrolment: never overwrite its semantics.
+                None => return AutoEnrollOutcome::Skipped,
+                Some(existing_expiry) => {
+                    if existing_expiry > check_now_ms.saturating_add(renew_window_ms) {
+                        return AutoEnrollOutcome::Skipped;
+                    }
+                    Some((existing.enrolled_at_ms, existing_expiry))
+                }
+            },
+        };
+        {
+            let rev_arc = self.agent.revocation_set();
+            let revoked = rev_arc.read().await;
+            if revoked.revocation_resync_required()
+                || revoked.is_agent_revoked(&agent_id)
+                || revoked.is_machine_revoked(&machine_id)
+                || revoked.is_binding_revoked(&agent_id, &machine_id)
+            {
+                return AutoEnrollOutcome::Skipped;
+            }
+        }
+        {
+            let contacts = self.agent.contacts().read().await;
+            if contacts.is_revoked(&agent_id)
+                || matches!(
+                    crate::trust::TrustEvaluator::new(&contacts).evaluate(
+                        &crate::trust::TrustContext {
+                            agent_id: &agent_id,
+                            machine_id: &machine_id,
+                        }
+                    ),
+                    crate::trust::TrustDecision::RejectBlocked
+                        | crate::trust::TrustDecision::RejectMachineMismatch
+                )
+            {
+                return AutoEnrollOutcome::Skipped;
+            }
+        }
+        let cert = match verified_cert {
+            Some(cert) => cert,
+            None => {
+                let Some(runtime) = self.agent.owner_trust().evidence() else {
+                    return AutoEnrollOutcome::Skipped;
+                };
+                if !runtime.ready_now() {
+                    return AutoEnrollOutcome::Busy;
+                }
+                let now_ms = now_secs.saturating_mul(1000);
+                let ev_cert = match runtime.try_usable(agent_id, machine_id, now_ms) {
+                    Ok(Some(view)) => match &view.certificate {
+                        Some(cert) => cert.clone(),
+                        None => return AutoEnrollOutcome::Skipped,
+                    },
+                    Ok(None) => return AutoEnrollOutcome::Skipped,
+                    Err(()) => return AutoEnrollOutcome::Busy,
+                };
+                if !crate::owner_trust::certificate_chains_to_owner(
+                    &owner, &agent_id, &ev_cert, false, now_secs,
+                ) {
+                    return AutoEnrollOutcome::Skipped;
+                }
+                ev_cert
+            }
+        };
+        let now_ms = now_unix_ms();
+        let enrolled_at_ms = match renewal_target {
+            Some((prev_enrolled_at_ms, _)) => now_ms.max(prev_enrolled_at_ms.saturating_add(1)),
+            None => now_ms,
+        };
+        let ttl_ms = u64::try_from(AUTO_ENROLL_TTL.as_millis()).unwrap_or(u64::MAX);
+        let default_expiry_ms = enrolled_at_ms.saturating_add(ttl_ms);
+        let expires_at_ms = Some(match cert.not_after() {
+            Some(not_after_secs) => not_after_secs.saturating_mul(1000).min(default_expiry_ms),
+            None => default_expiry_ms,
+        });
+        if let Some(expiry) = expires_at_ms {
+            if enrolled_at_ms > expiry {
+                return AutoEnrollOutcome::Skipped;
+            }
+            if let Some((_, existing_expiry)) = renewal_target {
+                if expiry <= existing_expiry {
+                    return AutoEnrollOutcome::Skipped;
+                }
+            }
+        }
+        if !limiter.allow(&machine_id, tokio::time::Instant::now()) {
+            return AutoEnrollOutcome::Skipped;
+        }
+        let enrollment =
+            match OwnerEnrollment::sign(machine_id, owner_kp, enrolled_at_ms, expires_at_ms) {
+                Ok(enrollment) => enrollment,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "x0x::owner_sync",
+                        machine = %hex::encode(machine_id.0),
+                        error = %e,
+                        "same-owner auto-enrollment signing failed"
+                    );
+                    return AutoEnrollOutcome::Skipped;
+                }
+            };
+        match self.store.enroll_if_never_tombstoned(enrollment).await {
+            Ok(()) => {
+                tracing::info!(
+                    target: "x0x::owner_sync",
+                    agent = %hex::encode(agent_id.0),
+                    machine = %hex::encode(machine_id.0),
+                    expires_at_ms = ?expires_at_ms,
+                    "auto-enrolled same-owner machine from verified certificate"
+                );
+                self.kick();
+                AutoEnrollOutcome::Enrolled
+            }
+            Err(SyncError::EnrollmentTombstoned { .. }) => {
+                tracing::debug!(
+                    target: "x0x::owner_sync",
+                    machine = %hex::encode(machine_id.0),
+                    "skipped auto-enrollment for tombstoned machine"
+                );
+                AutoEnrollOutcome::Skipped
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "x0x::owner_sync",
+                    machine = %hex::encode(machine_id.0),
+                    error = %e,
+                    "same-owner auto-enrollment persist failed"
+                );
+                AutoEnrollOutcome::Skipped
+            }
+        }
     }
 
     async fn on_peer_connected(&self, machine: MachineId, limiter: &mut ReannounceLimiter) {
@@ -6259,6 +6776,11 @@ impl Drop for OwnerSyncService {
         // abort owned tasks; the acceptor deregisters when its task drops.
         if let Ok(mut tasks) = self.tasks.try_lock() {
             for task in tasks.drain(..) {
+                task.abort();
+            }
+        }
+        if let Ok(mut auto_enroll) = self.auto_enroll_task.try_lock() {
+            if let Some(task) = auto_enroll.take() {
                 task.abort();
             }
         }
@@ -7643,7 +8165,12 @@ mod tests {
         assert_eq!(
             service.tasks.lock().await.len(),
             1,
-            "SyncV1 acceptor must be the only owner-sync task; the connect re-announcement probes a non-loopback route"
+            "SyncV1 acceptor must be the only non-auto-enroll owner-sync task; the connect re-announcement probes a non-loopback route"
+        );
+        assert_eq!(
+            service.auto_enroll_task.lock().await.is_some(),
+            service.owner_kp().is_some(),
+            "same-owner auto-enroll task must run if and only if the service holds the owner key"
         );
     }
 
