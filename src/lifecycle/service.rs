@@ -31,8 +31,8 @@ const DOCTOR_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 /// asks the daemon for the redacted-audience body — reason sentences that
 /// name the crossed bound, not the measurement — so the bundle embeds
 /// exactly what a non-loopback unauthenticated caller gets. The
-/// connectivity check only reads fields identical under redaction
-/// (`status`, `peers`, `degraded_reason`).
+/// connectivity check only reads top-level fields untouched by redaction
+/// (`status`, `peers`, `send_ready_peers`, `uptime_secs`, `degraded_reason`).
 const DOCTOR_HEALTH_PATH: &str = "/health?detail=redacted";
 
 /// The status `x0x start --foreground` exits with after x0xd stops where the
@@ -504,14 +504,21 @@ fn check_connectivity(health: &Result<serde_json::Value>) -> DoctorCheck {
                 .get("status")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            let peers = val.get("peers").and_then(|v| v.as_u64()).unwrap_or(0);
-            let detail = format!("{status}, {peers} peers");
+            let peers = val.get("peers").and_then(|v| v.as_u64());
+            let send_ready_peers = val.get("send_ready_peers").and_then(|v| v.as_u64());
+            let peer_count = peers.unwrap_or(0);
+            let detail = format!("{status}, {peer_count} peers");
             let evidence = serde_json::json!({
                 "status": status,
-                "peers": peers,
+                "peers": peer_count,
                 "degraded_reason": val.get("degraded_reason").cloned().unwrap_or(serde_json::Value::Null),
             });
             match status {
+                "healthy" | "ok" | "connected"
+                    if peers == Some(0) || send_ready_peers == Some(0) =>
+                {
+                    DoctorCheck::warn(warming_up_detail(&detail, val), Some(evidence))
+                }
                 "healthy" | "ok" | "connected" => DoctorCheck::ok_with(detail, evidence),
                 "degraded" => DoctorCheck::warn(detail, Some(evidence)),
                 other => DoctorCheck::fail(format!("health status {other}")),
@@ -519,6 +526,18 @@ fn check_connectivity(health: &Result<serde_json::Value>) -> DoctorCheck {
         }
         Err(e) => DoctorCheck::fail(format!("daemon not reachable: {e:#}")),
     }
+}
+
+fn warming_up_detail(base_detail: &str, health: &serde_json::Value) -> String {
+    let uptime = health
+        .get("uptime_secs")
+        .and_then(|v| v.as_u64())
+        .map(|secs| format!(" ({secs}s after start)"))
+        .unwrap_or_default();
+    format!(
+        "warming up: {base_detail}{uptime}, no send-ready peer yet; direct messages may fail \
+         until a peer connects. Run doctor again in a minute"
+    )
 }
 
 async fn check_key_health(client: &DaemonClient) -> DoctorCheck {
@@ -3881,6 +3900,181 @@ mod tests {
         let report = doctor_report_via(&client).await;
         let parsed = assert_doctor_json_stdout(&report, true);
         assert_eq!(parsed["connectivity"]["status"], "warn");
+    }
+
+    #[test]
+    fn doctor_connectivity_warns_while_warming_up_without_send_ready_peers() {
+        let no_peers = check_connectivity(&Ok(serde_json::json!({
+            "status": "healthy",
+            "peers": 0,
+            "send_ready_peers": 0,
+            "uptime_secs": 5,
+        })));
+        assert_eq!(no_peers.status, DoctorCheckStatus::Warn);
+        assert!(
+            no_peers.detail.starts_with("warming up:")
+                && no_peers.detail.contains("5s after start"),
+            "{}",
+            no_peers.detail
+        );
+        assert_eq!(
+            no_peers.evidence,
+            Some(serde_json::json!({
+                "status": "healthy",
+                "peers": 0,
+                "degraded_reason": null,
+            }))
+        );
+
+        let no_peers_minimal = check_connectivity(&Ok(serde_json::json!({
+            "status": "healthy",
+            "peers": 0,
+        })));
+        assert_eq!(no_peers_minimal.status, DoctorCheckStatus::Warn);
+        assert!(
+            no_peers_minimal.detail.starts_with("warming up:"),
+            "{}",
+            no_peers_minimal.detail
+        );
+
+        let not_send_ready = check_connectivity(&Ok(serde_json::json!({
+            "status": "healthy",
+            "peers": 3,
+            "send_ready_peers": 0,
+            "uptime_secs": 12,
+        })));
+        assert_eq!(not_send_ready.status, DoctorCheckStatus::Warn);
+        assert!(
+            not_send_ready.detail.starts_with("warming up:")
+                && not_send_ready.detail.contains("3 peers")
+                && not_send_ready.detail.contains("12s after start"),
+            "{}",
+            not_send_ready.detail
+        );
+        assert_eq!(
+            not_send_ready.evidence,
+            Some(serde_json::json!({
+                "status": "healthy",
+                "peers": 3,
+                "degraded_reason": null,
+            }))
+        );
+
+        for variant in [
+            serde_json::json!({"status": "ok", "peers": 0}),
+            serde_json::json!({"status": "connected", "peers": 2, "send_ready_peers": 0}),
+        ] {
+            let check = check_connectivity(&Ok(variant));
+            assert_eq!(check.status, DoctorCheckStatus::Warn, "{}", check.detail);
+        }
+
+        let ready = check_connectivity(&Ok(serde_json::json!({
+            "status": "healthy",
+            "peers": 3,
+            "send_ready_peers": 2,
+            "uptime_secs": 5,
+        })));
+        assert_eq!(ready.status, DoctorCheckStatus::Ok, "{}", ready.detail);
+        assert!(!ready.detail.contains("warming up"), "{}", ready.detail);
+        assert_eq!(
+            ready.evidence,
+            Some(serde_json::json!({
+                "status": "healthy",
+                "peers": 3,
+                "degraded_reason": null,
+            }))
+        );
+
+        for (body, expected_peers) in [
+            (serde_json::json!({"status": "healthy", "peers": 3}), 3),
+            (serde_json::json!({"status": "healthy"}), 0),
+            (
+                serde_json::json!({"status": "healthy", "send_ready_peers": 1}),
+                0,
+            ),
+        ] {
+            let check = check_connectivity(&Ok(body));
+            assert_eq!(check.status, DoctorCheckStatus::Ok, "{}", check.detail);
+            assert!(!check.detail.contains("warming up"), "{}", check.detail);
+            assert_eq!(
+                check.evidence,
+                Some(serde_json::json!({
+                    "status": "healthy",
+                    "peers": expected_peers,
+                    "degraded_reason": null,
+                }))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_warming_up_preserves_json_shape_and_exits_zero() {
+        for (peers, send_ready_peers) in [(0u64, 0u64), (2u64, 0u64)] {
+            let mock_resp = serde_json::json!({
+                "ok": true,
+                "agent_id": "abc123",
+                "machine_id": "def456",
+                "peers": peers,
+                "send_ready_peers": send_ready_peers,
+                "uptime_secs": 5,
+                "status": "healthy",
+                "stores": [],
+                "update_available": false,
+                "current_version": "0.1.0"
+            });
+            let (url, _shutdown) = start_mock_server(mock_resp).await;
+            let client =
+                DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+            let report = doctor_report_via(&client).await;
+            let parsed = assert_doctor_json_stdout(&report, true);
+
+            let mut top_keys: Vec<&str> = parsed
+                .as_object()
+                .expect("report must be a JSON object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            top_keys.sort();
+            assert_eq!(
+                top_keys,
+                vec![
+                    "connectivity",
+                    "key_health",
+                    "ok",
+                    "store_integrity",
+                    "upgrade"
+                ]
+            );
+
+            let mut conn_keys: Vec<&str> = parsed["connectivity"]
+                .as_object()
+                .expect("connectivity must be a JSON object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            conn_keys.sort();
+            assert_eq!(conn_keys, vec!["detail", "evidence", "status"]);
+
+            assert_eq!(parsed["connectivity"]["status"], "warn");
+            assert!(
+                parsed["connectivity"]["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.starts_with("warming up:")),
+                "unexpected detail: {}",
+                parsed["connectivity"]["detail"]
+            );
+            assert_eq!(
+                parsed["connectivity"]["evidence"],
+                serde_json::json!({
+                    "status": "healthy",
+                    "peers": peers,
+                    "degraded_reason": null,
+                })
+            );
+            assert_eq!(parsed["key_health"]["status"], "ok");
+            assert_eq!(parsed["store_integrity"]["status"], "ok");
+            assert_eq!(parsed["upgrade"]["status"], "ok");
+        }
     }
 
     // ===================================================================
