@@ -5093,8 +5093,10 @@ impl InboxPipeline {
                     typed_route_outcome == TypedRouteOutcome::RejectedPrefix,
                 ) {
                     Ok(Some(record)) => {
-                        msg_id_hex = Some(hex::encode(record.msg_id));
                         if let Some(history) = self.history.as_ref() {
+                            if !history.policy().suppresses_ordinary_dms() {
+                                msg_id_hex = Some(hex::encode(record.msg_id));
+                            }
                             history.record(record);
                         }
                     }
@@ -5436,6 +5438,13 @@ impl InboxPipeline {
                         ack_legacy_bus,
                     )
                     .await;
+                tracing::debug!(
+                    target: "dm.trace",
+                    stage = "inbound_durable_exact_reacked",
+                    request_id = %hex::encode(request_id),
+                    sender = %hex::encode(sender_agent_id.as_bytes()),
+                    protocol_version = envelope.protocol_version,
+                );
                 return DurableAckDecision::Acked {
                     protocol_version: envelope.protocol_version,
                     accepted: true,
@@ -13608,7 +13617,7 @@ pub(crate) mod tests {
     /// the existing row without re-emitting live, writing a new row, or
     /// attempting a new commit.
     #[tokio::test]
-    async fn adr0116_c_pre_policy_committed_duplicate_keeps_mains_exact_path() {
+    async fn adr0116_c_pre_policy_committed_duplicate_acks_without_live_reemit() {
         let sender = test_keypair();
         let machine = MachineId([0xE4; 32]);
         let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
@@ -13821,6 +13830,11 @@ pub(crate) mod tests {
             .expect("v1 delivery timeout")
             .expect("v1 delivery stream closed");
         assert_eq!(delivered.sender, sender.agent_id());
+        assert_eq!(
+            delivered.request_id(),
+            Some(hex::encode([0xE6; 16]).as_str())
+        );
+        assert_eq!(delivered.msg_id(), None);
         assert!(harness
             .pipeline
             .cache
@@ -13834,6 +13848,36 @@ pub(crate) mod tests {
         let history = harness.pipeline.history.clone().expect("history handle");
         assert_eq!(history.store().table_counts_for_tests(), (0, 0, 0));
         assert_eq!(suppressed, 1, "the suppressed DM is counted");
+    }
+
+    #[tokio::test]
+    async fn v1_dm_delivers_live_with_request_id_and_matching_history_msg_id() {
+        let sender = test_keypair();
+        let machine = MachineId([0xE9; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let message = payload_message(&harness, &sender, machine, 0xE9);
+        harness
+            .pipeline
+            .handle_incoming(message, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+        let delivered = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("v1 delivery timeout")
+            .expect("v1 delivery stream closed");
+        assert_eq!(delivered.sender, sender.agent_id());
+        assert_eq!(
+            delivered.request_id(),
+            Some(hex::encode([0xE9; 16]).as_str())
+        );
+        let _service = restart_inbox(&mut harness, service, DmRecording::Inherit).await;
+        let history = harness.pipeline.history.clone().expect("history handle");
+        let rows = committed_rows(&history, &sender, 0xE9);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            delivered.msg_id(),
+            Some(hex::encode(rows[0].record.msg_id).as_str())
+        );
     }
 
     /// ADR 0116 §3: the ADR 0030 capability advert is unchanged. A node with

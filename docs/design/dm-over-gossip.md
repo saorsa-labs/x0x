@@ -531,7 +531,7 @@ Rows this slice owns, for the same two recipient columns:
 | Strict send, recipient unknown — no advert **and** no contact card of any kind | **404 `recipient_key_unavailable`** — not the 409. "Does not advertise v2" presupposes we know the peer |
 | Strict send, contact card present but its advert has not converged (`dm_capabilities: None`) | **409 `recipient_ack_semantics_unavailable`** — a known peer mid-convergence, plausibly one needing an upgrade. The 404/409 boundary is "do we know this agent", not "has its advert arrived" |
 | `logical_id` sent with `require_durable_app_ack: false` | **400 `logical_id_requires_durable_ack`** — only the durable path consults the id, so the combination would promise idempotency nothing enforces |
-| Same `logical_id`, same bytes, retried (incl. after either side restarts) | Re-ACKed from the binding or the durable-history row. Exactly one history row; re-dispatch is possible and documented |
+| Same `logical_id`, same bytes, retried (incl. after either side restarts) | Re-ACKed `Accepted` from the binding or the existing durable-history row with no live re-emit and no new commit; consumers recover from `/history` or backfill |
 | Same `logical_id`, **different** bytes | **409 `idempotency_conflict`** — from the replay cache while hot, from the durable-history lookup after a receiver restart. Terminal for those bytes |
 | `require_gossip_ack` set in any form | **400 `require_gossip_ack_removed`** before any send is attempted |
 | Recipient's history commit fails mid-request | **No ACK.** The sender times out (504). A withheld ACK is the only honest answer — a v1 ACK would hand back a weaker receipt the sender cannot distinguish from the one it asked for |

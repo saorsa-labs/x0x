@@ -232,8 +232,9 @@ dispatch. The receiver counts it (`policy_durable_receipt_withheld_total`)
 and sends nothing back: no typed refusal and no weaker ACK. The v2
 capability advert is unchanged, so the sender sees its ordinary bounded
 retry or timeout, not a 409. A request whose row was committed before the
-policy was set is answered from that row as before: re-dispatched and
-re-ACKed, with no new commit. Typed durable routes keep their own receipts.
+policy was set is re-ACKed `Accepted` from that existing row with no live
+re-emit and no new commit; consumers recover from `/history` or backfill.
+Typed durable routes keep their own receipts.
 Senders that need delivery to such a node use the non-durable send mode
 (`require_durable_app_ack: false`).
 
