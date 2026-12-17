@@ -1423,3 +1423,131 @@ async fn resolve_own_grant_agents_selects_certified_daemons_and_reports_skipped(
         Some(&"revoked".to_string())
     );
 }
+
+#[tokio::test]
+async fn received_dm_candidates_filters_by_target_survives_reload_and_fails_busy_under_contention()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store_path = dir.path().join("share-grants.bin");
+    let local_agent = agent(1);
+    let local_owner = UserKeypair::generate().expect("local owner");
+    let grantor = UserKeypair::generate().expect("grantor");
+    let target_daemon = agent(2);
+    let other_daemon = agent(3);
+    let now = unix_now_secs();
+    let store = Arc::new(
+        ShareGrantStore::load(store_path.clone(), local_agent, Some(local_owner.user_id())).await,
+    );
+
+    let grant = ShareGrant::sign(
+        &grantor,
+        [0xE1; 32],
+        Grantee::User(local_owner.user_id()),
+        vec![target_daemon],
+        vec![ShareCap::Dm],
+        now - 10,
+        now + 3_600,
+    )
+    .expect("sign dm grant");
+    let exec_grant = ShareGrant::sign(
+        &grantor,
+        [0xE2; 32],
+        Grantee::User(local_owner.user_id()),
+        vec![target_daemon],
+        vec![ShareCap::Exec],
+        now - 10,
+        now + 3_600,
+    )
+    .expect("sign exec grant");
+
+    let (mut dm_typed, dm_rx) = typed(grant.to_dm_payload().expect("encode dm grant"));
+    dm_typed.sender = target_daemon;
+    dm_typed.trust_decision = Some(crate::trust::TrustDecision::AcceptWithFlag);
+    dm_typed.received_at_unix_ms = now.saturating_mul(1_000);
+    dm_typed.request_id = [1; 16];
+    let res = handle_share_grant_dm_checked(Some(&store), None, dm_typed).await;
+    assert_eq!(res, Ok(DmTypedPayloadCompletion::Inserted));
+    assert_eq!(
+        dm_rx.await.expect("completion"),
+        Ok(DmTypedPayloadCompletion::Inserted)
+    );
+
+    let (mut exec_typed, exec_rx) = typed(exec_grant.to_dm_payload().expect("encode exec grant"));
+    exec_typed.sender = target_daemon;
+    exec_typed.trust_decision = Some(crate::trust::TrustDecision::AcceptWithFlag);
+    exec_typed.received_at_unix_ms = now.saturating_mul(1_000);
+    exec_typed.request_id = [2; 16];
+    let res = handle_share_grant_dm_checked(Some(&store), None, exec_typed).await;
+    assert_eq!(res, Ok(DmTypedPayloadCompletion::Inserted));
+    assert_eq!(
+        exec_rx.await.expect("completion"),
+        Ok(DmTypedPayloadCompletion::Inserted)
+    );
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    assert_eq!(
+        store
+            .received_dm_candidates_before(target_daemon, now, deadline)
+            .await
+            .expect("snapshot succeeds"),
+        vec![grant.clone()],
+        "wire-delivered received Dm grant must be returned regardless of stranger_received_ids; Exec-only grant excluded"
+    );
+    assert!(
+        store
+            .received_dm_candidates_before(other_daemon, now, deadline)
+            .await
+            .expect("snapshot succeeds")
+            .is_empty(),
+        "target filter must exclude grants that do not cover other_daemon"
+    );
+
+    let reloaded =
+        ShareGrantStore::load(store_path, local_agent, Some(local_owner.user_id())).await;
+    assert_eq!(
+        reloaded
+            .received_dm_candidates_before(target_daemon, now, deadline)
+            .await
+            .expect("reloaded snapshot succeeds"),
+        vec![grant.clone()],
+        "ShareGrantStore::load must preserve received Dm candidates across restart"
+    );
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&entered);
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let store_for_thread = Arc::clone(&store);
+    let writer = std::thread::spawn(move || {
+        let held = store_for_thread.hold_state_for_testing();
+        signal.notify_one();
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+    });
+    entered.notified().await;
+
+    let contended = store
+        .received_dm_candidates_before(
+            target_daemon,
+            now,
+            tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+        )
+        .await;
+    let _ = release.send(());
+    writer.join().expect("join holder thread");
+    assert!(
+        contended.is_err(),
+        "held store lock past deadline must return Err(())"
+    );
+
+    assert_eq!(
+        store
+            .received_dm_candidates_before(
+                target_daemon,
+                now,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(2)
+            )
+            .await
+            .expect("snapshot succeeds after contention clears"),
+        vec![grant]
+    );
+}
