@@ -13296,11 +13296,7 @@ mod issue_1055_tests {
             Some(names_value("new-name"))
         );
         assert!(reloaded_a.session_statuses().await[&m2.0].last_session_ok);
-        assert!(reloaded_a
-            .session_error_classes()
-            .await
-            .get(&m2.0)
-            .is_none());
+        assert!(!reloaded_a.session_error_classes().await.contains_key(&m2.0));
     }
 
     #[tokio::test]

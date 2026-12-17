@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`x0x user-id adopt [<SOURCE_KEY>] [--yes]` and non-mutating owner-mismatch guards (#2714):** adds `x0x user-id adopt` (honouring `--name`) to validate and adopt an existing or copied `user.key` when stopped, hold `RotateLock`, quarantine foreign-owner Tier-1 sync state while preserving valid current-owner enrolments, and rewrite `owner.json` with `human_name: null` (requiring TTY confirmation or `--yes` when switching owners, and idempotent when already matching). `x0x setup` now detects `owner.json != user.key` even with a stopped daemon and refuses with a pointer to `x0x user-id adopt`, warns on first-machine key creation that linking another machine uses `user.key` + `x0x user-id adopt`, `x0x doctor` prints a read-only mismatch hint naming `adopt` when unreachable, and daemon/`user-id create` mismatch errors name `x0x user-id adopt` first and clarify that `--rotate-owner` generates a NEW key and overwrites `user.key`. No wire or protocol change.
+
 ### Fixed
 
 - **Foreign-owner Tier-1 sync hygiene, HomePointer owner verification, and `last_session_error_class` (#2714):** `OwnerSyncService::canonical_home()`, `should_mint_home_pointer()`, and `OwnerSyncStore::mint_when()` now require `verify_owner(&current_owner)` so a `HomePointer` or record signed by another owner is ignored and re-minted cleanly. Adds `quarantine_foreign_owner_state` (invoked on `x0x user-id create --rotate-owner` under `RotateLock`) to move strictly `SyncError::OwnerMismatch` records, pending applies, journal intents, and `devices.json` enrollments into `<data_dir>/sync/quarantine-<unix_ts>/` while preserving valid current-owner state, tombstones, and fail-closed handling of `BadSignature`/corrupt data. `GET /sync/devices` and `x0x sync devices` now include the optional additive field `last_session_error_class` when `last_session_ok` is `false` (distinguishing `hello_owner_mismatch` from `record_owner_mismatch`). No wire or Rust API break.

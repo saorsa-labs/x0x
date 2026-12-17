@@ -470,6 +470,10 @@ enum OwnerKey {
     Lost {
         user_id: String,
     },
+    Mismatch {
+        recorded_owner: String,
+        key_owner: String,
+    },
     Unreadable(String),
 }
 
@@ -484,9 +488,16 @@ impl OwnerKey {
             };
         }
         match user_id::inspect(Some(path.to_path_buf())).await {
-            Ok(report) => Self::Present {
-                user_id: report.user_id,
-                words: report.user_words,
+            Ok(report) => match OwnerProfile::load_from(&OwnerProfile::path_for_key(path)).await {
+                Ok(Some(owner)) if owner.user_id != report.user_id => Self::Mismatch {
+                    recorded_owner: owner.user_id,
+                    key_owner: report.user_id,
+                },
+                Err(e) => Self::Unreadable(format!("owner profile is unreadable: {e:#}")),
+                _ => Self::Present {
+                    user_id: report.user_id,
+                    words: report.user_words,
+                },
             },
             Err(e) => Self::Unreadable(format!("{e:#}")),
         }
@@ -830,6 +841,19 @@ fn blocker<D: DaemonControl>(looked: &Looked, host: &Host, daemon: &D) -> Option
                 short_id(user_id)
             ));
         }
+        OwnerKey::Mismatch {
+            recorded_owner,
+            key_owner,
+        } => {
+            let adopt = format!("`{} user-id adopt`", host.x0x_local_command());
+            return Some(format!(
+                "this install is owned by {}, but {key_path} holds {}. Setup does \
+                 not change the owner. Run {adopt} to adopt the key on disk as this \
+                 install's owner (or {rotate} to generate a NEW key and overwrite user.key).",
+                short_id(recorded_owner),
+                short_id(key_owner)
+            ));
+        }
         OwnerKey::Missing | OwnerKey::Present { .. } => {}
     }
     match &looked.daemon {
@@ -918,6 +942,18 @@ fn print_looked(
         )?,
         (OwnerKey::Missing, None) => writeln!(out, "  Owner key  none yet")?,
         (OwnerKey::Lost { .. }, _) => writeln!(out, "  Owner key  missing: {key_path}")?,
+        (
+            OwnerKey::Mismatch {
+                recorded_owner,
+                key_owner,
+            },
+            _,
+        ) => writeln!(
+            out,
+            "  Owner key  mismatch: {key_path} ({}) != owner.json ({})",
+            short_id(key_owner),
+            short_id(recorded_owner)
+        )?,
         (OwnerKey::Unreadable(_), _) => writeln!(out, "  Owner key  unreadable: {key_path}")?,
     }
     let mut heading = "Agents    ";
@@ -983,8 +1019,10 @@ fn print_plan(
     if plan.create_key {
         steps.push(format!(
             "Create your owner key at {}.\n     The key proves that these agents are yours. \
-             It stays on this computer.",
-            host.user_key.display()
+             It stays on this computer.\n     Warning: creating a new owner is for the FIRST \
+             machine only; to link another machine, copy user.key first then run `{} user-id adopt`.",
+            host.user_key.display(),
+            host.x0x_local_command()
         ));
     }
     if plan.start_daemon {
@@ -3006,5 +3044,66 @@ mod tests {
     #[test]
     fn nothing_in_this_file_points_at_the_old_install_domain() {
         assert!(!include_str!("setup.rs").contains(&x0x_md()));
+    }
+
+    #[tokio::test]
+    async fn fresh_setup_with_yes_stays_unchanged_and_warns_first_machine_only() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        assert!(!rig.host.user_key.exists());
+        let owner_path = OwnerProfile::path_for_key(&rig.host.user_key);
+        assert!(!owner_path.exists());
+
+        let (report, out) = rig.run_yes().await;
+        assert!(report.ready);
+        assert!(report.owner.as_ref().is_some_and(|o| o.created));
+        assert!(rig.host.user_key.is_file());
+        assert!(owner_path.is_file());
+        assert!(out.contains("FIRST machine only"), "{out}");
+        assert!(out.contains("user-id adopt"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn setup_blocks_on_owner_key_mismatch_even_with_stopped_daemon_and_yes() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.daemon.up = false;
+
+        let kp_a = x0x_identity::identity::UserKeypair::from_seed(&[0x11; 32]).unwrap();
+        let kp_b = x0x_identity::identity::UserKeypair::from_seed(&[0x22; 32]).unwrap();
+        x0x_identity::storage::save_user_keypair_to(&kp_b, &rig.host.user_key)
+            .await
+            .unwrap();
+        let owner_path = OwnerProfile::path_for_key(&rig.host.user_key);
+        OwnerProfile {
+            user_id: hex::encode(kp_a.user_id().as_bytes()),
+            human_name: None,
+        }
+        .save_to(&owner_path)
+        .await
+        .unwrap();
+
+        let options = Options {
+            yes: true,
+            ..Options::default()
+        };
+        let (result, _) = rig.run(&options, &mut Script::default()).await;
+        let err = format!("{:#}", result.expect_err("mismatch must block setup"));
+        assert!(err.contains("user-id adopt"), "{err}");
+        assert_eq!(
+            x0x_identity::storage::load_user_keypair_from(&rig.host.user_key)
+                .await
+                .unwrap()
+                .user_id(),
+            kp_b.user_id()
+        );
+        assert_eq!(
+            OwnerProfile::load_from(&owner_path)
+                .await
+                .unwrap()
+                .unwrap()
+                .user_id,
+            hex::encode(kp_a.user_id().as_bytes())
+        );
+        assert_eq!(rig.daemon.starts, 0);
+        assert_eq!(rig.daemon.restarts, 0);
     }
 }

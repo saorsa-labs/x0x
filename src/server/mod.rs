@@ -432,7 +432,8 @@ async fn enforce_owner_singleton_prebuild(
         Some(owner) if owner.user_id == loaded_id => Ok(()),
         Some(owner) => Err(anyhow::anyhow!(
             "install is owned by user {} but {} resolves to {}; \
-             run `x0x user-id create --rotate-owner` to replace the owner \
+             run `x0x user-id adopt` to adopt the key on disk as this install's owner, \
+             or run `x0x user-id create --rotate-owner` to generate a NEW key and overwrite user.key \
              (agent certificates are re-issued on the next start)",
             owner.user_id,
             key_path.display(),
@@ -7600,10 +7601,13 @@ mod owner_singleton_tests {
         let err = enforce_owner_singleton_prebuild(&config, &None)
             .await
             .expect_err("mismatched resident key must refuse pre-build");
-        assert!(
-            err.to_string().contains("--rotate-owner"),
-            "error must name the escape hatch: {err}"
-        );
+        let msg = err.to_string();
+        let adopt_pos = msg.find("x0x user-id adopt").expect("error names adopt");
+        let rotate_pos = msg
+            .find("--rotate-owner")
+            .expect("error must name the escape hatch");
+        assert!(adopt_pos < rotate_pos, "adopt must precede rotate: {msg}");
+        assert!(msg.contains("NEW") && msg.contains("overwrite"), "{msg}");
     }
 
     #[tokio::test]
