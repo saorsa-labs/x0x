@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 import hashlib
+import http.server
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -1142,6 +1146,871 @@ exit 0
             self.assertFalse((install_bin / "x0x").exists())
             self.assertFalse((install_bin / "x0xd").exists())
 
+
+class InstallShellPinnedReleaseTests(unittest.TestCase):
+    """#2427: release-attached install.sh pins its own tag and drops x0x.md / main raw URLs."""
+
+    def _build_fake_release(
+        self, tmp: Path, *, manifest_version: str
+    ) -> tuple[Path, Path, Path, Path]:
+        fake_bin = tmp / "fake-bin"
+        archive_dir = tmp / "archive" / f"x0x-{PLATFORM}"
+        home = tmp / "home"
+        files_dir = tmp / "files"
+        archive = tmp / f"x0x-{PLATFORM}.tar.gz"
+        urls_log = tmp / "urls.log"
+
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        home.mkdir(parents=True, exist_ok=True)
+        files_dir.mkdir(parents=True, exist_ok=True)
+
+        fake_uname(fake_bin)
+        write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+        fake_x0x(archive_dir / "x0x")
+        write_executable(archive_dir / "x0xd", "#!/usr/bin/env sh\nexit 0\n")
+
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(archive_dir / "x0xd", arcname=f"x0x-{PLATFORM}/x0xd")
+            tar.add(archive_dir / "x0x", arcname=f"x0x-{PLATFORM}/x0x")
+
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        manifest = json.dumps(
+            {
+                "schema_version": 1,
+                "version": manifest_version,
+                "channel": "stable",
+                "timestamp": 0,
+                "assets": [
+                    {
+                        "target": TARGET_TRIPLE,
+                        "archive_url": f"http://fixtures/{archive.name}",
+                        "archive_sha256": digest,
+                        "signature_url": f"http://fixtures/{archive.name}.sig",
+                    }
+                ],
+                "skill_url": "",
+                "skill_sha256": "0" * 64,
+            },
+            indent=2,
+        ).encode()
+        (files_dir / archive.name).write_bytes(archive.read_bytes())
+        (files_dir / f"{archive.name}.sha256").write_bytes(
+            f"{digest}  {archive.name}\n".encode()
+        )
+        (files_dir / "release-manifest.json").write_bytes(manifest)
+        (files_dir / "release-manifest.json.sig").write_bytes(b"inert")
+
+        write_executable(
+            fake_bin / "curl",
+            f"""#!/usr/bin/env sh
+OUT=""
+URL=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) shift; OUT="$1" ;;
+        http*) URL="$1" ;;
+    esac
+    shift
+done
+printf '%s\\n' "$URL" >> "{urls_log}"
+case "$URL" in
+    *api.github.com*)
+        echo "unexpected releases/latest API call: $URL" >&2
+        exit 99
+        ;;
+esac
+if [ -n "$OUT" ]; then
+    case "$URL" in
+        *release-manifest.json.sig) cat "{files_dir / 'release-manifest.json.sig'}" > "$OUT"; exit 0 ;;
+        *release-manifest.json) cat "{files_dir / 'release-manifest.json'}" > "$OUT"; exit 0 ;;
+        *.sha256) cat "{files_dir / (archive.name + '.sha256')}" > "$OUT"; exit 0 ;;
+        *) cat "{archive}" > "$OUT"; exit 0 ;;
+    esac
+fi
+exit 1
+""",
+        )
+        return fake_bin, home, urls_log, archive
+
+    def test_source_install_sh_has_no_legacy_urls_and_single_placeholder(self) -> None:
+        text = INSTALL_SH.read_text(encoding="utf-8")
+        self.assertNotIn("x0x.md", text)
+        self.assertNotIn(
+            "raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.sh", text
+        )
+        self.assertEqual(text.count("@X0X_INSTALL_TAG@"), 1)
+
+    def test_stamped_installer_uses_pinned_tag_without_latest_api(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin, home, urls_log, _archive = self._build_fake_release(
+                tmp, manifest_version="0.64.0"
+            )
+            stamped = tmp / "install.sh"
+            stamped.write_text(
+                INSTALL_SH.read_text(encoding="utf-8").replace(
+                    "@X0X_INSTALL_TAG@", "v0.64.0", 1
+                ),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env.update(
+                {
+                    "HOME": str(home),
+                    "XDG_DATA_HOME": str(tmp / "data"),
+                    "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+                    "TMPDIR": str(tmp),
+                    "XOX_CALLS": str(tmp / "x0x-calls.log"),
+                }
+            )
+            result = subprocess.run(
+                ["sh", str(stamped), "--no-start"],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("Using release-pinned tag v0.64.0", output)
+            self.assertIn("Manifest version 0.64.0 (stable) matches v0.64.0", output)
+            urls = urls_log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(urls)
+            for url in urls:
+                self.assertTrue(
+                    url.startswith(
+                        "https://github.com/saorsa-labs/x0x/releases/download/v0.64.0/"
+                    ),
+                    f"expected pinned v0.64.0 download URL, got {url}",
+                )
+
+    def test_stamped_installer_rejects_mismatched_manifest_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin, home, _urls_log, _archive = self._build_fake_release(
+                tmp, manifest_version="0.65.0"
+            )
+            stamped = tmp / "install.sh"
+            stamped.write_text(
+                INSTALL_SH.read_text(encoding="utf-8").replace(
+                    "@X0X_INSTALL_TAG@", "v0.64.0", 1
+                ),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env.update(
+                {
+                    "HOME": str(home),
+                    "XDG_DATA_HOME": str(tmp / "data"),
+                    "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+                    "TMPDIR": str(tmp),
+                }
+            )
+            result = subprocess.run(
+                ["sh", str(stamped), "--no-start"],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("does not match the resolved release tag v0.64.0", output)
+            self.assertFalse((home / ".local" / "bin" / "x0x").exists())
+
+    def test_stamped_installer_rejects_invalid_pinned_tag_before_download(self) -> None:
+        for bad_tag in ("v0.64.0-rc.1", "main"):
+            with self.subTest(bad_tag=bad_tag), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                fake_bin = tmp / "fake-bin"
+                home = tmp / "home"
+                fetched = tmp / "fetched.log"
+                fake_bin.mkdir()
+                home.mkdir()
+                fake_uname(fake_bin)
+                write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+                write_executable(
+                    fake_bin / "curl",
+                    f"#!/usr/bin/env sh\nprintf '%s\\n' \"$*\" >> \"{fetched}\"\nexit 1\n",
+                )
+                stamped = tmp / "install.sh"
+                stamped.write_text(
+                    INSTALL_SH.read_text(encoding="utf-8").replace(
+                        "@X0X_INSTALL_TAG@", bad_tag, 1
+                    ),
+                    encoding="utf-8",
+                )
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "HOME": str(home),
+                        "XDG_DATA_HOME": str(tmp / "data"),
+                        "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+                        "TMPDIR": str(tmp),
+                    }
+                )
+                result = subprocess.run(
+                    ["sh", str(stamped), "--no-start"],
+                    cwd=ROOT,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    timeout=20,
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn(f"invalid pinned release tag '{bad_tag}'", output)
+                self.assertFalse(fetched.exists())
+
+
+class InstallShellTestBaseUrlOverrideTests(unittest.TestCase):
+    """Test-only X0X_INSTALL_TEST_BASE_URL and X0X_INSTALL_TEST_ALLOW_PRERELEASE."""
+
+    def _setup_release(
+        self,
+        tmp: Path,
+        *,
+        manifest_version: str = "0.48.0",
+        manifest_channel: str = "stable",
+        latest_tag: str = "v0.48.0",
+        bad_sha256: bool = False,
+        missing: frozenset[str] = frozenset(),
+        with_fake_gpg: bool = False,
+    ) -> tuple[Path, Path, Path, Path]:
+        fake_bin = tmp / "fake-bin"
+        archive_dir = tmp / "archive" / f"x0x-{PLATFORM}"
+        home = tmp / "home"
+        files_dir = tmp / "files"
+        archive = tmp / f"x0x-{PLATFORM}.tar.gz"
+        urls_log = tmp / "urls.log"
+
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        home.mkdir(parents=True, exist_ok=True)
+        files_dir.mkdir(parents=True, exist_ok=True)
+
+        fake_uname(fake_bin)
+        write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+        fake_x0x(archive_dir / "x0x")
+        write_executable(archive_dir / "x0xd", "#!/usr/bin/env sh\nexit 0\n")
+
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(archive_dir / "x0xd", arcname=f"x0x-{PLATFORM}/x0xd")
+            tar.add(archive_dir / "x0x", arcname=f"x0x-{PLATFORM}/x0x")
+
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        served_sha = ("f" if digest[0] != "f" else "0") + digest[1:] if bad_sha256 else digest
+        manifest = json.dumps(
+            {
+                "schema_version": 1,
+                "version": manifest_version,
+                "channel": manifest_channel,
+                "timestamp": 0,
+                "assets": [
+                    {
+                        "target": TARGET_TRIPLE,
+                        "archive_url": f"http://fixtures/{archive.name}",
+                        "archive_sha256": digest,
+                        "signature_url": f"http://fixtures/{archive.name}.sig",
+                    }
+                ],
+                "skill_url": "",
+                "skill_sha256": "0" * 64,
+            },
+            indent=2,
+        ).encode()
+        (files_dir / archive.name).write_bytes(archive.read_bytes())
+        (files_dir / f"{archive.name}.sha256").write_bytes(
+            f"{served_sha}  {archive.name}\n".encode()
+        )
+        (files_dir / "release-manifest.json").write_bytes(manifest)
+        (files_dir / "release-manifest.json.sig").write_bytes(b"inert")
+        (files_dir / "latest.json").write_text(
+            json.dumps({"tag_name": latest_tag}) + "\n", encoding="utf-8"
+        )
+
+        if with_fake_gpg:
+            fpr = "CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29"
+            write_executable(
+                fake_bin / "gpg",
+                "#!/usr/bin/env sh\n"
+                'case "$*" in\n'
+                f"    *--show-keys*) printf 'fpr:::::::::{fpr}:\\n' ;;\n"
+                f"    *--verify*) printf '[GNUPG:] VALIDSIG {fpr}\\n' ;;\n"
+                "esac\n"
+                "exit 0\n",
+            )
+            (files_dir / f"{archive.name}.asc").write_bytes(b"fake asc\n")
+            (files_dir / "SAORSA_PUBLIC_KEY.asc").write_bytes(b"fake key\n")
+
+        missing_cases = "".join(
+            f"        *{name}) echo 'download failed: {name}' >&2; exit 22 ;;\n"
+            for name in sorted(missing)
+        )
+        write_executable(
+            fake_bin / "curl",
+            f"""#!/usr/bin/env sh
+OUT=""
+URL=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) shift; OUT="$1" ;;
+        http*|https*|file*) URL="$1" ;;
+    esac
+    shift
+done
+printf '%s\\n' "$URL" >> "{urls_log}"
+if [ -n "$OUT" ]; then
+    case "$URL" in
+{missing_cases}        *api.github.com/repos/*/releases/latest|*latest.json) cat "{files_dir / 'latest.json'}" > "$OUT"; exit 0 ;;
+        *release-manifest.json.sig) cat "{files_dir / 'release-manifest.json.sig'}" > "$OUT"; exit 0 ;;
+        *release-manifest.json) cat "{files_dir / 'release-manifest.json'}" > "$OUT"; exit 0 ;;
+        *.sha256) cat "{files_dir / (archive.name + '.sha256')}" > "$OUT"; exit 0 ;;
+        *.asc)
+            if [ -f "{files_dir / (archive.name + '.asc')}" ]; then
+                case "$URL" in
+                    *SAORSA_PUBLIC_KEY.asc) cat "{files_dir / 'SAORSA_PUBLIC_KEY.asc'}" > "$OUT"; exit 0 ;;
+                    *) cat "{files_dir / (archive.name + '.asc')}" > "$OUT"; exit 0 ;;
+                esac
+            fi
+            exit 22
+            ;;
+        *{archive.name}) cat "{files_dir / archive.name}" > "$OUT"; exit 0 ;;
+        *) exit 22 ;;
+    esac
+fi
+exit 1
+""",
+        )
+        return fake_bin, home, urls_log, archive
+
+    def _run(
+        self,
+        tmp: Path,
+        fake_bin: Path,
+        home: Path,
+        *,
+        script: Path | None = None,
+        extra_env: dict[str, str] | None = None,
+        args: list[str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            "HOME": str(home),
+            "XDG_DATA_HOME": str(tmp / "data"),
+            "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+            "TMPDIR": str(tmp),
+            "XOX_CALLS": str(tmp / "x0x-calls.log"),
+        }
+        env.update(extra_env or {})
+        return subprocess.run(
+            ["sh", str(script or INSTALL_SH), *(args or ["--no-start"])],
+            cwd=ROOT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+
+    def test_override_unset_uses_unchanged_github_urls_without_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin, home, urls_log, archive = self._setup_release(tmp)
+            result = self._run(tmp, fake_bin, home)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertNotIn("TEST-ONLY OVERRIDE", result.stderr)
+            urls = urls_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                urls,
+                [
+                    "https://api.github.com/repos/saorsa-labs/x0x/releases/latest",
+                    f"https://github.com/saorsa-labs/x0x/releases/download/v0.48.0/{archive.name}",
+                    f"https://github.com/saorsa-labs/x0x/releases/download/v0.48.0/{archive.name}.sha256",
+                    "https://github.com/saorsa-labs/x0x/releases/download/v0.48.0/release-manifest.json",
+                    "https://github.com/saorsa-labs/x0x/releases/download/v0.48.0/release-manifest.json.sig",
+                ],
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin, home, urls_log, archive = self._setup_release(
+                tmp, manifest_version="0.64.0"
+            )
+            stamped = tmp / "install.sh"
+            stamped.write_text(
+                INSTALL_SH.read_text(encoding="utf-8").replace(
+                    "@X0X_INSTALL_TAG@", "v0.64.0", 1
+                ),
+                encoding="utf-8",
+            )
+            result = self._run(tmp, fake_bin, home, script=stamped)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertNotIn("TEST-ONLY OVERRIDE", result.stderr)
+            urls = urls_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                urls,
+                [
+                    f"https://github.com/saorsa-labs/x0x/releases/download/v0.64.0/{archive.name}",
+                    f"https://github.com/saorsa-labs/x0x/releases/download/v0.64.0/{archive.name}.sha256",
+                    "https://github.com/saorsa-labs/x0x/releases/download/v0.64.0/release-manifest.json",
+                    "https://github.com/saorsa-labs/x0x/releases/download/v0.64.0/release-manifest.json.sig",
+                ],
+            )
+
+    def test_override_set_fetches_loopback_urls_and_warns_on_stderr(self) -> None:
+        cases = (
+            ("unstamped_localhost", "http://localhost:8123", None),
+            ("stamped_ipv4_trailing_slash", "http://127.0.0.1:8123/", "v0.64.0"),
+            ("stamped_ipv6_subpath", "http://[::1]:8123/rc2", "v0.64.0"),
+            ("stamped_https_loopback", "https://127.0.0.1:8443/rc2/", "v0.64.0"),
+        )
+        for name, raw_base, pinned_tag in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                version = pinned_tag.lstrip("v") if pinned_tag else "0.48.0"
+                fake_bin, home, urls_log, archive = self._setup_release(
+                    tmp, manifest_version=version
+                )
+                script = INSTALL_SH
+                if pinned_tag is not None:
+                    script = tmp / "install.sh"
+                    script.write_text(
+                        INSTALL_SH.read_text(encoding="utf-8").replace(
+                            "@X0X_INSTALL_TAG@", pinned_tag, 1
+                        ),
+                        encoding="utf-8",
+                    )
+                result = self._run(
+                    tmp,
+                    fake_bin,
+                    home,
+                    script=script,
+                    extra_env={"X0X_INSTALL_TEST_BASE_URL": raw_base},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                expected_base = raw_base.rstrip("/")
+                self.assertIn("WARNING: TEST-ONLY OVERRIDE ACTIVE", result.stderr)
+                self.assertIn(expected_base, result.stderr)
+                self.assertTrue((home / ".local" / "bin" / "x0x").is_file())
+                urls = urls_log.read_text(encoding="utf-8").splitlines()
+                expected_urls = []
+                if pinned_tag is None:
+                    expected_urls.append(f"{expected_base}/latest.json")
+                expected_urls.extend(
+                    [
+                        f"{expected_base}/{archive.name}",
+                        f"{expected_base}/{archive.name}.sha256",
+                        f"{expected_base}/release-manifest.json",
+                        f"{expected_base}/release-manifest.json.sig",
+                    ]
+                )
+                self.assertEqual(urls, expected_urls)
+                for url in urls:
+                    self.assertNotIn("github.com", url)
+
+    def test_override_rejects_non_loopback_and_unsafe_urls_before_download(self) -> None:
+        bad_urls = (
+            "http://example.com",
+            "https://example.com/rc2",
+            "file:///tmp/rc2",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://localhost@evil.com",
+            "http://127.0.0.1:8000/../etc",
+            "http://127.0.0.1:8000?x=1",
+            "http://127.0.0.1:8000\nhttp://evil.example",
+        )
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=bad_url), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                fake_bin, home, urls_log, _archive = self._setup_release(tmp)
+                result = self._run(
+                    tmp,
+                    fake_bin,
+                    home,
+                    extra_env={"X0X_INSTALL_TEST_BASE_URL": bad_url},
+                )
+                self.assertNotEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertIn("X0X_INSTALL_TEST_BASE_URL", result.stderr)
+                self.assertFalse(urls_log.exists())
+                self.assertFalse((home / ".local" / "bin" / "x0x").exists())
+
+    def test_override_set_with_bad_sha256_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin, home, _urls_log, _archive = self._setup_release(
+                tmp, bad_sha256=True
+            )
+            result = self._run(
+                tmp,
+                fake_bin,
+                home,
+                extra_env={"X0X_INSTALL_TEST_BASE_URL": "http://127.0.0.1:8123"},
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("WARNING: TEST-ONLY OVERRIDE ACTIVE", result.stderr)
+            self.assertIn("VERIFICATION FAILED", output)
+            self.assertIn("SHA-256 mismatch", output)
+            self.assertFalse((home / ".local" / "bin" / "x0x").exists())
+
+    def test_override_set_with_missing_signature_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin, home, _urls_log, _archive = self._setup_release(
+                tmp, missing=frozenset({"release-manifest.json.sig"})
+            )
+            result = self._run(
+                tmp,
+                fake_bin,
+                home,
+                extra_env={"X0X_INSTALL_TEST_BASE_URL": "http://127.0.0.1:8123"},
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("download failed", output)
+            self.assertIn("release-manifest.json.sig", output)
+            self.assertFalse((home / ".local" / "bin" / "x0x").exists())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin, home, _urls_log, archive = self._setup_release(
+                tmp,
+                missing=frozenset({f"{archive_name}.asc" for archive_name in (f"x0x-{PLATFORM}.tar.gz",)}),
+                with_fake_gpg=True,
+            )
+            result = self._run(
+                tmp,
+                fake_bin,
+                home,
+                extra_env={"X0X_INSTALL_TEST_BASE_URL": "http://127.0.0.1:8123"},
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("download failed", output)
+            self.assertIn(f"{archive.name}.asc", output)
+            self.assertFalse((home / ".local" / "bin" / "x0x").exists())
+
+    def test_prerelease_override_requires_base_url_and_still_binds_tag(self) -> None:
+        # 1. Ignored when X0X_INSTALL_TEST_BASE_URL is unset.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin, home, urls_log, _archive = self._setup_release(
+                tmp,
+                manifest_version="0.64.0-rc.2",
+                manifest_channel="prerelease",
+                latest_tag="v0.64.0-rc.2",
+            )
+            stamped = tmp / "install.sh"
+            stamped.write_text(
+                INSTALL_SH.read_text(encoding="utf-8").replace(
+                    "@X0X_INSTALL_TAG@", "v0.64.0-rc.2", 1
+                ),
+                encoding="utf-8",
+            )
+            result = self._run(
+                tmp,
+                fake_bin,
+                home,
+                script=stamped,
+                extra_env={"X0X_INSTALL_TEST_ALLOW_PRERELEASE": "1"},
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("ignoring X0X_INSTALL_TEST_ALLOW_PRERELEASE", result.stderr)
+            self.assertIn("invalid pinned release tag 'v0.64.0-rc.2'", output)
+            self.assertFalse(urls_log.exists())
+
+        # 2. Base URL alone still rejects -rc tag and non-stable channel.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin, home, _urls_log, _archive = self._setup_release(
+                tmp,
+                manifest_version="0.64.0-rc.2",
+                manifest_channel="prerelease",
+            )
+            stamped = tmp / "install.sh"
+            stamped.write_text(
+                INSTALL_SH.read_text(encoding="utf-8").replace(
+                    "@X0X_INSTALL_TAG@", "v0.64.0-rc.2", 1
+                ),
+                encoding="utf-8",
+            )
+            result = self._run(
+                tmp,
+                fake_bin,
+                home,
+                script=stamped,
+                extra_env={"X0X_INSTALL_TEST_BASE_URL": "http://127.0.0.1:8123"},
+            )
+            self.assertNotEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn(
+                "invalid pinned release tag 'v0.64.0-rc.2'",
+                result.stderr + result.stdout,
+            )
+
+        # 3. Both set: accepts matching -rc tag and allowed channel; prints warning.
+        for channel in ("prerelease", "rc", "stable"):
+            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                fake_bin, home, _urls_log, _archive = self._setup_release(
+                    tmp,
+                    manifest_version="0.64.0-rc.2",
+                    manifest_channel=channel,
+                )
+                stamped = tmp / "install.sh"
+                stamped.write_text(
+                    INSTALL_SH.read_text(encoding="utf-8").replace(
+                        "@X0X_INSTALL_TAG@", "v0.64.0-rc.2", 1
+                    ),
+                    encoding="utf-8",
+                )
+                result = self._run(
+                    tmp,
+                    fake_bin,
+                    home,
+                    script=stamped,
+                    extra_env={
+                        "X0X_INSTALL_TEST_BASE_URL": "http://127.0.0.1:8123",
+                        "X0X_INSTALL_TEST_ALLOW_PRERELEASE": "1",
+                    },
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertIn("X0X_INSTALL_TEST_ALLOW_PRERELEASE=1", result.stderr)
+                self.assertIn(
+                    f"Manifest version 0.64.0-rc.2 ({channel}) matches v0.64.0-rc.2",
+                    result.stdout,
+                )
+
+        # 4. Mismatched tag/version, unknown channel, and bad env value still fail.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin, home, _urls_log, _archive = self._setup_release(
+                tmp, manifest_version="0.64.0-rc.1", manifest_channel="prerelease"
+            )
+            stamped = tmp / "install.sh"
+            stamped.write_text(
+                INSTALL_SH.read_text(encoding="utf-8").replace(
+                    "@X0X_INSTALL_TAG@", "v0.64.0-rc.2", 1
+                ),
+                encoding="utf-8",
+            )
+            result = self._run(
+                tmp,
+                fake_bin,
+                home,
+                script=stamped,
+                extra_env={
+                    "X0X_INSTALL_TEST_BASE_URL": "http://127.0.0.1:8123",
+                    "X0X_INSTALL_TEST_ALLOW_PRERELEASE": "1",
+                },
+            )
+            self.assertNotEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn(
+                "does not match the resolved release tag v0.64.0-rc.2",
+                result.stderr + result.stdout,
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin, home, _urls_log, _archive = self._setup_release(tmp)
+            result = self._run(
+                tmp,
+                fake_bin,
+                home,
+                extra_env={
+                    "X0X_INSTALL_TEST_BASE_URL": "http://127.0.0.1:8123",
+                    "X0X_INSTALL_TEST_ALLOW_PRERELEASE": "yes",
+                },
+            )
+            self.assertNotEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn("X0X_INSTALL_TEST_ALLOW_PRERELEASE must be 1, 0, or unset", result.stderr)
+
+    def test_override_refuses_loopback_redirect_to_non_loopback_url(self) -> None:
+        real_curl = shutil.which("curl")
+        self.assertIsNotNone(real_curl, "curl is required on PATH for redirect test")
+        assert real_curl is not None
+
+        remote_hits: list[str] = []
+        loopback_hits: list[str] = []
+
+        class RemoteHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                remote_hits.append(self.path)
+                body = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        remote_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RemoteHandler)
+        remote_server.daemon_threads = True
+        remote_port = remote_server.server_address[1]
+
+        class LoopbackHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                loopback_hits.append(self.path)
+                if self.path == "/latest.json":
+                    body = b'{"tag_name": "v0.48.0"}\n'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(302)
+                self.send_header("Location", f"http://remote.invalid:{remote_port}{self.path}")
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        loopback_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
+        loopback_server.daemon_threads = True
+        loopback_port = loopback_server.server_address[1]
+
+        threading.Thread(target=remote_server.serve_forever, daemon=True).start()
+        threading.Thread(target=loopback_server.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                fake_bin = tmp / "fake-bin"
+                home = tmp / "home"
+                fake_bin.mkdir()
+                home.mkdir()
+                fake_uname(fake_bin)
+                write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+                curl_args_log = tmp / "curl-args.log"
+                curl_rc_log = tmp / "curl-rc.log"
+                write_executable(
+                    fake_bin / "curl",
+                    f"""#!/usr/bin/env sh
+printf '%s\\n' "$*" >> {shlex.quote(str(curl_args_log))}
+{shlex.quote(real_curl)} --noproxy '*' --resolve {shlex.quote(f"remote.invalid:{remote_port}:127.0.0.1")} "$@"
+rc=$?
+printf '%s\\n' "$rc" >> {shlex.quote(str(curl_rc_log))}
+exit "$rc"
+""",
+                )
+                result = self._run(
+                    tmp,
+                    fake_bin,
+                    home,
+                    extra_env={"X0X_INSTALL_TEST_BASE_URL": f"http://127.0.0.1:{loopback_port}"},
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("download failed", output)
+                self.assertFalse((home / ".local" / "bin" / "x0x").exists())
+                self.assertIn("/latest.json", loopback_hits)
+                self.assertIn(f"/x0x-{PLATFORM}.tar.gz", loopback_hits)
+                self.assertEqual(remote_hits, [])
+                curl_rcs = [
+                    int(line)
+                    for line in curl_rc_log.read_text(encoding="utf-8").splitlines()
+                ]
+                self.assertGreater(len(curl_rcs), 1)
+                self.assertEqual(curl_rcs[0], 0)
+                for rc in curl_rcs[1:]:
+                    self.assertIn(rc, (1, 47))
+        finally:
+            loopback_server.shutdown()
+            loopback_server.server_close()
+            remote_server.shutdown()
+            remote_server.server_close()
+
+    def test_override_redirect_flags_and_default_fetch_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin = tmp / "fake-bin"
+            home = tmp / "home"
+            fake_bin.mkdir()
+            home.mkdir()
+            fake_uname(fake_bin)
+            write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+            curl_log = tmp / "curl.log"
+            write_executable(
+                fake_bin / "curl",
+                f'#!/usr/bin/env sh\nprintf "%s\\n" "$*" >> "{curl_log}"\nexit 1\n',
+            )
+            result = self._run(tmp, fake_bin, home)
+            self.assertNotEqual(result.returncode, 0)
+            curl_lines = curl_log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(curl_lines)
+            for line in curl_lines:
+                self.assertIn("-sfL", line)
+                self.assertNotIn("--max-redirs", line)
+                self.assertNotIn("--proto-redir", line)
+
+        for use_override in (False, True):
+            with self.subTest(use_override=use_override), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                fake_bin = tmp / "fake-bin"
+                home = tmp / "home"
+                fake_bin.mkdir()
+                home.mkdir()
+                fake_uname(fake_bin)
+                write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+                wget_log = tmp / "wget.log"
+                write_executable(
+                    fake_bin / "wget",
+                    f'#!/usr/bin/env sh\nprintf "%s\\n" "$*" >> "{wget_log}"\nexit 1\n',
+                )
+                extra_env = (
+                    {"X0X_INSTALL_TEST_BASE_URL": "http://127.0.0.1:8123"}
+                    if use_override
+                    else None
+                )
+                result = self._run(tmp, fake_bin, home, extra_env=extra_env)
+                self.assertNotEqual(result.returncode, 0)
+                wget_lines = wget_log.read_text(encoding="utf-8").splitlines()
+                self.assertTrue(wget_lines)
+                for line in wget_lines:
+                    if use_override:
+                        self.assertIn("--max-redirect=0", line)
+                    else:
+                        self.assertNotIn("--max-redirect=0", line)
+
+
+    def test_override_curl_uses_only_max_redirs_zero(self) -> None:
+        """Under the override curl gets --max-redirs 0 and never --proto-redir
+        (curl 8.18 rejects "--proto-redir -all", seen on Ubuntu 26.04)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin = tmp / "fake-bin"
+            home = tmp / "home"
+            fake_bin.mkdir()
+            home.mkdir()
+            fake_uname(fake_bin)
+            write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+            curl_log = tmp / "curl.log"
+            write_executable(
+                fake_bin / "curl",
+                f'#!/usr/bin/env sh\nprintf "%s\\n" "$*" >> "{curl_log}"\nexit 1\n',
+            )
+            result = self._run(
+                tmp,
+                fake_bin,
+                home,
+                extra_env={"X0X_INSTALL_TEST_BASE_URL": "http://127.0.0.1:8123"},
+            )
+            self.assertNotEqual(result.returncode, 0)
+            curl_lines = curl_log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(curl_lines)
+            for line in curl_lines:
+                self.assertIn("--max-redirs 0", line)
+                self.assertNotIn("--proto-redir", line)
 
 if __name__ == "__main__":
     unittest.main()

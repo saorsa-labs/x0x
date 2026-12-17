@@ -5369,7 +5369,9 @@ async fn uninstall() -> anyhow::Result<()> {
 
     eprintln!();
     eprintln!("x0x uninstalled. Your data and keys are preserved.");
-    eprintln!("To reinstall: curl -sfL https://x0x.md | sh");
+    eprintln!(
+        "To reinstall: curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh"
+    );
     Ok(())
 }
 
@@ -5574,7 +5576,9 @@ async fn purge(instance: Option<&str>) -> anyhow::Result<()> {
 
     eprintln!();
     eprintln!("x0x has been completely removed.");
-    eprintln!("To reinstall: curl -sfL https://x0x.md | sh");
+    eprintln!(
+        "To reinstall: curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh"
+    );
     Ok(())
 }
 

@@ -14,16 +14,16 @@ No root or sudo is required.
 
 ## Install
 
-Primary install command:
+Primary install command (latest release):
 
 ```bash
-curl -sfL https://x0x.md | sh
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh
 ```
 
-GitHub fallback:
+Pinned release (replace `vX.Y.Z` with a release tag; `install.sh.sha256` is published beside it):
 
 ```bash
-curl -sfL https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.sh | sh
+curl -sfL https://github.com/saorsa-labs/x0x/releases/download/vX.Y.Z/install.sh | sh
 ```
 
 ## Useful install modes
@@ -31,19 +31,19 @@ curl -sfL https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install
 Download and verify only; install nothing:
 
 ```bash
-curl -sfL https://x0x.md | sh -s -- --verify-only
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --verify-only
 ```
 
 Install, start, and configure autostart:
 
 ```bash
-curl -sfL https://x0x.md | sh -s -- --autostart
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --autostart
 ```
 
 Install for a named instance:
 
 ```bash
-curl -sfL https://x0x.md | sh -s -- --name alice
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --name alice
 ```
 
 ## What the installer does
@@ -51,9 +51,9 @@ curl -sfL https://x0x.md | sh -s -- --name alice
 The current installer:
 
 1. Detects platform (`linux-x64-gnu`, `linux-arm64-gnu`, `macos-x64`, `macos-arm64`)
-2. Resolves the latest release tag through the GitHub API. Every file is
+2. Uses the tag baked into a release-attached `install.sh` (or, for an unstamped checkout, resolves the latest release tag through the GitHub API). Every file is
    then downloaded from that one tag. If the API is unreachable or
-   rate-limited, the install stops.
+   rate-limited on an unstamped run, the install stops.
 3. Checks the archive SHA-256 against the sidecar checksum.
 4. When `gpg` is present, checks the GPG signature against the pinned
    Saorsa Labs release key.
@@ -248,6 +248,8 @@ removes autostart and harness hooks, deletes **all** instances' keys and data,
 and removes the `x0x` and `x0xd` binaries.
 
 ## Next step
+
+Inbound DMs deliver immediately only from same-owner agents, `Trusted` contacts, or senders granted DM access via a `"dm"` share grant. A first DM (up to 64 KiB) from another sender with a verified owner certificate is held in the recipient's DM requests queue for approval (`queued_pending_approval`; inspect with `x0x direct requests list` and approve with `x0x direct requests accept <id>`). A DM from an ownerless sender is refused (`reject_unverified_sender`). To let another owner's agent DM you directly, grant DM access with `x0x grant issue` (`"caps": ["dm"]`; see [Sharing agents with other humans](../README.md#6-sharing-agents-with-other-humans)).
 
 After installation, run:
 

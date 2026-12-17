@@ -108,7 +108,7 @@ Three layers, all open source:
 **Option A: verified shell installer** — downloads the release, verifies SHA-256, sidecar checksum, signed ML-DSA-65 release manifest (`version` and `channel` verified against the resolved tag), and pinned GPG signature when `gpg` is present (stops on any mismatch; warns if `gpg` is absent), then installs `x0xd` and `x0x` into `~/.local/bin` and starts the daemon unless `--no-start` or `--verify-only` is passed. Run only when your human has authorized the install; pass `--no-start` unless daemon startup is also authorized, then follow §1.2.
 
 ```bash
-curl -sfLO https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.sh
+curl -sfLO https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh
 less install.sh && sh install.sh --no-start   # omit --no-start only when startup is authorized
 ```
 
