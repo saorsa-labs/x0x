@@ -947,16 +947,29 @@ fn print_looked(
     Ok(())
 }
 
-fn daemon_dm_block(x0x: &str, indent: &str) -> String {
-    format!(
-        "The daemon's own agent can already exchange DMs without an owner key or an agent CLI:\n\
-         {indent}{x0x} agent — show this daemon's agent id\n\
-         {indent}{x0x} agent card — make a card link to share\n\
-         {indent}x0x agent import <link> --trust known — import the card on the other machine\n\
-         {indent}x0x trust set <agent_id> trusted — allow DMs (Known alone does not allow DMs)\n\
-         {indent}{x0x} direct send <agent_id> \"hello\" — send a DM\n\
-         {indent}{x0x} direct events — watch incoming DMs (the payload field is base64)"
-    )
+fn daemon_dm_block(x0x: &str, indent: &str, has_owner_key: bool) -> String {
+    if has_owner_key {
+        format!(
+            "With an owner key and no agent CLI, link your machines under the same owner or exchange daemon DMs:\n\
+             {indent}Copy user.key (mode 600) onto a second machine before running {x0x} setup there\n\
+             {indent}Restart x0xd on that machine after copying user.key so it loads the owner key\n\
+             {indent}{x0x} announce --include-user --consent — announce your owner certificate (enrol is automatic once #2656 lands; until then run x0x sync enroll <MACHINE_ID> on both sides)\n\
+             {indent}{x0x} direct send <agent_id> \"hello\" — send a DM (x0x trust set <agent_id> trusted is only for strangers)\n\
+             {indent}{x0x} direct events — watch incoming DMs (the payload field is base64)\n\
+             {indent}A plain daemon DM never wakes an agent when no agent CLI is enrolled."
+        )
+    } else {
+        format!(
+            "The daemon's own agent can already exchange DMs without an owner key or an agent CLI:\n\
+             {indent}{x0x} agent — show this daemon's agent id\n\
+             {indent}{x0x} agent card — make a card link to share\n\
+             {indent}x0x agent import <link> --trust known — import the card on the other machine\n\
+             {indent}x0x trust set <agent_id> trusted — allow DMs (Known alone does not allow DMs)\n\
+             {indent}{x0x} direct send <agent_id> \"hello\" — send a DM\n\
+             {indent}{x0x} direct events — watch incoming DMs (the payload field is base64)\n\
+             {indent}A plain daemon DM never wakes an agent when no agent CLI is enrolled."
+        )
+    }
 }
 
 fn print_plan(
@@ -1045,8 +1058,13 @@ fn print_plan(
         }
     }
     if looked.enrolments.is_empty() {
+        let has_owner_key = matches!(looked.key, OwnerKey::Present { .. });
         writeln!(out)?;
-        writeln!(out, "{}", daemon_dm_block(&host.x0x_command(), "  "))?;
+        writeln!(
+            out,
+            "{}",
+            daemon_dm_block(&host.x0x_command(), "  ", has_owner_key)
+        )?;
     }
     writeln!(out)?;
     Ok(())
@@ -1105,7 +1123,10 @@ pub(crate) async fn run_with<D: DaemonControl>(
         report.agents = planned_agents(host, &selection, &looked, options);
         if selection.agents.is_empty() {
             let x0x = host.x0x_command();
-            report.next_steps.push(daemon_dm_block(&x0x, "  "));
+            let has_owner_key = matches!(looked.key, OwnerKey::Present { .. });
+            report
+                .next_steps
+                .push(daemon_dm_block(&x0x, "  ", has_owner_key));
         }
         writeln!(out, "Dry run: nothing was changed.")?;
         return Ok(report);
@@ -1668,7 +1689,7 @@ fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Repo
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
-            steps.push(daemon_dm_block(&x0x, "       "));
+            steps.push(daemon_dm_block(&x0x, "       ", report.owner.is_some()));
         }
         [only] => steps.push(format!(
             "Connect a second agent, because {only} has nobody to message yet. Install \
@@ -2515,6 +2536,32 @@ mod tests {
             "x0x direct send <agent_id> \"hello\"",
             "x0x direct events",
             "base64",
+            "never wakes",
+        ] {
+            let Some(offset) = text[cursor..].find(needle) else {
+                panic!("missing {needle:?} after byte {cursor} in:\n{text}");
+            };
+            cursor += offset + needle.len();
+        }
+    }
+
+    fn assert_owner_key_daemon_dm_block(text: &str) {
+        assert!(
+            !text.contains("without an owner key"),
+            "unexpected \"without an owner key\" in:\n{text}"
+        );
+        let mut cursor = 0;
+        for needle in [
+            "Copy user.key",
+            "before running",
+            "Restart",
+            "announce --include-user --consent",
+            "x0x sync enroll <MACHINE_ID>",
+            "direct send <agent_id> \"hello\"",
+            "only for strangers",
+            "direct events",
+            "base64",
+            "never wakes",
         ] {
             let Some(offset) = text[cursor..].find(needle) else {
                 panic!("missing {needle:?} after byte {cursor} in:\n{text}");
@@ -2547,10 +2594,34 @@ mod tests {
         assert!(!rig.host.user_key.exists());
 
         let (report, out) = rig.run_yes().await;
-        assert_daemon_dm_block(&out);
         let next_steps_at = out.find("Next steps:").unwrap();
-        assert_daemon_dm_block(&out[next_steps_at..]);
-        assert_daemon_dm_block(&report.next_steps.join("\n"));
+        assert_daemon_dm_block(&out[..next_steps_at]);
+        assert_owner_key_daemon_dm_block(&out[next_steps_at..]);
+        assert_owner_key_daemon_dm_block(&report.next_steps.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn no_agent_with_existing_owner_key_prints_same_owner_link_steps() {
+        let mut rig = rig(&["x0x"]).await;
+        user_id::create(Some(rig.host.user_key.clone()), None, false)
+            .await
+            .unwrap();
+
+        let dry_run = Options {
+            dry_run: true,
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&dry_run, &mut Script::default()).await;
+        let report = result.unwrap();
+        assert!(report.dry_run && !report.ready);
+        assert_owner_key_daemon_dm_block(&out);
+        assert_owner_key_daemon_dm_block(&report.next_steps.join("\n"));
+
+        let (report, out) = rig.run_yes().await;
+        let next_steps_at = out.find("Next steps:").unwrap();
+        assert_owner_key_daemon_dm_block(&out[..next_steps_at]);
+        assert_owner_key_daemon_dm_block(&out[next_steps_at..]);
+        assert_owner_key_daemon_dm_block(&report.next_steps.join("\n"));
     }
 
     #[tokio::test]
@@ -2560,6 +2631,8 @@ mod tests {
             "without an owner key or an agent CLI",
             "x0x direct send",
             "x0x direct events",
+            "never wakes",
+            "announce --include-user --consent",
         ];
 
         let (result, out) = rig.run(&Options::default(), &mut Script::default()).await;
