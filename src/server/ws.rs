@@ -7661,7 +7661,7 @@ mod tests {
         assert_eq!(emitted[1]["direction"], "outbound");
         assert_eq!(emitted[1]["verified"], false);
 
-        let live_json = serde_json::to_value(&ws_dm_frame(None))?;
+        let live_json = serde_json::to_value(ws_dm_frame(None))?;
         assert!(live_json.get("direction").is_none());
         Ok(())
     }
