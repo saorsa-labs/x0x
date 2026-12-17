@@ -400,6 +400,24 @@ fn direct_message_event_data_with_type(
     data
 }
 
+fn history_direct_message_event_data(
+    record: &crate::history::HistoryRecord,
+    content_type: &'static str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "sender": record.author_agent,
+        "machine_id": record.author_machine,
+        "payload": BASE64.encode(&record.payload),
+        "content_type": content_type,
+        "received_at": record.seen_at_ms,
+        "verified": matches!(
+            record.provenance,
+            crate::history::Provenance::VerifiedEnvelope
+        ),
+        "direction": record.direction.as_str(),
+    })
+}
+
 /// Serialize a received [`crate::direct::DirectMessage`] into the JSON
 /// payload carried by the `/direct/events` SSE `direct_message` event.
 ///
@@ -514,17 +532,7 @@ pub(super) async fn direct_events_sse(
                 if let Some(hashes) = dedupe.as_mut() {
                     hashes.insert(*blake3::hash(&record.payload).as_bytes());
                 }
-                let data = serde_json::json!({
-                    "sender": record.author_agent,
-                    "machine_id": record.author_machine,
-                    "payload": BASE64.encode(&record.payload),
-                    "content_type": class.content_type,
-                    "received_at": record.seen_at_ms,
-                    "verified": matches!(
-                        record.provenance,
-                        crate::history::Provenance::VerifiedEnvelope
-                    ),
-                });
+                let data = history_direct_message_event_data(&record, class.content_type);
                 yield Ok(Event::default()
                     .event("history_direct_message")
                     .data(data.to_string()));
@@ -1395,5 +1403,194 @@ pub(super) mod tests {
                 "{events_text}"
             );
         });
+    }
+
+    #[test]
+    fn history_direct_message_event_data_includes_direction() {
+        let sender = hex::encode([0x11; 32]);
+        let machine = hex::encode([0x22; 32]);
+        let inbound = crate::history::HistoryRecord {
+            msg_id: crate::history::HistoryRecord::compute_msg_id(None, b"inbound"),
+            scope: crate::history::Scope::Dm(sender.clone()),
+            author_agent: Some(sender.clone()),
+            author_machine: Some(machine.clone()),
+            author_pubkey: None,
+            sent_at_ms: 100,
+            seen_at_ms: 100,
+            direction: crate::history::Direction::Inbound,
+            content_type: "text/plain".to_string(),
+            payload: b"inbound".to_vec(),
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: crate::history::Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+        let outbound = crate::history::HistoryRecord {
+            msg_id: crate::history::HistoryRecord::compute_msg_id(None, b"outbound"),
+            scope: crate::history::Scope::Dm(sender.clone()),
+            author_agent: Some(sender.clone()),
+            author_machine: Some(machine.clone()),
+            author_pubkey: None,
+            sent_at_ms: 200,
+            seen_at_ms: 200,
+            direction: crate::history::Direction::Outbound,
+            content_type: "text/plain".to_string(),
+            payload: b"outbound".to_vec(),
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: crate::history::Provenance::LocalSend,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+
+        let in_json = history_direct_message_event_data(&inbound, "chat");
+        assert_eq!(in_json["direction"], "inbound");
+        assert_eq!(in_json["verified"], true);
+        assert_eq!(in_json["sender"], sender);
+        assert_eq!(in_json["machine_id"], machine);
+        assert_eq!(in_json["payload"], BASE64.encode(b"inbound"));
+        assert_eq!(in_json["content_type"], "chat");
+        assert_eq!(in_json["received_at"], 100);
+
+        let out_json = history_direct_message_event_data(&outbound, "chat");
+        assert_eq!(out_json["direction"], "outbound");
+        assert_eq!(out_json["verified"], false);
+        assert_eq!(out_json["payload"], BASE64.encode(b"outbound"));
+        assert_eq!(out_json["received_at"], 200);
+    }
+
+    #[tokio::test]
+    async fn direct_events_sse_backfill_emits_direction_on_rows() -> anyhow::Result<()> {
+        use axum::response::IntoResponse;
+        use futures::StreamExt;
+
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path();
+        let agent = Arc::new(
+            crate::Agent::builder()
+                .with_identity_dir(data_dir)
+                .with_machine_key(data_dir.join("machine.key"))
+                .with_agent_key(crate::identity::AgentKeypair::generate()?)
+                .with_agent_cert_path(data_dir.join("agent.cert"))
+                .with_peer_cache_disabled()
+                .with_contact_store_path(data_dir.join("contacts.json"))
+                .with_history(crate::history::HistoryConfig {
+                    enabled: true,
+                    db_path: Some(data_dir.join("history.db")),
+                    ..crate::history::HistoryConfig::default()
+                })
+                .build()
+                .await?,
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            data_dir, agent,
+        )
+        .await?;
+        let store = state
+            .agent
+            .history()
+            .ok_or_else(|| anyhow::anyhow!("history missing"))?
+            .store();
+        let peer = hex::encode([0x33; 32]);
+        let machine = hex::encode([0x44; 32]);
+        store.insert(&crate::history::HistoryRecord {
+            msg_id: crate::history::HistoryRecord::compute_msg_id(None, b"in-msg"),
+            scope: crate::history::Scope::Dm(peer.clone()),
+            author_agent: Some(peer.clone()),
+            author_machine: Some(machine.clone()),
+            author_pubkey: None,
+            sent_at_ms: 1000,
+            seen_at_ms: 1000,
+            direction: crate::history::Direction::Inbound,
+            content_type: "text/plain".to_string(),
+            payload: b"in-msg".to_vec(),
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: crate::history::Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        })?;
+        store.insert(&crate::history::HistoryRecord {
+            msg_id: crate::history::HistoryRecord::compute_msg_id(None, b"out-msg"),
+            scope: crate::history::Scope::Dm(peer.clone()),
+            author_agent: Some(hex::encode(state.agent.agent_id().as_bytes())),
+            author_machine: Some(machine),
+            author_pubkey: None,
+            sent_at_ms: 2000,
+            seen_at_ms: 2000,
+            direction: crate::history::Direction::Outbound,
+            content_type: "text/plain".to_string(),
+            payload: b"out-msg".to_vec(),
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: crate::history::Provenance::LocalSend,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        })?;
+
+        let response = direct_events_sse(
+            State(Arc::clone(&state)),
+            axum::extract::Query(DirectEventsParams {
+                backfill: Some(10),
+                include_protocol: false,
+            }),
+        )
+        .await
+        .into_response();
+
+        let mut body_stream = response.into_body().into_data_stream();
+        let mut raw = String::new();
+        while let Some(chunk) = body_stream.next().await {
+            let bytes = chunk?;
+            raw.push_str(&String::from_utf8_lossy(&bytes));
+            if raw.contains("event: live") {
+                let _ = state.shutdown_notify.send(true);
+                break;
+            }
+        }
+
+        let mut rows = Vec::new();
+        for frame in raw.split("\n\n") {
+            let mut event_name = None;
+            let mut data_line = None;
+            for line in frame.lines() {
+                if let Some(ev) = line.strip_prefix("event:") {
+                    event_name = Some(ev.trim());
+                } else if let Some(data) = line.strip_prefix("data:") {
+                    data_line = Some(data.trim());
+                }
+            }
+            if event_name == Some("history_direct_message") {
+                if let Some(data) = data_line {
+                    rows.push(serde_json::from_str::<serde_json::Value>(data)?);
+                }
+            }
+        }
+
+        assert_eq!(rows.len(), 2, "raw SSE output:\n{raw}");
+        assert_eq!(rows[0]["payload"], BASE64.encode(b"in-msg"));
+        assert_eq!(rows[0]["direction"], "inbound");
+        assert_eq!(rows[0]["verified"], true);
+        assert_eq!(rows[1]["payload"], BASE64.encode(b"out-msg"));
+        assert_eq!(rows[1]["direction"], "outbound");
+        assert_eq!(rows[1]["verified"], false);
+        Ok(())
     }
 }

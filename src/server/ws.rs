@@ -341,6 +341,8 @@ enum WsOutbound {
         /// address. Never gossiped, never announced, never on `/peers`.
         #[serde(skip_serializing_if = "Option::is_none")]
         observed_origin: Option<crate::connectivity::ObservedOrigin>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        direction: Option<&'static str>,
     },
     #[serde(rename = "subscribed")]
     Subscribed { topics: Vec<String> },
@@ -1418,6 +1420,7 @@ async fn feed_direct_backfill_rows(
             ),
             trust_decision: None,
             observed_origin: None,
+            direction: Some(record.direction.as_str()),
         };
         if !feed_droppable(outbound_tx, out, stats) {
             break;
@@ -2091,6 +2094,7 @@ async fn handle_ws_connection(
                             verified: msg.verified,
                             trust_decision: msg.trust_decision.map(|d| d.to_string()),
                             observed_origin: msg.observed_origin,
+                            direction: None,
                         };
                         // DMs are fire-and-forget (DirectSubscriberQueue, drop-oldest,
                         // 8192 deep — no retaining inbox behind subscribe_direct), so a
@@ -5397,6 +5401,7 @@ mod tests {
             verified: true,
             trust_decision: None,
             observed_origin,
+            direction: None,
         }
     }
 
@@ -7568,6 +7573,96 @@ mod tests {
         assert_eq!(resync_general["stream"], "group.join_request");
 
         let _ = shutdown.send(());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_backfill_frames_include_direction_and_live_omits_it() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path();
+        let agent = Arc::new(
+            crate::Agent::builder()
+                .with_identity_dir(data_dir)
+                .with_machine_key(data_dir.join("machine.key"))
+                .with_agent_key(crate::identity::AgentKeypair::generate()?)
+                .with_agent_cert_path(data_dir.join("agent.cert"))
+                .with_peer_cache_disabled()
+                .with_contact_store_path(data_dir.join("contacts.json"))
+                .with_history(crate::history::HistoryConfig {
+                    enabled: true,
+                    db_path: Some(data_dir.join("history.db")),
+                    ..crate::history::HistoryConfig::default()
+                })
+                .build()
+                .await?,
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            data_dir, agent,
+        )
+        .await?;
+        let store = state.agent.history().context("history")?.store();
+        let peer = hex::encode([0x55; 32]);
+        let machine = hex::encode([0x66; 32]);
+        store.insert(&dm_history_row(
+            &peer,
+            peer.clone(),
+            machine.clone(),
+            "ws-in",
+            1000,
+        ))?;
+        store.insert(&crate::history::HistoryRecord {
+            msg_id: crate::history::HistoryRecord::compute_msg_id(None, b"ws-out"),
+            scope: crate::history::Scope::Dm(peer.clone()),
+            author_agent: Some(hex::encode(state.agent.agent_id().as_bytes())),
+            author_machine: Some(machine),
+            author_pubkey: None,
+            sent_at_ms: 2000,
+            seen_at_ms: 2000,
+            direction: crate::history::Direction::Outbound,
+            content_type: "text/plain".to_string(),
+            payload: b"ws-out".to_vec(),
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: crate::history::Provenance::LocalSend,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        })?;
+
+        let query = crate::history::HistoryQuery {
+            scope_kind: Some(crate::history::Scope::Dm(String::new()).kind()),
+            limit: 20,
+            ..Default::default()
+        };
+        let mut rows = store.query(&query)?;
+        rows.reverse();
+
+        let (tx, mut rx) = mpsc::channel::<WsOutbound>(16);
+        let stats = WsOutboundStats::default();
+        feed_direct_backfill_rows(&state, &rows, false, &tx, &stats).await;
+        drop(tx);
+
+        let mut emitted = Vec::new();
+        while let Some(frame) = rx.recv().await {
+            emitted.push(serde_json::to_value(&frame)?);
+        }
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0]["type"], "direct_message");
+        assert_eq!(emitted[0]["payload"], BASE64.encode(b"ws-in"));
+        assert_eq!(emitted[0]["direction"], "inbound");
+        assert_eq!(emitted[0]["verified"], true);
+        assert_eq!(emitted[1]["type"], "direct_message");
+        assert_eq!(emitted[1]["payload"], BASE64.encode(b"ws-out"));
+        assert_eq!(emitted[1]["direction"], "outbound");
+        assert_eq!(emitted[1]["verified"], false);
+
+        let live_json = serde_json::to_value(&ws_dm_frame(None))?;
+        assert!(live_json.get("direction").is_none());
         Ok(())
     }
 }

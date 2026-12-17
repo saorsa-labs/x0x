@@ -149,6 +149,14 @@ pub enum Direction {
 }
 
 impl Direction {
+    #[must_use]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Direction::Inbound => "inbound",
+            Direction::Outbound => "outbound",
+        }
+    }
+
     pub(crate) fn as_i64(self) -> i64 {
         match self {
             Direction::Inbound => 0,
