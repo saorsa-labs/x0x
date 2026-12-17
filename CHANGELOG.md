@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Connection pool idle eviction credits process pause time:** `ConnectionPool::evict_idle` tracks the previous sweep timestamp and advances pooled peers' `last_used` by any sweep delay past `CONNECTION_POOL_EVICTION_INTERVAL` (capped at `now`), preventing false idle evictions and `PoolEviction` reconnect suppression after process freezes (`SIGSTOP`, cgroup freezer, or VM pauses) while preserving observed pre- and post-pause idleness. No wire, public API, or config change.
 - **Reconnector redials sooner after a re-drop, and only user DMs make a peer reconnect-eligible (shakedown items 2 and 3):** after a successful dial the online reconnector stored the previous failure count plus one in its 600 s success cooldown, so a peer that dropped again inside that window waited up to 160–300 s for its first redial instead of the 5 s base backoff; a successful dial now stores a failure count of 0 and keeps the record of a failed Direct path. Reconnect eligibility for "recent DM" peers used the last outbound send time, which every protocol send stamps (Leaf filter pushes, KV deltas, share grants, group frames and internal machine replies), so non-contact peers that only exchanged protocol traffic were redialled; eligibility now uses a separate timestamp stamped only for user DM payloads, while per-peer send diagnostics are unchanged. The older `schedule_reconnect` path is unchanged and can still hold back the online reconnector while it runs. No wire or API change.
 ### Changed
 
