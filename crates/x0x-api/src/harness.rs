@@ -26,6 +26,9 @@ pub const RIDER_INBOX_MAX_LIMIT: usize = 100;
 pub const RIDER_INBOX_DEFAULT_LIMIT: usize = 50;
 
 /// Per-harness security profile governing cross-user headless wakes.
+///
+/// Policy decision Q1-A (decided 16 Dec 2026): cross-owner wakes
+/// are always text-only with no full-tools opt-in (`Off | TextOnly` only).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ForeignWakeProfile {
@@ -125,8 +128,12 @@ impl ForeignSenderWakeOverride {
 }
 
 /// Default `(allow_foreign_wake, foreign_wake_profile)` for a harness executable.
-/// Under David's 16 Dec 2026 ruling (A12), only `claude` defaults to foreign wake ON
-/// (`text_only`); every other CLI remains off / fail-closed (#2382).
+///
+/// Policy decision Q2-A (decided 16 Dec 2026): any profile with a
+/// verified, tested text-only spec is open to cross-owner wake by default
+/// (`(true, ForeignWakeProfile::TextOnly)`; only `claude` has a verified spec
+/// today); profiles without a verified spec default to
+/// `(false, ForeignWakeProfile::Off)` and fail closed.
 pub fn default_foreign_wake_for_bin(bin: &str) -> (bool, ForeignWakeProfile) {
     if bin == "claude" {
         (true, ForeignWakeProfile::TextOnly)

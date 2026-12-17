@@ -1760,6 +1760,9 @@ async fn accept_claimed_requests(
             .await;
         accepted_ids.push(entry.id);
     }
+    if !accepted_ids.is_empty() {
+        let _ = state.rider_wake_tx.send(());
+    }
     AcceptClaimedOutcome {
         accepted_ids,
         failed_entries,
@@ -1920,7 +1923,7 @@ async fn grant_admits_queued_entry(
 
 /// Drain and accept queued DM requests in `dm_requests.db` from senders newly
 /// admitted by an active `dm` ShareGrant issued with the durable owner token.
-pub(super) async fn release_queued_dms_for_grant(
+pub(in crate::server) async fn release_queued_dms_for_grant(
     state: &Arc<AppState>,
     actor: &crate::server::rider_auth::ActorContext,
     grant: &x0x::share_grant::ShareGrant,

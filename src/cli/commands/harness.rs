@@ -2135,7 +2135,6 @@ mod enrol_owner_tests {
                     .unwrap()
             }
         });
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -3442,31 +3441,224 @@ fn sent_line(display_target: &str, gid: &str, resp: &serde_json::Value) -> Strin
     }
 }
 
-/// `x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> <text...>`
+/// Resolved destination and message body for `x0x harness dm`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDmTarget {
+    pub daemon_agent_id: String,
+    pub target_sub_agent_id: String,
+    pub message: String,
+    pub resolved_label: Option<String>,
+    pub warning: Option<String>,
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Resolve either the raw `(<daemon_agent_id>, <target_sub_agent_id>, <msg...>)`
+/// form or `<label>` / `<label>@<machine>` / `<sub_agent_id>` against `/rider/directory`.
+pub fn resolve_dm_target_with_directory(
+    directory: &[serde_json::Value],
+    first_arg: &str,
+    second_arg: &str,
+    rest_message: &[String],
+) -> Result<ResolvedDmTarget> {
+    if is_hex64(first_arg) && is_hex64(second_arg) {
+        let message = rest_message.join(" ");
+        if message.trim().is_empty() {
+            bail!(
+                "missing message text for raw id form: usage: x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> <message...>"
+            );
+        }
+        let daemon_lower = first_arg.to_ascii_lowercase();
+        let sub_lower = second_arg.to_ascii_lowercase();
+        let matched = directory.iter().find(|e| {
+            e["daemon_agent_id"]
+                .as_str()
+                .is_some_and(|d| d.eq_ignore_ascii_case(&daemon_lower))
+                && e["sub_agent_id"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&sub_lower))
+        });
+        let (resolved_label, warning) = match matched {
+            Some(entry) => (
+                entry["qualified_label"]
+                    .as_str()
+                    .or_else(|| entry["label"].as_str())
+                    .map(str::to_string),
+                None,
+            ),
+            None => (
+                None,
+                Some(format!(
+                    "warning: target ({daemon_lower}, {sub_lower}) not found in /rider/directory; sending anyway (hint: check `x0x harness who` / `x0x harness list` or pass `<label>` / `<label>@<machine>`)"
+                )),
+            ),
+        };
+        return Ok(ResolvedDmTarget {
+            daemon_agent_id: daemon_lower,
+            target_sub_agent_id: sub_lower,
+            message,
+            resolved_label,
+            warning,
+        });
+    }
+
+    let mut parts = Vec::with_capacity(1 + rest_message.len());
+    parts.push(second_arg.to_string());
+    parts.extend(rest_message.iter().cloned());
+    let message = parts.join(" ");
+    if message.trim().is_empty() {
+        bail!("DM message must not be empty");
+    }
+
+    let bare = first_arg.strip_prefix('@').unwrap_or(first_arg);
+    let matches: Vec<&serde_json::Value> = directory
+        .iter()
+        .filter(|e| {
+            let has_ids = e["daemon_agent_id"].as_str().is_some_and(|d| !d.is_empty())
+                && e["sub_agent_id"].as_str().is_some_and(|s| !s.is_empty());
+            if !has_ids {
+                return false;
+            }
+            if let Some((lbl, machine_prefix)) = bare.split_once('@') {
+                let prefix_lower = machine_prefix.to_ascii_lowercase();
+                e["label"].as_str() == Some(lbl)
+                    && e["machine_id"]
+                        .as_str()
+                        .is_some_and(|m| m.to_ascii_lowercase().starts_with(&prefix_lower))
+            } else if is_hex64(bare) {
+                e["sub_agent_id"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(bare))
+            } else {
+                e["label"].as_str() == Some(bare)
+            }
+        })
+        .collect();
+
+    match matches.as_slice() {
+        [entry] => {
+            let daemon_agent_id = entry["daemon_agent_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let target_sub_agent_id = entry["sub_agent_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let resolved_label = entry["qualified_label"]
+                .as_str()
+                .or_else(|| entry["label"].as_str())
+                .map(str::to_string);
+            Ok(ResolvedDmTarget {
+                daemon_agent_id,
+                target_sub_agent_id,
+                message,
+                resolved_label,
+                warning: None,
+            })
+        }
+        [] => bail!(
+            "unknown harness DM target {first_arg:?}: not found in /rider/directory (check `x0x harness who` / `x0x harness list`, or pass `<64-hex daemon_agent_id> <64-hex target_sub_agent_id> <message>`)"
+        ),
+        many => {
+            let mut choices: Vec<String> = many
+                .iter()
+                .filter_map(|e| {
+                    e["qualified_label"]
+                        .as_str()
+                        .or_else(|| e["label"].as_str())
+                        .map(str::to_string)
+                })
+                .collect();
+            choices.sort();
+            choices.dedup();
+            bail!(
+                "ambiguous harness DM target {first_arg:?} matches multiple harnesses ({}); specify <label>@<machine>",
+                choices.join(", ")
+            );
+        }
+    }
+}
+
+fn format_dm_body(from_label: &str, message: &str, auto_reply: bool) -> String {
+    if auto_reply {
+        if from_label.is_empty() {
+            format!("[auto]: {message}")
+        } else {
+            format!("{from_label} [auto]: {message}")
+        }
+    } else {
+        message.to_string()
+    }
+}
+
+/// `x0x harness dm --as <label> [--auto] (<target> | <daemon_agent_id> <target_sub_agent_id>) <text...>`
+#[allow(clippy::too_many_arguments)]
 pub async fn dm(
     instance: Option<&str>,
     api_override: Option<&str>,
     from_label: &str,
+    auto_reply: bool,
     daemon_agent_id: &str,
     target_sub_agent_id: &str,
-    message: &str,
+    message: &[String],
     format: OutputFormat,
 ) -> Result<()> {
     let mut rc = RiderClient::open(instance, api_override, from_label)?;
-    let resp = rc
+    let directory = rc
+        .get_json("/rider/directory")
+        .await
+        .ok()
+        .and_then(|v| v["harnesses"].as_array().cloned())
+        .unwrap_or_default();
+    let resolved = resolve_dm_target_with_directory(
+        &directory,
+        daemon_agent_id,
+        target_sub_agent_id,
+        message,
+    )?;
+    if let Some(warning) = &resolved.warning {
+        eprintln!("{warning}");
+    }
+    let body = format_dm_body(rc.label(), &resolved.message, auto_reply);
+    let mut resp = rc
         .post_json(
             "/rider/dm/send",
             &serde_json::json!({
-                "daemon_agent_id": daemon_agent_id,
-                "target_sub_agent_id": target_sub_agent_id,
-                "body": message,
+                "daemon_agent_id": resolved.daemon_agent_id,
+                "target_sub_agent_id": resolved.target_sub_agent_id,
+                "body": body,
             }),
         )
         .await?;
+    if let Some(map) = resp.as_object_mut() {
+        if let Some(label) = &resolved.resolved_label {
+            map.insert(
+                "resolved_target".to_string(),
+                serde_json::Value::String(label.clone()),
+            );
+        }
+        if let Some(warning) = &resolved.warning {
+            map.insert(
+                "warning".to_string(),
+                serde_json::Value::String(warning.clone()),
+            );
+        }
+    }
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp)?),
         OutputFormat::Text => {
-            println!("Sent rider DM to {target_sub_agent_id} via daemon {daemon_agent_id}");
+            let target_desc = resolved
+                .resolved_label
+                .as_deref()
+                .map(|l| format!("{l} ({})", resolved.target_sub_agent_id))
+                .unwrap_or_else(|| resolved.target_sub_agent_id.clone());
+            println!(
+                "Daemon accepted rider DM for {target_desc} via daemon {} (appears in receiver inbox once receiver verifies sender's owner)",
+                resolved.daemon_agent_id
+            );
         }
     }
     Ok(())
@@ -5882,5 +6074,111 @@ mod tests {
         );
 
         let _ = tx.send(());
+    }
+
+    #[test]
+    fn resolve_dm_target_with_directory_handles_labels_qualified_and_raw_hex() {
+        let d1 = "11".repeat(32);
+        let s1 = "aa".repeat(32);
+        let m1 = "12345678".to_string() + &"00".repeat(28);
+        let d2 = "22".repeat(32);
+        let s2 = "bb".repeat(32);
+        let m2 = "abcdef99".to_string() + &"00".repeat(28);
+        let d3 = "33".repeat(32);
+        let s3 = "cc".repeat(32);
+        let m3 = "deadbeef".to_string() + &"00".repeat(28);
+
+        let directory = vec![
+            serde_json::json!({
+                "label": "codex",
+                "qualified_label": "codex@12345678",
+                "daemon_agent_id": d1,
+                "sub_agent_id": s1,
+                "machine_id": m1,
+            }),
+            serde_json::json!({
+                "label": "claude",
+                "qualified_label": "claude@abcdef99",
+                "daemon_agent_id": d2,
+                "sub_agent_id": s2,
+                "machine_id": m2,
+            }),
+            serde_json::json!({
+                "label": "claude",
+                "qualified_label": "claude@deadbeef",
+                "daemon_agent_id": d3,
+                "sub_agent_id": s3,
+                "machine_id": m3,
+            }),
+        ];
+
+        // Unique label + single-word/multi-word body.
+        let r = resolve_dm_target_with_directory(&directory, "codex", "hello", &["world".into()])
+            .unwrap();
+        assert_eq!(r.daemon_agent_id, d1);
+        assert_eq!(r.target_sub_agent_id, s1);
+        assert_eq!(r.message, "hello world");
+        assert_eq!(r.resolved_label.as_deref(), Some("codex@12345678"));
+        assert!(r.warning.is_none());
+
+        // Leading `@` works too.
+        let r_at = resolve_dm_target_with_directory(&directory, "@codex", "ping", &[]).unwrap();
+        assert_eq!(r_at.target_sub_agent_id, s1);
+        assert_eq!(r_at.message, "ping");
+
+        // Ambiguous bare label fails with guidance.
+        let amb_err = resolve_dm_target_with_directory(&directory, "claude", "hi", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(amb_err.contains("ambiguous"), "{amb_err}");
+        assert!(amb_err.contains("claude@abcdef99"), "{amb_err}");
+        assert!(amb_err.contains("claude@deadbeef"), "{amb_err}");
+
+        // Disambiguated `<label>@<machine>` prefix resolves cleanly.
+        let qual = resolve_dm_target_with_directory(&directory, "claude@dead", "hi", &[]).unwrap();
+        assert_eq!(qual.daemon_agent_id, d3);
+        assert_eq!(qual.target_sub_agent_id, s3);
+        assert_eq!(qual.resolved_label.as_deref(), Some("claude@deadbeef"));
+
+        // Raw known hex (uppercase) normalizes and has no warning.
+        let raw_known = resolve_dm_target_with_directory(
+            &directory,
+            &d1.to_ascii_uppercase(),
+            &s1.to_ascii_uppercase(),
+            &["hi".into(), "there".into()],
+        )
+        .unwrap();
+        assert_eq!(raw_known.daemon_agent_id, d1);
+        assert_eq!(raw_known.target_sub_agent_id, s1);
+        assert_eq!(raw_known.message, "hi there");
+        assert!(raw_known.warning.is_none());
+
+        // Raw unknown hex warns with hint but still sends.
+        let unknown_d = "44".repeat(32);
+        let unknown_s = "dd".repeat(32);
+        let raw_unknown =
+            resolve_dm_target_with_directory(&directory, &unknown_d, &unknown_s, &["hi".into()])
+                .unwrap();
+        assert_eq!(raw_unknown.daemon_agent_id, unknown_d);
+        assert_eq!(raw_unknown.target_sub_agent_id, unknown_s);
+        let warn = raw_unknown.warning.unwrap();
+        assert!(warn.contains("not found in /rider/directory"), "{warn}");
+        assert!(warn.contains("x0x harness who"), "{warn}");
+
+        // Raw hex without message fails cleanly.
+        assert!(resolve_dm_target_with_directory(&directory, &d1, &s1, &[]).is_err());
+
+        // Unknown label fails cleanly.
+        assert!(resolve_dm_target_with_directory(&directory, "ghost", "hi", &[]).is_err());
+    }
+
+    #[test]
+    fn format_dm_body_handles_auto_reply_and_empty_label() {
+        assert_eq!(
+            format_dm_body("claude", "hello", true),
+            "claude [auto]: hello"
+        );
+        assert_eq!(format_dm_body("", "hello", true), "[auto]: hello");
+        assert_eq!(format_dm_body("claude", "hello", false), "hello");
     }
 }

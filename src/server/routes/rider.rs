@@ -2,10 +2,10 @@
 //! refresh, advisory peer veto, and attributed rider DM routes (A04 / A11 /
 //! A03 amendments, 8 Dec 2026).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -36,7 +36,7 @@ const MAX_PENDING_UNVERIFIED_ROWS: usize = 256;
 const PENDING_UNVERIFIED_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const PENDING_UNVERIFIED_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 pub(in crate::server) const RIDER_DM_CONTENT_TYPE: &str = "application/x0x-rider-dm+json";
-const RIDER_DM_ENVELOPE_VERSION: u8 = 1;
+pub(in crate::server) const RIDER_DM_ENVELOPE_VERSION: u8 = 1;
 const ALLOWED_VETO_REASONS: [&str; 4] = [
     "anomalous_behavior",
     "unexpected_scope",
@@ -217,6 +217,19 @@ async fn collect_candidate_rows_for_rider(
     }
 
     let dm_allowed = scopes_allow_dm_read(&record.scopes) && scope_filter.is_none();
+    let has_dm_scan = dm_allowed || scopes.iter().any(|s| matches!(s, Scope::Dm(_)));
+    let known_rider_subs: HashSet<String> = if has_dm_scan {
+        state
+            .rider_tokens
+            .lock()
+            .await
+            .list()
+            .into_iter()
+            .map(|r| r.sub_agent_id.to_ascii_lowercase())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let sub_agent_id = record.sub_agent_id.clone();
     let (local_daemon_hex, local_owner_user_hex) = local_owner_identity_hex(state);
     let local_daemon_for_task = local_daemon_hex.clone();
@@ -259,15 +272,15 @@ async fn collect_candidate_rows_for_rider(
                         continue;
                     }
                     if is_dm_scope {
-                        if parse_and_verify_inbox_dm_envelope(
+                        match parse_and_verify_inbox_dm_envelope_classified(
                             &row,
                             &sub_agent_id,
                             &local_daemon_for_task,
                             local_owner_for_task.as_deref(),
-                        )
-                        .is_some()
-                        {
-                            collected.push(row);
+                            &known_rider_subs,
+                        ) {
+                            Ok(_) => collected.push(row),
+                            Err(reason) => log_rider_dm_hidden(&row, reason),
                         }
                     } else {
                         collected.push(row);
@@ -305,15 +318,15 @@ async fn collect_candidate_rows_for_rider(
                         hit_after = true;
                         continue;
                     }
-                    if parse_and_verify_inbox_dm_envelope(
+                    match parse_and_verify_inbox_dm_envelope_classified(
                         &row,
                         &sub_agent_id,
                         &local_daemon_for_task,
                         local_owner_for_task.as_deref(),
-                    )
-                    .is_some()
-                    {
-                        collected.push(row);
+                        &known_rider_subs,
+                    ) {
+                        Ok(_) => collected.push(row),
+                        Err(reason) => log_rider_dm_hidden(&row, reason),
                     }
                 }
                 if reached_end || hit_after {
@@ -336,6 +349,215 @@ async fn collect_candidate_rows_for_rider(
     })
     .await
     .map_err(|e| format!("join history query: {e}"))?
+}
+
+const RIDER_DM_HIDE_LOG_INTERVAL: Duration = Duration::from_secs(60);
+const RIDER_DM_HIDE_LOG_MAX_ENTRIES: usize = 256;
+
+pub(in crate::server) fn is_rider_dm_payload(payload: &[u8]) -> bool {
+    let Ok(env) = serde_json::from_slice::<RiderDmEnvelope>(payload) else {
+        return false;
+    };
+    env.version == RIDER_DM_ENVELOPE_VERSION && env.content_type == RIDER_DM_CONTENT_TYPE
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(in crate::server) enum RiderDmHideReason {
+    SenderOwnerUnverified,
+    SenderOwnerMismatch,
+    UnknownTargetSubAgent,
+    OtherRiderTarget,
+    ScopeMismatch,
+    InvalidEnvelopeOrProvenance,
+    SenderRevoked,
+    LocalRevoked,
+}
+
+impl RiderDmHideReason {
+    fn code(self) -> &'static str {
+        match self {
+            Self::SenderOwnerUnverified => "sender_owner_unverified",
+            Self::SenderOwnerMismatch => "sender_owner_mismatch",
+            Self::UnknownTargetSubAgent => "target_sub_agent_mismatch",
+            Self::OtherRiderTarget => "other_rider_target",
+            Self::ScopeMismatch => "scope_mismatch",
+            Self::InvalidEnvelopeOrProvenance => "invalid_envelope_or_provenance",
+            Self::SenderRevoked => "sender_revoked",
+            Self::LocalRevoked => "local_revoked",
+        }
+    }
+
+    fn remedy(self) -> Option<&'static str> {
+        match self {
+            Self::SenderOwnerUnverified => {
+                Some("run 'x0x announce --include-user --consent' on the sending machine")
+            }
+            Self::SenderOwnerMismatch => {
+                Some("ensure the sending rider's certificate and sending daemon share the same verified owner")
+            }
+            Self::UnknownTargetSubAgent | Self::ScopeMismatch => {
+                Some("target_sub_agent_id does not match any rider on this daemon")
+            }
+            Self::OtherRiderTarget
+            | Self::InvalidEnvelopeOrProvenance
+            | Self::SenderRevoked
+            | Self::LocalRevoked => None,
+        }
+    }
+}
+
+enum RiderDmVisibility {
+    Visible,
+    DeferredUnverified { sender_sub_agent_id: String },
+    Hidden(RiderDmHideReason),
+    Busy,
+}
+
+static RIDER_DM_HIDE_LOG_LIMITER: LazyLock<Mutex<HashMap<(String, RiderDmHideReason), Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn should_log_rider_dm_hide(author: &str, reason: RiderDmHideReason, now: Instant) -> bool {
+    let Ok(mut map) = RIDER_DM_HIDE_LOG_LIMITER.lock() else {
+        return false;
+    };
+    if map.len() >= RIDER_DM_HIDE_LOG_MAX_ENTRIES {
+        map.retain(|_, last| now.saturating_duration_since(*last) < RIDER_DM_HIDE_LOG_INTERVAL);
+    }
+    let key = (author.to_ascii_lowercase(), reason);
+    match map.get_mut(&key) {
+        Some(last) => {
+            if now.saturating_duration_since(*last) < RIDER_DM_HIDE_LOG_INTERVAL {
+                false
+            } else {
+                *last = now;
+                true
+            }
+        }
+        None => {
+            map.insert(key, now);
+            true
+        }
+    }
+}
+
+fn log_rider_dm_hidden(row: &StoredRecord, reason: RiderDmHideReason) {
+    let Some(remedy) = reason.remedy() else {
+        return;
+    };
+    let author = row.record.author_agent.as_deref().unwrap_or("");
+    if should_log_rider_dm_hide(author, reason, Instant::now()) {
+        tracing::info!(
+            row_id = row.id,
+            author,
+            reason = reason.code(),
+            remedy,
+            "rider DM hidden from inbox"
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn classify_rider_dm_row(
+    state: &AppState,
+    row: &StoredRecord,
+    target_sub_agent_id: &str,
+    local_daemon_hex: &str,
+    local_owner_user_hex: Option<&str>,
+    revocations: &[x0x::revocation::RevocationRecord],
+    revocation_set: &Arc<tokio::sync::RwLock<x0x::revocation::RevocationSet>>,
+    known_rider_subs: &HashSet<String>,
+) -> RiderDmVisibility {
+    match parse_and_verify_inbox_dm_envelope_classified(
+        row,
+        target_sub_agent_id,
+        local_daemon_hex,
+        local_owner_user_hex,
+        known_rider_subs,
+    ) {
+        Ok(VerifiedRiderInboxDm::Rider(env, rider_owner)) => {
+            let sender_revoked = revocations.iter().any(|rec| {
+                rec.subject_kind() == "agent"
+                    && rec
+                        .subject_hex()
+                        .eq_ignore_ascii_case(&env.rider_provenance.sub_agent_id)
+            });
+            if sender_revoked {
+                return RiderDmVisibility::Hidden(RiderDmHideReason::SenderRevoked);
+            }
+            match sending_daemon_owner(state, &row.record).await {
+                SenderOwner::Verified(owner) if owner == rider_owner => RiderDmVisibility::Visible,
+                SenderOwner::Verified(_) => {
+                    RiderDmVisibility::Hidden(RiderDmHideReason::SenderOwnerMismatch)
+                }
+                SenderOwner::Unverified => {
+                    RiderDmVisibility::DeferredUnverified {
+                        sender_sub_agent_id: env.rider_provenance.sub_agent_id,
+                    }
+                }
+                SenderOwner::Busy => RiderDmVisibility::Busy,
+            }
+        }
+        Ok(VerifiedRiderInboxDm::Owner(owner)) => {
+            let sender_revoked = revocations.iter().any(|rec| {
+                rec.subject_kind() == "agent"
+                    && rec
+                        .subject_hex()
+                        .eq_ignore_ascii_case(&owner.daemon_agent_id)
+            });
+            if sender_revoked {
+                return RiderDmVisibility::Hidden(RiderDmHideReason::SenderRevoked);
+            }
+            if owner.daemon_agent_id.eq_ignore_ascii_case(local_daemon_hex) {
+                let local_agent = state.agent.agent_id();
+                let local_machine = state.agent.machine_id();
+                let r = revocation_set.read().await;
+                if r.is_machine_revoked(&local_machine)
+                    || r.is_binding_revoked(&local_agent, &local_machine)
+                {
+                    return RiderDmVisibility::Hidden(RiderDmHideReason::LocalRevoked);
+                }
+            }
+            RiderDmVisibility::Visible
+        }
+        Err(reason) => RiderDmVisibility::Hidden(reason),
+    }
+}
+
+#[cfg(test)]
+async fn rider_dm_hide_reason_for_row(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    row: &StoredRecord,
+) -> Option<RiderDmHideReason> {
+    let revocations = state.agent.revocation_records().await;
+    let revocation_set = state.agent.revocation_set();
+    let (local_daemon_hex, local_owner_user_hex) = local_owner_identity_hex(state);
+    let known_rider_subs: HashSet<String> = state
+        .rider_tokens
+        .lock()
+        .await
+        .list()
+        .into_iter()
+        .map(|r| r.sub_agent_id.to_ascii_lowercase())
+        .collect();
+    match classify_rider_dm_row(
+        state,
+        row,
+        &record.sub_agent_id,
+        &local_daemon_hex,
+        local_owner_user_hex.as_deref(),
+        &revocations,
+        &revocation_set,
+        &known_rider_subs,
+    )
+    .await
+    {
+        RiderDmVisibility::Hidden(reason) => Some(reason),
+        RiderDmVisibility::DeferredUnverified { .. } => {
+            Some(RiderDmHideReason::SenderOwnerUnverified)
+        }
+        RiderDmVisibility::Visible | RiderDmVisibility::Busy => None,
+    }
 }
 
 async fn filter_visible_rows_for_rider(
@@ -366,6 +588,21 @@ async fn filter_visible_rows_for_rider_with_deferred(
     let revocations = state.agent.revocation_records().await;
     let revocation_set = state.agent.revocation_set();
     let (local_daemon_hex, local_owner_user_hex) = local_owner_identity_hex(state);
+    let known_rider_subs: HashSet<String> = if raw_rows
+        .iter()
+        .any(|r| matches!(r.record.scope, Scope::Dm(_)))
+    {
+        state
+            .rider_tokens
+            .lock()
+            .await
+            .list()
+            .into_iter()
+            .map(|r| r.sub_agent_id.to_ascii_lowercase())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut filtered = Vec::with_capacity(raw_rows.len());
     let mut deferred_unverified = Vec::new();
     for row in raw_rows {
@@ -377,80 +614,47 @@ async fn filter_visible_rows_for_rider_with_deferred(
             break;
         }
         if matches!(row.record.scope, Scope::Dm(_)) {
-            match parse_and_verify_inbox_dm_envelope(
+            match classify_rider_dm_row(
+                state,
                 &row,
                 &record.sub_agent_id,
                 &local_daemon_hex,
                 local_owner_user_hex.as_deref(),
-            ) {
-                Some(VerifiedRiderInboxDm::Rider(env, rider_owner)) => {
-                    let sender_revoked = revocations.iter().any(|rec| {
-                        rec.subject_kind() == "agent"
-                            && rec.subject_hex() == env.rider_provenance.sub_agent_id
+                &revocations,
+                &revocation_set,
+                &known_rider_subs,
+            )
+            .await
+            {
+                RiderDmVisibility::Visible => {}
+                RiderDmVisibility::DeferredUnverified {
+                    sender_sub_agent_id,
+                } => {
+                    log_rider_dm_hidden(&row, RiderDmHideReason::SenderOwnerUnverified);
+                    let author_agent_hex = row
+                        .record
+                        .author_agent
+                        .as_deref()
+                        .map(str::to_ascii_lowercase);
+                    deferred_unverified.push(PendingUnverifiedRow {
+                        row,
+                        deferred_at: tokio::time::Instant::now(),
+                        sender_sub_agent_id,
+                        author_agent_hex,
                     });
-                    if sender_revoked {
-                        continue;
-                    }
-                    match sending_daemon_owner(state, &row.record).await {
-                        SenderOwner::Verified(owner) if owner == rider_owner => {}
-                        SenderOwner::Verified(_) => {
-                            tracing::debug!(
-                                row_id = row.id,
-                                author = row.record.author_agent.as_deref().unwrap_or(""),
-                                "rider DM hidden: the rider's certificate is not from the sending daemon's verified owner"
-                            );
-                            continue;
-                        }
-                        SenderOwner::Unverified => {
-                            tracing::debug!(
-                                row_id = row.id,
-                                author = row.record.author_agent.as_deref().unwrap_or(""),
-                                "rider DM deferred: sender certificate still unverified"
-                            );
-                            let author_agent_hex = row
-                                .record
-                                .author_agent
-                                .as_deref()
-                                .map(str::to_ascii_lowercase);
-                            deferred_unverified.push(PendingUnverifiedRow {
-                                row,
-                                deferred_at: tokio::time::Instant::now(),
-                                sender_sub_agent_id: env.rider_provenance.sub_agent_id,
-                                author_agent_hex,
-                            });
-                            continue;
-                        }
-                        SenderOwner::Busy => {
-                            // Not a verdict. This row and the rows after it wait for
-                            // the next read, so a stream cursor cannot pass a row
-                            // that was never judged.
-                            batch_max_id = row_id_u64(row.id).saturating_sub(1);
-                            break;
-                        }
-                    }
+                    continue;
                 }
-                Some(VerifiedRiderInboxDm::Owner(owner)) => {
-                    let sender_revoked = revocations.iter().any(|rec| {
-                        rec.subject_kind() == "agent" && rec.subject_hex() == owner.daemon_agent_id
-                    });
-                    if sender_revoked {
-                        continue;
-                    }
-                    if owner
-                        .daemon_agent_id
-                        .eq_ignore_ascii_case(&local_daemon_hex)
-                    {
-                        let local_agent = state.agent.agent_id();
-                        let local_machine = state.agent.machine_id();
-                        let r = revocation_set.read().await;
-                        if r.is_machine_revoked(&local_machine)
-                            || r.is_binding_revoked(&local_agent, &local_machine)
-                        {
-                            continue;
-                        }
-                    }
+                RiderDmVisibility::Hidden(reason) => {
+                    log_rider_dm_hidden(&row, reason);
+                    continue;
                 }
-                None => continue,
+                RiderDmVisibility::Busy => {
+                    // Not a verdict. This row and the rows after it wait for
+                    // the next read, so a stream cursor cannot pass a row
+                    // that was never judged.
+                    batch_max_id = row_id_u64(row.id).saturating_sub(1);
+                    break;
+                }
             }
         }
         if revocation_set.read().await.revocation_resync_required() {
@@ -680,7 +884,7 @@ async fn reevaluate_pending_unverified_at(
 }
 
 /// The user that owns the daemon which sent a stored rider DM.
-enum SenderOwner {
+pub(in crate::server) enum SenderOwner {
     Verified(x0x::identity::UserId),
     /// No certificate for the sender verifies, or the row does not name it.
     Unverified,
@@ -693,7 +897,7 @@ enum SenderOwner {
 /// A row this daemon authored is a rider DM between two of its own riders,
 /// and its owner is the local user. Every other author needs a certificate
 /// in the discovery cache or the evidence store that binds exactly that agent.
-async fn sending_daemon_owner(
+pub(in crate::server) async fn sending_daemon_owner(
     state: &AppState,
     record: &x0x::history::HistoryRecord,
 ) -> SenderOwner {
@@ -851,12 +1055,12 @@ pub(in crate::server) async fn verified_group_daemon_owner(
 }
 
 #[derive(Debug, Clone)]
-enum VerifiedRiderInboxDm {
+pub(in crate::server) enum VerifiedRiderInboxDm {
     Rider(RiderDmEnvelope, x0x::identity::UserId),
     Owner(x0x::dm::VerifiedOwnerRiderDm),
 }
 
-fn local_owner_identity_hex(state: &AppState) -> (String, Option<String>) {
+pub(in crate::server) fn local_owner_identity_hex(state: &AppState) -> (String, Option<String>) {
     (
         hex::encode(state.agent.agent_id().as_bytes()),
         state
@@ -867,12 +1071,13 @@ fn local_owner_identity_hex(state: &AppState) -> (String, Option<String>) {
     )
 }
 
-fn parse_and_verify_inbox_dm_envelope(
+pub(in crate::server) fn parse_and_verify_inbox_dm_envelope_classified(
     row: &StoredRecord,
     target_sub_agent_id: &str,
     local_daemon_hex: &str,
     local_owner_user_hex: Option<&str>,
-) -> Option<VerifiedRiderInboxDm> {
+    known_rider_subs: &HashSet<String>,
+) -> Result<VerifiedRiderInboxDm, RiderDmHideReason> {
     if row
         .record
         .payload
@@ -885,10 +1090,15 @@ fn parse_and_verify_inbox_dm_envelope(
             }
         };
         if !direction_ok {
-            return None;
+            return Err(RiderDmHideReason::InvalidEnvelopeOrProvenance);
         }
-        let local_owner_hex = local_owner_user_hex?;
-        let author_agent = row.record.author_agent.as_deref()?;
+        let local_owner_hex =
+            local_owner_user_hex.ok_or(RiderDmHideReason::InvalidEnvelopeOrProvenance)?;
+        let author_agent = row
+            .record
+            .author_agent
+            .as_deref()
+            .ok_or(RiderDmHideReason::InvalidEnvelopeOrProvenance)?;
         let seen_at_secs = u64::try_from(row.record.seen_at_ms.max(0)).unwrap_or(0) / 1_000;
         let verified = x0x::dm::verify_owner_rider_dm_envelope(
             &row.record.payload,
@@ -897,12 +1107,41 @@ fn parse_and_verify_inbox_dm_envelope(
             local_owner_hex,
             seen_at_secs,
         )
-        .ok()?;
-        Some(VerifiedRiderInboxDm::Owner(verified))
+        .map_err(|_| RiderDmHideReason::InvalidEnvelopeOrProvenance)?;
+        Ok(VerifiedRiderInboxDm::Owner(verified))
     } else {
-        verified_rider_dm(row, target_sub_agent_id)
-            .map(|(env, rider_owner)| VerifiedRiderInboxDm::Rider(env, rider_owner))
+        match verify_rider_dm_classified(row, target_sub_agent_id) {
+            Ok((env, rider_owner)) => Ok(VerifiedRiderInboxDm::Rider(env, rider_owner)),
+            Err(RiderDmEnvelopeReject::TargetSubAgentMismatch(target)) => {
+                if known_rider_subs.contains(&target.to_ascii_lowercase()) {
+                    Err(RiderDmHideReason::OtherRiderTarget)
+                } else {
+                    Err(RiderDmHideReason::UnknownTargetSubAgent)
+                }
+            }
+            Err(RiderDmEnvelopeReject::ScopeMismatch) => Err(RiderDmHideReason::ScopeMismatch),
+            Err(
+                RiderDmEnvelopeReject::NotRiderDmEnvelope
+                | RiderDmEnvelopeReject::InvalidProvenance,
+            ) => Err(RiderDmHideReason::InvalidEnvelopeOrProvenance),
+        }
     }
+}
+
+pub(in crate::server) fn parse_and_verify_inbox_dm_envelope(
+    row: &StoredRecord,
+    target_sub_agent_id: &str,
+    local_daemon_hex: &str,
+    local_owner_user_hex: Option<&str>,
+) -> Option<VerifiedRiderInboxDm> {
+    parse_and_verify_inbox_dm_envelope_classified(
+        row,
+        target_sub_agent_id,
+        local_daemon_hex,
+        local_owner_user_hex,
+        &HashSet::new(),
+    )
+    .ok()
 }
 
 #[cfg(test)]
@@ -913,28 +1152,43 @@ fn parse_and_verify_rider_dm_envelope(
     verified_rider_dm(row, target_sub_agent_id).map(|(env, _rider_owner)| env)
 }
 
-/// A rider DM envelope addressed to `target_sub_agent_id` whose provenance
-/// verifies against the row's author, and the user that certified the
-/// sending rider.
-///
-/// That user is not yet bound to the sending daemon. `visible_rows_for_rider`
-/// shows the row only when it is the daemon's verified owner.
-fn verified_rider_dm(
+pub(in crate::server) enum RiderDmEnvelopeReject {
+    NotRiderDmEnvelope,
+    TargetSubAgentMismatch(String),
+    ScopeMismatch,
+    InvalidProvenance,
+}
+
+pub(in crate::server) fn verify_rider_dm_classified(
     row: &StoredRecord,
     target_sub_agent_id: &str,
-) -> Option<(RiderDmEnvelope, x0x::identity::UserId)> {
-    let env: RiderDmEnvelope = serde_json::from_slice(&row.record.payload).ok()?;
+) -> Result<(RiderDmEnvelope, x0x::identity::UserId), RiderDmEnvelopeReject> {
+    let env: RiderDmEnvelope = serde_json::from_slice(&row.record.payload)
+        .map_err(|_| RiderDmEnvelopeReject::NotRiderDmEnvelope)?;
     if env.version != RIDER_DM_ENVELOPE_VERSION || env.content_type != RIDER_DM_CONTENT_TYPE {
-        return None;
+        return Err(RiderDmEnvelopeReject::NotRiderDmEnvelope);
     }
-    if env.target_sub_agent_id != target_sub_agent_id {
-        return None;
+    if !env
+        .target_sub_agent_id
+        .eq_ignore_ascii_case(target_sub_agent_id)
+    {
+        return Err(RiderDmEnvelopeReject::TargetSubAgentMismatch(
+            env.target_sub_agent_id,
+        ));
     }
-    let expected_scope = format!("dm:{target_sub_agent_id}");
-    if env.rider_provenance.scope != expected_scope {
-        return None;
+    let expected_scope = format!("dm:{}", target_sub_agent_id.to_ascii_lowercase());
+    if !env
+        .rider_provenance
+        .scope
+        .eq_ignore_ascii_case(&expected_scope)
+    {
+        return Err(RiderDmEnvelopeReject::ScopeMismatch);
     }
-    let author_agent = row.record.author_agent.as_deref()?;
+    let author_agent = row
+        .record
+        .author_agent
+        .as_deref()
+        .ok_or(RiderDmEnvelopeReject::InvalidProvenance)?;
     // Verify expiry against local daemon ingest time (never trusting remote sent_at_ms).
     let seen_at_secs = u64::try_from(row.record.seen_at_ms.max(0)).unwrap_or(0) / 1_000;
     let (_sub_agent_id, rider_owner) = x0x::groups::public_message::verify_rider_provenance_owner(
@@ -944,8 +1198,22 @@ fn verified_rider_dm(
         false,
         seen_at_secs,
     )
-    .ok()?;
-    Some((env, rider_owner))
+    .map_err(|_| RiderDmEnvelopeReject::InvalidProvenance)?;
+    Ok((env, rider_owner))
+}
+
+/// A rider DM envelope addressed to `target_sub_agent_id` whose provenance
+/// verifies against the row's author, and the user that certified the
+/// sending rider.
+///
+/// That user is not yet bound to the sending daemon. `visible_rows_for_rider`
+/// shows the row only when it is the daemon's verified owner.
+#[cfg(test)]
+fn verified_rider_dm(
+    row: &StoredRecord,
+    target_sub_agent_id: &str,
+) -> Option<(RiderDmEnvelope, x0x::identity::UserId)> {
+    verify_rider_dm_classified(row, target_sub_agent_id).ok()
 }
 
 async fn latest_visible_id_for_rider(
@@ -1230,12 +1498,14 @@ async fn serialize_inbox_row(
         });
 
     let sender_sub_agent = rider_prov.map(|rp| rp.sub_agent_id.as_str());
-    let is_self = sender_sub_agent.is_some_and(|s| s == rider_sub_agent_id);
+    let is_self = sender_sub_agent.is_some_and(|s| s.eq_ignore_ascii_case(rider_sub_agent_id));
     // Strict sub_agent_id matching: a mention of the daemon AgentId never fans
     // out as `addressed_to_me` to every rider hosted on the daemon.
     let addressed_to_me = mentions.iter().any(|m| m == rider_sub_agent_id)
         || dm_env.as_ref().is_some_and(|e| match e {
-            VerifiedRiderInboxDm::Rider(env, _) => env.target_sub_agent_id == rider_sub_agent_id,
+            VerifiedRiderInboxDm::Rider(env, _) => env
+                .target_sub_agent_id
+                .eq_ignore_ascii_case(rider_sub_agent_id),
             VerifiedRiderInboxDm::Owner(owner) => owner
                 .target_sub_agent_id
                 .eq_ignore_ascii_case(rider_sub_agent_id),
@@ -2834,6 +3104,15 @@ pub(in crate::server) async fn rider_dm_send(
                 .into_response();
         }
     };
+    if target_sub_agent == target_daemon {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "target_sub_agent_id cannot equal daemon_agent_id (a daemon id is never a rider id)",
+        )
+        .into_response();
+    }
+    let daemon_agent_id = hex::encode(target_daemon.as_bytes());
+    let target_sub_agent_id = hex::encode(target_sub_agent.as_bytes());
     let record = match resolve_live_rider_record(&state, token_id, &sub_agent_id).await {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -2845,7 +3124,7 @@ pub(in crate::server) async fn rider_dm_send(
         sub_agent_id: sub_agent_id.clone(),
         rider_token_id: token_id,
         rider_token_hash: record.token_hash.clone(),
-        scope: format!("dm:{}", req.target_sub_agent_id),
+        scope: format!("dm:{target_sub_agent_id}"),
         delegation,
     };
     let local_daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
@@ -2869,7 +3148,7 @@ pub(in crate::server) async fn rider_dm_send(
             Err(refusal) => {
                 tracing::info!(
                     sub_agent = %sub_agent_id,
-                    target_daemon = %req.daemon_agent_id,
+                    target_daemon = %daemon_agent_id,
                     status = %refusal.status(),
                     "rider DM not sent: the owner's allow policy did not admit the target daemon"
                 );
@@ -2879,7 +3158,7 @@ pub(in crate::server) async fn rider_dm_send(
     let envelope = RiderDmEnvelope {
         version: RIDER_DM_ENVELOPE_VERSION,
         content_type: RIDER_DM_CONTENT_TYPE.to_string(),
-        target_sub_agent_id: req.target_sub_agent_id.clone(),
+        target_sub_agent_id: target_sub_agent_id.clone(),
         body: req.body,
         rider_provenance: provenance,
     };
@@ -2910,16 +3189,21 @@ pub(in crate::server) async fn rider_dm_send(
         }
     };
     match send_res {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "from_sub_agent_id": sub_agent_id,
-                "daemon_agent_id": req.daemon_agent_id,
-                "target_sub_agent_id": req.target_sub_agent_id,
-            })),
-        )
-            .into_response(),
+        Ok(receipt) => {
+            if receipt.path == x0x::dm::DmPath::Loopback {
+                let _ = state.rider_wake_tx.send(());
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "from_sub_agent_id": sub_agent_id,
+                    "daemon_agent_id": daemon_agent_id,
+                    "target_sub_agent_id": target_sub_agent_id,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => api_error(
             StatusCode::BAD_GATEWAY,
             format!("rider DM delivery failed: {e}"),
