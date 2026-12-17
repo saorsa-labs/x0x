@@ -24815,6 +24815,26 @@ impl Agent {
             }
         });
 
+        let p2p_network = std::sync::Arc::clone(&lifecycle_network);
+        let p2p_machine_cache = std::sync::Arc::clone(&lifecycle_machine_cache);
+        let p2p_token = lifecycle_token.clone();
+        let p2p_reconnects = std::sync::Arc::clone(&lifecycle_reconnects);
+        let p2p_online_wake = std::sync::Arc::clone(&lifecycle_online_wake);
+        self.spawn_tracked(async move {
+            let Some(events) = p2p_network.subscribe_p2p_events().await else {
+                return;
+            };
+            watch_p2p_peer_disconnected(
+                events,
+                p2p_network,
+                p2p_machine_cache,
+                p2p_token,
+                p2p_reconnects,
+                p2p_online_wake,
+            )
+            .await;
+        });
+
         self.spawn_tracked(async move {
             let Some(mut rx) = lifecycle_network.subscribe_all_peer_events().await else {
                 tracing::debug!(
@@ -24872,13 +24892,12 @@ impl Agent {
                         if !lifecycle_network.is_reconnect_suppressed(peer_id.0)
                             && !lifecycle_network.take_feeler_probe_close(peer_id.0)
                         {
-                            lifecycle_network.record_transport_disconnect_if_clear(peer_id.0);
-                            schedule_reconnect(
-                                std::sync::Arc::clone(&lifecycle_network),
-                                std::sync::Arc::clone(&lifecycle_machine_cache),
-                                lifecycle_token.clone(),
+                            schedule_transport_loss_reconnect(
+                                &lifecycle_network,
+                                &lifecycle_machine_cache,
+                                &lifecycle_token,
                                 peer_id.0,
-                                std::sync::Arc::clone(&lifecycle_reconnects),
+                                &lifecycle_reconnects,
                             );
                         }
                         lifecycle_online_wake.notify_one();
@@ -28258,6 +28277,74 @@ static RECONNECT_PHASE1_DIALS: std::sync::LazyLock<
 static RECONNECT_CACHE_WAITS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<[u8; 32], u32>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Record a transport-level disconnect when no stricter reason is set and start
+/// the bounded single-flight redial for `peer_id_bytes`.
+fn schedule_transport_loss_reconnect(
+    network: &std::sync::Arc<network::NetworkNode>,
+    machine_cache: &std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    shutdown_token: &tokio_util::sync::CancellationToken,
+    peer_id_bytes: [u8; 32],
+    active_reconnects: &ReconnectTracker,
+) {
+    network.record_transport_disconnect_if_clear(peer_id_bytes);
+    schedule_reconnect(
+        std::sync::Arc::clone(network),
+        std::sync::Arc::clone(machine_cache),
+        shutdown_token.clone(),
+        peer_id_bytes,
+        std::sync::Arc::clone(active_reconnects),
+    );
+}
+
+/// Watch raw `ant_quic::P2pEvent::PeerDisconnected` events and start the
+/// bounded redial on transport losses when `PeerLifecycleEvent::Closed` was
+/// missed.
+async fn watch_p2p_peer_disconnected(
+    mut events: tokio::sync::broadcast::Receiver<ant_quic::P2pEvent>,
+    network: std::sync::Arc<network::NetworkNode>,
+    machine_cache: std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    shutdown_token: tokio_util::sync::CancellationToken,
+    active_reconnects: ReconnectTracker,
+    online_wake: std::sync::Arc<tokio::sync::Notify>,
+) {
+    use ant_quic::{DisconnectReason, P2pEvent};
+    use tokio::sync::broadcast::error::RecvError;
+
+    loop {
+        let event = tokio::select! {
+            _ = shutdown_token.cancelled() => break,
+            event = events.recv() => event,
+        };
+        let peer_id = match event {
+            Ok(P2pEvent::PeerDisconnected {
+                peer_id,
+                reason: DisconnectReason::ConnectionLost | DisconnectReason::Timeout,
+            }) => peer_id,
+            Ok(_) => continue,
+            Err(RecvError::Lagged(skipped)) => {
+                tracing::warn!("Raw P2P disconnect watcher lagged by {skipped} events");
+                continue;
+            }
+            Err(RecvError::Closed) => break,
+        };
+        if network.is_reconnect_suppressed(peer_id.0) || network.is_connected(&peer_id).await {
+            continue;
+        }
+        schedule_transport_loss_reconnect(
+            &network,
+            &machine_cache,
+            &shutdown_token,
+            peer_id.0,
+            &active_reconnects,
+        );
+        online_wake.notify_one();
+    }
+}
 
 /// Schedule a bounded, backoff reconnect for a peer that just disconnected.
 ///
@@ -42319,6 +42406,141 @@ mod tests {
             dm::DmPath::RawQuic,
             "DM should use the raw QUIC path over the recovered connection"
         );
+    }
+
+    /// Build two isolated loopback agents with a quiesced connection from
+    /// `alice` to `bob` and neither agent's event listeners started yet.
+    async fn setup_loopback_peer_pair(base: &std::path::Path) -> (Agent, Agent) {
+        let alice = build_isolated_loopback_agent(base, "alice").await;
+        let bob = build_isolated_loopback_agent(base, "bob").await;
+        let alice_net = alice.network().expect("alice net");
+        let bob_net = bob.network().expect("bob net");
+        let bob_addr = normalize_loopback_addr(bob_net.bound_addr().await.expect("bob bound"));
+        alice_net
+            .connect_addr(bob_addr)
+            .await
+            .expect("alice connects to bob");
+        let quiesce = std::time::Duration::from_secs(1) * test_time_multiplier();
+        for (net, peer_id) in [(alice_net, bob.machine_id()), (bob_net, alice.machine_id())] {
+            await_quiesced_connection(net, &ant_quic::PeerId(peer_id.0), quiesce).await;
+        }
+        (alice, bob)
+    }
+
+    async fn wait_until_peer_connected(
+        network: &network::NetworkNode,
+        peer: identity::MachineId,
+        expected: bool,
+    ) {
+        let peer = ant_quic::PeerId(peer.0);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20) * test_time_multiplier(),
+            async {
+                while network.is_connected(&peer).await != expected {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("expected peer connected == {expected}"));
+    }
+
+    /// When ant-quic drops a peer and emits `P2pEvent::PeerDisconnected`
+    /// without `PeerLifecycleEvent::Closed`, the raw disconnect watcher starts
+    /// the bounded redial for transport-loss reasons while skipping connected
+    /// peers and local `Normal` closes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p2p_peer_disconnected_without_closed_triggers_bounded_reconnect() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let (alice, bob) = setup_loopback_peer_pair(dir.path()).await;
+        let alice_net = alice.network().expect("alice net").clone();
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+
+        let (events_tx, events_rx) = tokio::sync::broadcast::channel(8);
+        tokio::spawn(watch_p2p_peer_disconnected(
+            events_rx,
+            std::sync::Arc::clone(&alice_net),
+            std::sync::Arc::clone(&alice.machine_discovery_cache),
+            alice.shutdown_token.clone(),
+            std::sync::Arc::clone(&alice.active_reconnects),
+            std::sync::Arc::clone(&alice.online_reconnector_wake),
+        ));
+
+        let disconnect_event = |reason| ant_quic::P2pEvent::PeerDisconnected {
+            peer_id: bob_peer,
+            reason,
+        };
+
+        events_tx
+            .send(disconnect_event(ant_quic::DisconnectReason::ConnectionLost))
+            .expect("watcher subscribed");
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            alice.active_reconnects.lock().expect("lock").is_empty(),
+            "currently connected peer must not start a redial"
+        );
+
+        bob.network()
+            .expect("bob net")
+            .disconnect(&ant_quic::PeerId(alice.machine_id().0))
+            .await
+            .expect("bob disconnects alice");
+        wait_until_peer_connected(&alice_net, bob.machine_id(), false).await;
+
+        events_tx
+            .send(disconnect_event(ant_quic::DisconnectReason::Normal))
+            .expect("watcher subscribed");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            alice.active_reconnects.lock().expect("lock").is_empty(),
+            "intentional Normal close must not start a redial"
+        );
+
+        events_tx
+            .send(disconnect_event(ant_quic::DisconnectReason::Timeout))
+            .expect("watcher subscribed");
+        wait_until_peer_connected(&alice_net, bob.machine_id(), true).await;
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+    }
+
+    /// Through `start_network_event_listener`'s real watchers, a transport loss
+    /// skipped by the `Closed` watcher still triggers the bounded redial via
+    /// `P2pEvent::PeerDisconnected` and restores the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn skipped_closed_event_still_redials_via_p2p_peer_disconnected() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let (alice, bob) = setup_loopback_peer_pair(dir.path()).await;
+        let alice_net = alice.network().expect("alice net").clone();
+        alice.start_network_event_listener();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        alice_net.insert_feeler_probe_close_for_test(bob.machine_id().0);
+        bob.network()
+            .expect("bob net")
+            .disconnect(&ant_quic::PeerId(alice.machine_id().0))
+            .await
+            .expect("bob disconnects alice");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(40) * test_time_multiplier(),
+            async {
+                while !alice
+                    .active_reconnects
+                    .lock()
+                    .expect("lock")
+                    .contains_key(&bob.machine_id().0)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            },
+        )
+        .await
+        .expect("transport loss should schedule a bounded redial");
+        wait_until_peer_connected(&alice_net, bob.machine_id(), true).await;
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
     }
 
     /// Default global-bootstrap config (allow_local_scope=FALSE): same-host

@@ -4975,6 +4975,15 @@ impl NetworkNode {
         Some(node.subscribe_all_peer_events())
     }
 
+    /// Subscribe to raw ant-quic endpoint events, returning `None` if no QUIC
+    /// endpoint is active.
+    pub(crate) async fn subscribe_p2p_events(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<ant_quic::P2pEvent>> {
+        let node = self.node.read().await.as_ref().cloned()?;
+        node.quic().map(ant_quic::Node::subscribe_raw)
+    }
+
     /// Get current network statistics.
     ///
     /// # Returns
@@ -6791,6 +6800,16 @@ impl NetworkNode {
             .map_err(|e| NetworkError::ConnectionFailed(e.to_string()));
         self.connection_pool.record_disconnected(peer_id);
         res
+    }
+
+    /// Insert a feeler-probe close marker so the `Closed` watcher skips the
+    /// next disconnect for `peer_id`.
+    #[cfg(test)]
+    pub(crate) fn insert_feeler_probe_close_for_test(&self, peer_id: [u8; 32]) {
+        self.feeler_probe_closes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(peer_id, Instant::now());
     }
 
     /// Consume a pending feeler-probe close marker for `peer_id`.
