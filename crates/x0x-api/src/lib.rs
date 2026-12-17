@@ -21,6 +21,9 @@ pub mod constitution;
 /// Pure exact-agent filter parser for DM digest diagnostics.
 pub mod dm_digest_diagnostics;
 
+/// Actionable hint strings for `POST /direct/send` `403 recipient_rejected` responses.
+pub mod dm_hints;
+
 /// Shared harness binary allowlist and path validation helpers.
 pub mod harness;
 

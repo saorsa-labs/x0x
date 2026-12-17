@@ -74,8 +74,6 @@ use routes::public_group_bootstrap_outbox::{
     load_public_group_bootstrap_outbox, public_group_bootstrap_outbox_step,
     PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX,
 };
-#[cfg(test)]
-pub(crate) use routes::recipient_rejected_hint;
 use routes::sidecar_quarantine_diagnostics;
 use routes::{
     ack_diagnostics, acl_connect_add, acl_connect_list, acl_connect_remove, acl_exec_add,
