@@ -287,7 +287,7 @@ fn adapter_wire_same_owner_claude_grok_argv_cwd_unchanged() {
         write_exec_script(
             &fake_bin,
             &format!(
-                "#!/bin/sh\n: > '{argv}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{argv}'; done\nprintf '%s' \"$PWD\" > '{pwd}'\nprintf '%s' \"${{X0X_HARNESS_WAKE:-}}\" > '{wake}'\nprintf '{bin}-ok\\n'\n",
+                "#!/bin/sh\n: > '{argv}'\nfor a in \"$@\"; do printf '%s\\0' \"$a\" >> '{argv}'; done\nprintf '%s' \"$PWD\" > '{pwd}'\nprintf '%s' \"${{X0X_HARNESS_WAKE:-}}\" > '{wake}'\nprintf '{bin}-ok\\n'\n",
                 argv = argv_file.display(),
                 pwd = pwd_file.display(),
                 wake = wake_file.display(),
@@ -333,13 +333,29 @@ fn adapter_wire_same_owner_claude_grok_argv_cwd_unchanged() {
 
         assert!(sent);
         assert_eq!(replies, vec![format!("{bin}-ok")]);
-        let argv_raw = std::fs::read_to_string(&argv_file).unwrap();
-        let argv_lines: Vec<&str> = argv_raw.lines().collect();
+        let argv_raw = std::fs::read(&argv_file).unwrap();
+        let argv_trimmed = argv_raw.strip_suffix(&[0]).unwrap_or(&argv_raw);
+        let argv_lines: Vec<String> = argv_trimmed
+            .split(|&b| b == 0)
+            .map(|tok| String::from_utf8(tok.to_vec()).unwrap())
+            .collect();
+        let expected_prompt = build_wake_prompt_for_channel(
+            bin,
+            &same_owner_sender().label,
+            "check golden",
+            true,
+            false,
+        );
+        assert_eq!(argv_lines.len(), expected_prefix.len() + 2);
         assert_eq!(
             &argv_lines[..expected_prefix.len()],
             expected_prefix.as_slice()
         );
         assert_eq!(argv_lines[expected_prefix.len()], "-p");
+        assert_eq!(
+            argv_lines.last().map(String::as_str),
+            Some(expected_prompt.as_str())
+        );
         assert_eq!(
             std::fs::canonicalize(std::fs::read_to_string(&pwd_file).unwrap()).unwrap(),
             std::fs::canonicalize(owner_cwd.path()).unwrap()
@@ -634,6 +650,22 @@ fn adapter_wire_prompt_file_and_stdout_json_reply_spawn() {
 }
 
 #[cfg(unix)]
+async fn wait_for_ready_file(path: &Path) -> Vec<String> {
+    for _ in 0..200 {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            if contents.ends_with('\n') {
+                let lines: Vec<String> = contents.lines().map(ToString::to_string).collect();
+                if lines.len() == 2 && lines.iter().all(|l| !l.is_empty()) {
+                    return lines;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for ready_file at {}", path.display());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn adapter_wire_scratch_and_temp_cwd_are_0700_and_removed_on_timeout_and_shutdown() {
     use std::os::unix::fs::PermissionsExt;
@@ -696,9 +728,16 @@ async fn adapter_wire_scratch_and_temp_cwd_are_0700_and_removed_on_timeout_and_s
     .unwrap();
 
     let (_tx, mut rx) = tokio::sync::watch::channel(false);
-    let timeout_outcome =
-        run_harness_child_with_shutdown(&plan, Duration::from_millis(200), &mut rx, || async {})
-            .await;
+    let ready_for_timeout = ready_file.clone();
+    let timeout_outcome = run_harness_child_with_shutdown(
+        &plan,
+        Duration::from_millis(200),
+        &mut rx,
+        || async move {
+            let _ = wait_for_ready_file(&ready_for_timeout).await;
+        },
+    )
+    .await;
     assert!(matches!(
         timeout_outcome,
         HarnessChildOutcome::Failed {
@@ -706,6 +745,17 @@ async fn adapter_wire_scratch_and_temp_cwd_are_0700_and_removed_on_timeout_and_s
             ..
         }
     ));
+    let timeout_ready_raw = std::fs::read_to_string(&ready_file).unwrap();
+    let timeout_ready_lines: Vec<&str> = timeout_ready_raw.lines().collect();
+    assert_eq!(timeout_ready_lines.len(), 2);
+    assert_eq!(
+        std::fs::canonicalize(timeout_ready_lines[0]).unwrap(),
+        std::fs::canonicalize(temp_cwd.path()).unwrap()
+    );
+    assert_eq!(
+        std::fs::canonicalize(timeout_ready_lines[1]).unwrap(),
+        std::fs::canonicalize(scratch.path()).unwrap()
+    );
     let temp_cwd_path = temp_cwd.path().to_path_buf();
     let scratch_path = scratch.path().to_path_buf();
     drop(scratch);
@@ -729,17 +779,29 @@ async fn adapter_wire_scratch_and_temp_cwd_are_0700_and_removed_on_timeout_and_s
     )
     .unwrap();
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let ready_for_shutdown = ready_file.clone();
     let shutdown_outcome = run_harness_child_with_shutdown(
         &plan2,
         Duration::from_secs(10),
         &mut shutdown_rx,
         || async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = wait_for_ready_file(&ready_for_shutdown).await;
             let _ = shutdown_tx.send(true);
         },
     )
     .await;
     assert_eq!(shutdown_outcome, HarnessChildOutcome::ShutdownInterrupted);
+    let shutdown_ready_raw = std::fs::read_to_string(&ready_file).unwrap();
+    let shutdown_ready_lines: Vec<&str> = shutdown_ready_raw.lines().collect();
+    assert_eq!(shutdown_ready_lines.len(), 2);
+    assert_eq!(
+        std::fs::canonicalize(shutdown_ready_lines[0]).unwrap(),
+        std::fs::canonicalize(temp_cwd2.path()).unwrap()
+    );
+    assert_eq!(
+        std::fs::canonicalize(shutdown_ready_lines[1]).unwrap(),
+        std::fs::canonicalize(scratch2.path()).unwrap()
+    );
     let temp_cwd2_path = temp_cwd2.path().to_path_buf();
     let scratch2_path = scratch2.path().to_path_buf();
     drop(scratch2);
@@ -855,6 +917,7 @@ fn adapter_wire_login_shell_probe_passes_bin_positionally() {
     non_login_args[0] = OsString::from("-c");
     let out = std::process::Command::new("/bin/sh")
         .args(&non_login_args)
+        .env_clear()
         .env("PATH", dir.path())
         .output()
         .unwrap();
@@ -873,6 +936,7 @@ async fn adapter_wire_register_rejects_text_only_without_spec() {
     for (bin, adapter) in [
         ("gemini", None),
         ("grok", None),
+        ("agy", None),
         ("codex", None),
         ("pi", None),
         ("omp", None),
@@ -897,6 +961,46 @@ async fn adapter_wire_register_rejects_text_only_without_spec() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "bin={bin} body={body}");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data_dir = state.harness_registry.lock().await.data_dir().unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(bin_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let custom_bin = bin_dir.path().join("mycli-no-foreign");
+        write_exec_script(&custom_bin, "#!/bin/sh\necho ok\n");
+        write_custom_profile_toml(
+            &data_dir,
+            "mycli-no-foreign",
+            "mycli-no-foreign",
+            &custom_bin,
+            "same_owner_args = [\"--read-only\"]\n\n[prompt]\nkind = \"argv\"\nflag = \"--prompt\"\n\n[reply]\nkind = \"stdout\"\n",
+        );
+
+        let custom_req: RegisterHarnessRequest = serde_json::from_value(serde_json::json!({
+            "label": "bad-custom",
+            "sub_agent_id": "99".repeat(32),
+            "group_id": "g1",
+            "bin": "mycli-no-foreign",
+            "adapter": "mycli-no-foreign",
+            "allow_foreign_wake": true,
+            "foreign_wake_profile": "text_only",
+        }))
+        .unwrap();
+        let (custom_status, Json(custom_body)) = owner_harnesses_register(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable.clone()),
+            Json(custom_req),
+        )
+        .await;
+        assert_eq!(
+            custom_status,
+            StatusCode::BAD_REQUEST,
+            "custom profile body={custom_body}"
+        );
     }
 
     // Unsupported bin gets clear error naming built-ins and custom profile path.
@@ -1080,4 +1184,51 @@ fn adapter_wire_symlinked_cwd_and_scratch_overlap_refused() {
         err2,
         CanonicalPlanError::Plan(crate::harness_adapter::PlanError::InvalidScratchDir(_))
     ));
+}
+
+#[test]
+fn adapter_wire_canonicalize_cwd_audit_outcome_splits_same_owner_and_foreign() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_cwd = dir.path().join("missing-cwd");
+    let profile = crate::harness_adapter::resolve_profile(
+        &crate::harness_adapter::AdapterEntry {
+            label: "claude",
+            bin: "claude",
+            adapter: None,
+            allow_foreign_wake: false,
+            foreign_wake_profile: ForeignWakeProfile::Off,
+        },
+        None,
+    )
+    .unwrap();
+    let spec = crate::harness_adapter::builtin::find_builtin("claude")
+        .unwrap()
+        .foreign_text_only
+        .unwrap();
+
+    let same_owner_err = canonicalize_and_plan_launch(
+        &profile,
+        Path::new("/usr/local/bin/claude"),
+        "ping",
+        None,
+        None,
+        &missing_cwd,
+        None,
+        &|_| None,
+    )
+    .unwrap_err();
+    assert_eq!(same_owner_err.audit_outcome(), "cwd_error");
+
+    let foreign_err = canonicalize_and_plan_launch(
+        &profile,
+        Path::new("/usr/local/bin/claude"),
+        "ping",
+        None,
+        Some(spec),
+        &missing_cwd,
+        None,
+        &|_| None,
+    )
+    .unwrap_err();
+    assert_eq!(foreign_err.audit_outcome(), "temp_dir_error");
 }

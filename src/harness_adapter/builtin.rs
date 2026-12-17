@@ -146,7 +146,9 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
             config_dir_env: None,
         }),
     },
-    // Lockdown: gemini.help:25 (--approval-mode plan -> read-only mode), gemini.help:19 (-p).
+    // Lockdown: gemini.help:25 (--approval-mode default pins deny-on-ask in headless -p mode against
+    // a user settings.json that sets yolo or auto_edit; --approval-mode plan is avoided because
+    // plan mode can auto-exit to yolo in headless mode and is unverified headless), gemini.help:19 (-p).
     // No verified CLI flag safely disables web/MCP/extensions (--allowed-mcp-server-names and
     // --extensions at gemini.help:30,32 are yargs [array] flags without documented empty-list syntax).
     BuiltinProfile {
@@ -158,7 +160,7 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
             help_citation: "gemini.help:19,25",
         },
         pre_args: &[],
-        same_owner_args: &["--approval-mode", "plan"],
+        same_owner_args: &["--approval-mode", "default"],
         prompt: StaticPromptInput::Argv { flag: "-p" },
         reply: StaticReplySource::Stdout,
         session_marker_env: &[],
@@ -203,18 +205,19 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         session_marker_env: &["GROK_HOOK_EVENT"],
         foreign_text_only: None,
     },
-    // Lockdown: agy.help:16 (--mode plan -> read-only plan mode), agy.help:8 (--disable-slash-commands),
-    // agy.help:19-21 (-p, default text output). No verified CLI flag disables web or MCP tools (agy.help:1-50).
+    // Lockdown: agy.help:8 (--disable-slash-commands), agy.help:19-21 (-p, default text output);
+    // no verified lockdown flag for tools/shell/edit; mode plan unverified headless (and no verified
+    // CLI flag disables web or MCP tools, agy.help:1-50).
     BuiltinProfile {
         name: "agy",
         bin: "agy",
         infer_from_bin: true,
         verification: Verification::Verified {
             version: "1.5.32",
-            help_citation: "agy.help:8,16,19-21",
+            help_citation: "agy.help:8,19-21",
         },
         pre_args: &[],
-        same_owner_args: &["--mode", "plan", "--disable-slash-commands"],
+        same_owner_args: &["--disable-slash-commands"],
         prompt: StaticPromptInput::Argv { flag: "-p" },
         reply: StaticReplySource::Stdout,
         session_marker_env: &[],

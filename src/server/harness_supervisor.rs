@@ -520,7 +520,10 @@ impl Drop for WakeScratchDir {
 
 #[derive(Debug)]
 enum CanonicalPlanError {
-    CanonicalizeCwd(std::io::Error),
+    CanonicalizeCwd {
+        err: std::io::Error,
+        is_foreign: bool,
+    },
     CanonicalizeScratch(std::io::Error),
     Plan(crate::harness_adapter::PlanError),
 }
@@ -528,7 +531,12 @@ enum CanonicalPlanError {
 impl CanonicalPlanError {
     fn audit_outcome(&self) -> &'static str {
         match self {
-            Self::CanonicalizeCwd(_) => "temp_dir_error",
+            Self::CanonicalizeCwd {
+                is_foreign: true, ..
+            } => "temp_dir_error",
+            Self::CanonicalizeCwd {
+                is_foreign: false, ..
+            } => "cwd_error",
             Self::CanonicalizeScratch(_) => "refused_invalid_scratch",
             Self::Plan(err) => err.audit_outcome(),
         }
@@ -538,7 +546,7 @@ impl CanonicalPlanError {
 impl std::fmt::Display for CanonicalPlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::CanonicalizeCwd(err) => write!(f, "cannot canonicalize cwd: {err}"),
+            Self::CanonicalizeCwd { err, .. } => write!(f, "cannot canonicalize cwd: {err}"),
             Self::CanonicalizeScratch(err) => write!(f, "cannot canonicalize scratch dir: {err}"),
             Self::Plan(err) => write!(f, "{err}"),
         }
@@ -556,8 +564,9 @@ fn canonicalize_and_plan_launch(
     raw_scratch: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<crate::harness_adapter::LaunchPlan, CanonicalPlanError> {
-    let canonical_cwd =
-        std::fs::canonicalize(raw_cwd).map_err(CanonicalPlanError::CanonicalizeCwd)?;
+    let is_foreign = foreign_spec.is_some();
+    let canonical_cwd = std::fs::canonicalize(raw_cwd)
+        .map_err(|err| CanonicalPlanError::CanonicalizeCwd { err, is_foreign })?;
     let canonical_scratch = match raw_scratch {
         Some(path) => {
             Some(std::fs::canonicalize(path).map_err(CanonicalPlanError::CanonicalizeScratch)?)
@@ -7735,7 +7744,7 @@ where
                         "configured harness cwd is missing or not a directory; falling back to locked-down workdir"
                     );
                 }
-                let Some(data_dir) = registry.lock().await.data_dir() else {
+                let Some(data_dir) = data_dir.as_deref() else {
                     report_wake_failure_with_channel(
                         registry,
                         &entry.label,
@@ -7754,7 +7763,7 @@ where
                     return false;
                 };
                 match x0x_client::harness_workdir::ensure_harness_workdir(
-                    &data_dir,
+                    data_dir,
                     &entry.label,
                     &entry.bin,
                 ) {

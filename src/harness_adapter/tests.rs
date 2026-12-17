@@ -223,22 +223,13 @@ fn grok_same_owner_argv_matches_2644_byte_for_byte() {
 }
 
 #[test]
-fn gemini_agy_same_owner_argv_uses_verified_plan_lockdown() {
+fn gemini_agy_same_owner_argv_uses_verified_headless_flags() {
     let cases: &[(&str, &[&str])] = &[
         (
             "gemini",
-            &["--approval-mode", "plan", "-p", "You are ready."],
+            &["--approval-mode", "default", "-p", "You are ready."],
         ),
-        (
-            "agy",
-            &[
-                "--mode",
-                "plan",
-                "--disable-slash-commands",
-                "-p",
-                "You are ready.",
-            ],
-        ),
+        ("agy", &["--disable-slash-commands", "-p", "You are ready."]),
     ];
     for &(bin, expected) in cases {
         let resolved =
@@ -1352,6 +1343,30 @@ fn amp_is_never_inferred_from_bin() {
 }
 
 #[test]
+fn resolve_profile_wrong_case_builtin_bin_returns_unsupported_bin() {
+    for wrong_case in ["CLAUDE", "AMP"] {
+        let err = resolve_profile(
+            &entry("wrong", wrong_case, None, false, ForeignWakeProfile::Off),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, AdapterError::UnsupportedBin(wrong_case.to_string()));
+    }
+
+    let amp_err = resolve_profile(
+        &entry("amp", "amp", None, false, ForeignWakeProfile::Off),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        amp_err,
+        AdapterError::UnverifiedRequiresExplicitAdapter {
+            bin: "amp".to_string()
+        }
+    );
+}
+
+#[test]
 fn extract_reply_stdout_trims_and_empty_is_empty_output() {
     assert_eq!(
         extract_reply(&ReplySource::Stdout, b"  hello world \n\t ", None).unwrap(),
@@ -2278,7 +2293,7 @@ fn lockdown_file_bins_are_builtin_profiles() {
 }
 
 #[test]
-fn x0x_api_compat_lists_match_adapter_table() {
+fn x0x_api_table_matches_builtin_profiles() {
     use std::collections::BTreeSet;
 
     let api_bins: BTreeSet<&str> = x0x_api::harness::ALLOWED_HARNESS_BINS
@@ -2304,22 +2319,6 @@ fn x0x_api_compat_lists_match_adapter_table() {
             "compat default mismatch for bin={bin:?} adapter={adapter:?}"
         );
     }
-}
-
-#[test]
-fn x0x_api_table_matches_builtin_profiles() {
-    use std::collections::BTreeSet;
-
-    let api_bins: BTreeSet<&str> = x0x_api::harness::ALLOWED_HARNESS_BINS
-        .iter()
-        .copied()
-        .collect();
-    let adapter_bins: BTreeSet<&str> = BUILTIN_PROFILES.iter().map(|p| p.bin).collect();
-    assert_eq!(api_bins, adapter_bins);
-    assert_eq!(
-        x0x_api::harness::ALLOWED_HARNESS_BINS.len(),
-        BUILTIN_PROFILES.len()
-    );
 
     for profile in BUILTIN_PROFILES {
         assert!(

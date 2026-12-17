@@ -335,7 +335,7 @@ pub(crate) fn resolve_profile(
     if let Some(builtin) = infer_builtin_for_bin(entry.bin) {
         return Ok(ResolvedProfile::from_builtin(builtin));
     }
-    if builtin::is_builtin_bin(entry.bin) {
+    if builtin::is_builtin_bin_exact(entry.bin) {
         return Err(AdapterError::UnverifiedRequiresExplicitAdapter {
             bin: entry.bin.to_string(),
         });
