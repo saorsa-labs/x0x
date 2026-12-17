@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`scripts/wake_timing.py` and `docs/wake-timing.md` for measuring harness wake timing:** adds a Python 3.9+ standard-library-only CLI (`run`, `collect`, `analyze`, `--self-test`, and `--exclude-rate-limited`) that reads soak pings (`[x0x-soak] seq=<n> tx=<unix_ms>`) and replies (`pong seq=<n> rx=<unix_ms>`) from the sending agent's local `x0x harness events` stream. Computes sender-side latency (`seen_at_ms(reply) - tx(ping)`) for `[auto]` wake replies across `same-owner` and `cross-owner` classes, calculates nearest-rank p95 treating unanswered pings as longest, enforces a 20-wake-ping minimum and zero pending pings for quotable headlines (exiting `0` with a headline or `3` without), and runs `python3 -B scripts/wake_timing.py --self-test` in CI.
+
 ### Security
 
 - **fips204 0.5.1 and saorsa-pqc 0.5.3 (RUSTSEC-2026-0682):** the direct `fips204` pins in `x0x`, `x0x-identity` and `x0x-release` move from 0.4.6 to 0.5.1, and `saorsa-pqc` moves from 0.5.2 to 0.5.3, so the dependency tree holds only fips204 0.5.1. This clears RUSTSEC-2026-0682 (possible 32-bit overflow in ML-DSA verification). ML-DSA key and signature encodings and verification results are unchanged between fips204 0.4.6 and 0.5.1. No wire or API change.
