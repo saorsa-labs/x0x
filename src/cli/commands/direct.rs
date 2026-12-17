@@ -299,7 +299,7 @@ pub(crate) fn format_direct_request_text(payload: &serde_json::Value) -> String 
     let sender_disp = format_untrusted_cli_token(sender);
     let action = if is_safe_cli_token(id) {
         format!(
-            "run 'x0x direct requests accept {id}' to grant DM access (promotes sender by default; add '--trust-sender false' for one-off accept)"
+            "run 'x0x direct requests accept {id}' to deliver once (does not promote sender; add '--trust-sender true' to grant ongoing DM access)"
         )
     } else {
         "inspect with 'x0x direct requests list' (unsafe id characters escaped above)".to_string()
@@ -419,6 +419,19 @@ pub async fn requests_list(
     Ok(())
 }
 
+/// Next-step hint printed after a one-off accept that left the sender untrusted.
+pub(crate) fn accept_untrusted_next_step(resp: &serde_json::Value) -> Option<&'static str> {
+    if resp.get("ok").and_then(|v| v.as_bool()) == Some(true)
+        && resp.get("trusted_sender").and_then(|v| v.as_bool()) == Some(false)
+    {
+        Some(
+            "future DMs from this sender will queue; to receive them directly: x0x direct requests accept <id> --trust-sender true, or x0x grant dm --user <uid>",
+        )
+    } else {
+        None
+    }
+}
+
 /// `x0x direct requests accept` — POST /direct/requests/:id/accept
 pub async fn requests_accept(
     client: &DaemonClient,
@@ -437,6 +450,11 @@ pub async fn requests_accept(
         .post(&format!("/direct/requests/{id}/accept"), &body)
         .await?;
     print_value(client.format(), &resp);
+    if matches!(client.format(), OutputFormat::Text) {
+        if let Some(hint) = accept_untrusted_next_step(&resp) {
+            eprintln!("{hint}");
+        }
+    }
     Ok(())
 }
 
@@ -1267,9 +1285,10 @@ mod tests {
 
         let text = format_direct_sse_frame(Some("direct.request"), &payload, OutputFormat::Text)
             .expect("formatted text line");
-        assert!(text.contains("grant DM access"), "{text}");
-        assert!(text.contains("promotes sender by default"), "{text}");
-        assert!(text.contains("--trust-sender false"), "{text}");
+        assert!(text.contains("deliver once"), "{text}");
+        assert!(text.contains("does not promote sender"), "{text}");
+        assert!(text.contains("grant ongoing DM access"), "{text}");
+        assert!(text.contains("--trust-sender true"), "{text}");
         assert!(
             text.contains("x0x direct requests accept req-abc"),
             "{text}"
@@ -1347,6 +1366,74 @@ mod tests {
         assert!(
             !flag_text.contains("x0x direct requests accept"),
             "flag-like id must not be interpolated into runnable command: {flag_text}"
+        );
+    }
+
+    #[test]
+    fn accept_untrusted_next_step_only_fires_for_ok_and_trusted_sender_false() {
+        let untrusted = serde_json::json!({
+            "ok": true,
+            "accepted_ids": ["11".repeat(16)],
+            "accepted_count": 1,
+            "trusted_sender": false,
+        });
+        assert_eq!(
+            accept_untrusted_next_step(&untrusted),
+            Some(
+                "future DMs from this sender will queue; to receive them directly: x0x direct requests accept <id> --trust-sender true, or x0x grant dm --user <uid>",
+            )
+        );
+
+        let trusted = serde_json::json!({
+            "ok": true,
+            "accepted_ids": ["11".repeat(16)],
+            "accepted_count": 1,
+            "trusted_sender": true,
+        });
+        assert_eq!(accept_untrusted_next_step(&trusted), None);
+
+        let failed = serde_json::json!({
+            "ok": false,
+            "trusted_sender": false,
+        });
+        assert_eq!(accept_untrusted_next_step(&failed), None);
+
+        let missing = serde_json::json!({"ok": true});
+        assert_eq!(accept_untrusted_next_step(&missing), None);
+    }
+
+    #[tokio::test]
+    async fn requests_accept_handles_default_and_explicit_trust_sender() {
+        let mock_untrusted = serde_json::json!({
+            "ok": true,
+            "accepted_ids": ["11".repeat(16)],
+            "accepted_count": 1,
+            "trusted_sender": false,
+        });
+        let (url, _shutdown) = start_mock_server(mock_untrusted).await;
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).unwrap();
+        assert!(requests_accept(&client, &"11".repeat(16), None, false)
+            .await
+            .is_ok());
+        assert!(
+            requests_accept(&client, &"11".repeat(16), Some(false), false)
+                .await
+                .is_ok()
+        );
+
+        let mock_trusted = serde_json::json!({
+            "ok": true,
+            "accepted_ids": ["11".repeat(16)],
+            "accepted_count": 1,
+            "trusted_sender": true,
+        });
+        let (url_trusted, _shutdown_trusted) = start_mock_server(mock_trusted).await;
+        let client_trusted =
+            DaemonClient::new(None, Some(&url_trusted), OutputFormat::Text).unwrap();
+        assert!(
+            requests_accept(&client_trusted, &"11".repeat(16), Some(true), false)
+                .await
+                .is_ok()
         );
     }
 }

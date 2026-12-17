@@ -2404,7 +2404,7 @@
       "request": {
         "fields": [
           {
-            "cli": "bool-value",
+            "cli": "default",
             "in": "body",
             "name": "trust_sender",
             "required": false

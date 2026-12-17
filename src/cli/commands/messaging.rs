@@ -267,9 +267,10 @@ mod tests {
         .to_string();
         let dm_text = format_events_sse_frame(Some("direct.request"), &dm_req, OutputFormat::Text)
             .expect("dm request line");
-        assert!(dm_text.contains("grant DM access"), "{dm_text}");
-        assert!(dm_text.contains("promotes sender by default"), "{dm_text}");
-        assert!(dm_text.contains("--trust-sender false"), "{dm_text}");
+        assert!(dm_text.contains("deliver once"), "{dm_text}");
+        assert!(dm_text.contains("does not promote sender"), "{dm_text}");
+        assert!(dm_text.contains("grant ongoing DM access"), "{dm_text}");
+        assert!(dm_text.contains("--trust-sender true"), "{dm_text}");
         assert!(
             dm_text.contains("x0x direct requests accept dm-req-1"),
             "{dm_text}"

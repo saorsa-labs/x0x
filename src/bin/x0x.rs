@@ -2297,7 +2297,7 @@ enum DirectSub {
         /// Recipient agent ID (hex).
         agent_id: String,
     },
-    /// Stream incoming direct messages and pending DM requests (grant DM access with `x0x direct requests accept`; add `--trust-sender false` for one-off accept).
+    /// Stream incoming direct messages and pending DM requests (deliver one request with `x0x direct requests accept <id>`; add `--trust-sender true` to trust the sender for future DMs).
     Events {
         /// Replay this many of the most recent stored DM rows and pending DM
         /// requests before the `live` marker (ADR-0023 §7). The value is a
@@ -2334,8 +2334,8 @@ enum DirectRequestsSub {
     Accept {
         /// Request ID (32 hex chars).
         id: String,
-        /// Promote the sender to Trusted (defaults to true when omitted; pass
-        /// `--trust-sender false` to accept without trusting).
+        /// Promote the sender to Trusted for ongoing DMs (defaults to false when
+        /// omitted; pass `--trust-sender true` to trust the sender).
         #[arg(long, value_name = "BOOL")]
         trust_sender: Option<bool>,
         /// Accept and replay all queued requests from the same sender.
