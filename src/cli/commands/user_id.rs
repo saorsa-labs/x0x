@@ -159,9 +159,9 @@ pub(crate) fn resolve_sync_data_dir_in(
         (Some(p), None) if default_key_path == Some(p) => {
             Some(resolve_daemon_data_dir_in(config_base, data_base, None))
         }
-        (Some(p), Some(instance)) if instance_key_path == Some(p) => {
-            Some(resolve_daemon_data_dir_in(config_base, data_base, Some(instance)))
-        }
+        (Some(p), Some(instance)) if instance_key_path == Some(p) => Some(
+            resolve_daemon_data_dir_in(config_base, data_base, Some(instance)),
+        ),
         (Some(p), _) => p.parent().map(std::path::Path::to_path_buf),
         (None, _) => Some(resolve_daemon_data_dir_in(config_base, data_base, name)),
     }
@@ -388,11 +388,14 @@ pub async fn create_with_data_dir(
     let quarantined = if rotate_owner {
         match sync_data_dir.as_deref() {
             Some(dir) => Some(
-                owner_quarantine::quarantine_foreign_owner_state(dir, *keypair.user_id().as_bytes())
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!("failed to quarantine foreign owner sync state: {e}")
-                    })?,
+                owner_quarantine::quarantine_foreign_owner_state(
+                    dir,
+                    *keypair.user_id().as_bytes(),
+                )
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("failed to quarantine foreign owner sync state: {e}")
+                })?,
             ),
             None => None,
         }

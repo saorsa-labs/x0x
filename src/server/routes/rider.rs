@@ -4237,7 +4237,10 @@ mod tests {
         assert_eq!(status_unk, StatusCode::ACCEPTED, "{body_unk}");
         assert_eq!(body_unk["ok"], true, "{body_unk}");
         assert_eq!(body_unk["outcome"], "queued", "{body_unk}");
-        assert_eq!(body_unk["queued_after"], "recipient_capability_pending", "{body_unk}");
+        assert_eq!(
+            body_unk["queued_after"], "recipient_capability_pending",
+            "{body_unk}"
+        );
     }
 
     #[tokio::test]
