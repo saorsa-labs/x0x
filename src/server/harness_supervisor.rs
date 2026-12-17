@@ -6833,6 +6833,15 @@ fn build_owner_direct_dm(
     }
 }
 
+fn format_owner_direct_dm_wake_failure(failure: &str) -> String {
+    let trimmed = failure.trim_end();
+    if trimmed.ends_with('.') {
+        format!("{trimmed} Your DM was delivered; the wake failed.")
+    } else {
+        format!("{trimmed}. Your DM was delivered; the wake failed.")
+    }
+}
+
 async fn report_wake_restart_retry_for_channel(
     registry: &Arc<Mutex<HarnessRegistry>>,
     executor: &dyn WakeActionExecutor,
@@ -6915,6 +6924,7 @@ async fn report_wake_failure_with_channel<N, NFut>(
     let owner_dm = build_owner_dm(sender, report.owner_dm_text.clone());
     let owner_direct_dm = if owner_dm.is_none() {
         build_owner_direct_dm(sender, reply_channel, report.owner_dm_text)
+            .map(|(daemon, failure)| (daemon, format_owner_direct_dm_wake_failure(&failure)))
     } else {
         None
     };

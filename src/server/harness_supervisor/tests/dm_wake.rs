@@ -4492,3 +4492,185 @@ async fn cert_deferred_dm_expired_across_restart_stays_unread_after_group_ack() 
     );
     assert_eq!(unread[0]["acked"].as_bool(), Some(false));
 }
+
+#[tokio::test]
+async fn owner_direct_dm_wake_failure_notice_states_dm_was_delivered() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.same_owner_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.enroll_machine(peer.machine_id).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("owner-direct-dm-fail-delivered.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+
+    let owner_sender = WakeSender {
+        label: peer.daemon_hex.chars().take(12).collect(),
+        reply_target: peer.daemon_hex.clone(),
+        same_owner: true,
+        daemon_agent_id: peer.daemon_hex.clone(),
+        sub_agent_id: None,
+    };
+    let direct_channel = ReplyChannel::Dm {
+        daemon: peer.daemon_hex.clone(),
+        sub_agent: None,
+    };
+    report_wake_failure_for_channel(
+        &registry,
+        exec.as_ref(),
+        "claude",
+        &owner_sender,
+        &direct_channel,
+        WakeFailureKind::NonZeroExit,
+        Some(3),
+        "model overloaded",
+        None,
+    )
+    .await;
+
+    let notices = exec.recorded.notices.lock().unwrap().clone();
+    assert_eq!(notices.len(), 1);
+    let (_target, notice_text) = notices[0]
+        .owner_direct_dm
+        .as_ref()
+        .expect("owner direct DM notice must be built");
+    assert!(
+        notice_text.starts_with(
+            "[auto] harness claude wake failed (non_zero_exit, exit_code=3): model overloaded"
+        ),
+        "unexpected prefix: {notice_text}"
+    );
+    assert!(
+        notice_text.contains("delivered"),
+        "notice must state DM was delivered: {notice_text}"
+    );
+    assert!(
+        notice_text.contains("wake failed"),
+        "notice must state wake failed: {notice_text}"
+    );
+    assert!(
+        !notice_text.contains("unread"),
+        "notice must not claim unread state: {notice_text}"
+    );
+    assert!(
+        is_auto_reply_body(notice_text),
+        "notice must remain an auto reply: {notice_text}"
+    );
+
+    report_wake_restart_retry_for_channel(
+        &registry,
+        exec.as_ref(),
+        "claude",
+        &owner_sender,
+        &direct_channel,
+    )
+    .await;
+    let notices = exec.recorded.notices.lock().unwrap().clone();
+    assert_eq!(notices.len(), 2);
+    let (_, retry_text) = notices[1].owner_direct_dm.as_ref().unwrap();
+    assert!(
+        !retry_text.contains("delivered"),
+        "restart retry notice must keep its existing text: {retry_text}"
+    );
+
+    let rider_sub_hex = hex::encode(AgentKeypair::generate().unwrap().agent_id().as_bytes());
+    let rider_sender = WakeSender {
+        label: rider_sub_hex.chars().take(12).collect(),
+        reply_target: rider_sub_hex.clone(),
+        same_owner: true,
+        daemon_agent_id: peer.daemon_hex.clone(),
+        sub_agent_id: Some(rider_sub_hex.clone()),
+    };
+    report_wake_failure_for_channel(
+        &registry,
+        exec.as_ref(),
+        "claude",
+        &rider_sender,
+        &ReplyChannel::Dm {
+            daemon: peer.daemon_hex.clone(),
+            sub_agent: Some(rider_sub_hex),
+        },
+        WakeFailureKind::Timeout,
+        None,
+        "still failing",
+        None,
+    )
+    .await;
+    let notices = exec.recorded.notices.lock().unwrap().clone();
+    assert_eq!(notices.len(), 3);
+    assert!(notices[2].owner_direct_dm.is_none());
+    let (_, _, rider_notice) = notices[2].owner_dm.as_ref().unwrap();
+    assert!(
+        !rider_notice.contains("Your DM was delivered"),
+        "rider DM failure notice must remain unchanged: {rider_notice}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin_dir = rig.dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let failing_claude = bin_dir.join("claude");
+        std::fs::write(
+            &failing_claude,
+            "#!/bin/sh\necho 'model overloaded' >&2\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&failing_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let argv_log = rig.dir.path().join("owner-direct-dm-x0x.log");
+        let fake_x0x = bin_dir.join("x0x");
+        std::fs::write(
+            &fake_x0x,
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{}'; done\nprintf '===END===\\n' >> '{}'\n",
+                argv_log.display(),
+                argv_log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_x0x, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut entry = rig.claude_entry();
+        entry.bin_path = Some(failing_claude.display().to_string());
+        let mut reg2 =
+            HarnessRegistry::load(rig.dir.path().join("owner-direct-dm-fail-exec.json")).await;
+        reg2.upsert(entry.clone()).await.unwrap();
+        let registry2 = Arc::new(Mutex::new(reg2));
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        execute_headless_wake_with_x0x_bin_for_channel(
+            &rig.state,
+            &registry2,
+            &entry,
+            &owner_sender,
+            &ForeignWakeAuthSource::Unknown,
+            None,
+            101,
+            "msg-owner-fail-101",
+            101,
+            1,
+            "status please",
+            &direct_channel,
+            shutdown_rx,
+            &fake_x0x,
+        )
+        .await;
+
+        let logged = std::fs::read_to_string(&argv_log).unwrap_or_default();
+        assert!(logged.contains("direct\nsend\n"), "got: {logged:?}");
+        assert!(logged.contains(&peer.daemon_hex), "got: {logged:?}");
+        assert!(
+            logged.contains("[auto] harness claude wake failed"),
+            "got: {logged:?}"
+        );
+        assert!(logged.contains("exit_code=3"), "got: {logged:?}");
+        assert!(logged.contains("delivered"), "got: {logged:?}");
+        assert!(logged.contains("wake failed"), "got: {logged:?}");
+        assert!(!logged.contains("harness\nsend\n"), "got: {logged:?}");
+    }
+}
