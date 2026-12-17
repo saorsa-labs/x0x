@@ -97,7 +97,7 @@ python3 scripts/wake_timing.py run --as <sender> --to <target> \
 
 ### Adjusting wake limits for a soak
 
-`x0x harness enrol` accepts `--max-wakes-per-hour <N>`, `--max-wakes-per-day <N>`, and `--sender-wake-budget <AGENT_ID:PER_HOUR/PER_DAY>` to set wake caps at enrolment; only `wake_delay_secs` is API-only (no CLI flag). To change `wake_delay_secs` — or adjust caps in place without re-enrolling — read the harness entry from `GET /owner/harnesses` on the target host and post the updated JSON object to `POST /owner/harnesses` with the owner `api-token`, then restore the original limits after the soak. Do not copy `api-token` into logs.
+`x0x harness enrol` accepts `--max-wakes-per-hour <N>` and `--max-wakes-per-day <N>` for per-harness wake caps, and `--sender-wake-budget <AGENT_ID:PER_HOUR/PER_DAY>` (repeatable) to set a per-sender foreign wake budget override (`foreign_sender_overrides`) for a named sender agent. `wake_delay_secs` and the default per-foreign-sender caps (`max_foreign_wakes_per_sender_hour` and `max_foreign_wakes_per_sender_day`) are API-only (`POST /owner/harnesses`, no CLI flag). To change those API-only fields — or adjust any cap in place without re-enrolling — read the harness entry from `GET /owner/harnesses` on the target host and post the updated JSON object to `POST /owner/harnesses` with the owner `api-token`, then restore the original limits after the soak. Do not copy `api-token` into logs.
 
 ### Self-test
 
