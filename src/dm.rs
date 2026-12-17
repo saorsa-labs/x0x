@@ -1169,9 +1169,15 @@ pub enum DmError {
         capability: &'static str,
     },
 
-    /// #1158: as [`Self::RecipientCapabilityPending`], but no verified
-    /// advert arrived within one advert period. Nothing was sent and the
-    /// obligation is kept; a later advert from the recipient releases it.
+    /// #1158: no current verified capability advert is available for a
+    /// required payload capability — either an obligation-carrying typed send
+    /// waited one advert period
+    /// ([`crate::dm_capability::OBLIGATION_CAPABILITY_WAIT_SECS`]) without an
+    /// advert, or a strict capability-gated payload had no verified advert.
+    /// Nothing was sent. A protocol-level obligation may still be released by
+    /// a later advert, but a direct-send outbox entry that hits this error is
+    /// terminal (it is not retried); [`Self::RecipientCapabilityPending`] is
+    /// the retryable case.
     #[error("recipient_capability_unavailable: {capability}")]
     RecipientCapabilityUnavailable {
         /// Required named registry bit (ADR 0093).

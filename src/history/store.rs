@@ -938,6 +938,71 @@ impl Store {
         Ok(collect_rows(&guard, sql, params)?.into_iter().next())
     }
 
+    /// Batch lookup of DM rows by their history `id` values, queried in
+    /// chunks of 256 ids to stay well under SQLite's bind-parameter limit.
+    /// Returns rows sorted ascending by `id`.
+    pub(crate) fn query_dm_rows_by_ids(
+        &self,
+        ids: &[i64],
+        scope: Option<&Scope>,
+        since_ms: i64,
+    ) -> HistoryResult<Vec<StoredRecord>> {
+        const ID_CHUNK: usize = 256;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = lock_conn(&self.conn)?;
+        let dm_kind = Scope::Dm(String::new()).kind();
+        let mut out: Vec<StoredRecord> = Vec::new();
+        for chunk in ids.chunks(ID_CHUNK) {
+            let placeholders = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let base_param = chunk.len() + 1;
+            let (scope_clause, scope_offset) = match scope {
+                Some(_) => (
+                    format!(
+                        "AND scope_kind = ?{base_param} AND scope_id = ?{}",
+                        base_param + 1
+                    ),
+                    2usize,
+                ),
+                None => (format!("AND scope_kind = ?{base_param}"), 1usize),
+            };
+            let since_param = base_param + scope_offset;
+            let sql = format!(
+                "SELECT id, msg_id, scope_kind, scope_id, author_agent, author_machine, \
+                 author_pubkey, sent_at_ms, seen_at_ms, direction, content_type, payload, \
+                 signed_artifact, signature, sig_context, provenance, replace_key, \
+                 thread_root, thread_parent, ingress_sender_agent, logical_request_id \
+                 FROM history \
+                 WHERE id IN ({placeholders}) {scope_clause} AND seen_at_ms >= ?{since_param} \
+                 ORDER BY id ASC"
+            );
+            let mut params: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|&id| rusqlite::types::Value::from(id))
+                .collect();
+            match scope {
+                Some(s) => {
+                    params.push(rusqlite::types::Value::from(s.kind()));
+                    params.push(rusqlite::types::Value::from(s.id().to_string()));
+                }
+                None => {
+                    params.push(rusqlite::types::Value::from(dm_kind));
+                }
+            }
+            params.push(rusqlite::types::Value::from(since_ms));
+            out.extend(collect_rows(&guard, &sql, params)?);
+        }
+        out.sort_by_key(|r| r.id);
+        out.dedup_by_key(|r| r.id);
+        Ok(out)
+    }
+
     /// Insert a locally-sent DM row and its state under `request_id` in one
     /// transaction (#2454). A retry of the same logical send keeps its one
     /// row, and `write` decides its state ([`DmDeliveryState::on_write`]).

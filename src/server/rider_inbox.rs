@@ -13,6 +13,7 @@ use serde::Serialize;
 
 pub(super) const RIDER_INBOX_DB_FILE: &str = "rider_inbox.db";
 pub(super) const MAX_ACK_MSG_IDS: usize = 100;
+pub(super) const MAX_UNREAD_HOLDS_PER_RIDER: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct RiderVetoRecord {
@@ -67,6 +68,12 @@ impl RiderInboxStore {
              );
              CREATE INDEX IF NOT EXISTS idx_rider_acks_sub_row
                  ON rider_acks (sub_agent_id, history_row_id);
+             CREATE TABLE IF NOT EXISTS rider_unread_holds (
+                 sub_agent_id TEXT NOT NULL,
+                 history_row_id INTEGER NOT NULL,
+                 held_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (sub_agent_id, history_row_id)
+             );
              CREATE TABLE IF NOT EXISTS rider_vetoes (
                  sub_agent_id TEXT NOT NULL,
                  family_id INTEGER NOT NULL,
@@ -135,6 +142,59 @@ impl RiderInboxStore {
         Ok(u64::try_from(current).unwrap_or(0))
     }
 
+    /// Atomically advance the cursor and release unread holds up to `clamped_up_to_id`.
+    /// Use this for explicit rider acks only; the supervisor group-mention path must NOT
+    /// release holds (use `ack_up_to` directly instead).
+    ///
+    /// Critical invariant: holds are released up to `target` (the requested id), NOT
+    /// `current` (the post-upsert cursor). If the cursor is already ahead of `target`,
+    /// only holds at or below `target` are released — a hold above `target` survives.
+    pub(super) fn ack_up_to_and_release_holds(
+        &self,
+        sub_agent_id: &str,
+        clamped_up_to_id: u64,
+        now_ms: u64,
+    ) -> Result<u64, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "rider_inbox mutex poisoned".to_string())?;
+        let target = i64::try_from(clamped_up_to_id).unwrap_or(i64::MAX);
+        let ts = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin ack_up_to_and_release_holds tx: {e}"))?;
+        tx.execute(
+            "INSERT INTO rider_cursors (sub_agent_id, last_acked_id, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(sub_agent_id) DO UPDATE SET
+                 last_acked_id = CASE
+                     WHEN excluded.last_acked_id > rider_cursors.last_acked_id
+                     THEN excluded.last_acked_id
+                     ELSE rider_cursors.last_acked_id
+                 END,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![sub_agent_id, target, ts],
+        )
+        .map_err(|e| format!("ack_up_to_and_release_holds cursor upsert: {e}"))?;
+        let current: i64 = tx
+            .query_row(
+                "SELECT last_acked_id FROM rider_cursors WHERE sub_agent_id = ?1",
+                params![sub_agent_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("ack_up_to_and_release_holds read cursor: {e}"))?;
+        tx.execute(
+            "DELETE FROM rider_unread_holds
+             WHERE sub_agent_id = ?1 AND history_row_id <= ?2",
+            params![sub_agent_id, target],
+        )
+        .map_err(|e| format!("ack_up_to_and_release_holds release holds: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit ack_up_to_and_release_holds: {e}"))?;
+        Ok(u64::try_from(current).unwrap_or(0))
+    }
+
     pub(super) fn ack_msg_ids(
         &self,
         sub_agent_id: &str,
@@ -163,10 +223,78 @@ impl RiderInboxStore {
                 )
                 .map_err(|e| format!("insert rider_ack: {e}"))?;
             inserted = inserted.saturating_add(changed);
+            tx.execute(
+                "DELETE FROM rider_unread_holds
+                 WHERE sub_agent_id = ?1 AND history_row_id = ?2",
+                params![sub_agent_id, rid],
+            )
+            .map_err(|e| format!("release unread hold: {e}"))?;
         }
         tx.commit()
             .map_err(|e| format!("commit ack_msg_ids: {e}"))?;
         Ok(inserted)
+    }
+
+    /// Hold `row_id` unread for `sub_agent_id` across supervisor cursor moves.
+    pub(super) fn hold_unread(
+        &self,
+        sub_agent_id: &str,
+        row_id: u64,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "rider_inbox mutex poisoned".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin hold_unread tx: {e}"))?;
+        let rid = i64::try_from(row_id).unwrap_or(i64::MAX);
+        let ts = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        // Never resurrect a hold for a row already acked per-message.
+        tx.execute(
+            "INSERT OR IGNORE INTO rider_unread_holds (sub_agent_id, history_row_id, held_at_ms)
+             SELECT ?1, ?2, ?3
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM rider_acks
+                 WHERE sub_agent_id = ?1 AND history_row_id = ?2
+             )",
+            params![sub_agent_id, rid, ts],
+        )
+        .map_err(|e| format!("insert unread hold: {e}"))?;
+        let keep = i64::try_from(MAX_UNREAD_HOLDS_PER_RIDER).unwrap_or(i64::MAX);
+        tx.execute(
+            "DELETE FROM rider_unread_holds
+             WHERE sub_agent_id = ?1 AND history_row_id NOT IN (
+                 SELECT history_row_id FROM rider_unread_holds
+                 WHERE sub_agent_id = ?1
+                 ORDER BY history_row_id DESC LIMIT ?2
+             )",
+            params![sub_agent_id, keep],
+        )
+        .map_err(|e| format!("bound unread holds: {e}"))?;
+        tx.commit().map_err(|e| format!("commit hold_unread: {e}"))
+    }
+
+    /// Return held unread row IDs for `sub_agent_id`, ascending.
+    pub(super) fn unread_holds(&self, sub_agent_id: &str) -> Result<Vec<u64>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "rider_inbox mutex poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT history_row_id FROM rider_unread_holds
+                 WHERE sub_agent_id = ?1 ORDER BY history_row_id ASC",
+            )
+            .map_err(|e| format!("prepare unread_holds: {e}"))?;
+        let rows = stmt
+            .query_map(params![sub_agent_id], |row| row.get::<_, i64>(0))
+            .map_err(|e| format!("query unread_holds: {e}"))?;
+        Ok(rows
+            .flatten()
+            .filter_map(|id| u64::try_from(id).ok())
+            .collect())
     }
 
     pub(super) fn acked_msg_ids_in_range(
@@ -234,6 +362,11 @@ impl RiderInboxStore {
             params![sub_agent_id],
         )
         .map_err(|e| format!("purge rider_acks: {e}"))?;
+        tx.execute(
+            "DELETE FROM rider_unread_holds WHERE sub_agent_id = ?1",
+            params![sub_agent_id],
+        )
+        .map_err(|e| format!("purge rider_unread_holds: {e}"))?;
         tx.execute(
             "DELETE FROM rider_vetoes WHERE sub_agent_id = ?1",
             params![sub_agent_id],
@@ -420,5 +553,69 @@ mod tests {
         store.purge_agent(&sub).unwrap();
         assert_eq!(store.get_cursor(&sub).unwrap(), 0);
         assert!(!store.has_veto(&sub, 7).unwrap());
+    }
+
+    #[test]
+    fn unread_holds_persist_and_release_on_rider_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(RIDER_INBOX_DB_FILE);
+        let sub = "aa".repeat(32);
+        let other = "bb".repeat(32);
+        {
+            let store = RiderInboxStore::open(&db).unwrap();
+            assert!(store.unread_holds(&sub).unwrap().is_empty());
+            for row in [30, 10, 20, 20] {
+                store.hold_unread(&sub, row, 1_000).unwrap();
+            }
+            store.hold_unread(&other, 15, 1_000).unwrap();
+            assert_eq!(store.unread_holds(&sub).unwrap(), vec![10, 20, 30]);
+
+            // Supervisor cursor move must not clear unread holds.
+            assert_eq!(store.ack_up_to(&sub, 99, 2_000).unwrap(), 99);
+            assert_eq!(store.unread_holds(&sub).unwrap(), vec![10, 20, 30]);
+        }
+
+        let reopened = RiderInboxStore::open(&db).unwrap();
+        assert_eq!(reopened.unread_holds(&sub).unwrap(), vec![10, 20, 30]);
+
+        // ack_up_to_and_release_holds with up_to_id=10 when cursor is already at 99:
+        // cursor must stay at 99 (monotonic), only holds <= 10 are released.
+        let updated_cursor = reopened
+            .ack_up_to_and_release_holds(&sub, 10, 2_500)
+            .unwrap();
+        assert_eq!(
+            updated_cursor, 99,
+            "cursor must not regress when acking below current position"
+        );
+        assert_eq!(reopened.unread_holds(&sub).unwrap(), vec![20, 30]);
+
+        reopened
+            .ack_msg_ids(&sub, &[("m30".to_string(), 30)], 3_000)
+            .unwrap();
+        assert_eq!(reopened.unread_holds(&sub).unwrap(), vec![20]);
+
+        // An already-acked row must not be re-held.
+        reopened.hold_unread(&sub, 30, 4_000).unwrap();
+        assert_eq!(reopened.unread_holds(&sub).unwrap(), vec![20]);
+        assert_eq!(reopened.unread_holds(&other).unwrap(), vec![15]);
+
+        reopened.purge_agent(&sub).unwrap();
+        assert!(reopened.unread_holds(&sub).unwrap().is_empty());
+        assert_eq!(reopened.unread_holds(&other).unwrap(), vec![15]);
+    }
+
+    #[test]
+    fn unread_holds_cap_keeps_newest_rows_per_rider() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RiderInboxStore::open(&dir.path().join(RIDER_INBOX_DB_FILE)).unwrap();
+        let sub = "aa".repeat(32);
+        let total = u64::try_from(MAX_UNREAD_HOLDS_PER_RIDER).unwrap() + 5;
+        for row in 1..=total {
+            store.hold_unread(&sub, row, 1_000).unwrap();
+        }
+        let held = store.unread_holds(&sub).unwrap();
+        assert_eq!(held.len(), MAX_UNREAD_HOLDS_PER_RIDER);
+        assert_eq!(held.first(), Some(&6));
+        assert_eq!(held.last(), Some(&total));
     }
 }
