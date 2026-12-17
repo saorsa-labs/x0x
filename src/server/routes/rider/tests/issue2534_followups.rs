@@ -1401,3 +1401,257 @@ async fn pinned_contact_after_restart_uses_evidence_store() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["reason"], "trust_evidence_busy");
 }
+
+#[tokio::test]
+async fn rider_dm_same_owner_enrolled_without_cert_is_hidden_then_visible_after_cert() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let remote = Remote::new();
+    local.enroll(&remote).await;
+    local.bind(&remote).await;
+    local
+        .set_trust(&remote, x0x::contacts::TrustLevel::Trusted)
+        .await;
+    local.announce(&remote, None).await;
+
+    let (payload, _) = rider_dm_from(&remote, &local.owner, &rider.sub_hex, "missing-cert-dm");
+    local.deliver(&remote, payload).await;
+
+    assert!(local.inbox(&rider).await.is_empty());
+
+    let stored = local
+        .state
+        .agent
+        .history()
+        .unwrap()
+        .store()
+        .query(&HistoryQuery {
+            scope: Some(Scope::Dm(remote.hex())),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+
+    let reason = rider_dm_hide_reason_for_row(&local.state, &rider.record, &stored[0]).await;
+    assert_eq!(reason, Some(RiderDmHideReason::SenderOwnerUnverified));
+    assert_eq!(
+        reason.unwrap().remedy(),
+        Some("run 'x0x announce --include-user --consent' on the sending machine")
+    );
+
+    local.announce(&remote, Some(&local.owner)).await;
+    let reason_after = rider_dm_hide_reason_for_row(&local.state, &rider.record, &stored[0]).await;
+    assert_eq!(reason_after, None);
+    let visible = local.inbox(&rider).await;
+    assert_eq!(bodies(&visible), vec!["missing-cert-dm".to_string()]);
+}
+
+#[tokio::test]
+async fn rider_dm_uppercase_hex_target_is_visible() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let own = local.same_owner_daemon().await;
+    let upper_target = rider.sub_hex.to_ascii_uppercase();
+
+    let (payload, _) = rider_dm_from(&own, &local.owner, &upper_target, "uppercase-target");
+    local.deliver(&own, payload).await;
+
+    let visible = local.inbox(&rider).await;
+    assert_eq!(bodies(&visible), vec!["uppercase-target".to_string()]);
+    assert_eq!(visible[0]["addressed_to_me"], true);
+
+    // Outbound normalization in `rider_dm_send`: uppercase inputs normalize to
+    // lowercase inside `RiderDmEnvelope` and `rider_provenance.scope`.
+    let moved = MachineId([0x89; 32]);
+    let stamp = x0x::dm::now_unix_ms();
+    let caps = x0x::dm::DmCapabilities::v3_durable_gossip_ready(vec![1; 1184]);
+    assert!(local
+        .state
+        .agent
+        .capability_store()
+        .insert(own.id(), moved, caps, stamp));
+    let _resp = rider_dm_send(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Json(RiderDmSendRequest {
+            daemon_agent_id: own.hex().to_ascii_uppercase(),
+            target_sub_agent_id: upper_target.clone(),
+            body: "normalized-outbound".to_string(),
+        }),
+    )
+    .await;
+    local.drain_history().await;
+    let outbound = local
+        .state
+        .agent
+        .history()
+        .unwrap()
+        .store()
+        .query(&HistoryQuery {
+            scope: Some(Scope::Dm(own.hex())),
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.record.direction == x0x::history::Direction::Outbound)
+        .collect::<Vec<_>>();
+    assert_eq!(outbound.len(), 1);
+    let env: RiderDmEnvelope = serde_json::from_slice(&outbound[0].record.payload).unwrap();
+    assert_eq!(env.target_sub_agent_id, rider.sub_hex);
+    assert_eq!(env.rider_provenance.scope, format!("dm:{}", rider.sub_hex));
+}
+
+#[tokio::test]
+async fn rider_dm_send_rejects_target_equal_to_daemon_id() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let daemon_hex = local.hex();
+
+    for (d, s) in [
+        (daemon_hex.clone(), daemon_hex.clone()),
+        (daemon_hex.to_ascii_uppercase(), daemon_hex),
+    ] {
+        let resp = rider_dm_send(
+            State(Arc::clone(&local.state)),
+            axum::extract::Extension(rider.actor.clone()),
+            Json(RiderDmSendRequest {
+                daemon_agent_id: d,
+                target_sub_agent_id: s,
+                body: "should-reject".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let err = body["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("target_sub_agent_id cannot equal daemon_agent_id"),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rider_dm_different_rider_target_stays_hidden() {
+    let local = Local::new().await;
+    let rider_a = local.rider().await;
+    let rider_b = local.rider().await;
+    let own = local.same_owner_daemon().await;
+
+    let (for_b, _) = rider_dm_from(&own, &local.owner, &rider_b.sub_hex, "for-rider-b");
+    local.deliver(&own, for_b).await;
+
+    let unknown_sub = "ef".repeat(32);
+    let (for_unknown, _) = rider_dm_from(&own, &local.owner, &unknown_sub, "for-unknown-rider");
+    local.deliver(&own, for_unknown).await;
+
+    assert!(local.inbox(&rider_a).await.is_empty());
+    let b_items = local.inbox(&rider_b).await;
+    assert_eq!(bodies(&b_items), vec!["for-rider-b".to_string()]);
+
+    let rows = local
+        .state
+        .agent
+        .history()
+        .unwrap()
+        .store()
+        .query(&HistoryQuery {
+            scope: Some(Scope::Dm(own.hex())),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+
+    let reasons: Vec<_> = futures::future::join_all(
+        rows.iter()
+            .map(|r| rider_dm_hide_reason_for_row(&local.state, &rider_a.record, r)),
+    )
+    .await;
+    assert!(reasons.contains(&Some(RiderDmHideReason::OtherRiderTarget)));
+    assert!(reasons.contains(&Some(RiderDmHideReason::UnknownTargetSubAgent)));
+    assert_eq!(
+        RiderDmHideReason::UnknownTargetSubAgent.remedy(),
+        Some("target_sub_agent_id does not match any rider on this daemon")
+    );
+}
+
+#[tokio::test]
+async fn rider_dm_ack_by_msg_id_keeps_earlier_unread_dm_visible() {
+    let local = Local::new().await;
+    let group_id = "g-ack-msgid-dm".to_string();
+    let rider = local.rider_with_groups(vec![group_id.clone()]).await;
+    let own = local.same_owner_daemon().await;
+
+    let (dm_payload, _) = rider_dm_from(&own, &local.owner, &rider.sub_hex, "earlier-dm");
+    local.deliver(&own, dm_payload).await;
+
+    let group_msg = x0x::groups::GroupPublicMessage::sign(
+        group_id.clone(),
+        "state".to_string(),
+        1,
+        &own.daemon,
+        None,
+        x0x::groups::GroupPublicMessageKind::Chat,
+        "later-group-msg".to_string(),
+        x0x::dm::now_unix_ms(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let group_msg_id = group_msg.msg_id();
+    local
+        .state
+        .agent
+        .history()
+        .unwrap()
+        .record_committed(x0x::history::HistoryRecord {
+            msg_id: x0x::history::HistoryRecord::compute_msg_id(
+                Some(&serde_json::to_vec(&group_msg).unwrap()),
+                group_msg.body.as_bytes(),
+            ),
+            scope: Scope::Group(group_id),
+            author_agent: Some(own.hex()),
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: i64::try_from(x0x::dm::now_unix_ms()).unwrap(),
+            seen_at_ms: i64::try_from(x0x::dm::now_unix_ms()).unwrap(),
+            direction: x0x::history::Direction::Inbound,
+            content_type: "text/plain".to_string(),
+            payload: group_msg.body.as_bytes().to_vec(),
+            signed_artifact: Some(serde_json::to_vec(&group_msg).unwrap()),
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        })
+        .await
+        .unwrap();
+
+    let before = local.inbox(&rider).await;
+    assert_eq!(
+        bodies(&before),
+        vec!["earlier-dm".to_string(), "later-group-msg".to_string()]
+    );
+    let group_row_id = before[1]["id"].as_u64().unwrap();
+
+    local
+        .state
+        .rider_inbox
+        .ack_msg_ids(
+            &rider.sub_hex,
+            &[(group_msg_id, group_row_id)],
+            x0x::dm::now_unix_ms(),
+        )
+        .unwrap();
+
+    let after = local.inbox(&rider).await;
+    assert_eq!(bodies(&after), vec!["earlier-dm".to_string()]);
+}

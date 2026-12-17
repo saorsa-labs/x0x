@@ -196,7 +196,10 @@ pub(in crate::server) async fn run_direct_metadata_listener(
             super::key_republish::spawn_receipt(&state, msg.sender, msg.verified, msg.payload);
             continue;
         }
-        if msg.verified && msg.payload.starts_with(x0x::dm::OWNER_RIDER_DM_PREFIX) {
+        if msg.verified
+            && (msg.payload.starts_with(x0x::dm::OWNER_RIDER_DM_PREFIX)
+                || crate::server::routes::rider::is_rider_dm_payload(&msg.payload))
+        {
             let _ = state.rider_wake_tx.send(());
             continue;
         }

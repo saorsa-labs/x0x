@@ -5,7 +5,25 @@ use serde::{Deserialize, Serialize};
 /// Closed allowlist of bare harness executable names.
 pub const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
 
+/// Default per-harness hourly wake cap.
+pub const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
+
+/// Default per-harness daily wake cap.
+pub const DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
+
+/// Default per-sender, per-harness hourly foreign wake cap.
+pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR: usize = 2;
+
+/// Default per-sender, per-harness daily foreign wake cap.
+pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY: usize = 10;
+
+/// Maximum configurable hourly or daily wake cap accepted by CLI and REST.
+pub const MAX_WAKE_BUDGET_CEILING: usize = 10_000;
+
 /// Per-harness security profile governing cross-user headless wakes.
+///
+/// Policy decision Q1-A (decided 16 Dec 2026): cross-owner wakes
+/// are always text-only with no full-tools opt-in (`Off | TextOnly` only).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ForeignWakeProfile {
@@ -28,6 +46,94 @@ impl ForeignWakeProfile {
             "text-only" | "text_only" => Some(Self::TextOnly),
             _ => None,
         }
+    }
+}
+
+/// Per-sender, per-harness foreign wake-budget override (soak/test use).
+///
+/// Raises the per-sender limits for `sender_agent_id` on one enrolled harness
+/// without changing the shipped defaults for other senders or bypassing the
+/// grant/revocation gate; remains bounded by the harness's per-harness caps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignSenderWakeOverride {
+    pub sender_agent_id: String,
+    pub max_wakes_per_hour: usize,
+    pub max_wakes_per_day: usize,
+}
+
+impl ForeignSenderWakeOverride {
+    /// Parse `<AGENT_ID>:<PER_HOUR>/<PER_DAY>` CLI input.
+    pub fn parse_cli(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let Some((agent_raw, limits_raw)) = trimmed.split_once(':') else {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: expected <AGENT_ID>:<PER_HOUR>/<PER_DAY>"
+            ));
+        };
+        if limits_raw.contains(':') {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: expected a single ':' between agent id and limits"
+            ));
+        }
+        let sender_agent_id = agent_raw.trim().to_ascii_lowercase();
+        if sender_agent_id.len() != 64 || !sender_agent_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: agent id must be 64 hex characters"
+            ));
+        }
+        let Some((hour_raw, day_raw)) = limits_raw.split_once('/') else {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: expected <PER_HOUR>/<PER_DAY> after ':'"
+            ));
+        };
+        if day_raw.contains('/') {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: expected a single '/' between hourly and daily caps"
+            ));
+        }
+        let max_wakes_per_hour = hour_raw.trim().parse::<usize>().map_err(|_| {
+            format!("invalid --sender-wake-budget {raw:?}: invalid hourly wake cap {hour_raw:?}")
+        })?;
+        let max_wakes_per_day = day_raw.trim().parse::<usize>().map_err(|_| {
+            format!("invalid --sender-wake-budget {raw:?}: invalid daily wake cap {day_raw:?}")
+        })?;
+        if max_wakes_per_hour == 0 || max_wakes_per_day == 0 {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: hourly and daily caps must be >= 1"
+            ));
+        }
+        if max_wakes_per_day < max_wakes_per_hour {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: daily cap ({max_wakes_per_day}) must be >= hourly cap ({max_wakes_per_hour})"
+            ));
+        }
+        if max_wakes_per_hour > MAX_WAKE_BUDGET_CEILING
+            || max_wakes_per_day > MAX_WAKE_BUDGET_CEILING
+        {
+            return Err(format!(
+                "invalid --sender-wake-budget {raw:?}: hourly and daily caps must be <= MAX_WAKE_BUDGET_CEILING ({MAX_WAKE_BUDGET_CEILING})"
+            ));
+        }
+        Ok(Self {
+            sender_agent_id,
+            max_wakes_per_hour,
+            max_wakes_per_day,
+        })
+    }
+}
+
+/// Default `(allow_foreign_wake, foreign_wake_profile)` for a harness executable.
+///
+/// Policy decision Q2-A (decided 16 Dec 2026): any profile with a
+/// verified, tested text-only spec is open to cross-owner wake by default
+/// (`(true, ForeignWakeProfile::TextOnly)`; only `claude` has a verified spec
+/// today); profiles without a verified spec default to
+/// `(false, ForeignWakeProfile::Off)` and fail closed.
+pub fn default_foreign_wake_for_bin(bin: &str) -> (bool, ForeignWakeProfile) {
+    if bin == "claude" {
+        (true, ForeignWakeProfile::TextOnly)
+    } else {
+        (false, ForeignWakeProfile::Off)
     }
 }
 
@@ -224,5 +330,75 @@ mod tests {
             Some(ForeignWakeProfile::TextOnly)
         );
         assert_eq!(ForeignWakeProfile::parse_cli("invalid"), None);
+    }
+
+    #[test]
+    fn default_foreign_wake_for_bin_enables_claude_only() {
+        assert_eq!(
+            default_foreign_wake_for_bin("claude"),
+            (true, ForeignWakeProfile::TextOnly)
+        );
+        for bin in ALLOWED_HARNESS_BINS {
+            if bin != "claude" {
+                assert_eq!(
+                    default_foreign_wake_for_bin(bin),
+                    (false, ForeignWakeProfile::Off),
+                    "{bin} must default to foreign wake off"
+                );
+            }
+        }
+        assert_eq!(
+            default_foreign_wake_for_bin("unknown"),
+            (false, ForeignWakeProfile::Off)
+        );
+    }
+
+    #[test]
+    fn foreign_sender_wake_override_parses_and_validates_cli_format() {
+        let upper = "AB".repeat(32);
+        let parsed = ForeignSenderWakeOverride::parse_cli(&format!(" {upper}:20/100 ")).unwrap();
+        assert_eq!(
+            parsed,
+            ForeignSenderWakeOverride {
+                sender_agent_id: "ab".repeat(32),
+                max_wakes_per_hour: 20,
+                max_wakes_per_day: 100,
+            }
+        );
+        let equal_caps =
+            ForeignSenderWakeOverride::parse_cli(&format!("{}:5/5", "11".repeat(32))).unwrap();
+        assert_eq!(equal_caps.max_wakes_per_hour, 5);
+        assert_eq!(equal_caps.max_wakes_per_day, 5);
+
+        let ceiling_caps = ForeignSenderWakeOverride::parse_cli(&format!(
+            "{}:{MAX_WAKE_BUDGET_CEILING}/{MAX_WAKE_BUDGET_CEILING}",
+            "11".repeat(32)
+        ))
+        .unwrap();
+        assert_eq!(ceiling_caps.max_wakes_per_hour, MAX_WAKE_BUDGET_CEILING);
+        assert_eq!(ceiling_caps.max_wakes_per_day, MAX_WAKE_BUDGET_CEILING);
+
+        let valid_hex = "aa".repeat(32);
+        let over_ceiling = MAX_WAKE_BUDGET_CEILING + 1;
+        for bad in [
+            "no-colon".to_string(),
+            format!("{valid_hex}:10:20/30"),
+            format!("{valid_hex}:10"),
+            format!("{valid_hex}:10/20/30"),
+            "abcd:10/20".to_string(),
+            format!("{}:10/20", "zz".repeat(32)),
+            format!("{valid_hex}:0/10"),
+            format!("{valid_hex}:10/0"),
+            format!("{valid_hex}:10/5"),
+            format!("{valid_hex}:{over_ceiling}/{over_ceiling}"),
+            format!("{valid_hex}:10/{over_ceiling}"),
+            format!("{valid_hex}:abc/10"),
+            format!("{valid_hex}:10/def"),
+        ] {
+            assert!(
+                ForeignSenderWakeOverride::parse_cli(&bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

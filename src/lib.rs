@@ -259,6 +259,9 @@ pub mod logging;
 /// Shared API endpoint registry consumed by both x0xd and the x0x CLI.
 pub use x0x_api::api;
 
+/// Per-harness locked-down working directories for headless wakes.
+pub(crate) mod harness_workdir;
+
 /// CLI infrastructure and command implementations.
 pub mod cli;
 
@@ -276,6 +279,9 @@ pub mod allocator;
 
 /// Forward compatibility for wire-format enums (#1604).
 pub(crate) mod wire_compat;
+
+/// Generic CLI harness adapter profiles, planning, and reply extraction.
+pub(crate) mod harness_adapter;
 
 // Re-export key gossip types (including new pubsub components)
 pub use gossip::{

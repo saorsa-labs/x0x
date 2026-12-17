@@ -112,6 +112,7 @@ pub(in crate::server) async fn agent_info(
             human_name: profile.human_name.clone(),
             display_name: profile.display_name.clone(),
             machine_name: profile.machine_name.clone(),
+            user_identity_consented: state.agent.user_identity_consented(),
         },
     })
 }
@@ -1619,6 +1620,8 @@ pub(in crate::server) struct AgentData {
     display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     machine_name: Option<String>,
+    /// Whether this daemon has consented to publicly announce its user identity.
+    user_identity_consented: bool,
 }
 
 /// Introduction card response (fields vary by trust level).
@@ -1969,6 +1972,7 @@ mod owner_act_tests {
         use crate::server::routes::sync::{enroll_device, unenroll_device};
         use crate::server::routes::upgrade::{apply_upgrade, clear_upgrade_hold};
         axum::Router::new()
+            .route("/agent", axum::routing::get(agent_info))
             .route("/agent/sign", post(agent_sign))
             .route("/announce", post(announce_identity))
             .route("/exec/run", post(exec_run))
@@ -2819,6 +2823,49 @@ mod owner_act_tests {
         );
         assert!(json.get("consent_withdrawn").is_none(), "{json}");
         assert!(!state.agent.user_identity_consented());
+        state.agent.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_agent_exposes_user_identity_consented_before_and_after_announce(
+    ) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = consent_state(dir.path()).await?;
+        let app = matrix_router(Arc::clone(&state));
+
+        let (status, json) = call(&app, "GET", "/agent", DURABLE, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "initial GET /agent: {json}");
+        assert_eq!(json["user_identity_consented"], false, "{json}");
+
+        let (status, json) = call(
+            &app,
+            "POST",
+            "/announce",
+            DURABLE,
+            serde_json::json!({ "include_user_identity": true, "human_consent": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "consented announce: {json}");
+
+        let (status, json) = call(&app, "GET", "/agent", DURABLE, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "GET /agent after announce: {json}");
+        assert_eq!(json["user_identity_consented"], true, "{json}");
+
+        let (status, json) = call(
+            &app,
+            "POST",
+            "/announce",
+            DURABLE,
+            serde_json::json!({ "withdraw_consent": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "withdraw consent: {json}");
+
+        let (status, json) = call(&app, "GET", "/agent", DURABLE, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "GET /agent after withdraw: {json}");
+        assert_eq!(json["user_identity_consented"], false, "{json}");
+
         state.agent.shutdown().await;
         Ok(())
     }

@@ -1,0 +1,2802 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use x0x::contacts::TrustLevel;
+use x0x::identity::{
+    AgentCertificate, AgentId, AgentKeypair, MachineId, MachineKeypair, UserKeypair,
+};
+use x0x::share_grant::{Grantee, ShareCap, ShareGrant, ShareGrantStore};
+
+const DM_TEST_GROUP: &str = "g-dm-wake";
+
+struct DmPeer {
+    user: UserKeypair,
+    user_hex: String,
+    daemon_kp: AgentKeypair,
+    daemon_id: AgentId,
+    daemon_hex: String,
+    machine_id: MachineId,
+    machine_hex: String,
+}
+
+struct DmWakeRig {
+    dir: tempfile::TempDir,
+    state: Arc<AppState>,
+    devices: Arc<x0x::owner_sync::OwnerSyncStore>,
+    owner: UserKeypair,
+    grants: Arc<ShareGrantStore>,
+    claude_sub: AgentKeypair,
+    claude_sub_hex: String,
+    grok_sub_hex: String,
+    history: Arc<x0x::history::Store>,
+    inbox: Arc<crate::server::rider_inbox::RiderInboxStore>,
+}
+
+impl DmWakeRig {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let owner = UserKeypair::generate().unwrap();
+        let (pub_bytes, sec_bytes) = owner.to_bytes();
+        let agent = Arc::new(
+            x0x::Agent::builder()
+                .with_identity_dir(data_dir)
+                .with_machine_key(data_dir.join("machine.key"))
+                .with_agent_key(AgentKeypair::generate().unwrap())
+                .with_agent_cert_path(data_dir.join("agent.cert"))
+                .with_user_key(UserKeypair::from_bytes(&pub_bytes, &sec_bytes).unwrap())
+                .with_peer_cache_disabled()
+                .with_contact_store_path(data_dir.join("contacts.json"))
+                .with_history(x0x::history::HistoryConfig {
+                    enabled: true,
+                    db_path: Some(data_dir.join("history.db")),
+                    ..x0x::history::HistoryConfig::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            data_dir, agent,
+        )
+        .await
+        .unwrap();
+        let grants = Arc::new(ShareGrantStore::in_memory(
+            state.agent.agent_id(),
+            Some(owner.user_id()),
+        ));
+        state
+            .agent
+            .owner_trust()
+            .install_share_grant_store(Arc::clone(&grants));
+        let devices = Arc::new(
+            x0x::owner_sync::OwnerSyncStore::load(&data_dir.join("devices"))
+                .await
+                .unwrap(),
+        );
+        state.agent.install_owner_device_store(Arc::clone(&devices));
+
+        let claude_sub = AgentKeypair::generate().unwrap();
+        let claude_sub_hex = hex::encode(claude_sub.agent_id().as_bytes());
+        let grok_sub = AgentKeypair::generate().unwrap();
+        let grok_sub_hex = hex::encode(grok_sub.agent_id().as_bytes());
+
+        let history = Arc::clone(state.agent.history().unwrap().store());
+        let inbox = Arc::clone(&state.rider_inbox);
+
+        Self {
+            dir,
+            state,
+            devices,
+            owner,
+            grants,
+            claude_sub,
+            claude_sub_hex,
+            grok_sub_hex,
+            history,
+            inbox,
+        }
+    }
+
+    fn local_hex(&self) -> String {
+        hex::encode(self.state.agent.agent_id().as_bytes())
+    }
+
+    fn claude_entry(&self) -> LocalHarnessEntry {
+        let mut entry = test_entry("claude", &self.claude_sub_hex, DM_TEST_GROUP, true);
+        entry.wake_delay_secs = 0;
+        entry
+    }
+
+    fn grok_entry(&self) -> LocalHarnessEntry {
+        let mut entry = test_entry("grok", &self.grok_sub_hex, DM_TEST_GROUP, false);
+        entry.bin = "grok".to_string();
+        entry.wake_delay_secs = 0;
+        entry
+    }
+
+    fn foreign_peer(&self) -> DmPeer {
+        let user = UserKeypair::generate().unwrap();
+        let user_hex = hex::encode(user.user_id().as_bytes());
+        let daemon_kp = AgentKeypair::generate().unwrap();
+        let daemon_id = daemon_kp.agent_id();
+        let daemon_hex = hex::encode(daemon_id.as_bytes());
+        let machine_kp = MachineKeypair::generate().unwrap();
+        let machine_id = machine_kp.machine_id();
+        let machine_hex = hex::encode(machine_id.as_bytes());
+        DmPeer {
+            user,
+            user_hex,
+            daemon_kp,
+            daemon_id,
+            daemon_hex,
+            machine_id,
+            machine_hex,
+        }
+    }
+
+    fn same_owner_peer(&self) -> DmPeer {
+        let (pub_bytes, sec_bytes) = self.owner.to_bytes();
+        let user = UserKeypair::from_bytes(&pub_bytes, &sec_bytes).unwrap();
+        let user_hex = hex::encode(user.user_id().as_bytes());
+        let daemon_kp = AgentKeypair::generate().unwrap();
+        let daemon_id = daemon_kp.agent_id();
+        let daemon_hex = hex::encode(daemon_id.as_bytes());
+        let machine_kp = MachineKeypair::generate().unwrap();
+        let machine_id = machine_kp.machine_id();
+        let machine_hex = hex::encode(machine_id.as_bytes());
+        DmPeer {
+            user,
+            user_hex,
+            daemon_kp,
+            daemon_id,
+            daemon_hex,
+            machine_id,
+            machine_hex,
+        }
+    }
+
+    async fn enroll_machine(&self, machine_id: MachineId) {
+        self.devices
+            .enroll(
+                x0x::owner_sync::OwnerEnrollment::sign(
+                    machine_id,
+                    &self.owner,
+                    unix_now_secs().saturating_mul(1_000),
+                    None,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn announce_and_bind(&self, peer: &DmPeer) -> AgentCertificate {
+        let now = unix_now_secs();
+        let cert = AgentCertificate::issue(&peer.user, &peer.daemon_kp).unwrap();
+        let mut seen = crate::discovered_agent_fixture(0, now, &[], Some(peer.user.user_id()));
+        seen.agent_id = peer.daemon_id;
+        seen.machine_id = peer.machine_id;
+        seen.agent_public_key = peer.daemon_kp.public_key().as_bytes().to_vec();
+        seen.agent_certificate = Some(cert.clone());
+        self.state
+            .agent
+            .identity_discovery_cache()
+            .write()
+            .await
+            .insert(peer.daemon_id, seen);
+        x0x::dm_inbox::record_authenticated_machine_binding(
+            &self.state.agent.authenticated_machine_bindings(),
+            peer.daemon_id,
+            peer.machine_id,
+            now,
+        )
+        .await;
+        cert
+    }
+
+    async fn set_contact(&self, agent_id: AgentId, trust: TrustLevel) {
+        self.state
+            .agent
+            .contacts()
+            .write()
+            .await
+            .set_trust(&agent_id, trust);
+    }
+
+    async fn accept_grant(
+        &self,
+        grant_id: [u8; 32],
+        grantee: Grantee,
+        agents: Vec<AgentId>,
+        caps: Vec<ShareCap>,
+    ) -> ShareGrant {
+        let now = unix_now_secs();
+        let grant = ShareGrant::sign(
+            &self.owner,
+            grant_id,
+            grantee,
+            agents,
+            caps,
+            now.saturating_sub(10),
+            now + 3_600,
+        )
+        .unwrap();
+        self.grants.accept(grant.clone(), now).await.unwrap();
+        grant
+    }
+}
+
+fn signed_rider_dm_payload(
+    certifier: &UserKeypair,
+    sender_daemon_hex: &str,
+    sender_sub: &AgentKeypair,
+    target_sub_hex: &str,
+    body: &str,
+) -> Vec<u8> {
+    let now = unix_now_secs();
+    let cert = AgentCertificate::issue(certifier, sender_sub).unwrap();
+    let scope = format!("dm:{}", target_sub_hex.to_ascii_lowercase());
+    let (payload_b64, signature) = x0x::groups::sign_rider_delegation_v2(
+        sender_sub,
+        sender_daemon_hex,
+        &[],
+        &["inbox:read".to_string(), "dm:send".to_string()],
+        1,
+        0,
+        0,
+        now + 3_600,
+    )
+    .unwrap();
+    let env = crate::server::routes::rider::RiderDmEnvelope {
+        version: 1,
+        content_type: crate::server::routes::rider::RIDER_DM_CONTENT_TYPE.to_string(),
+        target_sub_agent_id: target_sub_hex.to_string(),
+        body: body.to_string(),
+        rider_provenance: x0x::groups::RiderProvenance {
+            sub_agent_id: hex::encode(sender_sub.agent_id().as_bytes()),
+            rider_token_id: 7,
+            rider_token_hash: "cc".repeat(32),
+            scope,
+            delegation: x0x::groups::RiderDelegation {
+                cert_b64: BASE64.encode(cert.to_storage_bytes().unwrap()),
+                payload_b64,
+                signature,
+            },
+        },
+    };
+    serde_json::to_vec(&env).unwrap()
+}
+
+fn signed_owner_rider_dm_payload(
+    owner: &UserKeypair,
+    sender_daemon_kp: &AgentKeypair,
+    target_sub_hex: &str,
+    body: &str,
+) -> Vec<u8> {
+    let cert = AgentCertificate::issue(owner, sender_daemon_kp).unwrap();
+    let env = x0x::dm::OwnerRiderDmEnvelope {
+        v: x0x::dm::OWNER_RIDER_DM_VERSION,
+        target_sub_agent_id: target_sub_hex.to_string(),
+        body_b64: Some(BASE64.encode(body.as_bytes())),
+        body: None,
+        owner_provenance: x0x::dm::OwnerRiderDmProvenance {
+            cert_b64: BASE64.encode(cert.to_storage_bytes().unwrap()),
+            owner_user_id: hex::encode(owner.user_id().as_bytes()),
+            daemon_agent_id: hex::encode(sender_daemon_kp.agent_id().as_bytes()),
+        },
+    };
+    x0x::dm::encode_owner_rider_dm_envelope(&env).unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_dm_history_row(
+    store: &x0x::history::Store,
+    _msg_tag: &str,
+    peer_daemon_hex: &str,
+    author_hex: &str,
+    author_machine_hex: &str,
+    content_type: &str,
+    payload: Vec<u8>,
+    sent_at_ms: i64,
+    seen_at_ms: i64,
+    direction: Direction,
+) -> i64 {
+    let mut rec = test_history_record(
+        Scope::Dm(peer_daemon_hex.to_string()),
+        direction,
+        Provenance::VerifiedEnvelope,
+        Some(author_hex.to_string()),
+        None,
+        None,
+        payload,
+    );
+    rec.author_machine = Some(author_machine_hex.to_string());
+    rec.msg_id = HistoryRecord::compute_msg_id(None, &rec.payload);
+    rec.content_type = content_type.to_string();
+    rec.sent_at_ms = sent_at_ms;
+    rec.seen_at_ms = seen_at_ms;
+    store.insert(&rec).unwrap();
+    store
+        .query(&HistoryQuery {
+            scope: Some(Scope::Dm(peer_daemon_hex.to_string())),
+            limit: 1,
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .find(|r| r.record.msg_id == rec.msg_id)
+        .unwrap()
+        .id
+}
+
+struct DmProdRecordedExecutor {
+    prod: ProdWakeExecutor,
+    recorded: RecordedExecutor,
+    jobs: Arc<std::sync::Mutex<Vec<WakeJob>>>,
+}
+
+impl DmProdRecordedExecutor {
+    fn new(state: Arc<AppState>) -> Self {
+        Self {
+            prod: ProdWakeExecutor { state },
+            recorded: RecordedExecutor::default(),
+            jobs: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl WakeActionExecutor for DmProdRecordedExecutor {
+    async fn execute_wake(
+        &self,
+        registry: &Arc<Mutex<HarnessRegistry>>,
+        job: &WakeJob,
+        auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        self.jobs.lock().unwrap().push(job.clone());
+        self.recorded
+            .execute_wake(registry, job, auth_witness, shutdown_rx)
+            .await;
+    }
+
+    async fn send_failure_notice(&self, notice: WakeFailureNotice) {
+        self.recorded.send_failure_notice(notice).await;
+    }
+
+    async fn is_same_owner_author(&self, author_agent_hex: &str) -> bool {
+        self.prod.is_same_owner_author(author_agent_hex).await
+    }
+
+    async fn authorize_foreign_wake(
+        &self,
+        entry: &LocalHarnessEntry,
+        sender: &WakeSender,
+    ) -> ForeignWakeDecision {
+        self.prod.authorize_foreign_wake(entry, sender).await
+    }
+
+    async fn authorize_foreign_wake_for_enqueue(
+        &self,
+        entry: &LocalHarnessEntry,
+        sender: &WakeSender,
+    ) -> ForeignWakeDecision {
+        self.prod
+            .authorize_foreign_wake_for_enqueue(entry, sender)
+            .await
+    }
+
+    async fn verify_dm_wake_row(
+        &self,
+        row: &StoredRecord,
+        target_sub_agent_id: &str,
+    ) -> DmWakeCandidateOutcome {
+        self.prod.verify_dm_wake_row(row, target_sub_agent_id).await
+    }
+
+    fn subscribe_verified_certificates(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<x0x::VerifiedCertificate>> {
+        self.prod.subscribe_verified_certificates()
+    }
+}
+
+fn prime_audit_callsite() {
+    tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+        emit_foreign_wake_audit_event_with_meta(
+            ForeignWakeAuditMeta {
+                harness_label: "prime",
+                bin: "claude",
+                adapter: "claude",
+                sender_agent_id: "prime",
+                profile: ForeignWakeProfile::TextOnly,
+                tools_off_flags: &[],
+                channel: "dm",
+                auth_source: &ForeignWakeAuthSource::Trusted,
+            },
+            "prime",
+            0,
+        );
+    });
+}
+
+async fn wait_for_cursor(registry: &Arc<Mutex<HarnessRegistry>>, min_id: i64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if registry.lock().await.persisted_cursor() >= Some(min_id) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "supervisor did not advance cursor to {min_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[test]
+fn cross_owner_dm_wake_via_trusted_contact_sets_dm_reply_and_audits() {
+    use tracing_subscriber::prelude::*;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    prime_audit_callsite();
+
+    let capture = AuditEventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+
+    let (rig, peer, sender_sub_hex, exec, registry, wake_tx, shutdown_tx, handle) =
+        rt.block_on(async {
+            let rig = DmWakeRig::new().await;
+            let peer = rig.foreign_peer();
+            rig.announce_and_bind(&peer).await;
+            rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+            let harnesses_path = rig.dir.path().join("trusted-dm.json");
+            let mut reg = HarnessRegistry::load(harnesses_path).await;
+            reg.upsert(rig.claude_entry()).await.unwrap();
+            let registry = Arc::new(Mutex::new(reg));
+            let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+            let wake_tx = rig.state.rider_wake_tx.clone();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+            let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+                history_store: Arc::clone(&rig.history),
+                rider_inbox: Arc::clone(&rig.inbox),
+                local_agent_hex: rig.local_hex(),
+                registry: Arc::clone(&registry),
+                wake_tx: wake_tx.clone(),
+                shutdown_rx,
+                executor: exec.clone(),
+                queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+                busy_retry_deadline: Duration::from_secs(5),
+                busy_retry_poll: Duration::from_millis(25),
+            }));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let sender_sub = AgentKeypair::generate().unwrap();
+            let sender_sub_hex = hex::encode(sender_sub.agent_id().as_bytes());
+            let payload = signed_rider_dm_payload(
+                &peer.user,
+                &peer.daemon_hex,
+                &sender_sub,
+                &rig.claude_sub_hex,
+                "hello claude over DM",
+            );
+            let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+            let row_id = insert_dm_history_row(
+                &rig.history,
+                "trusted-dm-1",
+                &peer.daemon_hex,
+                &peer.daemon_hex,
+                &peer.machine_hex,
+                crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+                payload,
+                now_ms,
+                now_ms,
+                Direction::Inbound,
+            );
+            let _ = wake_tx.send(());
+            wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+            wait_for_cursor(&registry, row_id).await;
+            (
+                rig,
+                peer,
+                sender_sub_hex,
+                exec,
+                registry,
+                wake_tx,
+                shutdown_tx,
+                handle,
+            )
+        });
+
+    let _ = wake_tx;
+    let _ = rig;
+    let _ = registry;
+    rt.block_on(async {
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+
+    let jobs = exec.jobs.lock().unwrap().clone();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].body, "hello claude over DM");
+    assert!(!jobs[0].sender.same_owner);
+    assert_eq!(
+        jobs[0].reply_channel,
+        ReplyChannel::Dm {
+            daemon: peer.daemon_hex.clone(),
+            sub_agent: Some(sender_sub_hex),
+        }
+    );
+    assert_eq!(jobs[0].foreign_auth_source, ForeignWakeAuthSource::Trusted);
+
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        emit_foreign_wake_audit_event_with_meta(
+            ForeignWakeAuditMeta {
+                harness_label: "claude",
+                bin: "claude",
+                adapter: "claude",
+                sender_agent_id: &peer.daemon_hex,
+                profile: ForeignWakeProfile::TextOnly,
+                tools_off_flags: &["--tools", "\"\""],
+                channel: jobs[0].reply_channel.audit_channel(),
+                auth_source: &jobs[0].foreign_auth_source,
+            },
+            "ok",
+            0,
+        );
+    });
+    let events = capture.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].get("channel").map(String::as_str), Some("dm"));
+    assert_eq!(events[0].get("bin").map(String::as_str), Some("claude"));
+    assert_eq!(events[0].get("adapter").map(String::as_str), Some("claude"));
+    assert_eq!(
+        events[0].get("profile").map(String::as_str),
+        Some("text_only")
+    );
+    assert_eq!(
+        events[0].get("auth_source").map(String::as_str),
+        Some("trusted")
+    );
+    assert_eq!(
+        events[0].get("isolation").map(String::as_str),
+        Some("text_only")
+    );
+}
+
+#[test]
+fn cross_owner_dm_wake_via_share_grant_naming_harness_audits_grant_id() {
+    use tracing_subscriber::prelude::*;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    prime_audit_callsite();
+
+    let (rig, peer, grant_id_hex, exec, shutdown_tx, handle, capture) = rt.block_on(async {
+        let rig = DmWakeRig::new().await;
+        let peer = rig.foreign_peer();
+        rig.announce_and_bind(&peer).await;
+
+        let grant_id = [0x5a; 32];
+        let grant_id_hex = hex::encode(grant_id);
+        rig.accept_grant(
+            grant_id,
+            Grantee::Agent(peer.daemon_id),
+            vec![rig.claude_sub.agent_id()],
+            vec![ShareCap::Dm],
+        )
+        .await;
+
+        let harnesses_path = rig.dir.path().join("grant-dm.json");
+        let mut reg = HarnessRegistry::load(harnesses_path).await;
+        reg.upsert(rig.claude_entry()).await.unwrap();
+        let registry = Arc::new(Mutex::new(reg));
+        let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+            history_store: Arc::clone(&rig.history),
+            rider_inbox: Arc::clone(&rig.inbox),
+            local_agent_hex: rig.local_hex(),
+            registry: Arc::clone(&registry),
+            wake_tx: rig.state.rider_wake_tx.clone(),
+            shutdown_rx,
+            executor: exec.clone(),
+            queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+            busy_retry_deadline: Duration::from_secs(5),
+            busy_retry_poll: Duration::from_millis(25),
+        }));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+        let other_sender = AgentKeypair::generate().unwrap();
+        let payload_other = signed_rider_dm_payload(
+            &peer.user,
+            &peer.daemon_hex,
+            &other_sender,
+            &rig.grok_sub_hex,
+            "wrong harness",
+        );
+        insert_dm_history_row(
+            &rig.history,
+            "grant-dm-wrong",
+            &peer.daemon_hex,
+            &peer.daemon_hex,
+            &peer.machine_hex,
+            crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+            payload_other,
+            now_ms,
+            now_ms,
+            Direction::Inbound,
+        );
+
+        let sender_sub = AgentKeypair::generate().unwrap();
+        let payload_ok = signed_rider_dm_payload(
+            &peer.user,
+            &peer.daemon_hex,
+            &sender_sub,
+            &rig.claude_sub_hex,
+            "granted DM hello",
+        );
+        let row_ok = insert_dm_history_row(
+            &rig.history,
+            "grant-dm-ok",
+            &peer.daemon_hex,
+            &peer.daemon_hex,
+            &peer.machine_hex,
+            crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+            payload_ok,
+            now_ms,
+            now_ms,
+            Direction::Inbound,
+        );
+        let _ = rig.state.rider_wake_tx.send(());
+        wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+        wait_for_cursor(&registry, row_ok).await;
+
+        let capture = AuditEventCapture::default();
+        (rig, peer, grant_id_hex, exec, shutdown_tx, handle, capture)
+    });
+
+    let _ = rig;
+    let _ = peer;
+    rt.block_on(async {
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+
+    let jobs = exec.jobs.lock().unwrap().clone();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].body, "granted DM hello");
+    assert_eq!(
+        jobs[0].foreign_auth_source,
+        ForeignWakeAuthSource::Grant {
+            grant_ids: vec![grant_id_hex.clone()],
+        }
+    );
+
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        emit_foreign_wake_audit_event_with_meta(
+            ForeignWakeAuditMeta {
+                harness_label: "claude",
+                bin: "claude",
+                adapter: "claude",
+                sender_agent_id: "peer",
+                profile: ForeignWakeProfile::TextOnly,
+                tools_off_flags: &[],
+                channel: jobs[0].reply_channel.audit_channel(),
+                auth_source: &jobs[0].foreign_auth_source,
+            },
+            "ok",
+            0,
+        );
+    });
+    let events = capture.events.lock().unwrap();
+    assert_eq!(
+        events[0].get("grant_id").map(String::as_str),
+        Some(grant_id_hex.as_str())
+    );
+    assert!(events[0]
+        .get("auth_source")
+        .is_some_and(|v| v.starts_with("grant:") && v.contains(&grant_id_hex)));
+}
+
+#[tokio::test]
+async fn stranger_dm_queued_never_wakes_then_grant_release_wakes_if_fresh_and_skips_stale() {
+    let rig = DmWakeRig::new().await;
+    let stranger = rig.foreign_peer();
+    rig.announce_and_bind(&stranger).await;
+
+    let harnesses_path = rig.dir.path().join("stranger-grant.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let fresh_payload = signed_rider_dm_payload(
+        &stranger.user,
+        &stranger.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "fresh queued request",
+    );
+    let stale_payload = signed_rider_dm_payload(
+        &stranger.user,
+        &stranger.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "stale queued request",
+    );
+
+    let now_ms = x0x::dm::now_unix_ms();
+    let stale_ms = now_ms.saturating_sub(DM_WAKE_MAX_AGE_MS + 60_000);
+    let pk_bytes = stranger.daemon_kp.public_key().as_bytes().to_vec();
+    let machine_hex = hex::encode(stranger.machine_id.as_bytes());
+    rig.state
+        .dm_requests
+        .enqueue(
+            x0x::dm_requests::NewDmRequest {
+                request_id: *b"req-stale-000001",
+                sender_agent_id: stranger.daemon_hex.clone(),
+                sender_machine_id: machine_hex.clone(),
+                sender_user_id: stranger.user_hex.clone(),
+                origin_authenticated: true,
+                sender_pubkey: pk_bytes.clone(),
+                payload: stale_payload,
+                content_type: crate::server::routes::rider::RIDER_DM_CONTENT_TYPE.to_string(),
+                received_at_ms: stale_ms,
+                protocol_version: 1,
+            },
+            now_ms,
+        )
+        .unwrap();
+    rig.state
+        .dm_requests
+        .enqueue(
+            x0x::dm_requests::NewDmRequest {
+                request_id: *b"req-fresh-000002",
+                sender_agent_id: stranger.daemon_hex.clone(),
+                sender_machine_id: machine_hex,
+                sender_user_id: stranger.user_hex.clone(),
+                origin_authenticated: true,
+                sender_pubkey: pk_bytes,
+                payload: fresh_payload,
+                content_type: crate::server::routes::rider::RIDER_DM_CONTENT_TYPE.to_string(),
+                received_at_ms: now_ms,
+                protocol_version: 1,
+            },
+            now_ms,
+        )
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+
+    let grant = rig
+        .accept_grant(
+            [0x6b; 32],
+            Grantee::Agent(stranger.daemon_id),
+            vec![rig.state.agent.agent_id(), rig.claude_sub.agent_id()],
+            vec![ShareCap::Dm],
+        )
+        .await;
+    let released = crate::server::routes::release_queued_dms_for_grant(
+        &rig.state,
+        &crate::server::rider_auth::ActorContext::Owner { durable: true },
+        &grant,
+    )
+    .await;
+    assert_eq!(released, 2);
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].body, "fresh queued request");
+}
+
+#[test]
+fn revoke_during_delay_drops_dm_wake_and_audits_channel_dm() {
+    use tracing_subscriber::prelude::*;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    prime_audit_callsite();
+    let capture = AuditEventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+
+    let rig = rt.block_on(async { DmWakeRig::new().await });
+    let peer = rt.block_on(async {
+        let peer = rig.foreign_peer();
+        rig.announce_and_bind(&peer).await;
+        rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+        peer
+    });
+
+    tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let harnesses_path = rig.dir.path().join("revoke-delay.json");
+            let mut entry = rig.claude_entry();
+            entry.wake_delay_secs = 1;
+            let mut reg = HarnessRegistry::load(harnesses_path).await;
+            reg.upsert(entry).await.unwrap();
+            let registry = Arc::new(Mutex::new(reg));
+            let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+            let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+                history_store: Arc::clone(&rig.history),
+                rider_inbox: Arc::clone(&rig.inbox),
+                local_agent_hex: rig.local_hex(),
+                registry: Arc::clone(&registry),
+                wake_tx: rig.state.rider_wake_tx.clone(),
+                shutdown_rx,
+                executor: exec.clone(),
+                queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+                busy_retry_deadline: Duration::from_secs(5),
+                busy_retry_poll: Duration::from_millis(25),
+            }));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let sender_sub = AgentKeypair::generate().unwrap();
+            let payload = signed_rider_dm_payload(
+                &peer.user,
+                &peer.daemon_hex,
+                &sender_sub,
+                &rig.claude_sub_hex,
+                "revoke me during delay",
+            );
+            let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+            let row_id = insert_dm_history_row(
+                &rig.history,
+                "revoke-delay-dm",
+                &peer.daemon_hex,
+                &peer.daemon_hex,
+                &peer.machine_hex,
+                crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+                payload,
+                now_ms,
+                now_ms,
+                Direction::Inbound,
+            );
+            tracing::callsite::rebuild_interest_cache();
+            let _ = rig.state.rider_wake_tx.send(());
+            wait_for_cursor(&registry, row_id).await;
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            rig.state
+                .agent
+                .contacts()
+                .write()
+                .await
+                .revoke(&peer.daemon_id, "compromised during delay");
+
+            tokio::time::sleep(Duration::from_millis(1_150)).await;
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+        });
+    });
+
+    let events = capture.events.lock().unwrap();
+    let denied = events
+        .iter()
+        .find(|e| e.get("outcome").map(String::as_str) == Some("refused_sender_revoked"))
+        .expect("expected refused_sender_revoked audit event");
+    assert_eq!(denied.get("channel").map(String::as_str), Some("dm"));
+}
+
+#[cfg(unix)]
+#[test]
+fn revoke_during_child_execution_drops_foreign_reply_and_audits() {
+    use std::os::unix::fs::PermissionsExt;
+    use tracing_subscriber::prelude::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_claude = bin_dir.path().join("claude");
+    std::fs::write(&fake_claude, "#!/bin/sh\necho 'reply that must not send'\n").unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut entry = test_entry("claude", &"44".repeat(32), DM_TEST_GROUP, true);
+    entry.bin_path = Some(fake_claude.display().to_string());
+    let foreign_sender = WakeSender {
+        label: "remote".to_string(),
+        reply_target: "33".repeat(32),
+        same_owner: false,
+        daemon_agent_id: "22".repeat(32),
+        sub_agent_id: Some("33".repeat(32)),
+    };
+
+    prime_audit_callsite();
+    let capture = AuditEventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let reply_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reply_called_inner = Arc::clone(&reply_called);
+
+    let sent = tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let reg = Arc::new(Mutex::new(
+                HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await,
+            ));
+            reg.lock().await.upsert(entry.clone()).await.unwrap();
+            let (_tx, mut rx) = tokio::sync::watch::channel(false);
+            tracing::callsite::rebuild_interest_cache();
+            execute_headless_wake_checked_for_channel(
+                &reg,
+                &entry,
+                &foreign_sender,
+                &ForeignWakeAuthSource::Trusted,
+                Some(test_auth_witness()),
+                &ReplyChannel::Dm {
+                    daemon: foreign_sender.daemon_agent_id.clone(),
+                    sub_agent: foreign_sender.sub_agent_id.clone(),
+                },
+                77,
+                1,
+                "hello",
+                Some(bin_dir.path().as_os_str()),
+                &[],
+                &[],
+                1_000,
+                &mut rx,
+                |_| async { None },
+                || async { false },
+                |_| async {
+                    ForeignWakeDecision::Deny {
+                        reason: "refused_sender_revoked",
+                    }
+                },
+                |_| async {},
+                |_, _, _| async move {
+                    reply_called_inner.store(true, std::sync::atomic::Ordering::SeqCst);
+                    true
+                },
+            )
+            .await
+        })
+    });
+
+    assert!(!sent);
+    assert!(!reply_called.load(std::sync::atomic::Ordering::SeqCst));
+    let events = capture.events.lock().unwrap();
+    assert!(events.iter().any(|e| {
+        e.get("channel").map(String::as_str) == Some("dm")
+            && e.get("outcome").map(String::as_str) == Some("refused_sender_revoked")
+    }));
+}
+
+#[tokio::test]
+async fn shared_budget_between_group_and_dm_wakes() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("shared-budget.json");
+    let mut entry = rig.claude_entry();
+    entry.max_foreign_wakes_per_sender_hour = 2;
+    entry.max_foreign_wakes_per_sender_day = 10;
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(entry).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let sender_sub_hex = hex::encode(sender_sub.agent_id().as_bytes());
+
+    insert_encrypted_mention_row(
+        &rig.history,
+        DM_TEST_GROUP,
+        "budget-grp-1",
+        &peer.daemon_hex,
+        Some(&sender_sub_hex),
+        &rig.claude_sub_hex,
+        "group wake 1",
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let dm1 = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "dm wake 2",
+    );
+    insert_dm_history_row(
+        &rig.history,
+        "budget-dm-2",
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        dm1,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let dm2 = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "dm wake 3 over budget",
+    );
+    let last_id = insert_dm_history_row(
+        &rig.history,
+        "budget-dm-3",
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        dm2,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 2).await;
+    wait_for_cursor(&registry, last_id).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut jobs = exec.jobs.lock().unwrap().clone();
+    jobs.sort_by_key(|j| j.row_id);
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].body, "group wake 1");
+    assert_eq!(jobs[0].reply_channel, ReplyChannel::Group);
+    assert_eq!(jobs[1].body, "dm wake 2");
+    assert!(matches!(jobs[1].reply_channel, ReplyChannel::Dm { .. }));
+}
+
+#[tokio::test]
+async fn auto_reply_dm_ping_pong_suppressed() {
+    assert!(is_auto_reply_body("claude [auto]: pong"));
+    assert!(is_auto_reply_body("[auto]: pong"));
+    assert!(is_auto_reply_body("[auto] pong"));
+    assert!(is_auto_reply_body("[auto]"));
+    assert!(is_auto_reply_body("  [auto]: indented"));
+    assert!(!is_auto_reply_body("hello [auto] middle"));
+
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("pingpong.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let sender_sub = AgentKeypair::generate().unwrap();
+    for (idx, body) in [
+        "peer [auto]: hello",
+        "[auto]: reply",
+        "[auto] reply",
+        "[auto]",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let payload = signed_rider_dm_payload(
+            &peer.user,
+            &peer.daemon_hex,
+            &sender_sub,
+            &rig.claude_sub_hex,
+            body,
+        );
+        let row_id = insert_dm_history_row(
+            &rig.history,
+            &format!("pingpong-{idx}"),
+            &peer.daemon_hex,
+            &peer.daemon_hex,
+            &peer.machine_hex,
+            crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+            payload,
+            now_ms,
+            now_ms,
+            Direction::Inbound,
+        );
+        let _ = rig.state.rider_wake_tx.send(());
+        wait_for_cursor(&registry, row_id).await;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn stale_dm_older_than_max_age_stays_inbox_only_and_audits_stale_dm() {
+    use tracing_subscriber::prelude::*;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    prime_audit_callsite();
+    let capture = AuditEventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+
+    let rig = rt.block_on(async { DmWakeRig::new().await });
+    let peer = rt.block_on(async {
+        let peer = rig.foreign_peer();
+        rig.announce_and_bind(&peer).await;
+        rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+        peer
+    });
+
+    tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let harnesses_path = rig.dir.path().join("stale-dm.json");
+            let mut reg = HarnessRegistry::load(harnesses_path).await;
+            reg.upsert(rig.claude_entry()).await.unwrap();
+            let registry = Arc::new(Mutex::new(reg));
+            let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+            let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+                history_store: Arc::clone(&rig.history),
+                rider_inbox: Arc::clone(&rig.inbox),
+                local_agent_hex: rig.local_hex(),
+                registry: Arc::clone(&registry),
+                wake_tx: rig.state.rider_wake_tx.clone(),
+                shutdown_rx,
+                executor: exec.clone(),
+                queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+                busy_retry_deadline: Duration::from_secs(5),
+                busy_retry_poll: Duration::from_millis(25),
+            }));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+            let stale_sent_ms = now_ms - i64::try_from(DM_WAKE_MAX_AGE_MS).unwrap() - 60_000;
+            let sender_sub = AgentKeypair::generate().unwrap();
+            let payload = signed_rider_dm_payload(
+                &peer.user,
+                &peer.daemon_hex,
+                &sender_sub,
+                &rig.claude_sub_hex,
+                "stale store-and-forward DM",
+            );
+            let row_id = insert_dm_history_row(
+                &rig.history,
+                "stale-dm-1",
+                &peer.daemon_hex,
+                &peer.daemon_hex,
+                &peer.machine_hex,
+                crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+                payload,
+                stale_sent_ms,
+                now_ms,
+                Direction::Inbound,
+            );
+            tracing::callsite::rebuild_interest_cache();
+            let _ = rig.state.rider_wake_tx.send(());
+            wait_for_cursor(&registry, row_id).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+        });
+    });
+
+    let events = capture.events.lock().unwrap();
+    let stale_ev = events
+        .iter()
+        .find(|e| e.get("outcome").map(String::as_str) == Some("stale_dm"))
+        .expect("expected stale_dm audit event");
+    assert_eq!(stale_ev.get("channel").map(String::as_str), Some("dm"));
+}
+
+#[cfg(unix)]
+#[test]
+fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() {
+    use std::os::unix::fs::PermissionsExt;
+    use tracing_subscriber::prelude::*;
+
+    for bin in ["grok", "agy", "gemini", "pi", "custom"] {
+        let mut e = test_entry(bin, &"44".repeat(32), DM_TEST_GROUP, true);
+        e.bin = bin.to_string();
+        assert_eq!(
+            crate::harness_adapter::cross_owner_gate(
+                &crate::harness_adapter::AdapterEntry::from(&e),
+                &test_auth_witness(),
+            ),
+            Err(crate::harness_adapter::CrossOwnerRefusal::UnsupportedCli),
+            "{bin} must refuse via cross_owner_gate"
+        );
+    }
+    let claude_ok = test_entry("claude", &"44".repeat(32), DM_TEST_GROUP, true);
+    assert!(crate::harness_adapter::cross_owner_gate(
+        &crate::harness_adapter::AdapterEntry::from(&claude_ok),
+        &test_auth_witness(),
+    )
+    .is_ok());
+    let claude_off = test_entry("claude", &"44".repeat(32), DM_TEST_GROUP, false);
+    assert_eq!(
+        crate::harness_adapter::cross_owner_gate(
+            &crate::harness_adapter::AdapterEntry::from(&claude_off),
+            &test_auth_witness(),
+        ),
+        Err(crate::harness_adapter::CrossOwnerRefusal::ProfileOff)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let sentinel = dir.path().join("must-not-spawn");
+    let fake_grok = bin_dir.path().join("grok");
+    std::fs::write(
+        &fake_grok,
+        format!("#!/bin/sh\ntouch '{}'\necho bad\n", sentinel.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut grok_entry = test_entry("grok", &"44".repeat(32), DM_TEST_GROUP, true);
+    grok_entry.bin = "grok".to_string();
+    grok_entry.bin_path = Some(fake_grok.display().to_string());
+    let foreign_sender = WakeSender {
+        label: "remote".to_string(),
+        reply_target: "33".repeat(32),
+        same_owner: false,
+        daemon_agent_id: "22".repeat(32),
+        sub_agent_id: Some("33".repeat(32)),
+    };
+
+    prime_audit_callsite();
+    let capture = AuditEventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let notices = Arc::new(Mutex::new(Vec::<WakeFailureNotice>::new()));
+    let notices_inner = Arc::clone(&notices);
+    let sent = tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let reg = Arc::new(Mutex::new(
+                HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await,
+            ));
+            let (_tx, mut rx) = tokio::sync::watch::channel(false);
+            tracing::callsite::rebuild_interest_cache();
+            execute_headless_wake_checked_for_channel(
+                &reg,
+                &grok_entry,
+                &foreign_sender,
+                &ForeignWakeAuthSource::Trusted,
+                Some(test_auth_witness()),
+                &ReplyChannel::Dm {
+                    daemon: foreign_sender.daemon_agent_id.clone(),
+                    sub_agent: foreign_sender.sub_agent_id.clone(),
+                },
+                88,
+                1,
+                "hello grok",
+                Some(bin_dir.path().as_os_str()),
+                &[],
+                &[],
+                1_000,
+                &mut rx,
+                |_| async { None },
+                || async { false },
+                |_| async {
+                    ForeignWakeDecision::Allow {
+                        sender_user_id: None,
+                        auth_source: ForeignWakeAuthSource::Trusted,
+                        witness: test_auth_witness(),
+                    }
+                },
+                |n| async move {
+                    notices_inner.lock().await.push(n);
+                },
+                |_, _, _| async { panic!("unsupported foreign bin must not send reply") },
+            )
+            .await
+        })
+    });
+
+    assert!(!sent);
+    assert!(!sentinel.exists());
+
+    // Missing witness on a foreign wake also fails closed without spawning.
+    let no_witness_sent = rt.block_on(async {
+        let reg = Arc::new(Mutex::new(
+            HarnessRegistry::load(dir.path().join("no-witness.json")).await,
+        ));
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        execute_headless_wake_checked_for_channel(
+            &reg,
+            &claude_ok,
+            &foreign_sender,
+            &ForeignWakeAuthSource::Unknown,
+            None,
+            &ReplyChannel::Group,
+            89,
+            1,
+            "must fail closed",
+            Some(bin_dir.path().as_os_str()),
+            &[],
+            &[],
+            1_000,
+            &mut rx,
+            |_| async { None },
+            || async { false },
+            |_| async {
+                ForeignWakeDecision::Deny {
+                    reason: "refused_untrusted_sender",
+                }
+            },
+            |_| async {},
+            |_, _, _| async { panic!("missing witness must never send reply") },
+        )
+        .await
+    });
+    assert!(!no_witness_sent);
+    assert!(!sentinel.exists());
+
+    let argv_log = dir.path().join("x0x-argv.log");
+    let fake_x0x = bin_dir.path().join("x0x");
+    std::fs::write(
+        &fake_x0x,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\nprintf '===END===\\n' >> '{}'\n",
+            argv_log.display(),
+            argv_log.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_x0x, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    rt.block_on(async {
+        dispatch_wake_failure_notice(
+            &fake_x0x,
+            Some("alice"),
+            WakeFailureNotice {
+                harness_label: "grok".to_string(),
+                sender_label: "remote".to_string(),
+                group_text: "MUST NEVER POST TO GROUP".to_string(),
+                owner_dm: Some((
+                    "11".repeat(32),
+                    "44".repeat(32),
+                    "owner failure detail".to_string(),
+                )),
+                reply_channel: ReplyChannel::Dm {
+                    daemon: "22".repeat(32),
+                    sub_agent: Some("33".repeat(32)),
+                },
+            },
+        )
+        .await;
+    });
+
+    let logged = std::fs::read_to_string(&argv_log).unwrap();
+    assert!(!logged.contains("send"));
+    assert!(!logged.contains("MUST NEVER POST TO GROUP"));
+    assert!(logged.contains("owner failure detail"));
+    assert!(capture.events.lock().unwrap().iter().any(|e| {
+        e.get("outcome").map(String::as_str) == Some("refused_unsupported_cli")
+            && e.get("channel").map(String::as_str) == Some("dm")
+            && e.get("bin").map(String::as_str) == Some("grok")
+            && e.get("adapter").map(String::as_str) == Some("grok")
+            && e.get("profile").map(String::as_str) == Some("text_only")
+    }));
+}
+
+#[tokio::test]
+async fn same_owner_dm_wake_works_for_any_bin_and_both_envelope_types() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.same_owner_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.enroll_machine(peer.machine_id).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("same-owner-dm.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    reg.upsert(rig.grok_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let own_sub = AgentKeypair::generate().unwrap();
+    let own_sub_hex = hex::encode(own_sub.agent_id().as_bytes());
+    let rider_payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &own_sub,
+        &rig.grok_sub_hex,
+        "same-owner rider DM to grok",
+    );
+    insert_dm_history_row(
+        &rig.history,
+        "same-owner-rider-grok",
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        rider_payload,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+
+    let owner_payload = signed_owner_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_kp,
+        &rig.claude_sub_hex,
+        "same-owner owner-rider DM to claude",
+    );
+    let last_id = insert_dm_history_row(
+        &rig.history,
+        "same-owner-owner-claude",
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        x0x::dm::OWNER_RIDER_DM_CONTENT_TYPE,
+        owner_payload,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 2).await;
+    wait_for_cursor(&registry, last_id).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut jobs = exec.jobs.lock().unwrap().clone();
+    jobs.sort_by_key(|j| j.row_id);
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].entry.label, "grok");
+    assert!(jobs[0].sender.same_owner);
+    assert_eq!(
+        jobs[0].reply_channel,
+        ReplyChannel::Dm {
+            daemon: peer.daemon_hex.clone(),
+            sub_agent: Some(own_sub_hex),
+        }
+    );
+    assert_eq!(jobs[1].entry.label, "claude");
+    assert!(jobs[1].sender.same_owner);
+    assert_eq!(
+        jobs[1].reply_channel,
+        ReplyChannel::Dm {
+            daemon: peer.daemon_hex,
+            sub_agent: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn plain_dm_without_target_sub_agent_never_wakes() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("plain-dm.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let row_id = insert_dm_history_row(
+        &rig.history,
+        "plain-dm-1",
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        "text/plain",
+        b"plain daemon DM with no target sub-agent".to_vec(),
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_cursor(&registry, row_id).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn crash_recovery_with_dm_reply_channel_and_legacy_wake_state_compat() {
+    let legacy_json = r#"{
+        "cursor": 99,
+        "in_flight": [{
+            "row_id": 42,
+            "harness_label": "claude",
+            "sender_id": "2222",
+            "same_owner": false,
+            "attempts": 1,
+            "started_unix": 1700000000
+        }]
+    }"#;
+    let parsed: WakeStateFile = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.in_flight.len(), 1);
+    assert_eq!(parsed.in_flight[0].reply_channel, ReplyChannel::Group);
+
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let sender_sub_hex = hex::encode(sender_sub.agent_id().as_bytes());
+    let payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "recover me over DM",
+    );
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let row_id = insert_dm_history_row(
+        &rig.history,
+        "recover-dm-1",
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+
+    let harnesses_path = rig.dir.path().join("recover-dm.json");
+    let mut reg = HarnessRegistry::load(harnesses_path.clone()).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    reg.advance_cursor(row_id, unix_now_secs()).await.unwrap();
+    let expected_channel = ReplyChannel::Dm {
+        daemon: peer.daemon_hex.clone(),
+        sub_agent: Some(sender_sub_hex.clone()),
+    };
+    reg.record_in_flight(
+        InFlightWakeRecord {
+            row_id: u64::try_from(row_id).unwrap(),
+            harness_label: "claude".to_string(),
+            sender_id: sender_sub_hex,
+            same_owner: false,
+            sender_daemon_id: Some(peer.daemon_hex),
+            sender_user_id: Some(peer.user_hex),
+            reply_channel: expected_channel.clone(),
+            attempts: 1,
+            started_unix: unix_now_secs(),
+        },
+        unix_now_secs(),
+    )
+    .await
+    .unwrap();
+
+    let reloaded = Arc::new(Mutex::new(HarnessRegistry::load(harnesses_path).await));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&reloaded),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let jobs = exec.jobs.lock().unwrap().clone();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].body, "recover me over DM");
+    assert_eq!(jobs[0].attempt, 2);
+    assert_eq!(jobs[0].reply_channel, expected_channel);
+}
+
+#[tokio::test]
+async fn cert_race_defers_dm_row_and_wakes_on_cert_verified_signal() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("cert-race.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "arrived before cert",
+    );
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let row_id = insert_dm_history_row(
+        &rig.history,
+        "cert-race-dm",
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+
+    wait_for_cursor(&registry, row_id).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+
+    let cert = rig.announce_and_bind(&peer).await;
+    let cert_bytes = cert.to_storage_bytes().unwrap();
+    let digest = *blake3::hash(&cert_bytes).as_bytes();
+    let _ = rig
+        .state
+        .agent
+        .verified_cert_tx
+        .send(x0x::VerifiedCertificate {
+            agent_id: peer.daemon_id,
+            certificate: cert,
+            digest,
+        });
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].body, "arrived before cert");
+}
+
+#[test]
+fn redact_foreign_auto_reply_strips_tokens_env_pem_and_key_patterns() {
+    let known = vec![
+        "daemon-api-secret-token-12345".to_string(),
+        "rider-secret-token-98765".to_string(),
+        "anthropic-env-secret-abcdef".to_string(),
+    ];
+    let raw = "\
+Normal prose line one.\n\
+API token: daemon-api-secret-token-12345\n\
+Rider: rider-secret-token-98765\n\
+Env: anthropic-env-secret-abcdef\n\
+OpenAI: sk-proj1234567890abcdef and Anthropic: sk-ant-api03-secret999\n\
+xAI: xai-secret987654321 and Google: AIzaSyDummyKey1234567890\n\
+GitHub: ghp_1234567890abcdef123456 and Bearer supersecretbearerval\n\
+api_key=rawvalue1234 and token: spaceval99\n\
+-----BEGIN OPENSSH PRIVATE KEY-----\n\
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n\
+-----END OPENSSH PRIVATE KEY-----\n\
+-----BEGIN PRIVATE KEY-----\n\
+truncated-pem-without-end\n\
+Normal closing line.";
+
+    let redacted = redact_foreign_auto_reply(raw, &known);
+    for forbidden in [
+        "daemon-api-secret-token-12345",
+        "rider-secret-token-98765",
+        "anthropic-env-secret-abcdef",
+        "sk-proj1234567890abcdef",
+        "sk-ant-api03-secret999",
+        "xai-secret987654321",
+        "AIzaSyDummyKey1234567890",
+        "ghp_1234567890abcdef123456",
+        "supersecretbearerval",
+        "rawvalue1234",
+        "spaceval99",
+        "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=",
+        "truncated-pem-without-end",
+    ] {
+        assert!(
+            !redacted.contains(forbidden),
+            "leaked secret {forbidden:?} in: {redacted}"
+        );
+    }
+    assert!(redacted.contains("Normal prose line one."));
+    assert!(redacted.contains("[redacted]"));
+
+    let normal = "First line of normal reply.\nSecond line with token count 42.";
+    assert_eq!(redact_foreign_auto_reply(normal, &known), normal);
+}
+
+#[test]
+fn foreign_prompt_body_is_capped_and_dm_prompt_mentions_dm_reply() {
+    let huge = "<".repeat(20_000);
+    let prompt = build_wake_prompt_for_channel("claude", "peer", &huge, false, true);
+    assert!(prompt.contains("direct message"));
+    assert!(prompt.contains("automatically by DM"));
+    assert!(prompt.contains("do not run commands or tools to reply"));
+    assert!(prompt.contains("<untrusted_message>"));
+    assert!(prompt.contains("</untrusted_message>"));
+
+    let (_, after_open) = prompt.split_once("<untrusted_message>\n").unwrap();
+    let (inner, trailing) = after_open.split_once("\n</untrusted_message>").unwrap();
+    assert!(trailing.is_empty());
+    assert!(
+        inner.len() <= MAX_FOREIGN_PROMPT_BODY_BYTES,
+        "escaped inner length {} exceeds {}",
+        inner.len(),
+        MAX_FOREIGN_PROMPT_BODY_BYTES
+    );
+    assert!(inner.ends_with(FOREIGN_PROMPT_TRUNCATION_MARKER));
+    assert!(!inner.contains('<'));
+    assert!(!inner.contains('>'));
+}
+
+#[test]
+fn is_rider_dm_payload_matches_rider_dm_envelope_only() {
+    let owner = UserKeypair::generate().unwrap();
+    let sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &owner,
+        &"11".repeat(32),
+        &sub,
+        &"22".repeat(32),
+        "signal test",
+    );
+    assert!(crate::server::routes::rider::is_rider_dm_payload(&payload));
+    assert!(!crate::server::routes::rider::is_rider_dm_payload(
+        b"plain text dm"
+    ));
+    assert!(!crate::server::routes::rider::is_rider_dm_payload(
+        br#"{"version":1,"content_type":"other"}"#
+    ));
+}
+
+#[test]
+fn dm_reply_cli_argv_propagates_instance_name_and_auto_flag() {
+    let daemon_hex = "11".repeat(32);
+    let sub_hex = "22".repeat(32);
+
+    assert_eq!(
+        harness_cli_argv(
+            Some("alice"),
+            HarnessCliAction::DmAutoReply {
+                label: "claude",
+                daemon_agent_id: &daemon_hex,
+                target_sub_agent_id: &sub_hex,
+                message: "dm reply",
+            },
+        ),
+        vec![
+            "--name",
+            "alice",
+            "harness",
+            "dm",
+            "--as",
+            "claude",
+            "--auto",
+            "--",
+            daemon_hex.as_str(),
+            sub_hex.as_str(),
+            "dm reply",
+        ]
+    );
+    assert_eq!(
+        harness_cli_argv(
+            None,
+            HarnessCliAction::DmAutoReply {
+                label: "claude",
+                daemon_agent_id: &daemon_hex,
+                target_sub_agent_id: &sub_hex,
+                message: "dm reply",
+            },
+        ),
+        vec![
+            "harness",
+            "dm",
+            "--as",
+            "claude",
+            "--auto",
+            "--",
+            daemon_hex.as_str(),
+            sub_hex.as_str(),
+            "dm reply",
+        ]
+    );
+
+    assert_eq!(
+        harness_cli_argv(
+            Some("alice"),
+            HarnessCliAction::DirectAutoReply {
+                daemon_agent_id: &daemon_hex,
+                message: "claude [auto]: direct reply",
+            },
+        ),
+        vec![
+            "--name",
+            "alice",
+            "direct",
+            "send",
+            "--",
+            daemon_hex.as_str(),
+            "claude [auto]: direct reply",
+        ]
+    );
+    assert_eq!(
+        harness_cli_argv(
+            None,
+            HarnessCliAction::DirectAutoReply {
+                daemon_agent_id: &daemon_hex,
+                message: "claude [auto]: direct reply",
+            },
+        ),
+        vec![
+            "direct",
+            "send",
+            "--",
+            daemon_hex.as_str(),
+            "claude [auto]: direct reply",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn foreign_group_reply_passes_same_redaction_as_dm() {
+    use std::os::unix::fs::PermissionsExt;
+    use tracing_subscriber::prelude::*;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    prime_audit_callsite();
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_claude = bin_dir.path().join("claude");
+    std::fs::write(
+        &fake_claude,
+        "#!/bin/sh\nprintf '%s\\n' \\\n\
+\"Normal foreign reply line.\" \\\n\
+\"API token: daemon-api-secret-token-12345\" \\\n\
+\"Rider: rider-secret-token-98765\" \\\n\
+\"Anthropic: sk-ant-api03-secret999 and OpenAI: sk-proj1234567890abcdef\" \\\n\
+\"Header: Bearer supersecretbearerval\" \\\n\
+\"-----BEGIN OPENSSH PRIVATE KEY-----\" \\\n\
+\"b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\" \\\n\
+\"-----END OPENSSH PRIVATE KEY-----\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let capture = AuditEventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+
+    let (group_reply, dm_reply) = tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let rig = DmWakeRig::new().await;
+            let peer = rig.foreign_peer();
+            rig.announce_and_bind(&peer).await;
+            rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+            let mut entry = rig.claude_entry();
+            entry.bin_path = Some(fake_claude.display().to_string());
+            let reg = Arc::new(Mutex::new(
+                HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await,
+            ));
+            reg.lock().await.upsert(entry.clone()).await.unwrap();
+
+            let sender_sub = AgentKeypair::generate().unwrap();
+            let sender_sub_hex = hex::encode(sender_sub.agent_id().as_bytes());
+            let foreign_sender = WakeSender {
+                label: peer.daemon_hex[..12].to_string(),
+                reply_target: sender_sub_hex.clone(),
+                same_owner: false,
+                daemon_agent_id: peer.daemon_hex.clone(),
+                sub_agent_id: Some(sender_sub_hex.clone()),
+            };
+
+            let known_secrets = vec![
+                "daemon-api-secret-token-12345".to_string(),
+                "rider-secret-token-98765".to_string(),
+            ];
+
+            let run_once = |channel: ReplyChannel, row_id: u64| {
+                let reg = Arc::clone(&reg);
+                let rig = &rig;
+                let entry = &entry;
+                let foreign_sender = &foreign_sender;
+                let known_secrets = &known_secrets;
+                let bin_dir = bin_dir.path();
+                async move {
+                    let initial_witness = match authorize_foreign_wake_in_state(
+                        &rig.state,
+                        entry,
+                        foreign_sender,
+                        Duration::from_millis(200),
+                    )
+                    .await
+                    {
+                        ForeignWakeDecision::Allow { witness, .. } => witness,
+                        other => panic!("expected trusted foreign peer Allow, got {other:?}"),
+                    };
+                    let captured = Arc::new(Mutex::new(Option::<String>::None));
+                    let captured_inner = Arc::clone(&captured);
+                    let (_tx, mut rx) = tokio::sync::watch::channel(false);
+                    tracing::callsite::rebuild_interest_cache();
+                    let sent = execute_headless_wake_checked_for_channel(
+                        &reg,
+                        entry,
+                        foreign_sender,
+                        &ForeignWakeAuthSource::Trusted,
+                        Some(initial_witness),
+                        &channel,
+                        row_id,
+                        1,
+                        "hello",
+                        Some(bin_dir.as_os_str()),
+                        &[],
+                        known_secrets,
+                        1_000,
+                        &mut rx,
+                        |_| async { None },
+                        || async { false },
+                        |fresh_entry| async move {
+                            authorize_foreign_wake_in_state(
+                                &rig.state,
+                                &fresh_entry,
+                                foreign_sender,
+                                Duration::from_millis(200),
+                            )
+                            .await
+                        },
+                        |notice| async move {
+                            panic!("unexpected failure notice: {notice:?}");
+                        },
+                        |_, _, text| async move {
+                            *captured_inner.lock().await = Some(text);
+                            true
+                        },
+                    )
+                    .await;
+                    assert!(sent, "expected {channel:?} reply to send");
+                    let reply = captured.lock().await.clone().unwrap();
+                    reply
+                }
+            };
+
+            let group_out = run_once(ReplyChannel::Group, 201).await;
+            let dm_out = run_once(
+                ReplyChannel::Dm {
+                    daemon: peer.daemon_hex.clone(),
+                    sub_agent: Some(sender_sub_hex),
+                },
+                202,
+            )
+            .await;
+            (group_out, dm_out)
+        })
+    });
+
+    assert_eq!(group_reply, dm_reply);
+    assert!(group_reply.contains("Normal foreign reply line."));
+    assert!(group_reply.contains("[redacted]"));
+    for forbidden in [
+        "daemon-api-secret-token-12345",
+        "rider-secret-token-98765",
+        "sk-ant-api03-secret999",
+        "sk-proj1234567890abcdef",
+        "supersecretbearerval",
+        "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=",
+    ] {
+        assert!(
+            !group_reply.contains(forbidden),
+            "group reply leaked {forbidden:?}: {group_reply}"
+        );
+        assert!(
+            !dm_reply.contains(forbidden),
+            "dm reply leaked {forbidden:?}: {dm_reply}"
+        );
+    }
+
+    let events = capture.events.lock().unwrap();
+    for chan in ["group", "dm"] {
+        assert!(
+            events.iter().any(|e| {
+                e.get("channel").map(String::as_str) == Some(chan)
+                    && e.get("adapter").map(String::as_str) == Some("claude")
+                    && e.get("profile").map(String::as_str) == Some("text_only")
+                    && e.get("isolation").map(String::as_str) == Some("text_only")
+                    && e.get("auth_source").map(String::as_str) == Some("trusted")
+                    && e.get("outcome").map(String::as_str) == Some("ok")
+            }),
+            "missing ok audit event for channel={chan}; events={events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn group_mention_committed_after_wake_signal_still_wakes() {
+    let rig = DmWakeRig::new().await;
+    let harnesses_path = rig.dir.path().join("fault1-group.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = rig.state.rider_wake_tx.send(());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let row_id = insert_encrypted_mention_row(
+        &rig.history,
+        DM_TEST_GROUP,
+        "late-group-1",
+        &rig.local_hex(),
+        Some(&"55".repeat(32)),
+        &rig.claude_sub_hex,
+        "group row committed after signal",
+        now_ms,
+        now_ms,
+        Direction::Outbound,
+    );
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    wait_for_cursor(&registry, row_id).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].body, "group row committed after signal");
+    let jobs = exec.jobs.lock().unwrap().clone();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].reply_channel, ReplyChannel::Group);
+}
+
+#[tokio::test]
+async fn dm_committed_after_wake_signal_still_wakes() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.announce_and_bind(&peer).await;
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("fault1-dm.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = rig.state.rider_wake_tx.send(());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "inbound dm committed after signal",
+    );
+    let row_id = insert_dm_history_row(
+        &rig.history,
+        "late-dm-1",
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        payload,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    wait_for_cursor(&registry, row_id).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].body, "inbound dm committed after signal");
+    let jobs = exec.jobs.lock().unwrap().clone();
+    assert_eq!(jobs.len(), 1);
+    assert!(matches!(jobs[0].reply_channel, ReplyChannel::Dm { .. }));
+}
+
+#[tokio::test]
+async fn loopback_outbound_dm_committed_after_wake_signal_still_wakes() {
+    let rig = DmWakeRig::new().await;
+    let harnesses_path = rig.dir.path().join("fault1-loopback-dm.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = rig.state.rider_wake_tx.send(());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let payload = signed_rider_dm_payload(
+        &rig.owner,
+        &rig.local_hex(),
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "loopback dm committed after signal",
+    );
+    let req_id = [0x77; 16];
+    let rec = HistoryRecord {
+        msg_id: HistoryRecord::compute_local_send_msg_id(&req_id, &payload),
+        scope: Scope::Dm(rig.local_hex()),
+        author_agent: Some(rig.local_hex()),
+        author_machine: Some(hex::encode(rig.state.agent.machine_id().as_bytes())),
+        author_pubkey: None,
+        sent_at_ms: now_ms,
+        seen_at_ms: now_ms,
+        direction: Direction::Outbound,
+        content_type: crate::server::routes::rider::RIDER_DM_CONTENT_TYPE.to_string(),
+        payload,
+        signed_artifact: None,
+        signature: None,
+        sig_context: None,
+        provenance: Provenance::LocalSend,
+        replace_key: None,
+        thread_root: None,
+        thread_parent: None,
+        ingress_sender_agent: None,
+        logical_request_id: None,
+    };
+    assert_eq!(
+        rig.history
+            .insert_outbound_dm(&rec, req_id, x0x::history::OutboundDmWrite::Attempt)
+            .unwrap(),
+        x0x::history::OutboundDmInsert::Created
+    );
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].body, "loopback dm committed after signal");
+    let jobs = exec.jobs.lock().unwrap().clone();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].sender.same_owner);
+    assert!(matches!(jobs[0].reply_channel, ReplyChannel::Dm { .. }));
+}
+
+#[tokio::test]
+async fn cross_scope_cursor_snapshot_does_not_skip_group_row_when_later_dm_commits_mid_pass() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+
+    let r1 = insert_encrypted_mention_row(
+        &rig.history,
+        DM_TEST_GROUP,
+        "seed-1",
+        &rig.local_hex(),
+        None,
+        &rig.claude_sub_hex,
+        "seed group message",
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+
+    let mut r2_opt = None;
+    let mut r3_opt = None;
+    let (tip1, rows1) = fetch_wake_rows_since_with_hook(
+        &rig.history,
+        &[DM_TEST_GROUP.to_string()],
+        0,
+        None,
+        || {
+            let r2 = insert_encrypted_mention_row(
+                &rig.history,
+                DM_TEST_GROUP,
+                "mid-pass-group",
+                &rig.local_hex(),
+                None,
+                &rig.claude_sub_hex,
+                "@claude mid-pass mention",
+                now_ms + 1,
+                now_ms + 1,
+                Direction::Inbound,
+            );
+            let sender_sub = AgentKeypair::generate().unwrap();
+            let payload = signed_rider_dm_payload(
+                &peer.user,
+                &peer.daemon_hex,
+                &sender_sub,
+                &rig.claude_sub_hex,
+                "plain later dm",
+            );
+            let r3 = insert_dm_history_row(
+                &rig.history,
+                "mid-pass-dm",
+                &peer.daemon_hex,
+                &peer.daemon_hex,
+                &peer.machine_hex,
+                crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+                payload,
+                now_ms + 2,
+                now_ms + 2,
+                Direction::Inbound,
+            );
+            r2_opt = Some(r2);
+            r3_opt = Some(r3);
+        },
+    );
+    let r2 = r2_opt.unwrap();
+    let r3 = r3_opt.unwrap();
+    assert!(r1 < r2 && r2 < r3);
+    assert_eq!(tip1, r1);
+    assert_eq!(rows1.iter().map(|r| r.id).collect::<Vec<_>>(), vec![r1]);
+
+    let (tip2, rows2) =
+        fetch_wake_rows_since(&rig.history, &[DM_TEST_GROUP.to_string()], tip1, None);
+    assert_eq!(tip2, r3);
+    assert_eq!(rows2.iter().map(|r| r.id).collect::<Vec<_>>(), vec![r2, r3]);
+}
+
+#[test]
+fn dm_wake_max_age_checks_both_sent_and_seen_and_documents_timestamp_limits() {
+    let now_ms: i64 = 2_000_000_000_000;
+    let max_age_ms = i64::try_from(DM_WAKE_MAX_AGE_MS).unwrap();
+    let make_row = |sent_at_ms: i64, seen_at_ms: i64| {
+        let mut rec = test_history_record(
+            Scope::Dm("11".repeat(32)),
+            Direction::Inbound,
+            Provenance::VerifiedEnvelope,
+            Some("11".repeat(32)),
+            None,
+            None,
+            b"{}".to_vec(),
+        );
+        rec.sent_at_ms = sent_at_ms;
+        rec.seen_at_ms = seen_at_ms;
+        rec
+    };
+
+    // Fresh sent_at_ms and fresh seen_at_ms -> wakes.
+    assert!(is_dm_within_wake_max_age(
+        &make_row(now_ms - 1_000, now_ms),
+        now_ms
+    ));
+
+    // Stale sent_at_ms with fresh seen_at_ms (grant-released / delayed delivery) -> stays inbox-only.
+    assert!(!is_dm_within_wake_max_age(
+        &make_row(now_ms - max_age_ms - 1, now_ms),
+        now_ms
+    ));
+
+    // Future-skewed remote sent_at_ms with stale local seen_at_ms -> stays inbox-only.
+    assert!(!is_dm_within_wake_max_age(
+        &make_row(now_ms + 3_600_000, now_ms - max_age_ms - 1),
+        now_ms
+    ));
+
+    // sent_at_ms <= 0 falls back to seen_at_ms.
+    assert!(is_dm_within_wake_max_age(
+        &make_row(0, now_ms - 1_000),
+        now_ms
+    ));
+    assert!(!is_dm_within_wake_max_age(
+        &make_row(0, now_ms - max_age_ms - 1),
+        now_ms
+    ));
+
+    // Known non-wire limit (#2657): inner rider envelopes lack a sender-authored
+    // timestamp, so if store-and-forward retries re-stamp the outer envelope's
+    // created_at_unix_ms within DM_WAKE_MAX_AGE_MS and local seen_at_ms is
+    // also fresh, the DM wakes even if authored earlier.
+    assert!(is_dm_within_wake_max_age(
+        &make_row(now_ms - 5_000, now_ms),
+        now_ms
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_reply_reauth_uses_fresh_entry_and_drops_reply_on_sub_agent_re_enrol() {
+    use std::os::unix::fs::PermissionsExt;
+    use tracing_subscriber::prelude::*;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_claude = bin_dir.path().join("claude");
+    std::fs::write(&fake_claude, "#!/bin/sh\necho 'ok reply'\n").unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    prime_audit_callsite();
+    let capture = AuditEventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+
+    tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let rig = DmWakeRig::new().await;
+            let mut entry = rig.claude_entry();
+            entry.bin_path = Some(fake_claude.display().to_string());
+            let foreign_sender = WakeSender {
+                label: "peer".to_string(),
+                reply_target: "33".repeat(32),
+                same_owner: false,
+                daemon_agent_id: "22".repeat(32),
+                sub_agent_id: Some("33".repeat(32)),
+            };
+
+            // Subtest A: group_id updated while child runs -> reauthorize receives fresh entry.
+            let reg_a = Arc::new(Mutex::new(
+                HarnessRegistry::load(dir.path().join("reauth-fresh.json")).await,
+            ));
+            reg_a.lock().await.upsert(entry.clone()).await.unwrap();
+            let reg_a_read = Arc::clone(&reg_a);
+            let label_a = entry.label.clone();
+            let seen_group = Arc::new(Mutex::new(Option::<String>::None));
+            let seen_group_inner = Arc::clone(&seen_group);
+            let (_tx_a, mut rx_a) = tokio::sync::watch::channel(false);
+            let sent_a = execute_headless_wake_checked_for_channel(
+                &reg_a,
+                &entry,
+                &foreign_sender,
+                &ForeignWakeAuthSource::Trusted,
+                Some(test_auth_witness()),
+                &ReplyChannel::Group,
+                91,
+                1,
+                "hello",
+                Some(bin_dir.path().as_os_str()),
+                &[],
+                &[],
+                1_000,
+                &mut rx_a,
+                |_| async { None },
+                || {
+                    let reg = Arc::clone(&reg_a_read);
+                    let label = label_a.clone();
+                    async move {
+                        let mut locked = reg.lock().await;
+                        if let Some(mut cur) = locked.get(&label).cloned() {
+                            cur.group_id = "updated-group".to_string();
+                            let _ = locked.upsert(cur).await;
+                        }
+                        false
+                    }
+                },
+                |fresh| {
+                    let seen_group_inner = Arc::clone(&seen_group_inner);
+                    async move {
+                        *seen_group_inner.lock().await = Some(fresh.group_id);
+                        ForeignWakeDecision::Allow {
+                            sender_user_id: None,
+                            auth_source: ForeignWakeAuthSource::Trusted,
+                            witness: test_auth_witness(),
+                        }
+                    }
+                },
+                |_| async {},
+                |_, _, _| async { true },
+            )
+            .await;
+            assert!(sent_a);
+            assert_eq!(seen_group.lock().await.as_deref(), Some("updated-group"));
+
+            // Subtest B: sub_agent_id re-enrolled while child runs -> fails closed without sending reply.
+            let reg_b = Arc::new(Mutex::new(
+                HarnessRegistry::load(dir.path().join("reauth-reenrol.json")).await,
+            ));
+            reg_b.lock().await.upsert(entry.clone()).await.unwrap();
+            let reg_b_read = Arc::clone(&reg_b);
+            let label_b = entry.label.clone();
+            let reply_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reply_called_inner = Arc::clone(&reply_called);
+            let (_tx_b, mut rx_b) = tokio::sync::watch::channel(false);
+            tracing::callsite::rebuild_interest_cache();
+            let sent_b = execute_headless_wake_checked_for_channel(
+                &reg_b,
+                &entry,
+                &foreign_sender,
+                &ForeignWakeAuthSource::Trusted,
+                Some(test_auth_witness()),
+                &ReplyChannel::Dm {
+                    daemon: foreign_sender.daemon_agent_id.clone(),
+                    sub_agent: foreign_sender.sub_agent_id.clone(),
+                },
+                92,
+                1,
+                "hello",
+                Some(bin_dir.path().as_os_str()),
+                &[],
+                &[],
+                1_000,
+                &mut rx_b,
+                |_| async { None },
+                || {
+                    let reg = Arc::clone(&reg_b_read);
+                    let label = label_b.clone();
+                    async move {
+                        let mut locked = reg.lock().await;
+                        if let Some(mut cur) = locked.get(&label).cloned() {
+                            cur.sub_agent_id = "ee".repeat(32);
+                            let _ = locked.upsert(cur).await;
+                        }
+                        false
+                    }
+                },
+                |_| async { panic!("reauthorize must not be called after sub_agent_id re-enrol") },
+                |_| async {},
+                |_, _, _| async move {
+                    reply_called_inner.store(true, std::sync::atomic::Ordering::SeqCst);
+                    true
+                },
+            )
+            .await;
+            assert!(!sent_b);
+            assert!(!reply_called.load(std::sync::atomic::Ordering::SeqCst));
+        });
+    });
+
+    let events = capture.events.lock().unwrap();
+    let refused = events
+        .iter()
+        .find(|e| e.get("outcome").map(String::as_str) == Some("refused_harness_re_enrolled"))
+        .expect("expected refused_harness_re_enrolled audit event");
+    assert_eq!(refused.get("channel").map(String::as_str), Some("dm"));
+}
+
+#[test]
+fn redact_foreign_auto_reply_handles_compact_json_and_preserves_indentation() {
+    let raw_json = r#"{"api_key":"secret123","token":"tok456","status":"ok"}"#;
+    let redacted_json = redact_foreign_auto_reply(raw_json, &[]);
+    assert!(!redacted_json.contains("secret123"));
+    assert!(!redacted_json.contains("tok456"));
+    assert!(redacted_json.contains("\"status\":\"ok\""));
+    assert!(redacted_json.contains("[redacted]"));
+
+    let compact = "token:secret789\npassword:\"hunter2\"\nX-API-Key: headerval99";
+    let redacted_compact = redact_foreign_auto_reply(compact, &[]);
+    for forbidden in ["secret789", "hunter2", "headerval99"] {
+        assert!(
+            !redacted_compact.contains(forbidden),
+            "leaked {forbidden:?} in: {redacted_compact}"
+        );
+    }
+
+    let preserved = "    - bullet\n\tindented  code:  x = 1\n  Key: press enter";
+    assert_eq!(redact_foreign_auto_reply(preserved, &[]), preserved);
+}
+
+#[tokio::test]
+async fn cert_deferred_dm_not_suppressed_by_newer_group_wake_ack() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("cert-defer-group-ack.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let dm_payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "deferred foreign dm",
+    );
+    let r1 = insert_dm_history_row(
+        &rig.history,
+        "defer-r1",
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        dm_payload,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_cursor(&registry, r1).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+
+    // Newer group mention R2 > R1 wakes and advances the read cursor past R1.
+    let r2 = insert_encrypted_mention_row(
+        &rig.history,
+        DM_TEST_GROUP,
+        "group-r2",
+        &rig.local_hex(),
+        None,
+        &rig.claude_sub_hex,
+        "@claude newer group mention",
+        now_ms + 1,
+        now_ms + 1,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    let r2_u64 = u64::try_from(r2).unwrap();
+    rig.inbox
+        .ack_up_to(&rig.claude_sub_hex, r2_u64, x0x::dm::now_unix_ms())
+        .unwrap();
+    assert!(rig.inbox.get_cursor(&rig.claude_sub_hex).unwrap() >= u64::try_from(r1).unwrap());
+
+    // Announce peer cert now: R1 must still wake even though cursor >= R2 > R1.
+    let cert = rig.announce_and_bind(&peer).await;
+    let cert_bytes = cert.to_storage_bytes().unwrap();
+    let digest = *blake3::hash(&cert_bytes).as_bytes();
+    let _ = rig
+        .state
+        .agent
+        .verified_cert_tx
+        .send(x0x::VerifiedCertificate {
+            agent_id: peer.daemon_id,
+            certificate: cert,
+            digest,
+        });
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 2).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 2);
+    assert_eq!(wakes[0].body, "@claude newer group mention");
+    assert_eq!(wakes[1].body, "deferred foreign dm");
+}

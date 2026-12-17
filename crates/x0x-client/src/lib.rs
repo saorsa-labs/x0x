@@ -9,8 +9,9 @@ pub mod rider;
 
 pub use daemon::{
     build_http_client, direct_send_timeout_for, is_loopback_url, print_value, read_api_token_in,
-    DaemonClient, NewerOperation, OutputFormat, DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT,
-    DIRECT_SEND_TIMEOUT,
+    DaemonClient, DmGrantGrantee, DmGrantOptions, GrantIssueResponse, NewerOperation, OutputFormat,
+    ResolvedHarness, SkippedOwnAgent, DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT, DIRECT_SEND_TIMEOUT,
+    MAX_SHARE_GRANT_LIFETIME_SECS,
 };
 pub use rider::{
     harness_dir, load_local_state, load_or_generate_keypair, load_rider_token,

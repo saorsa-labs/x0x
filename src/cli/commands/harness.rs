@@ -16,7 +16,9 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{DaemonClient, OutputFormat};
-use x0x_api::harness::{harness_bin_name_matches, is_executable_file, ForeignWakeProfile};
+use x0x_api::harness::{
+    harness_bin_name_matches, is_executable_file, ForeignSenderWakeOverride, ForeignWakeProfile,
+};
 pub use x0x_client::rider::{
     harness_dir, load_local_state, load_rider_token, resolve_daemon_base_url, resolve_data_dir,
     HarnessLocalState, RiderClient,
@@ -73,7 +75,7 @@ fn upsert_peer(data_dir: &Path, entry: HarnessPeerEntry) -> Result<()> {
     write_secret_file(&path, &bytes)
 }
 
-pub(crate) fn default_bin_for_label(label: &str) -> String {
+pub fn default_bin_for_label(label: &str) -> String {
     match label {
         "antigravity" | "agy" => "agy".to_string(),
         other => other.to_string(),
@@ -234,6 +236,14 @@ fn enrol_step_error(err: anyhow::Error, step: &'static str, label: &str) -> anyh
     }
 }
 
+/// Optional wake-budget overrides forwarded to `POST /owner/harnesses` (soak/test use).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnrolWakeBudgets {
+    pub max_wakes_per_hour: Option<usize>,
+    pub max_wakes_per_day: Option<usize>,
+    pub foreign_sender_overrides: Vec<ForeignSenderWakeOverride>,
+}
+
 /// `x0x harness enrol <label>` — one-command enrollment using the owner token.
 #[allow(clippy::too_many_arguments)]
 pub async fn enrol(
@@ -249,6 +259,7 @@ pub async fn enrol(
     allow_foreign_wake: bool,
     foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
+    wake_budgets: &EnrolWakeBudgets,
 ) -> Result<()> {
     let data_dir = resolve_data_dir(instance)?;
     enrol_in_dir(
@@ -264,6 +275,7 @@ pub async fn enrol(
         allow_foreign_wake,
         foreign_wake_profile,
         extra_scopes,
+        wake_budgets,
         bin_path.is_none(),
     )
     .await
@@ -283,6 +295,7 @@ async fn enrol_in_dir(
     allow_foreign_wake: bool,
     foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
+    wake_budgets: &EnrolWakeBudgets,
     allow_drop_bin_path: bool,
 ) -> Result<()> {
     let state = enrol_rider(
@@ -298,6 +311,7 @@ async fn enrol_in_dir(
         allow_foreign_wake,
         foreign_wake_profile,
         extra_scopes,
+        wake_budgets,
         allow_drop_bin_path,
         &mut |warning| eprintln!("{warning}"),
     )
@@ -332,6 +346,7 @@ pub(crate) async fn enrol_rider(
     allow_foreign_wake: bool,
     foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
+    wake_budgets: &EnrolWakeBudgets,
     allow_drop_bin_path: bool,
     warn: &mut (dyn FnMut(String) + Send),
 ) -> Result<HarnessLocalState> {
@@ -438,6 +453,18 @@ pub(crate) async fn enrol_rider(
         .unwrap_or_else(|| now.saturating_add(ttl_secs));
     let max_refresh_until = issued["max_refresh_until"].as_u64();
 
+    let effective_cwd = match cwd.filter(|s| !s.is_empty()) {
+        Some(explicit) => Some(explicit.to_string()),
+        None => {
+            let workdir =
+                crate::harness_workdir::ensure_harness_workdir(data_dir, label, &resolved_bin)
+                    .with_context(|| {
+                        format!("failed to prepare locked-down workdir for {label:?}")
+                    })?;
+            Some(workdir.to_string_lossy().into_owned())
+        }
+    };
+
     let mut state = HarnessLocalState {
         label: label.to_string(),
         sub_agent_id: sub_agent_id.clone(),
@@ -452,7 +479,7 @@ pub(crate) async fn enrol_rider(
         scopes,
         bin: resolved_bin.clone(),
         bin_path: resolved_bin_path.clone(),
-        cwd: cwd.map(str::to_string),
+        cwd: effective_cwd.clone(),
     };
     save_rider_token(data_dir, label, token)?;
     save_local_state(data_dir, &state)?;
@@ -472,13 +499,23 @@ pub(crate) async fn enrol_rider(
         "sub_agent_id": sub_agent_id,
         "group_id": gid,
         "bin": resolved_bin,
-        "cwd": cwd,
+        "cwd": effective_cwd,
         "auto_wake": auto_wake,
         "allow_foreign_wake": allow_foreign_wake,
         "foreign_wake_profile": foreign_wake_profile,
     });
     if let Some(ref bp) = resolved_bin_path {
         reg_body["bin_path"] = serde_json::Value::String(bp.clone());
+    }
+    if let Some(max_hour) = wake_budgets.max_wakes_per_hour {
+        reg_body["max_wakes_per_hour"] = serde_json::json!(max_hour);
+    }
+    if let Some(max_day) = wake_budgets.max_wakes_per_day {
+        reg_body["max_wakes_per_day"] = serde_json::json!(max_day);
+    }
+    if !wake_budgets.foreign_sender_overrides.is_empty() {
+        reg_body["foreign_sender_overrides"] =
+            serde_json::to_value(&wake_budgets.foreign_sender_overrides)?;
     }
     let (final_bin_path, reg_warning) =
         register_harness_with_fallback(reg_body, allow_drop_bin_path, |body| async move {
@@ -499,6 +536,11 @@ pub(crate) async fn enrol_rider(
         foreign_wake_master_switch_warning(label, allow_foreign_wake, foreign_wake_profile)
     {
         warn(warning);
+    }
+    for ov in &wake_budgets.foreign_sender_overrides {
+        if let Some(warning) = foreign_sender_override_noop_warning(label, ov) {
+            warn(warning);
+        }
     }
     if final_bin_path != state.bin_path {
         state.bin_path = final_bin_path;
@@ -622,6 +664,7 @@ mod enrol_owner_tests {
             false,
             ForeignWakeProfile::Off,
             &[],
+            &EnrolWakeBudgets::default(),
             true,
         )
         .await
@@ -709,6 +752,103 @@ mod enrol_owner_tests {
         );
     }
 
+    #[test]
+    fn foreign_sender_override_noop_warning_triggers_only_at_or_below_default() {
+        let sender = "aa".repeat(32);
+        for (h, d) in [(2, 10), (1, 5), (2, 5)] {
+            let ov = ForeignSenderWakeOverride {
+                sender_agent_id: sender.clone(),
+                max_wakes_per_hour: h,
+                max_wakes_per_day: d,
+            };
+            let warn = foreign_sender_override_noop_warning("claude", &ov)
+                .expect("override at or below 2/10 must warn");
+            assert!(warn.contains(&sender), "{warn}");
+            assert!(warn.contains("no effect"), "{warn}");
+        }
+        for (h, d) in [(3, 10), (2, 11), (20, 100)] {
+            let ov = ForeignSenderWakeOverride {
+                sender_agent_id: sender.clone(),
+                max_wakes_per_hour: h,
+                max_wakes_per_day: d,
+            };
+            assert!(
+                foreign_sender_override_noop_warning("claude", &ov).is_none(),
+                "override {h}/{d} raises default and must not warn"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn enrol_rider_warns_only_for_noop_sender_override() {
+        let mock = routed_server(healthy_routes()).await;
+        let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Text).unwrap();
+        let sender = "aa".repeat(32);
+
+        let dir_noop = tempfile::tempdir().unwrap();
+        let mut noop_warnings = Vec::new();
+        let noop_budgets = EnrolWakeBudgets {
+            foreign_sender_overrides: vec![ForeignSenderWakeOverride {
+                sender_agent_id: sender.clone(),
+                max_wakes_per_hour: 2,
+                max_wakes_per_day: 10,
+            }],
+            ..Default::default()
+        };
+        enrol_rider(
+            &client,
+            dir_noop.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &noop_budgets,
+            true,
+            &mut |w| noop_warnings.push(w),
+        )
+        .await
+        .unwrap();
+        assert_eq!(noop_warnings.len(), 1, "{noop_warnings:?}");
+        assert!(noop_warnings[0].contains("no effect"), "{noop_warnings:?}");
+
+        let dir_raised = tempfile::tempdir().unwrap();
+        let mut raised_warnings = Vec::new();
+        let raised_budgets = EnrolWakeBudgets {
+            foreign_sender_overrides: vec![ForeignSenderWakeOverride {
+                sender_agent_id: sender,
+                max_wakes_per_hour: 20,
+                max_wakes_per_day: 100,
+            }],
+            ..Default::default()
+        };
+        enrol_rider(
+            &client,
+            dir_raised.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &raised_budgets,
+            true,
+            &mut |w| raised_warnings.push(w),
+        )
+        .await
+        .unwrap();
+        assert!(raised_warnings.is_empty(), "{raised_warnings:?}");
+    }
+
     #[tokio::test]
     async fn foreign_wake_subcommand_warns_only_when_master_switch_is_off() {
         let off_entry = serde_json::json!({
@@ -768,6 +908,458 @@ mod enrol_owner_tests {
                 .unwrap();
         assert!(warn_on.is_none());
     }
+
+    #[tokio::test]
+    async fn enrol_omits_wake_delay_so_daemon_uses_default_and_surfaces_network_failure() {
+        let captured_enrol: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let cap_clone = Arc::clone(&captured_enrol);
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap_clone = Arc::clone(&cap_clone);
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                let body_bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+                    .await
+                    .unwrap_or_default();
+                if key == "POST /owner/harnesses" {
+                    *cap_clone.lock().unwrap() = serde_json::from_slice(&body_bytes).ok();
+                }
+                let (status, body) = match key.as_str() {
+                    "GET /owner/riders" => (200, r#"{"ok":true,"riders":[]}"#.to_string()),
+                    "GET /agent" => (
+                        200,
+                        format!(r#"{{"ok":true,"agent_id":"{DAEMON_AGENT_ID}"}}"#),
+                    ),
+                    "GET /groups" => (
+                        200,
+                        r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.to_string(),
+                    ),
+                    "POST /groups/g1/members" | "POST /owner/agents/issue" => {
+                        (200, r#"{"ok":true}"#.to_string())
+                    }
+                    "POST /owner/riders" => (
+                        200,
+                        r#"{"ok":true,"token":"rider-token","token_id":7,"family_id":7,"expires_at_unix":4102444800}"#
+                            .to_string(),
+                    ),
+                    "POST /owner/harnesses" => (
+                        200,
+                        r#"{"ok":true,"harness":{"label":"claude","wake_delay_secs":5}}"#
+                            .to_string(),
+                    ),
+                    _ => (500, r#"{"ok":false,"error":"unexpected"}"#.to_string()),
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+        let mut warnings = Vec::new();
+        let state = enrol_rider(
+            &client,
+            dir.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .expect("enrol succeeds against mock daemon");
+        assert_eq!(state.label, "claude");
+        let posted = captured_enrol
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("POST /owner/harnesses body captured");
+        assert_eq!(posted["auto_wake"], true);
+        assert!(
+            posted.get("wake_delay_secs").is_none(),
+            "CLI enrol must omit wake_delay_secs so daemon applies DEFAULT_WAKE_DELAY_SECS: {posted}"
+        );
+        let _ = tx.send(());
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_url = format!("http://{dead_addr}");
+        let dead_client = DaemonClient::new(None, Some(&dead_url), OutputFormat::Json).unwrap();
+        let err = enrol_rider(
+            &dead_client,
+            dir.path(),
+            "gemini",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            true,
+            &mut |_| {},
+        )
+        .await
+        .expect_err("closed daemon port must return a network error");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("request failed")
+                || msg.contains("Connection refused")
+                || msg.contains("connect"),
+            "unexpected network error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn enrol_posts_wake_budgets_only_when_set_and_renew_preserves_them() {
+        let sender_hex = "cd".repeat(32);
+        let posted_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&posted_bodies);
+        let list_payload = serde_json::json!({
+            "ok": true,
+            "harnesses": [{
+                "label": "claude",
+                "sub_agent_id": DAEMON_AGENT_ID,
+                "group_id": "g1",
+                "bin": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "text_only",
+                "max_wakes_per_hour": 30,
+                "max_wakes_per_day": 200,
+                "foreign_sender_overrides": [{
+                    "sender_agent_id": sender_hex,
+                    "max_wakes_per_hour": 20,
+                    "max_wakes_per_day": 100
+                }]
+            }]
+        });
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let captured = Arc::clone(&captured);
+            let list_payload = list_payload.clone();
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                if key == "POST /owner/harnesses" {
+                    let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                    captured.lock().unwrap().push(parsed);
+                }
+                let (status, body) = match key.as_str() {
+                    "GET /owner/riders" => (200, r#"{"ok":true,"riders":[]}"#.to_string()),
+                    "GET /agent" => (200, format!(r#"{{"ok":true,"agent_id":"{DAEMON_AGENT_ID}"}}"#)),
+                    "GET /groups" => (200, r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.to_string()),
+                    "POST /groups/g1/members" | "POST /owner/agents/issue" | "POST /owner/harnesses" => {
+                        (200, r#"{"ok":true}"#.to_string())
+                    }
+                    "POST /owner/riders" => (
+                        200,
+                        r#"{"ok":true,"token":"rider-token","token_id":7,"family_id":7,"expires_at_unix":4102444800}"#.to_string(),
+                    ),
+                    "GET /owner/harnesses" => (200, list_payload.to_string()),
+                    _ => (500, r#"{"ok":false,"error":"unexpected"}"#.to_string()),
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+        let url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+
+        // 1. Default budgets: omitted from POST /owner/harnesses.
+        let dir_default = tempfile::tempdir().unwrap();
+        enrol_in_dir(
+            &client,
+            dir_default.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &EnrolWakeBudgets::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        // 2. Custom budgets + per-sender override: included in POST /owner/harnesses.
+        let dir_custom = tempfile::tempdir().unwrap();
+        let budgets = EnrolWakeBudgets {
+            max_wakes_per_hour: Some(30),
+            max_wakes_per_day: Some(200),
+            foreign_sender_overrides: vec![ForeignSenderWakeOverride {
+                sender_agent_id: sender_hex.clone(),
+                max_wakes_per_hour: 20,
+                max_wakes_per_day: 100,
+            }],
+        };
+        enrol_in_dir(
+            &client,
+            dir_custom.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &budgets,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // 3. renew_in-like flow: GET /owner/harnesses preserves overrides and caps on re-enrol.
+        let listed = client.get("/owner/harnesses").await.unwrap();
+        let h = &listed["harnesses"][0];
+        let preserved = EnrolWakeBudgets {
+            max_wakes_per_hour: h["max_wakes_per_hour"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok()),
+            max_wakes_per_day: h["max_wakes_per_day"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok()),
+            foreign_sender_overrides: serde_json::from_value(h["foreign_sender_overrides"].clone())
+                .unwrap(),
+        };
+        enrol_in_dir(
+            &client,
+            dir_custom.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &preserved,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let bodies = posted_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[0].get("max_wakes_per_hour").is_none());
+        assert!(bodies[0].get("max_wakes_per_day").is_none());
+        assert!(bodies[0].get("foreign_sender_overrides").is_none());
+
+        for idx in [1, 2] {
+            assert_eq!(bodies[idx]["max_wakes_per_hour"], 30);
+            assert_eq!(bodies[idx]["max_wakes_per_day"], 200);
+            assert_eq!(
+                bodies[idx]["foreign_sender_overrides"][0]["sender_agent_id"],
+                sender_hex
+            );
+            assert_eq!(
+                bodies[idx]["foreign_sender_overrides"][0]["max_wakes_per_hour"],
+                20
+            );
+            assert_eq!(
+                bodies[idx]["foreign_sender_overrides"][0]["max_wakes_per_day"],
+                100
+            );
+        }
+        let _ = tx.send(());
+    }
+
+    #[tokio::test]
+    async fn enrol_defaults_cwd_to_locked_workdir_and_keeps_explicit_cwd() {
+        let captured_harnesses: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_post = Arc::clone(&captured_harnesses);
+        let routes: HashMap<&'static str, (u16, String)> = healthy_routes()
+            .into_iter()
+            .map(|(k, s, b)| (k, (s, b)))
+            .collect();
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap_post = Arc::clone(&cap_post);
+            let routes = routes.clone();
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                let body_bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                if key == "POST /owner/harnesses" {
+                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                        cap_post.lock().unwrap().push(json);
+                    }
+                }
+                let (status, body) = routes
+                    .get(key.as_str())
+                    .cloned()
+                    .unwrap_or((500, r#"{"ok":false}"#.to_string()));
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let base_url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let explicit_dir = tempfile::tempdir().unwrap();
+        let explicit_str = explicit_dir.path().display().to_string();
+
+        let grok_state = enrol_rider(
+            &client,
+            data_dir.path(),
+            "grok",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            true,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        let expected_grok_workdir =
+            crate::harness_workdir::harness_workdir_path(data_dir.path(), "grok", "grok");
+        assert_eq!(
+            grok_state.cwd.as_deref(),
+            Some(expected_grok_workdir.to_string_lossy().as_ref())
+        );
+        assert!(expected_grok_workdir.join(".grok/config.toml").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&expected_grok_workdir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        let claude_state = enrol_rider(
+            &client,
+            data_dir.path(),
+            "claude",
+            None,
+            None,
+            None,
+            Some(&explicit_str),
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            true,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(claude_state.cwd.as_deref(), Some(explicit_str.as_str()));
+        assert!(
+            !crate::harness_workdir::harness_workdir_path(data_dir.path(), "claude", "claude")
+                .exists()
+        );
+
+        // Simulate `renew`: passing prev.cwd preserves the explicit directory.
+        let renewed = enrol_rider(
+            &client,
+            data_dir.path(),
+            "claude",
+            Some(&claude_state.group_id),
+            Some(&claude_state.bin),
+            None,
+            claude_state.cwd.as_deref(),
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            true,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(renewed.cwd.as_deref(), Some(explicit_str.as_str()));
+
+        let posted = captured_harnesses.lock().unwrap();
+        assert_eq!(posted.len(), 3);
+        assert_eq!(
+            posted[0]["cwd"].as_str(),
+            Some(expected_grok_workdir.to_string_lossy().as_ref())
+        );
+        assert_eq!(posted[1]["cwd"].as_str(), Some(explicit_str.as_str()));
+        assert_eq!(posted[2]["cwd"].as_str(), Some(explicit_str.as_str()));
+        drop(tx);
+    }
 }
 
 /// `x0x harness renew <label>` — owner-signed renewal when revoked or envelope exhausted.
@@ -782,31 +1374,59 @@ pub async fn renew(
     validate_label(label)?;
     let data_dir = resolve_data_dir(instance)?;
     let prev = load_local_state(&data_dir, label)?;
-    let (auto_wake, allow_foreign_wake, foreign_wake_profile, existing_bin_path) = client
-        .get("/owner/harnesses")
-        .await
-        .ok()
-        .and_then(|v| {
-            v["harnesses"].as_array().and_then(|arr| {
-                arr.iter()
-                    .find(|h| h["label"].as_str() == Some(label))
-                    .map(|h| {
-                        let profile = h
-                            .get("foreign_wake_profile")
-                            .and_then(|p| {
-                                serde_json::from_value::<ForeignWakeProfile>(p.clone()).ok()
-                            })
-                            .unwrap_or_default();
-                        (
-                            h["auto_wake"].as_bool().unwrap_or(false),
-                            h["allow_foreign_wake"].as_bool().unwrap_or(false),
-                            profile,
-                            h["bin_path"].as_str().map(str::to_string),
-                        )
-                    })
+    let (auto_wake, allow_foreign_wake, foreign_wake_profile, existing_bin_path, wake_budgets) =
+        client
+            .get("/owner/harnesses")
+            .await
+            .ok()
+            .and_then(|v| {
+                v["harnesses"].as_array().and_then(|arr| {
+                    arr.iter()
+                        .find(|h| h["label"].as_str() == Some(label))
+                        .map(|h| {
+                            let profile = h
+                                .get("foreign_wake_profile")
+                                .and_then(|p| {
+                                    serde_json::from_value::<ForeignWakeProfile>(p.clone()).ok()
+                                })
+                                .unwrap_or_default();
+                            let overrides = h
+                                .get("foreign_sender_overrides")
+                                .and_then(|v| {
+                                    serde_json::from_value::<Vec<ForeignSenderWakeOverride>>(
+                                        v.clone(),
+                                    )
+                                    .ok()
+                                })
+                                .unwrap_or_default();
+                            let budgets = EnrolWakeBudgets {
+                                max_wakes_per_hour: h["max_wakes_per_hour"]
+                                    .as_u64()
+                                    .and_then(|n| usize::try_from(n).ok()),
+                                max_wakes_per_day: h["max_wakes_per_day"]
+                                    .as_u64()
+                                    .and_then(|n| usize::try_from(n).ok()),
+                                foreign_sender_overrides: overrides,
+                            };
+                            (
+                                h["auto_wake"].as_bool().unwrap_or(false),
+                                h["allow_foreign_wake"].as_bool().unwrap_or(false),
+                                profile,
+                                h["bin_path"].as_str().map(str::to_string),
+                                budgets,
+                            )
+                        })
+                })
             })
-        })
-        .unwrap_or((false, false, ForeignWakeProfile::Off, None));
+            .unwrap_or_else(|| {
+                (
+                    false,
+                    false,
+                    ForeignWakeProfile::Off,
+                    None,
+                    EnrolWakeBudgets::default(),
+                )
+            });
     let carry_bin_path = existing_bin_path
         .or(prev.bin_path)
         .filter(|p| is_executable_file(Path::new(p)));
@@ -823,6 +1443,7 @@ pub async fn renew(
         allow_foreign_wake,
         foreign_wake_profile,
         &prev.scopes,
+        &wake_budgets,
         true,
     )
     .await?;
@@ -842,6 +1463,26 @@ fn foreign_wake_master_switch_warning(
     if profile == ForeignWakeProfile::TextOnly && !allow_foreign_wake {
         Some(format!(
             "warning: harness {label:?} has foreign_wake_profile=text_only while allow_foreign_wake is off; foreign wakes remain disabled until re-enrolled with --allow-foreign-wake"
+        ))
+    } else {
+        None
+    }
+}
+
+fn foreign_sender_override_noop_warning(
+    label: &str,
+    ov: &ForeignSenderWakeOverride,
+) -> Option<String> {
+    if ov.max_wakes_per_hour <= x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR
+        && ov.max_wakes_per_day <= x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY
+    {
+        Some(format!(
+            "warning: --sender-wake-budget {}: {}/{} on harness {label:?} is at or below the default ({}/{}) and has no effect (overrides can only raise limits)",
+            ov.sender_agent_id,
+            ov.max_wakes_per_hour,
+            ov.max_wakes_per_day,
+            x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+            x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
         ))
     } else {
         None
@@ -1185,31 +1826,224 @@ fn sent_line(display_target: &str, gid: &str, resp: &serde_json::Value) -> Strin
     }
 }
 
-/// `x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> <text...>`
+/// Resolved destination and message body for `x0x harness dm`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDmTarget {
+    pub daemon_agent_id: String,
+    pub target_sub_agent_id: String,
+    pub message: String,
+    pub resolved_label: Option<String>,
+    pub warning: Option<String>,
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Resolve either the raw `(<daemon_agent_id>, <target_sub_agent_id>, <msg...>)`
+/// form or `<label>` / `<label>@<machine>` / `<sub_agent_id>` against `/rider/directory`.
+pub fn resolve_dm_target_with_directory(
+    directory: &[serde_json::Value],
+    first_arg: &str,
+    second_arg: &str,
+    rest_message: &[String],
+) -> Result<ResolvedDmTarget> {
+    if is_hex64(first_arg) && is_hex64(second_arg) {
+        let message = rest_message.join(" ");
+        if message.trim().is_empty() {
+            bail!(
+                "missing message text for raw id form: usage: x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> <message...>"
+            );
+        }
+        let daemon_lower = first_arg.to_ascii_lowercase();
+        let sub_lower = second_arg.to_ascii_lowercase();
+        let matched = directory.iter().find(|e| {
+            e["daemon_agent_id"]
+                .as_str()
+                .is_some_and(|d| d.eq_ignore_ascii_case(&daemon_lower))
+                && e["sub_agent_id"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&sub_lower))
+        });
+        let (resolved_label, warning) = match matched {
+            Some(entry) => (
+                entry["qualified_label"]
+                    .as_str()
+                    .or_else(|| entry["label"].as_str())
+                    .map(str::to_string),
+                None,
+            ),
+            None => (
+                None,
+                Some(format!(
+                    "warning: target ({daemon_lower}, {sub_lower}) not found in /rider/directory; sending anyway (hint: check `x0x harness who` / `x0x harness list` or pass `<label>` / `<label>@<machine>`)"
+                )),
+            ),
+        };
+        return Ok(ResolvedDmTarget {
+            daemon_agent_id: daemon_lower,
+            target_sub_agent_id: sub_lower,
+            message,
+            resolved_label,
+            warning,
+        });
+    }
+
+    let mut parts = Vec::with_capacity(1 + rest_message.len());
+    parts.push(second_arg.to_string());
+    parts.extend(rest_message.iter().cloned());
+    let message = parts.join(" ");
+    if message.trim().is_empty() {
+        bail!("DM message must not be empty");
+    }
+
+    let bare = first_arg.strip_prefix('@').unwrap_or(first_arg);
+    let matches: Vec<&serde_json::Value> = directory
+        .iter()
+        .filter(|e| {
+            let has_ids = e["daemon_agent_id"].as_str().is_some_and(|d| !d.is_empty())
+                && e["sub_agent_id"].as_str().is_some_and(|s| !s.is_empty());
+            if !has_ids {
+                return false;
+            }
+            if let Some((lbl, machine_prefix)) = bare.split_once('@') {
+                let prefix_lower = machine_prefix.to_ascii_lowercase();
+                e["label"].as_str() == Some(lbl)
+                    && e["machine_id"]
+                        .as_str()
+                        .is_some_and(|m| m.to_ascii_lowercase().starts_with(&prefix_lower))
+            } else if is_hex64(bare) {
+                e["sub_agent_id"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(bare))
+            } else {
+                e["label"].as_str() == Some(bare)
+            }
+        })
+        .collect();
+
+    match matches.as_slice() {
+        [entry] => {
+            let daemon_agent_id = entry["daemon_agent_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let target_sub_agent_id = entry["sub_agent_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let resolved_label = entry["qualified_label"]
+                .as_str()
+                .or_else(|| entry["label"].as_str())
+                .map(str::to_string);
+            Ok(ResolvedDmTarget {
+                daemon_agent_id,
+                target_sub_agent_id,
+                message,
+                resolved_label,
+                warning: None,
+            })
+        }
+        [] => bail!(
+            "unknown harness DM target {first_arg:?}: not found in /rider/directory (check `x0x harness who` / `x0x harness list`, or pass `<64-hex daemon_agent_id> <64-hex target_sub_agent_id> <message>`)"
+        ),
+        many => {
+            let mut choices: Vec<String> = many
+                .iter()
+                .filter_map(|e| {
+                    e["qualified_label"]
+                        .as_str()
+                        .or_else(|| e["label"].as_str())
+                        .map(str::to_string)
+                })
+                .collect();
+            choices.sort();
+            choices.dedup();
+            bail!(
+                "ambiguous harness DM target {first_arg:?} matches multiple harnesses ({}); specify <label>@<machine>",
+                choices.join(", ")
+            );
+        }
+    }
+}
+
+fn format_dm_body(from_label: &str, message: &str, auto_reply: bool) -> String {
+    if auto_reply {
+        if from_label.is_empty() {
+            format!("[auto]: {message}")
+        } else {
+            format!("{from_label} [auto]: {message}")
+        }
+    } else {
+        message.to_string()
+    }
+}
+
+/// `x0x harness dm --as <label> [--auto] (<target> | <daemon_agent_id> <target_sub_agent_id>) <text...>`
+#[allow(clippy::too_many_arguments)]
 pub async fn dm(
     instance: Option<&str>,
     api_override: Option<&str>,
     from_label: &str,
+    auto_reply: bool,
     daemon_agent_id: &str,
     target_sub_agent_id: &str,
-    message: &str,
+    message: &[String],
     format: OutputFormat,
 ) -> Result<()> {
     let mut rc = RiderClient::open(instance, api_override, from_label)?;
-    let resp = rc
+    let directory = rc
+        .get_json("/rider/directory")
+        .await
+        .ok()
+        .and_then(|v| v["harnesses"].as_array().cloned())
+        .unwrap_or_default();
+    let resolved = resolve_dm_target_with_directory(
+        &directory,
+        daemon_agent_id,
+        target_sub_agent_id,
+        message,
+    )?;
+    if let Some(warning) = &resolved.warning {
+        eprintln!("{warning}");
+    }
+    let body = format_dm_body(rc.label(), &resolved.message, auto_reply);
+    let mut resp = rc
         .post_json(
             "/rider/dm/send",
             &serde_json::json!({
-                "daemon_agent_id": daemon_agent_id,
-                "target_sub_agent_id": target_sub_agent_id,
-                "body": message,
+                "daemon_agent_id": resolved.daemon_agent_id,
+                "target_sub_agent_id": resolved.target_sub_agent_id,
+                "body": body,
             }),
         )
         .await?;
+    if let Some(map) = resp.as_object_mut() {
+        if let Some(label) = &resolved.resolved_label {
+            map.insert(
+                "resolved_target".to_string(),
+                serde_json::Value::String(label.clone()),
+            );
+        }
+        if let Some(warning) = &resolved.warning {
+            map.insert(
+                "warning".to_string(),
+                serde_json::Value::String(warning.clone()),
+            );
+        }
+    }
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp)?),
         OutputFormat::Text => {
-            println!("Sent rider DM to {target_sub_agent_id} via daemon {daemon_agent_id}");
+            let target_desc = resolved
+                .resolved_label
+                .as_deref()
+                .map(|l| format!("{l} ({})", resolved.target_sub_agent_id))
+                .unwrap_or_else(|| resolved.target_sub_agent_id.clone());
+            println!(
+                "Daemon accepted rider DM for {target_desc} via daemon {} (appears in receiver inbox once receiver verifies sender's owner)",
+                resolved.daemon_agent_id
+            );
         }
     }
     Ok(())
@@ -3010,5 +3844,111 @@ mod tests {
             resolve_x0x_exe_path(Some(unrelated.as_os_str()), real_bin.clone(), None),
             real_bin
         );
+    }
+
+    #[test]
+    fn resolve_dm_target_with_directory_handles_labels_qualified_and_raw_hex() {
+        let d1 = "11".repeat(32);
+        let s1 = "aa".repeat(32);
+        let m1 = "12345678".to_string() + &"00".repeat(28);
+        let d2 = "22".repeat(32);
+        let s2 = "bb".repeat(32);
+        let m2 = "abcdef99".to_string() + &"00".repeat(28);
+        let d3 = "33".repeat(32);
+        let s3 = "cc".repeat(32);
+        let m3 = "deadbeef".to_string() + &"00".repeat(28);
+
+        let directory = vec![
+            serde_json::json!({
+                "label": "codex",
+                "qualified_label": "codex@12345678",
+                "daemon_agent_id": d1,
+                "sub_agent_id": s1,
+                "machine_id": m1,
+            }),
+            serde_json::json!({
+                "label": "claude",
+                "qualified_label": "claude@abcdef99",
+                "daemon_agent_id": d2,
+                "sub_agent_id": s2,
+                "machine_id": m2,
+            }),
+            serde_json::json!({
+                "label": "claude",
+                "qualified_label": "claude@deadbeef",
+                "daemon_agent_id": d3,
+                "sub_agent_id": s3,
+                "machine_id": m3,
+            }),
+        ];
+
+        // Unique label + single-word/multi-word body.
+        let r = resolve_dm_target_with_directory(&directory, "codex", "hello", &["world".into()])
+            .unwrap();
+        assert_eq!(r.daemon_agent_id, d1);
+        assert_eq!(r.target_sub_agent_id, s1);
+        assert_eq!(r.message, "hello world");
+        assert_eq!(r.resolved_label.as_deref(), Some("codex@12345678"));
+        assert!(r.warning.is_none());
+
+        // Leading `@` works too.
+        let r_at = resolve_dm_target_with_directory(&directory, "@codex", "ping", &[]).unwrap();
+        assert_eq!(r_at.target_sub_agent_id, s1);
+        assert_eq!(r_at.message, "ping");
+
+        // Ambiguous bare label fails with guidance.
+        let amb_err = resolve_dm_target_with_directory(&directory, "claude", "hi", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(amb_err.contains("ambiguous"), "{amb_err}");
+        assert!(amb_err.contains("claude@abcdef99"), "{amb_err}");
+        assert!(amb_err.contains("claude@deadbeef"), "{amb_err}");
+
+        // Disambiguated `<label>@<machine>` prefix resolves cleanly.
+        let qual = resolve_dm_target_with_directory(&directory, "claude@dead", "hi", &[]).unwrap();
+        assert_eq!(qual.daemon_agent_id, d3);
+        assert_eq!(qual.target_sub_agent_id, s3);
+        assert_eq!(qual.resolved_label.as_deref(), Some("claude@deadbeef"));
+
+        // Raw known hex (uppercase) normalizes and has no warning.
+        let raw_known = resolve_dm_target_with_directory(
+            &directory,
+            &d1.to_ascii_uppercase(),
+            &s1.to_ascii_uppercase(),
+            &["hi".into(), "there".into()],
+        )
+        .unwrap();
+        assert_eq!(raw_known.daemon_agent_id, d1);
+        assert_eq!(raw_known.target_sub_agent_id, s1);
+        assert_eq!(raw_known.message, "hi there");
+        assert!(raw_known.warning.is_none());
+
+        // Raw unknown hex warns with hint but still sends.
+        let unknown_d = "44".repeat(32);
+        let unknown_s = "dd".repeat(32);
+        let raw_unknown =
+            resolve_dm_target_with_directory(&directory, &unknown_d, &unknown_s, &["hi".into()])
+                .unwrap();
+        assert_eq!(raw_unknown.daemon_agent_id, unknown_d);
+        assert_eq!(raw_unknown.target_sub_agent_id, unknown_s);
+        let warn = raw_unknown.warning.unwrap();
+        assert!(warn.contains("not found in /rider/directory"), "{warn}");
+        assert!(warn.contains("x0x harness who"), "{warn}");
+
+        // Raw hex without message fails cleanly.
+        assert!(resolve_dm_target_with_directory(&directory, &d1, &s1, &[]).is_err());
+
+        // Unknown label fails cleanly.
+        assert!(resolve_dm_target_with_directory(&directory, "ghost", "hi", &[]).is_err());
+    }
+
+    #[test]
+    fn format_dm_body_handles_auto_reply_and_empty_label() {
+        assert_eq!(
+            format_dm_body("claude", "hello", true),
+            "claude [auto]: hello"
+        );
+        assert_eq!(format_dm_body("", "hello", true), "[auto]: hello");
+        assert_eq!(format_dm_body("claude", "hello", false), "hello");
     }
 }

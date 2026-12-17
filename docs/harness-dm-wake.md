@@ -9,6 +9,7 @@ Direct messages addressed to an enrolled local AI harness can wake that harness 
 - **Rider DM (`x0x harness dm` / `POST /rider/dm/send`):** Verified `RiderDmEnvelope` messages from the same owner or another owner wake the target enrolled harness after a short delay when unread.
 - **Owner-to-rider DM (`x0x direct send --to-rider` / `POST /direct/send` with `target_sub_agent_id`):** Verified `OwnerRiderDmEnvelope` messages from the same owner wake the target enrolled harness after a short delay when unread.
 - **Plain daemon DMs:** Direct messages without `target_sub_agent_id` go to the inbox only. They never wake a harness.
+- **Deferred verification:** If a DM arrives before the sender's owner certificate is cached or while trust evidence is busy or awaiting revocation resync, the supervisor holds up to 256 rows in memory for up to 10 minutes (re-checking on verified certificate arrival or every 30 s) and re-checks the 15-minute age rule once verified.
 
 ### Room posts vs DMs
 
@@ -23,9 +24,9 @@ Direct messages addressed to an enrolled local AI harness can wake that harness 
   - **Authorisation:** The sender must be a `Trusted` contact or hold an active, unrevoked `dm` ShareGrant that names the target harness (`x0x grant dm --harness <LABEL>`).
   - **Defaults and local owner control:** Cross-user wake defaults ON (`allow_foreign_wake: true`, `foreign_wake_profile: "text_only"`) for profiles with a verified text-only mode, and OFF for profiles without one. Only the local owner can enable or disable it (`--no-foreign-wake` at enrolment or `x0x harness foreign-wake <LABEL> off`). Remote senders and grants cannot widen the profile.
   - **Text-only isolation:** Cross-owner wakes always run text-only: no tools, no MCP, no user settings, a scrubbed environment, an empty `0700` temporary working folder, and `<untrusted_message>...</untrusted_message>` fencing.
-  - **Reply safeguards:** Before sending a foreign auto-reply, the daemon re-checks sender authorisation and redacts detected secrets from the reply body.
-- **Strangers:** DMs from unapproved foreign senders land in `dm_requests` and never wake a harness. Approving the request or issuing a `dm` grant releases queued rows. Released rows are re-authorised and checked for age before waking.
-- **Revocation checks:** Trust, grant validity, and revocations are checked at queue time, after the short delay, before sending a foreign reply, and on crash recovery.
+  - **Reply safeguards:** Before sending a foreign auto-reply, the daemon reloads the live registry entry (not the snapshot from wake start), drops the reply with audit outcome `refused_harness_re_enrolled` if the harness's `sub_agent_id` changed while the child ran, re-checks `auto_wake`, foreign-wake settings, sender authorisation, and the cross-owner gate against the fresh entry, and redacts detected secrets from the reply body.
+- **Strangers:** DMs from unapproved foreign senders land in `dm_requests` and never wake a harness. Approving the request or issuing a `dm` grant releases queued rows. Released rows are re-authorised and checked against the 15-minute age rule (with initial receipt time as `sent_at_ms` and release commit time as `seen_at_ms`) before waking.
+- **Revocation checks:** Trust, grant validity, and revocations are checked at queue time, after the short delay, before sending a foreign reply (against the fresh registry entry), and on crash recovery.
 
 ### One grant covers both ways (with Known/Trusted grantor gate)
 
@@ -50,7 +51,7 @@ DM wakes and group `@mention` wakes share one wake budget:
 
 ### Stale DMs stay inbox-only
 
-Only DMs whose original `sent_at_ms` is under 15 minutes old wake a harness. Older DMs — including store-and-forward deliveries and rows released later by request approval or a grant — land in the inbox without waking and are audited as `stale_dm`.
+A DM wakes a harness only when **both** its local receive time (`seen_at_ms`) **and** its authored/sent time (`sent_at_ms`, when positive — effectively `min(sent_at_ms, seen_at_ms)`, falling back to `seen_at_ms` when `sent_at_ms <= 0`) are within 15 minutes (crash recovery skips rows with `seen_at_ms` older than 15 minutes directly). A DM authored long ago that arrives later — or one received over 15 minutes ago even with a future-skewed sender clock — stays in the inbox without waking and emits an `x0x::harness::audit` event with outcome `stale_dm`. Grant-released `dm_requests` rows record `sent_at_ms` as the initial receipt time and `seen_at_ms` as the release commit time, and rider DM envelopes carry no inner authored timestamp (so store-and-forward retries re-stamping the outer envelope reflect the retry time).
 
 ### Failure notices and audit
 

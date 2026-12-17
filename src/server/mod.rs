@@ -1450,6 +1450,7 @@ async fn serve_with_options_inner(
         load_delegation_floors_for_data_dir(&config.data_dir).await;
     let state = Arc::new(AppState {
         agent: Arc::clone(&agent),
+        instance_name,
         inference: std::sync::RwLock::new(None),
         key_move_ceremony_enabled: config.key_move.ceremony_enabled,
         history_record_topics: config.history.record_topics.clone(),

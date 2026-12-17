@@ -184,15 +184,17 @@ async fn setup_on_a_daemon_named_with_api_enrols_and_tests_but_never_restarts_it
         .await
         .expect("registry json");
     let entries = registry["harnesses"].as_array().expect("harnesses");
-    for (label, cli) in [
-        ("claude", bin.join("claude")),
-        ("gemini", bin.join("gemini")),
+    for (label, cli, allow_foreign, foreign_profile) in [
+        ("claude", bin.join("claude"), true, "text_only"),
+        ("gemini", bin.join("gemini"), false, "off"),
     ] {
         let entry = entries
             .iter()
             .find(|entry| entry["label"] == label)
             .unwrap_or_else(|| panic!("{label} is not registered: {registry}"));
         assert_eq!(entry["auto_wake"], true);
+        assert_eq!(entry["allow_foreign_wake"], allow_foreign);
+        assert_eq!(entry["foreign_wake_profile"], foreign_profile);
         assert_eq!(entry["bin_path"].as_str(), cli.to_str());
     }
 
