@@ -222,7 +222,7 @@ const TOMBSTONES_FILE: &str = "unenroll_tombstones.json";
 /// the load closed instead of decoding into a guessed shape.
 const TOMBSTONES_FORMAT_VERSION: u32 = 1;
 /// Directory under the instance data dir holding all sync state.
-const SYNC_DIR: &str = "sync";
+const SYNC_DIR: &str = x0x_api::owner_quarantine::OWNER_SYNC_SUBDIR;
 
 /// The Tier-1 kinds — exhaustive, no catch-all (ADR-0041; gapcheck 32).
 ///
@@ -4175,6 +4175,35 @@ impl QuarantineSummary {
     }
 }
 
+impl From<QuarantineSummary> for x0x_api::owner_quarantine::QuarantineReport {
+    fn from(s: QuarantineSummary) -> Self {
+        Self {
+            quarantine_dir: s.quarantine_dir,
+            records_moved: s.records_moved,
+            enrollments_moved: s.enrollments_moved,
+            pending_applies_moved: s.pending_applies_moved,
+            journal_intents_moved: s.journal_intents_moved,
+        }
+    }
+}
+
+fn cli_quarantine_hook(
+    data_dir: &Path,
+    new_owner_id: [u8; 32],
+) -> x0x_api::owner_quarantine::QuarantineFuture<'_> {
+    Box::pin(async move {
+        let owner = UserId(new_owner_id);
+        quarantine_foreign_owner_state(data_dir, &owner)
+            .await
+            .map(x0x_api::owner_quarantine::QuarantineReport::from)
+            .map_err(|e| e.to_string())
+    })
+}
+
+pub(crate) fn register_cli_quarantine_hook() {
+    x0x_api::owner_quarantine::register_quarantine_hook(cli_quarantine_hook);
+}
+
 fn owner_id_hex_from_public_key_bytes(bytes: &[u8]) -> String {
     MlDsaPublicKey::from_bytes(bytes)
         .map(|pk| hex::encode(derive_peer_id_from_public_key(&pk).0))
@@ -7354,6 +7383,10 @@ mod register_write_tests;
 #[cfg(test)]
 #[path = "owner_sync_issuance_mode_tests.rs"]
 mod issuance_mode_tests;
+
+#[cfg(test)]
+#[path = "owner_sync_user_id_quarantine_tests.rs"]
+mod user_id_quarantine_tests;
 
 #[cfg(test)]
 mod tests {

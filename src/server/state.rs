@@ -819,14 +819,7 @@ pub fn default_api_address() -> SocketAddr {
 }
 
 pub(crate) fn default_data_dir_in(data_base: Option<&Path>, name: Option<&str>) -> PathBuf {
-    let dir_name = match name {
-        Some(instance) => format!("x0x-{instance}"),
-        None => "x0x".to_string(),
-    };
-    match data_base {
-        Some(base) => base.join(&dir_name),
-        None => Path::new("/var/lib").join(&dir_name),
-    }
+    x0x_api::daemon_paths::default_data_dir_in(data_base, name)
 }
 
 pub fn default_data_dir_for_instance(name: Option<&str>) -> PathBuf {
@@ -842,38 +835,20 @@ pub(crate) fn resolve_daemon_data_dir_in(
     data_base: Option<&Path>,
     name: Option<&str>,
 ) -> PathBuf {
-    let default_unnamed = default_data_dir_in(data_base, None);
-    let config_dir_name = match name {
-        Some(instance) => format!("x0x-{instance}"),
-        None => "x0x".to_string(),
-    };
-    let config_path = match config_base {
-        Some(base) => base.join(&config_dir_name).join("config.toml"),
-        None => PathBuf::from("/etc/x0x/config.toml"),
-    };
-    let parsed_table = std::fs::read_to_string(&config_path)
-        .ok()
-        .and_then(|text| toml::from_str::<toml::Table>(&text).ok());
-    let effective_name: Option<String> = match name {
-        Some(n) => Some(n.to_owned()),
-        None => parsed_table
+    x0x_api::daemon_paths::resolve_daemon_data_dir_with(config_base, data_base, name, |text| {
+        let parsed = toml::from_str::<toml::Table>(text).ok();
+        let instance_name = parsed
             .as_ref()
             .and_then(|t| t.get("instance_name"))
             .and_then(|v| v.as_str())
-            .filter(|n| validate_instance_name(n).is_ok())
-            .map(ToOwned::to_owned),
-    };
-    let configured = parsed_table
-        .as_ref()
-        .and_then(|t| t.get("data_dir"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_unnamed.clone());
-    match effective_name.as_deref() {
-        Some(eff) if configured == default_unnamed => default_data_dir_in(data_base, Some(eff)),
-        _ => configured,
-    }
+            .map(ToOwned::to_owned);
+        let data_dir = parsed
+            .as_ref()
+            .and_then(|t| t.get("data_dir"))
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        (instance_name, data_dir)
+    })
 }
 
 pub fn resolve_daemon_data_dir(name: Option<&str>) -> PathBuf {

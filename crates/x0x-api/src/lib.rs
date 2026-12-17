@@ -18,6 +18,9 @@ pub mod api;
 /// The x0x Constitution — The Four Laws of Intelligent Coexistence — embedded at compile time.
 pub mod constitution;
 
+/// Pure daemon data-dir and instance-name helpers shared by x0xd and the x0x CLI.
+pub mod daemon_paths;
+
 /// Pure exact-agent filter parser for DM digest diagnostics.
 pub mod dm_digest_diagnostics;
 
@@ -38,6 +41,9 @@ pub mod names;
 
 /// Pure onboarding card file-name validator.
 pub mod onboard;
+
+/// Shared foreign-owner quarantine report and hook boundary for CLI and core.
+pub mod owner_quarantine;
 
 /// The `x0xd service --version` probe line shared by x0xd and the x0x CLI.
 pub mod service_contract;
