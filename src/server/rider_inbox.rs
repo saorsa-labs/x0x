@@ -74,6 +74,11 @@ impl RiderInboxStore {
                  held_at_ms INTEGER NOT NULL,
                  PRIMARY KEY (sub_agent_id, history_row_id)
              );
+             CREATE TABLE IF NOT EXISTS rider_explicit_acks (
+                 sub_agent_id TEXT PRIMARY KEY NOT NULL,
+                 up_to_id INTEGER NOT NULL DEFAULT 0,
+                 updated_at_ms INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS rider_vetoes (
                  sub_agent_id TEXT NOT NULL,
                  family_id INTEGER NOT NULL,
@@ -185,6 +190,19 @@ impl RiderInboxStore {
             )
             .map_err(|e| format!("ack_up_to_and_release_holds read cursor: {e}"))?;
         tx.execute(
+            "INSERT INTO rider_explicit_acks (sub_agent_id, up_to_id, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(sub_agent_id) DO UPDATE SET
+                 up_to_id = CASE
+                     WHEN excluded.up_to_id > rider_explicit_acks.up_to_id
+                     THEN excluded.up_to_id
+                     ELSE rider_explicit_acks.up_to_id
+                 END,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![sub_agent_id, target, ts],
+        )
+        .map_err(|e| format!("ack_up_to_and_release_holds explicit ack upsert: {e}"))?;
+        tx.execute(
             "DELETE FROM rider_unread_holds
              WHERE sub_agent_id = ?1 AND history_row_id <= ?2",
             params![sub_agent_id, target],
@@ -251,13 +269,18 @@ impl RiderInboxStore {
             .map_err(|e| format!("begin hold_unread tx: {e}"))?;
         let rid = i64::try_from(row_id).unwrap_or(i64::MAX);
         let ts = i64::try_from(now_ms).unwrap_or(i64::MAX);
-        // Never resurrect a hold for a row already acked per-message.
+        // Never resurrect a hold for a row already acked per-message or by an
+        // explicit rider up_to_id ack.
         tx.execute(
             "INSERT OR IGNORE INTO rider_unread_holds (sub_agent_id, history_row_id, held_at_ms)
              SELECT ?1, ?2, ?3
              WHERE NOT EXISTS (
                  SELECT 1 FROM rider_acks
                  WHERE sub_agent_id = ?1 AND history_row_id = ?2
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM rider_explicit_acks
+                 WHERE sub_agent_id = ?1 AND up_to_id >= ?2
              )",
             params![sub_agent_id, rid, ts],
         )
@@ -367,6 +390,11 @@ impl RiderInboxStore {
             params![sub_agent_id],
         )
         .map_err(|e| format!("purge rider_unread_holds: {e}"))?;
+        tx.execute(
+            "DELETE FROM rider_explicit_acks WHERE sub_agent_id = ?1",
+            params![sub_agent_id],
+        )
+        .map_err(|e| format!("purge rider_explicit_acks: {e}"))?;
         tx.execute(
             "DELETE FROM rider_vetoes WHERE sub_agent_id = ?1",
             params![sub_agent_id],
@@ -594,8 +622,9 @@ mod tests {
             .unwrap();
         assert_eq!(reopened.unread_holds(&sub).unwrap(), vec![20]);
 
-        // An already-acked row must not be re-held.
+        // Rows already acked per-message or via explicit up_to_id must not be re-held.
         reopened.hold_unread(&sub, 30, 4_000).unwrap();
+        reopened.hold_unread(&sub, 10, 4_000).unwrap();
         assert_eq!(reopened.unread_holds(&sub).unwrap(), vec![20]);
         assert_eq!(reopened.unread_holds(&other).unwrap(), vec![15]);
 
