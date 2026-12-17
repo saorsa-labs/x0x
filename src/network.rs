@@ -9361,10 +9361,6 @@ impl NetworkNode {
                             .await;
                             continue;
                         };
-                        last_disconnect_reasons
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&peer_conn.peer_id.0);
                         if !evicted.is_empty() {
                             disconnect_pool_candidates(
                                 node_ref,

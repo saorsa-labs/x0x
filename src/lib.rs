@@ -42623,6 +42623,123 @@ mod tests {
         bob.shutdown().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn inbound_accept_preserves_disconnect_reason_until_live_listener_clears_it() {
+        async fn wait_for_peer_connected(
+            rx: &mut tokio::sync::broadcast::Receiver<network::NetworkEvent>,
+            expected_peer: [u8; 32],
+            timeout: std::time::Duration,
+            label: &str,
+        ) {
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for inbound PeerConnected for {label}"
+                );
+                match tokio::time::timeout(remaining, rx.recv()).await {
+                    Ok(Ok(network::NetworkEvent::PeerConnected { peer_id, .. })) => {
+                        if peer_id == expected_peer {
+                            return;
+                        }
+                    }
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                        panic!("event channel closed while waiting for {label}");
+                    }
+                    Err(_) => {
+                        panic!("timed out waiting for inbound PeerConnected for {label}");
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let host = build_isolated_loopback_agent(dir.path(), "host").await;
+        let peer_a = build_isolated_loopback_agent(dir.path(), "peer-a").await;
+        let peer_b = build_isolated_loopback_agent(dir.path(), "peer-b").await;
+
+        let host_net = std::sync::Arc::clone(host.network().expect("host net"));
+        let a_net = std::sync::Arc::clone(peer_a.network().expect("peer_a net"));
+        let b_net = std::sync::Arc::clone(peer_b.network().expect("peer_b net"));
+
+        let raw_addr = host_net.bound_addr().await.expect("host bound");
+        let host_addr = normalize_loopback_addr(raw_addr);
+        let host_peer = ant_quic::PeerId(host.machine_id().0);
+        let a_id = peer_a.machine_id().0;
+        let a_peer = ant_quic::PeerId(a_id);
+        let b_id = peer_b.machine_id().0;
+        let transport = network::DisconnectReason::Transport;
+
+        let mut events = host_net.subscribe();
+        host_net.record_disconnect_reason(a_id, transport);
+
+        let connected_a = a_net.connect_addr(host_addr).await.expect("a connect");
+        assert_eq!(connected_a.0, host.machine_id().0);
+        let event_timeout = std::time::Duration::from_secs(5) * test_time_multiplier();
+        wait_for_peer_connected(&mut events, a_id, event_timeout, "peer_a").await;
+
+        // A second accepted peer proves spawn_accept_loop finished peer_a's iteration.
+        let connected_b = b_net.connect_addr(host_addr).await.expect("b connect");
+        assert_eq!(connected_b.0, host.machine_id().0);
+        wait_for_peer_connected(&mut events, b_id, event_timeout, "peer_b").await;
+
+        assert_eq!(
+            host_net.last_disconnect_reason(a_id),
+            Some(transport),
+            "spawn_accept_loop must not unconditionally clear last_disconnect_reasons"
+        );
+
+        a_net.disconnect(&host_peer).await.expect("a disconnect");
+        let disconnect_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        loop {
+            let receiver_down = !host_net.is_connected(&a_peer).await;
+            let peer_a_down = !a_net.is_connected(&host_peer).await;
+            if receiver_down && peer_a_down {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < disconnect_deadline,
+                "peer_a disconnect did not settle on both peers"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        host.start_network_event_listener();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        assert_eq!(
+            host_net.last_disconnect_reason(a_id),
+            Some(transport),
+            "disconnect reason must remain set until a live inbound connect is handled"
+        );
+
+        let reconnected = a_net.connect_addr(host_addr).await.expect("a redial");
+        assert_eq!(reconnected.0, host.machine_id().0);
+
+        let clear_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(15) * test_time_multiplier();
+        loop {
+            let live = host_net.is_connected(&a_peer).await;
+            let cleared = host_net.last_disconnect_reason(a_id).is_none();
+            if live && cleared {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < clear_deadline,
+                "live inbound PeerConnected must clear last_disconnect_reason via Agent listener"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        host.shutdown().await;
+        peer_a.shutdown().await;
+        peer_b.shutdown().await;
+    }
+
     /// Regression (issue #295): `connect_cached_peer` now dials with the known
     /// PeerId (`connect_peer_with_addrs`) instead of an address-only
     /// `connect_addr`, so ant-quic's HolePunch strategy can coordinate. The
