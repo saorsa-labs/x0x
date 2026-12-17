@@ -104,6 +104,7 @@ cargo install --git https://github.com/saorsa-labs/x0x --tag v0.64.0 --locked --
 ```bash
 x0x health                # {"ok":true,"status":"healthy","version":"...","peers":...}
 x0x status                # uptime, peer count, connectivity summary
+x0x doctor                # first thing to run when an install does not work (keys, store, connectivity, upgrade)
 x0x gui                   # open the built-in web GUI in your browser
 x0x start                 # start x0xd in the background
 x0x stop                  # gracefully stop x0xd
@@ -260,9 +261,10 @@ x0x is built around a **human owner**, their **machines**, and their **agents**:
 Without a user key, x0x works as a standalone agent on the mesh. Creating a user key makes your install **owned** — unlocking your **Home** space, **profile names**, **sub-agents**, **cross-machine sync**, **owner trust**, and **share grants**:
 
 ```bash
-# 1. Create your owner identity keypair (~/.x0x/user.key) and restart
+# 1. Create your owner identity keypair (~/.x0x/user.key), stop x0xd, wait for it to exit, and restart
 x0x user-id create
-x0x stop && x0x start
+x0x stop                  # wait until the old x0xd process exits before starting
+x0x start
 x0x agent user-id                    # prints your 64-hex UserId
 
 # 2. Set your names (display_name is broadcast; human_name labels your card & Home)
@@ -348,12 +350,16 @@ Your identity is an ML-DSA-65 keypair. Share it as a signed card link (binding y
 x0x agent card "Alice"
 
 # Import a collaborator's card (verifies signature; never downgrades existing trust)
+# `--trust known` records the contact only; it does NOT deliver direct messages.
 x0x agent import 'x0x://agent/...' --trust known
 
 # List contacts & adjust trust (blocked | unknown | known | trusted)
+# Run `trusted` on the recipient to deliver DMs directly (or grant `dm` access).
 x0x contacts
 x0x trust set <AGENT_ID> trusted
 ```
+
+`known` evaluates to `AcceptWithFlag`, not `Accept`, so it does **not** deliver DMs directly: inbound DMs from a `known` contact are held as a DM request (`queued_pending_approval` with a verified owner certificate) or refused (`reject_unverified_sender` without one), and sending to a `known` target via rider DM gets `403 target_not_allowed`. Only `Trusted` contacts, verified same-owner agents, or holders of a current `dm` share grant deliver DMs directly. Run `x0x trust set <AGENT_ID> trusted` on the **recipient** (or accept the request with `x0x direct requests accept <id>`).
 
 **Machine pinning:** pin an agent to its expected hardware so a stolen key appearing on a different machine is rejected:
 

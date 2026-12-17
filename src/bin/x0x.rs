@@ -1251,7 +1251,11 @@ enum AgentSub {
     Import {
         /// Card link (x0x://agent/...) or raw base64.
         card: String,
-        /// Trust level: trusted, known, blocked.
+        /// Trust level to record: trusted, known, or blocked (default: known).
+        /// `known` only records the contact and does not deliver DMs; the DM
+        /// inbox delivers only for `trusted`, a verified same-owner agent, or a
+        /// current `dm` grant. On the recipient, run `x0x trust set <agent_id>
+        /// trusted` for direct delivery.
         #[arg(long, default_value = "known")]
         trust: String,
     },
@@ -1560,6 +1564,20 @@ enum SyncSub {
     /// List the owner device set with last-sync status per device.
     Devices,
     /// Enroll a machine into the owner device set (owner-key-signed).
+    ///
+    /// To add a machine to your set: copy `user.key` (mode 600), start or
+    /// restart `x0xd`, pair the new machine once with any one already-linked
+    /// machine (`x0x sync enroll <EXISTING_MACHINE_ID>` on the new machine and
+    /// `x0x sync enroll <NEW_MACHINE_ID>` on that one existing machine, since
+    /// the first owner-sync session needs mutual enrollment), and run
+    /// `x0x announce --include-user --consent` once on the new machine
+    /// (public — publishes `user_id` and that agent's link on a public topic;
+    /// `--withdraw-consent` cannot erase earlier broadcasts). Every other
+    /// machine learns of it automatically through owner sync (run nothing on
+    /// them); repeat the same steps for each further machine. Check with
+    /// `x0x sync devices`; remove a machine from any one machine with
+    /// `x0x sync revoke <MACHINE_ID>` (or `x0x owner lose-device <MACHINE_ID>`
+    /// for a lost or compromised machine).
     Enroll {
         /// Machine id (64 hex chars). Defaults to THIS machine.
         #[arg(value_name = "MACHINE_ID")]
@@ -2112,10 +2130,14 @@ enum TrustSub {
     Set {
         /// Agent ID (hex).
         agent_id: String,
-        /// Trust level: blocked, unknown, known, trusted.
+        /// Trust level: blocked, unknown, known, trusted. `trusted` delivers
+        /// DMs directly (and releases queued DMs from that sender); `known`
+        /// leaves DMs queued (with a verified owner certificate) or refused
+        /// (otherwise). Run on the recipient.
         level: String,
     },
-    /// Evaluate trust for an agent+machine pair.
+    /// Evaluate contact-list trust for an agent+machine pair (reads the
+    /// contact list only, so `Unknown` for your own other machines is expected).
     Evaluate {
         /// Agent ID (hex).
         agent_id: String,
@@ -5007,7 +5029,7 @@ x0x (v{VERSION})
 |   +-- profile set       Update self-profile names (partial update)
 |   +-- owner agents      List agents certified by this install's owner
 |   +-- sync devices      List enrolled owner devices + last-sync status
-|   +-- sync enroll       Enroll a machine into the owner device set
+|   +-- sync enroll       Enroll a machine into the owner device set (pair new machine with any one existing)
 |   +-- sync revoke       Remove a machine from the owner device set
 |
 +-- Network
