@@ -4231,18 +4231,13 @@ mod tests {
         .await
         .into_response();
         let (status_unk, body_unk) = read_json_response(resp_unk).await;
-        assert_eq!(status_unk, StatusCode::CONFLICT, "{body_unk}");
-        assert_eq!(
-            body_unk["error"], "recipient_capability_pending",
-            "{body_unk}"
-        );
-        assert!(
-            body_unk["detail"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("owner_rider_dm_v1"),
-            "{body_unk}"
-        );
+        // #2725: an unknown (not yet advertised) capability is held as the
+        // retryable RecipientCapabilityPending and, with the durable outbox,
+        // queued instead of failing: the DM is kept until the advert arrives.
+        assert_eq!(status_unk, StatusCode::ACCEPTED, "{body_unk}");
+        assert_eq!(body_unk["ok"], true, "{body_unk}");
+        assert_eq!(body_unk["outcome"], "queued", "{body_unk}");
+        assert_eq!(body_unk["queued_after"], "recipient_capability_pending", "{body_unk}");
     }
 
     #[tokio::test]
