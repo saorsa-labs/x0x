@@ -124,7 +124,7 @@ x0x purge                 # DESTRUCTIVE: remove all keys, data, and config
 
 Identity keys live in `~/.x0x/` (`machine.key`, `agent.key`, and optional `user.key`).
 
-Note: Inbound DMs deliver immediately only from same-owner agents, `Trusted` contacts, or senders granted DM access via a `"dm"` share grant. A first DM (up to 64 KiB) from another sender with a verified owner certificate is held in the recipient's DM requests queue for approval (`queued_pending_approval`; the sender still gets `403 recipient_rejected`; inspect with `x0x direct requests list` and approve with `x0x direct requests accept <id>`). A DM from an ownerless sender is refused (`reject_unverified_sender`). That includes a fresh agent after `x0x setup`, because owner keys are not announced by default; the sender can announce one with `x0x announce --include-user --consent`, or the recipient can run `x0x trust set <agent-id> trusted`. To let another owner's agent DM you directly, grant DM access with `x0x grant issue` (`"caps": ["dm"]`; see [Sharing agents with other humans](#6-sharing-agents-with-other-humans)).
+Note: Inbound DMs deliver immediately only from same-owner agents, `Trusted` contacts, or senders granted DM access via a `"dm"` share grant. A first DM (up to 64 KiB) from another sender with a verified owner certificate is held in the recipient's DM requests queue for approval (`queued_pending_approval`; the sender still gets `403 recipient_rejected`; inspect with `x0x direct requests list` and deliver once with `x0x direct requests accept <id>`, or trust for future DMs with `--trust-sender true`). A DM from an ownerless sender is refused (`reject_unverified_sender`). That includes a fresh agent after `x0x setup`, because owner keys are not announced by default; the sender can announce one with `x0x announce --include-user --consent`, or the recipient can run `x0x trust set <agent-id> trusted`. To let another owner's agent DM you directly, grant DM access with `x0x grant issue` (`"caps": ["dm"]`; see [Sharing agents with other humans](#6-sharing-agents-with-other-humans)).
 
 ### Connect the AI agents on this computer
 
@@ -359,7 +359,7 @@ x0x contacts
 x0x trust set <AGENT_ID> trusted
 ```
 
-`known` evaluates to `AcceptWithFlag`, not `Accept`, so it does **not** deliver DMs directly: inbound DMs from a `known` contact are held as a DM request (`queued_pending_approval` with a verified owner certificate) or refused (`reject_unverified_sender` without one), and sending to a `known` target via rider DM gets `403 target_not_allowed`. Only `Trusted` contacts, verified same-owner agents, or holders of a current `dm` share grant deliver DMs directly. Run `x0x trust set <AGENT_ID> trusted` on the **recipient** (or accept the request with `x0x direct requests accept <id>`).
+`known` evaluates to `AcceptWithFlag`, not `Accept`, so it does **not** deliver DMs directly: inbound DMs from a `known` contact are held as a DM request (`queued_pending_approval` with a verified owner certificate) or refused (`reject_unverified_sender` without one), and sending to a `known` target via rider DM gets `403 target_not_allowed`. Only `Trusted` contacts, verified same-owner agents, or holders of a current `dm` share grant deliver DMs directly. Run `x0x trust set <AGENT_ID> trusted` on the **recipient** (or accept the request with `x0x direct requests accept <id> --trust-sender true`; bare `accept` delivers once without trusting).
 
 **Machine pinning:** pin an agent to its expected hardware so a stolen key appearing on a different machine is rejected:
 

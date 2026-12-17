@@ -1174,7 +1174,7 @@ fn recipient_gate_hint(reason: &str) -> Option<&'static str> {
         ),
         "queued_pending_approval" => Some(
             "\n  held:  the recipient has not set this sender to trusted (e.g. known or unknown), so it holds the message until its owner approves it; do not send it again, each send adds a copy\
-             \n  next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>   (sets sender trusted unless --trust-sender false)\
+             \n  next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>   (delivers once; pass --trust-sender true to trust sender for future DMs)\
              \n  or:    on the recipient, run: x0x trust set <id of this agent> trusted   (also releases DMs already queued from that agent)",
         ),
         _ => None,
@@ -1593,7 +1593,7 @@ mod tests {
             "recipient_rejected (HTTP 403, reason: queued_pending_approval)\n  \
              detail: recipient rejected: queued_pending_approval\n  \
              held:  the recipient has not set this sender to trusted (e.g. known or unknown), so it holds the message until its owner approves it; do not send it again, each send adds a copy\n  \
-             next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>   (sets sender trusted unless --trust-sender false)\n  \
+             next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>   (delivers once; pass --trust-sender true to trust sender for future DMs)\n  \
              or:    on the recipient, run: x0x trust set <id of this agent> trusted   (also releases DMs already queued from that agent)"
         );
     }

@@ -1498,7 +1498,7 @@ pub(in crate::server) struct ListDirectRequestsQuery {
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct AcceptDirectRequestBody {
     /// Promote the sender to `Contact::Trusted` so future DMs skip the queue.
-    /// Defaults to `true` when omitted.
+    /// Defaults to `false` when omitted.
     #[serde(default)]
     trust_sender: Option<bool>,
     /// Accept and replay all queued requests from the same sender (oldest first).
@@ -2188,7 +2188,7 @@ pub(in crate::server) async fn direct_requests_accept(
         Err(err) => return api_error(StatusCode::BAD_REQUEST, err).into_response(),
     };
     let id = id.to_ascii_lowercase();
-    let trust_sender = req.trust_sender.unwrap_or(true);
+    let trust_sender = req.trust_sender.unwrap_or(false);
     let now_ms = now_unix_ms();
 
     let store = Arc::clone(&state.dm_requests);
@@ -4513,7 +4513,8 @@ mod tests {
             assert!(history_rows.is_empty());
         }
 
-        // Unblocking explicitly via contacts allows a subsequent default accept to succeed.
+        // Unblocking explicitly via contacts allows a subsequent default accept to succeed
+        // without promoting the sender back to Trusted.
         state
             .contacts
             .write()
@@ -4533,10 +4534,10 @@ mod tests {
                 .expect("read body"),
         )
         .expect("json");
-        assert_eq!(ok_body["trusted_sender"], true);
+        assert_eq!(ok_body["trusted_sender"], false);
         assert_eq!(
             state.contacts.read().await.trust_level(&sender.agent_id()),
-            TrustLevel::Trusted
+            TrustLevel::Unknown
         );
         let after_ms = now_unix_ms();
         assert!(state
@@ -4565,13 +4566,136 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_blocked_sender_promoted_to_trusted_by_default_accept() {
+    async fn default_accept_leaves_sender_untrusted_and_delivers_once() {
+        let (state, _dir) = super::super::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("test state");
+
+        let known_sender = x0x::identity::AgentKeypair::generate().expect("known sender");
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&known_sender.agent_id(), TrustLevel::Known);
+        let unknown_sender = x0x::identity::AgentKeypair::generate().expect("unknown sender");
+
+        let now_ms = now_unix_ms();
+        let x0x::dm_requests::EnqueueOutcome::Inserted(id_known) = state
+            .dm_requests
+            .enqueue(
+                x0x::dm_requests::NewDmRequest {
+                    request_id: [0xC2; 16],
+                    sender_agent_id: hex::encode(known_sender.agent_id().as_bytes()),
+                    sender_machine_id: hex::encode([0x55u8; 32]),
+                    sender_user_id: hex::encode([0x66u8; 32]),
+                    origin_authenticated: true,
+                    sender_pubkey: known_sender.public_key().0.to_vec(),
+                    payload: b"default-untrusted-known".to_vec(),
+                    content_type: "text/plain".to_string(),
+                    received_at_ms: now_ms,
+                    protocol_version: 2,
+                },
+                now_ms,
+            )
+            .expect("enqueue known")
+        else {
+            panic!("expected Inserted");
+        };
+        let x0x::dm_requests::EnqueueOutcome::Inserted(id_unknown) = state
+            .dm_requests
+            .enqueue(
+                x0x::dm_requests::NewDmRequest {
+                    request_id: [0xC4; 16],
+                    sender_agent_id: hex::encode(unknown_sender.agent_id().as_bytes()),
+                    sender_machine_id: hex::encode([0x56u8; 32]),
+                    sender_user_id: hex::encode([0x67u8; 32]),
+                    origin_authenticated: true,
+                    sender_pubkey: unknown_sender.public_key().0.to_vec(),
+                    payload: b"default-untrusted-unknown".to_vec(),
+                    content_type: "text/plain".to_string(),
+                    received_at_ms: now_ms + 1,
+                    protocol_version: 2,
+                },
+                now_ms + 1,
+            )
+            .expect("enqueue unknown")
+        else {
+            panic!("expected Inserted");
+        };
+
+        let mut live_rx = state.agent.subscribe_direct();
+        let durable_owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+
+        for (req_id, body_bytes, sender_id, expected_level, expected_payload) in [
+            (
+                id_known.clone(),
+                axum::body::Bytes::new(),
+                known_sender.agent_id(),
+                TrustLevel::Known,
+                b"default-untrusted-known".as_slice(),
+            ),
+            (
+                id_unknown.clone(),
+                axum::body::Bytes::from_static(br#"{}"#),
+                unknown_sender.agent_id(),
+                TrustLevel::Unknown,
+                b"default-untrusted-unknown".as_slice(),
+            ),
+        ] {
+            let resp = direct_requests_accept(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(durable_owner.clone()),
+                axum::extract::Path(req_id.clone()),
+                body_bytes,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("read body"),
+            )
+            .expect("json");
+            assert_eq!(body["trusted_sender"], false);
+            assert_eq!(
+                state.contacts.read().await.trust_level(&sender_id),
+                expected_level
+            );
+            assert!(state
+                .dm_requests
+                .get(&req_id, now_unix_ms())
+                .expect("get")
+                .is_none());
+            assert_eq!(
+                live_rx.try_recv().expect("live delivery").payload,
+                expected_payload
+            );
+            assert!(live_rx.try_recv().is_none());
+        }
+
+        let history_rows = state
+            .agent
+            .history()
+            .expect("history enabled")
+            .store()
+            .query(&x0x::history::HistoryQuery::default())
+            .expect("query history");
+        assert_eq!(history_rows.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn explicit_trust_sender_true_promotes_sender_to_trusted() {
         let (state, _dir) = super::super::named_groups::tests::secure_endpoint_test_state()
             .await
             .expect("test state");
 
         let sender = x0x::identity::AgentKeypair::generate().expect("sender");
-        let id = enqueue_test_dm_request(&state, &sender, 0xC2, b"default-trust-msg");
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), TrustLevel::Known);
+        let id = enqueue_test_dm_request(&state, &sender, 0xC5, b"explicit-trust-msg");
 
         let mut live_rx = state.agent.subscribe_direct();
         let durable_owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
@@ -4579,7 +4703,7 @@ mod tests {
             State(Arc::clone(&state)),
             axum::extract::Extension(durable_owner),
             axum::extract::Path(id.clone()),
-            axum::body::Bytes::new(),
+            axum::body::Bytes::from_static(br#"{"trust_sender":true}"#),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -4601,7 +4725,7 @@ mod tests {
             .is_none());
         assert_eq!(
             live_rx.try_recv().expect("live delivery").payload,
-            b"default-trust-msg"
+            b"explicit-trust-msg"
         );
         assert!(live_rx.try_recv().is_none());
         let history_rows = state

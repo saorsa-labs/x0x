@@ -1337,7 +1337,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Accept a pending direct-message request and replay it into DM history and events",
         category: "direct",
         request: RequestSpec::Fields(&[
-            RequestField::body_bool_default_true("trust_sender"),
+            RequestField::body("trust_sender", false),
             RequestField::body("accept_all_from_sender", false),
         ]),
     },
