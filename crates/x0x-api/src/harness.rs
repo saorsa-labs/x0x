@@ -22,7 +22,7 @@ pub const MAX_WAKE_BUDGET_CEILING: usize = 10_000;
 
 /// Per-harness security profile governing cross-user headless wakes.
 ///
-/// Policy decision Q1-A (decided by David, 16 Dec 2026): cross-owner wakes
+/// Policy decision Q1-A (decided 16 Dec 2026): cross-owner wakes
 /// are always text-only with no full-tools opt-in (`Off | TextOnly` only).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,7 +124,7 @@ impl ForeignSenderWakeOverride {
 
 /// Default `(allow_foreign_wake, foreign_wake_profile)` for a harness executable.
 ///
-/// Policy decision Q2-A (decided by David, 16 Dec 2026): any profile with a
+/// Policy decision Q2-A (decided 16 Dec 2026): any profile with a
 /// verified, tested text-only spec is open to cross-owner wake by default
 /// (`(true, ForeignWakeProfile::TextOnly)`; only `claude` has a verified spec
 /// today); profiles without a verified spec default to

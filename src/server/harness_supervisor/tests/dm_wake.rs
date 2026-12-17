@@ -992,7 +992,7 @@ fn revoke_during_child_execution_drops_foreign_reply_and_audits() {
                 &mut rx,
                 |_| async { None },
                 || async { false },
-                || async {
+                |_| async {
                     ForeignWakeDecision::Deny {
                         reason: "refused_sender_revoked",
                     }
@@ -1160,7 +1160,7 @@ async fn auto_reply_dm_ping_pong_suppressed() {
     let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
     let sender_sub = AgentKeypair::generate().unwrap();
     for (idx, body) in [
-        "winston [auto]: hello",
+        "peer [auto]: hello",
         "[auto]: reply",
         "[auto] reply",
         "[auto]",
@@ -1381,7 +1381,7 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
                 &mut rx,
                 |_| async { None },
                 || async { false },
-                || async {
+                |_| async {
                     ForeignWakeDecision::Allow {
                         sender_user_id: None,
                         auth_source: ForeignWakeAuthSource::Trusted,
@@ -1423,7 +1423,7 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
             &mut rx,
             |_| async { None },
             || async { false },
-            || async {
+            |_| async {
                 ForeignWakeDecision::Deny {
                     reason: "refused_untrusted_sender",
                 }
@@ -2108,10 +2108,10 @@ fn foreign_group_reply_passes_same_redaction_as_dm() {
                         &mut rx,
                         |_| async { None },
                         || async { false },
-                        || async {
+                        |fresh_entry| async move {
                             authorize_foreign_wake_in_state(
                                 &rig.state,
-                                entry,
+                                &fresh_entry,
                                 foreign_sender,
                                 Duration::from_millis(200),
                             )
@@ -2390,4 +2390,413 @@ async fn loopback_outbound_dm_committed_after_wake_signal_still_wakes() {
     assert_eq!(jobs.len(), 1);
     assert!(jobs[0].sender.same_owner);
     assert!(matches!(jobs[0].reply_channel, ReplyChannel::Dm { .. }));
+}
+
+#[tokio::test]
+async fn cross_scope_cursor_snapshot_does_not_skip_group_row_when_later_dm_commits_mid_pass() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+
+    let r1 = insert_encrypted_mention_row(
+        &rig.history,
+        DM_TEST_GROUP,
+        "seed-1",
+        &rig.local_hex(),
+        None,
+        &rig.claude_sub_hex,
+        "seed group message",
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+
+    let mut r2_opt = None;
+    let mut r3_opt = None;
+    let (tip1, rows1) = fetch_wake_rows_since_with_hook(
+        &rig.history,
+        &[DM_TEST_GROUP.to_string()],
+        0,
+        None,
+        || {
+            let r2 = insert_encrypted_mention_row(
+                &rig.history,
+                DM_TEST_GROUP,
+                "mid-pass-group",
+                &rig.local_hex(),
+                None,
+                &rig.claude_sub_hex,
+                "@claude mid-pass mention",
+                now_ms + 1,
+                now_ms + 1,
+                Direction::Inbound,
+            );
+            let sender_sub = AgentKeypair::generate().unwrap();
+            let payload = signed_rider_dm_payload(
+                &peer.user,
+                &peer.daemon_hex,
+                &sender_sub,
+                &rig.claude_sub_hex,
+                "plain later dm",
+            );
+            let r3 = insert_dm_history_row(
+                &rig.history,
+                "mid-pass-dm",
+                &peer.daemon_hex,
+                &peer.daemon_hex,
+                &peer.machine_hex,
+                crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+                payload,
+                now_ms + 2,
+                now_ms + 2,
+                Direction::Inbound,
+            );
+            r2_opt = Some(r2);
+            r3_opt = Some(r3);
+        },
+    );
+    let r2 = r2_opt.unwrap();
+    let r3 = r3_opt.unwrap();
+    assert!(r1 < r2 && r2 < r3);
+    assert_eq!(tip1, r1);
+    assert_eq!(rows1.iter().map(|r| r.id).collect::<Vec<_>>(), vec![r1]);
+
+    let (tip2, rows2) =
+        fetch_wake_rows_since(&rig.history, &[DM_TEST_GROUP.to_string()], tip1, None);
+    assert_eq!(tip2, r3);
+    assert_eq!(rows2.iter().map(|r| r.id).collect::<Vec<_>>(), vec![r2, r3]);
+}
+
+#[test]
+fn dm_wake_max_age_checks_both_sent_and_seen_and_documents_timestamp_limits() {
+    let now_ms: i64 = 2_000_000_000_000;
+    let max_age_ms = i64::try_from(DM_WAKE_MAX_AGE_MS).unwrap();
+    let make_row = |sent_at_ms: i64, seen_at_ms: i64| {
+        let mut rec = test_history_record(
+            Scope::Dm("11".repeat(32)),
+            Direction::Inbound,
+            Provenance::VerifiedEnvelope,
+            Some("11".repeat(32)),
+            None,
+            None,
+            b"{}".to_vec(),
+        );
+        rec.sent_at_ms = sent_at_ms;
+        rec.seen_at_ms = seen_at_ms;
+        rec
+    };
+
+    // Fresh sent_at_ms and fresh seen_at_ms -> wakes.
+    assert!(is_dm_within_wake_max_age(
+        &make_row(now_ms - 1_000, now_ms),
+        now_ms
+    ));
+
+    // Stale sent_at_ms with fresh seen_at_ms (grant-released / delayed delivery) -> stays inbox-only.
+    assert!(!is_dm_within_wake_max_age(
+        &make_row(now_ms - max_age_ms - 1, now_ms),
+        now_ms
+    ));
+
+    // Future-skewed remote sent_at_ms with stale local seen_at_ms -> stays inbox-only.
+    assert!(!is_dm_within_wake_max_age(
+        &make_row(now_ms + 3_600_000, now_ms - max_age_ms - 1),
+        now_ms
+    ));
+
+    // sent_at_ms <= 0 falls back to seen_at_ms.
+    assert!(is_dm_within_wake_max_age(
+        &make_row(0, now_ms - 1_000),
+        now_ms
+    ));
+    assert!(!is_dm_within_wake_max_age(
+        &make_row(0, now_ms - max_age_ms - 1),
+        now_ms
+    ));
+
+    // Known non-wire limit (#2657): inner rider envelopes lack a sender-authored
+    // timestamp, so if store-and-forward retries re-stamp the outer envelope's
+    // created_at_unix_ms within DM_WAKE_MAX_AGE_MS and local seen_at_ms is
+    // also fresh, the DM wakes even if authored earlier.
+    assert!(is_dm_within_wake_max_age(
+        &make_row(now_ms - 5_000, now_ms),
+        now_ms
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_reply_reauth_uses_fresh_entry_and_drops_reply_on_sub_agent_re_enrol() {
+    use std::os::unix::fs::PermissionsExt;
+    use tracing_subscriber::prelude::*;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_claude = bin_dir.path().join("claude");
+    std::fs::write(&fake_claude, "#!/bin/sh\necho 'ok reply'\n").unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    prime_audit_callsite();
+    let capture = AuditEventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+
+    tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let rig = DmWakeRig::new().await;
+            let mut entry = rig.claude_entry();
+            entry.bin_path = Some(fake_claude.display().to_string());
+            let foreign_sender = WakeSender {
+                label: "peer".to_string(),
+                reply_target: "33".repeat(32),
+                same_owner: false,
+                daemon_agent_id: "22".repeat(32),
+                sub_agent_id: Some("33".repeat(32)),
+            };
+
+            // Subtest A: group_id updated while child runs -> reauthorize receives fresh entry.
+            let reg_a = Arc::new(Mutex::new(
+                HarnessRegistry::load(dir.path().join("reauth-fresh.json")).await,
+            ));
+            reg_a.lock().await.upsert(entry.clone()).await.unwrap();
+            let reg_a_read = Arc::clone(&reg_a);
+            let label_a = entry.label.clone();
+            let seen_group = Arc::new(Mutex::new(Option::<String>::None));
+            let seen_group_inner = Arc::clone(&seen_group);
+            let (_tx_a, mut rx_a) = tokio::sync::watch::channel(false);
+            let sent_a = execute_headless_wake_checked_for_channel(
+                &reg_a,
+                &entry,
+                &foreign_sender,
+                &ForeignWakeAuthSource::Trusted,
+                Some(test_auth_witness()),
+                &ReplyChannel::Group,
+                91,
+                1,
+                "hello",
+                Some(bin_dir.path().as_os_str()),
+                &[],
+                &[],
+                1_000,
+                &mut rx_a,
+                |_| async { None },
+                || {
+                    let reg = Arc::clone(&reg_a_read);
+                    let label = label_a.clone();
+                    async move {
+                        let mut locked = reg.lock().await;
+                        if let Some(mut cur) = locked.get(&label).cloned() {
+                            cur.group_id = "updated-group".to_string();
+                            let _ = locked.upsert(cur).await;
+                        }
+                        false
+                    }
+                },
+                |fresh| {
+                    let seen_group_inner = Arc::clone(&seen_group_inner);
+                    async move {
+                        *seen_group_inner.lock().await = Some(fresh.group_id);
+                        ForeignWakeDecision::Allow {
+                            sender_user_id: None,
+                            auth_source: ForeignWakeAuthSource::Trusted,
+                            witness: test_auth_witness(),
+                        }
+                    }
+                },
+                |_| async {},
+                |_, _, _| async { true },
+            )
+            .await;
+            assert!(sent_a);
+            assert_eq!(seen_group.lock().await.as_deref(), Some("updated-group"));
+
+            // Subtest B: sub_agent_id re-enrolled while child runs -> fails closed without sending reply.
+            let reg_b = Arc::new(Mutex::new(
+                HarnessRegistry::load(dir.path().join("reauth-reenrol.json")).await,
+            ));
+            reg_b.lock().await.upsert(entry.clone()).await.unwrap();
+            let reg_b_read = Arc::clone(&reg_b);
+            let label_b = entry.label.clone();
+            let reply_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reply_called_inner = Arc::clone(&reply_called);
+            let (_tx_b, mut rx_b) = tokio::sync::watch::channel(false);
+            tracing::callsite::rebuild_interest_cache();
+            let sent_b = execute_headless_wake_checked_for_channel(
+                &reg_b,
+                &entry,
+                &foreign_sender,
+                &ForeignWakeAuthSource::Trusted,
+                Some(test_auth_witness()),
+                &ReplyChannel::Dm {
+                    daemon: foreign_sender.daemon_agent_id.clone(),
+                    sub_agent: foreign_sender.sub_agent_id.clone(),
+                },
+                92,
+                1,
+                "hello",
+                Some(bin_dir.path().as_os_str()),
+                &[],
+                &[],
+                1_000,
+                &mut rx_b,
+                |_| async { None },
+                || {
+                    let reg = Arc::clone(&reg_b_read);
+                    let label = label_b.clone();
+                    async move {
+                        let mut locked = reg.lock().await;
+                        if let Some(mut cur) = locked.get(&label).cloned() {
+                            cur.sub_agent_id = "ee".repeat(32);
+                            let _ = locked.upsert(cur).await;
+                        }
+                        false
+                    }
+                },
+                |_| async { panic!("reauthorize must not be called after sub_agent_id re-enrol") },
+                |_| async {},
+                |_, _, _| async move {
+                    reply_called_inner.store(true, std::sync::atomic::Ordering::SeqCst);
+                    true
+                },
+            )
+            .await;
+            assert!(!sent_b);
+            assert!(!reply_called.load(std::sync::atomic::Ordering::SeqCst));
+        });
+    });
+
+    let events = capture.events.lock().unwrap();
+    let refused = events
+        .iter()
+        .find(|e| e.get("outcome").map(String::as_str) == Some("refused_harness_re_enrolled"))
+        .expect("expected refused_harness_re_enrolled audit event");
+    assert_eq!(refused.get("channel").map(String::as_str), Some("dm"));
+}
+
+#[test]
+fn redact_foreign_auto_reply_handles_compact_json_and_preserves_indentation() {
+    let raw_json = r#"{"api_key":"secret123","token":"tok456","status":"ok"}"#;
+    let redacted_json = redact_foreign_auto_reply(raw_json, &[]);
+    assert!(!redacted_json.contains("secret123"));
+    assert!(!redacted_json.contains("tok456"));
+    assert!(redacted_json.contains("\"status\":\"ok\""));
+    assert!(redacted_json.contains("[redacted]"));
+
+    let compact = "token:secret789\npassword:\"hunter2\"\nX-API-Key: headerval99";
+    let redacted_compact = redact_foreign_auto_reply(compact, &[]);
+    for forbidden in ["secret789", "hunter2", "headerval99"] {
+        assert!(
+            !redacted_compact.contains(forbidden),
+            "leaked {forbidden:?} in: {redacted_compact}"
+        );
+    }
+
+    let preserved = "    - bullet\n\tindented  code:  x = 1\n  Key: press enter";
+    assert_eq!(redact_foreign_auto_reply(preserved, &[]), preserved);
+}
+
+#[tokio::test]
+async fn cert_deferred_dm_not_suppressed_by_newer_group_wake_ack() {
+    let rig = DmWakeRig::new().await;
+    let peer = rig.foreign_peer();
+    rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+    let harnesses_path = rig.dir.path().join("cert-defer-group-ack.json");
+    let mut reg = HarnessRegistry::load(harnesses_path).await;
+    reg.upsert(rig.claude_entry()).await.unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+        history_store: Arc::clone(&rig.history),
+        rider_inbox: Arc::clone(&rig.inbox),
+        local_agent_hex: rig.local_hex(),
+        registry: Arc::clone(&registry),
+        wake_tx: rig.state.rider_wake_tx.clone(),
+        shutdown_rx,
+        executor: exec.clone(),
+        queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+        busy_retry_deadline: Duration::from_secs(5),
+        busy_retry_poll: Duration::from_millis(25),
+    }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let dm_payload = signed_rider_dm_payload(
+        &peer.user,
+        &peer.daemon_hex,
+        &sender_sub,
+        &rig.claude_sub_hex,
+        "deferred foreign dm",
+    );
+    let r1 = insert_dm_history_row(
+        &rig.history,
+        "defer-r1",
+        &peer.daemon_hex,
+        &peer.daemon_hex,
+        &peer.machine_hex,
+        crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+        dm_payload,
+        now_ms,
+        now_ms,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_cursor(&registry, r1).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(exec.recorded.wakes.lock().unwrap().is_empty());
+
+    // Newer group mention R2 > R1 wakes and advances the read cursor past R1.
+    let r2 = insert_encrypted_mention_row(
+        &rig.history,
+        DM_TEST_GROUP,
+        "group-r2",
+        &rig.local_hex(),
+        None,
+        &rig.claude_sub_hex,
+        "@claude newer group mention",
+        now_ms + 1,
+        now_ms + 1,
+        Direction::Inbound,
+    );
+    let _ = rig.state.rider_wake_tx.send(());
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+    let r2_u64 = u64::try_from(r2).unwrap();
+    rig.inbox
+        .ack_up_to(&rig.claude_sub_hex, r2_u64, x0x::dm::now_unix_ms())
+        .unwrap();
+    assert!(rig.inbox.get_cursor(&rig.claude_sub_hex).unwrap() >= u64::try_from(r1).unwrap());
+
+    // Announce peer cert now: R1 must still wake even though cursor >= R2 > R1.
+    let cert = rig.announce_and_bind(&peer).await;
+    let cert_bytes = cert.to_storage_bytes().unwrap();
+    let digest = *blake3::hash(&cert_bytes).as_bytes();
+    let _ = rig
+        .state
+        .agent
+        .verified_cert_tx
+        .send(x0x::VerifiedCertificate {
+            agent_id: peer.daemon_id,
+            certificate: cert,
+            digest,
+        });
+
+    wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 2).await;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wakes = exec.recorded.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 2);
+    assert_eq!(wakes[0].body, "@claude newer group mention");
+    assert_eq!(wakes[1].body, "deferred foreign dm");
 }

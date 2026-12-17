@@ -33,7 +33,7 @@ use crate::server::{
 
 pub(in crate::server) const MAX_RIDER_SSE_PER_TOKEN: usize = 4;
 pub(in crate::server) const RIDER_DM_CONTENT_TYPE: &str = "application/x0x-rider-dm+json";
-const RIDER_DM_ENVELOPE_VERSION: u8 = 1;
+pub(in crate::server) const RIDER_DM_ENVELOPE_VERSION: u8 = 1;
 const ALLOWED_VETO_REASONS: [&str; 4] = [
     "anomalous_behavior",
     "unexpected_scope",
@@ -963,8 +963,8 @@ pub(in crate::server) fn verify_rider_dm_classified(
 ///
 /// That user is not yet bound to the sending daemon. `visible_rows_for_rider`
 /// shows the row only when it is the daemon's verified owner.
-#[allow(dead_code)]
-pub(in crate::server) fn verified_rider_dm(
+#[cfg(test)]
+fn verified_rider_dm(
     row: &StoredRecord,
     target_sub_agent_id: &str,
 ) -> Option<(RiderDmEnvelope, x0x::identity::UserId)> {

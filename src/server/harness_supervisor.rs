@@ -61,7 +61,7 @@ const CATCHUP_MAX_AGE_MS: i64 = 15 * 60 * 1_000;
 /// Maximum age in milliseconds (measured from original `sent_at_ms`) for a DM
 /// row to trigger a headless harness wake.
 ///
-/// David's decision D4 (16 Dec 2026 21:03 GMT: only DMs under 15 minutes old wake):
+/// Policy decision D4 (decided 16 Dec 2026: only DMs under 15 minutes old wake):
 /// applied unconditionally to every DM wake, including store-and-forward (#2657)
 /// and grant-released (#2651) rows. Older DMs remain in `/rider/inbox` and are
 /// audited as `stale_dm`.
@@ -644,7 +644,7 @@ fn emit_foreign_wake_audit_event_with_meta(
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn emit_foreign_wake_audit_event(
     harness_label: &str,
     sender_agent_id: &str,
@@ -692,7 +692,7 @@ async fn emit_foreign_wake_audit_with_meta(
     emit_foreign_wake_audit_event_with_meta(meta, outcome, suppressed);
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 async fn emit_foreign_wake_audit(
     registry: &Arc<Mutex<HarnessRegistry>>,
     harness_label: &str,
@@ -1120,110 +1120,124 @@ fn redact_inline_secret_patterns(line: &str) -> String {
     out
 }
 
-fn is_assignment_secret_token(lower: &str) -> bool {
-    let trimmed = lower.trim_matches(|c: char| {
-        matches!(
-            c,
-            '"' | '\'' | '{' | '}' | '[' | ']' | ',' | '(' | ')' | ';'
-        )
-    });
-    const ASSIGN_KEYS: &[&str] = &[
-        "api_key=",
-        "apikey=",
-        "access_token=",
-        "auth_token=",
-        "refresh_token=",
-        "api_token=",
-        "rider_token=",
-        "token=",
-        "secret=",
-        "password=",
-        "key=",
-    ];
-    if ASSIGN_KEYS.iter().any(|k| trimmed.contains(k)) {
-        return true;
-    }
-    matches!(
-        trimmed,
-        "api_key:"
-            | "apikey:"
-            | "access_token:"
-            | "auth_token:"
-            | "refresh_token:"
-            | "api_token:"
-            | "rider_token:"
-            | "token:"
-            | "secret:"
-            | "password:"
-            | "api_key"
-            | "apikey"
-            | "access_token"
-            | "auth_token"
-            | "refresh_token"
-            | "api_token"
-            | "rider_token"
-            | "token"
-    ) && (trimmed.ends_with(':') || trimmed.ends_with('='))
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-fn is_secret_key_name(trimmed_lower: &str) -> bool {
-    matches!(
-        trimmed_lower,
-        "api_key"
-            | "apikey"
-            | "access_token"
-            | "auth_token"
-            | "refresh_token"
-            | "api_token"
-            | "rider_token"
-            | "token"
-            | "secret"
-            | "password"
-    )
+fn is_secret_assignment_key(ident: &str, delim: u8) -> bool {
+    let normalized = ident.to_ascii_lowercase().replace('-', "_");
+    const SECRET_KEYS: &[&str] = &[
+        "api_key",
+        "apikey",
+        "access_token",
+        "auth_token",
+        "refresh_token",
+        "api_token",
+        "rider_token",
+        "token",
+        "secret",
+        "password",
+    ];
+    if SECRET_KEYS
+        .iter()
+        .any(|k| normalized == *k || normalized.ends_with(&format!("_{k}")))
+    {
+        return true;
+    }
+    delim == b'=' && (normalized == "key" || normalized.ends_with("_key"))
 }
 
 fn redact_line_assignments(line: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut iter = line.split_whitespace().peekable();
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
 
-    while let Some(token) = iter.next() {
-        let lower = token.to_ascii_lowercase();
-        let trimmed_lower = lower.trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\'' | '{' | '}' | '[' | ']' | ',' | '(' | ')' | ';'
-            )
-        });
-        if is_assignment_secret_token(&lower) {
-            if out.last().copied() != Some("[redacted]") {
-                out.push("[redacted]");
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (b.is_ascii_alphabetic() || b == b'_') && (i == 0 || !is_ident_char(bytes[i - 1])) {
+            let mut end = i;
+            while end < bytes.len() && is_ident_char(bytes[end]) {
+                end += 1;
             }
-            if trimmed_lower.ends_with(':') || trimmed_lower.ends_with('=') {
-                if let Some(&next) = iter.peek() {
-                    if next == "=" || next == ":" {
-                        iter.next();
+            let mut sep = end;
+            if i > 0
+                && matches!(bytes[i - 1], b'"' | b'\'')
+                && sep < bytes.len()
+                && bytes[sep] == bytes[i - 1]
+            {
+                sep += 1;
+            }
+            while sep < bytes.len() && matches!(bytes[sep], b' ' | b'\t') {
+                sep += 1;
+            }
+            if sep < bytes.len()
+                && matches!(bytes[sep], b'=' | b':')
+                && is_secret_assignment_key(&line[i..end], bytes[sep])
+            {
+                let mut val_start = sep + 1;
+                while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                    val_start += 1;
+                }
+                if val_start < bytes.len()
+                    && !matches!(bytes[val_start], b',' | b'}' | b']' | b')' | b';')
+                {
+                    if line[val_start..].starts_with("[redacted]") {
+                        let keep_end = val_start + "[redacted]".len();
+                        out.push_str(&line[i..keep_end]);
+                        i = keep_end;
+                        continue;
                     }
-                    iter.next();
+                    let val_end = if matches!(bytes[val_start], b'"' | b'\'') {
+                        let quote = bytes[val_start];
+                        let mut pos = val_start + 1;
+                        let mut escaped = false;
+                        while pos < bytes.len() {
+                            let vb = bytes[pos];
+                            if escaped {
+                                escaped = false;
+                                pos += 1;
+                                continue;
+                            }
+                            if vb == b'\\' {
+                                escaped = true;
+                                pos += 1;
+                                continue;
+                            }
+                            if vb == quote {
+                                pos += 1;
+                                break;
+                            }
+                            pos += 1;
+                        }
+                        pos
+                    } else {
+                        let mut pos = val_start;
+                        while pos < bytes.len()
+                            && !bytes[pos].is_ascii_whitespace()
+                            && !matches!(
+                                bytes[pos],
+                                b',' | b'}' | b']' | b')' | b';' | b'"' | b'\''
+                            )
+                        {
+                            pos += 1;
+                        }
+                        pos
+                    };
+                    if val_end > val_start {
+                        out.push_str(&line[i..val_start]);
+                        out.push_str("[redacted]");
+                        i = val_end;
+                        continue;
+                    }
                 }
             }
-            continue;
         }
-        if is_secret_key_name(trimmed_lower) {
-            if let Some(&next) = iter.peek() {
-                if next == "=" || next == ":" {
-                    iter.next();
-                    iter.next();
-                    if out.last().copied() != Some("[redacted]") {
-                        out.push("[redacted]");
-                    }
-                    continue;
-                }
-            }
-        }
-        out.push(token);
+        let ch = line[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
     }
 
-    out.join(" ")
+    out
 }
 
 /// Redact known credentials, PEM blocks, Bearer headers, and common API-key
@@ -2612,7 +2626,9 @@ pub(super) fn extract_dm_target_sub_agent(record: &HistoryRecord) -> Option<Stri
     }
     let env: crate::server::routes::rider::RiderDmEnvelope =
         serde_json::from_slice(&record.payload).ok()?;
-    if env.version != 1 || env.content_type != crate::server::routes::rider::RIDER_DM_CONTENT_TYPE {
+    if env.version != crate::server::routes::rider::RIDER_DM_ENVELOPE_VERSION
+        || env.content_type != crate::server::routes::rider::RIDER_DM_CONTENT_TYPE
+    {
         return None;
     }
     Some(env.target_sub_agent_id)
@@ -3147,42 +3163,69 @@ fn is_within_catchup_age(record: &HistoryRecord, cutoff_ms: i64) -> bool {
     true
 }
 
+/// Returns whether a DM history row is within [`DM_WAKE_MAX_AGE_MS`] of `now_ms`.
+///
+/// Enforces `seen_at_ms >= cutoff_ms` and, when `sent_at_ms > 0`, also
+/// `sent_at_ms >= cutoff_ms` (bounding against `min(sent_at_ms, seen_at_ms)`):
+/// - Stale `sent_at_ms` with fresh `seen_at_ms` (delayed delivery or grant
+///   release of a queued request) stays inbox-only and never wakes.
+/// - Future-skewed remote `sent_at_ms` with stale local `seen_at_ms` (e.g.,
+///   after cert-race deferral or restart recovery) cannot bypass the cap.
+/// - Rows with `sent_at_ms <= 0` fall back to `seen_at_ms`.
+///
+/// Timestamp sources across DM ingest paths (no wire changes):
+/// - Inbound v2 DMs (`dm_inbox::inbound_dm_history_record`):
+///   `sent_at_ms = envelope.created_at_unix_ms`, `seen_at_ms = local ingest time`.
+/// - Grant-released queued DMs (`routes::direct::accept_claimed_requests`):
+///   `sent_at_ms = entry.received_at_ms` (initial receipt time),
+///   `seen_at_ms = grant-release commit time`.
+/// - Loopback outbound DMs (`Agent::outbound_dm_record`):
+///   `sent_at_ms = seen_at_ms = local send time`.
+///
+/// Known non-wire limit: `RiderDmEnvelope` and `OwnerRiderDmEnvelope` do not
+/// carry an inner sender-authored timestamp field (adding one is a post-launch
+/// wire change). If store-and-forward (#2657) re-stamps the outer
+/// `DmEnvelope::created_at_unix_ms` on a retry, `sent_at_ms` reflects the
+/// retry timestamp rather than original authoring time.
 pub(super) fn is_dm_within_wake_max_age(record: &HistoryRecord, now_ms: i64) -> bool {
     let max_age_ms = i64::try_from(DM_WAKE_MAX_AGE_MS).unwrap_or(i64::MAX);
     let cutoff_ms = now_ms.saturating_sub(max_age_ms);
-    if record.sent_at_ms > 0 {
-        record.sent_at_ms >= cutoff_ms
-    } else {
-        record.seen_at_ms >= cutoff_ms
+    if record.seen_at_ms < cutoff_ms {
+        return false;
     }
+    if record.sent_at_ms > 0 && record.sent_at_ms < cutoff_ms {
+        return false;
+    }
+    true
 }
 
-fn fetch_dm_rows_since(
-    store: &x0x::history::Store,
-    prev_id: i64,
-    catchup_cutoff_ms: Option<i64>,
-) -> (i64, Vec<x0x::history::StoredRecord>) {
-    let dm_kind = Scope::Dm(String::new()).kind();
-    let tip_q = HistoryQuery {
+fn latest_global_history_id_sync(store: &x0x::history::Store) -> Option<i64> {
+    let q = HistoryQuery {
         scope: None,
-        scope_kind: Some(dm_kind),
+        scope_kind: None,
         since_ms: None,
         until_ms: None,
         limit: 1,
         before_id: None,
     };
-    let Ok(tip_rows) = store.query(&tip_q) else {
-        return (prev_id, Vec::new());
-    };
-    let Some(tip) = tip_rows.first() else {
-        return (prev_id, Vec::new());
-    };
-    if tip.id <= prev_id {
-        return (prev_id, Vec::new());
+    store
+        .query(&q)
+        .ok()
+        .map(|rows| rows.first().map(|r| r.id).unwrap_or(0))
+}
+
+fn fetch_dm_rows_in_range(
+    store: &x0x::history::Store,
+    prev_id: i64,
+    max_id: i64,
+    catchup_cutoff_ms: Option<i64>,
+) -> Result<Vec<x0x::history::StoredRecord>, ()> {
+    if max_id <= prev_id {
+        return Ok(Vec::new());
     }
-    let max_seen_id = prev_id.max(tip.id);
+    let dm_kind = Scope::Dm(String::new()).kind();
     let mut found = Vec::new();
-    let mut before_id = Some(tip.id.saturating_add(1));
+    let mut before_id = Some(max_id.saturating_add(1));
     loop {
         let q = HistoryQuery {
             scope: None,
@@ -3193,7 +3236,7 @@ fn fetch_dm_rows_since(
             before_id,
         };
         let Ok(batch) = store.query(&q) else {
-            break;
+            return Err(());
         };
         if batch.is_empty() {
             break;
@@ -3204,7 +3247,9 @@ fn fetch_dm_rows_since(
         for row in batch {
             min_id = min_id.min(row.id);
             if row.id > prev_id {
-                found.push(row);
+                if row.id <= max_id {
+                    found.push(row);
+                }
             } else {
                 reached_prev = true;
             }
@@ -3217,8 +3262,119 @@ fn fetch_dm_rows_since(
         }
         before_id = Some(min_id);
     }
+    Ok(found)
+}
+
+fn fetch_group_rows_in_range(
+    store: &x0x::history::Store,
+    gids: &[String],
+    prev_id: i64,
+    max_id: i64,
+    catchup_cutoff_ms: Option<i64>,
+) -> Result<Vec<x0x::history::StoredRecord>, ()> {
+    if max_id <= prev_id || gids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    for gid in gids {
+        let mut before_id = Some(max_id.saturating_add(1));
+        loop {
+            let q = HistoryQuery {
+                scope: Some(Scope::Group(gid.clone())),
+                scope_kind: None,
+                since_ms: catchup_cutoff_ms,
+                until_ms: None,
+                limit: HISTORY_QUERY_PAGE_SIZE,
+                before_id,
+            };
+            let Ok(batch) = store.query(&q) else {
+                return Err(());
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let batch_len = batch.len();
+            let mut reached_prev = false;
+            let mut min_id = i64::MAX;
+            for row in batch {
+                min_id = min_id.min(row.id);
+                if row.id > prev_id {
+                    if row.id <= max_id {
+                        found.push(row);
+                    }
+                } else {
+                    reached_prev = true;
+                }
+            }
+            if reached_prev
+                || batch_len < HISTORY_QUERY_PAGE_SIZE
+                || min_id <= prev_id.saturating_add(1)
+            {
+                break;
+            }
+            before_id = Some(min_id);
+        }
+    }
+    Ok(found)
+}
+
+pub(super) fn fetch_wake_rows_since_with_hook<F>(
+    store: &x0x::history::Store,
+    gids: &[String],
+    prev_id: i64,
+    catchup_cutoff_ms: Option<i64>,
+    after_group_scan: F,
+) -> (i64, Vec<x0x::history::StoredRecord>)
+where
+    F: FnOnce(),
+{
+    let Some(tip_id) = latest_global_history_id_sync(store) else {
+        return (prev_id, Vec::new());
+    };
+    if tip_id <= prev_id {
+        return (prev_id, Vec::new());
+    }
+    let Ok(mut found) = fetch_group_rows_in_range(store, gids, prev_id, tip_id, catchup_cutoff_ms)
+    else {
+        return (prev_id, Vec::new());
+    };
+    after_group_scan();
+    let Ok(dm_rows) = fetch_dm_rows_in_range(store, prev_id, tip_id, catchup_cutoff_ms) else {
+        return (prev_id, Vec::new());
+    };
+    found.extend(dm_rows);
     found.sort_by_key(|r| r.id);
-    (max_seen_id, found)
+    (tip_id, found)
+}
+
+pub(super) fn fetch_wake_rows_since(
+    store: &x0x::history::Store,
+    gids: &[String],
+    prev_id: i64,
+    catchup_cutoff_ms: Option<i64>,
+) -> (i64, Vec<x0x::history::StoredRecord>) {
+    fetch_wake_rows_since_with_hook(store, gids, prev_id, catchup_cutoff_ms, || {})
+}
+
+#[cfg(test)]
+fn fetch_group_rows_since(
+    store: &x0x::history::Store,
+    gids: &[String],
+    prev_id: i64,
+    catchup_cutoff_ms: Option<i64>,
+) -> (i64, Vec<x0x::history::StoredRecord>) {
+    let Some(tip_id) = latest_global_history_id_sync(store) else {
+        return (prev_id, Vec::new());
+    };
+    if tip_id <= prev_id {
+        return (prev_id, Vec::new());
+    }
+    let Ok(mut found) = fetch_group_rows_in_range(store, gids, prev_id, tip_id, catchup_cutoff_ms)
+    else {
+        return (prev_id, Vec::new());
+    };
+    found.sort_by_key(|r| r.id);
+    (tip_id, found)
 }
 
 fn fetch_dm_row_by_id(
@@ -3237,73 +3393,6 @@ fn fetch_dm_row_by_id(
         .query(&q)
         .ok()
         .and_then(|rows| rows.into_iter().find(|r| r.id == row_id))
-}
-
-fn fetch_group_rows_since(
-    store: &x0x::history::Store,
-    gids: &[String],
-    prev_id: i64,
-    catchup_cutoff_ms: Option<i64>,
-) -> (i64, Vec<x0x::history::StoredRecord>) {
-    let mut max_seen_id = prev_id;
-    let mut found = Vec::new();
-    for gid in gids {
-        let tip_q = HistoryQuery {
-            scope: Some(Scope::Group(gid.clone())),
-            scope_kind: None,
-            since_ms: None,
-            until_ms: None,
-            limit: 1,
-            before_id: None,
-        };
-        let Ok(tip_rows) = store.query(&tip_q) else {
-            continue;
-        };
-        let Some(tip) = tip_rows.first() else {
-            continue;
-        };
-        if tip.id <= prev_id {
-            continue;
-        }
-        max_seen_id = max_seen_id.max(tip.id);
-        let mut before_id = Some(tip.id.saturating_add(1));
-        loop {
-            let q = HistoryQuery {
-                scope: Some(Scope::Group(gid.clone())),
-                scope_kind: None,
-                since_ms: catchup_cutoff_ms,
-                until_ms: None,
-                limit: HISTORY_QUERY_PAGE_SIZE,
-                before_id,
-            };
-            let Ok(batch) = store.query(&q) else {
-                break;
-            };
-            if batch.is_empty() {
-                break;
-            }
-            let batch_len = batch.len();
-            let mut reached_prev = false;
-            let mut min_id = i64::MAX;
-            for row in batch {
-                min_id = min_id.min(row.id);
-                if row.id > prev_id {
-                    found.push(row);
-                } else {
-                    reached_prev = true;
-                }
-            }
-            if reached_prev
-                || batch_len < HISTORY_QUERY_PAGE_SIZE
-                || min_id <= prev_id.saturating_add(1)
-            {
-                break;
-            }
-            before_id = Some(min_id);
-        }
-    }
-    found.sort_by_key(|r| r.id);
-    (max_seen_id, found)
 }
 
 fn resolve_in_flight_sender(
@@ -3379,6 +3468,7 @@ async fn wait_for_shutdown(shutdown_rx: &mut tokio::sync::watch::Receiver<bool>)
 struct WakeJob {
     entry: LocalHarnessEntry,
     row_id: u64,
+    read_cursor_threshold: u64,
     sender: WakeSender,
     sender_user_id: Option<String>,
     foreign_auth_source: ForeignWakeAuthSource,
@@ -4080,6 +4170,7 @@ impl WakeActionExecutor for ProdWakeExecutor {
             &job.foreign_auth_source,
             auth_witness,
             job.row_id,
+            job.read_cursor_threshold,
             job.attempt,
             &job.body,
             &job.reply_channel,
@@ -4408,7 +4499,7 @@ async fn run_harness_worker(
                 &active_entry.sub_agent_id,
             )
             .await;
-            if cur >= job.row_id {
+            if cur >= job.read_cursor_threshold {
                 break false;
             }
 
@@ -4644,6 +4735,7 @@ struct MatchedWakeItem {
     entry_idx: usize,
     candidate: WakeCandidate,
     sender: WakeSender,
+    was_cert_deferred: bool,
 }
 
 async fn recover_in_flight_wakes(
@@ -4933,6 +5025,7 @@ async fn recover_in_flight_wakes(
                     to_requeue.push(WakeJob {
                         entry,
                         row_id: rec.row_id,
+                        read_cursor_threshold: rec.row_id,
                         sender,
                         sender_user_id,
                         foreign_auth_source,
@@ -4972,6 +5065,7 @@ async fn recover_in_flight_wakes(
                     to_requeue.push(WakeJob {
                         entry,
                         row_id: rec.row_id,
+                        read_cursor_threshold: rec.row_id,
                         sender,
                         sender_user_id,
                         foreign_auth_source,
@@ -5187,15 +5281,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         let gids: Vec<String> = group_ids.into_iter().collect();
 
         let (max_seen_id, rows) = match tokio::task::spawn_blocking(move || {
-            let (group_max, mut found) = if gids.is_empty() {
-                (prev_id, Vec::new())
-            } else {
-                fetch_group_rows_since(&store, &gids, prev_id, catchup_cutoff_ms)
-            };
-            let (dm_max, dm_rows) = fetch_dm_rows_since(&store, prev_id, catchup_cutoff_ms);
-            found.extend(dm_rows);
-            found.sort_by_key(|r| r.id);
-            (group_max.max(dm_max), found)
+            fetch_wake_rows_since(&store, &gids, prev_id, catchup_cutoff_ms)
         })
         .await
         {
@@ -5208,7 +5294,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
         let now_instant = tokio::time::Instant::now();
 
-        let mut parsed_rows: Vec<(i64, Option<String>, WakeCandidate)> = Vec::new();
+        let mut parsed_rows: Vec<(i64, Option<String>, WakeCandidate, bool)> = Vec::new();
         let mut unique_authors: Vec<(String, String)> = Vec::new();
         let mut seen_authors: HashSet<String> = HashSet::new();
 
@@ -5232,7 +5318,9 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                 .await
             {
                 DmWakeCandidateOutcome::Candidate(candidate) => {
-                    let removed = pending_dm_rows.remove(&deferred_id).unwrap();
+                    let Some(removed) = pending_dm_rows.remove(&deferred_id) else {
+                        continue;
+                    };
                     if !is_dm_within_wake_max_age(&removed.row.record, now_ms) {
                         let sender_id = candidate
                             .sender_sub
@@ -5268,7 +5356,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                             unique_authors.push((author_key, candidate.author.clone()));
                         }
                     }
-                    parsed_rows.push((removed.row.id, None, candidate));
+                    parsed_rows.push((removed.row.id, None, candidate, true));
                 }
                 DmWakeCandidateOutcome::Defer { .. } => {}
                 DmWakeCandidateOutcome::Ignore => {
@@ -5302,7 +5390,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                             unique_authors.push((author_key, candidate.author.clone()));
                         }
                     }
-                    parsed_rows.push((row.id, Some(gid.clone()), candidate));
+                    parsed_rows.push((row.id, Some(gid.clone()), candidate, false));
                 }
                 Scope::Dm(_) => {
                     if let Some(cutoff_ms) = catchup_cutoff_ms {
@@ -5360,7 +5448,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                                     unique_authors.push((author_key, candidate.author.clone()));
                                 }
                             }
-                            parsed_rows.push((row.id, None, candidate));
+                            parsed_rows.push((row.id, None, candidate, false));
                         }
                         DmWakeCandidateOutcome::Defer { .. } => {
                             let target_sub_id = target_entry.sub_agent_id.clone();
@@ -5372,7 +5460,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                 Scope::Topic(_) => {}
             }
         }
-        parsed_rows.sort_by_key(|(row_id, _, _)| *row_id);
+        parsed_rows.sort_by_key(|(row_id, _, _, _)| *row_id);
 
         let mut same_owner_cache: HashMap<String, bool> = HashMap::new();
         for chunk in unique_authors.chunks(MAX_CONCURRENT_ENQUEUE_FOREIGN_AUTHS) {
@@ -5394,7 +5482,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         }
 
         let mut matched: Vec<MatchedWakeItem> = Vec::new();
-        for (row_id, gid, mut candidate) in parsed_rows {
+        for (row_id, gid, mut candidate, was_cert_deferred) in parsed_rows {
             if !candidate.same_owner
                 && entries
                     .iter()
@@ -5413,6 +5501,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                         entry_idx,
                         candidate: candidate.clone(),
                         sender: sender.clone(),
+                        was_cert_deferred,
                     });
                 }
             }
@@ -5476,17 +5565,36 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
             }
         }
 
+        let data_dir = if matched.iter().any(|item| item.was_cert_deferred) {
+            ctx.registry.lock().await.data_dir()
+        } else {
+            None
+        };
         let mut batch_jobs = Vec::new();
         for item in matched {
             let entry = &entries[item.entry_idx];
             let channel = item.candidate.reply_channel.audit_channel();
+            let row_id = u64::try_from(item.row_id).unwrap_or(0);
+            let read_cursor_threshold = if item.was_cert_deferred {
+                let cur = effective_read_cursor(
+                    &ctx.rider_inbox,
+                    data_dir.as_deref(),
+                    &entry.label,
+                    &entry.sub_agent_id,
+                )
+                .await;
+                row_id.max(cur.saturating_add(1))
+            } else {
+                row_id
+            };
             if item.candidate.same_owner {
                 if !dedupe.claim(item.row_id, item.candidate.dedupe_key, &entry.label) {
                     continue;
                 }
                 batch_jobs.push(WakeJob {
                     entry: entry.clone(),
-                    row_id: u64::try_from(item.row_id).unwrap_or(0),
+                    row_id,
+                    read_cursor_threshold,
                     sender: item.sender,
                     sender_user_id: None,
                     foreign_auth_source: ForeignWakeAuthSource::Unknown,
@@ -5622,7 +5730,8 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
 
             batch_jobs.push(WakeJob {
                 entry: entry.clone(),
-                row_id: u64::try_from(item.row_id).unwrap_or(0),
+                row_id,
+                read_cursor_threshold,
                 sender: item.sender,
                 sender_user_id,
                 foreign_auth_source,
@@ -5708,23 +5817,9 @@ pub(super) fn spawn_harness_supervisor(
 
 async fn latest_global_history_id_in(store: &Arc<x0x::history::Store>) -> i64 {
     let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || {
-        let q = HistoryQuery {
-            scope: None,
-            scope_kind: None,
-            since_ms: None,
-            until_ms: None,
-            limit: 1,
-            before_id: None,
-        };
-        store
-            .query(&q)
-            .ok()
-            .and_then(|rows| rows.first().map(|r| r.id))
-            .unwrap_or(0)
-    })
-    .await
-    .unwrap_or(0)
+    tokio::task::spawn_blocking(move || latest_global_history_id_sync(&store).unwrap_or(0))
+        .await
+        .unwrap_or(0)
 }
 
 fn sibling_x0x_bin() -> PathBuf {
@@ -6515,7 +6610,7 @@ where
         shutdown_rx,
         probe,
         is_already_read,
-        || async {
+        |_| async {
             ForeignWakeDecision::Allow {
                 sender_user_id: None,
                 auth_source: ForeignWakeAuthSource::Unknown,
@@ -6567,7 +6662,7 @@ where
     PFut: std::future::Future<Output = Option<PathBuf>>,
     I: Fn() -> IFut,
     IFut: std::future::Future<Output = bool>,
-    A: FnOnce() -> AFut,
+    A: FnOnce(LocalHarnessEntry) -> AFut,
     AFut: std::future::Future<Output = ForeignWakeDecision>,
     N: FnOnce(WakeFailureNotice) -> NFut,
     NFut: std::future::Future<Output = ()>,
@@ -7051,10 +7146,7 @@ where
 
     if let Some(spec) = foreign_spec {
         let fresh_entry = registry.lock().await.get(&entry.label).cloned();
-        let still_enabled = fresh_entry
-            .as_ref()
-            .is_some_and(|e| e.auto_wake && e.allows_foreign_wake());
-        if !still_enabled {
+        let Some(fresh) = fresh_entry.filter(|e| e.auto_wake && e.allows_foreign_wake()) else {
             emit_foreign_wake_audit_with_meta(
                 registry,
                 ForeignWakeAuditMeta {
@@ -7073,8 +7165,34 @@ where
             .await;
             let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, unix_now_secs()).await;
             return false;
+        };
+        if !fresh.sub_agent_id.eq_ignore_ascii_case(&entry.sub_agent_id) {
+            emit_foreign_wake_audit_with_meta(
+                registry,
+                ForeignWakeAuditMeta {
+                    harness_label: &fresh.label,
+                    bin: &fresh.bin,
+                    adapter: adapter_name_for_entry(&fresh),
+                    sender_agent_id: sender.full_id(),
+                    profile: fresh.foreign_wake_profile,
+                    tools_off_flags: spec.tools_off_flags,
+                    channel,
+                    auth_source: &auth_source,
+                },
+                "refused_harness_re_enrolled",
+                unix_now_secs(),
+            )
+            .await;
+            tracing::warn!(
+                harness = %fresh.label,
+                sender = %sender.full_id(),
+                row_id,
+                "dropping foreign wake reply: harness sub_agent_id changed while child was running"
+            );
+            let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, unix_now_secs()).await;
+            return false;
         }
-        match reauthorize_foreign_reply().await {
+        match reauthorize_foreign_reply(fresh.clone()).await {
             ForeignWakeDecision::Allow {
                 auth_source: fresh_source,
                 witness: fresh_witness,
@@ -7083,47 +7201,41 @@ where
                 if fresh_source != ForeignWakeAuthSource::Unknown {
                     auth_source = fresh_source;
                 }
-                if let Some(ref fresh) = fresh_entry {
-                    if let Err(refusal) = crate::harness_adapter::cross_owner_gate(
-                        &crate::harness_adapter::AdapterEntry::from(fresh),
-                        &fresh_witness,
-                    ) {
-                        emit_foreign_wake_audit_with_meta(
-                            registry,
-                            ForeignWakeAuditMeta {
-                                harness_label: &fresh.label,
-                                bin: &fresh.bin,
-                                adapter: adapter_name_for_entry(fresh),
-                                sender_agent_id: sender.full_id(),
-                                profile: fresh.foreign_wake_profile,
-                                tools_off_flags: spec.tools_off_flags,
-                                channel,
-                                auth_source: &auth_source,
-                            },
-                            refusal.audit_outcome(),
-                            unix_now_secs(),
-                        )
-                        .await;
-                        let _ = clear_in_flight_unlocked(
-                            registry,
-                            row_id,
-                            &entry.label,
-                            unix_now_secs(),
-                        )
-                        .await;
-                        return false;
-                    }
+                if let Err(refusal) = crate::harness_adapter::cross_owner_gate(
+                    &crate::harness_adapter::AdapterEntry::from(&fresh),
+                    &fresh_witness,
+                ) {
+                    emit_foreign_wake_audit_with_meta(
+                        registry,
+                        ForeignWakeAuditMeta {
+                            harness_label: &fresh.label,
+                            bin: &fresh.bin,
+                            adapter: adapter_name_for_entry(&fresh),
+                            sender_agent_id: sender.full_id(),
+                            profile: fresh.foreign_wake_profile,
+                            tools_off_flags: spec.tools_off_flags,
+                            channel,
+                            auth_source: &auth_source,
+                        },
+                        refusal.audit_outcome(),
+                        unix_now_secs(),
+                    )
+                    .await;
+                    let _ =
+                        clear_in_flight_unlocked(registry, row_id, &entry.label, unix_now_secs())
+                            .await;
+                    return false;
                 }
             }
             ForeignWakeDecision::Deny { reason } => {
                 emit_foreign_wake_audit_with_meta(
                     registry,
                     ForeignWakeAuditMeta {
-                        harness_label: &entry.label,
-                        bin: &entry.bin,
-                        adapter,
+                        harness_label: &fresh.label,
+                        bin: &fresh.bin,
+                        adapter: adapter_name_for_entry(&fresh),
                         sender_agent_id: sender.full_id(),
-                        profile: entry.foreign_wake_profile,
+                        profile: fresh.foreign_wake_profile,
                         tools_off_flags: spec.tools_off_flags,
                         channel,
                         auth_source: &auth_source,
@@ -7133,7 +7245,7 @@ where
                 )
                 .await;
                 tracing::warn!(
-                    harness = %entry.label,
+                    harness = %fresh.label,
                     sender = %sender.full_id(),
                     row_id,
                     reason,
@@ -7258,6 +7370,7 @@ async fn execute_headless_wake_for_channel(
     initial_auth_source: &ForeignWakeAuthSource,
     auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
     row_id: u64,
+    read_cursor_threshold: u64,
     attempt: u32,
     body: &str,
     reply_channel: &ReplyChannel,
@@ -7272,6 +7385,7 @@ async fn execute_headless_wake_for_channel(
         initial_auth_source,
         auth_witness,
         row_id,
+        read_cursor_threshold,
         attempt,
         body,
         reply_channel,
@@ -7302,6 +7416,7 @@ async fn execute_headless_wake_with_x0x_bin(
         &ForeignWakeAuthSource::Unknown,
         (!sender.same_owner).then(test_auth_witness),
         row_id,
+        row_id,
         attempt,
         body,
         &ReplyChannel::Group,
@@ -7320,6 +7435,7 @@ async fn execute_headless_wake_with_x0x_bin_for_channel(
     initial_auth_source: &ForeignWakeAuthSource,
     auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
     row_id: u64,
+    read_cursor_threshold: u64,
     attempt: u32,
     body: &str,
     reply_channel: &ReplyChannel,
@@ -7377,11 +7493,13 @@ async fn execute_headless_wake_with_x0x_bin_for_channel(
             let label = label_check.clone();
             let sub = sub_check.clone();
             async move {
-                effective_read_cursor(&inbox, data_dir.as_deref(), &label, &sub).await >= row_id
+                effective_read_cursor(&inbox, data_dir.as_deref(), &label, &sub).await
+                    >= read_cursor_threshold
             }
         },
-        || async move {
-            authorize_foreign_wake_in_state(state, entry, sender, SAME_OWNER_EVIDENCE_WAIT).await
+        |fresh_entry| async move {
+            authorize_foreign_wake_in_state(state, &fresh_entry, sender, SAME_OWNER_EVIDENCE_WAIT)
+                .await
         },
         move |notice| async move {
             dispatch_wake_failure_notice(&notice_bin, notice_instance_name.as_deref(), notice)
@@ -14570,6 +14688,7 @@ mod tests {
             .push(WakeJob {
                 entry: entry.clone(),
                 row_id: 42,
+                read_cursor_threshold: 42,
                 sender: sender.clone(),
                 sender_user_id: None,
                 foreign_auth_source: ForeignWakeAuthSource::Unknown,
@@ -14596,6 +14715,7 @@ mod tests {
             .push(WakeJob {
                 entry,
                 row_id: 42,
+                read_cursor_threshold: 42,
                 sender,
                 sender_user_id: None,
                 foreign_auth_source: ForeignWakeAuthSource::Unknown,
