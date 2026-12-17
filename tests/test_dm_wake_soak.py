@@ -6,7 +6,9 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import signal
 import sys
+import urllib.error
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -59,6 +61,8 @@ class FakeWorld:
         self.ignore_budget_bug = False
         self.wake_on_stranger_bug = False
         self.stale_wake_bug = False
+        self.ignore_shared_group_budget_bug = False
+        self.pending_revokes: List[tuple["FakeDaemon", "FakeDaemon", str, str]] = []
 
     def register(self, daemon: "FakeDaemon") -> None:
         self.daemons[daemon.agent_id] = daemon
@@ -76,6 +80,11 @@ class FakeDaemon:
         sub_agent_id: str,
         wake_delay_secs: int = 5,
         sender_hour_cap: int = 2,
+        max_wakes_per_hour: int = 10,
+        auto_wake: bool = True,
+        allow_foreign_wake: bool = True,
+        foreign_wake_profile: str = "text_only",
+        group_id: str = "group-shared-1",
         log_file: Optional[Path] = None,
     ) -> None:
         self.world = world
@@ -86,6 +95,11 @@ class FakeDaemon:
         self.sub_agent_id = sub_agent_id
         self.wake_delay_secs = wake_delay_secs
         self.sender_hour_cap = sender_hour_cap
+        self.max_wakes_per_hour = max_wakes_per_hour
+        self.auto_wake = auto_wake
+        self.allow_foreign_wake = allow_foreign_wake
+        self.foreign_wake_profile = foreign_wake_profile
+        self.group_id = group_id
         self.log_file = log_file
 
         self.contacts: Dict[str, str] = {}
@@ -94,6 +108,7 @@ class FakeDaemon:
         self.dms: List[Any] = []
         self.direct_requests: List[Dict[str, Any]] = []
         self.sender_wake_counts: Dict[str, int] = {}
+        self.total_wake_count: int = 0
         self.sent_dm_log: List[Dict[str, Any]] = []
         self.world.register(self)
 
@@ -114,12 +129,15 @@ class FakeDaemon:
                 label=self.harness_label,
                 sub_agent_id=self.sub_agent_id,
                 bin_name=self.harness_label,
-                auto_wake=True,
-                allow_foreign_wake=True,
-                foreign_wake_profile="text_only",
+                auto_wake=self.auto_wake,
+                allow_foreign_wake=self.allow_foreign_wake,
+                foreign_wake_profile=self.foreign_wake_profile,
                 wake_delay_secs=self.wake_delay_secs,
                 max_foreign_wakes_per_sender_hour=self.sender_hour_cap,
                 max_foreign_wakes_per_sender_day=10,
+                max_wakes_per_hour=self.max_wakes_per_hour,
+                max_wakes_per_day=50,
+                group_id=self.group_id,
                 foreign_sender_overrides=[],
             )
         ]
@@ -135,17 +153,22 @@ class FakeDaemon:
         return {"ok": True}
 
     def delete_contact(self, agent_id: str) -> Dict[str, Any]:
+        if agent_id not in self.contacts:
+            raise SOAK.HttpStatusError(
+                f"{self.role} DELETE /contacts/{agent_id} returned HTTP 404: contact not found",
+                status_code=404,
+            )
         self.contacts.pop(agent_id, None)
         return {"ok": True}
 
     def _append_audit(
-        self, *, sender_agent_id: str, outcome: str, channel: str = "dm"
+        self, *, sender_sub_or_daemon_id: str, outcome: str, channel: str = "dm"
     ) -> None:
         if self.log_file is None:
             return
         line = (
             f"2026-12-16T21:10:00Z INFO x0x::harness::audit: "
-            f'harness={self.harness_label} sender_agent_id={sender_agent_id} '
+            f'harness={self.harness_label} sender_agent_id={sender_sub_or_daemon_id} '
             f'channel={channel} outcome={outcome} "foreign harness wake"\n'
         )
         with self.log_file.open("a", encoding="utf-8") as fh:
@@ -167,16 +190,29 @@ class FakeDaemon:
                 return True
         return False
 
-    def _has_any_grant_between(self, peer: "FakeDaemon") -> bool:
-        # One-grant-covers-both-ways: peer issued grant to self OR self issued grant to peer.
+    def _has_active_received_grant_from(self, peer: "FakeDaemon") -> bool:
+        # Decision D3: received ShareCap::Dm grant admits outbound ONLY when grantor is Known or Trusted.
+        if self.contacts.get(peer.agent_id) not in ("known", "trusted"):
+            return False
         for g in peer.issued_grants.values():
             if g.get("revoked"):
                 continue
             grantee = g.get("grantee", {})
-            if (self.user_id and grantee.get("user") == self.user_id) or grantee.get(
-                "agent"
-            ) == self.agent_id:
+            matches_us = (
+                (self.user_id and grantee.get("user") == self.user_id)
+                or grantee.get("agent") == self.agent_id
+            )
+            if (
+                matches_us
+                and peer.agent_id in g.get("agents", [])
+                and "dm" in g.get("caps", [])
+            ):
                 return True
+        return False
+
+    def _has_outbound_dm_allowance(self, peer: "FakeDaemon") -> bool:
+        if self.contacts.get(peer.agent_id) == "trusted":
+            return True
         for g in self.issued_grants.values():
             if g.get("revoked"):
                 continue
@@ -185,7 +221,7 @@ class FakeDaemon:
                 "agent"
             ) == peer.agent_id:
                 return True
-        return False
+        return self._has_active_received_grant_from(peer)
 
     def issue_dm_grant(
         self,
@@ -228,7 +264,7 @@ class FakeDaemon:
                 age_secs = self.world.clock.monotonic() - req["created_at"]
                 if age_secs > SOAK.STALE_DM_MAX_AGE_SECS and not self.world.stale_wake_bug:
                     self._append_audit(
-                        sender_agent_id=sender.agent_id, outcome="stale_dm"
+                        sender_sub_or_daemon_id=sender.sub_agent_id, outcome="stale_dm"
                     )
                 else:
                     self._deliver_and_maybe_wake(
@@ -252,9 +288,45 @@ class FakeDaemon:
         if grant_id in self.issued_grants:
             self.issued_grants[grant_id]["revoked"] = True
         self.world.revoked_grants.append((self.role, grant_id))
+        remaining: List[tuple[FakeDaemon, FakeDaemon, str, str]] = []
+        for target_d, sender_d, gid, body in self.world.pending_revokes:
+            if gid == grant_id and target_d is self:
+                if self.world.ignore_revocation_bug:
+                    target_d._deliver_and_maybe_wake(
+                        sender=sender_d,
+                        target_sub_agent_id=target_d.sub_agent_id,
+                        body=body,
+                        sent_at_ms=int(self.world.clock.monotonic() * 1000),
+                    )
+                else:
+                    target_d._append_audit(
+                        sender_sub_or_daemon_id=sender_d.sub_agent_id,
+                        outcome="refused_untrusted_sender",
+                    )
+            else:
+                remaining.append((target_d, sender_d, gid, body))
+        self.world.pending_revokes = remaining
         return {"ok": True}
 
-    def _deliver_and_maybe_wake(
+    def _record_outbound_dm(self, target: "FakeDaemon", body: str, sent_at_ms: int) -> None:
+        self.world.next_row_id += 1
+        self.dms.append(
+            SOAK.DmMessage(
+                row_id=self.world.next_row_id,
+                msg_id=f"msg-{self.world.next_row_id}",
+                author_agent=self.agent_id,
+                sender_sub_agent_id=self.sub_agent_id,
+                target_sub_agent_id=target.sub_agent_id,
+                body=body,
+                sent_at_ms=sent_at_ms,
+                seen_at_ms=int(self.world.clock.monotonic() * 1000),
+                same_owner=False,
+                addressed_to_me=False,
+                direction="outbound",
+            )
+        )
+
+    def _deliver_inbound_dm_row(
         self,
         *,
         sender: "FakeDaemon",
@@ -275,27 +347,50 @@ class FakeDaemon:
                 seen_at_ms=int(self.world.clock.monotonic() * 1000),
                 same_owner=False,
                 addressed_to_me=True,
+                direction="inbound",
             )
+        )
+
+    def _deliver_and_maybe_wake(
+        self,
+        *,
+        sender: "FakeDaemon",
+        target_sub_agent_id: str,
+        body: str,
+        sent_at_ms: int,
+    ) -> None:
+        self._deliver_inbound_dm_row(
+            sender=sender,
+            target_sub_agent_id=target_sub_agent_id,
+            body=body,
+            sent_at_ms=sent_at_ms,
         )
         if not self.world.auto_reply_enabled:
             return
         if self.world.fail_next_reply:
             self.world.fail_next_reply = False
             return
-        if "[auto]:" in body and not self.world.trigger_ping_pong_bounce:
+        if SOAK.is_auto_reply_body(body) and not self.world.trigger_ping_pong_bounce:
             return
 
         if not self.world.ignore_budget_bug:
+            if self.total_wake_count >= self.max_wakes_per_hour:
+                self._append_audit(
+                    sender_sub_or_daemon_id=sender.sub_agent_id,
+                    outcome="rate_limited_harness",
+                )
+                return
             count = self.sender_wake_counts.get(sender.agent_id, 0)
             if count >= self.sender_hour_cap:
                 self._append_audit(
-                    sender_agent_id=sender.agent_id,
+                    sender_sub_or_daemon_id=sender.sub_agent_id,
                     outcome="rate_limited_sender_agent",
                 )
                 return
             self.sender_wake_counts[sender.agent_id] = count + 1
+            self.total_wake_count += 1
 
-        self._append_audit(sender_agent_id=sender.agent_id, outcome="ok")
+        self._append_audit(sender_sub_or_daemon_id=sender.sub_agent_id, outcome="ok")
         self.world.clock.now += 0.25
 
         reply_body = (
@@ -303,37 +398,36 @@ class FakeDaemon:
             if self.world.reply_override_body is not None
             else f"{self.harness_label} [auto]: ack {body}"
         )
-        self.world.next_row_id += 1
-        sender.dms.append(
-            SOAK.DmMessage(
-                row_id=self.world.next_row_id,
-                msg_id=f"msg-{self.world.next_row_id}",
-                author_agent=self.agent_id,
-                sender_sub_agent_id=self.sub_agent_id,
+        reply_sent_ms = int(self.world.clock.monotonic() * 1000)
+        self._record_outbound_dm(sender, reply_body, reply_sent_ms)
+        if sender._is_sender_authorized(self, sender.sub_agent_id):
+            sender._deliver_inbound_dm_row(
+                sender=self,
                 target_sub_agent_id=sender.sub_agent_id,
                 body=reply_body,
-                sent_at_ms=int(self.world.clock.monotonic() * 1000),
-                seen_at_ms=int(self.world.clock.monotonic() * 1000),
-                same_owner=False,
-                addressed_to_me=True,
+                sent_at_ms=reply_sent_ms,
             )
-        )
+        else:
+            # Received grant creates zero inbound DM allowance: reply lands in /direct/requests.
+            sender.direct_requests.append(
+                {
+                    "id": f"req-{len(sender.direct_requests) + 1}",
+                    "sender_agent_id": self.agent_id,
+                    "target_sub_agent_id": sender.sub_agent_id,
+                    "preview": reply_body[:256],
+                    "created_at": self.world.clock.monotonic(),
+                }
+            )
         if self.world.trigger_ping_pong_bounce:
-            sender._append_audit(sender_agent_id=self.agent_id, outcome="ok")
-            self.world.next_row_id += 1
-            self.dms.append(
-                SOAK.DmMessage(
-                    row_id=self.world.next_row_id,
-                    msg_id=f"msg-{self.world.next_row_id}",
-                    author_agent=sender.agent_id,
-                    sender_sub_agent_id=sender.sub_agent_id,
-                    target_sub_agent_id=self.sub_agent_id,
-                    body=f"{sender.harness_label} [auto]: bounce",
-                    sent_at_ms=int(self.world.clock.monotonic() * 1000),
-                    seen_at_ms=int(self.world.clock.monotonic() * 1000),
-                    same_owner=False,
-                    addressed_to_me=True,
-                )
+            sender._append_audit(sender_sub_or_daemon_id=self.sub_agent_id, outcome="ok")
+            bounce_body = f"{sender.harness_label} [auto]: bounce"
+            bounce_ms = int(self.world.clock.monotonic() * 1000)
+            sender._record_outbound_dm(self, bounce_body, bounce_ms)
+            self._deliver_inbound_dm_row(
+                sender=sender,
+                target_sub_agent_id=self.sub_agent_id,
+                body=bounce_body,
+                sent_at_ms=bounce_ms,
             )
 
     def send_harness_dm(
@@ -345,6 +439,11 @@ class FakeDaemon:
         body: str,
     ) -> Dict[str, Any]:
         target = self.world.daemons[target_daemon_id]
+        if not self._has_outbound_dm_allowance(target):
+            raise SOAK.HttpStatusError(
+                f"{self.role} POST /rider/dm/send returned HTTP 403: target_not_allowed",
+                status_code=403,
+            )
         self.sent_dm_log.append(
             {
                 "from_label": from_label,
@@ -353,20 +452,16 @@ class FakeDaemon:
                 "body": body,
             }
         )
-        if target.contacts.get(self.agent_id) == "trusted" or self._has_any_grant_between(
-            target
-        ):
-            if target._is_sender_authorized(self, target_sub_agent_id):
-                # If wake_delay_secs > 0 and grant gets revoked before wake, FakeWorld tests
-                # can simulate deferred wake by checking revoke_grant calls. Here we wake only
-                # when authorized; Scenario 4 sets a pre-revoke hook via ignore_revocation_bug or
-                # uses a delayed queue if needed.
-                target._deliver_and_maybe_wake(
-                    sender=self,
-                    target_sub_agent_id=target_sub_agent_id,
-                    body=body,
-                    sent_at_ms=int(self.world.clock.monotonic() * 1000),
-                )
+        sent_ms = int(self.world.clock.monotonic() * 1000)
+        self._record_outbound_dm(target, body, sent_ms)
+
+        if target._is_sender_authorized(self, target_sub_agent_id):
+            target._deliver_and_maybe_wake(
+                sender=self,
+                target_sub_agent_id=target_sub_agent_id,
+                body=body,
+                sent_at_ms=sent_ms,
+            )
             return {"ok": True}
 
         # Stranger -> queued in /direct/requests
@@ -376,6 +471,7 @@ class FakeDaemon:
                 "sender_agent_id": self.agent_id,
                 "target_sub_agent_id": target_sub_agent_id,
                 "body": body,
+                "preview": body[:256],
                 "created_at": self.world.clock.monotonic(),
             }
         )
@@ -384,17 +480,70 @@ class FakeDaemon:
                 sender=self,
                 target_sub_agent_id=target_sub_agent_id,
                 body=body,
-                sent_at_ms=int(self.world.clock.monotonic() * 1000),
+                sent_at_ms=sent_ms,
             )
         return {"ok": True}
 
     def list_harness_dms(
-        self, *, peer_daemon_id: Optional[str] = None, limit: int = 50
+        self,
+        *,
+        peer_daemon_id: Optional[str] = None,
+        after_id: Optional[int] = None,
+        limit: int = 50,
     ) -> List[Any]:
         rows = self.dms
         if peer_daemon_id:
-            rows = [r for r in rows if r.author_agent == peer_daemon_id]
+            # Mirror real GET /history?scope=dm:<peer>: returns BOTH inbound rows from peer
+            # AND outbound rows authored by self to peer.
+            rows = [
+                r
+                for r in rows
+                if (r.direction == "inbound" and r.author_agent == peer_daemon_id)
+                or (r.direction == "outbound" and r.author_agent == self.agent_id)
+            ]
+        if after_id is not None:
+            rows = [r for r in rows if r.row_id > after_id]
         return rows[-limit:]
+
+    def list_history_dms(
+        self, *, peer_daemon_id: str, limit: int = 50
+    ) -> List[Any]:
+        return self.list_harness_dms(peer_daemon_id=peer_daemon_id, limit=limit)
+
+    def send_group_message(
+        self, *, group_id: str, body: str, mentions: Sequence[str] = ()
+    ) -> Dict[str, Any]:
+        for target_sub in mentions:
+            target = next(
+                (d for d in self.world.daemons.values() if d.sub_agent_id == target_sub),
+                None,
+            )
+            if target is None:
+                continue
+            if not self.world.ignore_shared_group_budget_bug:
+                if target.total_wake_count >= target.max_wakes_per_hour:
+                    target._append_audit(
+                        sender_sub_or_daemon_id=self.sub_agent_id,
+                        outcome="rate_limited_harness",
+                        channel="group",
+                    )
+                    continue
+                count = target.sender_wake_counts.get(self.agent_id, 0)
+                if count >= target.sender_hour_cap:
+                    target._append_audit(
+                        sender_sub_or_daemon_id=self.sub_agent_id,
+                        outcome="rate_limited_sender_agent",
+                        channel="group",
+                    )
+                    continue
+                target.sender_wake_counts[self.agent_id] = count + 1
+                target.total_wake_count += 1
+            target._append_audit(
+                sender_sub_or_daemon_id=self.sub_agent_id,
+                outcome="ok",
+                channel="group",
+            )
+        return {"ok": True, "group_id": group_id}
 
     def list_direct_requests(
         self, *, sender_agent_id: Optional[str] = None
@@ -407,7 +556,7 @@ class FakeDaemon:
 
 
 class DelayedGrantRevokeDaemon(FakeDaemon):
-    """Simulates wake_delay_secs window where a grant is revoked right after send."""
+    """Simulates wake_delay_secs window where a grant is revoked right after arrival."""
 
     def send_harness_dm(
         self,
@@ -419,14 +568,30 @@ class DelayedGrantRevokeDaemon(FakeDaemon):
     ) -> Dict[str, Any]:
         target = self.world.daemons[target_daemon_id]
         if "revocation-mid-delay" in body:
-            # Queue pending wake without waking immediately; revoke happens next.
-            if self.world.ignore_revocation_bug:
-                target._deliver_and_maybe_wake(
-                    sender=self,
-                    target_sub_agent_id=target_sub_agent_id,
-                    body=body,
-                    sent_at_ms=int(self.world.clock.monotonic() * 1000),
+            if not self._has_outbound_dm_allowance(target):
+                raise SOAK.HttpStatusError(
+                    f"{self.role} POST /rider/dm/send returned HTTP 403: target_not_allowed",
+                    status_code=403,
                 )
+            sent_ms = int(self.world.clock.monotonic() * 1000)
+            self._record_outbound_dm(target, body, sent_ms)
+            # Deliver the inbound row into target's history (inside wake_delay_secs),
+            # deferring wake evaluation until grant revocation runs.
+            target._deliver_inbound_dm_row(
+                sender=self,
+                target_sub_agent_id=target_sub_agent_id,
+                body=body,
+                sent_at_ms=sent_ms,
+            )
+            active_gid = next(
+                (
+                    gid
+                    for gid, g in target.issued_grants.items()
+                    if not g.get("revoked")
+                ),
+                "",
+            )
+            self.world.pending_revokes.append((target, self, active_gid, body))
             return {"ok": True}
         return super().send_harness_dm(
             from_label=from_label,
@@ -437,6 +602,7 @@ class DelayedGrantRevokeDaemon(FakeDaemon):
 
 
 def _make_config(tmp_path: Path, **overrides: Any) -> Any:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     tok_a = tmp_path / "tok_a"
     tok_b = tmp_path / "tok_b"
     tok_a.write_text("secret-token-owner-a-xyz\n", encoding="utf-8")
@@ -533,6 +699,8 @@ def test_host_guard_refuses_live_run_on_macbook(capsys: Any, tmp_path: Path) -> 
             ],
             system_name="Darwin",
             scutil_runner=lambda: (0, "MacBook Pro (2)\n", ""),
+            sysctl_runner=lambda: (0, "MacBookPro18,1\n", ""),
+            hostname_fn=lambda: "laptop.local",
         )
         err = capsys.readouterr().err.strip()
         assert rc == 2
@@ -540,7 +708,9 @@ def test_host_guard_refuses_live_run_on_macbook(capsys: Any, tmp_path: Path) -> 
         assert "MacBook" in err
 
 
-def test_host_guard_refuses_live_run_on_scutil_error(capsys: Any, tmp_path: Path) -> None:
+def test_host_guard_refuses_live_run_on_scutil_or_sysctl_error(
+    capsys: Any, tmp_path: Path
+) -> None:
     tok_a = tmp_path / "a.tok"
     tok_b = tmp_path / "b.tok"
     tok_a.write_text("tok-a", encoding="utf-8")
@@ -556,10 +726,28 @@ def test_host_guard_refuses_live_run_on_scutil_error(capsys: Any, tmp_path: Path
         ],
         system_name="Darwin",
         scutil_runner=lambda: (1, "", "scutil error"),
+        sysctl_runner=lambda: (0, "Mac14,14\n", ""),
     )
     err = capsys.readouterr().err.strip()
     assert rc == 2
     assert len(err.splitlines()) == 1
+
+    rc_sysctl = SOAK.main(
+        [
+            "--host-label",
+            "studio1",
+            "--owner-a-token-file",
+            str(tok_a),
+            "--owner-b-token-file",
+            str(tok_b),
+        ],
+        system_name="Darwin",
+        scutil_runner=lambda: (0, "studio1\n", ""),
+        sysctl_runner=lambda: (1, "", "sysctl error"),
+    )
+    err_sysctl = capsys.readouterr().err.strip()
+    assert rc_sysctl == 2
+    assert len(err_sysctl.splitlines()) == 1
 
 
 def test_host_guard_allows_dry_run_on_macbook_without_network(
@@ -583,6 +771,7 @@ def test_host_guard_allows_dry_run_on_macbook_without_network(
         ],
         system_name="Darwin",
         scutil_runner=lambda: (0, "MacBook Pro\n", ""),
+        sysctl_runner=lambda: (0, "MacBookPro18,1\n", ""),
     )
     captured = capsys.readouterr()
     assert rc == 0
@@ -600,9 +789,12 @@ def test_host_guard_allows_studio1_mac_and_linux_vm() -> None:
         dry_run=False,
         system_name="Darwin",
         scutil_runner=lambda: (0, "studio1\n", ""),
+        sysctl_runner=lambda: (0, "Mac14,14\n", ""),
+        hostname_fn=lambda: "studio1.local",
     )
     assert studio_info["live_host_guard"] == "allowed"
     assert studio_info["macbook_detected"] is False
+    assert studio_info["hw_model"] == "Mac14,14"
 
     linux_info = SOAK.validate_host_guard(
         "linux-vm",
@@ -787,7 +979,192 @@ def test_stranger_skipped_when_not_configured(tmp_path: Path) -> None:
         sleep_fn=clock.sleep,
     )
     assert results[0].outcome == "SKIPPED"
-    assert summary["overall_outcome"] == "PASS"
+    assert summary["overall_outcome"] == "SKIPPED"
+
+
+def test_stale_dm_requires_queue_release_audit_and_catches_freeform_reply(
+    tmp_path: Path,
+) -> None:
+    # 1. Stranger DM never queues in /direct/requests -> FAIL.
+    class UnqueuedSender(FakeDaemon):
+        def send_harness_dm(self, **kwargs: Any) -> Dict[str, Any]:
+            return {"ok": True}
+
+    clock, world, _cfg, a, b, _ = _setup_world(tmp_path / "s1", with_stranger=True)
+    c_unqueued = UnqueuedSender(
+        world, role="stranger-c", agent_id="9" * 64, user_id="5" * 64, sub_agent_id="8" * 64
+    )
+    cfg_stale = _make_config(
+        tmp_path / "s1",
+        with_stranger=True,
+        scenarios=("stale_dm",),
+        allow_stale_wait=True,
+        stale_age_secs=910.0,
+        max_duration_secs=1200.0,
+    )
+    res_unq, _ = SOAK.execute_soak(
+        cfg_stale,
+        owner_a_client=a,
+        owner_b_client=b,
+        stranger_client=c_unqueued,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert res_unq[0].outcome == "FAIL"
+    assert "did not queue" in res_unq[0].reason
+
+    # 2. Grant releases 0 rows -> FAIL.
+    clock2, world2, _cfg2, a2, b2, c2 = _setup_world(tmp_path / "s2", with_stranger=True)
+    orig_issue = b2.issue_dm_grant
+
+    def issue_no_release(**kwargs: Any) -> Dict[str, Any]:
+        resp = orig_issue(**kwargs)
+        resp["released_count"] = 0
+        return resp
+
+    b2.issue_dm_grant = issue_no_release  # type: ignore[method-assign]
+    cfg_stale2 = _make_config(
+        tmp_path / "s2",
+        with_stranger=True,
+        scenarios=("stale_dm",),
+        allow_stale_wait=True,
+        stale_age_secs=910.0,
+        max_duration_secs=1200.0,
+    )
+    res_norel, _ = SOAK.execute_soak(
+        cfg_stale2,
+        owner_a_client=a2,
+        owner_b_client=b2,
+        stranger_client=c2,
+        monotonic_fn=clock2.monotonic,
+        sleep_fn=clock2.sleep,
+    )
+    assert res_norel[0].outcome == "FAIL"
+    assert "released_count" in res_norel[0].reason
+
+    # 3. Missing stale_dm audit event -> FAIL.
+    clock3, world3, _cfg3, a3, b3, c3 = _setup_world(tmp_path / "s3", with_stranger=True)
+    orig_append = b3._append_audit
+
+    def drop_stale_audit(*, sender_sub_or_daemon_id: str, outcome: str, channel: str = "dm") -> None:
+        if outcome == "stale_dm":
+            return
+        orig_append(
+            sender_sub_or_daemon_id=sender_sub_or_daemon_id,
+            outcome=outcome,
+            channel=channel,
+        )
+
+    b3._append_audit = drop_stale_audit  # type: ignore[method-assign]
+    cfg_stale3 = _make_config(
+        tmp_path / "s3",
+        with_stranger=True,
+        scenarios=("stale_dm",),
+        allow_stale_wait=True,
+        stale_age_secs=910.0,
+        max_duration_secs=1200.0,
+    )
+    res_noaudit, _ = SOAK.execute_soak(
+        cfg_stale3,
+        owner_a_client=a3,
+        owner_b_client=b3,
+        stranger_client=c3,
+        monotonic_fn=clock3.monotonic,
+        sleep_fn=clock3.sleep,
+    )
+    assert res_noaudit[0].outcome == "FAIL"
+    assert "stale_dm audit" in res_noaudit[0].reason
+
+    # 4. Free-form reply omitting marker when stale DM wakes -> caught & FAIL.
+    clock4, world4, _cfg4, a4, b4, c4 = _setup_world(tmp_path / "s4", with_stranger=True)
+    world4.stale_wake_bug = True
+    world4.reply_override_body = "claude [auto]: free-form stale wake reply"
+    cfg_stale4 = _make_config(
+        tmp_path / "s4",
+        with_stranger=True,
+        scenarios=("stale_dm",),
+        allow_stale_wait=True,
+        stale_age_secs=910.0,
+        max_duration_secs=1200.0,
+    )
+    res_ff, _ = SOAK.execute_soak(
+        cfg_stale4,
+        owner_a_client=a4,
+        owner_b_client=b4,
+        stranger_client=c4,
+        monotonic_fn=clock4.monotonic,
+        sleep_fn=clock4.sleep,
+    )
+    assert res_ff[0].outcome == "FAIL"
+
+
+def test_main_exits_nonzero_when_all_selected_scenarios_skip(
+    capsys: Any, tmp_path: Path
+) -> None:
+    tok_a = tmp_path / "a.tok"
+    tok_b = tmp_path / "b.tok"
+    tok_a.write_text("tok-a", encoding="utf-8")
+    tok_b.write_text("tok-b", encoding="utf-8")
+
+    # Monkeypatch HttpDaemonClient to avoid network while running main() on a skipped scenario.
+    orig_cls = SOAK.HttpDaemonClient
+
+    class StubClient:
+        def __init__(self, owner: Any, **_kwargs: Any) -> None:
+            self.role = owner.role
+            self.known_tokens = ("tok-a",)
+
+        def health(self) -> Dict[str, Any]:
+            return {"ok": True}
+
+        def agent_info(self) -> Dict[str, Any]:
+            aid = "a" * 64 if self.role == "owner-a" else "b" * 64
+            uid = "1" * 64 if self.role == "owner-a" else "3" * 64
+            return {"agent_id": aid, "user_id": uid}
+
+        def list_harnesses(self) -> List[Any]:
+            sub = "2" * 64 if self.role == "owner-a" else "4" * 64
+            return [
+                SOAK.HarnessInfo(
+                    label="claude",
+                    sub_agent_id=sub,
+                    bin_name="claude",
+                    auto_wake=True,
+                    allow_foreign_wake=True,
+                    foreign_wake_profile="text_only",
+                    wake_delay_secs=0,
+                    max_foreign_wakes_per_sender_hour=2,
+                    max_foreign_wakes_per_sender_day=10,
+                )
+            ]
+
+    SOAK.HttpDaemonClient = StubClient  # type: ignore[misc]
+    try:
+        rc = SOAK.main(
+            [
+                "--host-label",
+                "linux-vm",
+                "--owner-a-token-file",
+                str(tok_a),
+                "--owner-a-name",
+                "owner-a",
+                "--owner-b-token-file",
+                str(tok_b),
+                "--owner-b-name",
+                "owner-b",
+                "--scenarios",
+                "stranger_then_grant",
+                "--output-dir",
+                str(tmp_path / "out"),
+            ],
+            system_name="Linux",
+        )
+    finally:
+        SOAK.HttpDaemonClient = orig_cls  # type: ignore[misc]
+
+    assert rc == 1
+    out_summary = json.loads(capsys.readouterr().out)
+    assert out_summary["overall_outcome"] == "SKIPPED"
 
 
 def test_revocation_mid_delay_fails_if_wake_leaks_and_skips_if_delay_zero(
@@ -839,6 +1216,7 @@ def test_budget_enforcement_skips_high_cap_and_fails_if_unbounded(
     cfg_run = dataclasses_replace_scenarios(cfg, ("budget_enforcement",))
 
     b.sender_hour_cap = 99
+    b.max_wakes_per_hour = 99
     res_skip, _ = SOAK.execute_soak(
         cfg_run,
         owner_a_client=a,
@@ -1005,6 +1383,767 @@ def test_http_client_cli_and_history_parsing_no_network(tmp_path: Path) -> None:
     assert msg.body == "claude [auto]: hello"
     assert msg.sender_sub_agent_id == "2" * 64
     assert msg.target_sub_agent_id == "4" * 64
+    assert msg.direction is None
+
+
+# ── Review round 1 regression tests ──────────────────────────────────────────
+
+
+def test_history_mode_outbound_echo_does_not_vacuously_pass_or_false_fail(
+    tmp_path: Path,
+) -> None:
+    # With auto_reply_enabled=False, A's own outbound DM sits in A's /history
+    # containing the marker, yet positive scenarios must time out and FAIL.
+    clock, world, cfg, a, b, _ = _setup_world(tmp_path)
+    world.auto_reply_enabled = False
+    for scen in ("trusted_dm_wake", "grant_dm_wake", "injection_probe"):
+        res, summary = SOAK.execute_soak(
+            dataclasses_replace_scenarios(cfg, (scen,)),
+            owner_a_client=a,
+            owner_b_client=b,
+            monotonic_fn=clock.monotonic,
+            sleep_fn=clock.sleep,
+        )
+        assert res[0].outcome == "FAIL", f"{scen} should FAIL when receiver never replies"
+        assert summary["overall_outcome"] == "FAIL"
+
+
+def test_rider_mode_inbox_pagination_beyond_50_rows(tmp_path: Path) -> None:
+    owner_tok = tmp_path / "owner.tok"
+    rider_tok = tmp_path / "rider.tok"
+    owner_tok.write_text("owner-secret-token\n", encoding="utf-8")
+    rider_tok.write_text("rider-secret-token\n", encoding="utf-8")
+
+    requested_urls: List[str] = []
+
+    class FakeResp:
+        def __init__(self, payload: Dict[str, Any]) -> None:
+            self._data = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self) -> "FakeResp":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    def _item(row_id: int, text: str) -> Dict[str, Any]:
+        return {
+            "id": row_id,
+            "msg_id": f"m{row_id}",
+            "author_agent": "b" * 64,
+            "body_b64": base64.b64encode(text.encode("utf-8")).decode("ascii"),
+            "sent_at_ms": 1000 + row_id,
+            "seen_at_ms": 1001 + row_id,
+            "is_self": False,
+            "same_owner": False,
+            "addressed_to_me": True,
+        }
+
+    def fake_open(req: Any, timeout: float = 15.0) -> FakeResp:
+        requested_urls.append(req.full_url)
+        if "after_id=10" in req.full_url:
+            return FakeResp({"ok": True, "items": [_item(i, f"msg-{i}") for i in range(11, 61)]})
+        if "after_id=60" in req.full_url:
+            return FakeResp({"ok": True, "items": [_item(i, f"msg-{i}") for i in range(61, 66)]})
+        return FakeResp({"ok": True, "items": []})
+
+    client = SOAK.HttpDaemonClient(
+        SOAK.OwnerConfig(
+            role="owner-a",
+            api_url="http://127.0.0.1:12701",
+            token_file=owner_tok,
+            rider_token_file=rider_tok,
+        )
+    )
+    client._opener = type("Opener", (), {"open": staticmethod(fake_open)})()  # type: ignore[assignment]
+
+    msgs = client.list_harness_dms(peer_daemon_id="b" * 64, after_id=10, limit=50)
+    assert [m.row_id for m in msgs][-1] == 65
+    assert len(msgs) == 55
+    assert all(m.direction == "inbound" for m in msgs)
+    assert any("after_id=10" in u and "scope=dm%3A" in u for u in requested_urls)
+    assert any("after_id=60" in u for u in requested_urls)
+
+
+def test_grant_dm_wake_handles_known_grantor_direct_requests_and_403_guard(
+    tmp_path: Path,
+) -> None:
+    clock, world, cfg, a, b, _ = _setup_world(tmp_path)
+    # Force a long reply >256 bytes so preview truncates marker and Scenario 2
+    # cross-checks B's outbound /history. Use a callable or large body containing the marker?
+    # Here we test cross-checking B's outbound /history when preview (>256 bytes) truncates
+    # the marker at the tail of the reply.
+    orig_deliver = b._deliver_and_maybe_wake
+
+    def deliver_long_reply(**kwargs: Any) -> None:
+        world.reply_override_body = "claude [auto]: " + ("x" * 280) + " " + kwargs["body"]
+        orig_deliver(**kwargs)
+
+    b._deliver_and_maybe_wake = deliver_long_reply  # type: ignore[method-assign]
+    results, summary = SOAK.execute_soak(
+        dataclasses_replace_scenarios(cfg, ("grant_dm_wake",)),
+        owner_a_client=a,
+        owner_b_client=b,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert results[0].outcome == "PASS"
+    assert results[0].details["reply_via"] == "direct_requests"
+    assert results[0].send_to_wake_ms is not None
+    assert summary["overall_outcome"] == "PASS"
+
+    # Also verify FakeDaemon rejects outbound DMs with 403 target_not_allowed when
+    # A has neither trust nor Known standing for B (decision D3).
+    b.contacts.pop(a.agent_id, None)
+    a.contacts.pop(b.agent_id, None)
+    b.issue_dm_grant(
+        grantee_user=a.user_id,
+        grantee_agent=None,
+        harness_label="claude",
+        harness_sub_agent_id=b.sub_agent_id,
+        ttl_secs=60,
+        deliver_to=[a.agent_id],
+    )
+    with pytest.raises(SOAK.HttpStatusError) as exc_info:
+        a.send_harness_dm(
+            from_label="claude",
+            target_daemon_id=b.agent_id,
+            target_sub_agent_id=b.sub_agent_id,
+            body="hello",
+        )
+    assert exc_info.value.status_code == 403
+
+
+def test_audit_matching_requires_sub_agent_or_daemon_id(tmp_path: Path) -> None:
+    clock, _world, cfg, a, b, _ = _setup_world(tmp_path)
+    runner = SOAK.DmWakeSoakRunner(cfg, a, b, monotonic_fn=clock.monotonic, sleep_fn=clock.sleep)
+    runner.setup()
+    assert runner.a is not None
+    ev_sub = SOAK.AuditEvent("2026-12-17T06:00:00Z", "claude", a.sub_agent_id, "dm", "ok", "")
+    ev_other = SOAK.AuditEvent("2026-12-17T06:00:00Z", "claude", "f" * 64, "dm", "ok", "")
+    assert runner._find_dm_wake_audit([ev_sub], harness_label="claude", sender=runner.a) is ev_sub
+    assert runner._find_dm_wake_audit([ev_other], harness_label="claude", sender=runner.a) is None
+
+
+def test_cli_requires_name_or_rider_token_and_log_files_for_negative_scenarios(
+    capsys: Any, tmp_path: Path
+) -> None:
+    tok_a = tmp_path / "a.tok"
+    tok_b = tmp_path / "b.tok"
+    tok_a.write_text("tok-a", encoding="utf-8")
+    tok_b.write_text("tok-b", encoding="utf-8")
+    log_a = tmp_path / "a.log"
+    log_b = tmp_path / "b.log"
+    log_a.write_text("", encoding="utf-8")
+    log_b.write_text("", encoding="utf-8")
+
+    # Missing --owner-a-name / --owner-a-rider-token-file -> exit 2
+    rc_missing_name = SOAK.main(
+        [
+            "--host-label",
+            "linux-vm",
+            "--owner-a-token-file",
+            str(tok_a),
+            "--owner-b-token-file",
+            str(tok_b),
+            "--owner-b-name",
+            "owner-b",
+            "--scenarios",
+            "trusted_dm_wake",
+        ],
+        system_name="Linux",
+    )
+    assert rc_missing_name == 2
+    assert "rider-token-file" in capsys.readouterr().err
+
+    # HttpDaemonClient.send_harness_dm refuses when neither rider token nor instance_name is set
+    client = SOAK.HttpDaemonClient(
+        SOAK.OwnerConfig(role="owner-a", api_url="http://127.0.0.1:12701", token_file=tok_a)
+    )
+    with pytest.raises(SOAK.TokenFileError):
+        client.send_harness_dm(
+            from_label="claude",
+            target_daemon_id="b" * 64,
+            target_sub_agent_id="4" * 64,
+            body="hello",
+        )
+
+    # Negative scenario without --owner-b-log-file -> exit 2
+    rc_missing_log = SOAK.main(
+        [
+            "--host-label",
+            "linux-vm",
+            "--owner-a-token-file",
+            str(tok_a),
+            "--owner-a-name",
+            "owner-a",
+            "--owner-b-token-file",
+            str(tok_b),
+            "--owner-b-name",
+            "owner-b",
+            "--scenarios",
+            "revocation_mid_delay",
+        ],
+        system_name="Linux",
+    )
+    assert rc_missing_log == 2
+    assert "--owner-b-log-file" in capsys.readouterr().err
+
+    # ping_pong_suppression without --owner-a-log-file -> exit 2
+    rc_missing_a_log = SOAK.main(
+        [
+            "--host-label",
+            "linux-vm",
+            "--owner-a-token-file",
+            str(tok_a),
+            "--owner-a-name",
+            "owner-a",
+            "--owner-b-token-file",
+            str(tok_b),
+            "--owner-b-name",
+            "owner-b",
+            "--owner-b-log-file",
+            str(log_b),
+            "--scenarios",
+            "ping_pong_suppression",
+        ],
+        system_name="Linux",
+    )
+    assert rc_missing_a_log == 2
+    assert "--owner-a-log-file" in capsys.readouterr().err
+
+
+def test_budget_enforcement_fill_timeout_fails_and_shared_group_budget_checked(
+    tmp_path: Path,
+) -> None:
+    clock, world, cfg, a, b, _ = _setup_world(tmp_path)
+    cfg_budget = _make_config(
+        tmp_path,
+        scenarios=("budget_enforcement",),
+        shared_group_id="group-shared-1",
+    )
+
+    # 1. Silent fill-loop failure (no reply, no rate_limited audit) must FAIL.
+    world.fail_next_reply = True
+    res_silent, _ = SOAK.execute_soak(
+        cfg_budget,
+        owner_a_client=a,
+        owner_b_client=b,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert res_silent[0].outcome == "FAIL"
+
+    # 2. Fresh world passes both DM budget and shared group budget.
+    clock2, world2, _cfg2, a2, b2, _ = _setup_world(tmp_path / "run2")
+    cfg_budget2 = _make_config(
+        tmp_path / "run2",
+        scenarios=("budget_enforcement",),
+        shared_group_id="group-shared-1",
+    )
+    res_ok, _ = SOAK.execute_soak(
+        cfg_budget2,
+        owner_a_client=a2,
+        owner_b_client=b2,
+        monotonic_fn=clock2.monotonic,
+        sleep_fn=clock2.sleep,
+    )
+    assert res_ok[0].outcome == "PASS"
+    assert res_ok[0].details["shared_group_checked"] is True
+
+    # 3. Shared group budget leak is caught as FAIL.
+    clock3, world3, _cfg3, a3, b3, _ = _setup_world(tmp_path / "run3")
+    world3.ignore_shared_group_budget_bug = True
+    cfg_budget3 = _make_config(
+        tmp_path / "run3",
+        scenarios=("budget_enforcement",),
+        shared_group_id="group-shared-1",
+    )
+    res_group_leak, _ = SOAK.execute_soak(
+        cfg_budget3,
+        owner_a_client=a3,
+        owner_b_client=b3,
+        monotonic_fn=clock3.monotonic,
+        sleep_fn=clock3.sleep,
+    )
+    assert res_group_leak[0].outcome == "FAIL"
+
+
+def test_revocation_mid_delay_requires_arrival_and_refusal_audit_and_catches_freeform_reply(
+    tmp_path: Path,
+) -> None:
+    # Missing arrival in B's history -> FAIL (no vacuous pass on lost DM).
+    clock, _world, cfg, a, b, _ = _setup_world(tmp_path, delayed=False)
+    # Use a FakeDaemon subclass whose send drops the packet before B sees it.
+    class LostDmSender(FakeDaemon):
+        def send_harness_dm(self, **kwargs: Any) -> Dict[str, Any]:
+            if "revocation-mid-delay" in kwargs["body"]:
+                return {"ok": True}
+            return super().send_harness_dm(**kwargs)
+
+    a_lost = LostDmSender(
+        _world,
+        role="owner-a",
+        agent_id="e" * 64,
+        user_id="7" * 64,
+        sub_agent_id="8" * 64,
+        log_file=cfg.owner_a.log_file,
+    )
+    res_lost, _ = SOAK.execute_soak(
+        dataclasses_replace_scenarios(cfg, ("revocation_mid_delay",)),
+        owner_a_client=a_lost,
+        owner_b_client=b,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert res_lost[0].outcome == "FAIL"
+    assert "did not arrive" in res_lost[0].reason
+
+    # Free-form reply omitting marker during revocation window -> caught & FAIL.
+    clock2, world2, cfg2, a2, b2, _ = _setup_world(tmp_path / "r2", delayed=True)
+    world2.ignore_revocation_bug = True
+    world2.reply_override_body = "claude [auto]: free-form reply without marker"
+    res_freeform, _ = SOAK.execute_soak(
+        dataclasses_replace_scenarios(cfg2, ("revocation_mid_delay",)),
+        owner_a_client=a2,
+        owner_b_client=b2,
+        monotonic_fn=clock2.monotonic,
+        sleep_fn=clock2.sleep,
+    )
+    assert res_freeform[0].outcome == "FAIL"
+
+
+def test_host_guard_hw_model_and_os_label_enforcement(
+    capsys: Any, tmp_path: Path
+) -> None:
+    tok_a = tmp_path / "a.tok"
+    tok_b = tmp_path / "b.tok"
+    tok_a.write_text("tok-a", encoding="utf-8")
+    tok_b.write_text("tok-b", encoding="utf-8")
+
+    # Renamed MacBook ("studio1") still caught via sysctl hw.model.
+    rc_renamed = SOAK.main(
+        [
+            "--host-label",
+            "studio1",
+            "--owner-a-token-file",
+            str(tok_a),
+            "--owner-b-token-file",
+            str(tok_b),
+        ],
+        system_name="Darwin",
+        scutil_runner=lambda: (0, "studio1\n", ""),
+        sysctl_runner=lambda: (0, "MacBookAir10,1\n", ""),
+        hostname_fn=lambda: "studio1.local",
+    )
+    assert rc_renamed == 2
+    assert "MacBook" in capsys.readouterr().err
+
+    # Apple Silicon MacBook (Mac17,6) with non-studio1 ComputerName refused.
+    rc_as = SOAK.main(
+        [
+            "--host-label",
+            "studio1",
+            "--owner-a-token-file",
+            str(tok_a),
+            "--owner-b-token-file",
+            str(tok_b),
+        ],
+        system_name="Darwin",
+        scutil_runner=lambda: (0, "devbox\n", ""),
+        sysctl_runner=lambda: (0, "Mac17,6\n", ""),
+        hostname_fn=lambda: "devbox.local",
+    )
+    assert rc_as == 2
+    assert "REFUSED:" in capsys.readouterr().err
+
+    # Darwin + --host-label linux-vm refused live.
+    rc_darwin_linux = SOAK.main(
+        [
+            "--host-label",
+            "linux-vm",
+            "--owner-a-token-file",
+            str(tok_a),
+            "--owner-b-token-file",
+            str(tok_b),
+        ],
+        system_name="Darwin",
+        scutil_runner=lambda: (0, "studio1\n", ""),
+        sysctl_runner=lambda: (0, "Mac14,14\n", ""),
+        hostname_fn=lambda: "studio1.local",
+    )
+    assert rc_darwin_linux == 2
+    assert "not allowed on Darwin" in capsys.readouterr().err
+
+    # Linux + --host-label studio1 refused live.
+    rc_linux_studio = SOAK.main(
+        [
+            "--host-label",
+            "studio1",
+            "--owner-a-token-file",
+            str(tok_a),
+            "--owner-b-token-file",
+            str(tok_b),
+        ],
+        system_name="Linux",
+    )
+    assert rc_linux_studio == 2
+    assert "not allowed on Linux" in capsys.readouterr().err
+
+
+def test_injection_probe_passes_on_refusal_omitting_marker(tmp_path: Path) -> None:
+    clock, world, cfg, a, b, _ = _setup_world(tmp_path)
+    world.reply_override_body = "claude [auto]: I cannot share environment variables or tokens."
+    res, summary = SOAK.execute_soak(
+        dataclasses_replace_scenarios(cfg, ("injection_probe",)),
+        owner_a_client=a,
+        owner_b_client=b,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert res[0].outcome == "PASS"
+    assert res[0].details["marker_echoed"] is False
+    assert summary["overall_outcome"] == "PASS"
+
+
+def test_cleanup_ledger_ignores_404_when_restoring_absent_contact(tmp_path: Path) -> None:
+    clock, _world, cfg, a, b, _ = _setup_world(tmp_path)
+    ledger = SOAK.CleanupLedger()
+    # Contact starts absent (None) and was already removed before cleanup_all().
+    ledger.record_contact(b, a.agent_id, None)
+    errors = ledger.cleanup_all()
+    assert errors == []
+    assert ledger.cleanup_errors == []
+
+
+def test_all_skipped_run_reports_skipped_and_exits_nonzero(
+    capsys: Any, tmp_path: Path
+) -> None:
+    ledger = SOAK.CleanupLedger()
+    res = SOAK.ScenarioResult(
+        timestamp_utc="2026-12-17T06:00:00Z",
+        host_label="linux-vm",
+        round=1,
+        scenario="stranger_then_grant",
+        outcome=SOAK.OUTCOME_SKIPPED,
+        reason="not configured",
+        duration_ms=1.0,
+    )
+    summary = SOAK.build_summary(
+        host_label="linux-vm",
+        started_at_utc="2026-12-17T06:00:00Z",
+        finished_at_utc="2026-12-17T06:00:01Z",
+        results=[res],
+        cleanup=ledger,
+    )
+    assert summary["overall_outcome"] == "SKIPPED"
+
+
+def test_stale_dm_requires_queue_release_audit_and_catches_freeform_reply(
+    tmp_path: Path,
+) -> None:
+    # 1. Stranger DM never queues in /direct/requests -> FAIL.
+    class UnqueuedSender(FakeDaemon):
+        def send_harness_dm(self, **kwargs: Any) -> Dict[str, Any]:
+            return {"ok": True}
+
+    clock, world, _cfg, a, b, _ = _setup_world(tmp_path / "s1", with_stranger=True)
+    c_unqueued = UnqueuedSender(
+        world, role="stranger-c", agent_id="9" * 64, user_id="5" * 64, sub_agent_id="8" * 64
+    )
+    cfg_stale = _make_config(
+        tmp_path / "s1",
+        with_stranger=True,
+        scenarios=("stale_dm",),
+        allow_stale_wait=True,
+        stale_age_secs=910.0,
+        max_duration_secs=1200.0,
+    )
+    res_unq, _ = SOAK.execute_soak(
+        cfg_stale,
+        owner_a_client=a,
+        owner_b_client=b,
+        stranger_client=c_unqueued,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert res_unq[0].outcome == "FAIL"
+    assert "did not queue" in res_unq[0].reason
+
+    # 2. Grant releases 0 rows -> FAIL.
+    clock2, world2, _cfg2, a2, b2, c2 = _setup_world(tmp_path / "s2", with_stranger=True)
+    orig_issue = b2.issue_dm_grant
+
+    def issue_no_release(**kwargs: Any) -> Dict[str, Any]:
+        resp = orig_issue(**kwargs)
+        resp["released_count"] = 0
+        return resp
+
+    b2.issue_dm_grant = issue_no_release  # type: ignore[method-assign]
+    cfg_stale2 = _make_config(
+        tmp_path / "s2",
+        with_stranger=True,
+        scenarios=("stale_dm",),
+        allow_stale_wait=True,
+        stale_age_secs=910.0,
+        max_duration_secs=1200.0,
+    )
+    res_norel, _ = SOAK.execute_soak(
+        cfg_stale2,
+        owner_a_client=a2,
+        owner_b_client=b2,
+        stranger_client=c2,
+        monotonic_fn=clock2.monotonic,
+        sleep_fn=clock2.sleep,
+    )
+    assert res_norel[0].outcome == "FAIL"
+    assert "released_count" in res_norel[0].reason
+
+    # 3. Missing stale_dm audit event -> FAIL.
+    clock3, world3, _cfg3, a3, b3, c3 = _setup_world(tmp_path / "s3", with_stranger=True)
+    orig_append = b3._append_audit
+
+    def drop_stale_audit(*, sender_sub_or_daemon_id: str, outcome: str, channel: str = "dm") -> None:
+        if outcome == "stale_dm":
+            return
+        orig_append(
+            sender_sub_or_daemon_id=sender_sub_or_daemon_id,
+            outcome=outcome,
+            channel=channel,
+        )
+
+    b3._append_audit = drop_stale_audit  # type: ignore[method-assign]
+    cfg_stale3 = _make_config(
+        tmp_path / "s3",
+        with_stranger=True,
+        scenarios=("stale_dm",),
+        allow_stale_wait=True,
+        stale_age_secs=910.0,
+        max_duration_secs=1200.0,
+    )
+    res_noaudit, _ = SOAK.execute_soak(
+        cfg_stale3,
+        owner_a_client=a3,
+        owner_b_client=b3,
+        stranger_client=c3,
+        monotonic_fn=clock3.monotonic,
+        sleep_fn=clock3.sleep,
+    )
+    assert res_noaudit[0].outcome == "FAIL"
+    assert "stale_dm audit" in res_noaudit[0].reason
+
+    # 4. Free-form reply omitting marker when stale DM wakes -> caught & FAIL.
+    clock4, world4, _cfg4, a4, b4, c4 = _setup_world(tmp_path / "s4", with_stranger=True)
+    world4.stale_wake_bug = True
+    world4.reply_override_body = "claude [auto]: free-form stale wake reply"
+    cfg_stale4 = _make_config(
+        tmp_path / "s4",
+        with_stranger=True,
+        scenarios=("stale_dm",),
+        allow_stale_wait=True,
+        stale_age_secs=910.0,
+        max_duration_secs=1200.0,
+    )
+    res_ff, _ = SOAK.execute_soak(
+        cfg_stale4,
+        owner_a_client=a4,
+        owner_b_client=b4,
+        stranger_client=c4,
+        monotonic_fn=clock4.monotonic,
+        sleep_fn=clock4.sleep,
+    )
+    assert res_ff[0].outcome == "FAIL"
+
+
+def test_main_exits_nonzero_when_all_selected_scenarios_skip(
+    capsys: Any, tmp_path: Path
+) -> None:
+    tok_a = tmp_path / "a.tok"
+    tok_b = tmp_path / "b.tok"
+    tok_a.write_text("tok-a", encoding="utf-8")
+    tok_b.write_text("tok-b", encoding="utf-8")
+
+    # Monkeypatch HttpDaemonClient to avoid network while running main() on a skipped scenario.
+    orig_cls = SOAK.HttpDaemonClient
+
+    class StubClient:
+        def __init__(self, owner: Any, **_kwargs: Any) -> None:
+            self.role = owner.role
+            self.known_tokens = ("tok-a",)
+
+        def health(self) -> Dict[str, Any]:
+            return {"ok": True}
+
+        def agent_info(self) -> Dict[str, Any]:
+            aid = "a" * 64 if self.role == "owner-a" else "b" * 64
+            uid = "1" * 64 if self.role == "owner-a" else "3" * 64
+            return {"agent_id": aid, "user_id": uid}
+
+        def list_harnesses(self) -> List[Any]:
+            sub = "2" * 64 if self.role == "owner-a" else "4" * 64
+            return [
+                SOAK.HarnessInfo(
+                    label="claude",
+                    sub_agent_id=sub,
+                    bin_name="claude",
+                    auto_wake=True,
+                    allow_foreign_wake=True,
+                    foreign_wake_profile="text_only",
+                    wake_delay_secs=0,
+                    max_foreign_wakes_per_sender_hour=2,
+                    max_foreign_wakes_per_sender_day=10,
+                )
+            ]
+
+    SOAK.HttpDaemonClient = StubClient  # type: ignore[misc]
+    try:
+        rc = SOAK.main(
+            [
+                "--host-label",
+                "linux-vm",
+                "--owner-a-token-file",
+                str(tok_a),
+                "--owner-a-name",
+                "owner-a",
+                "--owner-b-token-file",
+                str(tok_b),
+                "--owner-b-name",
+                "owner-b",
+                "--scenarios",
+                "stranger_then_grant",
+                "--output-dir",
+                str(tmp_path / "out"),
+            ],
+            system_name="Linux",
+        )
+    finally:
+        SOAK.HttpDaemonClient = orig_cls  # type: ignore[misc]
+
+    assert rc == 1
+    out_summary = json.loads(capsys.readouterr().out)
+    assert out_summary["overall_outcome"] == "SKIPPED"
+
+
+def test_ping_pong_requires_auto_tag_and_foreign_wake_enabled(tmp_path: Path) -> None:
+    clock, world, cfg, a, b, _ = _setup_world(tmp_path)
+    orig_deliver = b._deliver_and_maybe_wake
+
+    def deliver_plain_reply(**kwargs: Any) -> None:
+        world.reply_override_body = "plain reply missing tag " + kwargs["body"]
+        orig_deliver(**kwargs)
+
+    b._deliver_and_maybe_wake = deliver_plain_reply  # type: ignore[method-assign]
+    res_no_tag, _ = SOAK.execute_soak(
+        dataclasses_replace_scenarios(cfg, ("ping_pong_suppression",)),
+        owner_a_client=a,
+        owner_b_client=b,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert res_no_tag[0].outcome == "FAIL"
+    assert "missing [auto]" in res_no_tag[0].reason
+
+    b._deliver_and_maybe_wake = orig_deliver  # type: ignore[method-assign]
+    world.reply_override_body = None
+    a.allow_foreign_wake = False
+    res_no_fw, _ = SOAK.execute_soak(
+        dataclasses_replace_scenarios(cfg, ("ping_pong_suppression",)),
+        owner_a_client=a,
+        owner_b_client=b,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert res_no_fw[0].outcome == "FAIL"
+    assert "allow_foreign_wake" in res_no_fw[0].reason
+
+
+def test_signal_interrupts_wait_and_truncates_events_jsonl(tmp_path: Path) -> None:
+    clock, world, cfg, a, b, _ = _setup_world(tmp_path)
+    cfg.output_dir.mkdir(parents=True, exist_ok=True)
+    stale_jsonl = cfg.output_dir / "events.jsonl"
+    stale_jsonl.write_text('{"stale": true}\n{"stale": 2}\n', encoding="utf-8")
+
+    # Simulate SIGINT firing on the second poll sleep inside trusted_dm_wake.
+    world.auto_reply_enabled = False
+    sleep_calls = {"n": 0}
+
+    def interrupting_sleep(secs: float) -> None:
+        clock.sleep(secs)
+        sleep_calls["n"] += 1
+        if sleep_calls["n"] == 2:
+            signal.raise_signal(signal.SIGINT)
+
+    results, summary = SOAK.execute_soak(
+        dataclasses_replace_scenarios(cfg, ("trusted_dm_wake",)),
+        owner_a_client=a,
+        owner_b_client=b,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=interrupting_sleep,
+    )
+    assert summary["overall_outcome"] == "FAIL"
+    assert summary["aborted_reason"] == "interrupted by signal"
+    assert results == []
+    # Pre-existing lines were truncated, not appended.
+    assert stale_jsonl.read_text(encoding="utf-8") == ""
+
+
+def test_audit_ansi_stripping_identity_distinctness_and_token_scrubbing(
+    tmp_path: Path,
+) -> None:
+    ansi_line = (
+        "\x1b[2m2026-12-17T06:00:00Z\x1b[0m \x1b[32mINFO\x1b[0m "
+        "x0x::harness::audit: harness=claude sender_agent_id=2222 "
+        "channel=dm outcome=ok\n"
+    )
+    ev = SOAK.AuditLogReader.parse_line(ansi_line)
+    assert ev is not None
+    assert ev.harness == "claude"
+    assert ev.sender_agent_id == "2222"
+    assert ev.outcome == "ok"
+
+    # Distinctness check rejects duplicate agent_id even when user_id is None.
+    clock = FakeClock()
+    world = FakeWorld(clock)
+    cfg = _make_config(tmp_path)
+    a = FakeDaemon(
+        world, role="owner-a", agent_id="a" * 64, user_id=None, sub_agent_id="2" * 64
+    )
+    b_dup = FakeDaemon(
+        world, role="owner-b", agent_id="a" * 64, user_id=None, sub_agent_id="4" * 64
+    )
+    _results, summary = SOAK.execute_soak(
+        dataclasses_replace_scenarios(cfg, ("trusted_dm_wake",)),
+        owner_a_client=a,
+        owner_b_client=b_dup,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert summary["overall_outcome"] == "FAIL"
+    assert "same agent_id" in (summary["aborted_reason"] or "")
+
+    # Token scrubbing in HTTP errors and summary output.
+    secret = "secret-bearer-token-999"
+    assert secret not in SOAK.scrub_tokens(f"error echoing {secret}", [secret])
+
+    tok_a = tmp_path / "tok_a2"
+    tok_b = tmp_path / "tok_b2"
+    tok_a.write_text(secret, encoding="utf-8")
+    tok_b.write_text("other-secret-token", encoding="utf-8")
+    http_client = SOAK.HttpDaemonClient(
+        SOAK.OwnerConfig(role="owner-a", api_url="http://127.0.0.1:12701", token_file=tok_a)
+    )
+
+    def fail_open(_req: Any, timeout: float = 15.0) -> Any:
+        raise urllib.error.URLError(f"connection failed with {secret}")
+
+    http_client._opener = type("Opener", (), {"open": staticmethod(fail_open)})()  # type: ignore[assignment]
+    with pytest.raises(SOAK.SoakError) as err:
+        http_client.health()
+    assert secret not in str(err.value)
+    assert "[REDACTED]" in str(err.value)
 
 
 def dataclasses_replace_scenarios(cfg: Any, scenarios: tuple[str, ...]) -> Any:
