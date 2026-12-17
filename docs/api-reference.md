@@ -1369,11 +1369,11 @@ All `/rider/*` routes require a rider bearer token in the `Authorization` header
 
 - **`GET /rider/inbox` and `POST /rider/inbox/ack`:** Rider DMs require `dm:read` in addition to `inbox:read` and are visible only when the sending rider's certificate `UserId` matches the sending daemon's verified owner and the row passes revocation/delivery-gate checks. `limit` accepts `1..=100` (default `50`); the `x0x mcp` `x0x_inbox` tool aligns its JSON schema `limit` maximum from `200` to `100` to match the server cap (strict JSON-schema clients reject `101..=200` locally, whereas the server already clamped to `100`). `POST /rider/inbox/ack` clamps `up_to_id` (`latest_visible_id_for_rider`) using the same owner, revocation, and delivery-gate filters and stops before any `Busy` or resync-held row so `up_to_id: u64::MAX` cannot probe hidden row ids.
 - **`GET /rider/events`:** Advances `high_water` past `Unverified` rows (rows whose sending daemon lacks a verified owner certificate yet) so later verified rows are never head-of-line blocked, while tracking up to `256` deferred rows per stream (aged out after 10 minutes or grant expiry) and re-evaluating them on a matching `VerifiedCertificate` event or a 30-second fallback tick so late-verified rows still appear on the open stream. Rows withheld during `Busy` evidence or an active `revocation_resync_required()` hold keep `high_water` behind them and deliver once the hold clears. Because late-verified deferred rows keep their original history row id when emitted after newer rows, clients **must not** assume SSE `id:` values on `/rider/events` are monotonic.
-- **`POST /rider/dm/send`:** Verifies `dm:send` scope and the rider's delegation capability, then enforces the owner's DM allow policy (`require_owner_allows_dm`) and binds delivery to the admitted target machine when one is named (`send_direct_bound_to_machine`). Typed refusal responses:
+- **`POST /rider/dm/send`:** CLI: `x0x harness dm --as <LABEL> [--auto] (<target> | <daemon_agent_id> <target_sub_agent_id>) <message...>` (`--auto` prepends `<label> [auto]: ` to suppress auto-reply wake loops). Delivery is synchronous and acknowledged, requiring the target daemon to be online (returns `502` if offline; offline queueing for rider DMs is post-launch). By contrast, room posts (`POST /groups/:id/secure/send` / `x0x harness send`) are unacknowledged gossip cached in memory for about a minute. Verifies `dm:send` scope and the rider's delegation capability, then enforces the owner's DM allow policy (`require_owner_allows_dm`) and binds delivery to the admitted target machine when one is named (`send_direct_bound_to_machine`). Admits this daemon, a same-owner agent, a `Trusted` or pinned contact, a holder of an active issued `dm` `ShareGrant`, or a target daemon covered by an active, unrevoked received `dm` `ShareGrant` whose verified grantor is a `Known` or `Trusted` contact on this daemon. On the received-grant path, `grant_covers_target` checks only `grant.agents.contains(target_daemon)` (covering that daemon and its non-blocked, non-revoked riders; a grant naming only a sub-agent without `target_daemon` does not cover the target, and per-harness scoping is enforced on the receiver's inbound wake side rather than outbound `POST /rider/dm/send`). A received grant does not promote inbound DMs on the grantee's daemon. Blocked contacts, revoked agents/machines, and `revocation_resync_required` still fail closed. Typed refusal responses:
   - `403` `"reason": "delegation_dm_denied"` — rider delegation does not authorize `dm:send` (or is expired/invalid)
-  - `403` `"reason": "target_blocked"` — target daemon is `Blocked` or revoked (agent, contact, machine, or agent-machine binding)
+  - `403` `"reason": "target_blocked"` — target daemon or `target_sub_agent_id` is `Blocked` or revoked (agent, sub-agent, contact, machine, or agent-machine binding)
   - `403` `"reason": "target_machine_mismatch"` — target daemon is pinned to a machine that no authority store names for it
-  - `403` `"reason": "target_not_allowed"` — target daemon is not this daemon, a `Trusted` contact, a same-owner agent, or a current `Dm` ShareGrant holder
+  - `403` `"reason": "target_not_allowed"` — target daemon is not this daemon, a `Trusted` contact, a same-owner agent, covered by an active issued `Dm` ShareGrant, or covered by an active received `Dm` ShareGrant from a `Known` or `Trusted` grantor
   - `503` `"reason": "trust_evidence_busy"` — owner trust evidence is contended or revocation state requires resync (`revocation_resync_required`); retry the send
 - **Offline delivery note (`x0x harness send` vs `x0x harness dm`):** `x0x harness send` (`POST /groups/:id/send`, falling back to `POST /groups/:id/secure/send`) is a best-effort group message: there is no delivery ACK, a member offline longer than about 60 s misses it, and the sender still gets `200`. `x0x harness dm` (`POST /rider/dm/send`) is a synchronous send answering `502` on failure (not queued). For offline-tolerant delivery, the owner should use `x0x direct send` (queues up to 24 h by default on retryable failures, or `POST /direct/send` with `deliver_until_ms` and a `logical_id`).
 
@@ -1389,10 +1389,10 @@ All three routes are durable-owner only (`403` for session and rider tokens).
 
 Each harness entry on `POST /owner/harnesses` (and in `GET /owner/harnesses`) accepts wake timing and budget fields (defaults apply when omitted):
 
-- `auto_wake` (boolean, default `true`) — enables headless wakes when a mention arrives in the harness's group (`--no-auto-wake` sets `false`).
-- `wake_delay_secs` (integer seconds, default `5`) — grace window for a live session to read/ack the message in `rider_inbox.db` (or via a hook's pending ack) before headless wake starts. To prevent duplicate replies from a slow-reading live session, the supervisor re-checks inbox read state right before spawning the child CLI and again right before posting the auto-reply. On the first load of a legacy `harnesses.json` (`schema_version < 2`, including files created before `schema_version` existed), `x0xd` migrates any persisted `wake_delay_secs` equal to the legacy default `30` to `5`, logs the change at `info` level, and saves `schema_version: 2`. Any other explicit value (such as `0`, `15`, or `60`) stays unchanged, and an explicit `wake_delay_secs: 30` set via `POST /owner/harnesses` after migration stays `30` across restarts.
-- `max_wakes_per_hour` (integer, default `6`, `x0x harness enrol <LABEL> --max-wakes-per-hour <N>`) — maximum headless wakes per harness in a rolling 1-hour window; overriding above default is intended for soak/test sampling only.
-- `max_wakes_per_day` (integer, default `40`, `x0x harness enrol <LABEL> --max-wakes-per-day <N>`) — maximum headless wakes per harness in a rolling 24-hour window (per-harness FIFO queue capacity is `32`); overriding above default is intended for soak/test sampling only.
+- `auto_wake` (boolean, default `true`) — enables headless wakes when a group `@mention` or addressed DM arrives (`--no-auto-wake` sets `false`).
+- `wake_delay_secs` (integer seconds, default `5`, API-only — no CLI flag) — grace window for a live session to read/ack the message in `rider_inbox.db` (or via a hook's pending ack) before headless wake starts. To prevent duplicate replies from a slow-reading live session, the supervisor re-checks inbox read state right before spawning the child CLI and again right before posting the auto-reply. On the first load of a legacy `harnesses.json` (`schema_version < 2`, including files created before `schema_version` existed), `x0xd` migrates any persisted `wake_delay_secs` equal to the legacy default `30` to `5`, logs the change at `info` level, and saves `schema_version: 2`. Any other explicit value (such as `0`, `15`, or `60`) stays unchanged, and an explicit `wake_delay_secs: 30` set via `POST /owner/harnesses` after migration stays `30` across restarts.
+- `max_wakes_per_hour` (integer, default `6`, `x0x harness enrol <LABEL> --max-wakes-per-hour <N>`) — maximum headless wakes per harness in a rolling 1-hour window (shared across group mentions and DMs); overriding above default is intended for soak/test sampling only.
+- `max_wakes_per_day` (integer, default `40`, `x0x harness enrol <LABEL> --max-wakes-per-day <N>`) — maximum headless wakes per harness in a rolling 24-hour window (per-harness FIFO queue capacity is `32`; shared across group mentions and DMs); overriding above default is intended for soak/test sampling only. Over-cap messages stay in the inbox and never wake later.
 
 Two budget and suppression rules apply when a live session reads late:
 
@@ -1401,17 +1401,28 @@ Two budget and suppression rules apply when a live session reads late:
 
 Each harness entry on `POST /owner/harnesses` (and in `GET /owner/harnesses`) accepts cross-user wake controls and per-sender wake budgets:
 
-- `allow_foreign_wake` (boolean, defaults to `true` for `bin == "claude"` and `false` for all other harnesses on `POST /owner/harnesses` / `x0x harness enrol` / `x0x setup`; pass `--no-foreign-wake` or `"allow_foreign_wake": false` to opt out for `claude`) — master switch that allows mentions from another user's agent to trigger headless auto-wake. Existing `harnesses.json` entries that explicitly set `allow_foreign_wake: false` remain off on upgrade; however, explicitly re-running `x0x harness enrol claude` with no flags re-applies the `claude` default (`allow_foreign_wake: true`, `foreign_wake_profile: "text_only"`) unless `--no-foreign-wake` is passed (`x0x harness renew` preserves existing settings).
-- `foreign_wake_profile` (`"off"` or `"text_only"`, defaults to `"text_only"` for `bin == "claude"` and `"off"` for all other harnesses; updated via `x0x harness foreign-wake <LABEL> <text-only|off>`) — per-harness foreign wake profile.
+- `allow_foreign_wake` (boolean, defaults to `true` for profiles with a verified text-only mode — `bin == "claude"` today, with more profiles coming via the generic harness adapter — and `false` for all other harnesses on `POST /owner/harnesses` / `x0x harness enrol` / `x0x setup`; pass `--allow-foreign-wake`, `--no-foreign-wake`, or `"allow_foreign_wake": false` to override) — master switch that allows group mentions or DMs from another user's agent to trigger headless auto-wake. Legacy persisted entries missing the field load as `false`, and existing `harnesses.json` entries that explicitly set `allow_foreign_wake: false` remain off on upgrade; however, explicitly re-running `x0x harness enrol claude` with no flags re-applies the `claude` default (`allow_foreign_wake: true`, `foreign_wake_profile: "text_only"`) unless `--no-foreign-wake` is passed (`x0x harness renew` preserves existing settings). Only the local owner can change this setting; remote senders and grants cannot widen it.
+- `foreign_wake_profile` (`"off"` or `"text_only"`, defaults to `"text_only"` for profiles with a verified text-only mode — `bin == "claude"` today — and `"off"` for all other harnesses; `x0x harness enrol <LABEL> --foreign-wake-profile <off|text-only>`, or updated after enrolment via `x0x harness foreign-wake <LABEL> <text-only|off>`) — per-harness foreign wake profile.
 - `max_foreign_wakes_per_sender_hour` (integer, default `2`, API-only) — per-harness, per-sender hourly cap applied to each foreign sender daemon agent and each verified foreign sender user (when known) alongside `max_wakes_per_hour` (`6`), and pre-checked at enqueue time so exhausted foreign senders cannot fill the wake queue.
 - `max_foreign_wakes_per_sender_day` (integer, default `10`, API-only) — per-harness, per-sender daily cap applied alongside `max_wakes_per_day` (`40`).
 - `foreign_sender_overrides` (optional array of `{ "sender_agent_id": "<64-hex>", "max_wakes_per_hour": <N>, "max_wakes_per_day": <N> }`, CLI `--sender-wake-budget <AGENT_ID>:<PER_HOUR>/<PER_DAY>`, repeatable; omitted when empty) — soak/test override that raises the per-sender foreign wake budget only for the named sender on that harness. `sender_agent_id` matches either a sender daemon `AgentId` or a rider `sub_agent_id`: an override naming a daemon agent ID applies to every rider on that daemon (name the rider's `sub_agent_id` to scope an override to one rider). When the sender's owner is verified, the raised limit also applies to that sender's user budget for wakes from the overridden sender, so the overridden sender can consume that user's per-harness budget while the user's other agents remain rate-limited at the default (`2/h`, `10/day`). Shipped defaults (`2/h`, `10/day` per sender; `6/h`, `40/day` per harness) are unchanged for all other senders and harnesses, the override never bypasses the grant/revocation gate, and wakes remain bounded by `max_wakes_per_hour` and `max_wakes_per_day`. Effective limits take `max(default, override)`: an override at or below the default (`2/h`, `10/day`) has no effect and `x0x harness enrol` prints a warning to stderr. All wake budget caps on `POST /owner/harnesses` (`max_wakes_per_hour`/`day`, `max_foreign_wakes_per_sender_hour`/`day`, and `foreign_sender_overrides`) must be `1..=10000` with `day >= hour`.
 
 Cross-user headless auto-wake runs only when `auto_wake`, `allow_foreign_wake`, and `foreign_wake_profile == "text_only"` are all set, AND the sender is authorized at both enqueue time and wake time: the sender must be a `Trusted` contact or hold an active issued `ShareGrant` with `ShareCap::Dm` (grant DM access) whose `agents` set explicitly includes this harness's `sub_agent_id` (grants naming only the daemon `AgentId` never fan out to enrolled harnesses). Wake-time checks verify that the contact is not revoked/`Blocked` or machine-pin-mismatched, neither the target harness nor the sender agent/sub-agent nor machine/binding nor grant is revoked, and the daemon is not under `revocation_resync_required` (failing closed). Setting `text-only` while `allow_foreign_wake` is `false` prints a CLI warning because foreign wakes remain disabled.
 
-Only CLIs with verified tools-off flags can run foreign text-only wakes (`claude`); other CLIs fail closed without spawning and record `foreign_wake_unsupported` in `last_wake_error`. For `claude`, the supervisor runs the child in an empty `0700` temporary working directory with a scrubbed environment and passes `--safe-mode --setting-sources "" --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode plan` before `-p`. Untrusted message bodies are fenced in `<untrusted_message>...</untrusted_message>` with `<` and `>` escaped. Every foreign wake attempt or refusal emits one `x0x::harness::audit` tracing event with the harness label, sender id, profile, flags, and outcome, and never logs message bodies, replies, or tokens.
+Cross-owner wakes always run text-only, and only profiles with a verified text-only spec can run cross-owner wakes (today `claude`; more profiles come with the generic harness adapter). Custom profiles and profiles without a verified spec fail closed without spawning and record `foreign_wake_unsupported` in `last_wake_error`. For a verified profile (for example `claude`), the supervisor runs the child in an empty `0700` temporary working directory with a scrubbed environment, no tools, no MCP, and no user settings (for `claude`, `--safe-mode --setting-sources "" --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode plan` before `-p`). Untrusted message bodies are fenced in `<untrusted_message>...</untrusted_message>` with `<` and `>` escaped. Before sending a foreign auto-reply, the supervisor reloads the live registry entry (not the snapshot from wake start), drops the reply with audit outcome `refused_harness_re_enrolled` if `sub_agent_id` changed while the child ran, re-checks `auto_wake`/foreign-wake settings, sender authorization, and `cross_owner_gate` on the fresh entry, and redacts detected secrets (API/rider tokens, auth env values, PEM blocks, common key patterns) from the reply body.
 
-Refusal (`refused_*`) and rate-limit (`rate_limited*`) events on `x0x::harness::audit` are rate-limited in memory: at most one event per `(harness, sender_agent_id, outcome)` key per `300` s (bounded to `1024` keys with least-recently-used eviction) and at most `60` refusal/rate-limit lines per minute globally. When repeats were suppressed since the previous emit, the next emitted audit line carries `suppressed=<N>` with the count of suppressed repeats. Successful wakes (`outcome=ok`) and non-refusal runtime failure events are never suppressed, and opt-out drops (`allow_foreign_wake` off or `foreign_wake_profile` set to `"off"` at ingress) remain silent. Soak daemons should set `RUST_LOG="warn,x0x::harness::audit=info"` rather than a global `info` level; the `log_level` config key accepts bare log levels only (`trace`, `debug`, `info`, `warn`, `error`, see `src/bin/x0xd.rs`) and cannot filter by target.
+Every foreign wake attempt or refusal — plus `stale_dm` drops — emits an `x0x::harness::audit` tracing event with the harness label, bin/adapter, sender id, auth source (`trusted` or `grant` with grant id), isolation (`text_only` or `off`), flags, `channel=dm|group`, and outcome, and never logs message bodies, replies, or tokens. Same-owner wakes and same-owner failures do not emit `x0x::harness::audit` events; wake failures log via `tracing::error!` and update `last_wake_error`. Refusal (`refused_*`) and rate-limit (`rate_limited*`) events on `x0x::harness::audit` are rate-limited in memory: at most one event per `(harness, sender_agent_id, outcome)` key per `300` s (bounded to `1024` keys with least-recently-used eviction) and at most `60` refusal/rate-limit lines per minute globally. When repeats were suppressed since the previous emit, the next emitted audit line carries `suppressed=<N>` with the count of suppressed repeats. Successful wakes (`outcome=ok`) and non-refusal runtime failure events are never suppressed, and opt-out drops (`allow_foreign_wake` off or `foreign_wake_profile` set to `"off"` at ingress) remain silent. Soak daemons should set `RUST_LOG="warn,x0x::harness::audit=info"` rather than a global `info` level; the `log_level` config key accepts bare log levels only (`trace`, `debug`, `info`, `warn`, `error`, see `src/bin/x0xd.rs`) and cannot filter by target.
+
+**DM wake triggers and rules:**
+
+- **Triggers:** Verified `Scope::Dm` rows addressed to an enrolled harness `sub_agent_id` — `RiderDmEnvelope` (`POST /rider/dm/send` / `x0x harness dm`, same owner or another owner) and `OwnerRiderDmEnvelope` (`POST /direct/send` with `target_sub_agent_id`, same owner only) — trigger headless wake after a short delay when unread, alongside group `@mention` wakes. Plain daemon DMs without `target_sub_agent_id` go to the inbox only and never wake a harness.
+- **Deferred verification:** When a DM arrives before the sender's owner certificate is cached or while trust evidence is `Busy` / `revocation_resync_required`, the supervisor defers up to `256` rows in memory for up to `10` minutes (re-checking on verified certificate arrival or every `30` s) and re-applies the 15-minute age check once verified.
+- **Who may wake whom:** Same-owner DMs wake any enrolled harness under the same-owner lockdown. Another owner's DMs can wake any enrolled harness profile that has a verified text-only mode (today `claude`; more come with the generic harness adapter), always in text-only mode, when the sender is a `Trusted` contact or holds an active, unrevoked `dm` `ShareGrant` naming that harness (`x0x grant dm --harness <LABEL>`). Custom profiles and profiles without a verified text-only mode fail closed (`foreign_wake_unsupported`). Strangers land in `dm_requests` and never wake; rows released by approval or a grant are re-authorized and age-checked at wake time. Revocation and grant validity are checked at queue time, after the short delay, before sending a foreign reply (against the fresh registry entry), and on crash recovery.
+- **Reply by DM:** On a DM wake, the harness is instructed not to run tools or commands to reply. The daemon sends the final text reply back automatically by DM — via `x0x harness dm --as <label> --auto` for rider DMs, or `x0x direct send` prefixed with `<label> [auto]: ` for same-owner owner-to-rider DMs (`--to-rider`). Auto-replies never wake the other side.
+- **Stale DMs inbox-only:** A DM wakes a harness only when **both** its local receive time (`seen_at_ms`) **and** its authored/sent time (`sent_at_ms`, when `sent_at_ms > 0`, i.e., `min(sent_at_ms, seen_at_ms)`, falling back to `seen_at_ms` when `sent_at_ms <= 0`) are within 15 minutes (crash recovery skips rows with `seen_at_ms` older than 15 minutes directly). A DM authored long ago that arrives later — or one received over 15 minutes ago even with a future-skewed `sent_at_ms` — stays in the inbox without waking and emits an `x0x::harness::audit` event with outcome `stale_dm`. Grant-released `dm_requests` rows record `sent_at_ms = received_at_ms` (initial receipt time) and `seen_at_ms = release commit time`, and `RiderDmEnvelope`/`OwnerRiderDmEnvelope` carry no inner authored timestamp (so store-and-forward retries re-stamping the outer envelope reflect the retry time).
+- **Failure notices:** A failed DM wake logs via `tracing::error!`, updates `last_wake_error`, emits an `x0x::harness::audit` event for foreign wakes, and at most sends an owner DM. Failure notices for DM wakes are never posted to a group.
+
+See [docs/harness-dm-wake.md](harness-dm-wake.md) for a two-owner setup walkthrough.
 
 ### Owner recovery of a group (ADR 0110 §4b(1))
 
@@ -1591,7 +1602,7 @@ A `state:"local"` response (the settled case):
   | `"provisioning_pending"` | #824: startup provisioning is waiting for owner sync (at most `(rank + 1) × 90 s`) before creating a Home; transient, so poll until another state | the `elsewhere` short body with `canonical_group_id` and `local_group_id` both `null` and **no** `next_step`; poll again |
 
   `next_step` is present on both `adoption_pending` and `elsewhere`, and absent
-  from `local` and `provisioning_pending`. `"elsewhere"` is a `200` rather than a `404` so a second device
+  from `local` and `provisioning_pending`. `"elsewhere"` is a `200` rather than a `404` so another owner device
   is not misread as Home-less and does not provision a duplicate.
 
   The two `404`s are distinct: `no Home provisioned (un-owned install)` when no
@@ -1686,12 +1697,13 @@ inferred, and never a rule acting on hosting mode. **#449 remains open**: it
 closes only once the seating command is shipped, reviewed and runtime-accepted.
 No multi-device convergence or roster-merge claim is made.
 
-**Second owner device joining (#447).** A single explicit
+**Another owner device joining (#447).** A single explicit
 `POST /announce` with body `{"include_user_identity":true,"human_consent":true}`
 on the joining device is sufficient — a bodyless announce publishes the
-anonymous certificate digest, which the owner can never resolve. The consent
-is durable (#1107): after a restart the device announces with the certificate
-again, with no second announce. A join that
+anonymous certificate digest, which the owner can never resolve. That announce
+publicly and persistently publishes the `user_id`→agent link on a public topic;
+the consent is durable (#1107) and survives restarts (`x0x announce --withdraw-consent`
+stops further announces, but cannot erase earlier broadcasts). A join that
 arrives before the certificate is visible is retained in a typed `pending`
 state (`retain_pending_owner_cert_join`) and retried when the evidence lands
 (`retry_pending_owner_cert_joins`), rather than wedging. There is no
@@ -1775,26 +1787,46 @@ ruling).
 }
 ```
 
-**The first session needs a bilateral enrollment.** A daemon dials sync only
-to machines in *its own* enrolled set (minus itself), and the receiving side
-accepts a stream only from a machine *it* has enrolled. Two machines sync
-when each holds the other's enrollment — run `enroll` on **both** machines,
-each naming the other's machine id (plus itself), or no session is ever
-established. After that, enrollments and removals sync (Tier-1 kind 0x05,
-SyncV1 protocol 3, #1107): a machine enrolled or removed on one device is
-enrolled or removed on every owner device that syncs with it. A peer on
-protocol 2 does not receive them. The hosting mode and label of an owner
-issuance sync as Tier-1 kind 0x06 (SyncV1 protocol 4, #2182); a peer on
-protocol 3 or 2 does not receive them.
+**Pairing a new machine into the set.** A daemon dials sync only to machines in
+*its own* enrolled set (minus itself), and the receiving side accepts a `SyncV1`
+stream only from a machine *it* has enrolled. To link a new machine into your
+owner device set, pair it once with **any one** already-linked machine: run
+`enroll` (`POST /sync/devices/enroll` / `x0x sync enroll <MACHINE_ID>`) on the
+new machine naming that existing machine, and on that existing machine naming
+the new machine. No pairwise steps are needed across the rest of your set: once
+that first session completes, enrollments and removals propagate automatically
+through owner sync (Tier-1 kind 0x05, SyncV1 protocol 3, #1107) — a machine
+enrolled or removed from any one linked machine is enrolled or removed on every
+other owner device that syncs with it (run nothing on your other existing
+machines). A peer on protocol 2 does not receive them. The hosting mode and
+label of an owner issuance sync as Tier-1 kind 0x06 (SyncV1 protocol 4, #2182);
+a peer on protocol 3 or 2 does not receive them.
 
-**Trust prerequisite:** SyncV1 rides ADR-0022 byte streams through the same
-stream gate as every other protocol — each side's peer-trust decision for the
-other's agent must be plain `Accept` (`trusted`), or the stream is refused with
-`stream peer trust rejected: agent […]`. Symptom of a missing trust mark: the
-dialer logs `Tier-1 dial skipped/failed until next pass` every sync pass and
-`GET /sync/devices` shows `last_session_ok: false` forever despite bilateral
-enrollment. Set trust on **both** sides (`x0x trust set <agent_id> trusted` /
-`POST /contacts/trust`).
+**Admission and trust (no manual `trust set` required).** Owner sync (`SyncV1`)
+does **not** require `x0x trust set <agent_id> trusted` (#1040, #1107). A
+`SyncV1` stream runs in either direction on the verified owner enrollment
+(`OwnerSyncStore::is_enrolled`) plus the mutual owner-key possession proof —
+both when no agent is known on the peer machine yet (#1040) and when its known
+agents lack contact trust (`Unknown` / `AcceptWithFlag`, e.g. after an
+anonymous restart, #1107). Explicit denials (`Blocked`, machine-pin mismatch,
+revocation or a pending revocation resync hold, an expired cached certificate,
+dead pairings, or an enabled connect ACL that rejects the peer) still refuse
+the stream. Same-owner DM acceptance (`OwnerTrust`) likewise needs no manual
+`trust set`: it evaluates automatically to `Accept` once the recipient holds
+both the sender machine's current enrollment (spread by owner sync) **and** a
+verified, unexpired owner-signed `AgentCertificate` for that agent bound to
+that machine. Enrollment alone is not enough because Tier 1 syncs issuance
+digests rather than certificate bytes; until the recipient holds the sender's
+certificate, `POST /direct/send` returns `403 recipient_rejected`
+(`reject_unverified_sender`). Run a consented identity announce once on the new
+machine (`x0x announce --include-user --consent` / `POST /announce` with
+`{"include_user_identity":true,"human_consent":true}`) so other machines
+receive its certificate — **warning:** this publicly and persistently publishes
+your `user_id` and its link to that machine's agent on a public topic, and
+`x0x announce --withdraw-consent` stops further announces without erasing
+earlier broadcasts. The private alternative (no network disclosure, but per
+machine and does not scale) is `x0x trust set <agent_id> trusted` on each
+receiving machine.
 
 **What Tier 1 actually applies today:** profile/names converge; the Home
 pointer is synced **and applied** — `OwnerSyncStore::canonical_home()` feeds
@@ -2247,7 +2279,7 @@ yields two different requests. The token itself never goes on the wire.
 Reusing a `logical_id` for *different* payload bytes is a **409
 `idempotency_conflict`** — see below.
 
-Optional field `target_sub_agent_id` (64-hex string): address an owner direct message to a specific rider sub-agent hosted on the recipient daemon (or on this daemon via loopback). Owner tokens only (`403` for rider tokens). When set, the daemon wraps the payload in the `application/x0x-owner-rider-dm+json` v1 envelope (prefix `x0x-owner-rider-dm-v1\0` + JSON `{v: 1, target_sub_agent_id, body_b64, owner_provenance: {cert_b64, owner_user_id, daemon_agent_id}}`) before outbox queuing or send so durable ACKs, `logical_id`, and `deliver_until_ms` apply unchanged. Plain sends without `target_sub_agent_id` whose payload starts with `x0x-owner-rider-dm-v1\0` or declares `"content_type": "application/x0x-owner-rider-dm+json"` are rejected with `403`. Remote sends require positive capability evidence of `owner_rider_dm_v1` (bit 28 on `CapabilityRegistry`), answering `409 recipient_upgrade_required` or `409 recipient_capability_pending` without silent storage or fallback (and queued sends retry on `recipient_capability_pending` until `deliver_until_ms` or an advert arrives); loopback sends bypass the capability gate and wake `/rider/events`. On the receiving daemon, `GET /rider/inbox` and `GET /rider/events` expose verified same-owner messages (with `dm:read` scope, non-expired certificate, and unrevoked sender/rider) with `content_type: "application/x0x-owner-rider-dm+json"`, inner `body_b64`, `rider_provenance: null`, `owner_provenance: {owner_user_id, daemon_agent_id, verified_at_ingest: true}`, `addressed_to_me: true`, `is_self: false`, and `same_owner: true`.
+Optional field `target_sub_agent_id` (64-hex string): address an owner direct message to a specific rider sub-agent hosted on the recipient daemon (or on this daemon via loopback). Owner tokens only (`403` for rider tokens). When set, the daemon wraps the payload in the `application/x0x-owner-rider-dm+json` v1 envelope (prefix `x0x-owner-rider-dm-v1\0` + JSON `{v: 1, target_sub_agent_id, body_b64, owner_provenance: {cert_b64, owner_user_id, daemon_agent_id}}`) before outbox queuing or send so durable ACKs, `logical_id`, and `deliver_until_ms` apply unchanged. Plain sends without `target_sub_agent_id` whose payload starts with `x0x-owner-rider-dm-v1\0` or declares `"content_type": "application/x0x-owner-rider-dm+json"` are rejected with `403`. Remote sends require positive capability evidence of `owner_rider_dm_v1` (bit 28 on `CapabilityRegistry`), answering `409 recipient_upgrade_required` or `409 recipient_capability_pending` without silent storage or fallback (and queued sends retry on `recipient_capability_pending` until `deliver_until_ms` or an advert arrives); loopback sends bypass the capability gate and wake `/rider/events`. On the receiving daemon, `GET /rider/inbox` and `GET /rider/events` expose verified same-owner messages (with `dm:read` scope, non-expired certificate, and unrevoked sender/rider) with `content_type: "application/x0x-owner-rider-dm+json"`, inner `body_b64`, `rider_provenance: null`, `owner_provenance: {owner_user_id, daemon_agent_id, verified_at_ingest: true}`, `addressed_to_me: true`, `is_self: false`, and `same_owner: true`. Verified same-owner owner-to-rider DMs wake the target enrolled harness after a short delay when unread and both authored (`sent_at_ms`) and received (`seen_at_ms`) times are within 15 minutes; older DMs stay inbox-only, and plain DMs without `target_sub_agent_id` never wake a harness.
 
 > **Removed (ADR 0030 §4): `require_gossip_ack`.** Setting this field in any
 > form — `true`, `false`, or a non-boolean — is now **400
@@ -3989,7 +4021,7 @@ until the file is repaired or removed) rather than silently starting empty.
 While a snapshot write is failing, local mutations are refused
 (`durability-degraded`) until a snapshot succeeds; remote merges continue.
 
-**Joining from a second machine = create a list with the SAME topic.** There
+**Joining from another machine = create a list with the SAME topic.** There
 is no join verb: the list id derives from the topic alone (`TaskListId::from_topic`),
 so another replica runs `POST /task-lists {"name":…,"topic":"<same topic>"}` and
 converges via the state-sync side channel (cold-start bootstrap request, then
@@ -4840,13 +4872,13 @@ body as a literal, `@path`, a bare path, or `-` for stdin, plus the optional
    `"all_own_agents": true`, `"caps": ["dm"]`, and the 90-day default TTL
    (`7776000` s, overridable via `--ttl-secs`). Pass repeatable
    `--harness <LABEL>` to resolve local harness labels via `GET /owner/harnesses`
-   and include their `sub_agent_id`s in `agents` so the grantee's `@mentions`
+   and include their `sub_agent_id`s in `agents` so the grantee's DMs and `@mentions`
    can wake those harnesses.
 
 | Method | Endpoint | CLI | Purpose |
 |---|---|---|---|
 | GET | `/grants` | `x0x grant list` | List share grants this install's owner issued, with status |
-| POST | `/grants` | `x0x grant issue <GRANT_JSON>` / `x0x grant dm --user <id>` | Sign a share grant with the owner key, store it, and deliver it by durable DM |
+| POST | `/grants` | `x0x grant issue <GRANT_JSON>` / `x0x grant dm (--user <USER_ID> \| --agent <AGENT_ID>) [--harness <LABEL>]... [--ttl-secs <N>] [--deliver-to <AGENT_ID>]... [--announce] [--no-names]` | Sign a share grant with the owner key, store it, and deliver it by durable DM (`grant dm` covers all of this owner's certified daemons plus any named local harnesses) |
 | DELETE | `/grants/:id` | `x0x grant revoke <id>` | Revoke a share grant (owner key; revocation gossiped on `x0x.revocation.v3` and pushed directly to capable recipients) |
 | GET | `/grants/received` | `x0x grant received` | List share grants that name this install as grantee |
 | GET | `/grants/data/:agent/:group/:store` | `x0x grant data keys <agent> <group> <store>` | List the keys of a store on a granted agent, read through a received `ShareCap::Data` grant (#1094). `:group` is the stable group id and `:store` the store name, as in the grant. Returns `keys` (`key`, `content_type`, `size`, `updated_at`) and `truncated`. 403 when the granted agent holds no grant that covers the read; 503 when it does not hold the store open; 424 when the agent does not advertise `data_read_v1`; 504 when no reply comes within 15 s. Durable owner token |
@@ -4854,6 +4886,8 @@ body as a literal, `@path`, a bare path, or `-` for stdin, plus the optional
 | PUT | `/grants/data/:agent/:group/:store/:key` | `x0x grant data put <agent> <group> <store> <key> <value> [--content-type T]` | Set one value of a store on a granted agent through a received `rw` `ShareCap::Data` grant (#1094 D2). Body: `value` (base64), optional `content_type` (default `application/octet-stream`). The granted agent applies it as its own write to the store. Returns `published` (`false`: saved on the granted agent, not yet published). 403 when its grant is not `rw` for that store; 409 when the store or group refuses the write (`error` names a fixed reason: `store_policy`, `immutable_key`, `waiting_for_eligible_admin_revocation`, `group_admin_revoked` or `refused`); 413 when the value is over 28 416 bytes, the write limit (a write must fit one 48 KiB DM), or the content type is over 128 bytes, and nothing is sent; 424 when the agent does not advertise `data_write_v1`; 503 when it does not hold the store open; 504 when no reply comes within 15 s. Durable owner token |
 | DELETE | `/grants/data/:agent/:group/:store/:key` | `x0x grant data rm <agent> <group> <store> <key>` | Remove one key of a store on a granted agent the same way; statuses as for `PUT` |
 | POST | `/grants/:id/renew` | `x0x grant renew <id> [--ttl-secs N] [--deliver-to <agent>]... [--no-names]` | Renew an issued share grant: sign a new grant with the same grantee, agents and caps, valid from now (at most 90 days), and deliver it |
+
+**DM grants, `--harness`, and outbound access.** Passing `--harness <LABEL>` to `x0x grant dm` resolves the local harness's `sub_agent_id` and includes it in the grant so the grantee can DM and wake that harness (when the harness profile has a verified text-only mode and foreign wake enabled; today `claude`, with more profiles coming via the generic harness adapter; custom and spec-less profiles fail closed). One grant covers outbound too: an active, unrevoked received `dm` grant authorizes the grantee's riders to send outbound DMs (`POST /rider/dm/send` / `x0x harness dm`) to a covered daemon (and its non-blocked, non-revoked riders) when the verified grantor is a `Known` or `Trusted` contact on the grantee's daemon (outbound checks daemon membership in `grant.agents`; per-harness scoping is enforced on inbound wake). Blocked contacts, revoked agents or machines, and `revocation_resync_required` still fail closed. A received `dm` grant does not promote inbound DMs on the grantee's daemon: on a one-way grant from a `Known` grantor, the grantor's automatic reply queues in `dm_requests` unless the grantee also marks the grantor `Trusted` or issues a `dm` grant back. Issuing a `dm` grant releases queued DM requests from the newly admitted sender; released harness DMs wake the harness only if authorized and both initial receipt (`sent_at_ms`) and release (`seen_at_ms`) times are within 15 minutes.
 
 **Lifetime and renewal (#1350).** A share grant lasts at most 90 days
 (`expiry - not_before` ≤ 7776000 s). The daemon refuses a longer grant when
