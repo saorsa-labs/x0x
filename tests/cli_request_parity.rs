@@ -334,6 +334,16 @@ const CLIENT_ENFORCED_REQUIRED: &[(&str, &str, &str, &str)] = &[
         "q",
         "src/cli/commands/history.rs::split_search_args (clap's mandatory first positional becomes `q` when no second positional is given)",
     ),
+    // `x0x harness status` is a two-form command: bare `x0x harness status`
+    // lists enrolled harnesses, while `--as <LABEL> <STATE>` posts to
+    // `POST /rider/status`. Mutual clap `requires` and the pre-dispatch
+    // match guarantee `state` is never absent when posting.
+    (
+        "POST",
+        "/rider/status",
+        "state",
+        "src/bin/x0x.rs::HarnessSub::Status (clap mutual `requires` on `--as` and `<STATE>` + pre-dispatch bail)",
+    ),
 ];
 
 /// WHY (review r3, item 1): registry `required` must match clap's own

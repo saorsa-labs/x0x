@@ -872,6 +872,12 @@
           {
             "cli": "default",
             "in": "body",
+            "name": "adapter",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
             "name": "bin_path",
             "required": false
           },

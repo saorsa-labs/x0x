@@ -4142,6 +4142,7 @@ mod tests {
                     "key_health",
                     "ok",
                     "store_integrity",
+                    "supervisor",
                     "upgrade"
                 ]
             );

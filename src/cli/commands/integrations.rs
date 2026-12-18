@@ -2,7 +2,7 @@
 //!
 //! External writes require explicit per-tool consent (interactive confirmation
 //! or `--integrate <tool,...>` with `--yes`), read all paths from
-//! [`IntegrationEnv`], and track managed artifacts in `<data_dir>/integrations.json`.
+//! `IntegrationEnv`, and track managed artifacts in `<data_dir>/integrations.json`.
 //! JSON MCP merges parse with `serde_json`, insert or remove only `mcpServers.x0x`,
 //! preserve the detected indent unit, and re-parse the output to prove every
 //! pre-existing key and value is unchanged (formatting/key order may be
