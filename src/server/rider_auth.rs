@@ -1283,6 +1283,29 @@ impl RiderTokenStore {
     pub(super) fn list(&self) -> Vec<RiderTokenRecord> {
         self.records.values().cloned().collect()
     }
+
+    /// Whether at least one live (non-revoked, non-expired, non-rotated,
+    /// family-live) rider token carries an inbox or DM read scope.
+    pub(super) fn has_live_inbox_reader(&self, now_unix: u64) -> bool {
+        let revoked_families: BTreeSet<u64> = self
+            .records
+            .values()
+            .filter(|r| r.revoked_at.is_some())
+            .map(RiderTokenRecord::effective_family_id)
+            .collect();
+        self.records.values().any(|record| {
+            record.revoked_at.is_none()
+                && record.rotated_at.is_none()
+                && record.superseded_by.is_none()
+                && now_unix < record.expires_at
+                && record
+                    .cert_not_after
+                    .is_none_or(|not_after| now_unix < not_after)
+                && record.max_refresh_until.is_none_or(|cap| now_unix < cap)
+                && !revoked_families.contains(&record.effective_family_id())
+                && (scopes_allow_inbox(&record.scopes) || scopes_allow_dm_read(&record.scopes))
+        })
+    }
 }
 
 /// Current wall-clock unix seconds (best effort; never panics).

@@ -71,6 +71,12 @@ where
 
 /// Default whole-database byte budget: 1 GiB (ADR-0023 §6).
 pub const DEFAULT_MAX_BYTES: u64 = 1_073_741_824;
+/// Default daemon age limit in days while at least one reader is registered.
+pub const DEFAULT_READER_MAX_AGE_DAYS: u64 = 90;
+/// Default daemon age limit in days while no reader is registered.
+pub const DEFAULT_NO_READER_MAX_AGE_DAYS: u64 = 7;
+
+const MS_PER_DAY: i64 = 86_400_000;
 
 /// History configuration (TOML `[history]` in the daemon; builder option in
 /// the library).
@@ -84,9 +90,19 @@ pub struct HistoryConfig {
     /// Whole-database byte budget (default 1 GiB).
     #[serde(default = "default_max_bytes")]
     pub max_bytes: u64,
-    /// Age bound in days; 0 (default) disables age eviction.
+    /// Explicit age override in days; 0 (default) defers to
+    /// `reader_max_age_days` / `no_reader_max_age_days`, while a positive value
+    /// overrides both states.
     #[serde(default)]
     pub max_age_days: u64,
+    /// Age bound in days while at least one reader is registered; 0 disables
+    /// age eviction in this state. Library default 0; daemon default 90.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub reader_max_age_days: u64,
+    /// Age bound in days while no reader is registered; 0 disables age
+    /// eviction in this state. Library default 0; daemon default 7.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub no_reader_max_age_days: u64,
     /// Per-scope byte overrides.
     #[serde(default)]
     pub scope_limits: Vec<ScopeLimit>,
@@ -118,6 +134,87 @@ fn default_max_bytes() -> u64 {
     DEFAULT_MAX_BYTES
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn default_daemon_enabled() -> bool {
+    true
+}
+
+fn default_daemon_reader_max_age_days() -> u64 {
+    DEFAULT_READER_MAX_AGE_DAYS
+}
+
+fn default_daemon_no_reader_max_age_days() -> u64 {
+    DEFAULT_NO_READER_MAX_AGE_DAYS
+}
+
+#[derive(Deserialize)]
+struct DaemonHistoryConfigDe {
+    #[serde(default = "default_daemon_enabled")]
+    enabled: bool,
+    #[serde(default = "default_max_bytes")]
+    max_bytes: u64,
+    #[serde(default)]
+    max_age_days: u64,
+    #[serde(default = "default_daemon_reader_max_age_days")]
+    reader_max_age_days: u64,
+    #[serde(default = "default_daemon_no_reader_max_age_days")]
+    no_reader_max_age_days: u64,
+    #[serde(default)]
+    scope_limits: Vec<ScopeLimit>,
+    #[serde(default)]
+    db_path: Option<PathBuf>,
+    #[serde(default)]
+    record_topics: Vec<String>,
+    #[serde(default)]
+    dm_recording: DmRecording,
+    #[serde(default)]
+    class_limits: Vec<ClassLimit>,
+    #[serde(default)]
+    topic_rules: Vec<TopicRule>,
+}
+
+/// Deserialize a `[history]` table with daemon defaults (`enabled = true`,
+/// `reader_max_age_days = 90`, `no_reader_max_age_days = 7`) for missing keys.
+pub(crate) fn deserialize_daemon_config<'de, D>(deserializer: D) -> Result<HistoryConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = DaemonHistoryConfigDe::deserialize(deserializer)?;
+    Ok(HistoryConfig {
+        enabled: raw.enabled,
+        max_bytes: raw.max_bytes,
+        max_age_days: raw.max_age_days,
+        reader_max_age_days: raw.reader_max_age_days,
+        no_reader_max_age_days: raw.no_reader_max_age_days,
+        scope_limits: raw.scope_limits,
+        db_path: raw.db_path,
+        record_topics: raw.record_topics,
+        dm_recording: raw.dm_recording,
+        class_limits: raw.class_limits,
+        topic_rules: raw.topic_rules,
+    })
+}
+
+fn validate_age_days(field: &str, days: u64) -> HistoryResult<()> {
+    if days == 0 {
+        return Ok(());
+    }
+    let valid = i64::try_from(days)
+        .ok()
+        .and_then(|d| d.checked_mul(MS_PER_DAY))
+        .is_some();
+    if !valid {
+        return Err(HistoryError::InvalidConfig(format!(
+            "[history] {field} {days} overflows a millisecond age"
+        )));
+    }
+    Ok(())
+}
+
 impl Default for HistoryConfig {
     /// Library default: disabled (zero-footprint embedding).
     fn default() -> Self {
@@ -125,6 +222,8 @@ impl Default for HistoryConfig {
             enabled: false,
             max_bytes: DEFAULT_MAX_BYTES,
             max_age_days: 0,
+            reader_max_age_days: 0,
+            no_reader_max_age_days: 0,
             scope_limits: Vec::new(),
             db_path: None,
             record_topics: Vec::new(),
@@ -136,12 +235,32 @@ impl Default for HistoryConfig {
 }
 
 impl HistoryConfig {
-    /// The daemon default: enabled, 1 GiB budget (ADR-0023 default-on).
+    /// The daemon default: enabled, 1 GiB budget (ADR-0023 default-on),
+    /// 90-day age limit with readers and 7-day age limit without readers.
     #[must_use]
     pub fn daemon_default() -> Self {
         Self {
             enabled: true,
+            reader_max_age_days: DEFAULT_READER_MAX_AGE_DAYS,
+            no_reader_max_age_days: DEFAULT_NO_READER_MAX_AGE_DAYS,
             ..Self::default()
+        }
+    }
+
+    /// Resolve the effective age bound in days for the given reader state:
+    /// `max_age_days` when `> 0` (explicit override), else
+    /// `reader_max_age_days` when `readers_present` is `true`, else
+    /// `no_reader_max_age_days`. `0` disables age eviction.
+    #[must_use]
+    pub fn effective_max_age_days(&self, readers_present: bool) -> u64 {
+        self.age_limits().effective(readers_present)
+    }
+
+    pub(crate) fn age_limits(&self) -> AgeLimits {
+        AgeLimits {
+            max_age_days: self.max_age_days,
+            reader_max_age_days: self.reader_max_age_days,
+            no_reader_max_age_days: self.no_reader_max_age_days,
         }
     }
 
@@ -171,6 +290,9 @@ impl HistoryConfig {
     /// [`crate::error::HistoryError::InvalidConfig`] names the first rule
     /// refused.
     pub fn validate(&self) -> HistoryResult<HistoryPolicy> {
+        validate_age_days("max_age_days", self.max_age_days)?;
+        validate_age_days("reader_max_age_days", self.reader_max_age_days)?;
+        validate_age_days("no_reader_max_age_days", self.no_reader_max_age_days)?;
         self.compile_policy()
     }
 }
@@ -228,6 +350,60 @@ impl QuarantinePinSlot {
     }
 }
 
+/// Age-limit inputs fixed at store open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AgeLimits {
+    pub max_age_days: u64,
+    pub reader_max_age_days: u64,
+    pub no_reader_max_age_days: u64,
+}
+
+impl AgeLimits {
+    #[must_use]
+    pub(crate) fn effective(self, readers_present: bool) -> u64 {
+        if self.max_age_days > 0 {
+            self.max_age_days
+        } else if readers_present {
+            self.reader_max_age_days
+        } else {
+            self.no_reader_max_age_days
+        }
+    }
+}
+
+/// Cheap, non-blocking check of whether at least one history reader is
+/// currently registered.
+pub(crate) trait ReaderPresence: Send + Sync + 'static {
+    fn readers_present(&self) -> bool;
+}
+
+/// Set-once slot holding the daemon's `ReaderPresence` source.
+/// Unset => `true` (conservative: keep the longer reader window).
+#[derive(Default)]
+pub(crate) struct ReaderPresenceSlot(std::sync::OnceLock<Arc<dyn ReaderPresence>>);
+
+impl std::fmt::Debug for ReaderPresenceSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReaderPresenceSlot")
+            .field("installed", &self.0.get().is_some())
+            .finish()
+    }
+}
+
+impl ReaderPresenceSlot {
+    pub(crate) fn install(&self, presence: Arc<dyn ReaderPresence>) -> bool {
+        self.0.set(presence).is_ok()
+    }
+
+    #[must_use]
+    pub(crate) fn readers_present(&self) -> bool {
+        match self.0.get() {
+            Some(presence) => presence.readers_present(),
+            None => true,
+        }
+    }
+}
+
 /// Cheap-to-clone handle producers and readers hold.
 ///
 /// Every public path through the handle obeys the ADR 0116 local policy:
@@ -250,6 +426,11 @@ pub struct HistoryHandle {
     /// ADR-0068 D1: shared with the reaper, so the daemon can install the
     /// pin source through any handle after `AppState` is built.
     quarantine_pins: Arc<QuarantinePinSlot>,
+    /// Shared with the reaper, so the daemon can install the reader-presence
+    /// source after `AppState` is built.
+    reader_presence: Arc<ReaderPresenceSlot>,
+    /// Age limits fixed at open for reader-aware effective age resolution.
+    age_limits: AgeLimits,
     /// ADR 0116 §1: the compiled local recording and retention policy,
     /// fixed at open. A policy change needs a restart (ADR 0116 §4).
     policy: Arc<HistoryPolicy>,
@@ -563,6 +744,25 @@ impl HistoryHandle {
         self.quarantine_pins.install(pins)
     }
 
+    /// Install the reader-presence source the reaper and stats consult.
+    /// Returns `false` if one is already installed.
+    pub(crate) fn install_reader_presence(&self, presence: Arc<dyn ReaderPresence>) -> bool {
+        self.reader_presence.install(presence)
+    }
+
+    /// Age limits fixed at open.
+    #[must_use]
+    pub(crate) fn age_limits(&self) -> AgeLimits {
+        self.age_limits
+    }
+
+    /// Current `(readers_present, effective_max_age_days)` snapshot.
+    #[must_use]
+    pub(crate) fn effective_age_state(&self) -> (bool, u64) {
+        let present = self.reader_presence.readers_present();
+        (present, self.age_limits.effective(present))
+    }
+
     /// ADR 0116 §4: one bounded runtime trim of this store under its own
     /// startup policy, the same service `POST /history/retain` and
     /// `x0x history retain` use.
@@ -586,10 +786,12 @@ impl HistoryHandle {
         let started = std::time::Instant::now();
         let deadline = started + std::time::Duration::from_millis(u64::from(options.budget_ms));
         let pinned = self.quarantine_pins.pinned().await;
+        let (_, effective_age_days) = self.effective_age_state();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _cancel_on_drop = trim::CancelOnDrop(Arc::clone(&cancel));
         let store = Arc::clone(&self.store);
-        let retention = Arc::clone(&self.retention);
+        let mut retention = (*self.retention).clone();
+        retention.max_age_days = effective_age_days;
         let rules = Arc::clone(&self.policy);
         let counters = self.writer.counters();
         let max_rows = u64::from(options.max_rows);
@@ -670,7 +872,9 @@ pub struct HistoryService {
 pub(crate) struct OpenedHistory {
     store: Arc<Store>,
     policy: RetentionPolicy,
+    age_limits: AgeLimits,
     quarantine_pins: Arc<QuarantinePinSlot>,
+    reader_presence: Arc<ReaderPresenceSlot>,
     /// ADR 0116 §1: validated before the store opened.
     rules: Arc<HistoryPolicy>,
 }
@@ -756,7 +960,9 @@ impl HistoryService {
         Ok(Some(OpenedHistory {
             store: Arc::new(store),
             policy: config.retention_policy(),
+            age_limits: config.age_limits(),
             quarantine_pins: Arc::new(QuarantinePinSlot::default()),
+            reader_presence: Arc::new(ReaderPresenceSlot::default()),
             rules,
         }))
     }
@@ -768,7 +974,9 @@ impl HistoryService {
         let OpenedHistory {
             store,
             policy,
+            age_limits,
             quarantine_pins,
+            reader_presence,
             rules,
         } = opened;
         let writer = writer::Writer::spawn(Arc::clone(&store));
@@ -776,16 +984,20 @@ impl HistoryService {
             writer: writer.handle(),
             store: Arc::clone(&store),
             quarantine_pins: Arc::clone(&quarantine_pins),
+            reader_presence: Arc::clone(&reader_presence),
+            age_limits,
             policy: Arc::clone(&rules),
             retention: Arc::new(policy.clone()),
         };
         let reaper = reaper::spawn(
             store,
             policy,
+            age_limits,
             rules,
             handle.counters(),
             HISTORY_REAPER_INTERVAL_SECS,
             quarantine_pins,
+            reader_presence,
         );
         Self {
             handle,
@@ -1237,10 +1449,12 @@ mod tests {
         let reaper = reaper::spawn(
             Arc::clone(&store),
             config.retention_policy(),
+            config.age_limits(),
             rules,
             Arc::new(HistoryCounters::default()),
             1,
             Arc::new(QuarantinePinSlot::default()),
+            Arc::new(ReaderPresenceSlot::default()),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
@@ -1605,6 +1819,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&HistoryConfig::daemon_default()).unwrap(),
             "{\"enabled\":true,\"max_bytes\":1073741824,\"max_age_days\":0,\
+             \"reader_max_age_days\":90,\"no_reader_max_age_days\":7,\
              \"scope_limits\":[],\"db_path\":null,\"record_topics\":[]}"
         );
         assert_eq!(
@@ -1980,5 +2195,414 @@ mod tests {
         assert_eq!(handle.purge(&scope).await.unwrap(), 0);
         assert_eq!(store.table_counts_for_tests(), (2, 2, 0));
         service.shutdown().await;
+    }
+
+    struct FixedPresence(std::sync::atomic::AtomicBool);
+
+    impl FixedPresence {
+        fn new(present: bool) -> Self {
+            Self(std::sync::atomic::AtomicBool::new(present))
+        }
+
+        fn set(&self, present: bool) {
+            self.0.store(present, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl ReaderPresence for FixedPresence {
+        fn readers_present(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    fn test_now_ms() -> i64 {
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    }
+
+    fn row_with_age(
+        scope: Scope,
+        body: &str,
+        age_days: i64,
+        replace_key: Option<&str>,
+    ) -> HistoryRecord {
+        let now = test_now_ms();
+        let seen_at_ms = now - age_days * MS_PER_DAY;
+        let payload = body.as_bytes().to_vec();
+        HistoryRecord {
+            msg_id: HistoryRecord::compute_msg_id(None, &payload),
+            scope,
+            author_agent: None,
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: seen_at_ms,
+            seen_at_ms,
+            direction: Direction::Inbound,
+            content_type: "text/plain".into(),
+            payload,
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: Provenance::LocalAppDecrypt,
+            replace_key: replace_key.map(str::to_string),
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        }
+    }
+
+    fn remaining_bodies(store: &Store, scope: &Scope) -> Vec<String> {
+        store
+            .query(&HistoryQuery {
+                scope: Some(scope.clone()),
+                limit: 64,
+                ..HistoryQuery::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|r| String::from_utf8(r.record.payload).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn reader_age_no_reader_deletes_over_7d_keeps_6d() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("history.db")).unwrap());
+        let scope = Scope::Dm("11".repeat(32));
+        store
+            .insert_batch(&[
+                row_with_age(scope.clone(), "age-8d", 8, None),
+                row_with_age(scope.clone(), "age-6d", 6, None),
+                row_with_age(scope.clone(), "replaceable-10d", 10, Some("card:11")),
+            ])
+            .unwrap();
+
+        let config = HistoryConfig::daemon_default();
+        let rules = Arc::new(config.validate().unwrap());
+        let counters = HistoryCounters::default();
+        let pins = QuarantinePinSlot::default();
+        let presence = ReaderPresenceSlot::default();
+        presence.install(Arc::new(FixedPresence::new(false)));
+        let mut last_age = None;
+
+        reaper::run_pass(
+            &store,
+            &config.retention_policy(),
+            config.age_limits(),
+            &rules,
+            &counters,
+            &pins,
+            &presence,
+            &mut last_age,
+        )
+        .await;
+
+        assert_eq!(last_age, Some(7));
+        let kept = remaining_bodies(&store, &scope);
+        assert!(kept.contains(&"age-6d".to_string()), "{kept:?}");
+        assert!(kept.contains(&"replaceable-10d".to_string()), "{kept:?}");
+        assert!(!kept.contains(&"age-8d".to_string()), "{kept:?}");
+    }
+
+    #[tokio::test]
+    async fn reader_age_reader_present_keeps_8d_deletes_91d() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("history.db")).unwrap());
+        let scope = Scope::Topic("chat".into());
+        store
+            .insert_batch(&[
+                row_with_age(scope.clone(), "age-91d", 91, None),
+                row_with_age(scope.clone(), "age-8d", 8, None),
+            ])
+            .unwrap();
+
+        let config = HistoryConfig::daemon_default();
+        let rules = Arc::new(config.validate().unwrap());
+        let counters = HistoryCounters::default();
+        let pins = QuarantinePinSlot::default();
+        let presence = ReaderPresenceSlot::default();
+        presence.install(Arc::new(FixedPresence::new(true)));
+        let mut last_age = None;
+
+        reaper::run_pass(
+            &store,
+            &config.retention_policy(),
+            config.age_limits(),
+            &rules,
+            &counters,
+            &pins,
+            &presence,
+            &mut last_age,
+        )
+        .await;
+
+        assert_eq!(last_age, Some(90));
+        assert_eq!(remaining_bodies(&store, &scope), vec!["age-8d"]);
+    }
+
+    #[tokio::test]
+    async fn reader_age_max_age_days_overrides_both_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("history.db")).unwrap());
+        let scope = Scope::Topic("override".into());
+        store
+            .insert_batch(&[
+                row_with_age(scope.clone(), "age-4d", 4, None),
+                row_with_age(scope.clone(), "age-1d", 1, None),
+            ])
+            .unwrap();
+
+        let config = HistoryConfig {
+            max_age_days: 2,
+            ..HistoryConfig::daemon_default()
+        };
+        let rules = Arc::new(config.validate().unwrap());
+        let counters = HistoryCounters::default();
+        let pins = QuarantinePinSlot::default();
+        let fixed = Arc::new(FixedPresence::new(true));
+        let presence = ReaderPresenceSlot::default();
+        presence.install(Arc::clone(&fixed) as Arc<dyn ReaderPresence>);
+        let mut last_age = None;
+
+        reaper::run_pass(
+            &store,
+            &config.retention_policy(),
+            config.age_limits(),
+            &rules,
+            &counters,
+            &pins,
+            &presence,
+            &mut last_age,
+        )
+        .await;
+        assert_eq!(last_age, Some(2));
+        assert_eq!(remaining_bodies(&store, &scope), vec!["age-1d"]);
+
+        store
+            .insert(&row_with_age(scope.clone(), "age-3d", 3, None))
+            .unwrap();
+        fixed.set(false);
+        reaper::run_pass(
+            &store,
+            &config.retention_policy(),
+            config.age_limits(),
+            &rules,
+            &counters,
+            &pins,
+            &presence,
+            &mut last_age,
+        )
+        .await;
+        assert_eq!(last_age, Some(2));
+        assert_eq!(remaining_bodies(&store, &scope), vec!["age-1d"]);
+    }
+
+    #[tokio::test]
+    async fn reader_age_zero_disables_for_that_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("history.db")).unwrap());
+        let scope = Scope::Topic("zero".into());
+        store
+            .insert(&row_with_age(scope.clone(), "age-120d", 120, None))
+            .unwrap();
+
+        // reader_max_age_days = 0 disables when reader is present.
+        let config = HistoryConfig {
+            reader_max_age_days: 0,
+            no_reader_max_age_days: 7,
+            ..HistoryConfig::daemon_default()
+        };
+        let rules = Arc::new(config.validate().unwrap());
+        let counters = HistoryCounters::default();
+        let pins = QuarantinePinSlot::default();
+        let fixed = Arc::new(FixedPresence::new(true));
+        let presence = ReaderPresenceSlot::default();
+        presence.install(Arc::clone(&fixed) as Arc<dyn ReaderPresence>);
+        let mut last_age = None;
+
+        reaper::run_pass(
+            &store,
+            &config.retention_policy(),
+            config.age_limits(),
+            &rules,
+            &counters,
+            &pins,
+            &presence,
+            &mut last_age,
+        )
+        .await;
+        assert_eq!(last_age, Some(0));
+        assert_eq!(remaining_bodies(&store, &scope), vec!["age-120d"]);
+
+        // Switching to no-reader applies 7d.
+        fixed.set(false);
+        reaper::run_pass(
+            &store,
+            &config.retention_policy(),
+            config.age_limits(),
+            &rules,
+            &counters,
+            &pins,
+            &presence,
+            &mut last_age,
+        )
+        .await;
+        assert_eq!(last_age, Some(7));
+        assert!(remaining_bodies(&store, &scope).is_empty());
+
+        // no_reader_max_age_days = 0 disables when no reader is present.
+        store
+            .insert(&row_with_age(scope.clone(), "age-30d", 30, None))
+            .unwrap();
+        let config_no_reader_off = HistoryConfig {
+            reader_max_age_days: 90,
+            no_reader_max_age_days: 0,
+            ..HistoryConfig::daemon_default()
+        };
+        let rules_off = Arc::new(config_no_reader_off.validate().unwrap());
+        reaper::run_pass(
+            &store,
+            &config_no_reader_off.retention_policy(),
+            config_no_reader_off.age_limits(),
+            &rules_off,
+            &counters,
+            &pins,
+            &presence,
+            &mut last_age,
+        )
+        .await;
+        assert_eq!(last_age, Some(0));
+        assert_eq!(remaining_bodies(&store, &scope), vec!["age-30d"]);
+    }
+
+    #[tokio::test]
+    async fn reader_age_pinned_scope_is_exempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("history.db")).unwrap());
+        let pinned_scope = Scope::Group("pinned".into());
+        let free_scope = Scope::Group("free".into());
+        store
+            .insert_batch(&[
+                row_with_age(pinned_scope.clone(), "pinned-30d", 30, None),
+                row_with_age(free_scope.clone(), "free-30d", 30, None),
+            ])
+            .unwrap();
+
+        let config = HistoryConfig::daemon_default();
+        let rules = Arc::new(config.validate().unwrap());
+        let counters = HistoryCounters::default();
+        let pins = QuarantinePinSlot::default();
+        pins.install(Arc::new(DPins(std::sync::Mutex::new(vec![
+            "group:pinned".into()
+        ]))));
+        let presence = ReaderPresenceSlot::default();
+        presence.install(Arc::new(FixedPresence::new(false)));
+        let mut last_age = None;
+
+        reaper::run_pass(
+            &store,
+            &config.retention_policy(),
+            config.age_limits(),
+            &rules,
+            &counters,
+            &pins,
+            &presence,
+            &mut last_age,
+        )
+        .await;
+
+        assert_eq!(last_age, Some(7));
+        assert_eq!(remaining_bodies(&store, &pinned_scope), vec!["pinned-30d"]);
+        assert!(remaining_bodies(&store, &free_scope).is_empty());
+    }
+
+    #[tokio::test]
+    async fn reader_age_no_slot_installed_uses_reader_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("history.db")).unwrap());
+        let scope = Scope::Topic("no-slot".into());
+        store
+            .insert_batch(&[
+                row_with_age(scope.clone(), "age-91d", 91, None),
+                row_with_age(scope.clone(), "age-8d", 8, None),
+            ])
+            .unwrap();
+
+        let config = HistoryConfig::daemon_default();
+        let rules = Arc::new(config.validate().unwrap());
+        let counters = HistoryCounters::default();
+        let pins = QuarantinePinSlot::default();
+        let presence = ReaderPresenceSlot::default();
+        let mut last_age = None;
+
+        reaper::run_pass(
+            &store,
+            &config.retention_policy(),
+            config.age_limits(),
+            &rules,
+            &counters,
+            &pins,
+            &presence,
+            &mut last_age,
+        )
+        .await;
+
+        assert_eq!(last_age, Some(90));
+        assert_eq!(remaining_bodies(&store, &scope), vec!["age-8d"]);
+    }
+
+    #[test]
+    fn reader_age_library_default_is_zero_zero_and_validates_overflow() {
+        let lib = HistoryConfig::default();
+        assert_eq!(lib.max_age_days, 0);
+        assert_eq!(lib.reader_max_age_days, 0);
+        assert_eq!(lib.no_reader_max_age_days, 0);
+        assert_eq!(lib.effective_max_age_days(true), 0);
+        assert_eq!(lib.effective_max_age_days(false), 0);
+
+        let daemon = HistoryConfig::daemon_default();
+        assert_eq!(daemon.reader_max_age_days, 90);
+        assert_eq!(daemon.no_reader_max_age_days, 7);
+        assert_eq!(daemon.effective_max_age_days(true), 90);
+        assert_eq!(daemon.effective_max_age_days(false), 7);
+
+        let overflow_days = 106_751_991_168_u64;
+        for (field, cfg) in [
+            (
+                "max_age_days",
+                HistoryConfig {
+                    max_age_days: overflow_days,
+                    ..HistoryConfig::default()
+                },
+            ),
+            (
+                "reader_max_age_days",
+                HistoryConfig {
+                    reader_max_age_days: overflow_days,
+                    ..HistoryConfig::default()
+                },
+            ),
+            (
+                "no_reader_max_age_days",
+                HistoryConfig {
+                    no_reader_max_age_days: overflow_days,
+                    ..HistoryConfig::default()
+                },
+            ),
+        ] {
+            let err = cfg.validate().unwrap_err();
+            match err {
+                HistoryError::InvalidConfig(msg) => {
+                    assert!(msg.contains(field) && msg.contains("overflows"), "{msg}");
+                }
+                other => panic!("expected InvalidConfig for {field}, got {other:?}"),
+            }
+        }
     }
 }

@@ -127,6 +127,10 @@ enabled = true
 
 [history]                             # ADR-0023 durable local history
 enabled = true                        # db at <data_dir>/history.db
+# max_bytes = 1073741824              # 1 GiB cap
+# reader_max_age_days = 90            # age limit while a reader is registered (0 = keep)
+# no_reader_max_age_days = 7          # age limit when no reader is registered (0 = keep)
+# max_age_days = 0                    # >0 overrides both reader states
 
 [gossip]                              # overlay tuning
 

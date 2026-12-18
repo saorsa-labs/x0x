@@ -160,14 +160,28 @@ producer ──try_send──▶ mpsc(4096) ──▶ writer task ──batch─
 
 ```toml
 [history]
-enabled = true            # ADR-0023: default on in x0xd
-max_bytes = 1073741824    # 1 GiB
-max_age_days = 0          # 0 = no age bound
+enabled = true                 # ADR-0023: default on in x0xd
+max_bytes = 1073741824         # 1 GiB
+max_age_days = 0               # >0 overrides both reader states
+reader_max_age_days = 90       # daemon default 90 (library default 0); 0 disables
+no_reader_max_age_days = 7     # daemon default 7 (library default 0); 0 disables
 # optional per-scope overrides
 [[history.scope_limits]]
 scope = "group:<stable_id>"
 max_bytes = 268435456
 ```
+
+`reader_max_age_days` and `no_reader_max_age_days` set the age limit in days
+depending on whether a reader is registered (daemon defaults `90` and `7`;
+library defaults `0` and `0` so embedders see no behaviour change). When
+`max_age_days > 0`, it acts as an explicit override in both states. Read
+messages are not deleted early: they remain searchable until the effective age
+limit. In `x0xd`, a reader is present when at least one live (non-revoked,
+non-expired, non-rotated, family-live) rider token carries `inbox:read` or
+`dm:read`, or when an owner-authenticated message-history or backfill read
+occurred within `no_reader_max_age_days` (initialized to daemon start time so
+restarts do not trigger early eviction; `0` counts as present). If no
+presence source is installed, the reaper treats readers as present.
 
 A `scope_limits` entry whose `scope` does not parse (it must be
 `dm:<agent>`, `group:<id>` or `topic:<name>`) is not in force. History still
@@ -255,7 +269,7 @@ lock file beside the DB and fails loud if it is held.
 |---|---|---|---|
 | GET | `/history` | `x0x history list` | `scope`, `since_ms`, `until_ms`, `limit` (≤500), `before_id` cursor |
 | GET | `/history/search` | `x0x history search` | `q` (FTS5, sanitized like donor `fts_match_expr`), same filters |
-| GET | `/history/stats` | `x0x history stats` | db size, counts, retention state |
+| GET | `/history/stats` | `x0x history stats` | db size, counts, retention state, `effective_max_age_days`, `readers_present` |
 | DELETE | `/history` | `x0x history purge` | scope-required; local only |
 | GET | `/diagnostics/history` | `x0x diagnostics history` | writer/reaper counters (§5) |
 

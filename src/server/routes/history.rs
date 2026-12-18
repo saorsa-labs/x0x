@@ -733,6 +733,63 @@ impl x0x::history::QuarantinePins for ReaperQuarantinePins {
     }
 }
 
+/// Evaluate whether any history reader is currently registered (owner read
+/// within `no_reader_max_age_days`, or a live `inbox:read` / `dm:read` rider
+/// token). Cheap and non-blocking: falls back to `true` when `rider_tokens`
+/// is busy.
+pub(in crate::server) fn readers_present_at(state: &AppState, now_ms: u64) -> bool {
+    let no_reader_days = state
+        .agent
+        .history()
+        .map(|h| h.age_limits().no_reader_max_age_days)
+        .unwrap_or(state.history_config.no_reader_max_age_days);
+    if no_reader_days == 0 {
+        return true;
+    }
+    let window_ms = no_reader_days.saturating_mul(86_400_000);
+    let last_owner_ms = state
+        .last_owner_read_ms
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if now_ms.saturating_sub(last_owner_ms) < window_ms {
+        return true;
+    }
+    let now_unix = now_ms / 1_000;
+    match state.rider_tokens.try_lock() {
+        Ok(tokens) => tokens.has_live_inbox_reader(now_unix),
+        Err(_) => true,
+    }
+}
+
+/// Daemon reader-presence source for the history retention reaper and stats.
+///
+/// Holds a `Weak<AppState>` for the same shutdown-ownership reason as
+/// [`ReaperQuarantinePins`]. If `AppState` has dropped, reports `true`
+/// (conservative: never shorten retention during shutdown).
+pub(in crate::server) struct ReaperReaderPresence {
+    state: std::sync::Weak<AppState>,
+}
+
+impl ReaperReaderPresence {
+    /// Install this source on the agent's history handle, if history is on.
+    pub(in crate::server) fn install(state: &Arc<AppState>) -> bool {
+        let Some(history) = state.agent.history() else {
+            return false;
+        };
+        history.install_reader_presence(std::sync::Arc::new(Self {
+            state: Arc::downgrade(state),
+        }))
+    }
+}
+
+impl x0x::history::ReaderPresence for ReaperReaderPresence {
+    fn readers_present(&self) -> bool {
+        let Some(state) = self.state.upgrade() else {
+            return true;
+        };
+        readers_present_at(&state, crate::server::state::unix_now_ms())
+    }
+}
+
 /// Recover the rendering identity and ADR-0029 ancestry from the verified
 /// group-public artifact. The history store's `msg_id` remains its dedupe key
 /// (`BLAKE3(signed_artifact)`), while the desktop contract uses the message's
@@ -811,6 +868,7 @@ pub(in crate::server) async fn history_list(
                 .min(crate::server::rider_auth::RIDER_HISTORY_MAX_LIMIT),
         );
     }
+    state.record_owner_history_read(&actor);
     let store = Arc::clone(history.store());
     let q = query_from(&params, Some(scope.clone()));
     match tokio::task::spawn_blocking(move || {
@@ -909,6 +967,7 @@ pub(in crate::server) async fn history_message(
         Err(e) => return api_error(StatusCode::BAD_REQUEST, e),
     };
 
+    state.record_owner_history_read(&actor);
     let store = Arc::clone(history.store());
     let lookup = tokio::task::spawn_blocking(move || {
         let row = resolve_history_message(&store, msg_id, &requested_hex, scope)?;
@@ -1047,6 +1106,7 @@ pub(in crate::server) async fn history_search(
         Ok(s) => s,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, e),
     };
+    state.record_owner_history_read(&actor);
     let store = Arc::clone(history.store());
     let q = query_from(&params, scope.clone());
     match tokio::task::spawn_blocking(move || {
@@ -1195,6 +1255,8 @@ pub(in crate::server) async fn history_stats(
     let Some(history) = state.agent.history() else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "history store disabled");
     };
+    let (readers_present, effective_max_age_days) = history.effective_age_state();
+    let age_limits = history.age_limits();
     let store = Arc::clone(history.store());
     match tokio::task::spawn_blocking(move || store.stats()).await {
         // ADR-0066 §3a (row 13). `stats` is node-wide, so "in view" is
@@ -1207,9 +1269,13 @@ pub(in crate::server) async fn history_stats(
                 serde_json::json!({
                     "ok": true,
                     "stats": stats,
+                    "effective_max_age_days": effective_max_age_days,
+                    "readers_present": readers_present,
                     "retention": {
                         "max_bytes": state.history_config.max_bytes,
                         "max_age_days": state.history_config.max_age_days,
+                        "reader_max_age_days": age_limits.reader_max_age_days,
+                        "no_reader_max_age_days": age_limits.no_reader_max_age_days,
                         "scope_limits": state.history_config.scope_limits,
                     },
                 }),
@@ -4224,6 +4290,291 @@ mod issue1317_purge_tests {
             store.table_counts_for_tests().0,
             0,
             "the committed delete is not rolled back"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reader_presence_tests {
+    use super::adr0116_policy_tests::{enabled, state_with};
+    use super::discovery_auth_tests::DURABLE;
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use axum::routing::get;
+    use std::sync::atomic::Ordering;
+    use tower::ServiceExt;
+    use x0x::history::HistoryConfig;
+
+    const DAY_MS: u64 = 86_400_000;
+
+    fn presence_router(state: Arc<AppState>) -> axum::Router {
+        axum::Router::new()
+            .route("/history", get(history_list))
+            .route("/history/message/:msg_id", get(history_message))
+            .route("/history/search", get(history_search))
+            .route("/history/stats", get(history_stats))
+            .route("/direct/events", get(crate::server::sse::direct_events_sse))
+            .route(
+                "/groups/:id/messages",
+                get(crate::server::routes::named_groups::get_group_public_messages),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state),
+                crate::server::auth::auth_middleware,
+            ))
+            .with_state(state)
+    }
+
+    async fn get_json(
+        app: &axum::Router,
+        uri: &str,
+        bearer: &str,
+    ) -> anyhow::Result<(StatusCode, serde_json::Value)> {
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(axum::body::Body::empty())?;
+        let resp = app.clone().oneshot(req).await?;
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1 << 20).await?;
+        Ok((
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        ))
+    }
+
+    #[tokio::test]
+    async fn live_rider_with_inbox_or_dm_scope_is_present_and_revoked_or_expired_is_not(
+    ) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = state_with(
+            dir.path(),
+            Some(enabled(dir.path(), HistoryConfig::daemon_default())),
+        )
+        .await?;
+        assert!(ReaperReaderPresence::install(&state));
+
+        let now_ms = crate::server::state::unix_now_ms();
+        let now_secs = now_ms / 1_000;
+        // Age owner read beyond the 7-day window so only rider tokens matter.
+        state
+            .last_owner_read_ms
+            .store(now_ms.saturating_sub(8 * DAY_MS), Ordering::Relaxed);
+        assert!(
+            !readers_present_at(&state, now_ms),
+            "no rider tokens and expired owner window => not present"
+        );
+
+        // Token without inbox:read / dm:read does not count as an inbox reader.
+        let non_inbox_id = {
+            let mut store = state.rider_tokens.lock().await;
+            let (_, rec) = store
+                .issue(
+                    "11".repeat(32),
+                    vec!["g".into()],
+                    None,
+                    3600,
+                    "cert".into(),
+                    None,
+                    None,
+                    now_secs,
+                    vec!["tasks:read".into()],
+                )
+                .await?;
+            rec.token_id
+        };
+        assert!(!readers_present_at(&state, now_ms));
+        state
+            .rider_tokens
+            .lock()
+            .await
+            .revoke(non_inbox_id, now_secs)
+            .await?;
+
+        // Live inbox:read token => present; revoked => not present.
+        let inbox_id = {
+            let mut store = state.rider_tokens.lock().await;
+            let (_, rec) = store
+                .issue(
+                    "22".repeat(32),
+                    vec!["g".into()],
+                    None,
+                    3600,
+                    "cert".into(),
+                    None,
+                    None,
+                    now_secs,
+                    vec!["inbox:read".into()],
+                )
+                .await?;
+            rec.token_id
+        };
+        assert!(readers_present_at(&state, now_ms));
+        state
+            .rider_tokens
+            .lock()
+            .await
+            .revoke(inbox_id, now_secs)
+            .await?;
+        assert!(!readers_present_at(&state, now_ms));
+
+        // Live dm:read token => present while before expires_at, not present once expired.
+        let _dm_id = {
+            let mut store = state.rider_tokens.lock().await;
+            let (_, rec) = store
+                .issue(
+                    "33".repeat(32),
+                    vec!["g".into()],
+                    None,
+                    60,
+                    "cert".into(),
+                    None,
+                    None,
+                    now_secs,
+                    vec!["dm:read".into()],
+                )
+                .await?;
+            rec.token_id
+        };
+        assert!(readers_present_at(&state, now_ms));
+        assert!(!readers_present_at(&state, now_ms + 61_000));
+
+        // Busy token store falls back conservatively to present.
+        let _busy = state.rider_tokens.lock().await;
+        assert!(readers_present_at(&state, now_ms + 61_000));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_read_within_window_is_present_and_after_window_is_not() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = state_with(
+            dir.path(),
+            Some(enabled(dir.path(), HistoryConfig::daemon_default())),
+        )
+        .await?;
+        assert!(ReaperReaderPresence::install(&state));
+        let app = presence_router(Arc::clone(&state));
+
+        let now_ms = crate::server::state::unix_now_ms();
+        // Initialized to start time => within 7d window at boot.
+        assert!(readers_present_at(&state, now_ms));
+        assert!(readers_present_at(&state, now_ms + 6 * DAY_MS));
+        assert!(!readers_present_at(&state, now_ms + 8 * DAY_MS));
+
+        // Issue a rider token with only tasks:read (does not count as a reader)
+        // and verify calling GET /history as a rider does NOT bump last_owner_read_ms.
+        let rider_secret = {
+            let mut store = state.rider_tokens.lock().await;
+            store
+                .issue(
+                    "44".repeat(32),
+                    vec!["g-read".into()],
+                    None,
+                    3600,
+                    "cert".into(),
+                    None,
+                    None,
+                    now_ms / 1_000,
+                    Vec::new(),
+                )
+                .await?
+                .0
+        };
+        let stale_ms = now_ms.saturating_sub(8 * DAY_MS);
+        state.last_owner_read_ms.store(stale_ms, Ordering::Relaxed);
+        let (status, _) = get_json(&app, "/history?scope=group:g-read", &rider_secret).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(state.last_owner_read_ms.load(Ordering::Relaxed), stale_ms);
+        assert!(!readers_present_at(&state, now_ms));
+
+        // Owner reads across history/DM/group backfill endpoints bump last_owner_read_ms.
+        let msg_hex = "00".repeat(32);
+        for path in [
+            "/history?scope=group:g-read".to_string(),
+            "/history/search?q=anything".to_string(),
+            format!("/history/message/{msg_hex}"),
+            "/groups/unknown-public-group/messages".to_string(),
+        ] {
+            state.last_owner_read_ms.store(stale_ms, Ordering::Relaxed);
+            let (status, _) = get_json(&app, &path, DURABLE).await?;
+            assert!(
+                status == StatusCode::OK || status == StatusCode::NOT_FOUND,
+                "{path} -> {status}"
+            );
+            assert!(
+                state.last_owner_read_ms.load(Ordering::Relaxed) >= now_ms,
+                "{path} must record owner read"
+            );
+            assert!(readers_present_at(&state, now_ms));
+        }
+
+        // GET /direct/events also records owner read.
+        state.last_owner_read_ms.store(stale_ms, Ordering::Relaxed);
+        let sse_req = Request::builder()
+            .method("GET")
+            .uri("/direct/events")
+            .header("authorization", format!("Bearer {DURABLE}"))
+            .body(axum::body::Body::empty())?;
+        let sse_resp = app.clone().oneshot(sse_req).await?;
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        drop(sse_resp);
+        assert!(state.last_owner_read_ms.load(Ordering::Relaxed) >= now_ms);
+        assert!(readers_present_at(&state, now_ms));
+
+        // no_reader_max_age_days = 0 treats owner presence as always present.
+        let dir_zero = tempfile::tempdir()?;
+        let state_zero = state_with(
+            dir_zero.path(),
+            Some(enabled(
+                dir_zero.path(),
+                HistoryConfig {
+                    no_reader_max_age_days: 0,
+                    ..HistoryConfig::daemon_default()
+                },
+            )),
+        )
+        .await?;
+        assert!(ReaperReaderPresence::install(&state_zero));
+        state_zero
+            .last_owner_read_ms
+            .store(stale_ms, Ordering::Relaxed);
+        assert!(readers_present_at(&state_zero, now_ms + 365 * DAY_MS));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_stats_reports_effective_max_age_days_and_readers_present() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let state = state_with(
+            dir.path(),
+            Some(enabled(dir.path(), HistoryConfig::daemon_default())),
+        )
+        .await?;
+        assert!(ReaperReaderPresence::install(&state));
+        let app = presence_router(Arc::clone(&state));
+
+        let (status, stats_present) = get_json(&app, "/history/stats", DURABLE).await?;
+        assert_eq!(status, StatusCode::OK, "{stats_present}");
+        assert_eq!(stats_present["effective_max_age_days"], 90);
+        assert_eq!(stats_present["readers_present"], true);
+        assert_eq!(stats_present["retention"]["reader_max_age_days"], 90);
+        assert_eq!(stats_present["retention"]["no_reader_max_age_days"], 7);
+
+        let stale_ms = crate::server::state::unix_now_ms().saturating_sub(8 * DAY_MS);
+        state.last_owner_read_ms.store(stale_ms, Ordering::Relaxed);
+        let (status, stats_absent) = get_json(&app, "/history/stats", DURABLE).await?;
+        assert_eq!(status, StatusCode::OK, "{stats_absent}");
+        assert_eq!(stats_absent["effective_max_age_days"], 7);
+        assert_eq!(stats_absent["readers_present"], false);
+        assert_eq!(
+            state.last_owner_read_ms.load(Ordering::Relaxed),
+            stale_ms,
+            "GET /history/stats must not count as an owner message read"
         );
         Ok(())
     }

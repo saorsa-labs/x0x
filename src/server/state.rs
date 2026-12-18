@@ -368,7 +368,10 @@ pub struct DaemonConfig {
     /// ADR-0023 durable local history (TOML `[history]`). Default-on in the
     /// daemon; `history.enabled = false` is the escape hatch. The database
     /// lives at `<data_dir>/history.db` unless `history.db_path` overrides.
-    #[serde(default = "default_history_config")]
+    #[serde(
+        default = "default_history_config",
+        deserialize_with = "x0x::history::deserialize_daemon_config"
+    )]
     pub history: x0x::history::HistoryConfig,
 
     /// Gossip overlay configuration (TOML: `[gossip]`).
@@ -972,6 +975,14 @@ fn default_history_config() -> x0x::history::HistoryConfig {
     x0x::history::HistoryConfig::daemon_default()
 }
 
+/// Current wall-clock unix milliseconds (best effort; never panics).
+pub(super) fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 fn default_gui_idle_timeout_minutes() -> u64 {
     super::auth::DEFAULT_GUI_IDLE_TIMEOUT_MINUTES
 }
@@ -1167,6 +1178,10 @@ pub(super) struct AppState {
     /// The `[history]` config as loaded — surfaced by `/history/stats` so
     /// operators can see the retention bounds in force.
     pub(super) history_config: x0x::history::HistoryConfig,
+    /// Unix timestamp (ms) of the last owner-authenticated message-history
+    /// read; initialized to daemon start time so restarts do not trigger
+    /// early no-reader age eviction.
+    pub(super) last_owner_read_ms: std::sync::atomic::AtomicU64,
     /// The `[groups]` config as loaded — the ADR-0064 §1b mandate grace
     /// window consulted by the MemberAdded enforcement arm and surfaced
     /// (derived) in `/diagnostics/groups` capability phases.
@@ -1924,6 +1939,18 @@ pub(super) struct AppState {
 }
 
 impl AppState {
+    /// Record an owner-authenticated message-history read (durable or session
+    /// token; riders are ignored). Monotonic via `fetch_max`.
+    pub(super) fn record_owner_history_read(
+        &self,
+        actor: &crate::server::rider_auth::ActorContext,
+    ) {
+        if matches!(actor, crate::server::rider_auth::ActorContext::Owner { .. }) {
+            self.last_owner_read_ms
+                .fetch_max(unix_now_ms(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// The current `/v1` inference gate, if a backend is installed.
     pub(super) fn inference_gate(&self) -> Option<Arc<crate::ai::InferenceGate>> {
         self.inference
