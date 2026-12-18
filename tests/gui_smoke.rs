@@ -1968,3 +1968,216 @@ const b64Json=obj=>Buffer.from(JSON.stringify(obj),'utf8').toString('base64');
 "#,
     );
 }
+
+#[test]
+fn gui_has_show_parked_setting_toggle() {
+    let html = x0x_gui::INDEX_HTML;
+    assert!(
+        html.contains(r#"id="set-show-parked""#),
+        "Settings view must include the show_parked checkbox (id=set-show-parked)"
+    );
+    assert!(
+        html.contains("isShowParked()"),
+        "GUI must expose isShowParked()"
+    );
+    assert!(
+        html.contains(r#"data-parked="1""#),
+        "GUI sidebar must mark parked items with data-parked=\"1\""
+    );
+    assert!(
+        html.contains("fetchDaemonStatus()"),
+        "GUI startup must call fetchDaemonStatus()"
+    );
+}
+
+#[test]
+fn gui_parked_visibility_defaults_toggle_deep_links_and_status_failure() {
+    run_gui_node_behavior(
+        "parked visibility defaults, toggle, deep links, and /status failure",
+        r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeClassList(){
+  const s=new Set();
+  return {
+    add(...a){a.forEach(x=>s.add(x))},
+    remove(...a){a.forEach(x=>s.delete(x))},
+    toggle(x,f){if(f===undefined){if(s.has(x)){s.delete(x);return false}s.add(x);return true}if(f)s.add(x);else s.delete(x);return !!f},
+    contains(x){return s.has(x)},
+  };
+}
+function makeEl(id=''){
+  return {
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],classList:makeClassList(),
+    appendChild(c){this.children.push(c);return c},remove(){},focus(){},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){},
+    scrollTop:0,scrollHeight:0,
+  };
+}
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const bodyEl=makeEl('body');
+  const store=new Map();
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  let nextStatus=null;
+  const ctx=vm.createContext({
+    console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      body:bodyEl,
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  const S=vm.runInContext('S',ctx);
+
+  const SID='aa'.repeat(16);
+  ctx.api=async path=>{
+    if(path==='/status')return nextStatus;
+    if(path.startsWith('/groups/'))return {ok:true,group_id:SID,name:'Alpha',members:[],policy:{confidentiality:'mls_encrypted'}};
+    if(path==='/mls/groups')return {ok:true,groups:[]};
+    return {ok:true};
+  };
+  ctx.wsSub=()=>{};ctx.wsUnsub=()=>{};
+  ctx.mountHome=()=>{};ctx.mountSpace=()=>{};ctx.mountMls=()=>{};ctx.mountAdmin=()=>{};ctx.mountSettings=()=>{};ctx.mountNetwork=()=>{};
+
+  // 1. Default state: localStorage unset, S.showParked false -> launch surface.
+  S.set('groups',[{group_id:SID,name:'Alpha'}]);
+  S.set('view','space');
+  S.set('spaceId',SID);
+  S.set('spaceApp','chat');
+  ctx.applyParkedVisibility();
+  assert.equal(ctx.isShowParked(),false);
+  assert.equal(bodyEl.classList.contains('show-parked'),false);
+
+  ctx.renderSidebar();
+  const sbSpaces=getEl('sb-spaces').innerHTML;
+  assert(sbSpaces.includes('>general</span>'),'launch sidebar shows chat channels');
+  assert(!sbSpaces.includes('Board'),'launch sidebar hides Board');
+  assert(!sbSpaces.includes('Wiki'),'launch sidebar hides Wiki');
+
+  const spaceHtml=ctx.renderSpace();
+  assert(spaceHtml.includes('>Chat</button>'),'launch space shows Chat tab');
+  for(const parked of ['Board','Files','Swarm','Feed','Wiki','Web','Scratch']){
+    assert(!spaceHtml.includes('>'+parked+'</button>'),'launch space hides '+parked);
+  }
+
+  const netHtml=ctx.renderNetwork();
+  assert(!netHtml.includes('refreshDiagExec'),'launch network hides Exec card');
+  assert(!netHtml.includes('Discovered Machines'),'launch network hides Discovered Machines');
+
+  const setHtml=ctx.renderSettings();
+  assert(setHtml.includes('id="set-show-parked"'),'settings includes toggle');
+  assert(!setHtml.includes('id="set-show-parked" checked'),'toggle unchecked by default');
+  assert(!setHtml.includes('Symphony Daemon'),'launch settings hides Symphony Daemon');
+  assert(!setHtml.includes('Cross-Machine Sync'),'launch settings hides Cross-Machine Sync');
+
+  const aboutHtml=ctx.renderAbout();
+  assert(!aboutHtml.includes('AI Swarms'),'launch about hides AI Swarms');
+  assert(!aboutHtml.includes('voice and video calling'),'launch about hides WebRTC voice/video');
+
+  // 2. Corrupt localStorage fails closed to launch surface.
+  store.set('x0x_v2_show_parked','{bad');
+  assert.equal(ctx.isShowParked(),false);
+  store.set('x0x_v2_show_parked',JSON.stringify('garbage'));
+  assert.equal(ctx.isShowParked(),false);
+  store.delete('x0x_v2_show_parked');
+
+  // 3. /status network failure & HTTP 500 fail closed without throwing, and matching show_parked=false avoids re-render.
+  let sidebarCalls=0,viewCalls=0;
+  const origRenderSidebar=ctx.renderSidebar,origRenderView=ctx.renderView;
+  ctx.renderSidebar=()=>{sidebarCalls++;return origRenderSidebar();};
+  ctx.renderView=()=>{viewCalls++;return origRenderView();};
+
+  nextStatus=null;
+  await ctx.fetchDaemonStatus();
+  assert.equal(ctx.isShowParked(),false);
+  nextStatus={ok:false,_http_status:500,error:'boom'};
+  await ctx.fetchDaemonStatus();
+  assert.equal(ctx.isShowParked(),false);
+  for(const v of ['network','settings','space']){
+    S.set('view',v);
+    sidebarCalls=0;viewCalls=0;
+    nextStatus={ok:true,show_parked:false};
+    await ctx.fetchDaemonStatus();
+    assert.equal(sidebarCalls,0,'no sidebar re-render when show_parked stays false on '+v);
+    assert.equal(viewCalls,0,'no view re-render when show_parked stays false on '+v);
+  }
+
+  // 4. Daemon /status with show_parked: true transitions false -> true and re-renders once when localStorage is unset.
+  S.set('view','space');
+  sidebarCalls=0;viewCalls=0;
+  nextStatus={ok:true,show_parked:true};
+  await ctx.fetchDaemonStatus();
+  assert.equal(ctx.isShowParked(),true);
+  assert.equal(bodyEl.classList.contains('show-parked'),true);
+  assert.equal(sidebarCalls,1,'sidebar re-renders once on false -> true');
+  assert.equal(viewCalls,1,'view re-renders once on false -> true');
+  assert(getEl('sb-spaces').innerHTML.includes('Board'),'daemon show_parked=true reveals sidebar Board');
+  const fullSpaceHtml=ctx.renderSpace();
+  for(const tab of ['Chat','Board','Files','Swarm','Feed','Wiki','Web','Scratch']){
+    assert(fullSpaceHtml.includes('>'+tab+'</button>'),'daemon show_parked=true shows '+tab);
+  }
+  const fullNet=ctx.renderNetwork();
+  assert(fullNet.includes('refreshDiagExec'),'daemon show_parked=true shows Exec');
+  assert(fullNet.includes('Discovered Machines'),'daemon show_parked=true shows Discovered Machines');
+  const fullSet=ctx.renderSettings();
+  assert(fullSet.includes('id="set-show-parked" checked'));
+  assert(fullSet.includes('Symphony Daemon'));
+  assert(fullSet.includes('Cross-Machine Sync'));
+  const fullAbout=ctx.renderAbout();
+  assert(fullAbout.includes('AI Swarms'));
+  assert(fullAbout.includes('voice and video calling'));
+
+  // 5. Explicit user toggle overrides daemon status and persists without re-rendering on mismatched /status.
+  ctx.setShowParked(false);
+  assert.equal(ctx.isShowParked(),false);
+  assert.equal(store.get('x0x_v2_show_parked'),'false');
+  assert.equal(bodyEl.classList.contains('show-parked'),false);
+  S.set('view','settings');
+  sidebarCalls=0;viewCalls=0;
+  nextStatus={ok:true,show_parked:true};
+  await ctx.fetchDaemonStatus();
+  assert.equal(ctx.isShowParked(),false);
+  assert.equal(sidebarCalls,0,'localStorage override prevents sidebar re-render on /status');
+  assert.equal(viewCalls,0,'localStorage override prevents view re-render on /status');
+
+  // 6. Deep links still render even with toggle off.
+  ctx.navigate('mls');
+  assert.equal(S.get('view'),'mls');
+  assert(getEl('view-container').innerHTML.includes('Encrypted Groups (MLS)'));
+  ctx.navigate('admin');
+  assert.equal(S.get('view'),'admin');
+  assert(getEl('view-container').innerHTML.includes('Admin'));
+  ctx.navigateSpace(SID,'board');
+  assert.equal(S.get('view'),'space');
+  assert.equal(S.get('spaceApp'),'board');
+
+  ctx.setShowParked(true);
+  assert.equal(ctx.isShowParked(),true);
+  assert.equal(store.get('x0x_v2_show_parked'),'true');
+
+  // 7. In-memory fallback works if localStorage throws.
+  ctx.renderSidebar=origRenderSidebar;
+  ctx.renderView=origRenderView;
+  storage.getItem=()=>{throw new Error('storage disabled');};
+  storage.setItem=()=>{throw new Error('storage disabled');};
+  ctx.setShowParked(false);
+  assert.equal(ctx.isShowParked(),false);
+  ctx.setShowParked(true);
+  assert.equal(ctx.isShowParked(),true);
+  console.log('PASS gui_parked_visibility_defaults_toggle_deep_links_and_status_failure');
+})();
+"#,
+    );
+}
