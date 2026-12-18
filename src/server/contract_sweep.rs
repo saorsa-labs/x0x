@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! In-process API contract sweep with an independent per-route auth table.
 //!
-//! Covers all 253 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
+//! Covers all 256 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
 //! routes (`/gui/`, `/.well-known/agent-card.json`, and `/v1/*`) through the
 //! real `build_api_router` via `tower::ServiceExt::oneshot`.
 
@@ -474,6 +474,9 @@ const AUTH_TABLE: &[RouteContract] = &[
     std_route(ApiMethod::Get, "/files/transfers/:id"),
     std_route(ApiMethod::Post, "/files/accept/:id"),
     std_route(ApiMethod::Post, "/files/reject/:id"),
+    std_route(ApiMethod::Get, "/files/requests"),
+    std_route(ApiMethod::Post, "/files/requests/:id/accept"),
+    std_route(ApiMethod::Delete, "/files/requests/:id"),
 
     // ── Constitution & Upgrade ──────────────────────────────────────────
     r(ApiMethod::Get, "/constitution", OwnerAuth::Exempt, RiderAuth::Exempt, QueryTokenRule::Exempt, ResponseKind::Markdown, SideEffect::Safe),
@@ -1080,9 +1083,9 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
         registry_keys.union(&non_registry_keys).cloned().collect();
     assert_eq!(
         table_keys, expected_all,
-        "AUTH_TABLE must match ENDPOINTS (253) + non-registry (6) = 259 routes exactly"
+        "AUTH_TABLE must match ENDPOINTS (256) + non-registry (6) = 262 routes exactly"
     );
-    assert_eq!(AUTH_TABLE.len(), 259);
+    assert_eq!(AUTH_TABLE.len(), 262);
 
     let sessions = auth::SessionStore::new(
         auth::SESSION_TOKEN_TTL,

@@ -4,7 +4,7 @@
 //! Public API items are re-exported from the parent module; `AppState` and
 //! the internal config/cache types are `pub(super)` — internal to `server`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -1147,6 +1147,286 @@ pub(super) struct DelegationFloorsPersistenceState {
     pub(super) last_save_at: Option<std::time::Instant>,
 }
 
+/// Transfer table that keeps the file correlation index in step.
+///
+/// Every write guard refreshes the index when it is dropped, so inserts,
+/// status changes and removals cannot drift apart. The index uses its own
+/// std lock and is never held across an await, so the stranger gate can read
+/// it without waiting on, or failing against, the table's async lock.
+pub(in crate::server) struct FileTransferTable {
+    inner: RwLock<HashMap<String, x0x::files::TransferState>>,
+    index: x0x::files::FileCorrelationIndex,
+}
+
+impl FileTransferTable {
+    pub(in crate::server) fn new() -> Self {
+        Self {
+            inner: RwLock::new(HashMap::new()),
+            index: x0x::files::FileCorrelationIndex::default(),
+        }
+    }
+
+    pub(in crate::server) fn correlation_index(&self) -> x0x::files::FileCorrelationIndex {
+        Arc::clone(&self.index)
+    }
+
+    pub(in crate::server) async fn read(
+        &self,
+    ) -> tokio::sync::RwLockReadGuard<'_, HashMap<String, x0x::files::TransferState>> {
+        self.inner.read().await
+    }
+
+    pub(in crate::server) async fn write(&self) -> FileTransferWriteGuard<'_> {
+        FileTransferWriteGuard {
+            guard: self.inner.write().await,
+            index: &self.index,
+        }
+    }
+}
+
+pub(in crate::server) struct FileTransferWriteGuard<'a> {
+    guard: tokio::sync::RwLockWriteGuard<'a, HashMap<String, x0x::files::TransferState>>,
+    index: &'a x0x::files::FileCorrelationIndex,
+}
+
+impl std::ops::Deref for FileTransferWriteGuard<'_> {
+    type Target = HashMap<String, x0x::files::TransferState>;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for FileTransferWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for FileTransferWriteGuard<'_> {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        let mut index = self
+            .index
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        index.retain(|id, _| {
+            self.guard.contains_key(id) || self.guard.keys().any(|k| k.eq_ignore_ascii_case(id))
+        });
+        for (id, t) in self.guard.iter() {
+            let id_lower = id.to_ascii_lowercase();
+            let terminal = t.status.is_terminal();
+            match index.get_mut(&id_lower) {
+                Some(entry) => {
+                    entry.remote_agent_id = t.remote_agent_id.to_ascii_lowercase();
+                    entry.direction = t.direction;
+                    entry.accept_dispatched = t.accept_dispatched;
+                    if terminal {
+                        if entry.terminal_since.is_none() || !entry.status.is_terminal() {
+                            entry.terminal_since = Some(now);
+                        }
+                    } else {
+                        entry.terminal_since = None;
+                    }
+                    entry.status = t.status;
+                }
+                None => {
+                    index.insert(
+                        id_lower,
+                        x0x::files::FileCorrelationEntry {
+                            remote_agent_id: t.remote_agent_id.to_ascii_lowercase(),
+                            direction: t.direction,
+                            status: t.status,
+                            accept_dispatched: t.accept_dispatched,
+                            terminal_since: terminal.then_some(now),
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(in crate::server) const FILE_REQUEST_TTL: Duration = Duration::from_secs(20 * 60);
+pub(in crate::server) const MAX_FILE_REQUESTS_PER_SENDER: usize = 16;
+pub(in crate::server) const MAX_FILE_REQUESTS_GLOBAL: usize = 128;
+
+#[derive(Debug, Clone)]
+pub(in crate::server) struct FileOfferRequest {
+    pub(in crate::server) transfer_id: String,
+    pub(in crate::server) sender_agent_id: x0x::identity::AgentId,
+    pub(in crate::server) sender_machine_id: Option<x0x::identity::MachineId>,
+    pub(in crate::server) sender_hex: String,
+    pub(in crate::server) filename: String,
+    pub(in crate::server) size: u64,
+    pub(in crate::server) sha256: String,
+    pub(in crate::server) chunk_size: usize,
+    pub(in crate::server) total_chunks: u64,
+    pub(in crate::server) received_at: Instant,
+    pub(in crate::server) received_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(in crate::server) struct FileOfferRequestSummary {
+    pub(in crate::server) transfer_id: String,
+    pub(in crate::server) remote_agent_id: String,
+    pub(in crate::server) sender: String,
+    pub(in crate::server) filename: String,
+    pub(in crate::server) total_size: u64,
+    pub(in crate::server) size: u64,
+    pub(in crate::server) sha256: String,
+    pub(in crate::server) chunk_size: usize,
+    pub(in crate::server) total_chunks: u64,
+    pub(in crate::server) received_at_unix_ms: u64,
+    pub(in crate::server) expires_at_unix_ms: u64,
+}
+
+impl FileOfferRequest {
+    pub(in crate::server) fn to_summary(&self, ttl_ms: u64) -> FileOfferRequestSummary {
+        FileOfferRequestSummary {
+            transfer_id: self.transfer_id.clone(),
+            remote_agent_id: self.sender_hex.clone(),
+            sender: self.sender_hex.clone(),
+            filename: self.filename.clone(),
+            total_size: self.size,
+            size: self.size,
+            sha256: self.sha256.clone(),
+            chunk_size: self.chunk_size,
+            total_chunks: self.total_chunks,
+            received_at_unix_ms: self.received_at_unix_ms,
+            expires_at_unix_ms: self.received_at_unix_ms.saturating_add(ttl_ms),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::server) enum FileRequestEnqueueOutcome {
+    Inserted,
+    Duplicate,
+    SenderCapReached,
+    GlobalCapReached,
+}
+
+pub(in crate::server) struct FileRequestQueue {
+    entries: StdMutex<HashMap<(x0x::identity::AgentId, String), FileOfferRequest>>,
+    ttl: Duration,
+    max_per_sender: usize,
+    max_global: usize,
+}
+
+impl FileRequestQueue {
+    pub(in crate::server) fn new() -> Self {
+        Self {
+            entries: StdMutex::new(HashMap::new()),
+            ttl: FILE_REQUEST_TTL,
+            max_per_sender: MAX_FILE_REQUESTS_PER_SENDER,
+            max_global: MAX_FILE_REQUESTS_GLOBAL,
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::server) fn with_limits(
+        ttl: Duration,
+        max_per_sender: usize,
+        max_global: usize,
+    ) -> Self {
+        Self {
+            entries: StdMutex::new(HashMap::new()),
+            ttl,
+            max_per_sender,
+            max_global,
+        }
+    }
+
+    pub(in crate::server) fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    fn sweep_expired(
+        entries: &mut HashMap<(x0x::identity::AgentId, String), FileOfferRequest>,
+        ttl: Duration,
+        now: Instant,
+    ) {
+        entries.retain(|_, req| now.saturating_duration_since(req.received_at) < ttl);
+    }
+
+    pub(in crate::server) fn enqueue(
+        &self,
+        mut req: FileOfferRequest,
+        now: Instant,
+    ) -> FileRequestEnqueueOutcome {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::sweep_expired(&mut entries, self.ttl, now);
+        let id_lower = req.transfer_id.to_ascii_lowercase();
+        let key = (req.sender_agent_id, id_lower.clone());
+        if entries.contains_key(&key)
+            || entries
+                .keys()
+                .any(|(_, existing_id)| existing_id == &id_lower)
+        {
+            return FileRequestEnqueueOutcome::Duplicate;
+        }
+        let sender_count = entries
+            .keys()
+            .filter(|(sender, _)| *sender == req.sender_agent_id)
+            .count();
+        if sender_count >= self.max_per_sender {
+            return FileRequestEnqueueOutcome::SenderCapReached;
+        }
+        if entries.len() >= self.max_global {
+            return FileRequestEnqueueOutcome::GlobalCapReached;
+        }
+        req.transfer_id = id_lower;
+        entries.insert(key, req);
+        FileRequestEnqueueOutcome::Inserted
+    }
+
+    pub(in crate::server) fn list(&self, now: Instant) -> Vec<FileOfferRequest> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::sweep_expired(&mut entries, self.ttl, now);
+        let mut list: Vec<FileOfferRequest> = entries.values().cloned().collect();
+        list.sort_by(|a, b| {
+            a.received_at_unix_ms
+                .cmp(&b.received_at_unix_ms)
+                .then_with(|| a.transfer_id.cmp(&b.transfer_id))
+        });
+        list
+    }
+
+    pub(in crate::server) fn take_by_id(
+        &self,
+        transfer_id: &str,
+        now: Instant,
+    ) -> Option<FileOfferRequest> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::sweep_expired(&mut entries, self.ttl, now);
+        let id_lower = transfer_id.to_ascii_lowercase();
+        let key = entries
+            .keys()
+            .find(|(_, existing_id)| existing_id == &id_lower)
+            .cloned()?;
+        entries.remove(&key)
+    }
+
+    pub(in crate::server) fn remove_for_sender(&self, sender: &x0x::identity::AgentId) -> usize {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = entries.len();
+        entries.retain(|(s, _), _| s != sender);
+        before.saturating_sub(entries.len())
+    }
+}
+
 /// Shared state accessible from all route handlers.
 pub(super) struct AppState {
     pub(super) agent: Arc<Agent>,
@@ -1747,7 +2027,9 @@ pub(super) struct AppState {
     /// ADR-0073 call lifecycle registry (slice 1: signalling only).
     pub(super) calls: tokio::sync::Mutex<x0x::calls::CallRegistry>,
     /// Active file transfers.
-    pub(super) file_transfers: RwLock<HashMap<String, x0x::files::TransferState>>,
+    pub(super) file_transfers: FileTransferTable,
+    /// In-memory queue for pending file offers from strangers.
+    pub(super) file_requests: FileRequestQueue,
     /// Incremental SHA-256 hashers for receiving transfers.
     pub(super) receive_hashers: RwLock<HashMap<String, Sha256>>,
     /// Out-of-order decoded chunks buffered until their predecessors arrive.
@@ -1759,6 +2041,8 @@ pub(super) struct AppState {
     /// in-flight window. Removed when the transfer terminates. See
     /// `FILE_CHUNK_WINDOW` and `FileChunkAckSlot`.
     pub(super) file_chunk_acks: RwLock<HashMap<String, Arc<FileChunkAckSlot>>>,
+    /// In-flight detached duplicate-accept control-ack sends, keyed by lowercase transfer id.
+    pub(super) file_dup_accept_acks: Arc<StdMutex<HashSet<String>>>,
     /// Directory for received file data.
     pub(super) transfers_dir: PathBuf,
     /// Channel to trigger graceful shutdown from the /shutdown endpoint.

@@ -49,6 +49,7 @@ pub(in crate::server) async fn drop_queued_sends_if_blocked(
         contacts.trust_level(&agent_id) == TrustLevel::Blocked || contacts.is_revoked(&agent_id)
     };
     if blocked {
+        state.file_requests.remove_for_sender(&agent_id);
         let dropped = state
             .direct_send_outbox
             .drop_recipient(&agent_id, super::direct_outbox::RECIPIENT_BLOCKED)
