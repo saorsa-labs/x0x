@@ -133,7 +133,8 @@ class ReleaseCardTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         for name in [VALIDATOR, WORKFLOW, PROMOTED_WORKFLOW, CARD,
                      Path('Cargo.toml'), Path('SKILL.md'),
-                     Path('scripts/bump-version.sh')]:
+                     Path('scripts/bump-version.sh'),
+                     Path('docs/agent-install-prompt.md')]:
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, target)
@@ -219,6 +220,10 @@ class ReleaseCardTests(unittest.TestCase):
             '"version": "' + self.version + '"', '"version": "9.8.7"', 1))
         self.assertEqual(self.validate(tag='9.8.7').returncode, 0)
         self.assertEqual(self.validate(tag='9.8.6').returncode, 1)
+        prompt_text = (self.root / 'docs/agent-install-prompt.md').read_text(encoding='utf-8')
+        self.assertIn('X0X_RELEASE: v9.8.7', prompt_text)
+        self.assertIn('x0x 9.8.7', prompt_text)
+        self.assertIn('TAG=v9.8.7', prompt_text)
 
     def test_bump_accepts_reformatted_json_and_preserves_other_bytes(self):
         card = json.loads((ROOT / CARD).read_text())
@@ -247,7 +252,7 @@ class ReleaseCardTests(unittest.TestCase):
                 for name in ['Cargo.toml', 'SKILL.md']:
                     shutil.copyfile(ROOT / name, self.root / name)
                 (self.root / CARD).write_text(card_text)
-                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD]
+                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD, Path('docs/agent-install-prompt.md')]
                 before = {path: (self.root / path).read_bytes() for path in paths}
                 result = subprocess.run(['bash', 'scripts/bump-version.sh', '9.8.7'],
                                         cwd=self.root, capture_output=True, text=True)
@@ -261,7 +266,7 @@ class ReleaseCardTests(unittest.TestCase):
                 for name in ['Cargo.toml', 'SKILL.md']:
                     shutil.copyfile(ROOT / name, self.root / name)
                 (self.root / broken).write_text('no version field here\n')
-                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD]
+                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD, Path('docs/agent-install-prompt.md')]
                 before = {path: (self.root / path).read_bytes() for path in paths}
                 result = subprocess.run(['bash', 'scripts/bump-version.sh', '9.8.7'],
                                         cwd=self.root, capture_output=True, text=True)
@@ -805,6 +810,50 @@ class ReleaseEnvironmentAndLockTests(unittest.TestCase):
         updated['PATH'] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
         return updated
 
+    def test_prepare_release_pinned_install_ps1_stamps_tag_and_checksum(self):
+        import hashlib
+
+        spec = importlib.util.spec_from_file_location('validator_install_ps1', ROOT / VALIDATOR)
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        block = validator.extract_step_run_block(
+            str(ROOT / WORKFLOW), 'Prepare release-pinned install.ps1')
+        source_install = (ROOT / 'scripts/install.ps1').read_text(encoding='utf-8')
+        self.assertEqual(source_install.count('@X0X_INSTALL_TAG@'), 1)
+
+        with tempfile.TemporaryDirectory() as temp:
+            case = Path(temp)
+            (case / 'scripts').mkdir()
+            (case / 'scripts/install.ps1').write_text(source_install, encoding='utf-8')
+
+            env = self._ensure_sha256sum(dict(os.environ, RELEASE_TAG='v0.64.0'), case)
+
+            res = subprocess.run(['bash', '-c', block], cwd=case, capture_output=True,
+                                 text=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            stamped = case / 'release-files/install.ps1'
+            checksum = case / 'release-files/install.ps1.sha256'
+            self.assertTrue(stamped.is_file())
+            self.assertTrue(checksum.is_file())
+            stamped_text = stamped.read_text(encoding='utf-8')
+            self.assertNotIn('@X0X_INSTALL_TAG@', stamped_text)
+            self.assertIn('$PinnedTag = "v0.64.0"', stamped_text)
+            expected_digest = hashlib.sha256(stamped.read_bytes()).hexdigest()
+            self.assertEqual(checksum.read_text(encoding='utf-8').strip(),
+                             f'{expected_digest}  install.ps1')
+
+            bad_tag = subprocess.run(
+                ['bash', '-c', block], cwd=case, capture_output=True, text=True,
+                env=dict(env, RELEASE_TAG='v0.64.0-rc.1'))
+            self.assertNotEqual(bad_tag.returncode, 0)
+
+            (case / 'scripts/install.ps1').write_text(
+                '# no placeholder here\n', encoding='utf-8')
+            missing_placeholder = subprocess.run(
+                ['bash', '-c', block], cwd=case, capture_output=True, text=True, env=env)
+            self.assertNotEqual(missing_placeholder.returncode, 0)
+
     def test_prepare_release_pinned_install_sh_stamps_tag_and_checksum(self):
         import hashlib
 
@@ -856,10 +905,12 @@ class ReleaseEnvironmentAndLockTests(unittest.TestCase):
         workflow_text = (ROOT / WORKFLOW).read_text(encoding='utf-8')
         _, _, create_release = workflow_text.partition('\n  create-release:\n')
         self.assertTrue(create_release)
-        prepare_pos = create_release.index('- name: Prepare release-pinned install.sh')
+        prepare_sh_pos = create_release.index('- name: Prepare release-pinned install.sh')
+        prepare_ps1_pos = create_release.index('- name: Prepare release-pinned install.ps1')
         collect_pos = create_release.index('- name: Collect all release files')
         release_pos = create_release.index('- name: Create GitHub Release')
-        self.assertLess(prepare_pos, collect_pos)
+        self.assertLess(prepare_sh_pos, collect_pos)
+        self.assertLess(prepare_ps1_pos, collect_pos)
         self.assertLess(collect_pos, release_pos)
 
         spec = importlib.util.spec_from_file_location('validator_collect', ROOT / VALIDATOR)
@@ -872,10 +923,13 @@ class ReleaseEnvironmentAndLockTests(unittest.TestCase):
         collect_block = validator.extract_step_run_block(
             str(ROOT / WORKFLOW), 'Collect all release files')
 
+        prepare_ps1_block = validator.extract_step_run_block(
+            str(ROOT / WORKFLOW), 'Prepare release-pinned install.ps1')
+
         with tempfile.TemporaryDirectory() as temp:
             case = Path(temp)
-            for rel in (Path('scripts/install.sh'), Path('Cargo.toml'),
-                        Path('SKILL.md'), CARD, VALIDATOR):
+            for rel in (Path('scripts/install.sh'), Path('scripts/install.ps1'),
+                        Path('Cargo.toml'), Path('SKILL.md'), CARD, VALIDATOR):
                 dst = case / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / rel, dst)
@@ -911,10 +965,19 @@ class ReleaseEnvironmentAndLockTests(unittest.TestCase):
                                   capture_output=True, text=True, env=env)
             self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
 
+            prep_ps1 = subprocess.run(['bash', '-c', prepare_ps1_block], cwd=case,
+                                      capture_output=True, text=True, env=env)
+            self.assertEqual(prep_ps1.returncode, 0, prep_ps1.stdout + prep_ps1.stderr)
+
             stamped = case / 'release-files/install.sh'
             checksum = case / 'release-files/install.sh.sha256'
             stamped_before = stamped.read_bytes()
             checksum_before = checksum.read_bytes()
+
+            stamped_ps1 = case / 'release-files/install.ps1'
+            checksum_ps1 = case / 'release-files/install.ps1.sha256'
+            stamped_ps1_before = stamped_ps1.read_bytes()
+            checksum_ps1_before = checksum_ps1.read_bytes()
 
             collect = subprocess.run(['bash', '-c', 'set -euo pipefail\n' + collect_block],
                                      cwd=case, capture_output=True, text=True, env=env)
@@ -931,6 +994,18 @@ class ReleaseEnvironmentAndLockTests(unittest.TestCase):
             expected_digest = hashlib.sha256(stamped_before).hexdigest()
             self.assertEqual(checksum.read_text(encoding='utf-8').strip(),
                              f'{expected_digest}  install.sh')
+
+            self.assertTrue(stamped_ps1.is_file())
+            self.assertTrue(checksum_ps1.is_file())
+            self.assertEqual(stamped_ps1.read_bytes(), stamped_ps1_before)
+            self.assertEqual(checksum_ps1.read_bytes(), checksum_ps1_before)
+            stamped_ps1_text = stamped_ps1.read_text(encoding='utf-8')
+            self.assertNotIn('@X0X_INSTALL_TAG@', stamped_ps1_text)
+            self.assertIn(f'$PinnedTag = "{tag}"', stamped_ps1_text)
+            expected_ps1_digest = hashlib.sha256(stamped_ps1_before).hexdigest()
+            self.assertEqual(checksum_ps1.read_text(encoding='utf-8').strip(),
+                             f'{expected_ps1_digest}  install.ps1')
+
             for expected_file in ('x0x-linux-x64-gnu.tar.gz', 'agent.json',
                                   'release-custody.json'):
                 self.assertTrue((case / 'release-files' / expected_file).is_file(),

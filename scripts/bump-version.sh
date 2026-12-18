@@ -104,6 +104,18 @@ if count != 1:
     raise SystemExit("Cannot safely update version in SKILL.md")
 replacements[skill_path] = updated
 
+prompt_path = Path("docs/agent-install-prompt.md")
+prompt_text = prompt_path.read_bytes().decode("utf-8")
+for pattern, repl, label in (
+    (r"(?m)^X0X_RELEASE:\s*v[^\n]*", f"X0X_RELEASE: v{version}", "X0X_RELEASE"),
+    (r"(`x0x )[0-9]+\.[0-9]+\.[0-9]+(`)", rf"\g<1>{version}\g<2>", "x0x --version example"),
+    (r"(?m)^(TAG=v)[0-9]+\.[0-9]+\.[0-9]+(\s+# the value of X0X_RELEASE)", rf"\g<1>{version}\g<2>", "Step 2 TAG"),
+):
+    prompt_text, count = re.subn(pattern, repl, prompt_text, count=1)
+    if count != 1:
+        raise SystemExit(f"Cannot safely update {label} in docs/agent-install-prompt.md")
+replacements[prompt_path] = prompt_text
+
 for crate_manifest in sorted(Path("crates").glob("*/Cargo.toml")):
     crate_text = crate_manifest.read_bytes().decode("utf-8")
     patched = re.sub(pin_pattern, rf"\g<1>{version}\g<2>", crate_text)
@@ -118,6 +130,7 @@ echo "Bumped to $VERSION:"
 grep -m1 '^version = ' Cargo.toml | sed 's/^/  Cargo.toml  /'
 grep -m1 '^version:'   SKILL.md   | sed 's/^/  SKILL.md    /'
 python3 -c 'import json; print("  agent.json  version:", json.load(open(".well-known/agent.json"))["version"])'
+grep -m1 '^X0X_RELEASE:' docs/agent-install-prompt.md | sed 's/^/  prompt      /'
 
 # Prove all three are now in sync (and consistent with a vX.Y.Z tag) using the
 # same validator the release workflow runs — fail loudly if anything drifted.

@@ -83,6 +83,7 @@ def parse_dm_max_payload_bytes(dm_rs_text: str) -> int:
 def render_install_block(facts: dict[str, Any]) -> str:
     installer_url = facts["installer_url"]
     install_py_path = facts["install_py_path"]
+    gpg_fingerprint = facts["verification"]["gpg_fingerprint"]
 
     flags_by_name = {item["flag"]: item for item in facts["installer_flags"]}
     ordered_flags: list[str] = []
@@ -116,8 +117,8 @@ def render_install_block(facts: dict[str, Any]) -> str:
         (
             "**Option A: verified shell installer** — downloads the release, verifies "
             "SHA-256, sidecar checksum, signed ML-DSA-65 release manifest (`version` and "
-            "`channel` verified against the resolved tag), and pinned GPG signature when "
-            "`gpg` is present (stops on any mismatch; warns if `gpg` is absent), then "
+            f"`channel` verified against the resolved tag), and pinned GPG signature "
+            f"(`{gpg_fingerprint}`) when `gpg` is present (stops on any mismatch; warns if `gpg` is absent), then "
             "installs `x0xd` and `x0x` into `~/.local/bin` and starts the daemon unless "
             "`--no-start` or `--verify-only` is passed. Run only when your human has "
             "authorized the install; pass `--no-start` unless daemon startup is also "

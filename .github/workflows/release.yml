@@ -834,6 +834,40 @@ jobs:
           (cd release-files && sha256sum install.sh > install.sh.sha256)
           (cd release-files && sha256sum -c install.sh.sha256)
 
+      - name: Prepare release-pinned install.ps1
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::RELEASE_TAG '$RELEASE_TAG' is not a valid vX.Y.Z release tag"
+            exit 1
+          fi
+          mkdir -p release-files
+          python3 - "$RELEASE_TAG" <<'PY'
+          import sys
+          from pathlib import Path
+
+          tag = sys.argv[1]
+          src = Path("scripts/install.ps1").read_bytes().decode("utf-8")
+          placeholder = "@X0X_INSTALL_TAG@"
+          count = src.count(placeholder)
+          if count != 1:
+              raise SystemExit(
+                  f"expected exactly 1 occurrence of {placeholder!r} in scripts/install.ps1, found {count}"
+              )
+          dst = Path("release-files/install.ps1")
+          dst.write_bytes(src.replace(placeholder, tag, 1).encode("utf-8"))
+          PY
+          if command -v pwsh >/dev/null 2>&1; then
+            pwsh -NoProfile -Command '$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "release-files/install.ps1").Path, [ref]$null, [ref]$e); if ($e) { $e | Out-String | Write-Host; exit 1 }'
+          elif [ -n "${GITHUB_ACTIONS:-}" ]; then
+            echo "::error::pwsh not found to parse-check release-files/install.ps1" >&2
+            exit 1
+          fi
+          (cd release-files && sha256sum install.ps1 > install.ps1.sha256)
+          (cd release-files && sha256sum -c install.ps1.sha256)
+
       - name: Collect all release files
         run: |
           mkdir -p release-files
@@ -889,6 +923,17 @@ jobs:
             **macOS & Linux:**
             ```bash
             curl -sfL https://github.com/saorsa-labs/x0x/releases/download/${{ github.ref_name }}/install.sh | sh
+            ```
+
+            **Windows (PowerShell 5.1+):**
+            ```powershell
+            $ErrorActionPreference='Stop'
+            Invoke-WebRequest -UseBasicParsing https://github.com/saorsa-labs/x0x/releases/download/${{ github.ref_name }}/install.ps1 -OutFile install.ps1
+            Invoke-WebRequest -UseBasicParsing https://github.com/saorsa-labs/x0x/releases/download/${{ github.ref_name }}/install.ps1.sha256 -OutFile install.ps1.sha256
+            $e=((Get-Content install.ps1.sha256 -Raw).Trim() -split '\s+')[0]
+            $a=(Get-FileHash install.ps1 -Algorithm SHA256).Hash
+            if($e -notmatch '^[0-9a-fA-F]{64}$' -or $a -ine $e){throw 'SHA-256 mismatch'}
+            powershell -ExecutionPolicy Bypass -File install.ps1 -Start
             ```
 
             **Rust:** crates.io publishing is paused (#2365). Depend on this release's tag:

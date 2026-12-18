@@ -1,15 +1,17 @@
 # x0x installer for Windows (PowerShell 5.1+). Non-interactive; never needs admin.
 #
 # Usage:
-#   irm https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.ps1))) -Start
-#   powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.48.0 -Start
+#   Invoke-WebRequest -UseBasicParsing -Uri https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1 -OutFile install.ps1
+#   Invoke-WebRequest -UseBasicParsing -Uri https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1.sha256 -OutFile install.ps1.sha256
+#   # Verify SHA-256 against install.ps1.sha256 with Get-FileHash before running:
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -Start
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.65.0 -Start
 #
 # Versions before v0.46.5 predate the --verify-release-manifest probe in the
 # release binaries and no longer install.
 #
 # What it does:
-#   1. Resolves the latest release (or -Version)
+#   1. Uses the release-pinned tag (or resolves latest on unstamped copies; -Version overrides)
 #   2. Downloads x0x-windows-x64.zip and verifies its SHA-256 checksum, the
 #      signed ML-DSA-65 release manifest, whose version and channel must
 #      match the resolved release tag (through an installed x0x.exe when
@@ -40,6 +42,8 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Repo = "saorsa-labs/x0x"
+# Stamped to vX.Y.Z by .github/workflows/release.yml; unstamped checkouts resolve latest.
+$PinnedTag = "@X0X_INSTALL_TAG@"
 $Asset = "x0x-windows-x64.zip"
 # Saorsa Labs release signing key (primary fingerprint). Rotate only with a
 # reviewed installer change.
@@ -150,7 +154,28 @@ Write-Host "x0x installer (Windows)" -ForegroundColor Blue
 
 # ── Resolve release ─────────────────────────────────────────────────────────
 
-if ($Version -eq "latest") {
+$StableTagPattern = '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z'
+$VersionArgPattern = '\Av?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z'
+
+$resolveLatest = $false
+if ($PSBoundParameters.ContainsKey("Version")) {
+    if ($Version -eq "latest") {
+        $resolveLatest = $true
+    } elseif ($Version -cmatch $VersionArgPattern) {
+        $Tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
+    } else {
+        throw "Invalid -Version '$Version': expected 'latest' or a stable release tag vX.Y.Z / X.Y.Z."
+    }
+} elseif ([string]::IsNullOrEmpty($PinnedTag) -or ($PinnedTag -like "@*@")) {
+    $resolveLatest = $true
+} elseif ($PinnedTag -cmatch $StableTagPattern) {
+    $Tag = $PinnedTag
+    Write-Host "Using release-pinned tag $Tag..."
+} else {
+    throw "Invalid pinned release tag '$PinnedTag'."
+}
+
+if ($resolveLatest) {
     # Authenticated when GITHUB_TOKEN is set: CI runners share egress IPs
     # and the anonymous GitHub API rate limit refuses them. The token only
     # goes to api.github.com.
@@ -169,10 +194,9 @@ if ($Version -eq "latest") {
     }
     $Tag = $release.tag_name
     if (-not $Tag) { throw "Could not resolve the latest x0x release." }
-} elseif ($Version.StartsWith("v")) {
-    $Tag = $Version
-} else {
-    $Tag = "v$Version"
+    if ($Tag -cnotmatch $StableTagPattern) {
+        throw "Resolved latest release tag '$Tag' is not a valid stable tag vX.Y.Z."
+    }
 }
 $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
 
