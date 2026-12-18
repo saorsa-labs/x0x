@@ -2265,7 +2265,7 @@ async fn sweep_side_effect_denylist_redaction_and_cors() {
         );
     }
 
-    // Network-dependent reads return 500 offline; verify auth passes and errors stay redacted.
+    // Network-dependent reads return 503 offline; verify auth passes and errors stay redacted.
     for path in ["/peers", "/presence", "/presence/online"] {
         let entry = lookup_contract(ApiMethod::Get, path);
         let (status, _hdrs, _body) = send_durable_if_safe(
@@ -2277,8 +2277,11 @@ async fn sweep_side_effect_denylist_redaction_and_cors() {
         )
         .await
         .expect("durable-offline-network-read route must not be SideEffect::Denylisted");
-        assert_ne!(status, StatusCode::UNAUTHORIZED);
-        assert_ne!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "offline GET {path} must return 503"
+        );
     }
 
     // 3. CORS preflight OPTIONS bypasses auth and allows only literal loopback origins.
