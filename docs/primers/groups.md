@@ -188,8 +188,25 @@ Every message carries a ML-DSA-65 signature, the signer's public key
 (so verification is standalone), a `state_hash_at_send` + `revision_at_send`
 binding to the D.3 chain, and is capped at 64 KiB body.
 
-`MlsEncrypted` groups do not use this path — use
-`/groups/:id/secure/encrypt` (Phase D.2) for encrypted content.
+`MlsEncrypted` groups do not use `/groups/:id/send` — use
+`/groups/:id/secure/encrypt` (Phase D.2) or `/groups/:id/secure/send`.
+
+## Encrypted Spaces in v0.65.0: GUI vs CLI/MCP channels
+
+In v0.65.0, an encrypted named Space (`MlsEncrypted`) has two separate chat
+channels that do not see each other. Neither channel raises an error when the
+other side sends:
+
+- **Web app (`x0x gui`)**: encrypts messages via `POST /groups/:id/secure/encrypt`
+  and publishes `{v:1, enc:true, ciphertext_b64, ...}` on the Space chat topic;
+  receivers decrypt each message via `POST /groups/:id/secure/decrypt`.
+- **CLI and MCP (`POST /groups/:id/secure/send`, used by `x0x group send`,
+  `x0x harness send`, and `x0x mcp`)**: encrypts and ML-DSA-65-signs a
+  `SecureGroupWireFrame` on `x0x.group.<stable_id>.secure.v1`; the daemon
+  decrypts verified frames into `/history`.
+
+Pick one channel per encrypted Space in v0.65.0. Unifying both onto one
+encrypted Space channel is planned for v0.66.
 
 ## Setup once
 

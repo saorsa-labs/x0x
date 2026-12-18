@@ -62570,6 +62570,7 @@ pub(in crate::server) mod tests {
                 x0x::gui::GuiShowConfig::default(),
                 data_dir,
             ),
+            show_parked: false,
             connect_diagnostics: Arc::new(x0x::connect::ConnectDiagnostics::new(
                 x0x::connect::ConnectPolicy::default().summary(),
             )),

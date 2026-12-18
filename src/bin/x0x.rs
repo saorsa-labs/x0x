@@ -16,7 +16,7 @@
 //! x0x --name alice health              # target named instance
 //! ```
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -40,180 +40,526 @@ Start here:
   x0x gui                      Open the web GUI
   x0x <COMMAND> --help         Detailed help for any command";
 
-const COMMAND_HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
-    (
-        "Daemon & Diagnostics",
-        &[
-            ("start", "Start the x0xd daemon"),
-            ("stop", "Stop a running daemon"),
-            ("health", "Health check"),
-            ("status", "Runtime status with uptime and connectivity"),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandSurface {
+    Launch,
+    Parked,
+}
+
+struct HelpGroup {
+    launch_heading: &'static str,
+    all_heading: &'static str,
+    entries: &'static [(&'static str, &'static str, CommandSurface)],
+}
+
+const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
+    HelpGroup {
+        launch_heading: "Daemon & Diagnostics",
+        all_heading: "Daemon & Diagnostics",
+        entries: &[
+            ("start", "Start the x0xd daemon", CommandSurface::Launch),
+            ("stop", "Stop a running daemon", CommandSurface::Launch),
+            ("health", "Health check", CommandSurface::Launch),
+            (
+                "status",
+                "Runtime status with uptime and connectivity",
+                CommandSurface::Launch,
+            ),
             (
                 "doctor",
                 "Pre-flight and daemon diagnostics (--bundle for report)",
+                CommandSurface::Launch,
             ),
             (
                 "autostart",
                 "Configure daemon to start on boot (systemd/launchd)",
+                CommandSurface::Launch,
             ),
             (
                 "report",
                 "Create or inspect redacted problem-report bundles",
+                CommandSurface::Launch,
             ),
             (
                 "upgrade",
                 "Check releases or ask the daemon to apply an update",
+                CommandSurface::Launch,
             ),
         ],
-    ),
-    (
-        "Identity, Owner & Access",
-        &[
-            ("agent", "Show agent identity, user ID, cards, and signing"),
+    },
+    HelpGroup {
+        launch_heading: "Identity & Owner",
+        all_heading: "Identity, Owner & Access",
+        entries: &[
+            (
+                "agent",
+                "Show agent identity, user ID, cards, and signing",
+                CommandSurface::Launch,
+            ),
             (
                 "user-id",
                 "Create, inspect, or adopt user identity keypairs",
+                CommandSurface::Launch,
             ),
-            ("profile", "Show or update self-profile names"),
-            ("announce", "Announce identity to the network"),
+            (
+                "profile",
+                "Show or update self-profile names",
+                CommandSurface::Launch,
+            ),
+            (
+                "announce",
+                "Announce identity to the network",
+                CommandSurface::Parked,
+            ),
             (
                 "onboard",
                 "Print a recipe for another agent to install and DM you",
+                CommandSurface::Launch,
             ),
             (
                 "owner",
                 "Owner-scoped views, sub-agents, riders, and devices",
+                CommandSurface::Launch,
             ),
-            ("home", "The owner's personal Home space"),
-            ("move", "Agent key-move ceremony"),
-            ("sync", "Cross-machine owner-state sync"),
-            ("identity", "Key lifecycle: issue and list revocations"),
-            ("auth", "Session-token management"),
-            ("acl", "Manage connect/exec ACL entries"),
+            (
+                "home",
+                "The owner's personal Home space",
+                CommandSurface::Launch,
+            ),
+            ("move", "Agent key-move ceremony", CommandSurface::Parked),
+            (
+                "sync",
+                "Cross-machine owner-state sync",
+                CommandSurface::Parked,
+            ),
+            (
+                "identity",
+                "Key lifecycle: issue and list revocations",
+                CommandSurface::Parked,
+            ),
+            ("auth", "Session-token management", CommandSurface::Parked),
+            (
+                "acl",
+                "Manage connect/exec ACL entries",
+                CommandSurface::Parked,
+            ),
             (
                 "grant",
                 "Share a subset of agents with another user or agent",
+                CommandSurface::Launch,
             ),
             (
                 "names",
                 "Local petnames (<label>.<owner>) for agents & machines",
+                CommandSurface::Parked,
             ),
         ],
-    ),
-    (
-        "Spaces & Groups",
-        &[
-            ("group", "Spaces & named groups (alias: space)"),
+    },
+    HelpGroup {
+        launch_heading: "Spaces & Groups",
+        all_heading: "Spaces & Groups",
+        entries: &[
+            (
+                "group",
+                "Spaces & named groups (alias: space)",
+                CommandSurface::Launch,
+            ),
             (
                 "mls",
                 "Low-level MLS encryption groups (for Spaces use group)",
+                CommandSurface::Parked,
             ),
         ],
-    ),
-    (
-        "Messaging & Calls",
-        &[
+    },
+    HelpGroup {
+        launch_heading: "Messaging",
+        all_heading: "Messaging & Calls",
+        entries: &[
             (
                 "direct",
                 "Direct messaging (point-to-point, durable, requests)",
+                CommandSurface::Launch,
             ),
-            ("publish", "Publish a message to a gossip topic"),
+            (
+                "publish",
+                "Publish a message to a gossip topic",
+                CommandSurface::Parked,
+            ),
             (
                 "subscribe",
                 "Subscribe to a topic (streams messages to stdout)",
+                CommandSurface::Parked,
             ),
-            ("unsubscribe", "Unsubscribe from a topic by subscription ID"),
-            ("events", "Stream all gossip events to stdout"),
-            ("call", "Audio/video call lifecycle (ring, answer, hang up)"),
+            (
+                "unsubscribe",
+                "Unsubscribe from a topic by subscription ID",
+                CommandSurface::Parked,
+            ),
+            (
+                "events",
+                "Stream all gossip events to stdout",
+                CommandSurface::Parked,
+            ),
+            (
+                "call",
+                "Audio/video call lifecycle (ring, answer, hang up)",
+                CommandSurface::Parked,
+            ),
             (
                 "history",
                 "Durable local history: list, search, stats, purge",
+                CommandSurface::Launch,
             ),
         ],
-    ),
-    (
-        "Files, Stores & Tasks",
-        &[
-            ("store", "Key-value store operations"),
-            ("tasks", "Collaborative task lists (CRDTs)"),
-            ("send-file", "Send a file to an agent"),
-            ("receive-file", "Watch for incoming file transfers"),
-            ("transfers", "List active and recent file transfers"),
-            ("transfer-status", "Show status for a single file transfer"),
-            ("accept-file", "Accept an incoming file transfer"),
-            ("reject-file", "Reject an incoming file transfer"),
+    },
+    HelpGroup {
+        launch_heading: "Stores",
+        all_heading: "Files, Stores & Tasks",
+        entries: &[
+            (
+                "store",
+                "Key-value store operations",
+                CommandSurface::Launch,
+            ),
+            (
+                "tasks",
+                "Collaborative task lists (CRDTs)",
+                CommandSurface::Parked,
+            ),
+            (
+                "send-file",
+                "Send a file to an agent",
+                CommandSurface::Parked,
+            ),
+            (
+                "receive-file",
+                "Watch for incoming file transfers",
+                CommandSurface::Parked,
+            ),
+            (
+                "transfers",
+                "List active and recent file transfers",
+                CommandSurface::Parked,
+            ),
+            (
+                "transfer-status",
+                "Show status for a single file transfer",
+                CommandSurface::Parked,
+            ),
+            (
+                "accept-file",
+                "Accept an incoming file transfer",
+                CommandSurface::Parked,
+            ),
+            (
+                "reject-file",
+                "Reject an incoming file transfer",
+                CommandSurface::Parked,
+            ),
             (
                 "file-requests",
                 "Manage pending file transfer requests from strangers",
+                CommandSurface::Parked,
             ),
         ],
-    ),
-    (
-        "Network, Discovery & Execution",
-        &[
-            ("peers", "List connected gossip peers"),
-            ("presence", "Presence and agent discovery operations"),
-            ("agents", "Discovered agents"),
-            ("find", "Find agents by 4-word speakable identity"),
-            ("connect", "Connect to an agent by 4-word location words"),
-            ("contacts", "Manage contacts"),
-            ("machines", "Manage machine records for contacts"),
-            ("trust", "Trust management"),
-            ("network", "Network diagnostics"),
-            ("peer", "Peer-level observability (probe, health, events)"),
-            ("diagnostics", "Detailed subsystem diagnostics"),
-            ("exec", "Remote non-interactive exec over the x0x mesh"),
+    },
+    HelpGroup {
+        launch_heading: "Contacts & Network",
+        all_heading: "Network, Discovery & Execution",
+        entries: &[
+            (
+                "peers",
+                "List connected gossip peers",
+                CommandSurface::Launch,
+            ),
+            (
+                "presence",
+                "Presence and agent discovery operations",
+                CommandSurface::Parked,
+            ),
+            ("agents", "Discovered agents", CommandSurface::Launch),
+            (
+                "find",
+                "Find agents by 4-word speakable identity",
+                CommandSurface::Launch,
+            ),
+            (
+                "connect",
+                "Connect to an agent by 4-word location words",
+                CommandSurface::Launch,
+            ),
+            ("contacts", "Manage contacts", CommandSurface::Launch),
+            (
+                "machines",
+                "Manage machine records for contacts",
+                CommandSurface::Parked,
+            ),
+            ("trust", "Trust management", CommandSurface::Launch),
+            ("network", "Network diagnostics", CommandSurface::Parked),
+            (
+                "peer",
+                "Peer-level observability (probe, health, events)",
+                CommandSurface::Parked,
+            ),
+            (
+                "diagnostics",
+                "Detailed subsystem diagnostics",
+                CommandSurface::Parked,
+            ),
+            (
+                "exec",
+                "Remote non-interactive exec over the x0x mesh",
+                CommandSurface::Parked,
+            ),
             (
                 "forward",
                 "Tailnet port-forwarding (ssh -L over x0x streams)",
+                CommandSurface::Parked,
             ),
-            ("streams", "Active byte-stream + connect-ACL diagnostics"),
+            (
+                "streams",
+                "Active byte-stream + connect-ACL diagnostics",
+                CommandSurface::Parked,
+            ),
         ],
-    ),
-    (
-        "AI, Harnesses & UI",
-        &[
-            ("setup", "Connect the AI agents on this computer"),
-            ("gui", "Open the x0x GUI in your browser"),
-            ("show", "Show a GUI view to the human"),
-            ("harness", "Manage and message local AI agent harnesses"),
+    },
+    HelpGroup {
+        launch_heading: "Harnesses & UI",
+        all_heading: "AI, Harnesses & UI",
+        entries: &[
+            (
+                "setup",
+                "Connect the AI agents on this computer",
+                CommandSurface::Launch,
+            ),
+            (
+                "gui",
+                "Open the x0x GUI in your browser",
+                CommandSurface::Launch,
+            ),
+            (
+                "show",
+                "Show a GUI view to the human",
+                CommandSurface::Parked,
+            ),
+            (
+                "harness",
+                "Manage and message local AI agent harnesses",
+                CommandSurface::Launch,
+            ),
             (
                 "mcp",
                 "Run a stdio MCP server for an enrolled harness rider",
+                CommandSurface::Launch,
             ),
-            ("ai", "Local AI model management"),
+            ("ai", "Local AI model management", CommandSurface::Parked),
         ],
-    ),
-    (
-        "System",
-        &[
-            ("constitution", "Display the x0x Constitution"),
-            ("tree", "Show all commands in a tree view"),
+    },
+    HelpGroup {
+        launch_heading: "System",
+        all_heading: "System",
+        entries: &[
+            (
+                "constitution",
+                "Display the x0x Constitution",
+                CommandSurface::Launch,
+            ),
+            (
+                "tree",
+                "Show commands in a tree view (--all for parked)",
+                CommandSurface::Launch,
+            ),
             (
                 "uninstall",
                 "Uninstall x0x binaries (keeps your data and keys)",
+                CommandSurface::Launch,
             ),
             (
                 "purge",
                 "Remove ALL x0x data, keys, and config (DESTRUCTIVE)",
+                CommandSurface::Launch,
             ),
-            ("help", "Print this message or the help of a subcommand"),
+            (
+                "help",
+                "Print this message or the help of a subcommand (--all for parked)",
+                CommandSurface::Launch,
+            ),
         ],
-    ),
+    },
 ];
 
-fn render_root_before_help() -> String {
+#[inline(never)]
+fn render_root_before_help(show_parked: bool) -> String {
+    use std::fmt::Write;
     let mut out = String::from(START_HERE_HELP);
-    for (heading, entries) in COMMAND_HELP_GROUPS {
+    for group in COMMAND_HELP_GROUPS {
+        if !group
+            .entries
+            .iter()
+            .any(|(_, _, surface)| show_parked || *surface == CommandSurface::Launch)
+        {
+            continue;
+        }
+        let heading = if show_parked {
+            group.all_heading
+        } else {
+            group.launch_heading
+        };
         out.push_str("\n\n");
         out.push_str(heading);
         out.push(':');
-        for (cmd, desc) in *entries {
-            out.push('\n');
-            out.push_str(&format!("  {cmd:<17}{desc}"));
+        for (cmd, desc, surface) in group.entries {
+            if show_parked || *surface == CommandSurface::Launch {
+                let _ = write!(out, "\n  {cmd:<17}{desc}");
+            }
         }
     }
+    if !show_parked {
+        out.push_str(
+            "\n\nParked features hidden — run 'x0x help --all' (or set X0X_SHOW_PARKED=1) to show all commands.",
+        );
+    }
     out
+}
+
+fn build_cli_command(show_parked: bool) -> clap::Command {
+    Cli::command().before_help(render_root_before_help(show_parked))
+}
+
+fn resolve_cli_show_parked(instance_name: Option<&str>) -> bool {
+    if let Some(raw) = instance_name {
+        if !x0x_api::daemon_paths::is_valid_instance_name(raw) {
+            return false;
+        }
+    }
+    let cfg =
+        x0x_api::daemon_paths::daemon_config_path_in(dirs::config_dir().as_deref(), instance_name);
+    x0x_api::daemon_paths::resolve_show_parked_with(
+        std::env::var_os("X0X_SHOW_PARKED").as_deref(),
+        Some(&cfg),
+        |text| {
+            toml::from_str::<toml::Table>(text)
+                .ok()
+                .and_then(|t| t.get("show_parked").and_then(toml::Value::as_bool))
+        },
+    )
+}
+
+/// Extract `--name` for config lookup and rewrite `x0x help --all` into `x0x help`
+/// while preserving clap's built-in nested `x0x help <subcmd...>` behavior.
+fn preprocess_cli_args(
+    args: Vec<std::ffi::OsString>,
+) -> (Vec<std::ffi::OsString>, Option<String>, bool) {
+    let mut instance_name = None;
+    let mut force_all_help = false;
+    let mut rewritten = Vec::with_capacity(args.len());
+    if let Some(bin) = args.first() {
+        rewritten.push(bin.clone());
+    }
+
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            rewritten.extend(args[i..].iter().cloned());
+            break;
+        }
+        if arg == "--name" {
+            rewritten.push(arg.clone());
+            if let Some(val) = args.get(i + 1) {
+                if let Some(s) = val.to_str() {
+                    instance_name = Some(s.to_string());
+                }
+                rewritten.push(val.clone());
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(s) = arg.to_str() {
+            if let Some(val) = s.strip_prefix("--name=") {
+                instance_name = Some(val.to_string());
+                rewritten.push(arg.clone());
+                i += 1;
+                continue;
+            }
+            if matches!(s, "--api" | "--api-url" | "--format") {
+                rewritten.push(arg.clone());
+                if let Some(val) = args.get(i + 1) {
+                    rewritten.push(val.clone());
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if s.starts_with("--api=")
+                || s.starts_with("--api-url=")
+                || s.starts_with("--format=")
+                || matches!(s, "--json" | "--dump-request")
+            {
+                rewritten.push(arg.clone());
+                i += 1;
+                continue;
+            }
+            if s.starts_with('-') {
+                rewritten.push(arg.clone());
+                i += 1;
+                continue;
+            }
+        }
+        if arg == "help" {
+            let help_idx = rewritten.len();
+            rewritten.push(arg.clone());
+            let mut hoisted_flags = Vec::new();
+            let mut after_help = Vec::new();
+            let mut j = i + 1;
+            while j < args.len() {
+                let rest_arg = &args[j];
+                if rest_arg == "--" {
+                    after_help.extend(args[j..].iter().cloned());
+                    break;
+                }
+                if rest_arg == "--name" {
+                    if let Some(val) = args.get(j + 1) {
+                        if let Some(s) = val.to_str() {
+                            instance_name = Some(s.to_string());
+                        }
+                        hoisted_flags.push(rest_arg.clone());
+                        hoisted_flags.push(val.clone());
+                        j += 2;
+                        continue;
+                    }
+                    after_help.push(rest_arg.clone());
+                    j += 1;
+                    continue;
+                }
+                if let Some(val) = rest_arg.to_str().and_then(|s| s.strip_prefix("--name=")) {
+                    instance_name = Some(val.to_string());
+                    hoisted_flags.push(rest_arg.clone());
+                    j += 1;
+                    continue;
+                }
+                after_help.push(rest_arg.clone());
+                j += 1;
+            }
+            if !hoisted_flags.is_empty() {
+                rewritten.splice(help_idx..help_idx, hoisted_flags);
+            }
+            if after_help.len() == 1 && after_help[0] == "--all" {
+                force_all_help = true;
+            } else {
+                rewritten.extend(after_help);
+            }
+            break;
+        }
+        rewritten.push(arg.clone());
+        rewritten.extend(args[i + 1..].iter().cloned());
+        break;
+    }
+
+    (rewritten, instance_name, force_all_help)
 }
 
 /// x0x agent network — control a running x0xd daemon.
@@ -223,7 +569,7 @@ fn render_root_before_help() -> String {
     version = x0x::VERSION,
     about = "x0x agent network — control a running x0xd daemon",
     help_template = ROOT_HELP_TEMPLATE,
-    before_help = render_root_before_help(),
+    before_help = render_root_before_help(false),
 )]
 struct Cli {
     /// Named instance to target (reads port + token from that instance's data dir).
@@ -257,6 +603,13 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(clap::Args)]
+struct TreeArgs {
+    /// Include parked / advanced commands in the tree.
+    #[arg(long)]
+    all: bool,
 }
 
 #[derive(Subcommand)]
@@ -660,8 +1013,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Show all commands in a tree view.
-    Tree,
+    /// Show commands in a tree view (pass --all to include parked commands).
+    Tree(TreeArgs),
     /// Uninstall x0x binaries (keeps your data and keys).
     Uninstall,
     /// Remove ALL x0x data, keys, and configuration. DESTRUCTIVE.
@@ -3237,7 +3590,25 @@ async fn run_cli() -> ExitCode {
     #[cfg(unix)]
     reset_sigpipe_to_default();
 
-    let cli = Cli::parse();
+    let (rewritten_args, cli_instance, force_all_help) =
+        preprocess_cli_args(std::env::args_os().collect());
+    let show_parked = force_all_help || resolve_cli_show_parked(cli_instance.as_deref());
+    let matches = match build_cli_command(show_parked).try_get_matches_from(rewritten_args) {
+        Ok(m) => m,
+        Err(err) => {
+            let code = u8::try_from(err.exit_code()).unwrap_or(1);
+            let _ = err.print();
+            return ExitCode::from(code);
+        }
+    };
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(c) => c,
+        Err(err) => {
+            let code = u8::try_from(err.exit_code()).unwrap_or(1);
+            let _ = err.print();
+            return ExitCode::from(code);
+        }
+    };
 
     let format = if cli.json || cli.format.as_deref() == Some("json") {
         OutputFormat::Json
@@ -3279,7 +3650,9 @@ async fn run(
     // Commands that don't need a running daemon.
     match &command {
         Commands::Routes { json } => return commands::routes(*json),
-        Commands::Tree => return print_command_tree(),
+        Commands::Tree(args) => {
+            return print_command_tree(args.all || resolve_cli_show_parked(name))
+        }
         Commands::Uninstall => return uninstall().await,
         Commands::Purge => return purge(name).await,
         Commands::Constitution { raw, json } => {
@@ -5219,7 +5592,7 @@ async fn run(
         Commands::Routes { .. }
         | Commands::Ai { .. }
         | Commands::Mcp { .. }
-        | Commands::Tree
+        | Commands::Tree(_)
         | Commands::Uninstall
         | Commands::Purge
         | Commands::Constitution { .. }
@@ -5272,154 +5645,500 @@ fn gui_view_fragment(view: Option<&str>) -> anyhow::Result<String> {
     Ok(format!("#/{route}"))
 }
 
-fn print_command_tree() -> anyhow::Result<()> {
-    let tree = "\
-x0x (v{VERSION})
-|
-+-- First run
-|   +-- setup              Connect the AI agents on this computer
-|
-+-- Daemon
-|   +-- start              Start the x0xd daemon
-|   +-- stop               Stop a running daemon
-|   +-- instances          List running daemon instances
-|   +-- doctor             Pre-flight diagnostics
-|   +-- autostart          Configure daemon to start on boot
-|
-+-- Identity
-|   +-- agent              Show agent identity
-|   |   +-- user-id        Show user ID
-|   |   +-- card           Generate shareable identity card
-|   |   +-- import         Import an agent card to contacts
-|   +-- onboard            Recipe teaching another agent to install + DM you
-|   +-- user-id create     Create or recover owner identity (--phrase / --recover)
-|   +-- user-id inspect    Validate a user identity file (daemonless)
-|   +-- user-id adopt      Adopt an existing or copied user identity keypair
-|   +-- profile           Show stored self-profile names
-|   +-- profile set       Update self-profile names (partial update)
-|   +-- owner agents      List agents certified by this install's owner
-|   +-- sync devices      List enrolled owner devices + last-sync status
-|   +-- sync enroll       Enroll a machine into the owner device set (pair new machine with any one existing)
-|   +-- sync revoke       Remove a machine from the owner device set
-|
-+-- Network
-|   +-- health             Health check
-|   +-- status             Runtime status (uptime, peers, addresses)
-|   +-- peers              Connected gossip peers
-|   +-- network status     NAT type, connectivity diagnostics
-|   +-- network cache      Bootstrap peer cache stats
-|
-+-- Presence
-|   +-- presence online    Online agents (network view, non-blocked)
-|   +-- presence foaf      FOAF discovery (social view: Trusted + Known)
-|   +-- presence find      Find agent by ID via FOAF random walk
-|   +-- presence status    Local cache lookup for an agent (no network I/O)
-|
-+-- Discovery
-|   +-- agents list        List discovered agents
-|   +-- agents get         Get agent details
-|   +-- agents find        Find an agent (3-stage: cache/shard/rendezvous)
-|   +-- agents reachability  Check if agent is directly reachable
-|   +-- agents machine     Resolve agent to current machine endpoint
-|   +-- agents by-user     Find agents by user ID
-|
-+-- Contacts & Trust
-|   +-- contacts list      List contacts
-|   +-- contacts add       Add a contact with trust level
-|   +-- contacts update    Update trust or identity type
-|   +-- contacts remove    Remove a contact
-|   +-- contacts revoke    Revoke a contact (with reason)
-|   +-- contacts revocations  List revocations
-|   +-- contacts prune     Count or remove unused Unknown contacts
-|   +-- trust set          Quick-set trust level
-|   +-- trust evaluate     Evaluate agent+machine trust
-|   +-- machines discovered  List discovered machine endpoints
-|   +-- machines get       Get discovered machine endpoint details
-|   +-- machines by-user   Find machine endpoints by user ID
-|   +-- machines connect   Connect to a discovered machine
-|   +-- machines list      List machine records for contact
-|   +-- machines add       Add machine record
-|   +-- machines remove    Remove machine record
-|   +-- machines pin       Pin machine for identity verification
-|   +-- machines unpin     Unpin machine
-|
-+-- Messaging
-|   +-- publish            Publish message to gossip topic
-|   +-- subscribe          Subscribe and stream topic messages
-|   +-- unsubscribe        Unsubscribe from topic
-|   +-- events             Stream all gossip events
-|   +-- direct connect     Establish QUIC connection to agent
-|   +-- direct send        Send direct (point-to-point) message
-|   +-- direct connections List direct connections
-|   +-- direct events      Stream incoming direct messages
-|
-+-- Low-level MLS Encryption (saorsa-mls PQC; alias: groups)
-|   +-- mls list           List low-level MLS encryption groups
-|   +-- mls create         Create a raw MLS encrypted group
-|   +-- mls get            Get raw MLS group details and members
-|   +-- mls add-member     Add member (ML-KEM-768 key exchange)
-|   +-- mls remove-member  Remove member
-|   +-- mls encrypt        Encrypt payload with group key
-|   +-- mls decrypt        Decrypt ciphertext
-|   +-- mls welcome        Generate welcome message for new member
-|
-+-- Spaces & Named Groups (group; alias: space)
-|   +-- group list         List Spaces / named groups
-|   +-- group create       Create a named group
-|   +-- group info         Get group info
-|   +-- group members      List named-group members
-|   +-- group add-member   Add named-group member
-|   +-- group remove-member  Remove named-group member
-|   +-- group invite       Generate invite link
-|   +-- group join         Join via invite link
-|   +-- group set-name     Set display name in group
-|   +-- group leave        Leave group
-|   +-- group delete       Delete group
-|
-+-- Data
-|   +-- store list         List key-value stores
-|   +-- store create       Create a KV store
-|   +-- store join         Join existing store by topic (--owner or --policy self_keyed)
-|   +-- store keys         List keys
-|   +-- store put          Write a value
-|   +-- store get          Read a value
-|   +-- store rm           Delete a key
-|   +-- tasks list         List CRDT task lists
-|   +-- tasks create       Create a task list
-|   +-- tasks show         Show tasks in a list
-|   +-- tasks add          Add a task
-|   +-- tasks claim        Claim a task
-|   +-- tasks complete     Mark task as done
-|
-+-- Files
-|   +-- send-file          Send file to an agent
-|   +-- receive-file       Watch for incoming transfers
-|   +-- transfers          List active/recent transfers
-|   +-- transfer-status    Check transfer progress
-|   +-- accept-file        Accept incoming transfer
-|   +-- reject-file        Reject incoming transfer
-|
-+-- AI
-|   +-- ai models list     List curated local models and installed state
-|   +-- ai models pull     Download and verify a pinned model from Hugging Face
-|   +-- ai models rm       Remove an installed model and its models.lock entry
-|   +-- ai models verify   Re-hash installed model files against models.lock
-|
-+-- System
-    +-- constitution       Display the x0x Constitution
-    +-- upgrade            Check releases or ask the running daemon to apply
-    |   +-- --check        Just check, don't apply
-    |   +-- --apply        Apply through the running daemon
-    |   +-- --force        Fetch current manifest with --check
-    +-- gui                Open embedded web GUI
-    +-- show <view>        Show a GUI view (ADR 0083; local)
-    +-- routes             Print all 130 REST API routes
-    +-- tree               This command tree
-    +-- ws sessions        List WebSocket sessions
-    +-- uninstall          Remove x0x binaries (keeps data)
-    +-- purge              Remove ALL data and keys (destructive)
-";
-    print!("{}", tree.replace("{VERSION}", x0x::VERSION));
+struct TreeNode {
+    surface: CommandSurface,
+    lines: &'static [&'static str],
+}
+
+struct TreeSection {
+    launch_heading: &'static str,
+    all_heading: &'static str,
+    nodes: &'static [TreeNode],
+}
+
+const TREE_SECTIONS: &[TreeSection] = &[
+    TreeSection {
+        launch_heading: "Daemon & Diagnostics",
+        all_heading: "Daemon & Diagnostics",
+        nodes: &[
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["start              Start the x0xd daemon"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["stop               Stop a running daemon"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["health             Health check"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["status             Runtime status (uptime, peers, addresses)"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["doctor             Pre-flight and daemon diagnostics"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["autostart          Configure daemon to start on boot"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["report             Create or inspect redacted problem-report bundles"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &[
+                    "upgrade            Check releases or ask the running daemon to apply",
+                    "    +-- --check        Just check, don't apply",
+                    "    +-- --apply        Apply through the running daemon",
+                    "    +-- --force        Fetch current manifest with --check",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["instances          List running daemon instances [dev]"],
+            },
+        ],
+    },
+    TreeSection {
+        launch_heading: "Identity & Owner",
+        all_heading: "Identity, Owner & Access",
+        nodes: &[
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &[
+                    "agent              Show agent identity",
+                    "    +-- user-id        Show user ID",
+                    "    +-- card           Generate shareable identity card",
+                    "    +-- import         Import an agent card to contacts",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &[
+                    "user-id create     Create or recover owner identity (--phrase / --recover)",
+                    "user-id inspect    Validate a user identity file (daemonless)",
+                    "user-id adopt      Adopt an existing or copied user identity keypair",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &[
+                    "profile            Show stored self-profile names",
+                    "profile set        Update self-profile names (partial update)",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["onboard            Recipe teaching another agent to install + DM you"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["owner agents       List agents certified by this install's owner"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["home               Manage the owner's personal Home space"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["announce           Announce identity to the network"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["move               Agent key-move ceremony"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &[
+                    "sync devices       List enrolled owner devices + last-sync status",
+                    "sync enroll        Enroll a machine into the owner device set (pair new machine with any one existing)",
+                    "sync revoke        Remove a machine from the owner device set",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["identity           Key lifecycle: issue and list revocations"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["auth               Session-token management"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["acl                Manage connect/exec ACL entries"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &[
+                    "grant dm           Grant DM access to another user or agent (--harness for wake)",
+                    "grant list         List issued grants",
+                    "grant received     List received grants",
+                    "grant revoke       Revoke an issued grant",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["names              Local petnames (<label>.<owner>)"],
+            },
+        ],
+    },
+    TreeSection {
+        launch_heading: "Spaces & Groups",
+        all_heading: "Spaces & Groups",
+        nodes: &[
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &[
+                    "group list         List Spaces / named groups (alias: space)",
+                    "group create       Create a named group",
+                    "group info         Get group info",
+                    "group members      List named-group members",
+                    "group add-member   Add named-group member",
+                    "group remove-member  Remove named-group member",
+                    "group invite       Generate invite link",
+                    "group join         Join via invite link",
+                    "group set-name     Set display name in group",
+                    "group leave        Leave group",
+                    "group delete       Delete group",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &[
+                    "mls list           List low-level MLS encryption groups",
+                    "mls create         Create a raw MLS encrypted group",
+                    "mls get            Get raw MLS group details and members",
+                    "mls add-member     Add member (ML-KEM-768 key exchange)",
+                    "mls remove-member  Remove member",
+                    "mls encrypt        Encrypt payload with group key",
+                    "mls decrypt        Decrypt ciphertext",
+                    "mls welcome        Generate welcome message for new member",
+                ],
+            },
+        ],
+    },
+    TreeSection {
+        launch_heading: "Messaging",
+        all_heading: "Messaging & Calls",
+        nodes: &[
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &[
+                    "direct connect     Establish QUIC connection to agent",
+                    "direct send        Send direct (point-to-point) message",
+                    "direct connections List direct connections",
+                    "direct events      Stream incoming direct messages",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["history            Durable local history: list, search, stats, purge"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["publish            Publish message to gossip topic"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["subscribe          Subscribe and stream topic messages"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["unsubscribe        Unsubscribe from topic"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["events             Stream all gossip events"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["call               Audio/video call lifecycle (ring, answer, hang up)"],
+            },
+        ],
+    },
+    TreeSection {
+        launch_heading: "Stores",
+        all_heading: "Files, Stores & Tasks",
+        nodes: &[
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &[
+                    "store list         List key-value stores",
+                    "store create       Create a KV store",
+                    "store join         Join existing store by topic (--owner or --policy self_keyed)",
+                    "store keys         List keys",
+                    "store put          Write a value",
+                    "store get          Read a value",
+                    "store rm           Delete a key",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &[
+                    "tasks list         List CRDT task lists",
+                    "tasks create       Create a task list",
+                    "tasks show         Show tasks in a list",
+                    "tasks add          Add a task",
+                    "tasks claim        Claim a task",
+                    "tasks complete     Mark task as done",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["send-file          Send file to an agent"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["receive-file       Watch for incoming transfers"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["transfers          List active/recent transfers"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["transfer-status    Check transfer progress"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["accept-file        Accept incoming transfer"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["reject-file        Reject incoming transfer"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["file-requests      Manage pending file requests from strangers"],
+            },
+        ],
+    },
+    TreeSection {
+        launch_heading: "Contacts & Network",
+        all_heading: "Network, Discovery & Execution",
+        nodes: &[
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["peers              Connected gossip peers"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &[
+                    "agents list        List discovered agents",
+                    "agents get         Get agent details",
+                    "agents find        Find an agent (3-stage: cache/shard/rendezvous)",
+                    "agents reachability  Check if agent is directly reachable",
+                    "agents machine     Resolve agent to current machine endpoint",
+                    "agents by-user     Find agents by user ID",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["find               Find agents by 4-word speakable identity"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["connect            Connect to an agent by 4-word location words"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &[
+                    "contacts list      List contacts",
+                    "contacts add       Add a contact with trust level",
+                    "contacts update    Update trust or identity type",
+                    "contacts remove    Remove a contact",
+                    "contacts revoke    Revoke a contact (with reason)",
+                    "contacts revocations  List revocations",
+                    "contacts prune     Count or remove unused Unknown contacts",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &[
+                    "trust set          Quick-set trust level",
+                    "trust evaluate     Evaluate agent+machine trust",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &[
+                    "presence online    Online agents (network view, non-blocked)",
+                    "presence foaf      FOAF discovery (social view: Trusted + Known)",
+                    "presence find      Find agent by ID via FOAF random walk",
+                    "presence status    Local cache lookup for an agent (no network I/O)",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &[
+                    "machines discovered  List discovered machine endpoints",
+                    "machines get       Get discovered machine endpoint details",
+                    "machines by-user   Find machine endpoints by user ID",
+                    "machines connect   Connect to a discovered machine",
+                    "machines list      List machine records for contact",
+                    "machines add       Add machine record",
+                    "machines remove    Remove machine record",
+                    "machines pin       Pin machine for identity verification",
+                    "machines unpin     Unpin machine",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &[
+                    "network status     NAT type, connectivity diagnostics",
+                    "network cache      Bootstrap peer cache stats",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["peer               Peer-level observability (probe, health, events)"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["diagnostics        Detailed subsystem diagnostics"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["exec               Remote non-interactive exec over the x0x mesh"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["forward            Tailnet port-forwarding (ssh -L over x0x streams)"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["streams            Active byte-stream + connect-ACL diagnostics"],
+            },
+        ],
+    },
+    TreeSection {
+        launch_heading: "Harnesses & UI",
+        all_heading: "AI, Harnesses & UI",
+        nodes: &[
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["setup              Connect the AI agents on this computer (--integrate / --recover)"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["gui                Open embedded web GUI"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &[
+                    "harness enrol      Enrol a local AI harness (--adapter)",
+                    "harness status     Show enrolled harness adapters and status",
+                    "harness who        List locally enrolled harnesses and peers",
+                    "harness send       Send a message as an enrolled harness rider",
+                    "harness dm         Send an attributed rider direct message",
+                    "harness events     Stream scoped rider events via SSE",
+                    "harness setup      Merge x0x hooks into local AI harness configs",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["mcp                Run a stdio MCP server for an enrolled harness rider"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["show <view>        Show a GUI view (ADR 0083; local)"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &[
+                    "ai models list     List curated local models and installed state",
+                    "ai models pull     Download and verify a pinned model from Hugging Face",
+                    "ai models rm       Remove an installed model and its models.lock entry",
+                    "ai models verify   Re-hash installed model files against models.lock",
+                ],
+            },
+        ],
+    },
+    TreeSection {
+        launch_heading: "System",
+        all_heading: "System",
+        nodes: &[
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["constitution       Display the x0x Constitution"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["tree               This command tree (--all for parked)"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["routes             Print all REST API routes [dev]"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["ws sessions        List WebSocket sessions [dev]"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["uninstall          Remove x0x binaries (keeps data)"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["purge              Remove ALL data and keys (destructive)"],
+            },
+        ],
+    },
+];
+
+fn render_command_tree(show_parked: bool) -> String {
+    let mut out = format!("x0x (v{})\n|\n", x0x::VERSION);
+    let sections: Vec<&TreeSection> = TREE_SECTIONS
+        .iter()
+        .filter(|s| {
+            s.nodes
+                .iter()
+                .any(|n| show_parked || n.surface == CommandSurface::Launch)
+        })
+        .collect();
+
+    for (sec_idx, section) in sections.iter().enumerate() {
+        let is_last_section = sec_idx + 1 == sections.len();
+        let heading = if show_parked {
+            section.all_heading
+        } else {
+            section.launch_heading
+        };
+        out.push_str(&format!("+-- {heading}\n"));
+        let prefix = if is_last_section { "    " } else { "|   " };
+        let visible_lines: Vec<&str> = section
+            .nodes
+            .iter()
+            .filter(|n| show_parked || n.surface == CommandSurface::Launch)
+            .flat_map(|n| n.lines.iter().copied())
+            .collect();
+        for line in visible_lines {
+            if let Some(rest) = line.strip_prefix("    +-- ") {
+                out.push_str(&format!("{prefix}|   +-- {rest}\n"));
+            } else {
+                out.push_str(&format!("{prefix}+-- {line}\n"));
+            }
+        }
+        if !is_last_section {
+            out.push_str("|\n");
+        }
+    }
+
+    if !show_parked {
+        out.push_str(
+            "\nParked features hidden — run 'x0x tree --all' (or set X0X_SHOW_PARKED=1) to show all commands.\n",
+        );
+    }
+    out
+}
+
+fn print_command_tree(show_parked: bool) -> anyhow::Result<()> {
+    print!("{}", render_command_tree(show_parked));
     Ok(())
 }
 
@@ -6866,67 +7585,349 @@ mod tests {
         Ok(())
     }
 
+    fn with_cli_stack<F: FnOnce() + Send + 'static>(f: F) {
+        if let Err(payload) = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(f)
+            .expect("spawn cli test thread")
+            .join()
+        {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
     #[test]
     fn root_help_groups_commands_includes_start_here_and_unhides_doctor() {
-        use clap::CommandFactory;
-        use std::collections::BTreeSet;
+        with_cli_stack(|| {
+            use clap::CommandFactory;
+            use std::collections::BTreeSet;
 
-        let mut cmd = Cli::command();
-        let rendered = cmd.render_help().to_string();
+            let cmd = Cli::command();
+            let rendered = cmd.clone().render_help().to_string();
 
-        assert!(
-            rendered.contains("Start here:"),
-            "root help must contain 'Start here:' quick-start section:\n{rendered}"
-        );
-
-        let mut documented: BTreeSet<&str> = BTreeSet::new();
-        for (heading, entries) in COMMAND_HELP_GROUPS {
             assert!(
-                rendered.contains(&format!("{heading}:")),
-                "root help missing heading '{heading}':\n{rendered}"
+                rendered.contains("Start here:"),
+                "root help must contain 'Start here:' quick-start section:\n{rendered}"
             );
-            for (name, _) in *entries {
+
+            let mut documented: BTreeSet<&str> = BTreeSet::new();
+            for group in COMMAND_HELP_GROUPS {
+                for (name, _, _) in group.entries {
+                    assert!(
+                        documented.insert(*name),
+                        "duplicate command '{name}' in COMMAND_HELP_GROUPS"
+                    );
+                }
+            }
+
+            let visible_subcommands: BTreeSet<String> = cmd
+                .get_subcommands()
+                .filter(|sc| !sc.is_hide_set())
+                .map(|sc| sc.get_name().to_string())
+                .collect();
+
+            assert!(
+                visible_subcommands.contains("doctor"),
+                "doctor must be visible (not hidden) in Cli::command()"
+            );
+            assert!(
+                visible_subcommands.contains("mls"),
+                "mls must be a visible top-level subcommand"
+            );
+            assert!(
+                !visible_subcommands.contains("groups"),
+                "groups must no longer be a primary visible subcommand"
+            );
+            assert!(
+                visible_subcommands.contains("group"),
+                "group must be a visible top-level subcommand"
+            );
+
+            // Every visible clap subcommand (plus clap's built-in `help`) must appear
+            // in COMMAND_HELP_GROUPS (either Launch or Parked), catching any unclassified command.
+            let mut expected_with_help: BTreeSet<String> = visible_subcommands;
+            expected_with_help.insert("help".to_string());
+            let documented_owned: BTreeSet<String> =
+                documented.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                documented_owned, expected_with_help,
+                "COMMAND_HELP_GROUPS must match visible top-level commands + help"
+            );
+        });
+    }
+
+    #[test]
+    fn root_help_default_hides_parked_and_lists_launch_surface() {
+        with_cli_stack(|| {
+            let rendered = build_cli_command(false).render_help().to_string();
+            assert!(rendered.contains("Start here:"));
+            assert!(
+                rendered.contains("Parked features hidden — run 'x0x help --all'"),
+                "missing hidden-features footer:\n{rendered}"
+            );
+
+            let launch_cmds: Vec<&str> = COMMAND_HELP_GROUPS
+                .iter()
+                .flat_map(|g| g.entries.iter())
+                .filter(|(_, _, s)| *s == CommandSurface::Launch)
+                .map(|(cmd, _, _)| *cmd)
+                .collect();
+            let expected_launch = vec![
+                "start",
+                "stop",
+                "health",
+                "status",
+                "doctor",
+                "autostart",
+                "report",
+                "upgrade",
+                "agent",
+                "user-id",
+                "profile",
+                "onboard",
+                "owner",
+                "home",
+                "grant",
+                "group",
+                "direct",
+                "history",
+                "store",
+                "peers",
+                "agents",
+                "find",
+                "connect",
+                "contacts",
+                "trust",
+                "setup",
+                "gui",
+                "harness",
+                "mcp",
+                "constitution",
+                "tree",
+                "uninstall",
+                "purge",
+                "help",
+            ];
+            assert_eq!(
+                launch_cmds, expected_launch,
+                "launch surface snapshot drifted"
+            );
+
+            let line_commands: std::collections::BTreeSet<&str> = rendered
+                .lines()
+                .filter_map(|line| {
+                    let trimmed = line.strip_prefix("  ")?;
+                    let token = trimmed.split_whitespace().next()?;
+                    Some(token)
+                })
+                .collect();
+
+            for cmd in &expected_launch {
                 assert!(
-                    documented.insert(*name),
-                    "duplicate command '{name}' in COMMAND_HELP_GROUPS"
+                    line_commands.contains(cmd),
+                    "launch command '{cmd}' missing from default root help:\n{rendered}"
                 );
             }
+            for group in COMMAND_HELP_GROUPS {
+                for (cmd, _, surface) in group.entries {
+                    if *surface == CommandSurface::Parked {
+                        assert!(
+                            !line_commands.contains(cmd),
+                            "parked command '{cmd}' leaked into default root help:\n{rendered}"
+                        );
+                    }
+                }
+            }
+            assert!(!rendered.contains("harness inbox"), "poll-only path leaked");
+        });
+    }
+
+    #[test]
+    fn root_help_all_shows_every_command() {
+        with_cli_stack(|| {
+            let rendered = build_cli_command(true).render_help().to_string();
+            assert!(
+                !rendered.contains("Parked features hidden"),
+                "--all help must omit hidden-features footer"
+            );
+            let line_commands: std::collections::BTreeSet<&str> = rendered
+                .lines()
+                .filter_map(|line| {
+                    let trimmed = line.strip_prefix("  ")?;
+                    let token = trimmed.split_whitespace().next()?;
+                    Some(token)
+                })
+                .collect();
+            for group in COMMAND_HELP_GROUPS {
+                assert!(
+                    rendered.contains(&format!("{}:", group.all_heading)),
+                    "missing heading {}:\n{rendered}",
+                    group.all_heading
+                );
+                for (cmd, _, _) in group.entries {
+                    assert!(
+                        line_commands.contains(cmd),
+                        "command '{cmd}' missing from --all help"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn help_all_and_nested_help_preprocessing() {
+        with_cli_stack(|| {
+            use std::ffi::OsString;
+            let to_os = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+
+            let (rewritten, inst, all) = preprocess_cli_args(to_os(&["x0x", "help", "--all"]));
+            assert_eq!(rewritten, to_os(&["x0x", "help"]));
+            assert_eq!(inst, None);
+            assert!(all);
+
+            let (rewritten2, inst2, all2) =
+                preprocess_cli_args(to_os(&["x0x", "--name", "alice", "help", "--all"]));
+            assert_eq!(rewritten2, to_os(&["x0x", "--name", "alice", "help"]));
+            assert_eq!(inst2.as_deref(), Some("alice"));
+            assert!(all2);
+
+            let (rewritten3, _, all3) =
+                preprocess_cli_args(to_os(&["x0x", "help", "direct", "send"]));
+            assert_eq!(rewritten3, to_os(&["x0x", "help", "direct", "send"]));
+            assert!(!all3);
+
+            let err_nested = build_cli_command(false)
+                .try_get_matches_from(["x0x", "help", "direct", "send"])
+                .expect_err("help displays and exits via DisplayHelp");
+            let err_flag = build_cli_command(false)
+                .try_get_matches_from(["x0x", "direct", "send", "--help"])
+                .expect_err("--help displays and exits via DisplayHelp");
+            assert_eq!(err_nested.to_string(), err_flag.to_string());
+
+            let (rewritten_trail, inst_trail, all_trail) =
+                preprocess_cli_args(to_os(&["x0x", "help", "--name", "alice"]));
+            assert_eq!(rewritten_trail, to_os(&["x0x", "--name", "alice", "help"]));
+            assert_eq!(inst_trail.as_deref(), Some("alice"));
+            assert!(!all_trail);
+            let err_trail = build_cli_command(false)
+                .try_get_matches_from(rewritten_trail)
+                .expect_err("help --name alice displays and exits via DisplayHelp");
+            assert_eq!(err_trail.kind(), clap::error::ErrorKind::DisplayHelp);
+
+            let (rewritten_all_trail, inst_all_trail, all_all_trail) =
+                preprocess_cli_args(to_os(&["x0x", "help", "--all", "--name", "alice"]));
+            assert_eq!(
+                rewritten_all_trail,
+                to_os(&["x0x", "--name", "alice", "help"])
+            );
+            assert_eq!(inst_all_trail.as_deref(), Some("alice"));
+            assert!(all_all_trail);
+            let err_all_trail = build_cli_command(true)
+                .try_get_matches_from(rewritten_all_trail)
+                .expect_err("help --all --name alice displays and exits via DisplayHelp");
+            assert_eq!(err_all_trail.kind(), clap::error::ErrorKind::DisplayHelp);
+
+            let (rewritten_name_all, inst_name_all, all_name_all) =
+                preprocess_cli_args(to_os(&["x0x", "help", "--name", "alice", "--all"]));
+            assert_eq!(
+                rewritten_name_all,
+                to_os(&["x0x", "--name", "alice", "help"])
+            );
+            assert_eq!(inst_name_all.as_deref(), Some("alice"));
+            assert!(all_name_all);
+
+            let (rewritten_eq, inst_eq, all_eq) =
+                preprocess_cli_args(to_os(&["x0x", "help", "--name=alice", "--all"]));
+            assert_eq!(rewritten_eq, to_os(&["x0x", "--name=alice", "help"]));
+            assert_eq!(inst_eq.as_deref(), Some("alice"));
+            assert!(all_eq);
+        });
+    }
+
+    #[test]
+    fn resolve_cli_show_parked_rejects_invalid_instance_name() {
+        assert!(!resolve_cli_show_parked(Some("../evil")));
+        assert!(!resolve_cli_show_parked(Some("a/b")));
+    }
+
+    #[test]
+    fn tree_matches_groups_in_default_and_all_modes() {
+        use std::collections::BTreeSet;
+
+        let launch_tree = render_command_tree(false);
+        assert!(
+            launch_tree.contains("Parked features hidden — run 'x0x tree --all'"),
+            "launch tree must include footer:\n{launch_tree}"
+        );
+        assert!(
+            !launch_tree.contains("harness inbox"),
+            "launch tree must not surface poll-only harness inbox"
+        );
+        for train177_launch in [
+            "user-id adopt",
+            "grant dm",
+            "harness status",
+            "harness enrol",
+        ] {
+            assert!(
+                launch_tree.contains(train177_launch),
+                "train/177 launch item {train177_launch:?} missing from default tree:\n{launch_tree}"
+            );
         }
 
-        let visible_subcommands: BTreeSet<String> = cmd
-            .get_subcommands()
-            .filter(|sc| !sc.is_hide_set())
-            .map(|sc| sc.get_name().to_string())
+        let all_tree = render_command_tree(true);
+        assert!(
+            !all_tree.contains("Parked features hidden"),
+            "all tree must omit hidden footer"
+        );
+
+        let extract_cmds = |tree_text: &str| -> BTreeSet<String> {
+            tree_text
+                .lines()
+                .filter_map(|line| {
+                    let (_, rest) = line.split_once("+-- ")?;
+                    // Ignore section headings (no leading pipe) and sub-entries (indented `|   +--`).
+                    if !line.starts_with("|   +-- ") && !line.starts_with("    +-- ") {
+                        return None;
+                    }
+                    rest.split_whitespace().next().map(str::to_string)
+                })
+                .collect()
+        };
+
+        let launch_tree_cmds = extract_cmds(&launch_tree);
+        let all_tree_cmds = extract_cmds(&all_tree);
+
+        let expected_launch: BTreeSet<String> = COMMAND_HELP_GROUPS
+            .iter()
+            .flat_map(|g| g.entries.iter())
+            .filter(|(cmd, _, s)| *s == CommandSurface::Launch && *cmd != "help")
+            .map(|(cmd, _, _)| (*cmd).to_string())
+            .collect();
+        let expected_parked: BTreeSet<String> = COMMAND_HELP_GROUPS
+            .iter()
+            .flat_map(|g| g.entries.iter())
+            .filter(|(_, _, s)| *s == CommandSurface::Parked)
+            .map(|(cmd, _, _)| (*cmd).to_string())
             .collect();
 
-        assert!(
-            visible_subcommands.contains("doctor"),
-            "doctor must be visible (not hidden) in Cli::command()"
-        );
-        assert!(
-            visible_subcommands.contains("mls"),
-            "mls must be a visible top-level subcommand"
-        );
-        assert!(
-            !visible_subcommands.contains("groups"),
-            "groups must no longer be a primary visible subcommand"
-        );
-        assert!(
-            visible_subcommands.contains("group"),
-            "group must be a visible top-level subcommand"
-        );
-
-        // Every visible clap subcommand (plus clap's built-in `help`) must appear
-        // in COMMAND_HELP_GROUPS, and every entry in COMMAND_HELP_GROUPS must
-        // correspond to a visible subcommand or `help`.
-        let mut expected_with_help: BTreeSet<String> = visible_subcommands;
-        expected_with_help.insert("help".to_string());
-        let documented_owned: BTreeSet<String> =
-            documented.iter().map(|s| (*s).to_string()).collect();
-        assert_eq!(
-            documented_owned, expected_with_help,
-            "COMMAND_HELP_GROUPS must match visible top-level commands + help"
-        );
+        assert_eq!(launch_tree_cmds, expected_launch);
+        for parked in &expected_parked {
+            assert!(
+                !launch_tree_cmds.contains(parked),
+                "parked command {parked} appeared in launch tree"
+            );
+            assert!(
+                all_tree_cmds.contains(parked),
+                "parked command {parked} missing from all tree"
+            );
+        }
+        for launch in &expected_launch {
+            assert!(
+                all_tree_cmds.contains(launch),
+                "launch command {launch} missing from all tree"
+            );
+        }
     }
 
     #[test]
