@@ -109,7 +109,7 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
             (
                 "announce",
                 "Announce identity to the network",
-                CommandSurface::Parked,
+                CommandSurface::Launch,
             ),
             (
                 "onboard",
@@ -5740,7 +5740,7 @@ const TREE_SECTIONS: &[TreeSection] = &[
                 lines: &["home               Manage the owner's personal Home space"],
             },
             TreeNode {
-                surface: CommandSurface::Parked,
+                surface: CommandSurface::Launch,
                 lines: &["announce           Announce identity to the network"],
             },
             TreeNode {
@@ -7679,6 +7679,7 @@ mod tests {
                 "agent",
                 "user-id",
                 "profile",
+                "announce",
                 "onboard",
                 "owner",
                 "home",
