@@ -1698,6 +1698,7 @@ async fn serve_with_options_inner(
             runtime.apply_persisted_local_stop();
             runtime
         },
+        show_parked: config.show_parked,
         connect_diagnostics,
         forward_service,
         socks_service,

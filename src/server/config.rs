@@ -22,7 +22,7 @@
 //! scalar without registering it here degrades gracefully: that key simply
 //! would not be diagnosed if misplaced — it never causes a spurious warning.
 
-use super::DaemonConfig;
+use super::{DaemonConfig, InstanceName};
 
 /// The TOML section a root-owned key belongs to (always the file root).
 const ROOT_SECTION: &str = "top level";
@@ -59,6 +59,7 @@ const ROOT_OWNED_KEYS: &[&str] = &[
     "relay_service_enabled",
     "rendezvous_enabled",
     "rendezvous_validity_ms",
+    "show_parked",
     "skip_legacy_dm_bus",
     "user_key_path",
     "zero_peer_restart_secs",
@@ -349,6 +350,52 @@ pub fn named_instance_plane_warning(instance: &str, network_id: Option<&str>) ->
     ))
 }
 
+/// Parse `X0X_SHOW_PARKED` (`1/true/yes/on` -> `Some(true)`, `0/false/no/off` -> `Some(false)`).
+/// Unrecognized or non-UTF-8 values return `None` without erroring so callers fail closed.
+#[must_use]
+pub fn parse_show_parked_env(raw: Option<&std::ffi::OsStr>) -> Option<bool> {
+    let val = raw?.to_str()?.trim().to_ascii_lowercase();
+    match val.as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Read top-level `show_parked` from a TOML config file without failing on missing/malformed files.
+#[must_use]
+pub fn read_show_parked_from_toml(path: &std::path::Path) -> Option<bool> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let root = toml::from_str::<toml::Table>(&content).ok()?;
+    root.get("show_parked").and_then(toml::Value::as_bool)
+}
+
+/// Default `config.toml` path for an unnamed or named instance.
+#[must_use]
+pub fn default_config_path_for(instance_name: Option<&InstanceName>) -> std::path::PathBuf {
+    let dir_name = match instance_name {
+        Some(name) => format!("x0x-{}", name.as_str()),
+        None => "x0x".to_string(),
+    };
+    dirs::config_dir()
+        .map(|d| d.join(&dir_name).join("config.toml"))
+        .unwrap_or_else(|| std::path::PathBuf::from("/etc/x0x/config.toml"))
+}
+
+/// Resolve `show_parked` with precedence: `X0X_SHOW_PARKED` > `config.toml` > `false`.
+#[must_use]
+pub fn resolve_show_parked(
+    env: Option<&std::ffi::OsStr>,
+    config_path: Option<&std::path::Path>,
+) -> bool {
+    if let Some(flag) = parse_show_parked_env(env) {
+        return flag;
+    }
+    config_path
+        .and_then(read_show_parked_from_toml)
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,5 +670,97 @@ enabled = false
         // `enabled` is a valid [history] field, not a root key — never flagged.
         let t = root("[history]\nenabled = false\n");
         assert!(diagnose_section_placement(&t).is_empty());
+    }
+
+    #[test]
+    fn show_parked_is_a_recognised_root_key() {
+        let (default_config, default_ignored) =
+            parse_with_ignored_keys("").expect("empty config parses");
+        assert!(!default_config.show_parked);
+        assert!(default_ignored.is_empty());
+
+        let (config, ignored) = parse_with_ignored_keys("show_parked = true\n").expect("parses");
+        assert!(config.show_parked);
+        assert!(ignored.is_empty(), "got spurious ignored keys: {ignored:?}");
+
+        let findings = diagnose_section_placement(&root("[gossip]\nshow_parked = true\n"));
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].key, "show_parked");
+    }
+
+    #[test]
+    fn parse_show_parked_env_handles_bools_and_garbage() {
+        use std::ffi::OsStr;
+
+        for truthy in ["1", "true", "TRUE", " yes ", "On"] {
+            assert_eq!(
+                parse_show_parked_env(Some(OsStr::new(truthy))),
+                Some(true),
+                "{truthy:?}"
+            );
+        }
+        for falsy in ["0", "false", "FALSE", " No ", "off"] {
+            assert_eq!(
+                parse_show_parked_env(Some(OsStr::new(falsy))),
+                Some(false),
+                "{falsy:?}"
+            );
+        }
+        for invalid in ["", "   ", "garbage", "2", "maybe"] {
+            assert_eq!(
+                parse_show_parked_env(Some(OsStr::new(invalid))),
+                None,
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(parse_show_parked_env(None), None);
+    }
+
+    #[test]
+    fn resolve_show_parked_precedence_and_malformed_toml() {
+        use std::ffi::OsStr;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.toml");
+        assert!(!resolve_show_parked(None, Some(&missing)));
+
+        let malformed = dir.path().join("bad.toml");
+        std::fs::write(&malformed, "show_parked = [not valid toml").unwrap();
+        assert!(!resolve_show_parked(None, Some(&malformed)));
+
+        let cfg_true = dir.path().join("true.toml");
+        std::fs::write(&cfg_true, "show_parked = true\n").unwrap();
+        assert!(resolve_show_parked(None, Some(&cfg_true)));
+        assert!(!resolve_show_parked(Some(OsStr::new("0")), Some(&cfg_true)));
+        // Unrecognized env falls back cleanly without erroring.
+        assert!(resolve_show_parked(
+            Some(OsStr::new("garbage")),
+            Some(&cfg_true)
+        ));
+
+        let cfg_false = dir.path().join("false.toml");
+        std::fs::write(&cfg_false, "show_parked = false\n").unwrap();
+        assert!(resolve_show_parked(Some(OsStr::new("1")), Some(&cfg_false)));
+        assert!(!resolve_show_parked(
+            Some(OsStr::new("garbage")),
+            Some(&cfg_false)
+        ));
+    }
+
+    #[test]
+    fn default_config_path_for_handles_default_and_named_instances() {
+        let default_path = default_config_path_for(None);
+        assert!(
+            default_path.ends_with("x0x/config.toml") || default_path.ends_with("x0x\\config.toml"),
+            "unexpected default path: {default_path:?}"
+        );
+
+        let alice = InstanceName::try_from("alice".to_owned()).expect("valid instance name");
+        let named_path = default_config_path_for(Some(&alice));
+        assert!(
+            named_path.ends_with("x0x-alice/config.toml")
+                || named_path.ends_with("x0x-alice\\config.toml"),
+            "unexpected named path: {named_path:?}"
+        );
     }
 }
