@@ -61,9 +61,21 @@ pub fn direct_send_timeout_for(ack_timeout_ms: Option<u64>) -> Duration {
     }
 }
 
+fn is_single_path_segment(rest: &str) -> bool {
+    !rest.is_empty() && !rest.contains('/')
+}
+
 fn post_timeout(path: &str) -> Duration {
     let endpoint = path.split_once('?').map_or(path, |(endpoint, _)| endpoint);
-    if endpoint == "/direct/send" {
+    if endpoint == "/direct/send"
+        || endpoint == "/files/send"
+        || endpoint
+            .strip_prefix("/files/accept/")
+            .is_some_and(is_single_path_segment)
+        || endpoint
+            .strip_prefix("/files/reject/")
+            .is_some_and(is_single_path_segment)
+    {
         DIRECT_SEND_TIMEOUT
     } else {
         DEFAULT_REQUEST_TIMEOUT
@@ -498,7 +510,7 @@ impl DaemonClient {
         } else {
             self.client
                 .post(format!("{}{}", self.base_url, path))
-                .timeout(DEFAULT_REQUEST_TIMEOUT)
+                .timeout(post_timeout(path))
         };
         Ok(request.headers(self.auth_headers()))
     }
@@ -1403,6 +1415,53 @@ mod tests {
             override_req.timeout().copied(),
             Some(Duration::from_secs(125))
         );
+    }
+
+    #[test]
+    fn file_control_posts_use_direct_send_timeout() {
+        let client = DaemonClient {
+            client: reqwest::Client::builder()
+                .timeout(DEFAULT_REQUEST_TIMEOUT)
+                .build()
+                .expect("client"),
+            base_url: "http://127.0.0.1:1".into(),
+            format: OutputFormat::Json,
+            api_token: None,
+            dump: false,
+            instance_dir: None,
+        };
+        for (path, expected) in [
+            ("/files/send", DIRECT_SEND_TIMEOUT),
+            ("/files/send?q=1", DIRECT_SEND_TIMEOUT),
+            ("/files/accept/tx-1", DIRECT_SEND_TIMEOUT),
+            ("/files/accept/tx-1?q=1", DIRECT_SEND_TIMEOUT),
+            ("/files/reject/tx-1", DIRECT_SEND_TIMEOUT),
+            ("/files/reject/tx-1?q=1", DIRECT_SEND_TIMEOUT),
+            ("/files/send/", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/accept/", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/accept/a/b", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/reject/", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/transfers", DEFAULT_REQUEST_TIMEOUT),
+        ] {
+            let post_req = client
+                .post_request(path, &serde_json::json!({}))
+                .build()
+                .expect("post request");
+            assert_eq!(post_req.method(), reqwest::Method::POST);
+            assert_eq!(post_req.timeout().copied(), Some(expected), "post {path}");
+
+            let empty_req = client
+                .post_empty_request(path)
+                .expect("post_empty builder")
+                .build()
+                .expect("empty request");
+            assert_eq!(empty_req.method(), reqwest::Method::POST);
+            assert_eq!(
+                empty_req.timeout().copied(),
+                Some(expected),
+                "post_empty {path}"
+            );
+        }
     }
 
     /// An operation older daemons lack, for the ADR 0116 §5 tests below.
