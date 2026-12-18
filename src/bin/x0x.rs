@@ -2584,7 +2584,7 @@ enum GroupSub {
     },
     /// Update the group's access policy (admin+).
     #[command(
-        after_help = "Confidentiality upgrades:\n  Upgrading a group that lacks encryption keys (for example, one created\n  signed_public) to mls_encrypted -- directly or via --preset private_secure /\n  public_request_secure -- is rejected with HTTP 422 (confidentiality_upgrade_unsupported).\n  Create a new private_secure group and invite members instead."
+        after_help = "Confidentiality upgrades:\n  Changing a group to mls_encrypted after creation is not supported (the group\n  was not created mls_encrypted). Transitioning directly or via --preset\n  private_secure / public_request_secure is rejected with HTTP 422\n  (confidentiality_upgrade_unsupported). Create a new private_secure group\n  and invite members instead."
     )]
     Policy {
         /// Group ID.
@@ -2598,7 +2598,7 @@ enum GroupSub {
         /// Admission: invite_only | request_access | open_join.
         #[arg(long)]
         admission: Option<String>,
-        /// Confidentiality: mls_encrypted | signed_public (cannot upgrade a keyless group to mls_encrypted).
+        /// Confidentiality: mls_encrypted | signed_public (changing to mls_encrypted after creation is not supported).
         #[arg(long)]
         confidentiality: Option<String>,
         /// Read access: members_only | public.

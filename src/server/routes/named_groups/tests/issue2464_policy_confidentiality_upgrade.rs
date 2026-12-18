@@ -1,5 +1,5 @@
 #![cfg(test)]
-//! #2464: a policy PATCH that would flip a keyless group to mls_encrypted is
+//! #2464: a policy PATCH that would flip a group to mls_encrypted after creation is
 //! rejected with 422 confidentiality_upgrade_unsupported before any mutation,
 //! seal, or publish.
 
@@ -133,6 +133,7 @@ async fn signed_public_preset_upgrades_rejected_422() -> anyhow::Result<()> {
     let (state, dir) = secure_endpoint_test_state().await?;
     let group_id = "25".repeat(32);
     insert_signed_public_group(&state, &group_id).await;
+    let before = snapshot(&state, &group_id).await;
 
     let (status, body) = patch_policy(
         &state,
@@ -155,6 +156,10 @@ async fn signed_public_preset_upgrades_rejected_422() -> anyhow::Result<()> {
         0,
         "no publish after private_secure 422"
     );
+    assert!(
+        before == snapshot(&state, &group_id).await,
+        "group state must be unchanged after private_secure 422"
+    );
 
     let (status, body) = patch_policy(
         &state,
@@ -176,6 +181,10 @@ async fn signed_public_preset_upgrades_rejected_422() -> anyhow::Result<()> {
         publish_attempts_count(&state),
         0,
         "no publish after public_request_secure 422"
+    );
+    assert!(
+        before == snapshot(&state, &group_id).await,
+        "group state must be unchanged after public_request_secure 422"
     );
 
     assert!(
@@ -220,6 +229,7 @@ async fn unknown_confidentiality_and_keyless_treekem_rejected_422() -> anyhow::R
             .await
             .insert(group_a.clone(), info);
     }
+    let before_a = snapshot(&state, &group_a).await;
     let (status, body) = patch_policy(
         &state,
         &group_a,
@@ -237,6 +247,10 @@ async fn unknown_confidentiality_and_keyless_treekem_rejected_422() -> anyhow::R
         "{body}"
     );
     assert_eq!(publish_attempts_count(&state), 0, "no publish for (a)");
+    assert!(
+        before_a == snapshot(&state, &group_a).await,
+        "group_a state must be unchanged after 422"
+    );
 
     // (b) Group with secure_plane == TreeKem, policy.confidentiality == SignedPublic,
     // no entry in state.treekem_groups.
@@ -257,6 +271,7 @@ async fn unknown_confidentiality_and_keyless_treekem_rejected_422() -> anyhow::R
             .await
             .insert(group_b.clone(), info);
     }
+    let before_b = snapshot(&state, &group_b).await;
     let (status, body) = patch_policy(
         &state,
         &group_b,
@@ -274,6 +289,10 @@ async fn unknown_confidentiality_and_keyless_treekem_rejected_422() -> anyhow::R
         "{body}"
     );
     assert_eq!(publish_attempts_count(&state), 0, "no publish for (b)");
+    assert!(
+        before_b == snapshot(&state, &group_b).await,
+        "group_b state must be unchanged after 422"
+    );
 
     // (c) Group with secure_plane == Gss, policy.confidentiality == SignedPublic,
     // shared_secret == None (simulates a downgraded group whose secret is gone).
@@ -295,6 +314,7 @@ async fn unknown_confidentiality_and_keyless_treekem_rejected_422() -> anyhow::R
             .await
             .insert(group_c.clone(), info);
     }
+    let before_c = snapshot(&state, &group_c).await;
     let (status, body) = patch_policy(
         &state,
         &group_c,
@@ -312,6 +332,10 @@ async fn unknown_confidentiality_and_keyless_treekem_rejected_422() -> anyhow::R
         "{body}"
     );
     assert_eq!(publish_attempts_count(&state), 0, "no publish for (c)");
+    assert!(
+        before_c == snapshot(&state, &group_c).await,
+        "group_c state must be unchanged after 422"
+    );
     Ok(())
 }
 
@@ -415,7 +439,9 @@ async fn valid_policy_updates_and_keyed_roundtrip_return_200() -> anyhow::Result
         "mls_encrypted -> signed_public must be 200: {body}"
     );
 
-    // SignedPublic -> MlsEncrypted on that same GSS group (shared_secret retained through downgrade).
+    // SignedPublic -> MlsEncrypted on that same GSS group: rejected 422 regardless of retained keys.
+    let before_down = snapshot(&state, &group_down).await;
+    let publishes_before_down = publish_attempts_count(&state);
     let (status, body) = patch_policy(
         &state,
         &group_down,
@@ -424,11 +450,25 @@ async fn valid_policy_updates_and_keyed_roundtrip_return_200() -> anyhow::Result
     .await?;
     assert_eq!(
         status,
-        StatusCode::OK,
-        "signed_public -> mls_encrypted on keyed GSS group must be 200: {body}"
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "signed_public -> mls_encrypted on keyed GSS group must be 422: {body}"
+    );
+    assert_eq!(
+        body["reason"].as_str(),
+        Some("confidentiality_upgrade_unsupported"),
+        "{body}"
+    );
+    assert!(
+        before_down == snapshot(&state, &group_down).await,
+        "group state must be unchanged after 422 rejection"
+    );
+    assert_eq!(
+        publish_attempts_count(&state),
+        publishes_before_down,
+        "no publish attempts on 422"
     );
 
-    // SignedPublic -> MlsEncrypted on a TreeKem group with a live treekem_groups entry.
+    // SignedPublic -> MlsEncrypted on a TreeKem group: rejected 422 regardless of retained keys.
     let group_tk = "44".repeat(32);
     {
         let mut info = x0x::groups::GroupInfo::with_policy(
@@ -457,6 +497,8 @@ async fn valid_policy_updates_and_keyed_roundtrip_return_200() -> anyhow::Result
             .await
             .insert(group_tk.clone(), Arc::new(tokio::sync::Mutex::new(live)));
     }
+    let before_tk = snapshot(&state, &group_tk).await;
+    let publishes_before_tk = publish_attempts_count(&state);
     let (status, body) = patch_policy(
         &state,
         &group_tk,
@@ -465,8 +507,22 @@ async fn valid_policy_updates_and_keyed_roundtrip_return_200() -> anyhow::Result
     .await?;
     assert_eq!(
         status,
-        StatusCode::OK,
-        "signed_public -> mls_encrypted on keyed TreeKem group must be 200: {body}"
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "signed_public -> mls_encrypted on keyed TreeKem group must be 422: {body}"
+    );
+    assert_eq!(
+        body["reason"].as_str(),
+        Some("confidentiality_upgrade_unsupported"),
+        "{body}"
+    );
+    assert!(
+        before_tk == snapshot(&state, &group_tk).await,
+        "group state must be unchanged after 422 rejection"
+    );
+    assert_eq!(
+        publish_attempts_count(&state),
+        publishes_before_tk,
+        "no publish attempts on 422"
     );
     Ok(())
 }
