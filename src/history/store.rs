@@ -688,6 +688,7 @@ impl Store {
         // open touches anything: one this open did not create may hold
         // another writer's uncheckpointed frames.
         let wal_present = sidecar(path, "-wal").exists();
+        crate::fs_private::create_private_file_if_missing(path);
         let conn = Connection::open(path).map_err(|e| {
             HistoryError::Database(format!("open history db {}: {e}", path.display()))
         })?;
@@ -771,6 +772,9 @@ impl Store {
         migrate(&conn)?;
         ensure_indexes(&conn)?;
         backfill_canonical_ids(&conn)?;
+        crate::fs_private::ensure_private_file(path);
+        crate::fs_private::ensure_private_file(&sidecar(path, "-wal"));
+        crate::fs_private::ensure_private_file(&sidecar(path, "-shm"));
         let text_encoding: String = conn.query_row("PRAGMA encoding", [], |r| r.get(0))?;
         let (before_close, after_close) = close_watch::signals();
         Ok(Some(Self {
@@ -10010,6 +10014,86 @@ mod tests {
         assert_ne!(report.state, RetainState::MoreWork, "{report:?}");
         assert!(report.deleted > 0);
         assert_eq!(b_tags(&trimmed), b_tags(&reaped));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_creates_fresh_history_db_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("history.db");
+        let _store = Store::open(&db_path).unwrap();
+
+        let mode = std::fs::symlink_metadata(&db_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        for suffix in ["-wal", "-shm"] {
+            let sidecar_path = sidecar(&db_path, suffix);
+            if sidecar_path.exists() {
+                let sidecar_mode = std::fs::symlink_metadata(&sidecar_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(sidecar_mode, 0o600);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_tightens_existing_0644_history_db() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("history.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            let guard = lock_conn(&store.conn).unwrap();
+            guard
+                .set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    true,
+                )
+                .unwrap();
+            guard
+                .execute_batch("UPDATE schema_version SET version = version;")
+                .unwrap();
+        }
+
+        let wal_path = sidecar(&db_path, "-wal");
+        let shm_path = sidecar(&db_path, "-shm");
+        assert!(wal_path.exists(), "NO_CKPT_ON_CLOSE must leave -wal");
+        if !shm_path.exists() {
+            std::fs::write(&shm_path, b"").unwrap();
+        }
+
+        for path in [&db_path, &wal_path, &shm_path] {
+            assert!(path.exists(), "expected {} before reopen", path.display());
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let before = std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(before, 0o644, "{}", path.display());
+        }
+
+        let _reopened = Store::open(&db_path).unwrap();
+        for path in [&db_path, &wal_path, &shm_path] {
+            assert!(path.exists(), "expected {} after reopen", path.display());
+            let after = std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(after, 0o600, "{}", path.display());
+        }
     }
 }
 
