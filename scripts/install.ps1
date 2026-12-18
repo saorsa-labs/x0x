@@ -159,7 +159,7 @@ $VersionArgPattern = '\Av?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z'
 
 $resolveLatest = $false
 if ($PSBoundParameters.ContainsKey("Version")) {
-    if ($Version -eq "latest") {
+    if ($Version -ceq "latest") {
         $resolveLatest = $true
     } elseif ($Version -cmatch $VersionArgPattern) {
         $Tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
@@ -286,10 +286,10 @@ try {
     # The version and channel must match the resolved tag: a manifest
     # from one release cannot be served for another. The stable,
     # non-prerelease shape is the updater's rule (src/upgrade/monitor.rs);
-    # matching the tag is this installer's addition, and the tag itself
-    # comes from the unauthenticated latest-release API, so this is not
-    # downgrade protection. Strip exactly one leading "v", as the
-    # updater's version_from_tag does.
+    # matching the tag is this installer's addition (not downgrade
+    # protection — for latest-API runs the tag is unauthenticated; for
+    # stamped runs it is pinned in the script itself). Strip exactly one
+    # leading "v", as the updater's version_from_tag does.
     $releaseManifest = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
     $manifestVersion = [string]$releaseManifest.version
     $manifestChannel = [string]$releaseManifest.channel

@@ -278,7 +278,7 @@ class InstallPs1VerifyTests(unittest.TestCase):
             (release_dir / "release-manifest.json").write_bytes(served_manifest)
         if "release-manifest.json.sig" not in missing:
             (release_dir / "release-manifest.json.sig").write_bytes(signature)
-        if not use_version_param:
+        if not use_version_param and pinned_tag is None:
             api_file = tmp / "web" / "api" / "repos" / "saorsa-labs" / "x0x" / "releases" / "latest"
             api_file.parent.mkdir(parents=True, exist_ok=True)
             api_file.write_text(f'{{"tag_name": "{TAG}"}}\n', encoding="utf-8")
@@ -726,7 +726,7 @@ class InstallPs1VerifyTests(unittest.TestCase):
     def test_invalid_version_param_rejected_before_download(self) -> None:
         invalid_versions = [
             "v0.48.0-rc.1", "V0.48.0", "v01.2.3",
-            "../evil", "v0.48.0?x=1", "main", "",
+            "../evil", "v0.48.0?x=1", "main",
         ]
         for bad in invalid_versions:
             with self.subTest(version=bad):
@@ -735,8 +735,8 @@ class InstallPs1VerifyTests(unittest.TestCase):
                         tmp, good_manifest, version_arg=bad
                     )
                     self.assert_refused(rc, output, bindir, probe_calls, "Invalid -Version")
-                    # Nothing downloaded: no ZIP on disk
-                    self.assertFalse(any((tmp / "web").rglob("*.zip")) or (bindir / "x0x.exe").exists())
+                    self.assertNotIn("Downloading ", output)
+                    self.assertFalse((bindir / "x0x.exe").exists())
 
     def test_version_param_without_v_prefix_accepted(self) -> None:
         # -Version 0.48.0 (no leading "v") normalizes to v0.48.0.

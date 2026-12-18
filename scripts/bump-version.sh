@@ -3,9 +3,10 @@
 # Bump the project version in EVERY file the release `version_sync` gate
 # checks, in one shot, so a release can never fail because one copy was
 # forgotten (the recurring SKILL.md drift that broke the 0.22.1 and 0.23.0
-# tags). The version lives in three hand-maintained places — Cargo.toml's
-# [package] version, SKILL.md's frontmatter, and the static agent card — all
-# MUST agree with the release tag. Always bump via this script (or `just bump-version`) instead of
+# tags). The version lives in four hand-maintained places — Cargo.toml's
+# [package] version, SKILL.md's frontmatter, the static agent card, and
+# README.md's agent-install-prompt link — all MUST agree with the release tag.
+# Always bump via this script (or `just bump-version`) instead of
 # hand-editing these files.
 #
 # Usage: scripts/bump-version.sh <X.Y.Z>
@@ -116,6 +117,18 @@ for pattern, repl, label in (
         raise SystemExit(f"Cannot safely update {label} in docs/agent-install-prompt.md")
 replacements[prompt_path] = prompt_text
 
+readme_path = Path("README.md")
+readme_text = readme_path.read_bytes().decode("utf-8")
+readme_text, count = re.subn(
+    r'(blob/v)[0-9]+\.[0-9]+\.[0-9]+(/docs/agent-install-prompt\.md)',
+    rf'\g<1>{version}\g<2>',
+    readme_text,
+    count=1,
+)
+if count != 1:
+    raise SystemExit("Cannot safely update blob/vX.Y.Z link in README.md")
+replacements[readme_path] = readme_text
+
 for crate_manifest in sorted(Path("crates").glob("*/Cargo.toml")):
     crate_text = crate_manifest.read_bytes().decode("utf-8")
     patched = re.sub(pin_pattern, rf"\g<1>{version}\g<2>", crate_text)
@@ -131,8 +144,9 @@ grep -m1 '^version = ' Cargo.toml | sed 's/^/  Cargo.toml  /'
 grep -m1 '^version:'   SKILL.md   | sed 's/^/  SKILL.md    /'
 python3 -c 'import json; print("  agent.json  version:", json.load(open(".well-known/agent.json"))["version"])'
 grep -m1 '^X0X_RELEASE:' docs/agent-install-prompt.md | sed 's/^/  prompt      /'
+grep -om1 'blob/v[^/]*/docs/agent-install-prompt\.md' README.md | sed 's/^/  README.md   /'
 
-# Prove all three are now in sync (and consistent with a vX.Y.Z tag) using the
+# Prove all four are now in sync (and consistent with a vX.Y.Z tag) using the
 # same validator the release workflow runs — fail loudly if anything drifted.
 if [[ -f .github/scripts/validate_release_metadata.py ]]; then
     echo

@@ -134,7 +134,8 @@ class ReleaseCardTests(unittest.TestCase):
         for name in [VALIDATOR, WORKFLOW, PROMOTED_WORKFLOW, CARD,
                      Path('Cargo.toml'), Path('SKILL.md'),
                      Path('scripts/bump-version.sh'),
-                     Path('docs/agent-install-prompt.md')]:
+                     Path('docs/agent-install-prompt.md'),
+                     Path('README.md')]:
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, target)
@@ -224,6 +225,8 @@ class ReleaseCardTests(unittest.TestCase):
         self.assertIn('X0X_RELEASE: v9.8.7', prompt_text)
         self.assertIn('x0x 9.8.7', prompt_text)
         self.assertIn('TAG=v9.8.7', prompt_text)
+        readme_text = (self.root / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('blob/v9.8.7/docs/agent-install-prompt.md', readme_text)
 
     def test_bump_accepts_reformatted_json_and_preserves_other_bytes(self):
         card = json.loads((ROOT / CARD).read_text())
@@ -252,7 +255,7 @@ class ReleaseCardTests(unittest.TestCase):
                 for name in ['Cargo.toml', 'SKILL.md']:
                     shutil.copyfile(ROOT / name, self.root / name)
                 (self.root / CARD).write_text(card_text)
-                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD, Path('docs/agent-install-prompt.md')]
+                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD, Path('docs/agent-install-prompt.md'), Path('README.md')]
                 before = {path: (self.root / path).read_bytes() for path in paths}
                 result = subprocess.run(['bash', 'scripts/bump-version.sh', '9.8.7'],
                                         cwd=self.root, capture_output=True, text=True)
@@ -261,12 +264,12 @@ class ReleaseCardTests(unittest.TestCase):
                                  before, 'validation failure must not partially bump versions')
 
     def test_unmatched_version_file_leaves_inputs_unchanged(self):
-        for broken in ['Cargo.toml', 'SKILL.md']:
+        for broken in ['Cargo.toml', 'SKILL.md', 'docs/agent-install-prompt.md', 'README.md']:
             with self.subTest(broken=broken):
-                for name in ['Cargo.toml', 'SKILL.md']:
+                for name in ['Cargo.toml', 'SKILL.md', 'docs/agent-install-prompt.md', 'README.md']:
                     shutil.copyfile(ROOT / name, self.root / name)
                 (self.root / broken).write_text('no version field here\n')
-                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD, Path('docs/agent-install-prompt.md')]
+                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD, Path('docs/agent-install-prompt.md'), Path('README.md')]
                 before = {path: (self.root / path).read_bytes() for path in paths}
                 result = subprocess.run(['bash', 'scripts/bump-version.sh', '9.8.7'],
                                         cwd=self.root, capture_output=True, text=True)

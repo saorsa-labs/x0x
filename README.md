@@ -96,19 +96,22 @@ export PATH="$HOME/.local/bin:$PATH"
 ### Windows (PowerShell 5.1+)
 
 ```powershell
-# Download install.ps1 and its SHA-256 checksum from the latest release, verify, then run
-$ErrorActionPreference = 'Stop'
-Invoke-WebRequest -UseBasicParsing https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1 -OutFile install.ps1
-Invoke-WebRequest -UseBasicParsing https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1.sha256 -OutFile install.ps1.sha256
-$e = ((Get-Content install.ps1.sha256 -Raw).Trim() -split '\s+')[0]
-$a = (Get-FileHash install.ps1 -Algorithm SHA256).Hash
-if ($e -notmatch '^[0-9a-fA-F]{64}$' -or $a -ine $e) { throw 'SHA-256 mismatch' }
-
-# Install x0xd.exe + x0x.exe to %LOCALAPPDATA%\x0x\bin and add to user PATH
-powershell -ExecutionPolicy Bypass -File install.ps1
-
-# Or install and start x0xd immediately
-powershell -ExecutionPolicy Bypass -File install.ps1 -Start
+# Download install.ps1 and its SHA-256 checksum from the latest release, verify, then run.
+# The & { } block ensures a failed download or hash mismatch stops before install.ps1 runs,
+# even when pasting line by line into Windows PowerShell 5.1.
+& {
+    $ErrorActionPreference = 'Stop'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest -UseBasicParsing https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1 -OutFile install.ps1
+    Invoke-WebRequest -UseBasicParsing https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1.sha256 -OutFile install.ps1.sha256
+    $e = ((Get-Content install.ps1.sha256 -Raw).Trim() -split '\s+')[0]
+    $a = (Get-FileHash install.ps1 -Algorithm SHA256).Hash
+    if ($e -notmatch '^[0-9a-fA-F]{64}$' -or $a -ine $e) { throw 'SHA-256 mismatch' }
+    # Install x0xd.exe + x0x.exe to %LOCALAPPDATA%\x0x\bin and add to user PATH
+    powershell -ExecutionPolicy Bypass -File install.ps1
+}
+# Or install and start x0xd immediately (replace the last line inside the block above with):
+# powershell -ExecutionPolicy Bypass -File install.ps1 -Start
 ```
 
 ### From source (Cargo)

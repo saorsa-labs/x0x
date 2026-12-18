@@ -26,6 +26,7 @@ pub const SKILL_URL: &str = "https://github.com/saorsa-labs/x0x/blob/main/SKILL.
 pub fn windows_install_command() -> String {
     format!(
         "$ErrorActionPreference='Stop'; \
+         [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; \
          Invoke-WebRequest -UseBasicParsing {INSTALL_PS1_URL} -OutFile install.ps1; \
          Invoke-WebRequest -UseBasicParsing {INSTALL_PS1_SHA256_URL} -OutFile install.ps1.sha256; \
          $e=((Get-Content install.ps1.sha256 -Raw).Trim() -split '\\s+')[0]; \

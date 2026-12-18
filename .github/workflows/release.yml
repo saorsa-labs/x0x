@@ -927,13 +927,16 @@ jobs:
 
             **Windows (PowerShell 5.1+):**
             ```powershell
-            $ErrorActionPreference='Stop'
-            Invoke-WebRequest -UseBasicParsing https://github.com/saorsa-labs/x0x/releases/download/${{ github.ref_name }}/install.ps1 -OutFile install.ps1
-            Invoke-WebRequest -UseBasicParsing https://github.com/saorsa-labs/x0x/releases/download/${{ github.ref_name }}/install.ps1.sha256 -OutFile install.ps1.sha256
-            $e=((Get-Content install.ps1.sha256 -Raw).Trim() -split '\s+')[0]
-            $a=(Get-FileHash install.ps1 -Algorithm SHA256).Hash
-            if($e -notmatch '^[0-9a-fA-F]{64}$' -or $a -ine $e){throw 'SHA-256 mismatch'}
-            powershell -ExecutionPolicy Bypass -File install.ps1 -Start
+            & {
+              $ErrorActionPreference='Stop'
+              [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+              Invoke-WebRequest -UseBasicParsing https://github.com/saorsa-labs/x0x/releases/download/${{ github.ref_name }}/install.ps1 -OutFile install.ps1
+              Invoke-WebRequest -UseBasicParsing https://github.com/saorsa-labs/x0x/releases/download/${{ github.ref_name }}/install.ps1.sha256 -OutFile install.ps1.sha256
+              $e=((Get-Content install.ps1.sha256 -Raw).Trim() -split '\s+')[0]
+              $a=(Get-FileHash install.ps1 -Algorithm SHA256).Hash
+              if($e -notmatch '^[0-9a-fA-F]{64}$' -or $a -ine $e){throw 'SHA-256 mismatch'}
+              powershell -ExecutionPolicy Bypass -File install.ps1 -Start
+            }
             ```
 
             **Rust:** crates.io publishing is paused (#2365). Depend on this release's tag:
