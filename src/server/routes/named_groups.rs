@@ -40462,9 +40462,10 @@ pub(in crate::server) async fn update_group_policy(
     // #1166 S3: the admin trio runs in the group-access core, under this
     // lock take.
     let info = match group_access::admit_admin_group_route(&groups, &id, &caller_hex) {
-        Ok(info) => info,
+        Ok(info) => info.clone(),
         Err(resp) => return resp,
     };
+    drop(groups);
     // (Home fence applied at entry via `home_mutation_requires_durable`.)
 
     let mut new_policy = info.policy.clone();
@@ -40515,7 +40516,27 @@ pub(in crate::server) async fn update_group_policy(
         }
     }
 
-    let mut next = info.clone();
+    // #2464: policy PATCH creates no TreeKEM group and no GSS shared secret,
+    // so upgrading a keyless group into MlsEncrypted would wedge both public
+    // and secure send. Checked before any state mutation, seal, or publish.
+    if new_policy.confidentiality == x0x::groups::GroupConfidentiality::MlsEncrypted
+        && info.policy.confidentiality != x0x::groups::GroupConfidentiality::MlsEncrypted
+    {
+        let has_usable_keys = match info.secure_plane {
+            x0x::mls::SecureGroupPlane::TreeKem => holds_treekem_keys(&state, &id, &info).await,
+            x0x::mls::SecureGroupPlane::Gss => info.secure_message_key().is_some(),
+            _ => false,
+        };
+        if !has_usable_keys {
+            return api_error_with_reason(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "cannot upgrade group confidentiality to mls_encrypted without existing encryption keys; create a new private_secure group and invite members instead",
+                "confidentiality_upgrade_unsupported",
+            );
+        }
+    }
+
+    let mut next = info;
     next.policy = new_policy.clone();
     next.policy_revision = next.policy_revision.saturating_add(1);
     let revision = next.policy_revision;
@@ -40544,7 +40565,6 @@ pub(in crate::server) async fn update_group_policy(
     let event_group_id = next.stable_group_id().to_string();
     let policy_clone = next.policy.clone();
     let delivery_roster = next.clone();
-    drop(groups);
     if !matches!(
         persist_named_group_info(&state, &id, next).await,
         Ok(AtomicWriteOutcome::Durable)
@@ -61588,6 +61608,7 @@ pub(in crate::server) mod tests {
     mod issue2207_join_result_lanes;
     mod issue2411_group_state_and_discover;
     mod issue2462_join_status_local_wait;
+    mod issue2464_policy_confidentiality_upgrade;
     mod issue2507_secure_send_single_row;
     mod issue2508_invite_public_meta;
     mod issue492_queue_admission;
