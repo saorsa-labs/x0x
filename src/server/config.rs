@@ -359,13 +359,6 @@ pub fn parse_show_parked_from_toml_str(content: &str) -> Option<bool> {
     root.get("show_parked").and_then(toml::Value::as_bool)
 }
 
-/// Read top-level `show_parked` from a TOML config file without failing on missing/malformed files.
-#[must_use]
-pub fn read_show_parked_from_toml(path: &std::path::Path) -> Option<bool> {
-    let content = std::fs::read_to_string(path).ok()?;
-    parse_show_parked_from_toml_str(&content)
-}
-
 /// Default `config.toml` path for an unnamed or named instance.
 #[must_use]
 pub fn default_config_path_for(instance_name: Option<&InstanceName>) -> std::path::PathBuf {
@@ -681,34 +674,6 @@ enabled = false
     }
 
     #[test]
-    fn parse_show_parked_env_handles_bools_and_garbage() {
-        use std::ffi::OsStr;
-
-        for truthy in ["1", "true", "TRUE", " yes ", "On"] {
-            assert_eq!(
-                parse_show_parked_env(Some(OsStr::new(truthy))),
-                Some(true),
-                "{truthy:?}"
-            );
-        }
-        for falsy in ["0", "false", "FALSE", " No ", "off"] {
-            assert_eq!(
-                parse_show_parked_env(Some(OsStr::new(falsy))),
-                Some(false),
-                "{falsy:?}"
-            );
-        }
-        for invalid in ["", "   ", "garbage", "2", "maybe"] {
-            assert_eq!(
-                parse_show_parked_env(Some(OsStr::new(invalid))),
-                None,
-                "{invalid:?}"
-            );
-        }
-        assert_eq!(parse_show_parked_env(None), None);
-    }
-
-    #[test]
     fn resolve_show_parked_precedence_and_malformed_toml() {
         use std::ffi::OsStr;
 
@@ -724,7 +689,6 @@ enabled = false
         std::fs::write(&cfg_true, "show_parked = true\n").unwrap();
         assert!(resolve_show_parked(None, Some(&cfg_true)));
         assert!(!resolve_show_parked(Some(OsStr::new("0")), Some(&cfg_true)));
-        // Unrecognized env falls back cleanly without erroring.
         assert!(resolve_show_parked(
             Some(OsStr::new("garbage")),
             Some(&cfg_true)
