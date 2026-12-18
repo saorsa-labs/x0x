@@ -829,10 +829,10 @@ pub(crate) fn ingest_hello(
         ann.announced_at.saturating_mul(1000),
         now,
     );
-    capture.capture(
+    capture.capture_advert(
         ann.agent_id,
-        false,
         &record.advert,
+        &ann.agent_public_key,
         view.advert.created_at_unix_ms,
         now,
     );

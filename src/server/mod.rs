@@ -40,6 +40,7 @@ mod routes;
 mod sse;
 mod state;
 mod sticky_capabilities;
+mod stored_adverts;
 mod system_events;
 mod update_check;
 #[cfg(any(unix, windows))]
@@ -62,6 +63,8 @@ mod issue1102;
 mod issue1229_delivery;
 #[cfg(test)]
 mod issue1288_ws_shutdown;
+#[cfg(test)]
+mod restart_dm_tests;
 #[cfg(test)]
 mod shutdown_regression;
 #[cfg(test)]
@@ -2397,6 +2400,10 @@ async fn serve_with_options_inner(
             state.shutdown_started.clone(),
         )),
     ));
+
+    // Before `join_network` and `axum::serve`, so durable sends right after
+    // a restart already see persisted contact capability adverts.
+    bg_tasks.push(("stored_adverts", stored_adverts::start(&state).await));
 
     // Restart-amnesia fix: re-register every persisted task-list/kv-store
     // subscription via the same Agent create/join paths the REST handlers
