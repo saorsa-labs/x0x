@@ -13438,7 +13438,6 @@ mod tests {
         std::fs::set_permissions(bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    #[cfg(unix)]
     fn read_wake_state_file(path: &Path) -> Option<WakeStateFile> {
         let bytes = std::fs::read(path).ok()?;
         serde_json::from_slice(&bytes).ok()
