@@ -407,7 +407,8 @@ fn ai_models_subcommands_parse_and_operate_hermetically_offline() {
 
 #[test]
 fn root_help_and_group_space_mls_doctor_aliases_work() {
-    let root = run_cli(&["--help"]).expect("spawn x0x --help");
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let root = run_cli_with_scratch_env(scratch.path(), &["--help"], &[]);
     assert!(root.status.success(), "x0x --help should succeed");
     let root_text = String::from_utf8_lossy(&root.stdout);
     for expected in [
@@ -415,7 +416,6 @@ fn root_help_and_group_space_mls_doctor_aliases_work() {
         "Daemon & Diagnostics:",
         "Spaces & Groups:",
         "doctor",
-        "mls",
         "group",
     ] {
         assert!(
@@ -423,6 +423,16 @@ fn root_help_and_group_space_mls_doctor_aliases_work() {
             "x0x --help must contain {expected:?}:\n{root_text}"
         );
     }
+    assert!(
+        !root_text.contains("\n  mls "),
+        "x0x --help must hide parked mls command:\n{root_text}"
+    );
+    let all = run_cli_with_scratch_env(scratch.path(), &["help", "--all"], &[]);
+    assert!(all.status.success(), "x0x help --all should succeed");
+    assert!(
+        String::from_utf8_lossy(&all.stdout).contains("\n  mls "),
+        "x0x help --all must contain parked mls command"
+    );
 
     for sub in [
         &["doctor", "--help"][..],
@@ -721,4 +731,288 @@ fn onboard_cli_writes_invite_card_to_data_dir_by_default() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::net::TcpStream::connect(("127.0.0.1", port));
     let _ = server.join();
+}
+
+fn run_cli_with_scratch_env(
+    scratch: &std::path::Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
+    let scratch_str = scratch.to_string_lossy().to_string();
+    let xdg_config = scratch.join(".config");
+    let mut cmd = Command::new(bin_path());
+    cmd.args(args)
+        .env("HOME", &scratch_str)
+        .env("X0X_HOME", &scratch_str)
+        .env("XDG_DATA_HOME", &scratch_str)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("TMPDIR", &scratch_str)
+        .env_remove("X0X_SHOW_PARKED")
+        .stdin(std::process::Stdio::null());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output()
+        .unwrap_or_else(|e| panic!("failed to spawn {}: {e}", bin_path()))
+}
+
+fn scratch_named_config_path(scratch: &std::path::Path, dir_name: &str) -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        scratch
+            .join("Library")
+            .join("Application Support")
+            .join(dir_name)
+            .join("config.toml")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        scratch.join(".config").join(dir_name).join("config.toml")
+    }
+}
+
+fn scratch_config_path(scratch: &std::path::Path) -> std::path::PathBuf {
+    scratch_named_config_path(scratch, "x0x")
+}
+
+#[test]
+fn root_help_all_and_env_and_config_reveal_parked_commands() {
+    let scratch = tempfile::tempdir().expect("tempdir");
+
+    let default_out = run_cli_with_scratch_env(scratch.path(), &["--help"], &[]);
+    assert!(default_out.status.success(), "x0x --help failed");
+    let default_text = String::from_utf8_lossy(&default_out.stdout);
+    assert!(
+        default_text.contains("Parked features hidden — run 'x0x help --all'"),
+        "default help missing footer:\n{default_text}"
+    );
+    assert!(default_text.contains("direct"), "missing launch command");
+    assert!(default_text.contains("store"), "missing launch command");
+    assert!(
+        default_text.contains("\n  grant "),
+        "grant must be on default launch help:\n{default_text}"
+    );
+    assert!(
+        default_text.contains("\n  trust "),
+        "trust must be on default launch help:\n{default_text}"
+    );
+    for parked in ["\n  call ", "\n  exec ", "\n  mls ", "\n  ai "] {
+        assert!(
+            !default_text.contains(parked),
+            "parked command {parked:?} leaked into default help:\n{default_text}"
+        );
+    }
+
+    let all_out = run_cli_with_scratch_env(scratch.path(), &["help", "--all"], &[]);
+    assert!(
+        all_out.status.success(),
+        "x0x help --all failed: {}",
+        String::from_utf8_lossy(&all_out.stderr)
+    );
+    let all_text = String::from_utf8_lossy(&all_out.stdout);
+    assert!(!all_text.contains("Parked features hidden"));
+    for parked in ["\n  call ", "\n  exec ", "\n  mls ", "\n  ai "] {
+        assert!(
+            all_text.contains(parked),
+            "parked command {parked:?} missing from help --all:\n{all_text}"
+        );
+    }
+
+    let env_out =
+        run_cli_with_scratch_env(scratch.path(), &["--help"], &[("X0X_SHOW_PARKED", "1")]);
+    assert!(env_out.status.success());
+    let env_text = String::from_utf8_lossy(&env_out.stdout);
+    assert!(env_text.contains("\n  call ") && env_text.contains("\n  exec "));
+
+    let garbage_out = run_cli_with_scratch_env(
+        scratch.path(),
+        &["--help"],
+        &[("X0X_SHOW_PARKED", "garbage")],
+    );
+    assert!(garbage_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&garbage_out.stderr)
+            .trim()
+            .is_empty(),
+        "garbage X0X_SHOW_PARKED must not emit stderr"
+    );
+    let garbage_text = String::from_utf8_lossy(&garbage_out.stdout);
+    assert!(!garbage_text.contains("\n  call "));
+
+    let cfg_path = scratch_config_path(scratch.path());
+    std::fs::create_dir_all(cfg_path.parent().expect("parent")).expect("create config dir");
+    std::fs::write(&cfg_path, "show_parked = true\n").expect("write config.toml");
+
+    let cfg_out = run_cli_with_scratch_env(scratch.path(), &["--help"], &[]);
+    assert!(cfg_out.status.success());
+    let cfg_text = String::from_utf8_lossy(&cfg_out.stdout);
+    assert!(
+        cfg_text.contains("\n  call ") && cfg_text.contains("\n  mls "),
+        "config.toml show_parked=true did not reveal parked commands:\n{cfg_text}"
+    );
+
+    let override_out =
+        run_cli_with_scratch_env(scratch.path(), &["--help"], &[("X0X_SHOW_PARKED", "0")]);
+    assert!(override_out.status.success());
+    let override_text = String::from_utf8_lossy(&override_out.stdout);
+    assert!(
+        !override_text.contains("\n  call "),
+        "X0X_SHOW_PARKED=0 must override config.toml:\n{override_text}"
+    );
+
+    let alice_cfg = scratch_named_config_path(scratch.path(), "x0x-alice");
+    std::fs::create_dir_all(alice_cfg.parent().expect("parent")).expect("create alice config dir");
+    std::fs::write(&alice_cfg, "show_parked = true\n").expect("write alice config.toml");
+
+    let alice_help = run_cli_with_scratch_env(scratch.path(), &["help", "--name", "alice"], &[]);
+    assert!(
+        alice_help.status.success(),
+        "x0x help --name alice failed: {}",
+        String::from_utf8_lossy(&alice_help.stderr)
+    );
+    let alice_text = String::from_utf8_lossy(&alice_help.stdout);
+    assert!(
+        alice_text.contains("\n  call "),
+        "x0x help --name alice must read x0x-alice/config.toml:\n{alice_text}"
+    );
+
+    let bob_all_help =
+        run_cli_with_scratch_env(scratch.path(), &["help", "--all", "--name", "bob"], &[]);
+    assert!(
+        bob_all_help.status.success(),
+        "x0x help --all --name bob failed: {}",
+        String::from_utf8_lossy(&bob_all_help.stderr)
+    );
+    let bob_text = String::from_utf8_lossy(&bob_all_help.stdout);
+    assert!(
+        bob_text.contains("\n  call "),
+        "x0x help --all --name bob must reveal parked commands:\n{bob_text}"
+    );
+
+    let bad_name_help =
+        run_cli_with_scratch_env(scratch.path(), &["--name", "../evil", "--help"], &[]);
+    assert!(bad_name_help.status.success());
+    let bad_name_text = String::from_utf8_lossy(&bad_name_help.stdout);
+    assert!(
+        !bad_name_text.contains("\n  call "),
+        "invalid --name must fail closed to launch surface:\n{bad_name_text}"
+    );
+}
+
+#[test]
+fn tree_default_hides_parked_and_tree_all_shows_full_tree() {
+    let scratch = tempfile::tempdir().expect("tempdir");
+
+    let default_out = run_cli_with_scratch_env(scratch.path(), &["tree"], &[]);
+    assert!(default_out.status.success(), "x0x tree failed");
+    let default_text = String::from_utf8_lossy(&default_out.stdout);
+    assert!(default_text.contains("direct send"));
+    assert!(default_text.contains("group list"));
+    assert!(default_text.contains("store list"));
+    assert!(default_text.contains("+-- grant "));
+    assert!(default_text.contains("trust set"));
+    assert!(default_text.contains("user-id adopt"));
+    assert!(default_text.contains("grant dm"));
+    assert!(default_text.contains("harness status"));
+    assert!(default_text.contains("Parked features hidden — run 'x0x tree --all'"));
+    assert!(!default_text.contains("harness inbox"));
+    for parked in ["mls list", "ai models list", "+-- exec ", "+-- call "] {
+        assert!(
+            !default_text.contains(parked),
+            "parked item {parked:?} leaked into default tree:\n{default_text}"
+        );
+    }
+
+    let all_out = run_cli_with_scratch_env(scratch.path(), &["tree", "--all"], &[]);
+    assert!(all_out.status.success(), "x0x tree --all failed");
+    let all_text = String::from_utf8_lossy(&all_out.stdout);
+    assert!(!all_text.contains("Parked features hidden"));
+    for parked in ["mls list", "ai models list", "+-- exec ", "+-- call "] {
+        assert!(
+            all_text.contains(parked),
+            "parked item {parked:?} missing from tree --all:\n{all_text}"
+        );
+    }
+}
+
+#[test]
+fn help_subcommand_preserves_nested_and_parked_help() {
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let nested_help = run_cli_with_scratch_env(scratch.path(), &["help", "direct", "send"], &[]);
+    let flag_help = run_cli_with_scratch_env(scratch.path(), &["direct", "send", "--help"], &[]);
+    assert!(nested_help.status.success());
+    assert!(flag_help.status.success());
+    assert_eq!(nested_help.stdout, flag_help.stdout);
+
+    for args in [vec!["help", "call"], vec!["call", "--help"]] {
+        let out = run_cli_with_scratch_env(scratch.path(), &args, &[]);
+        assert!(out.status.success(), "{args:?} failed");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("Audio/video call lifecycle") || text.contains("call"),
+            "unexpected call help for {args:?}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn parked_commands_still_execute_and_dispatch_wire_requests() {
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let cases: &[(&[&str], &str, &str)] = &[
+        (&["call", "list"], "GET", "/calls"),
+        (&["exec", "sessions"], "GET", "/exec/sessions"),
+        (&["forward", "list"], "GET", "/forwards"),
+        (&["tasks", "list"], "GET", "/task-lists"),
+        (&["mls", "list"], "GET", "/mls/groups"),
+        (&["streams"], "GET", "/streams"),
+    ];
+    for (tokens, expected_method, expected_path) in cases {
+        let out = run_cli_hermetic(scratch.path(), tokens);
+        assert!(
+            out.status.success(),
+            "parked command {tokens:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let req = dumped(&out);
+        assert_eq!(req["method"], *expected_method, "{tokens:?}");
+        assert_eq!(req["path"], *expected_path, "{tokens:?}");
+    }
+}
+
+#[test]
+fn parked_command_reports_daemon_unreachable_cleanly() {
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let call_out = run_cli_with_scratch_env(
+        scratch.path(),
+        &["--api", "http://127.0.0.1:1", "call", "list"],
+        &[("X0X_API_TOKEN", "dummy-not-a-secret")],
+    );
+    assert_eq!(
+        call_out.status.code(),
+        Some(1),
+        "unreachable daemon on direct-get parked command must exit 1, stderr: {}",
+        String::from_utf8_lossy(&call_out.stderr)
+    );
+    let call_stderr = String::from_utf8_lossy(&call_out.stderr);
+    assert!(
+        call_stderr.contains("is x0xd running?"),
+        "expected clean daemon-unreachable message, got:\n{call_stderr}"
+    );
+
+    let tasks_out = run_cli_with_scratch_env(
+        scratch.path(),
+        &["--api", "http://127.0.0.1:1", "tasks", "list"],
+        &[("X0X_API_TOKEN", "dummy-not-a-secret")],
+    );
+    assert_eq!(
+        tasks_out.status.code(),
+        Some(2),
+        "unreachable daemon on ensure_running parked command must exit 2, stderr: {}",
+        String::from_utf8_lossy(&tasks_out.stderr)
+    );
+    let tasks_stderr = String::from_utf8_lossy(&tasks_out.stderr);
+    assert!(
+        tasks_stderr.contains("not running"),
+        "expected clean daemon-not-running message, got:\n{tasks_stderr}"
+    );
 }
