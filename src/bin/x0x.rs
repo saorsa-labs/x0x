@@ -142,6 +142,10 @@ const COMMAND_HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("transfer-status", "Show status for a single file transfer"),
             ("accept-file", "Accept an incoming file transfer"),
             ("reject-file", "Reject an incoming file transfer"),
+            (
+                "file-requests",
+                "Manage pending file transfer requests from strangers",
+            ),
         ],
     ),
     (
@@ -706,6 +710,11 @@ enum Commands {
         /// Rejection reason.
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// Manage pending file transfer requests from strangers.
+    FileRequests {
+        #[command(subcommand)]
+        sub: FileRequestsSub,
     },
     /// Manage key lifecycle: issue and list revocations.
     Identity {
@@ -1865,6 +1874,23 @@ enum AuthSub {
     },
     /// End the session whose token is passed via `X0X_API_TOKEN`.
     Revoke,
+}
+
+/// Sub-actions for pending stranger file transfer requests (`x0x file-requests`).
+#[derive(Subcommand)]
+enum FileRequestsSub {
+    /// List pending stranger file transfer requests.
+    List,
+    /// Accept a pending stranger file transfer request.
+    Accept {
+        /// Transfer ID.
+        transfer_id: String,
+    },
+    /// Decline a pending stranger file transfer request.
+    Decline {
+        /// Transfer ID.
+        transfer_id: String,
+    },
 }
 
 /// Key lifecycle sub-actions (`x0x identity revoke`, `x0x identity revocations`).
@@ -4940,6 +4966,15 @@ async fn run(
             transfer_id,
             reason,
         } => commands::files::reject_file(&client, &transfer_id, reason.as_deref()).await,
+        Commands::FileRequests { sub } => match sub {
+            FileRequestsSub::List => commands::files::file_requests_list(&client).await,
+            FileRequestsSub::Accept { transfer_id } => {
+                commands::files::file_requests_accept(&client, &transfer_id).await
+            }
+            FileRequestsSub::Decline { transfer_id } => {
+                commands::files::file_requests_decline(&client, &transfer_id).await
+            }
+        },
         Commands::Identity { sub } => match sub {
             IdentitySub::Revoke {
                 agent_id,

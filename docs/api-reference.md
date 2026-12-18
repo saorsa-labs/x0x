@@ -4339,10 +4339,25 @@ exactly this (saorsa-labs/x0x-symphony#10).
 | GET | `/files/transfers/:id` | `x0x transfer-status <transfer_id>` | Inspect one transfer |
 | POST | `/files/accept/:id` | `x0x accept-file <transfer_id>` | Accept a pending transfer |
 | POST | `/files/reject/:id` | `x0x reject-file <transfer_id> [--reason ...]` | Reject a pending transfer |
+| GET | `/files/requests` | `x0x file-requests list` | List pending file transfer requests from strangers |
+| POST | `/files/requests/:id/accept` | `x0x file-requests accept <transfer_id>` | Accept a pending stranger file transfer request |
+| DELETE | `/files/requests/:id` | `x0x file-requests decline <transfer_id>` | Decline a pending stranger file transfer request |
 
 `POST /files/send` and `POST /files/accept/:id` wait for `file-control-ack` only when the peer's current verified advert sets capability bit 3, `file_control_ack_v1`. The peer sends that frame after it stores the offer, accept, or reject. A raw QUIC receive-ACK is not that commitment. The ack names the peer the frame was sent to. An ack from any other agent is ignored. If that peer does not commit an offer, send returns 500 and marks the local transfer failed. Accept returns 500 when that sender does not confirm the frame. An empty receive returns to pending so the caller can retry. Bytes already stored stay. A later accept does not start a second send when the sender is already in progress or complete. Reject stays rejected locally. When that peer's verified advert sets bit 3 and the ack is missing, reject returns 500. When the peer does not advertise bit 3, a stored reject still returns 200.
 
 A verified advert without bit 3 is a v0.47.0 peer. A stored offer counts as success. The sender does not return HTTP 500 and does not mark the send Failed. The sender does not wait, and this build does not send the frame. No verified advert uses that same success path. The sender does not wait. This build still sends the frame, because the peer may already be waiting on this node's advert. A v0.47.0 peer ignores an unknown JSON tag.
+
+### Stranger file requests
+
+Inbound file offers from strangers (peers without `Accept` trust and without a verified owner certificate) now enter the in-memory requests queue (`GET /files/requests`) instead of `GET /files/transfers`. They emit the SSE event `file:request` on `GET /events` instead of `file:offer`. Offers from trusted senders still enter `GET /files/transfers` as `Pending` and emit `file:offer`. `POST /files/accept/:id` and `POST /files/reject/:id` return `404` for a queued stranger request.
+
+All three `/files/requests*` routes require bearer authentication (durable API token or session token). Rider tokens are refused. This matches the other `/files/*` routes.
+
+The daemon drops invalid stranger offers silently. This includes offers from blocked or revoked senders, offers with an invalid transfer ID, unsafe filename, or size above `MAX_TRANSFER_SIZE`, and duplicate transfer IDs already in `/files/requests` or `/files/transfers`. Queued requests expire after 20 minutes (`expires_at_unix_ms`). The queue holds at most 16 requests per sender and 128 requests globally. Offers past either cap are dropped silently without evicting existing entries. Blocking or revoking a contact removes that sender's queued requests.
+
+- **`GET /files/requests`** (`x0x file-requests list`): returns `{"ok": true, "count": N, "requests": [...]}` sorted by `received_at_unix_ms`, then `transfer_id`. Each entry contains `transfer_id`, `remote_agent_id`, `sender`, `filename`, `total_size`, `size`, `sha256`, `chunk_size`, `total_chunks`, `received_at_unix_ms`, and `expires_at_unix_ms`.
+- **`POST /files/requests/:id/accept`** (`x0x file-requests accept <transfer_id>`): removes the request from the queue and inserts an `InProgress` receiving transfer into `/files/transfers` before it sends `FileAccept`, so later chunks correlate and pass the stranger gate. It waits for `file-control-ack` when the peer advertises capability bit 3. Accepting does **not** grant contact trust. Returns `404` if absent or expired, `403` if the sender is now blocked or revoked, `400` if invalid, `409` if the transfer already exists, and `500` if the sender fails to confirm (an empty receive returns to `Pending` in `/files/transfers`, so retrying `POST /files/accept/:id` is safe).
+- **`DELETE /files/requests/:id`** (`x0x file-requests decline <transfer_id>`): removes the request locally and sends a best-effort `FileReject` with the generic reason `"declined"`. It does not wait for a reject `file-control-ack`. Returns `200 {"ok": true, "transfer_id": "<id>", "notified_sender": true|false}`. If delivery fails, the response includes `"warning"` and local removal still stands. If the sender is now blocked or revoked, the daemon drops the request silently with `notified_sender: false` and sends no message. Returns `404` if absent or expired.
 
 ### Send-file request body
 
@@ -5294,7 +5309,7 @@ structured push.
 | Stream | `event:` name | `data:` shape |
 |---|---|---|
 | `GET /events` | `message` | outer `{"type":"message","data":{subscription_id, topic, payload, sender?, verified, trust_level?}}` — only for active REST `/subscribe` subscriptions |
-| `GET /events` | `file:offer` / `file:complete` | outer `{"type":"file:offer"\|"file:complete","data":{...}}`; offer data has `transfer_id`, `filename`, `size`, `sender`, while complete data has `transfer_id`, `filename`, `sha256`, `path` |
+| `GET /events` | `file:offer` / `file:request` / `file:complete` | outer `{"type":"file:offer"\|"file:request"\|"file:complete","data":{...}}`; `file:offer` (trusted offers in `/files/transfers`) and `file:request` (stranger offers in `/files/requests`) carry `transfer_id`, `filename`, `size`, `sender`, while `file:complete` carries `transfer_id`, `filename`, `sha256`, `path` |
 | `GET /events` | `kv:changed` | (#1094) `{"type":"kv:changed","data":{"store_id":"<topic>","origins":["local"\|"remote"]}}` — a KV store this daemon has open changed: a local write or delete, or a merged peer record or direct delta. Notices within 200 ms are merged into one event per store. No keys or values: read the store through `/stores/:id/*`. `{"store_id":null,"lagged":true}` means notices were lost; re-read every store you show |
 | `GET /events` | `task:changed` | (#1094) `{"type":"task:changed","data":{"list_id":"<topic>","origins":["local"\|"remote"]}}` — a task list this daemon has open changed: a local add, claim, complete, reorder or board migration, or a merged peer delta. Merged per 200 ms window like `kv:changed`; no task content: read the list through `/task-lists/:id/*`. `{"list_id":null,"lagged":true}` means notices were lost |
 | `GET /events` | `system.health_verdict` | (#1351) `{"type":"system.health_verdict","data":{"verdict":"ok"\|"degraded"\|"error","previous":"<verdict>","reasons":["..."],"at_unix":<secs>}}` — the M1 `/health` verdict changed. Checked every 5 s by the health refresher; the first check after start is the baseline and emits nothing, so read `GET /health` for the current value. `reasons` use the redacted wording (no measured values) |
@@ -5552,6 +5567,9 @@ x0x send-file <agent_id> ./notes.txt
 x0x transfer-status <transfer_id>
 x0x accept-file <transfer_id>
 x0x reject-file <transfer_id> --reason "not now"
+x0x file-requests list
+x0x file-requests accept <transfer_id>
+x0x file-requests decline <transfer_id>
 x0x ws sessions
 x0x gui
 x0x gui --view dm/<agent_id>        # also groups/<group_id>[/board|files|…], people, network

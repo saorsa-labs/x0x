@@ -2001,7 +2001,7 @@ async fn accept_claimed_requests(
         state
             .agent
             .direct_messaging()
-            .handle_incoming_with_ids(
+            .handle_incoming_classified(
                 entry_machine,
                 entry_sender,
                 entry.payload,
@@ -2010,6 +2010,7 @@ async fn accept_claimed_requests(
                 None,
                 Some(hex::encode(entry.request_id)),
                 msg_id_hex,
+                false,
             )
             .await;
         accepted_ids.push(entry.id);

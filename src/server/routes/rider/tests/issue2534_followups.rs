@@ -285,6 +285,7 @@ impl Local {
             revocation_set: revoked.as_ref(),
             dm_requests: requests.as_ref(),
             plumbing_validator: None,
+            file_continuation: None,
             evidence_busy,
         };
         crate::dispatch_raw_direct_after_gates_with_policy(
