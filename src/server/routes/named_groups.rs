@@ -78889,29 +78889,44 @@ pub(in crate::server) mod tests {
         Ok((state, dir))
     }
 
-    /// Observe actual V3 ingest and blob resolution, not just publish completion.
+    /// Observe V3 announcement and cert resolution; self-announces resolve locally
+    /// from own_cert_pair without blob self-fetch.
     async fn announce_owner_cert_to(observer: &Agent, subject: &Agent) -> Result<()> {
         let cert = subject.agent_certificate().context("owner identity cert")?;
         let digest = x0x::announce_v3::cert_digest(&cert.user_id().ok(), &Some(cert.clone()));
         let marker = format!("r1132-owner-{}", rand::random::<u64>());
+        let self_observe = observer.agent_id() == subject.agent_id();
         subject.set_self_name(Some(marker.clone()));
         subject.announce_identity(true, true).await?;
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let discovered = observer.discovered_agent(subject.agent_id()).await?;
-                if discovered.as_ref().is_some_and(|entry| {
+                let discovery_ready = discovered.as_ref().is_some_and(|entry| {
                     entry.self_name.as_deref() == Some(marker.as_str())
                         && entry.cert_digest == Some(digest)
                         && entry.agent_certificate.as_ref() == Some(cert)
-                }) && observer.announce_blob_cache.get(&digest).await.is_some()
-                {
+                });
+                let cert_resolved = if self_observe {
+                    observer
+                        .announced_machine_bindings()
+                        .read()
+                        .await
+                        .peek(&subject.agent_id())
+                        .is_some_and(|binding| {
+                            binding.cert_digest == Some(digest)
+                                && binding.cert_not_after == cert.not_after()
+                        })
+                } else {
+                    observer.announce_blob_cache.get(&digest).await.is_some()
+                };
+                if discovery_ready && cert_resolved {
                     return Ok::<_, anyhow::Error>(());
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .context("owner certificate must land through announcement and blob fetch")??;
+        .context("owner certificate must land through announcement and cert resolution")??;
         Ok(())
     }
 
