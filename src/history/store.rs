@@ -864,6 +864,85 @@ impl Store {
         collect_rows(&guard, &sql, params)
     }
 
+    /// Query rows oldest-first strictly after `after_id` using the same
+    /// `since_ms` (`seen_at_ms >= ?`) semantics as [`HistoryQuery`].
+    pub(crate) fn query_after(
+        &self,
+        scope: Option<&Scope>,
+        scope_kind: Option<i64>,
+        after_id: i64,
+        since_ms: Option<i64>,
+        limit: usize,
+    ) -> HistoryResult<Vec<StoredRecord>> {
+        let limit = effective_limit(limit);
+        let mut sql = String::from(
+            "SELECT id, msg_id, scope_kind, scope_id, author_agent, author_machine, \
+             author_pubkey, sent_at_ms, seen_at_ms, direction, content_type, payload, \
+             signed_artifact, signature, sig_context, provenance, replace_key, \
+             thread_root, thread_parent, ingress_sender_agent, logical_request_id \
+             FROM history",
+        );
+        let mut parts: Vec<String> = vec!["id > ?".into()];
+        let mut params: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::from(after_id)];
+        if let Some(scope) = scope {
+            parts.push("scope_kind = ?".into());
+            params.push(rusqlite::types::Value::from(scope.kind()));
+            parts.push("scope_id = ?".into());
+            params.push(rusqlite::types::Value::from(scope.id().to_string()));
+        } else if let Some(kind) = scope_kind {
+            parts.push("scope_kind = ?".into());
+            params.push(rusqlite::types::Value::from(kind));
+        }
+        if let Some(since) = since_ms {
+            parts.push("seen_at_ms >= ?".into());
+            params.push(rusqlite::types::Value::from(since));
+        }
+        sql.push_str(" WHERE ");
+        sql.push_str(&parts.join(" AND "));
+        sql.push_str(" ORDER BY id ASC LIMIT ?");
+        params.push(rusqlite::types::Value::from(limit as i64));
+
+        let guard = lock_conn(&self.conn)?;
+        #[cfg(test)]
+        query_lock_park::park_if_prepared(self);
+        collect_rows(&guard, &sql, params)
+    }
+
+    /// Smallest retained `id` matching the optional scope (or scope kind) and
+    /// `since_ms` (`seen_at_ms >= ?`) floor.
+    pub(crate) fn min_id(
+        &self,
+        scope: Option<&Scope>,
+        scope_kind: Option<i64>,
+        since_ms: Option<i64>,
+    ) -> HistoryResult<Option<i64>> {
+        let mut sql = String::from("SELECT MIN(id) FROM history");
+        let mut parts: Vec<String> = Vec::new();
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(scope) = scope {
+            parts.push("scope_kind = ?".into());
+            params.push(rusqlite::types::Value::from(scope.kind()));
+            parts.push("scope_id = ?".into());
+            params.push(rusqlite::types::Value::from(scope.id().to_string()));
+        } else if let Some(kind) = scope_kind {
+            parts.push("scope_kind = ?".into());
+            params.push(rusqlite::types::Value::from(kind));
+        }
+        if let Some(since) = since_ms {
+            parts.push("seen_at_ms >= ?".into());
+            params.push(rusqlite::types::Value::from(since));
+        }
+        if !parts.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&parts.join(" AND "));
+        }
+
+        let guard = lock_conn(&self.conn)?;
+        guard
+            .query_row(&sql, rusqlite::params_from_iter(params), |r| r.get(0))
+            .map_err(|e| HistoryError::Database(format!("min_id query failed: {e}")))
+    }
+
     /// Query rows in one scope ordered newest-first by authored `sent_at_ms`
     /// with an optional exclusive `before_sent_ms` upper bound.
     ///
@@ -3953,17 +4032,40 @@ fn insert_in_tx(
     })
 }
 
+/// Insert one history row using an explicit monotonic `id` strictly above
+/// `MAX(MAX(history.id), history_seq.hwm)`.
+///
+/// `history.id` is `INTEGER PRIMARY KEY` without `AUTOINCREMENT`, so deleting
+/// the max-id row (replace, queued DM removal, purge, or retention) would
+/// otherwise allow SQLite to reuse that id at or below a reader's cursor.
+/// Documented limit: an older binary that inserts without an explicit `id` can
+/// still reuse ids below `hwm`; `history_seq_on_delete` keeps tracking deletes
+/// and reopening on this binary resumes above `MAX(hwm, MAX(id))`.
 fn insert_row(tx: &rusqlite::Transaction<'_>, record: &HistoryRecord) -> HistoryResult<()> {
     let payload_text = searchable_payload_text(&record.content_type, &record.payload);
     let msg_id: &[u8] = &record.msg_id;
+    let max_seen: i64 = tx
+        .query_row(
+            "SELECT MAX( \
+               COALESCE((SELECT MAX(id) FROM history), 0), \
+               COALESCE((SELECT hwm FROM history_seq WHERE singleton = 1), 0) \
+             )",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| HistoryError::Database(format!("history_seq read failed: {e}")))?;
+    let next_id = max_seen
+        .checked_add(1)
+        .ok_or_else(|| HistoryError::Database("history rowid overflow".into()))?;
     tx.execute(
-        "INSERT INTO history (msg_id, scope_kind, scope_id, author_agent, author_machine, \
+        "INSERT INTO history (id, msg_id, scope_kind, scope_id, author_agent, author_machine, \
          author_pubkey, sent_at_ms, seen_at_ms, direction, content_type, payload, \
          payload_text, signed_artifact, signature, sig_context, provenance, replace_key, \
          thread_root, thread_parent, ingress_sender_agent, logical_request_id) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-         ?18, ?19, ?20, ?21)",
+         ?18, ?19, ?20, ?21, ?22)",
         rusqlite::params![
+            next_id,
             msg_id,
             record.scope.kind(),
             record.scope.id(),
@@ -4087,6 +4189,15 @@ fn dm_delivery_table_exists(conn: &Connection) -> rusqlite::Result<bool> {
 /// max row, insert its successor), which re-lowers the watermark by one row
 /// and costs a harmless idempotent rescan of a row `insert_row` already
 /// projected.
+///
+/// `history_seq` (`hwm`) and `history_seq_on_delete` guard against SQLite
+/// rowid reuse when the highest-id row is deleted (`replace_key`, queued DM
+/// removal, `purge`, or retention), keeping `SCHEMA_VERSION` at 4. At open
+/// `hwm` is seeded/raised from `COALESCE(MAX(history.id), 0)`, and `insert_row`
+/// assigns `MAX(MAX(history.id), hwm) + 1`. Documented limit: an older binary
+/// that inserts without an explicit `id` can still reuse ids below `hwm`,
+/// though the trigger keeps tracking deletes and reopening on this binary
+/// resumes above `MAX(hwm, MAX(id))`.
 fn ensure_indexes(conn: &Connection) -> HistoryResult<()> {
     let setup_err = |e: rusqlite::Error| HistoryError::Database(format!("index setup failed: {e}"));
     // One transaction: a projection recreated empty and the cursor reset it
@@ -4130,6 +4241,19 @@ fn ensure_indexes(conn: &Connection) -> HistoryResult<()> {
          BEGIN \
            UPDATE history_backfill_progress SET scanned_to_id = NEW.id - 1 \
            WHERE singleton = 1; \
+         END; \
+         CREATE TABLE IF NOT EXISTS history_seq ( \
+           singleton INTEGER PRIMARY KEY CHECK (singleton = 1), \
+           hwm INTEGER NOT NULL \
+         ); \
+         INSERT OR IGNORE INTO history_seq (singleton, hwm) VALUES (1, 0); \
+         UPDATE history_seq \
+           SET hwm = MAX(hwm, COALESCE((SELECT MAX(id) FROM history), 0)) \
+           WHERE singleton = 1; \
+         CREATE TRIGGER IF NOT EXISTS history_seq_on_delete AFTER DELETE ON history \
+         WHEN old.id > (SELECT hwm FROM history_seq WHERE singleton = 1) \
+         BEGIN \
+           UPDATE history_seq SET hwm = old.id WHERE singleton = 1; \
          END;",
     )
     .map_err(setup_err)?;
@@ -10010,6 +10134,147 @@ mod tests {
         assert_ne!(report.state, RetainState::MoreWork, "{report:?}");
         assert!(report.deleted > 0);
         assert_eq!(b_tags(&trimmed), b_tags(&reaped));
+    }
+
+    #[test]
+    fn rowid_guard_prevents_reuse_after_replace_and_purge_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let id_c: i64;
+        let id_d: i64;
+        {
+            let store = Store::open(&path).unwrap();
+            let mut a = rec(b"searchable-v1", Scope::Topic("cards".into()));
+            a.replace_key = Some("slot:1".into());
+            a.sent_at_ms = 1_000;
+            assert_eq!(store.insert(&a).unwrap(), InsertOutcome::Inserted);
+            let id_a = store.get_by_msg_id(a.msg_id).unwrap().unwrap().id;
+
+            let mut b = rec(b"searchable-v2", Scope::Topic("cards".into()));
+            b.replace_key = Some("slot:1".into());
+            b.sent_at_ms = 2_000;
+            assert_eq!(store.insert(&b).unwrap(), InsertOutcome::Replaced);
+            let id_b = store.get_by_msg_id(b.msg_id).unwrap().unwrap().id;
+            assert!(
+                id_b > id_a,
+                "replace must allocate id > old max ({id_b} vs {id_a})"
+            );
+
+            let hits = store
+                .search("searchable-v2", &HistoryQuery::default())
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, id_b);
+            {
+                let guard = lock_conn(&store.conn).unwrap();
+                guard
+                    .execute(
+                        "INSERT INTO history_fts(history_fts, rank) VALUES('integrity-check', 1)",
+                        [],
+                    )
+                    .unwrap();
+            }
+
+            let c = rec(b"purge-max-row", Scope::Group("purge-me".into()));
+            assert_eq!(store.insert(&c).unwrap(), InsertOutcome::Inserted);
+            id_c = store.get_by_msg_id(c.msg_id).unwrap().unwrap().id;
+            assert!(id_c > id_b);
+            assert_eq!(store.purge(&Scope::Group("purge-me".into())).unwrap(), 1);
+        }
+
+        // Reopen and verify hwm survives and schema version stays 4.
+        {
+            let store = Store::open(&path).unwrap();
+            {
+                let guard = lock_conn(&store.conn).unwrap();
+                let version: i64 = guard
+                    .query_row("SELECT version FROM schema_version", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(SCHEMA_VERSION, 4);
+                assert_eq!(version, 4);
+            }
+            let d = rec(b"after-purge-reopen", Scope::Group("purge-d".into()));
+            assert_eq!(store.insert(&d).unwrap(), InsertOutcome::Inserted);
+            id_d = store.get_by_msg_id(d.msg_id).unwrap().unwrap().id;
+            assert!(id_d > id_c, "reopened store must not reuse purged max id");
+        }
+
+        // Simulate a DB created without `history_seq`: drop table + trigger,
+        // reopen, purge max row, and confirm next insert still stays above id_d.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("DROP TRIGGER history_seq_on_delete; DROP TABLE history_seq;")
+                .unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.purge(&Scope::Group("purge-d".into())).unwrap(), 1);
+            let e = rec(b"after-legacy-reopen", Scope::Group("keep-e".into()));
+            assert_eq!(store.insert(&e).unwrap(), InsertOutcome::Inserted);
+            let id_e = store.get_by_msg_id(e.msg_id).unwrap().unwrap().id;
+            assert!(
+                id_e > id_d,
+                "reseeded hwm must guard against reuse after delete"
+            );
+        }
+    }
+
+    #[test]
+    fn query_after_and_min_id_respect_cursor_floor_and_limit() {
+        let (store, _dir) = open();
+        let g1 = Scope::Group("g1".into());
+        for i in 1_i64..=5 {
+            let mut r = rec(format!("g1-{i}").as_bytes(), g1.clone());
+            r.seen_at_ms = i * 100;
+            r.sent_at_ms = i * 100;
+            assert_eq!(store.insert(&r).unwrap(), InsertOutcome::Inserted);
+        }
+        let dm1 = Scope::Dm("peer1".into());
+        for (tag, ms) in [("dm1-a", 150_i64), ("dm1-b", 350_i64)] {
+            let mut r = rec(tag.as_bytes(), dm1.clone());
+            r.seen_at_ms = ms;
+            r.sent_at_ms = ms;
+            assert_eq!(store.insert(&r).unwrap(), InsertOutcome::Inserted);
+        }
+        let dm2 = Scope::Dm("peer2".into());
+        let mut r_dm2 = rec(b"dm2-a", dm2.clone());
+        r_dm2.seen_at_ms = 450;
+        r_dm2.sent_at_ms = 450;
+        assert_eq!(store.insert(&r_dm2).unwrap(), InsertOutcome::Inserted);
+
+        // Ascending order strictly after after_id, respecting floor and limit.
+        let page1 = store.query_after(Some(&g1), None, 1, Some(200), 2).unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].id, 2);
+        assert_eq!(page1[1].id, 3);
+
+        let page2 = store
+            .query_after(Some(&g1), None, page1[1].id, Some(200), 2)
+            .unwrap();
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page2[0].id, 4);
+        assert_eq!(page2[1].id, 5);
+
+        let dm_kind = Scope::Dm(String::new()).kind();
+        let dms = store
+            .query_after(None, Some(dm_kind), 0, Some(200), 10)
+            .unwrap();
+        let dm_ids: Vec<i64> = dms.iter().map(|r| r.id).collect();
+        assert_eq!(dm_ids, vec![7, 8]);
+
+        assert_eq!(store.min_id(Some(&g1), None, None).unwrap(), Some(1));
+        assert_eq!(store.min_id(Some(&g1), None, Some(250)).unwrap(), Some(3));
+        assert_eq!(store.min_id(None, Some(dm_kind), None).unwrap(), Some(6));
+        assert_eq!(
+            store.min_id(None, Some(dm_kind), Some(200)).unwrap(),
+            Some(7)
+        );
+        assert_eq!(
+            store
+                .min_id(Some(&Scope::Group("empty".into())), None, None)
+                .unwrap(),
+            None
+        );
     }
 }
 

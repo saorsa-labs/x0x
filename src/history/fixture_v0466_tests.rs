@@ -148,6 +148,23 @@ fn fixture_master() -> Vec<(String, String, Option<String>)> {
     read_facts(&copy_fixture(dir.path())).master
 }
 
+/// Filter out additive schema-4 objects added after v0.46.6 (`history_seq`
+/// rowid-guard table and trigger) that older binaries ignore.
+fn without_post_v0466_additive_objects(
+    master: &[(String, String, Option<String>)],
+) -> Vec<(String, String, Option<String>)> {
+    master
+        .iter()
+        .filter(|(kind, name, _)| {
+            !matches!(
+                (kind.as_str(), name.as_str()),
+                ("table", "history_seq") | ("trigger", "history_seq_on_delete")
+            )
+        })
+        .cloned()
+        .collect()
+}
+
 /// Schema 4, the released schema object for object, and consistent derived
 /// indexes: FTS checks clean and holds one document per row, every
 /// canonical row points at a row of its scope, and every artifact-bearing
@@ -157,7 +174,7 @@ fn assert_consistent(path: &Path, what: &str) -> DbFacts {
     let facts = read_facts(path);
     assert_eq!(facts.schema_version, 4, "{what}: schema version");
     assert_eq!(
-        facts.master,
+        without_post_v0466_additive_objects(&facts.master),
         fixture_master(),
         "{what}: schema objects changed"
     );
@@ -223,6 +240,11 @@ fn v0466_fixture_matches_its_provenance() {
     let dir = tempfile::tempdir().unwrap();
     let copy = copy_fixture(dir.path());
     let facts = assert_consistent(&copy, "the released fixture");
+    assert_eq!(
+        facts.master,
+        fixture_master(),
+        "the untouched fixture has no post-v0466 objects"
+    );
     assert_fixture_rows(&facts);
 }
 
@@ -676,7 +698,11 @@ fn an_interrupted_first_initialization_recovers_and_opens() {
     assert!(!dir.path().join("history.db-journal").exists(), "recovered");
     let facts = read_facts(&path);
     assert_eq!(facts.schema_version, 4);
-    assert_eq!(facts.master, fixture_master(), "a fresh schema-4 store");
+    assert_eq!(
+        without_post_v0466_additive_objects(&facts.master),
+        fixture_master(),
+        "a fresh schema-4 store"
+    );
 }
 
 /// Round 3, positive control 2: a hot schema-4 database in rollback-journal

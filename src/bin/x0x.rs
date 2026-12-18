@@ -863,7 +863,7 @@ enum HarnessSub {
         /// Acknowledge the previous hook run's displayed messages, peek new ones, and defer acking until the next run.
         #[arg(long, conflicts_with = "peek")]
         defer_ack: bool,
-        /// Maximum unread items to fetch (1..=200).
+        /// Maximum unread items to fetch (1..=100).
         #[arg(long, default_value_t = 50)]
         limit: usize,
         /// Hook output mode: plain, claude, gemini, agy, grok.

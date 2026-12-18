@@ -1470,7 +1470,7 @@ async fn inbox_with_client<W: std::io::Write>(
     }
 
     let resp = rc
-        .get_json(&format!("/rider/inbox?limit={}", limit.clamp(1, 200)))
+        .get_json(&format!("/rider/inbox?limit={}", limit.clamp(1, 100)))
         .await?;
     let items = resp["items"].as_array().cloned().unwrap_or_default();
     let max_id = items.iter().filter_map(|it| it["id"].as_u64()).max();
