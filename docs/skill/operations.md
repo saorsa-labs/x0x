@@ -141,27 +141,28 @@ auto_promote_public = true            # 1 promoter/site after 15 min reachabilit
 # nat64_synthesis = true              # PREF64/NAT64 synthesis
 # keep_alive_policy = "path_adaptive" # "path_adaptive" or "fixed"
 
-[peer_relay]                          # DM relay fallback (opt-in)
+[peer_relay] # DM relay fallback (opt-in)
 enabled = false
-candidates = []                       # relay-candidate hex agent ids
+candidates = [] # relay-candidate hex agent ids
 
-[key_move]                            # ADR-0043 roaming moves — experimental; 501 while false
+[key_move] # ADR-0043 roaming moves — experimental; 501 while false
 ceremony_enabled = false
 
-[groups]                              # ADR-0064 owner-mandate enforcement
-mandate_grace_days = 60               # >= 1 (0 refuses startup)
+[groups] # ADR-0064 owner-mandate enforcement
+mandate_grace_days = 60 # >= 1 (0 refuses startup)
 
-# [[notify.webhook]]                  # opt-in signed HTTPS push (off when omitted)
-# name = "alerts"                     # unique sink name
-# url = "https://example.com/hook"    # https only; redirects off; SSRF IP-checked
-# allowed_hosts = ["example.com"]     # optional host allowlist
-# bearer_token_file = "/path/0600"    # optional 0600 Authorization: Bearer file
-# signing_secret_file = "/path/0600"  # optional 0600 X-X0x-Signature HMAC file
+# [[notify.webhook]] # opt-in signed HTTPS push (off when omitted)
+# name = "alerts" # unique sink name
+# url = "https://example.com/hook" # https only; redirects off; SSRF IP-checked
+# allowed_hosts = ["example.com"] # optional host allowlist
+# bearer_token_file = "/path/0600" # optional 0600 Authorization: Bearer file
+# signing_secret_file = "/path/0600" # optional 0600 X-X0x-Signature HMAC file
 # events = ["dm", "mention", "group:<gid>", "topic:<t>"]
-# dm_allowlist = ["<64-hex>"]         # empty = all verified DMs in fast lane
-# fast_window_ms = 5000               # batch_window_ms = 60000
-# max_per_hour = 6                    # max_per_day = 60
-# body_mode = "full"                  # or "metadata"; max_text_chars = 2000
+# dm_allowlist = ["<64-hex>"] # empty = all verified DMs in fast lane
+# fast_window_ms = 5000 # batch_window_ms = 60000
+# max_per_hour = 6 # max_per_day = 60
+# body_mode = "full" # or "metadata"; max_text_chars = 2000
+# include_local_riders = false # true: deliver owner-rider group:<gid> chat with local_rider:true and rider_agent_id (omitted otherwise); owner self-posts and rider-authored DMs, mentions, and topic posts stay suppressed; filter own rider replies by rider_agent_id
 ```
 
 ```

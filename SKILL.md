@@ -276,21 +276,22 @@ Opt-in outbound push via `[[notify.webhook]]` in the daemon TOML (off when omitt
 ```toml
 [[notify.webhook]]
 name = "feynman"
-url = "https://api2.cursor.sh/automations/webhook/<id>"   # https only
+url = "https://api2.cursor.sh/automations/webhook/<id>" # https only
 allowed_hosts = ["api2.cursor.sh"]
-bearer_token_file = "/path/to/bearer.token"               # 0600 file
-signing_secret_file = "/path/to/signing.secret"           # 0600 file
+bearer_token_file = "/path/to/bearer.token" # 0600 file
+signing_secret_file = "/path/to/signing.secret" # 0600 file
 events = ["dm", "mention", "group:<gid>", "topic:<topic>"]
-dm_allowlist = ["<64-hex agent id>"]                      # empty = all verified DMs
+dm_allowlist = ["<64-hex agent id>"] # empty = all verified DMs
 fast_window_ms = 5000
 batch_window_ms = 60000
 max_per_hour = 6
 max_per_day = 60
-body_mode = "full"                                        # or "metadata" (no text)
+body_mode = "full" # or "metadata" (no text)
 max_text_chars = 2000
+include_local_riders = false # true: deliver owner-rider group:<gid> chat
 ```
 
-Both secret files must be `0600` (group/world-readable files are refused) and are zeroized in memory. Unverified DMs and unsigned/unverified topic messages are dropped; when `dm_allowlist` is non-empty, only verified DMs from listed senders are delivered. Fast lane (`fast_window_ms`) carries verified DMs and mentions; group/topic events coalesce in `batch_window_ms`. Hard `max_per_hour` / `max_per_day` caps persist across restarts, holding excess items and sending fast items first with `"rate_limited": true`. Inspect delivery health (never secrets) with `GET /diagnostics/webhooks` (durable owner token only; riders `403`).
+Both secret files must be `0600` (group/world-readable files are refused) and are zeroized in memory. Unverified DMs and unsigned/unverified topic messages are dropped; when `dm_allowlist` is non-empty, only verified DMs from listed senders are delivered. Set `include_local_riders = true` to deliver owner-issued rider chat in listed `group:<gid>` selectors (owner self-posts and rider-authored DMs, mentions, and raw topics stay suppressed); those items add `"local_rider": true` and `"rider_agent_id"` (omitted otherwise), so receivers should filter their own rider replies by `rider_agent_id`. Fast lane (`fast_window_ms`) carries verified DMs and mentions; group/topic events coalesce in `batch_window_ms`. Hard `max_per_hour` / `max_per_day` caps persist across restarts, holding excess items and sending fast items first with `"rate_limited": true`. Inspect delivery health (never secrets) with `GET /diagnostics/webhooks` (durable owner token only; riders `403`).
 
 Each signed POST carries `X-X0x-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`:
 
