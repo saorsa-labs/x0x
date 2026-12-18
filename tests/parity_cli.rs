@@ -860,6 +860,13 @@ fn root_help_all_and_env_and_config_reveal_parked_commands() {
         "X0X_SHOW_PARKED=0 must override config.toml:\n{override_text}"
     );
 
+    std::fs::write(
+        &cfg_path,
+        "show_parked = false
+",
+    )
+    .expect("rewrite config.toml");
+
     let alice_cfg = scratch_named_config_path(scratch.path(), "x0x-alice");
     std::fs::create_dir_all(alice_cfg.parent().expect("parent")).expect("create alice config dir");
     std::fs::write(&alice_cfg, "show_parked = true\n").expect("write alice config.toml");
@@ -944,15 +951,16 @@ fn help_subcommand_preserves_nested_and_parked_help() {
     assert!(flag_help.status.success());
     assert_eq!(nested_help.stdout, flag_help.stdout);
 
-    for args in [vec!["help", "call"], vec!["call", "--help"]] {
-        let out = run_cli_with_scratch_env(scratch.path(), &args, &[]);
-        assert!(out.status.success(), "{args:?} failed");
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            text.contains("Audio/video call lifecycle") || text.contains("call"),
-            "unexpected call help for {args:?}:\n{text}"
-        );
-    }
+    let nested_call = run_cli_with_scratch_env(scratch.path(), &["help", "call"], &[]);
+    let flag_call = run_cli_with_scratch_env(scratch.path(), &["call", "--help"], &[]);
+    assert!(nested_call.status.success(), "x0x help call failed");
+    assert!(flag_call.status.success(), "x0x call --help failed");
+    assert_eq!(nested_call.stdout, flag_call.stdout);
+    assert!(
+        String::from_utf8_lossy(&nested_call.stdout).contains("Audio/video call lifecycle"),
+        "unexpected call help:\n{}",
+        String::from_utf8_lossy(&nested_call.stdout)
+    );
 }
 
 #[test]

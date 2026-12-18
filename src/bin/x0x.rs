@@ -434,14 +434,9 @@ fn resolve_cli_show_parked(instance_name: Option<&str>) -> bool {
     }
     let cfg =
         x0x_api::daemon_paths::daemon_config_path_in(dirs::config_dir().as_deref(), instance_name);
-    x0x_api::daemon_paths::resolve_show_parked_with(
+    x0x::server::config::resolve_show_parked(
         std::env::var_os("X0X_SHOW_PARKED").as_deref(),
         Some(&cfg),
-        |text| {
-            toml::from_str::<toml::Table>(text)
-                .ok()
-                .and_then(|t| t.get("show_parked").and_then(toml::Value::as_bool))
-        },
     )
 }
 
@@ -7886,7 +7881,6 @@ mod tests {
                 .lines()
                 .filter_map(|line| {
                     let (_, rest) = line.split_once("+-- ")?;
-                    // Ignore section headings (no leading pipe) and sub-entries (indented `|   +--`).
                     if !line.starts_with("|   +-- ") && !line.starts_with("    +-- ") {
                         return None;
                     }
