@@ -981,11 +981,20 @@ pub(in crate::server) async fn handle_file_message(
     sender: &AgentId,
     sender_machine_id: Option<x0x::identity::MachineId>,
     msg: x0x::files::FileMessage,
+    trust_decision: Option<x0x::trust::TrustDecision>,
     is_stranger_offer: bool,
 ) {
     match msg {
         x0x::files::FileMessage::Offer(offer) => {
-            handle_file_offer(state, sender, sender_machine_id, offer, is_stranger_offer).await;
+            handle_file_offer(
+                state,
+                sender,
+                sender_machine_id,
+                offer,
+                trust_decision,
+                is_stranger_offer,
+            )
+            .await;
         }
         x0x::files::FileMessage::Accept { transfer_id } => {
             handle_file_accept(state, sender, &transfer_id).await;
@@ -1074,12 +1083,24 @@ async fn handle_file_offer(
     sender: &AgentId,
     sender_machine_id: Option<x0x::identity::MachineId>,
     offer: x0x::files::FileOffer,
+    trust_decision: Option<x0x::trust::TrustDecision>,
     is_stranger_offer: bool,
 ) {
     let sender_hex = hex::encode(sender.as_bytes());
 
     if is_sender_blocked_or_revoked(state, sender, sender_machine_id).await {
         tracing::info!("Rejected file offer from blocked/revoked agent: {sender_hex}");
+        return;
+    }
+
+    if matches!(
+        trust_decision,
+        Some(
+            x0x::trust::TrustDecision::RejectBlocked
+                | x0x::trust::TrustDecision::RejectMachineMismatch
+        )
+    ) {
+        tracing::info!("Rejected file offer from {sender_hex}: trust decision {trust_decision:?}");
         return;
     }
 
@@ -1162,12 +1183,15 @@ async fn handle_file_offer(
         return;
     }
 
-    tracing::info!(
-        "Incoming file offer: {} ({} bytes) from {}",
-        offer.filename,
-        offer.size,
-        sender_hex
-    );
+    if trust_decision != Some(x0x::trust::TrustDecision::Accept) {
+        tracing::warn!(
+            transfer_id = %offer.transfer_id,
+            sender = %sender_hex,
+            ?trust_decision,
+            "dropped non-Accept file offer that was not tagged as a stranger offer"
+        );
+        return;
+    }
 
     let (now_secs, now_ms) = file_transfer_now();
 
@@ -1192,11 +1216,28 @@ async fn handle_file_offer(
         chunk_admit_held: false,
     };
 
-    state
-        .file_transfers
-        .write()
-        .await
-        .insert(offer.transfer_id.clone(), transfer);
+    {
+        let mut transfers = state.file_transfers.write().await;
+        if transfers
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(&offer.transfer_id))
+        {
+            tracing::warn!(
+                transfer_id = %offer.transfer_id,
+                sender = %sender_hex,
+                "refused duplicate trusted file offer: transfer already exists"
+            );
+            return;
+        }
+        transfers.insert(offer.transfer_id.clone(), transfer);
+    }
+
+    tracing::info!(
+        "Incoming file offer: {} ({} bytes) from {}",
+        offer.filename,
+        offer.size,
+        sender_hex
+    );
 
     send_file_control_ack(state, sender, &offer.transfer_id, CONTROL_OP_OFFER).await;
 
@@ -2517,6 +2558,7 @@ mod tests {
                 transfer_id: key.clone(),
                 sequence: 0,
             },
+            Some(x0x::trust::TrustDecision::Accept),
             false,
         )
         .await;
@@ -2534,6 +2576,7 @@ mod tests {
                 transfer_id: transfer_id.clone(),
                 op: CONTROL_OP_OFFER.to_string(),
             },
+            Some(x0x::trust::TrustDecision::Accept),
             false,
         )
         .await;
@@ -2547,6 +2590,7 @@ mod tests {
                 transfer_id: transfer_id.clone(),
                 sequence: 4,
             },
+            Some(x0x::trust::TrustDecision::Accept),
             false,
         )
         .await;
@@ -2561,6 +2605,7 @@ mod tests {
                 transfer_id,
                 op: CONTROL_OP_OFFER.to_string(),
             },
+            Some(x0x::trust::TrustDecision::Accept),
             false,
         )
         .await;
@@ -2953,6 +2998,7 @@ mod tests {
                 transfer_id: transfer_id.clone(),
                 op: CONTROL_OP_OFFER.to_string(),
             },
+            Some(x0x::trust::TrustDecision::Accept),
             false,
         )
         .await;
@@ -3239,6 +3285,7 @@ mod tests {
                 chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
                 total_chunks: 1,
             }),
+            Some(x0x::trust::TrustDecision::Unknown),
             true,
         )
         .await;
@@ -3297,6 +3344,7 @@ mod tests {
                     chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
                     total_chunks: 1,
                 }),
+                Some(x0x::trust::TrustDecision::Unknown),
                 true,
             )
             .await;
@@ -3343,6 +3391,7 @@ mod tests {
                 &stranger,
                 None,
                 x0x::files::FileMessage::Offer(bad_offer),
+                Some(x0x::trust::TrustDecision::Unknown),
                 true,
             )
             .await;
@@ -3410,6 +3459,7 @@ mod tests {
                 chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
                 total_chunks: 1,
             }),
+            Some(x0x::trust::TrustDecision::Unknown),
             true,
         )
         .await;
@@ -3433,6 +3483,7 @@ mod tests {
                 chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
                 total_chunks: 1,
             }),
+            Some(x0x::trust::TrustDecision::Unknown),
             true,
         )
         .await;
@@ -3467,6 +3518,7 @@ mod tests {
                 chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
                 total_chunks: 1,
             }),
+            Some(x0x::trust::TrustDecision::Unknown),
             true,
         )
         .await;
@@ -3513,6 +3565,7 @@ mod tests {
                 chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
                 total_chunks: 1,
             }),
+            Some(x0x::trust::TrustDecision::Unknown),
             true,
         )
         .await;
@@ -3547,6 +3600,7 @@ mod tests {
                 chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
                 total_chunks: 1,
             }),
+            Some(x0x::trust::TrustDecision::Unknown),
             true,
         )
         .await;
@@ -3580,6 +3634,7 @@ mod tests {
                     chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
                     total_chunks: 1,
                 }),
+                Some(x0x::trust::TrustDecision::Unknown),
                 true,
             )
             .await;
@@ -3636,6 +3691,7 @@ mod tests {
                 chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
                 total_chunks: 1,
             }),
+            Some(x0x::trust::TrustDecision::Accept),
             false,
         )
         .await;
@@ -3740,6 +3796,7 @@ mod tests {
                 chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
                 total_chunks: 1,
             }),
+            Some(x0x::trust::TrustDecision::Unknown),
             true,
         )
         .await;
@@ -4291,5 +4348,192 @@ mod tests {
         assert_eq!(small.bytes_transferred, 0);
         assert_eq!(small.status, x0x::files::TransferStatus::InProgress);
         assert!(!small.chunk_admit_held);
+    }
+
+    #[tokio::test]
+    async fn file_offer_requires_accept_trust_and_refuses_duplicate_transfer_id() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, _dir) = route_state().await;
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            fail_egress: false,
+            sent_messages: Some(Arc::clone(&sent)),
+            egress_gate: None,
+            egress_entered: hook_flag(),
+            pause_chunk_for: None,
+            chunk_entered: hook_flag(),
+            chunk_release: hook_flag(),
+        });
+        let mut sse_rx = state.broadcast_tx.subscribe();
+
+        let peer = x0x::identity::AgentId([0x41; 32]);
+        let other = x0x::identity::AgentId([0x42; 32]);
+        let peer_hex = hex::encode(peer.as_bytes());
+        let offer_for = |id: &str, name: &str, size: u64, sha256: &str| x0x::files::FileOffer {
+            transfer_id: id.to_string(),
+            filename: name.to_string(),
+            size,
+            sha256: sha256.to_string(),
+            chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+            total_chunks: 1,
+        };
+
+        for decision in [
+            None,
+            Some(x0x::trust::TrustDecision::Unknown),
+            Some(x0x::trust::TrustDecision::AcceptWithFlag),
+            Some(x0x::trust::TrustDecision::RejectBlocked),
+            Some(x0x::trust::TrustDecision::RejectMachineMismatch),
+        ] {
+            let tid = uuid::Uuid::new_v4().to_string();
+            handle_file_message(
+                &state,
+                &peer,
+                None,
+                x0x::files::FileMessage::Offer(offer_for(&tid, "blocked.bin", 16, "aa")),
+                decision,
+                false,
+            )
+            .await;
+            assert!(state.file_transfers.read().await.is_empty());
+            let requests_empty = state
+                .file_requests
+                .list(std::time::Instant::now())
+                .is_empty();
+            assert!(requests_empty);
+            assert!(sse_rx.try_recv().is_err());
+            assert!(sent.lock().unwrap().is_empty());
+        }
+
+        for decision in [
+            x0x::trust::TrustDecision::RejectBlocked,
+            x0x::trust::TrustDecision::RejectMachineMismatch,
+        ] {
+            let tid = uuid::Uuid::new_v4().to_string();
+            handle_file_message(
+                &state,
+                &peer,
+                None,
+                x0x::files::FileMessage::Offer(offer_for(&tid, "denied.bin", 16, "bb")),
+                Some(decision),
+                true,
+            )
+            .await;
+            assert!(state.file_transfers.read().await.is_empty());
+            let requests_empty = state
+                .file_requests
+                .list(std::time::Instant::now())
+                .is_empty();
+            assert!(requests_empty);
+            assert!(sse_rx.try_recv().is_err());
+            assert!(sent.lock().unwrap().is_empty());
+        }
+
+        let stranger_id = uuid::Uuid::new_v4().to_string();
+        handle_file_message(
+            &state,
+            &peer,
+            None,
+            x0x::files::FileMessage::Offer(offer_for(&stranger_id, "stranger.bin", 24, "cc")),
+            Some(x0x::trust::TrustDecision::Unknown),
+            true,
+        )
+        .await;
+        assert!(state.file_transfers.read().await.is_empty());
+        let queued = state.file_requests.list(std::time::Instant::now());
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].transfer_id, stranger_id);
+        let stranger_ev = sse_rx.try_recv().expect("file:request SSE event");
+        assert_eq!(stranger_ev.event_type, "file:request");
+        assert_eq!(stranger_ev.data["transfer_id"], stranger_id);
+
+        sent.lock().unwrap().clear();
+        let trusted_id = uuid::Uuid::new_v4().to_string();
+        handle_file_message(
+            &state,
+            &peer,
+            None,
+            x0x::files::FileMessage::Offer(offer_for(&trusted_id, "trusted.bin", 42, "11")),
+            Some(x0x::trust::TrustDecision::Accept),
+            false,
+        )
+        .await;
+        assert_eq!(state.file_transfers.read().await.len(), 1);
+        let trusted_ev = sse_rx.try_recv().expect("file:offer SSE event");
+        assert_eq!(trusted_ev.event_type, "file:offer");
+        assert_eq!(trusted_ev.data["transfer_id"], trusted_id);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        sent.lock().unwrap().clear();
+        for dup_sender in [peer, other] {
+            handle_file_message(
+                &state,
+                &dup_sender,
+                None,
+                x0x::files::FileMessage::Offer(offer_for(&trusted_id, "overwrite.bin", 999, "ff")),
+                Some(x0x::trust::TrustDecision::Accept),
+                false,
+            )
+            .await;
+        }
+        assert!(sse_rx.try_recv().is_err());
+        assert!(sent.lock().unwrap().is_empty());
+        {
+            let transfers = state.file_transfers.read().await;
+            assert_eq!(transfers.len(), 1);
+            let entry = transfers.get(&trusted_id).expect("original transfer kept");
+            assert_eq!(entry.remote_agent_id, peer_hex);
+            assert_eq!(entry.filename, "trusted.bin");
+            assert_eq!(entry.total_size, 42);
+            assert_eq!(entry.sha256, "11");
+        }
+
+        let lower_id = uuid::Uuid::new_v4().to_string();
+        let upper_id = lower_id.to_ascii_uppercase();
+        state.file_transfers.write().await.insert(
+            upper_id.clone(),
+            x0x::files::TransferState {
+                transfer_id: upper_id.clone(),
+                direction: x0x::files::TransferDirection::Receiving,
+                remote_agent_id: peer_hex.clone(),
+                filename: "existing-upper.bin".to_string(),
+                total_size: 77,
+                bytes_transferred: 0,
+                status: x0x::files::TransferStatus::Pending,
+                sha256: "22".to_string(),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: None,
+                output_path: None,
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+                accept_dispatched: false,
+                chunk_admit_held: false,
+            },
+        );
+        handle_file_message(
+            &state,
+            &other,
+            None,
+            x0x::files::FileMessage::Offer(offer_for(&lower_id, "lower-dup.bin", 555, "ee")),
+            Some(x0x::trust::TrustDecision::Accept),
+            false,
+        )
+        .await;
+        assert!(sse_rx.try_recv().is_err());
+        assert!(sent.lock().unwrap().is_empty());
+        {
+            let transfers = state.file_transfers.read().await;
+            assert_eq!(transfers.len(), 2);
+            assert!(!transfers.contains_key(&lower_id));
+            let entry = transfers.get(&upper_id).expect("uppercase entry kept");
+            assert_eq!(entry.remote_agent_id, peer_hex);
+            assert_eq!(entry.filename, "existing-upper.bin");
+            assert_eq!(entry.total_size, 77);
+            assert_eq!(entry.sha256, "22");
+        }
     }
 }

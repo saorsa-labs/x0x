@@ -352,6 +352,16 @@ pub fn continuation_matches_entry(
     true
 }
 
+/// Returns true if `payload` decodes as any [`FileMessage`] within
+/// [`MAX_FILE_MESSAGE_PAYLOAD_BYTES`].
+#[must_use]
+pub fn is_file_message_payload(payload: &[u8]) -> bool {
+    if payload.len() > MAX_FILE_MESSAGE_PAYLOAD_BYTES || payload.first() != Some(&b'{') {
+        return false;
+    }
+    serde_json::from_slice::<FileMessage>(payload).is_ok()
+}
+
 /// Returns true if `payload` strictly decodes as a `FileMessage::Offer`.
 #[must_use]
 pub fn is_strict_file_offer(payload: &[u8]) -> bool {
@@ -934,5 +944,109 @@ mod tests {
         .unwrap();
         assert!(oversized_offer.len() > MAX_FILE_MESSAGE_PAYLOAD_BYTES);
         assert!(!is_strict_file_offer(&oversized_offer));
+    }
+
+    #[test]
+    fn is_file_message_payload_covers_polyglots_and_bounds() {
+        let offer = serde_json::to_vec(&FileMessage::Offer(FileOffer {
+            transfer_id: "xfer-offer".to_string(),
+            filename: "a.bin".to_string(),
+            size: 1,
+            sha256: "00".to_string(),
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            total_chunks: 1,
+        }))
+        .unwrap();
+        let chunk = serde_json::to_vec(&FileMessage::Chunk(FileChunk {
+            transfer_id: "xfer-chunk".to_string(),
+            sequence: 0,
+            data: "AAAA".to_string(),
+        }))
+        .unwrap();
+        assert!(is_file_message_payload(&offer));
+        assert!(is_file_message_payload(&chunk));
+
+        let polyglot_refusal = serde_json::to_vec(&serde_json::json!({
+            "type": "file-offer",
+            "transfer_id": "11111111-1111-4111-8111-111111111111",
+            "filename": "a.bin",
+            "size": 1,
+            "sha256": "00",
+            "chunk_size": DEFAULT_CHUNK_SIZE,
+            "total_chunks": 1,
+            "message_type": "treekem_catchup_refusal",
+            "group_id": "g1",
+            "requester_agent_id": "aa".repeat(32),
+            "reason": "machine_revoked",
+        }))
+        .unwrap();
+        assert!(is_file_message_payload(&polyglot_refusal));
+
+        let polyglot_catchup = serde_json::to_vec(&serde_json::json!({
+            "type": "file-offer",
+            "transfer_id": "22222222-2222-4222-8222-222222222222",
+            "filename": "b.bin",
+            "size": 1,
+            "sha256": "00",
+            "chunk_size": DEFAULT_CHUNK_SIZE,
+            "total_chunks": 1,
+            "message_type": "treekem_catchup_request",
+            "group_id": "g1",
+            "requester_agent_id": "aa".repeat(32),
+            "from_revision": 0,
+            "from_treekem_epoch": 0,
+            "current_state_hash": "00".repeat(32),
+            "missing_prev_state_hash": null,
+            "limit": 10,
+        }))
+        .unwrap();
+        assert!(is_file_message_payload(&polyglot_catchup));
+
+        let mut leading_ws = b" ".to_vec();
+        leading_ws.extend_from_slice(&offer);
+        assert!(!is_file_message_payload(&leading_ws));
+
+        let oversized_offer = serde_json::to_vec(&FileMessage::Offer(FileOffer {
+            transfer_id: "xfer-offer".to_string(),
+            filename: "a".repeat(MAX_FILE_MESSAGE_PAYLOAD_BYTES),
+            size: 1,
+            sha256: "00".to_string(),
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            total_chunks: 1,
+        }))
+        .unwrap();
+        assert!(oversized_offer.len() > MAX_FILE_MESSAGE_PAYLOAD_BYTES);
+        assert!(!is_file_message_payload(&oversized_offer));
+
+        let oversized_chunk = serde_json::to_vec(&FileMessage::Chunk(FileChunk {
+            transfer_id: "xfer-chunk".to_string(),
+            sequence: 0,
+            data: "A".repeat(MAX_FILE_MESSAGE_PAYLOAD_BYTES),
+        }))
+        .unwrap();
+        assert!(oversized_chunk.len() > MAX_FILE_MESSAGE_PAYLOAD_BYTES);
+        assert!(!is_file_message_payload(&oversized_chunk));
+
+        let genuine_refusal = serde_json::to_vec(&serde_json::json!({
+            "message_type": "treekem_catchup_refusal",
+            "group_id": "g1",
+            "requester_agent_id": "aa".repeat(32),
+            "reason": "machine_revoked",
+        }))
+        .unwrap();
+        let genuine_catchup = serde_json::to_vec(&serde_json::json!({
+            "message_type": "treekem_catchup_request",
+            "group_id": "g1",
+            "requester_agent_id": "aa".repeat(32),
+            "from_revision": 0,
+            "from_treekem_epoch": 0,
+            "current_state_hash": "00".repeat(32),
+            "missing_prev_state_hash": null,
+            "limit": 10,
+        }))
+        .unwrap();
+        assert!(!is_file_message_payload(&genuine_refusal));
+        assert!(!is_file_message_payload(&genuine_catchup));
+        assert!(!is_file_message_payload(b"not json"));
     }
 }

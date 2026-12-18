@@ -15309,7 +15309,7 @@ pub(in crate::server) async fn w3h_rebind_delivery_report(state: &Arc<AppState>)
 /// stranger DM requests queue; user-facing content (`file-*`, reports, plain
 /// text, or arbitrary JSON carrying only a tag field) never matches.
 pub(in crate::server) fn is_server_internal_plumbing_payload(payload: &[u8]) -> bool {
-    if payload.first() != Some(&b'{') {
+    if payload.first() != Some(&b'{') || crate::files::is_file_message_payload(payload) {
         return false;
     }
     if serde_json::from_slice::<WelcomeBlobMessage>(payload).is_ok()

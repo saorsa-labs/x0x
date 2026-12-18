@@ -37,6 +37,10 @@ pub(crate) mod reseat_scope;
 mod rider_auth;
 mod rider_inbox;
 mod routes;
+#[cfg(test)]
+pub(crate) fn is_server_internal_plumbing_payload_for_test(payload: &[u8]) -> bool {
+    routes::named_groups::is_server_internal_plumbing_payload(payload)
+}
 mod sse;
 mod state;
 mod sticky_capabilities;
@@ -3036,6 +3040,7 @@ async fn serve_with_options_inner(
                         sender,
                         Some(msg.machine_id),
                         file_msg,
+                        msg.trust_decision,
                         msg.stranger_file_offer,
                     )
                     .await;

@@ -38525,6 +38525,405 @@ mod tests {
         ));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn polyglot_file_offer_never_bypasses_raw_rate_limit_or_stranger_gate() {
+        let validator: dm_inbox::InternalPlumbingValidator =
+            std::sync::Arc::new(crate::server::is_server_internal_plumbing_payload_for_test);
+
+        let polyglot_refusal = serde_json::to_vec(&serde_json::json!({
+            "type": "file-offer",
+            "transfer_id": "11111111-1111-4111-8111-111111111111",
+            "filename": "refusal.bin",
+            "size": 16,
+            "sha256": "00",
+            "chunk_size": files::DEFAULT_CHUNK_SIZE,
+            "total_chunks": 1,
+            "message_type": "treekem_catchup_refusal",
+            "group_id": "group-poly",
+            "requester_agent_id": "aa".repeat(32),
+            "reason": "machine_revoked",
+        }))
+        .expect("polyglot refusal");
+        let polyglot_server_catchup = serde_json::to_vec(&serde_json::json!({
+            "type": "file-offer",
+            "transfer_id": "22222222-2222-4222-8222-222222222222",
+            "filename": "catchup.bin",
+            "size": 16,
+            "sha256": "00",
+            "chunk_size": files::DEFAULT_CHUNK_SIZE,
+            "total_chunks": 1,
+            "message_type": "treekem_catchup_request",
+            "group_id": "group-poly",
+            "requester_agent_id": "aa".repeat(32),
+            "from_revision": 0,
+            "from_treekem_epoch": 0,
+            "current_state_hash": "00".repeat(32),
+            "missing_prev_state_hash": null,
+            "limit": 10,
+        }))
+        .expect("polyglot catchup");
+        let polyglot_server_metadata = serde_json::to_vec(&serde_json::json!({
+            "type": "file-offer",
+            "transfer_id": "33333333-3333-4333-8333-333333333333",
+            "filename": "metadata.bin",
+            "size": 16,
+            "sha256": "00",
+            "chunk_size": files::DEFAULT_CHUNK_SIZE,
+            "total_chunks": 1,
+            "event": "member_added",
+            "group_id": "group-poly",
+            "revision": 2,
+            "actor": "aa".repeat(32),
+            "agent_id": "bb".repeat(32),
+        }))
+        .expect("polyglot metadata");
+
+        let genuine_refusal = serde_json::to_vec(&direct::TreeKemCatchupRefusal::new(
+            "group-poly".to_string(),
+            "aa".repeat(32),
+            direct::TreeKemCatchupRefusalReason::MachineRevoked,
+        ))
+        .expect("genuine refusal");
+        let genuine_server_catchup = serde_json::to_vec(&serde_json::json!({
+            "message_type": "treekem_catchup_request",
+            "group_id": "group-poly",
+            "requester_agent_id": "aa".repeat(32),
+            "from_revision": 0,
+            "from_treekem_epoch": 0,
+            "current_state_hash": "00".repeat(32),
+            "missing_prev_state_hash": null,
+            "limit": 10,
+        }))
+        .expect("genuine catchup");
+        let genuine_server_metadata = serde_json::to_vec(&serde_json::json!({
+            "event": "member_added",
+            "group_id": "group-poly",
+            "revision": 2,
+            "actor": "aa".repeat(32),
+            "agent_id": "bb".repeat(32),
+        }))
+        .expect("genuine metadata");
+
+        for polyglot in [
+            &polyglot_refusal,
+            &polyglot_server_catchup,
+            &polyglot_server_metadata,
+        ] {
+            assert!(files::is_file_message_payload(polyglot));
+            assert!(!dm_inbox::is_internal_plumbing_payload(polyglot));
+            assert!(!validator(polyglot));
+        }
+        assert!(dm_inbox::is_internal_plumbing_payload(&genuine_refusal));
+        assert!(validator(&genuine_refusal));
+        assert!(!files::is_file_message_payload(&genuine_refusal));
+        assert!(validator(&genuine_server_catchup));
+        assert!(!files::is_file_message_payload(&genuine_server_catchup));
+        assert!(validator(&genuine_server_metadata));
+        assert!(!files::is_file_message_payload(&genuine_server_metadata));
+
+        let sender_a = identity::AgentKeypair::generate().expect("sender_a");
+        let sender_a_machine = identity::MachineId([0xc1; 32]);
+        let index = files::FileCorrelationIndex::default();
+        index.write().expect("correlation index").insert(
+            "xfer-poly".to_string(),
+            files::FileCorrelationEntry {
+                remote_agent_id: hex::encode(sender_a.agent_id().as_bytes()),
+                direction: files::TransferDirection::Receiving,
+                status: files::TransferStatus::InProgress,
+                accept_dispatched: true,
+                terminal_since: None,
+            },
+        );
+        let correlator_index = std::sync::Arc::clone(&index);
+        let correlator: files::FileContinuationCorrelator =
+            std::sync::Arc::new(move |sender, data| {
+                files::correlate_file_continuation(
+                    &correlator_index,
+                    sender,
+                    data,
+                    std::time::Instant::now(),
+                )
+            });
+        let correlated_chunk = serde_json::to_vec(&files::FileMessage::Chunk(files::FileChunk {
+            transfer_id: "xfer-poly".to_string(),
+            sequence: 0,
+            data: "AAAA".to_string(),
+        }))
+        .expect("correlated chunk");
+
+        let dm_limiter = dm_requests::DualTokenBucketLimiter::new(dm_requests::RateLimitConfig {
+            per_sender_per_sec: 0.0,
+            per_sender_burst: 2.0,
+            global_per_sec: 0.0,
+            global_burst: 10.0,
+            max_senders: 32,
+        });
+        let plumbing_limiter =
+            dm_requests::DualTokenBucketLimiter::new(dm_requests::RateLimitConfig {
+                per_sender_per_sec: 0.0,
+                per_sender_burst: 4.0,
+                global_per_sec: 0.0,
+                global_burst: 10.0,
+                max_senders: 32,
+            });
+        let file_cont_limiter =
+            dm_requests::DualTokenBucketLimiter::new(dm_requests::RateLimitConfig {
+                per_sender_per_sec: 0.0,
+                per_sender_burst: 3.0,
+                global_per_sec: 0.0,
+                global_burst: 10.0,
+                max_senders: 32,
+            });
+        let limiters = RawDirectStrangerRateLimiters {
+            dm: &dm_limiter,
+            plumbing: &plumbing_limiter,
+            file_continuation: &file_cont_limiter,
+        };
+
+        assert!(check_raw_direct_stranger_rate_limit(
+            &polyglot_refusal,
+            sender_a.agent_id(),
+            true,
+            Some(&validator),
+            Some(&correlator),
+            &limiters,
+        ));
+        assert!(check_raw_direct_stranger_rate_limit(
+            &polyglot_server_catchup,
+            sender_a.agent_id(),
+            true,
+            Some(&validator),
+            Some(&correlator),
+            &limiters,
+        ));
+        for exhausted in [
+            polyglot_refusal.as_slice(),
+            polyglot_server_catchup.as_slice(),
+            polyglot_server_metadata.as_slice(),
+            b"ordinary dm".as_slice(),
+        ] {
+            assert!(!check_raw_direct_stranger_rate_limit(
+                exhausted,
+                sender_a.agent_id(),
+                true,
+                Some(&validator),
+                Some(&correlator),
+                &limiters,
+            ));
+        }
+
+        for plumbing in [
+            &genuine_refusal,
+            &genuine_refusal,
+            &genuine_server_catchup,
+            &genuine_server_catchup,
+        ] {
+            assert!(check_raw_direct_stranger_rate_limit(
+                plumbing,
+                sender_a.agent_id(),
+                true,
+                Some(&validator),
+                Some(&correlator),
+                &limiters,
+            ));
+        }
+        assert!(!check_raw_direct_stranger_rate_limit(
+            &genuine_refusal,
+            sender_a.agent_id(),
+            true,
+            Some(&validator),
+            Some(&correlator),
+            &limiters,
+        ));
+
+        for _ in 0..3 {
+            assert!(check_raw_direct_stranger_rate_limit(
+                &correlated_chunk,
+                sender_a.agent_id(),
+                true,
+                Some(&validator),
+                Some(&correlator),
+                &limiters,
+            ));
+        }
+        assert!(!check_raw_direct_stranger_rate_limit(
+            &correlated_chunk,
+            sender_a.agent_id(),
+            true,
+            Some(&validator),
+            Some(&correlator),
+            &limiters,
+        ));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        let history_cfg = history::HistoryConfig::daemon_default();
+        let history_svc =
+            history::HistoryService::start(&history_cfg, dir.path()).expect("history");
+        let history_handle = history_svc.handle();
+        let dm_requests =
+            std::sync::Arc::new(dm_requests::DmRequestsStore::open_in_memory().expect("store"));
+        let local_owner = identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+        let local_agent = identity::AgentKeypair::generate().expect("local agent");
+        let certified_stranger = identity::AgentKeypair::generate().expect("certified stranger");
+        let certified_machine = identity::MachineId([0xc2; 32]);
+        let bindings = std::sync::Arc::new(tokio::sync::RwLock::new(
+            dm_inbox::AuthenticatedMachineBindingCache::default(),
+        ));
+        let owner_trust = owner_trust::OwnerTrust::new(Some(local_owner.user_id()), bindings);
+        let discovery_cache =
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::<
+                identity::AgentId,
+                DiscoveredAgent,
+            >::new()));
+        let foreign_cert =
+            identity::AgentCertificate::issue(&foreign_owner, &certified_stranger).expect("cert");
+        discovery_cache.write().await.insert(
+            certified_stranger.agent_id(),
+            DiscoveredAgent {
+                agent_id: certified_stranger.agent_id(),
+                machine_id: certified_machine,
+                user_id: Some(foreign_owner.user_id()),
+                addresses: Vec::new(),
+                announced_at: dm::now_unix_ms() / 1000,
+                last_seen: dm::now_unix_ms() / 1000,
+                machine_public_key: Vec::new(),
+                agent_public_key: certified_stranger.public_key().0.to_vec(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: foreign_cert.not_after(),
+                cert_digest: None,
+                agent_certificate: Some(foreign_cert),
+                self_name: None,
+            },
+        );
+        let revocations =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let gate = RawDirectPolicyGate {
+            local_agent_id: local_agent.agent_id(),
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+            plumbing_validator: Some(&validator),
+            file_continuation: Some(&correlator),
+            evidence_busy: false,
+        };
+        let busy_gate = RawDirectPolicyGate {
+            local_agent_id: local_agent.agent_id(),
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+            plumbing_validator: Some(&validator),
+            file_continuation: Some(&correlator),
+            evidence_busy: true,
+        };
+
+        let make_delivery = |sender: identity::AgentId,
+                             machine_id: identity::MachineId,
+                             data: Vec<u8>| RawDirectDelivery {
+            sender,
+            machine_id,
+            digest: direct::dm_payload_digest_hex(&data),
+            data,
+            verified: true,
+            trust_decision: Some(trust::TrustDecision::Unknown),
+            observed_origin: None,
+        };
+
+        for polyglot in [
+            &polyglot_refusal,
+            &polyglot_server_catchup,
+            &polyglot_server_metadata,
+        ] {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                make_delivery(sender_a.agent_id(), sender_a_machine, polyglot.clone()),
+                Some(&gate),
+            )
+            .await;
+            let delivered = generic
+                .try_recv()
+                .expect("ownerless polyglot offer delivered as stranger_file_offer");
+            assert_eq!(delivered.payload, *polyglot);
+            assert!(delivered.stranger_file_offer);
+        }
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 0);
+
+        for polyglot in [&polyglot_refusal, &polyglot_server_catchup] {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                make_delivery(
+                    certified_stranger.agent_id(),
+                    certified_machine,
+                    polyglot.clone(),
+                ),
+                Some(&gate),
+            )
+            .await;
+            assert!(generic.try_recv().is_none());
+        }
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 2);
+
+        for polyglot in [&polyglot_refusal, &polyglot_server_catchup] {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                make_delivery(sender_a.agent_id(), sender_a_machine, polyglot.clone()),
+                Some(&busy_gate),
+            )
+            .await;
+            assert!(generic.try_recv().is_none());
+        }
+
+        for plumbing in [&genuine_refusal, &genuine_server_catchup] {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                make_delivery(sender_a.agent_id(), sender_a_machine, plumbing.clone()),
+                Some(&gate),
+            )
+            .await;
+            let delivered = generic
+                .try_recv()
+                .expect("genuine plumbing delivered directly");
+            assert_eq!(delivered.payload, *plumbing);
+            assert!(!delivered.stranger_file_offer);
+        }
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 2);
+
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            make_delivery(
+                sender_a.agent_id(),
+                sender_a_machine,
+                correlated_chunk.clone(),
+            ),
+            Some(&gate),
+        )
+        .await;
+        let delivered = generic
+            .try_recv()
+            .expect("correlated chunk delivered directly");
+        assert_eq!(delivered.payload, correlated_chunk);
+        assert!(!delivered.stranger_file_offer);
+    }
+
     #[tokio::test]
     async fn verified_raw_ordinary_dm_with_predecessor_prefix_reaches_generic_subscriber() {
         let dm = direct::DirectMessaging::new();
