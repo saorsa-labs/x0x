@@ -476,6 +476,10 @@ pub struct DirectMessage {
     /// IP yields a maskable prefix (loopback/unspecified do not). Never
     /// gossiped, never announced, never on `/peers`.
     pub observed_origin: Option<ObservedOrigin>,
+    /// Set by the raw-DM stranger gate when it admitted this frame solely as
+    /// a verified stranger `FileOffer` (non-Accept trust, no verified owner
+    /// cert). Local-only; never serialized on the wire.
+    pub stranger_file_offer: bool,
 }
 
 impl DirectMessage {
@@ -507,6 +511,7 @@ impl DirectMessage {
             verified,
             trust_decision,
             observed_origin: None,
+            stranger_file_offer: false,
         }
     }
 
@@ -2275,6 +2280,29 @@ impl DirectMessaging {
         trust_decision: Option<TrustDecision>,
         observed_origin: Option<ObservedOrigin>,
     ) -> u64 {
+        self.handle_incoming_classified(
+            machine_id,
+            sender_agent_id,
+            payload,
+            verified,
+            trust_decision,
+            observed_origin,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn handle_incoming_classified(
+        &self,
+        machine_id: MachineId,
+        sender_agent_id: AgentId,
+        payload: Vec<u8>,
+        verified: bool,
+        trust_decision: Option<TrustDecision>,
+        observed_origin: Option<ObservedOrigin>,
+        stranger_file_offer: bool,
+    ) -> u64 {
         // N12: a sender the trust policy REJECTS (an explicitly blocked
         // contact, or a machine that fails the contact's pin) is delivered
         // to NO consumer. Every raw-prefix consumer reads this bus - SSE
@@ -2314,6 +2342,7 @@ impl DirectMessaging {
             trust_decision,
         );
         msg.observed_origin = observed_origin;
+        msg.stranger_file_offer = stranger_file_offer;
 
         let subscribers = self.subscriber_snapshot();
         let mut delivered = 0_u64;

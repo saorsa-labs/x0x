@@ -46,6 +46,15 @@ pub const STRANGER_PLUMBING_GLOBAL_PER_MIN: f64 = 600.0;
 /// Pre-dispatch stranger plumbing rate limit: global burst capacity.
 pub const STRANGER_PLUMBING_GLOBAL_BURST: f64 = 256.0;
 
+/// Pre-dispatch verified file-continuation rate limit: per-sender refill (tokens/sec).
+pub const STRANGER_FILE_CONTINUATION_PER_SENDER_PER_SEC: f64 = 2_000.0;
+/// Pre-dispatch verified file-continuation rate limit: per-sender burst capacity.
+pub const STRANGER_FILE_CONTINUATION_PER_SENDER_BURST: f64 = 256.0;
+/// Pre-dispatch verified file-continuation rate limit: global refill (tokens/sec).
+pub const STRANGER_FILE_CONTINUATION_GLOBAL_PER_SEC: f64 = 4_000.0;
+/// Pre-dispatch verified file-continuation rate limit: global burst capacity.
+pub const STRANGER_FILE_CONTINUATION_GLOBAL_BURST: f64 = 512.0;
+
 /// Configuration for [`DualTokenBucketLimiter`].
 #[derive(Debug, Clone, Copy)]
 pub struct RateLimitConfig {
@@ -89,6 +98,18 @@ impl RateLimitConfig {
             per_sender_burst: STRANGER_PLUMBING_PER_SENDER_BURST,
             global_per_sec: STRANGER_PLUMBING_GLOBAL_PER_MIN / 60.0,
             global_burst: STRANGER_PLUMBING_GLOBAL_BURST,
+            max_senders: STRANGER_RATE_LIMIT_MAX_SENDERS,
+        }
+    }
+
+    /// Production defaults for the pre-dispatch verified file-continuation gate.
+    #[must_use]
+    pub const fn stranger_file_continuation_default() -> Self {
+        Self {
+            per_sender_per_sec: STRANGER_FILE_CONTINUATION_PER_SENDER_PER_SEC,
+            per_sender_burst: STRANGER_FILE_CONTINUATION_PER_SENDER_BURST,
+            global_per_sec: STRANGER_FILE_CONTINUATION_GLOBAL_PER_SEC,
+            global_burst: STRANGER_FILE_CONTINUATION_GLOBAL_BURST,
             max_senders: STRANGER_RATE_LIMIT_MAX_SENDERS,
         }
     }
@@ -193,6 +214,12 @@ impl DualTokenBucketLimiter {
     #[must_use]
     pub fn stranger_plumbing_default() -> Self {
         Self::new(RateLimitConfig::stranger_plumbing_default())
+    }
+
+    /// Create a limiter with production verified file-continuation defaults.
+    #[must_use]
+    pub fn stranger_file_continuation_default() -> Self {
+        Self::new(RateLimitConfig::stranger_file_continuation_default())
     }
 
     /// Attempt to admit one frame from `sender` at the current monotonic instant.
@@ -1373,6 +1400,51 @@ mod tests {
         assert!(
             !limiter.check_and_consume_at(AgentId([0xFE; 32]), now),
             "distinct stranger past global plumbing burst must be dropped"
+        );
+    }
+
+    #[test]
+    fn stranger_file_continuation_default_bounds_per_sender_and_global_floods() {
+        let cfg = RateLimitConfig::stranger_file_continuation_default();
+        assert_eq!(cfg.per_sender_per_sec, 2_000.0);
+        assert_eq!(cfg.per_sender_burst, 256.0);
+        assert_eq!(cfg.global_per_sec, 4_000.0);
+        assert_eq!(cfg.global_burst, 512.0);
+        assert_eq!(cfg.max_senders, STRANGER_RATE_LIMIT_MAX_SENDERS);
+
+        let limiter = DualTokenBucketLimiter::stranger_file_continuation_default();
+        let now = Instant::now();
+        let flooder = AgentId([0x92; 32]);
+        for i in 0..(STRANGER_FILE_CONTINUATION_PER_SENDER_BURST as usize) {
+            assert!(
+                limiter.check_and_consume_at(flooder, now),
+                "file-continuation burst frame {i} should pass"
+            );
+        }
+        assert!(
+            !limiter.check_and_consume_at(flooder, now),
+            "file-continuation frame past per-sender burst must be dropped"
+        );
+
+        let remaining_global = (STRANGER_FILE_CONTINUATION_GLOBAL_BURST
+            - STRANGER_FILE_CONTINUATION_PER_SENDER_BURST) as usize;
+        for idx in 0..remaining_global {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(idx as u64 + 1).to_le_bytes());
+            assert!(
+                limiter.check_and_consume_at(AgentId(id), now),
+                "global file-continuation frame {idx} within global burst should pass"
+            );
+        }
+        assert!(
+            !limiter.check_and_consume_at(AgentId([0xFD; 32]), now),
+            "distinct stranger past global file-continuation burst must be dropped"
+        );
+
+        let after_refill = now + std::time::Duration::from_millis(10);
+        assert!(
+            limiter.check_and_consume_at(flooder, after_refill),
+            "file-continuation bucket must refill after elapsed time"
         );
     }
 

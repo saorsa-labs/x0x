@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 253,
+  "endpoint_count": 256,
   "endpoints": [
     {
       "category": "status",
@@ -3941,6 +3941,36 @@
           }
         ],
         "kind": "fields"
+      }
+    },
+    {
+      "category": "files",
+      "cli_name": "file-requests list",
+      "description": "List pending file transfer requests from strangers",
+      "method": "GET",
+      "path": "/files/requests",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "files",
+      "cli_name": "file-requests accept",
+      "description": "Accept a pending file transfer request from a stranger",
+      "method": "POST",
+      "path": "/files/requests/:id/accept",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "files",
+      "cli_name": "file-requests decline",
+      "description": "Decline a pending file transfer request from a stranger",
+      "method": "DELETE",
+      "path": "/files/requests/:id",
+      "request": {
+        "kind": "none"
       }
     },
     {

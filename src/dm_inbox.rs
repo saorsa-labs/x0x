@@ -2505,6 +2505,9 @@ fn is_valid_voice_or_call_plumbing(payload: &[u8]) -> bool {
 /// reports is never exempt.
 #[must_use]
 pub fn is_internal_plumbing_payload(payload: &[u8]) -> bool {
+    if crate::files::is_file_message_payload(payload) {
+        return false;
+    }
     if crate::groups::eviction::decode_handoff(payload).is_ok()
         || crate::groups::crypto_exclusion::decode_any_frame(payload).is_ok()
         || crate::groups::recovery::decode_message(payload).is_ok()
@@ -14902,6 +14905,153 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 8);
+    }
+
+    #[tokio::test]
+    async fn polyglot_file_offer_routes_to_gate_non_accepted_dm_on_gossip_v1() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = crate::identity::UserKeypair::generate().expect("foreign owner");
+        let stranger = test_keypair();
+        let stranger_machine = MachineKeypair::generate().expect("stranger machine");
+        let (mut harness, discovery_cache, _devices, dm_requests, _history) =
+            setup_2470_harness(&local_owner, &stranger, &stranger_machine, None, true).await;
+
+        let validator = crate::server::is_server_internal_plumbing_payload_for_test;
+        harness.pipeline.plumbing_validator = Some(Arc::new(validator));
+
+        let cert =
+            crate::identity::AgentCertificate::issue(&foreign_owner, &stranger).expect("cert");
+        discovery_cache.write().await.insert(
+            stranger.agent_id(),
+            make_discovered_agent(&stranger, stranger_machine.machine_id(), Some(cert)),
+        );
+
+        let genuine_refusal = serde_json::to_vec(&crate::direct::TreeKemCatchupRefusal::new(
+            "group-poly".to_string(),
+            "aa".repeat(32),
+            crate::direct::TreeKemCatchupRefusalReason::MachineRevoked,
+        ))
+        .expect("genuine refusal");
+        let genuine_server_catchup = serde_json::to_vec(&serde_json::json!({
+            "message_type": "treekem_catchup_request",
+            "group_id": "group-poly",
+            "requester_agent_id": "aa".repeat(32),
+            "from_revision": 0,
+            "from_treekem_epoch": 0,
+            "current_state_hash": "00".repeat(32),
+            "missing_prev_state_hash": null,
+            "limit": 10,
+        }))
+        .expect("genuine catchup");
+        let polyglot_refusal = serde_json::to_vec(&serde_json::json!({
+            "type": "file-offer",
+            "transfer_id": "11111111-1111-4111-8111-111111111111",
+            "filename": "refusal.bin",
+            "size": 16,
+            "sha256": "00",
+            "chunk_size": crate::files::DEFAULT_CHUNK_SIZE,
+            "total_chunks": 1,
+            "message_type": "treekem_catchup_refusal",
+            "group_id": "group-poly",
+            "requester_agent_id": "aa".repeat(32),
+            "reason": "machine_revoked",
+        }))
+        .expect("polyglot refusal");
+        let polyglot_server_catchup = serde_json::to_vec(&serde_json::json!({
+            "type": "file-offer",
+            "transfer_id": "22222222-2222-4222-8222-222222222222",
+            "filename": "catchup.bin",
+            "size": 16,
+            "sha256": "00",
+            "chunk_size": crate::files::DEFAULT_CHUNK_SIZE,
+            "total_chunks": 1,
+            "message_type": "treekem_catchup_request",
+            "group_id": "group-poly",
+            "requester_agent_id": "aa".repeat(32),
+            "from_revision": 0,
+            "from_treekem_epoch": 0,
+            "current_state_hash": "00".repeat(32),
+            "missing_prev_state_hash": null,
+            "limit": 10,
+        }))
+        .expect("polyglot catchup");
+        let polyglot_server_metadata = serde_json::to_vec(&serde_json::json!({
+            "type": "file-offer",
+            "transfer_id": "33333333-3333-4333-8333-333333333333",
+            "filename": "metadata.bin",
+            "size": 16,
+            "sha256": "00",
+            "chunk_size": crate::files::DEFAULT_CHUNK_SIZE,
+            "total_chunks": 1,
+            "event": "member_added",
+            "group_id": "group-poly",
+            "revision": 2,
+            "actor": "aa".repeat(32),
+            "agent_id": "bb".repeat(32),
+        }))
+        .expect("polyglot metadata");
+
+        assert!(is_internal_plumbing_payload(&genuine_refusal));
+        assert!(validator(&genuine_server_catchup));
+        for polyglot in [
+            &polyglot_refusal,
+            &polyglot_server_catchup,
+            &polyglot_server_metadata,
+        ] {
+            assert!(!is_internal_plumbing_payload(polyglot));
+            assert!(!validator(polyglot));
+        }
+
+        // Send 2 genuine plumbing frames + 3 polyglots (5 total == stranger burst).
+        for (req_byte, frame) in [
+            (0x10u8, &genuine_refusal),
+            (0x11u8, &genuine_server_catchup),
+        ] {
+            send_payload(
+                &harness,
+                &stranger,
+                &stranger_machine,
+                req_byte,
+                DM_PROTOCOL_V1,
+                frame.clone(),
+            )
+            .await;
+            let delivered = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+                .await
+                .expect("genuine plumbing delivered on gossip v1")
+                .expect("stream open");
+            assert_eq!(delivered.payload, *frame);
+            assert_eq!(delivered.trust_decision, Some(TrustDecision::Unknown));
+        }
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+
+        let mut acks = watch_acks_to(&harness, &stranger).await;
+        for (req_byte, polyglot) in [
+            (0x20u8, &polyglot_refusal),
+            (0x21u8, &polyglot_server_catchup),
+            (0x22u8, &polyglot_server_metadata),
+        ] {
+            send_payload(
+                &harness,
+                &stranger,
+                &stranger_machine,
+                req_byte,
+                DM_PROTOCOL_V1,
+                polyglot.clone(),
+            )
+            .await;
+            assert_eq!(
+                next_ack_outcome(&mut acks).await,
+                DmAckOutcome::RejectedByPolicy {
+                    reason: DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+                }
+            );
+            assert!(
+                harness.receiver.try_recv().is_none(),
+                "polyglot file offer must be routed to gate_non_accepted_dm"
+            );
+        }
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 3);
     }
 
     #[tokio::test]

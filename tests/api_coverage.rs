@@ -737,6 +737,21 @@ const COVERED: &[CoveredEndpoint] = &[
     covered!(Get, "/files/transfers/:id", "GET /files/transfers/:id"),
     covered!(Post, "/files/accept/:id", "POST /files/accept/:id"),
     covered!(Post, "/files/reject/:id", "POST /files/reject/:id"),
+    covered!(
+        Get,
+        "/files/requests",
+        issue2581_stranger_file_requests_queue_and_routes
+    ),
+    covered!(
+        Post,
+        "/files/requests/:id/accept",
+        issue2581_stranger_file_requests_queue_and_routes
+    ),
+    covered!(
+        Delete,
+        "/files/requests/:id",
+        issue2581_stranger_file_requests_queue_and_routes
+    ),
     // ── Constitution ────────────────────────────────────────────────────
     covered!(Get, "/constitution", "GET /constitution"),
     covered!(Get, "/constitution/json", "GET /constitution/json"),
@@ -915,6 +930,10 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
     ),
     // #477: the join-status route's coverage lives in the named_groups
     // lib tests (the wp_b_477 T-matrix: T7 drives the live terminal path).
+    (
+        "src/server/routes/files.rs",
+        include_str!("../src/server/routes/files.rs"),
+    ),
     (
         "src/server/routes/named_groups.rs",
         include_str!("../src/server/routes/named_groups.rs"),

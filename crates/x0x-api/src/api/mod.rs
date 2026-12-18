@@ -2048,6 +2048,30 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "files",
         request: RequestSpec::Fields(&[RequestField::body_as("reason", false, "--reason")]),
     },
+    EndpointDef {
+        method: Method::Get,
+        path: "/files/requests",
+        cli_name: "file-requests list",
+        description: "List pending file transfer requests from strangers",
+        category: "files",
+        request: RequestSpec::None,
+    },
+    EndpointDef {
+        method: Method::Post,
+        path: "/files/requests/:id/accept",
+        cli_name: "file-requests accept",
+        description: "Accept a pending file transfer request from a stranger",
+        category: "files",
+        request: RequestSpec::None,
+    },
+    EndpointDef {
+        method: Method::Delete,
+        path: "/files/requests/:id",
+        cli_name: "file-requests decline",
+        description: "Decline a pending file transfer request from a stranger",
+        category: "files",
+        request: RequestSpec::None,
+    },
     // ── Constitution ──────────────────────────────────────────────────
     EndpointDef {
         method: Method::Get,
