@@ -72,13 +72,15 @@ anyhow = "1.0"
 # selection) caught by Phase 4 Linux netns NAT-matrix testing.
 # 0.37.3 (ant-quic #443, #444, #446 on top of 0.37.2) ships the #437 respawn,
 # GSO, and relay-IP candidate fixes.
+# 0.37.4 (ant-quic #453/#454/#456 on top of 0.37.3) ships relay/direct
+# migration and reconnect hardening.
 # saorsa-gossip 0.7.12 pins ant-quic ~0.37.3; saorsa-webrtc-core 0.7.0 (voice
 # only) still uses 0.28.
 # src/voice/link_transport.rs routes voice datagrams through LinkConn (#2188 F2);
 # x0x defaults relay forward mode to `Hybrid`, `auto_migrate`,
 # `standby_relay_failover`, `nat64_synthesis` to `true`, and `keep_alive_policy`
 # to `PathAdaptive` (all individually opt-out via `[network]`).
-ant-quic = "=0.37.3"
+ant-quic = "=0.37.4"
 # CI pin (2026-09-03): tinyvec 1.13.0 (published 2026-09-03) fails to compile on the
 # pinned rustc 1.95.0 ("cannot find macro `vec`"). Cargo.lock is now tracked, but
 # keep the bound so a `cargo update` or a downstream fresh resolve cannot pick it

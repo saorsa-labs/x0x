@@ -189,9 +189,9 @@ dependencies = [
 
 [[package]]
 name = "ant-quic"
-version = "0.37.3"
+version = "0.37.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a2bf8b85545a46156013cd8db238b2ad135685d506d6a2079a4df71c5ea75ea"
+checksum = "f386bd67c4bf202fb92d80c474a47bd9bea075f409297f35c5432ad5bdd0db67"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3396,7 +3396,7 @@ version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1edb23edc56196e69baf53c54d61d75a4a2416f9b9b5b45bc2f45c171018477"
 dependencies = [
- "ant-quic 0.37.3",
+ "ant-quic 0.37.4",
  "anyhow",
  "blake3",
  "bytes",
@@ -3567,7 +3567,7 @@ version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d210df38c3894e4d6abaf8694c57298fa1450b877e85ef077775f322bc91bcc"
 dependencies = [
- "ant-quic 0.37.3",
+ "ant-quic 0.37.4",
  "anyhow",
  "async-trait",
  "bytes",
@@ -5379,7 +5379,7 @@ dependencies = [
 name = "x0x"
 version = "0.64.0"
 dependencies = [
- "ant-quic 0.37.3",
+ "ant-quic 0.37.4",
  "anyhow",
  "async-stream",
  "async-trait",
@@ -5503,7 +5503,7 @@ dependencies = [
 name = "x0x-identity"
 version = "0.64.0"
 dependencies = [
- "ant-quic 0.37.3",
+ "ant-quic 0.37.4",
  "base64 0.22.1",
  "bincode",
  "blake3",
