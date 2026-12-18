@@ -3463,12 +3463,10 @@ mod tests {
             true,
         )
         .await;
-        assert!(
-            state
-                .file_requests
-                .list(std::time::Instant::now())
-                .is_empty()
-        );
+        assert!(state
+            .file_requests
+            .list(std::time::Instant::now())
+            .is_empty());
 
         let decline_id = uuid::Uuid::new_v4().to_string();
         handle_file_message(
@@ -3494,12 +3492,10 @@ mod tests {
         .await;
         assert_eq!(dec_status, StatusCode::OK);
         assert_eq!(dec_body["notified_sender"], true);
-        assert!(
-            state
-                .file_requests
-                .list(std::time::Instant::now())
-                .is_empty()
-        );
+        assert!(state
+            .file_requests
+            .list(std::time::Instant::now())
+            .is_empty());
         assert!(sent.lock().unwrap().iter().any(|(to, msg)| {
             *to == stranger
                 && matches!(msg, x0x::files::FileMessage::Reject { transfer_id, reason } if transfer_id == &decline_id && reason == "declined")
@@ -3544,12 +3540,10 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(body["notified_sender"], false);
-            assert!(
-                state
-                    .file_requests
-                    .list(std::time::Instant::now())
-                    .is_empty()
-            );
+            assert!(state
+                .file_requests
+                .list(std::time::Instant::now())
+                .is_empty());
         }
 
         let blocked_id = uuid::Uuid::new_v4().to_string();
@@ -3699,12 +3693,10 @@ mod tests {
         assert_eq!(trusted_ev.event_type, "file:offer");
         assert_eq!(trusted_ev.data["transfer_id"], trusted_id);
         assert!(state.file_transfers.read().await.contains_key(&trusted_id));
-        assert!(
-            state
-                .file_requests
-                .list(std::time::Instant::now())
-                .is_empty()
-        );
+        assert!(state
+            .file_requests
+            .list(std::time::Instant::now())
+            .is_empty());
 
         let ttl = Duration::from_secs(60);
         let queue = crate::server::state::FileRequestQueue::with_limits(ttl, 2, 3);
@@ -3812,12 +3804,10 @@ mod tests {
         assert_eq!(body["ok"], true);
         assert_eq!(body["transfer_id"], transfer_id);
         assert_eq!(body["notified_sender"], true);
-        assert!(
-            state
-                .file_requests
-                .list(std::time::Instant::now())
-                .is_empty()
-        );
+        assert!(state
+            .file_requests
+            .list(std::time::Instant::now())
+            .is_empty());
         assert!(state.file_chunk_acks.read().await.is_empty());
         assert!(sent.lock().unwrap().iter().any(|(to, msg)| {
             *to == stranger
