@@ -14,36 +14,51 @@ No root or sudo is required.
 
 ## Install
 
-Primary install command (latest release):
+Download the installer and its published SHA-256 checksum, then check the download (latest release). The three lines are one `&&` chain, so a failed download or checksum stops there. Continue only if the check prints `install.sh: OK`:
 
 ```bash
-curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh
+curl -fsSLO https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh &&
+curl -fsSLO https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh.sha256 &&
+{ if command -v sha256sum >/dev/null 2>&1; then LC_ALL=C sha256sum -c install.sh.sha256; else LC_ALL=C shasum -a 256 -c install.sh.sha256; fi; }
 ```
 
 Pinned release (replace `vX.Y.Z` with a release tag; `install.sh.sha256` is published beside it):
 
 ```bash
-curl -sfL https://github.com/saorsa-labs/x0x/releases/download/vX.Y.Z/install.sh | sh
+curl -fsSLO https://github.com/saorsa-labs/x0x/releases/download/vX.Y.Z/install.sh &&
+curl -fsSLO https://github.com/saorsa-labs/x0x/releases/download/vX.Y.Z/install.sh.sha256 &&
+{ if command -v sha256sum >/dev/null 2>&1; then LC_ALL=C sha256sum -c install.sh.sha256; else LC_ALL=C shasum -a 256 -c install.sh.sha256; fi; }
+```
+
+The checksum comes from the same release as `install.sh`, so it shows the download arrived intact. `install.sh` checks authenticity itself before it installs anything.
+
+Review the verified script, then install and start the daemon:
+
+```bash
+cat install.sh
+sh install.sh
 ```
 
 ## Useful install modes
 
+Run these against the verified `install.sh` from the steps above.
+
 Download and verify only; install nothing:
 
 ```bash
-curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --verify-only
+sh install.sh --verify-only
 ```
 
 Install, start, and configure autostart:
 
 ```bash
-curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --autostart
+sh install.sh --autostart
 ```
 
 Install for a named instance:
 
 ```bash
-curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --name alice
+sh install.sh --name alice
 ```
 
 ## What the installer does
@@ -176,11 +191,26 @@ Health check:
 x0x health
 ```
 
-Or directly:
+Or directly with `curl`. `/health` needs no token, but the daemon's API address is whatever it wrote to `api.port` (an `IP:port`, not always `127.0.0.1:12700`). The data directory differs by platform:
 
 ```bash
-curl -sf http://127.0.0.1:12700/health
+case "$(uname)" in
+  Darwin) DATA_DIR="$HOME/Library/Application Support/x0x" ;;
+  *)      DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/x0x" ;;
+esac
 ```
+
+```bash
+curl -sf "http://$(cat "$DATA_DIR/api.port")/health"
+```
+
+`/status` needs the durable API token from `api-token`:
+
+```bash
+curl -fsS -H "Authorization: Bearer $(cat "$DATA_DIR/api-token")" "http://$(cat "$DATA_DIR/api.port")/status"
+```
+
+For a named instance, replace `x0x` in `DATA_DIR` with `x0x-<name>`. Prefer the CLI when you can: `x0x health` and `x0x status` find the address and token themselves.
 
 For the full verification flow, see [verify.md](verify.md).
 

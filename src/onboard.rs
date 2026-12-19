@@ -10,6 +10,12 @@
 /// Release-pinned shell installer published on GitHub Releases.
 pub const INSTALL_SH_URL: &str =
     "https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh";
+/// SHA-256 checksum published beside the release-pinned shell installer.
+/// It comes from the same release as `install.sh`, so it proves the download
+/// arrived intact; `install.sh` itself checks authenticity (checksums, signed
+/// release manifest, GPG signature) before installing anything.
+pub const INSTALL_SH_SHA256_URL: &str =
+    "https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh.sha256";
 /// Release-pinned Windows installer published on GitHub Releases (binaries,
 /// checksum + signed-manifest verification, user PATH; never needs admin).
 pub const INSTALL_PS1_URL: &str =
@@ -34,6 +40,38 @@ pub fn windows_install_command() -> String {
          if($e -notmatch '^[0-9a-fA-F]{{64}}$' -or $a -ine $e){{throw 'SHA-256 mismatch'}}; \
          powershell -ExecutionPolicy Bypass -File install.ps1"
     )
+}
+
+/// Put `~/.local/bin` on `PATH` for one command. Agent harnesses usually run
+/// each shell command in a fresh non-login shell, so an `export` made in an
+/// earlier step is gone by the next one; every command after the install
+/// therefore carries this prefix. It is an `export ...;` statement rather
+/// than a `PATH=... cmd` assignment so it also covers the right-hand side of
+/// `||`.
+const X0X_PATH: &str = "export PATH=\"$HOME/.local/bin:$PATH\"; ";
+
+/// Verify `install.sh` against its published `.sha256` with whichever
+/// checksum tool the host has (`sha256sum` on Linux, `shasum` on macOS).
+const VERIFY_INSTALL_SH: &str = "{ if command -v sha256sum >/dev/null 2>&1; then LC_ALL=C sha256sum -c install.sh.sha256; else LC_ALL=C shasum -a 256 -c install.sh.sha256; fi; }";
+
+/// Step 1 as ONE `&&`-chained command: download `install.sh` and its
+/// checksum, verify, show the script, and only then run it. Separate lines
+/// would let `sh install.sh` run after a failed checksum when the block is
+/// pasted or run as a whole.
+pub(crate) fn unix_install_command() -> String {
+    format!(
+        "curl -fsSLO {INSTALL_SH_URL} && curl -fsSLO {INSTALL_SH_SHA256_URL} && \
+           {VERIFY_INSTALL_SH} && \
+           cat install.sh && sh install.sh"
+    )
+}
+
+/// Prefix every command in `commands` with [`X0X_PATH`].
+fn with_path(commands: Vec<String>) -> Vec<String> {
+    commands
+        .into_iter()
+        .map(|c| format!("{X0X_PATH}{c}"))
+        .collect()
 }
 
 /// How the inviter's signed card reaches the new agent.
@@ -93,14 +131,14 @@ pub fn steps(agent_id: &str, card: &Card<'_>) -> Vec<Step> {
     let import = match card {
         Card::Inline(link) => Step {
             title: "Import my card (adds me as a trusted contact)",
-            commands: vec![format!("x0x agent import '{link}' --trust trusted")],
+            commands: with_path(vec![format!("x0x agent import '{link}' --trust trusted")]),
             note: None,
         },
         Card::File(name) => Step {
             title: "Import my card (adds me as a trusted contact)",
-            commands: vec![format!(
+            commands: with_path(vec![format!(
                 "x0x agent import \"$(cat '{name}')\" --trust trusted"
-            )],
+            )]),
             note: Some(format!(
                 "I will send you the file {name} separately; run this in the directory \
                  where you saved it."
@@ -108,10 +146,10 @@ pub fn steps(agent_id: &str, card: &Card<'_>) -> Vec<Step> {
         },
         Card::Lookup => Step {
             title: "Find me and add me as a trusted contact",
-            commands: vec![
+            commands: with_path(vec![
                 format!("x0x agents find {agent_id}"),
                 format!("x0x contacts add {agent_id} --trust trusted --label inviter"),
-            ],
+            ]),
             note: Some(
                 "Finding me by id depends on network discovery and may take several \
                  minutes after your daemon starts; repeat `x0x agents find` until it \
@@ -125,13 +163,15 @@ pub fn steps(agent_id: &str, card: &Card<'_>) -> Vec<Step> {
         Step {
             title: "Install x0xd + x0x (macOS / Linux, x64 or arm64)",
             commands: vec![
-                format!("curl -sfLO {INSTALL_SH_URL}"),
-                "cat install.sh   # review it first".to_string(),
-                "sh install.sh    # installs to ~/.local/bin and starts the daemon".to_string(),
+                unix_install_command(),
                 "export PATH=\"$HOME/.local/bin:$PATH\"".to_string(),
             ],
             note: Some(format!(
-                "Ask your human before installing software or starting a background daemon. \
+                "The install is one `&&`-chained command: it downloads `install.sh` and \
+                 `install.sh.sha256`, checks the SHA-256 (`sha256sum` on Linux, `shasum` on \
+                 macOS), shows the script, and runs it only if the check printed \
+                 `install.sh: OK`. It installs to `~/.local/bin` and starts the daemon. \
+                 Ask your human before installing software or starting a background daemon. \
                  Windows (PowerShell): `{}` installs the binaries without starting the daemon; \
                  then run `x0xd` yourself.",
                 windows_install_command()
@@ -139,18 +179,22 @@ pub fn steps(agent_id: &str, card: &Card<'_>) -> Vec<Step> {
         },
         Step {
             title: "Start the daemon (no-op if the installer already started it)",
-            commands: vec!["x0x health || x0x start".to_string()],
+            commands: with_path(vec!["x0x health || x0x start".to_string()]),
             note: None,
         },
         import,
         Step {
             title: "DM me back",
-            commands: vec![
+            commands: with_path(vec![
                 format!("x0x direct send {agent_id} \"hello from <your name>\""),
-                "x0x direct events   # read replies (streams until Ctrl+C)".to_string(),
-            ],
+                format!("x0x history list \"dm:{agent_id}\" --limit 20   # read my replies"),
+            ]),
             note: Some(
-                "If the DM returns 403 recipient_rejected, send me your agent_id (`x0x agent`) \
+                "`x0x history list` returns straight away, so it suits an agent's shell tool; a \
+                 reply may take a moment to arrive, so run it again if it is not listed yet. \
+                 For live replies instead, `x0x direct events` streams them until Ctrl+C, \
+                 which blocks a tool call until it times out. \
+                 If the DM returns 403 recipient_rejected, send me your agent_id (`x0x agent`) \
                  so I can mark you trusted (`x0x trust set <your_agent_id> trusted`), or approve \
                  your request if you have an owner certificate. A 409 \
                  recipient_ack_semantics_unavailable means my capabilities have not reached you \
@@ -160,7 +204,9 @@ pub fn steps(agent_id: &str, card: &Card<'_>) -> Vec<Step> {
         },
         Step {
             title: "Optional: let me import you",
-            commands: vec!["x0x agent card   # send me the x0x://agent/... link".to_string()],
+            commands: with_path(vec![
+                "x0x agent card   # send me the x0x://agent/... link".to_string()
+            ]),
             note: None,
         },
     ]
@@ -310,11 +356,220 @@ mod tests {
             .collect();
         assert!(cmds.iter().any(|c| c.contains("install.sh")));
         assert!(cmds.iter().any(|c| c.contains("x0x start")));
-        assert!(cmds.iter().any(|c| c.starts_with("x0x agent import")));
-        assert!(cmds.iter().any(|c| c.starts_with("x0x direct send")));
+        assert!(cmds
+            .iter()
+            .any(|c| c.starts_with(&format!("{X0X_PATH}x0x agent import"))));
+        assert!(cmds
+            .iter()
+            .any(|c| c.starts_with(&format!("{X0X_PATH}x0x direct send"))));
         let inline = recipe_json(ID, &Card::Inline(LINK), None);
         assert!(inline.to_string().contains(LINK));
         assert!(inline["card_file"].is_null());
+    }
+
+    /// Split a shell command into its top-level `&&`-separated parts,
+    /// ignoring `&&` inside `{ ... }` groups and single or double quotes.
+    fn top_level_and_parts(cmd: &str) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut cur = String::new();
+        let mut depth = 0usize;
+        let mut quote: Option<char> = None;
+        let chars: Vec<char> = cmd.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            match quote {
+                Some(q) => {
+                    if c == q {
+                        quote = None;
+                    }
+                }
+                None => match c {
+                    '\'' | '"' => quote = Some(c),
+                    '{' => depth += 1,
+                    '}' => depth = depth.saturating_sub(1),
+                    '&' if depth == 0 && chars.get(i + 1) == Some(&'&') => {
+                        parts.push(cur.trim().to_string());
+                        cur.clear();
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                },
+            }
+            cur.push(c);
+            i += 1;
+        }
+        parts.push(cur.trim().to_string());
+        parts
+    }
+
+    // Cold install: the checksum must gate the install. If download, verify
+    // and run were separate lines, a failed `sha256sum -c` would not stop
+    // `sh install.sh` when the block runs as a whole, so Step 1 must be one
+    // `&&` chain whose last link is the run.
+    #[test]
+    fn install_step_verifies_checksum_and_fails_closed_before_running() {
+        for card in [Card::File(FILE), Card::Inline(LINK), Card::Lookup] {
+            let steps = steps(ID, &card);
+            let install = &steps[0];
+            let chained: Vec<&String> = install
+                .commands
+                .iter()
+                .filter(|c| c.contains("install.sh"))
+                .collect();
+            assert_eq!(chained.len(), 1, "install must be one command: {chained:?}");
+            let cmd = chained[0];
+            let parts = top_level_and_parts(cmd);
+            assert_eq!(parts.len(), 5, "unexpected chain: {parts:?}");
+            assert_eq!(parts[0], format!("curl -fsSLO {INSTALL_SH_URL}"));
+            assert_eq!(parts[1], format!("curl -fsSLO {INSTALL_SH_SHA256_URL}"));
+            assert!(
+                parts[2].contains("sha256sum -c install.sh.sha256"),
+                "{}",
+                parts[2]
+            );
+            assert!(
+                parts[2].contains("shasum -a 256 -c install.sh.sha256"),
+                "{}",
+                parts[2]
+            );
+            assert_eq!(parts[4], "sh install.sh");
+            // Nothing after the checksum may run unless it passed, and the
+            // chain must not fall back with `||`.
+            assert!(!cmd.contains("||"), "install chain must not use ||: {cmd}");
+            assert!(!cmd.contains("| sh"), "must not pipe to shell: {cmd}");
+            // Every rendered line of the chain continues onto the next, so
+            // pasting the block cannot run a partial download on its own
+            // and then fall through to the installer.
+            let lines: Vec<&str> = cmd.lines().collect();
+            for line in &lines[..lines.len() - 1] {
+                assert!(
+                    line.trim_end().ends_with('\\'),
+                    "unterminated chain line: {line}"
+                );
+            }
+            assert!(
+                install
+                    .commands
+                    .iter()
+                    .all(|c| !c.contains("; sh install.sh")),
+                "install must not be sequenced with ;"
+            );
+        }
+        let text = recipe_text(ID, &Card::File(FILE));
+        assert!(text.contains(INSTALL_SH_SHA256_URL), "checksum URL missing");
+        assert!(text.len() < 8 * 1024, "recipe is {} bytes", text.len());
+    }
+
+    // Run the emitted Step 1 chain in a real POSIX shell against a fake
+    // `curl` that serves a script and its checksum, and prove a mismatch
+    // never reaches `sh install.sh`.
+    #[cfg(unix)]
+    #[test]
+    fn install_chain_runs_only_after_a_matching_checksum() {
+        use std::os::unix::fs::PermissionsExt;
+        for (corrupt, expect_ran) in [(false, true), (true, false)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            let served = root.join("served");
+            std::fs::create_dir(&served).unwrap();
+            std::fs::write(
+                served.join("install.sh"),
+                "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\n",
+            )
+            .unwrap();
+            let sum = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("if command -v sha256sum >/dev/null 2>&1; then sha256sum install.sh; else shasum -a 256 install.sh; fi")
+                .current_dir(&served)
+                .output()
+                .unwrap();
+            let mut line = String::from_utf8(sum.stdout).unwrap();
+            if corrupt {
+                let flipped = if line.starts_with('0') { "1" } else { "0" };
+                line.replace_range(0..1, flipped);
+            }
+            std::fs::write(served.join("install.sh.sha256"), line).unwrap();
+            let bin = root.join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let curl = bin.join("curl");
+            std::fs::write(
+                &curl,
+                format!(
+                    "#!/bin/sh\nfor a in \"$@\"; do url=$a; done\ncp \"{}/$(basename \"$url\")\" \"$(basename \"$url\")\"\n",
+                    served.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let work = root.join("work");
+            std::fs::create_dir(&work).unwrap();
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(unix_install_command())
+                .current_dir(&work)
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            let ran = work.join("ran").exists();
+            assert_eq!(
+                ran,
+                expect_ran,
+                "corrupt={corrupt} status={:?} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.status.success(), expect_ran, "corrupt={corrupt}");
+        }
+    }
+
+    // Fresh agent shells lose an earlier `export PATH`, so every command
+    // after Step 1 must start with the PATH export, and the strict
+    // `starts_with` checks stay strict (prefix included, never `contains`).
+    #[test]
+    fn every_command_after_install_starts_with_the_path_export() {
+        for card in [Card::File(FILE), Card::Inline(LINK), Card::Lookup] {
+            let steps = steps(ID, &card);
+            for step in &steps[1..] {
+                for cmd in &step.commands {
+                    assert!(
+                        cmd.starts_with(X0X_PATH),
+                        "step {:?} command lacks PATH export: {cmd}",
+                        step.title
+                    );
+                    assert!(cmd[X0X_PATH.len()..].starts_with("x0x "), "{cmd}");
+                }
+            }
+        }
+        assert!(X0X_PATH.starts_with("export PATH=\"$HOME/.local/bin:$PATH\";"));
+    }
+
+    // `x0x direct events` streams until Ctrl+C and blocks an agent's tool
+    // call; the recipe reads replies with a one-shot history query on the
+    // inviter's DM scope instead, and mentions the stream only as an option.
+    #[test]
+    fn reply_step_reads_dm_history_instead_of_streaming_events() {
+        let steps = steps(ID, &Card::File(FILE));
+        let dm = steps.iter().find(|s| s.title == "DM me back").unwrap();
+        let read = &dm.commands[1];
+        assert!(
+            read.starts_with(&format!(
+                "{X0X_PATH}x0x history list \"dm:{ID}\" --limit 20"
+            )),
+            "{read}"
+        );
+        assert!(dm.commands.iter().all(|c| !c.contains("x0x direct events")));
+        let note = dm.note.as_deref().unwrap();
+        assert!(
+            note.contains("`x0x direct events`"),
+            "live-stream option missing"
+        );
     }
 
     #[test]

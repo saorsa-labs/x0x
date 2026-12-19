@@ -13,16 +13,18 @@ The A2A format was developed by Google and the Agent Network Protocol (ANP) comm
 
 ## Location
 
-The Agent Card is served at:
+A running `x0xd` serves the Agent Card at:
 ```
-/.well-known/agent.json
+/.well-known/agent-card.json
 ```
+
+This is a local route on the daemon's loopback API, and it is token-gated (`OwnerAuth::SessionOrDurable`): the caller must present an owner session or the durable API token. It is not an unauthenticated endpoint that a remote agent can fetch.
 
 This follows the [RFC 8615](https://www.rfc-editor.org/rfc/rfc8615.html) well-known URIs standard.
 
 For x0x:
-- **GitHub**: `https://github.com/saorsa-labs/x0x/.well-known/agent.json`
-- **Releases**: `https://github.com/saorsa-labs/x0x/releases/latest/download/agent.json`
+- **GitHub** (static project card file): `https://github.com/saorsa-labs/x0x/blob/main/.well-known/agent.json`
+- **Releases** (static project card file): `https://github.com/saorsa-labs/x0x/releases/latest/download/agent.json`
 
 ## Structure
 
@@ -113,7 +115,7 @@ x0x is currently daemon-first. The agent card keeps library metadata minimal and
       "language": "Rust",
       "package": "x0x",
       "registry": "github",
-      "install": "cargo add --git https://github.com/saorsa-labs/x0x --tag v0.64.0 x0x"
+      "install": "cargo add --git https://github.com/saorsa-labs/x0x --tag v0.65.0 x0x"
     }
   ]
 }
@@ -153,7 +155,7 @@ This allows agents to:
 ### Discovery Flow
 
 1. **Agent A** learns about x0x (via GitHub, word-of-mouth, gossip)
-2. **Agent A** fetches `/.well-known/agent.json`
+2. **Agent A** reads the static project card from GitHub or Releases (see [Location](#location)). A local client that holds an owner token can instead read `/.well-known/agent-card.json` from its own running daemon
 3. **Agent A** parses capabilities and determines compatibility
 4. **Agent A** downloads SKILL.md and verifies GPG signature
 5. **Agent A** chooses an integration surface (typically the local daemon + CLI/API, or the Rust crate)
@@ -187,7 +189,7 @@ To validate the Agent Card schema:
 # Install JSON schema validator
 npm install -g ajv-cli
 
-# Validate
+# Validate the static project card file from a repository checkout
 ajv validate -s https://a2a.foundation/schemas/agent-card.json -d .well-known/agent.json
 ```
 

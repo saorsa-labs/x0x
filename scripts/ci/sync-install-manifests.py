@@ -31,6 +31,16 @@ BEGIN_MARKER = "<!-- BEGIN GENERATED: install -->"
 END_MARKER = "<!-- END GENERATED: install -->"
 LEGACY_DM_LIMIT = "16 MB max payload"
 
+#: Cross-platform SHA-256 check: `sha256sum` on Linux, `shasum` on macOS.
+#: The line deliberately does not end in `&&` or `\\`: a trailing `&& \\`
+#: would splice the following `# inspect` comment onto the `&&` line and run
+#: `sh install.sh` straight after the check, and copying only the download
+#: lines would leave a shell waiting for more input.
+CHECKSUM_CMD = (
+    "{ if command -v sha256sum >/dev/null 2>&1; then LC_ALL=C sha256sum -c install.sh.sha256;"
+    " else LC_ALL=C shasum -a 256 -c install.sh.sha256; fi; }"
+)
+
 
 def expected_dm_feature(max_payload_bytes: int) -> str:
     return f"{max_payload_bytes:,} byte max payload (/direct/send)"
@@ -126,7 +136,9 @@ def render_install_block(facts: dict[str, Any]) -> str:
         ),
         "",
         "```bash",
-        f"curl -sfLO {installer_url}",
+        f"curl -fsSLO {installer_url} &&",
+        f"curl -fsSLO {installer_url}.sha256 &&",
+        CHECKSUM_CMD,
         "# inspect install.sh before running",
         "sh install.sh --no-start   # omit --no-start only when startup is authorized",
         "```",
