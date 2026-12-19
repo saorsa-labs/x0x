@@ -439,16 +439,9 @@ mod tests {
             // chain must not fall back with `||`.
             assert!(!cmd.contains("||"), "install chain must not use ||: {cmd}");
             assert!(!cmd.contains("| sh"), "must not pipe to shell: {cmd}");
-            // Every rendered line of the chain continues onto the next, so
-            // pasting the block cannot run a partial download on its own
-            // and then fall through to the installer.
-            let lines: Vec<&str> = cmd.lines().collect();
-            for line in &lines[..lines.len() - 1] {
-                assert!(
-                    line.trim_end().ends_with('\\'),
-                    "unterminated chain line: {line}"
-                );
-            }
+            // The chain renders as one line, so pasting or running the block
+            // cannot execute a partial download and then fall through.
+            assert!(!cmd.contains('\n'), "install chain must be one line: {cmd}");
             assert!(
                 install
                     .commands

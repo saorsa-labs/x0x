@@ -139,7 +139,14 @@ def render_install_block(facts: dict[str, Any]) -> str:
         f"curl -fsSLO {installer_url} &&",
         f"curl -fsSLO {installer_url}.sha256 &&",
         CHECKSUM_CMD,
-        "# inspect install.sh before running",
+        "```",
+        "",
+        (
+            "Continue only if the check printed `install.sh: OK`; otherwise stop and "
+            "download again. Inspect `install.sh`, then run it:"
+        ),
+        "",
+        "```bash",
         "sh install.sh --no-start   # omit --no-start only when startup is authorized",
         "```",
         "",
@@ -294,6 +301,23 @@ def check_sync(root: Path) -> list[str]:
 
     if "| sh" in skill_text:
         errors.append(f"{SKILL_REL}: must not instruct pipe-to-shell ('| sh')")
+    for block in re.findall(r"```(?:bash|sh)\n(.*?)```", skill_text, flags=re.DOTALL):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        verified = False
+        for ln in lines:
+            if "sha256sum -c" in ln or "shasum -a 256 -c" in ln:
+                verified = True
+                # Chained on the same line (`... -c install.sh.sha256 && sh install.sh`)
+                # is fail-closed too.
+                if "&&" in ln.split("-c install.sh.sha256", 1)[-1] and "sh install.sh" in ln:
+                    verified = False
+            elif verified and re.match(r"^(sh|bash)\s+(\./)?install\.sh\b", ln):
+                errors.append(
+                    f"{SKILL_REL}: `sh install.sh` shares a fenced block with the checksum "
+                    "check but is not `&&`-chained to it; a failed check would still run it"
+                )
+                break
+
     if re.search(r"\b(?:less|more)\b[^\n]*\binstall\.sh\b", skill_text):
         errors.append(f"{SKILL_REL}: must not use interactive pager on install.sh")
     if "cargo add x0x" in skill_text:

@@ -111,7 +111,11 @@ Three layers, all open source:
 curl -fsSLO https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh &&
 curl -fsSLO https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh.sha256 &&
 { if command -v sha256sum >/dev/null 2>&1; then LC_ALL=C sha256sum -c install.sh.sha256; else LC_ALL=C shasum -a 256 -c install.sh.sha256; fi; }
-# inspect install.sh before running
+```
+
+Continue only if the check printed `install.sh: OK`; otherwise stop and download again. Inspect `install.sh`, then run it:
+
+```bash
 sh install.sh --no-start   # omit --no-start only when startup is authorized
 ```
 
