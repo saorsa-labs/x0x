@@ -11550,6 +11550,20 @@ fn treekem_state_only_link(
     }
 }
 
+fn treekem_queueable_commit_and_actor(
+    event: &NamedGroupMetadataEvent,
+) -> Option<(&str, &x0x::groups::GroupStateCommit, &str)> {
+    if let Some(frontier) = treekem_membership_event_frontier(event) {
+        return Some((frontier.group_id, frontier.commit, frontier.actor));
+    }
+    let (commit, actor) = treekem_state_only_link(event)?;
+    Some((named_group_metadata_event_group_id(event), commit, actor))
+}
+
+fn is_treekem_queueable_event(event: &NamedGroupMetadataEvent) -> bool {
+    treekem_queueable_commit_and_actor(event).is_some()
+}
+
 /// #2003 (ADR 0109 §2 rule (b), A08 amendment of 17 Nov 2026): a
 /// state-only link that a node other than its signer may log and serve, and
 /// that a pre-Welcome node may apply from such a relay: a rename, a role
@@ -11625,10 +11639,14 @@ fn treekem_catchup_link_sort_key(event: &NamedGroupMetadataEvent) -> (u64, u64) 
         .unwrap_or_default()
 }
 
+/// #2580: order every pending queue entry on the single state-chain clock
+/// `(commit.revision, epoch)` via [`treekem_catchup_link_sort_key`]. Sorting
+/// membership events by the lagging roster clock (`event.revision`) and
+/// state-only events by `commit.revision` puts a later membership commit
+/// ahead of an earlier state-only commit on the same chain. On one chain,
+/// `commit.revision` matches roster order for membership-only queues.
 fn treekem_membership_event_sort_key(event: &NamedGroupMetadataEvent) -> (u64, u64) {
-    treekem_membership_event_frontier(event)
-        .map(|frontier| (frontier.revision, frontier.epoch.unwrap_or_default()))
-        .unwrap_or_default()
+    treekem_catchup_link_sort_key(event)
 }
 
 fn treekem_event_is_local_welcome(event: &NamedGroupMetadataEvent, local_agent_hex: &str) -> bool {
@@ -11724,6 +11742,38 @@ fn authorized_treekem_membership_event_for_queue(
                     req.is_pending() && req.requester_agent_id == *requester_agent_id
                 })
         }
+        NamedGroupMetadataEvent::GroupMetadataUpdated {
+            actor,
+            commit: Some(_),
+            ..
+        }
+        | NamedGroupMetadataEvent::MemberUnbanned {
+            actor,
+            commit: Some(_),
+            ..
+        }
+        | NamedGroupMetadataEvent::JoinRequestRejected {
+            actor,
+            commit: Some(_),
+            ..
+        } => {
+            actor == sender_hex
+                && info
+                    .caller_role(actor)
+                    .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin))
+        }
+        NamedGroupMetadataEvent::MemberRoleUpdated {
+            actor,
+            role,
+            commit: Some(_),
+            ..
+        } => {
+            *role != x0x::groups::GroupRole::Owner
+                && actor == sender_hex
+                && info
+                    .caller_role(actor)
+                    .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin))
+        }
         _ => false,
     }
 }
@@ -11740,13 +11790,13 @@ fn validated_treekem_queue_event(
     if !authorized_treekem_membership_event_for_queue(info, event, &sender_hex) {
         return false;
     }
-    let Some(frontier) = treekem_membership_event_frontier(event) else {
+    let Some((event_group_id, commit, actor)) = treekem_queueable_commit_and_actor(event) else {
         return false;
     };
-    if (frontier.group_id != group_key && frontier.group_id != info.stable_group_id())
-        || frontier.commit.group_id != info.stable_group_id()
-        || frontier.commit.committed_by != *frontier.actor
-        || frontier.commit.withdrawn
+    if (event_group_id != group_key && event_group_id != info.stable_group_id())
+        || commit.group_id != info.stable_group_id()
+        || commit.committed_by != actor
+        || commit.withdrawn
     {
         return false;
     }
@@ -11758,7 +11808,25 @@ fn validated_treekem_queue_event(
     {
         return false;
     }
-    frontier.commit.verify_structure().is_ok()
+    if let NamedGroupMetadataEvent::JoinRequestRejected {
+        request_id,
+        actor,
+        requester_agent_id,
+        request_binding,
+        ..
+    } = event
+    {
+        let reject = event_steps::RejectedRequest {
+            request_id,
+            actor,
+            requester_agent_id,
+            request_binding: request_binding.as_deref(),
+        };
+        if !event_steps::reject_names_its_request(commit, reject) {
+            return false;
+        }
+    }
+    commit.verify_structure().is_ok()
 }
 
 /// Keep only authenticated, currently eligible entries with a real gap.
@@ -11796,7 +11864,21 @@ fn treekem_state_frontier_gap_reason(
     if info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem {
         return None;
     }
-    let frontier = treekem_membership_event_frontier(event)?;
+    let Some(frontier) = treekem_membership_event_frontier(event) else {
+        let (commit, _) = treekem_state_only_link(event)?;
+        // ADR 0109 §2 rule (b): pre-Welcome and non-active nodes must not
+        // queue state-only gaps outside attested recovery.
+        if !info.has_active_member(local_agent_hex) {
+            return None;
+        }
+        if commit.revision <= info.state_revision {
+            return None;
+        }
+        if commit.revision > info.state_revision.saturating_add(1) {
+            return Some("revision_gap".to_string());
+        }
+        return None;
+    };
     let is_local_welcome = treekem_event_is_local_welcome(event, local_agent_hex);
     if frontier.commit.revision <= info.state_revision || frontier.revision <= info.roster_revision
     {
@@ -11848,6 +11930,11 @@ async fn should_queue_treekem_membership_event(
     event: &NamedGroupMetadataEvent,
     local_agent_hex: &str,
 ) -> Option<String> {
+    if let NamedGroupMetadataEvent::MemberRoleUpdated { agent_id, .. } = event {
+        if !info.members_v2.contains_key(agent_id) || info.join_seat_key_marker_only(agent_id) {
+            return None;
+        }
+    }
     let local_epoch = current_treekem_epoch(state, group_id).await;
     treekem_state_frontier_gap_reason(info, event, local_agent_hex, local_epoch)
 }
@@ -13837,10 +13924,13 @@ fn admit_treekem_pending_event(
     sender: AgentId,
     local_agent_hex: &str,
 ) -> Option<Vec<AgentId>> {
+    if treekem_state_only_link(event).is_some() && !info.has_active_member(local_agent_hex) {
+        return None;
+    }
     if !validated_treekem_queue_event(group_key, info, event, &sender) {
         return None;
     }
-    let frontier = treekem_membership_event_frontier(event)?;
+    let (_, _, actor) = treekem_queueable_commit_and_actor(event)?;
     let key = treekem_membership_event_key(event)?;
     if queue
         .iter()
@@ -13877,7 +13967,7 @@ fn admit_treekem_pending_event(
             let hex = hex::encode(peer.as_bytes());
             hex != local_agent_hex
                 && hex != sender_hex_pre
-                && !frontier.actor.eq_ignore_ascii_case(hex.as_str())
+                && !actor.eq_ignore_ascii_case(hex.as_str())
                 && event_target_hex.as_deref() != Some(hex.as_str())
         })
         .collect();
@@ -13885,8 +13975,8 @@ fn admit_treekem_pending_event(
     others.dedup();
     others.truncate(2);
     let mut peers = Vec::new();
-    if !frontier.actor.eq_ignore_ascii_case(local_agent_hex) {
-        if let Ok(peer) = parse_agent_id_hex(frontier.actor) {
+    if !actor.eq_ignore_ascii_case(local_agent_hex) {
+        if let Ok(peer) = parse_agent_id_hex(actor) {
             peers.push(peer);
         }
     }
@@ -13951,7 +14041,7 @@ async fn request_treekem_catchup_for_gap(
     peers: Vec<AgentId>,
 ) {
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
-    let Some(frontier) = treekem_membership_event_frontier(event) else {
+    let Some((_, commit, _)) = treekem_queueable_commit_and_actor(event) else {
         return;
     };
     // #1685 round 10: this gap ask fans out to several peers at once,
@@ -14013,7 +14103,7 @@ async fn request_treekem_catchup_for_gap(
             from_revision,
             from_treekem_epoch: from_epoch,
             current_state_hash: current_state_hash.clone(),
-            missing_prev_state_hash: frontier.commit.prev_state_hash.clone(),
+            missing_prev_state_hash: commit.prev_state_hash.clone(),
             target_member_id: None,
             limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
         };
@@ -14118,8 +14208,7 @@ async fn replay_pending_treekem_events(
                 )
                 .await;
                 any_accepted |= applied.accepted;
-                if !applied.accepted && treekem_membership_event_frontier(&pending.event).is_some()
-                {
+                if !applied.accepted && is_treekem_queueable_event(&pending.event) {
                     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
                     let info = {
                         let groups = state.named_groups.read().await;
@@ -20743,7 +20832,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
     }
 
     if allow_queue
-        && treekem_membership_event_frontier(&event).is_some()
+        && is_treekem_queueable_event(&event)
         && authorized_treekem_membership_event_for_queue(&info, &event, &sender_hex)
     {
         if let Some(reason) = should_queue_treekem_membership_event(
@@ -61590,6 +61679,7 @@ pub(in crate::server) mod tests {
     mod issue2462_join_status_local_wait;
     mod issue2507_secure_send_single_row;
     mod issue2508_invite_public_meta;
+    mod issue2580_state_only_gap_catchup;
     mod issue492_queue_admission;
     mod issue506_public_broadcast_control;
     mod issue646_base_roster_fetch;
