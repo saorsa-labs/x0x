@@ -979,17 +979,30 @@ pub(crate) fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
     }
 }
 
+fn is_plain_utf8_text(payload: &[u8]) -> bool {
+    std::str::from_utf8(payload).is_ok_and(|text| {
+        text.chars()
+            .all(|ch| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r'))
+    })
+}
+
 /// Whether an outbound DM payload represents user-facing communication rather
 /// than internal protocol plumbing (Leaf push/filter, KV deltas, group control,
 /// file chunks, share grants, etc.).
 ///
-/// Uses [`crate::dm_inbox::recognized_production_typed_prefix`] first so all
-/// registered typed-DM families are excluded without invoking decoders that
-/// record `wire_compat::note_unknown` on malformed prefixes.
+/// Payloads matching [`crate::dm_inbox::recognized_production_typed_prefix`]
+/// fail closed unless they are plain UTF-8 text without NUL or non-whitespace
+/// control bytes; plain text collisions fall through to
+/// [`crate::history::classify::classify_dm_content`] (whose decoders are quiet)
+/// so real protocol frames are excluded while user chat starting with a
+/// printable prefix such as `X0XFLT` still refreshes `last_user_dm_ms`.
 #[must_use]
 pub(crate) fn is_user_dm_payload(payload: &[u8]) -> bool {
-    !crate::dm_inbox::recognized_production_typed_prefix(payload)
-        && !crate::history::classify::classify_dm_content(payload).is_protocol
+    if crate::dm_inbox::recognized_production_typed_prefix(payload) && !is_plain_utf8_text(payload)
+    {
+        return false;
+    }
+    !crate::history::classify::classify_dm_content(payload).is_protocol
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3708,16 +3721,49 @@ mod tests {
 
     #[test]
     fn protocol_outbound_sends_do_not_mark_recent_user_dm_peer() {
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
+        let kp = crate::identity::AgentKeypair::generate().expect("agent kp");
+
         let leaf_push = crate::leaf_protocol::LeafFilterMessage::Push {
             topic_id: [0xAB; 32],
             payload: b"gossip-frame".to_vec(),
         }
         .encode()
         .expect("encode leaf push");
+
+        let mut kv_delta = crate::history::classify::KV_STORE_DELTA_DM_PREFIX.to_vec();
+        kv_delta.extend_from_slice(
+            &bincode::serialize(&crate::kv::KvStoreDirectDelta {
+                store_id: "s".to_string(),
+                peer_id: saorsa_gossip_types::PeerId::new([1; 32]),
+                delta: crate::kv::KvStoreDelta::new(1),
+            })
+            .expect("encode kv delta"),
+        );
+
+        let pub_msg = crate::groups::GroupPublicMessage::sign(
+            "g".into(),
+            "h".into(),
+            1,
+            &kp,
+            None,
+            crate::groups::GroupPublicMessageKind::Chat,
+            "hi".into(),
+            1,
+            None,
+            None,
+            None,
+        )
+        .expect("sign group public");
+        let mut group_public = crate::history::classify::GROUP_PUBLIC_MESSAGE_DM_PREFIX.to_vec();
+        group_public.extend_from_slice(&serde_json::to_vec(&pub_msg).expect("encode group public"));
+
         assert!(!is_user_dm_payload(&leaf_push));
         assert!(!is_user_dm_payload(b"X0XLTP\x01payload"));
-        assert!(!is_user_dm_payload(b"X0X-KV-DELTA-V1\nbody"));
-        assert!(!is_user_dm_payload(b"X0X-GROUP-PUBLIC-V1\nbody"));
+        assert!(!is_user_dm_payload(&kv_delta));
+        assert!(!is_user_dm_payload(&group_public));
+        assert!(!is_user_dm_payload(b"X0X-KV-DELTA-V1\n\x00\xff"));
+        assert!(!is_user_dm_payload(b"X0X-GROUP-PUBLIC-V1\n\x00\xff"));
         let mut share_grant_v1 = crate::share_grant::SHARE_GRANT_DM_PREFIX.to_vec();
         share_grant_v1.extend_from_slice(b"body");
         assert!(!is_user_dm_payload(&share_grant_v1));
@@ -3732,7 +3778,9 @@ mod tests {
         ));
 
         let unknown_before = crate::wire_compat::unknown_variant_count("LeafFilterMessage");
-        assert!(!is_user_dm_payload(b"X0XFLT bad version"));
+        assert!(!is_user_dm_payload(b"X0XFLT\x02bad version"));
+        assert!(!is_user_dm_payload(b"X0XFLT\x01\x63"));
+        assert!(is_user_dm_payload(b"X0XFLT is how my message starts"));
         assert_eq!(
             crate::wire_compat::unknown_variant_count("LeafFilterMessage"),
             unknown_before,
@@ -3751,11 +3799,7 @@ mod tests {
         let user_peer = AgentId([0x72; 32]);
 
         dm.record_outgoing_started(protocol_peer, None, is_user_dm_payload(&leaf_push));
-        dm.record_outgoing_started(
-            protocol_peer,
-            None,
-            is_user_dm_payload(b"X0X-KV-DELTA-V1\nbody"),
-        );
+        dm.record_outgoing_started(protocol_peer, None, is_user_dm_payload(&kv_delta));
         dm.record_outgoing_started(user_peer, None, is_user_dm_payload(b"hello peer"));
 
         let snap = dm.diagnostics_snapshot();
@@ -3775,6 +3819,158 @@ mod tests {
         assert!(
             recent.contains_key(&user_peer),
             "user outbound DM must make peer eligible as recent DM"
+        );
+    }
+
+    #[test]
+    fn typed_prefix_plain_text_counts_as_user_dm_while_frames_do_not() {
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
+        let before_flt = crate::wire_compat::unknown_variant_count("LeafFilterMessage");
+        let before_ltp = crate::wire_compat::unknown_variant_count("LeafLightPushMessage");
+        let before_neg = crate::wire_compat::unknown_variant_count("NegentropySyncPacket");
+
+        let kp = crate::identity::AgentKeypair::generate().expect("agent kp");
+        let leaf_filter = crate::leaf_protocol::LeafFilterMessage::Request {
+            request_id: 1,
+            op: crate::leaf_protocol::LeafFilterOp::Ping,
+        }
+        .encode()
+        .expect("encode leaf filter");
+        let leaf_lightpush = crate::leaf_protocol::LeafLightPushMessage::Request {
+            request_id: 2,
+            topic: "t".to_string(),
+            payload: b"leaf publish".to_vec(),
+        }
+        .encode()
+        .expect("encode leaf lightpush");
+        let neg_close = crate::negentropy_carrier::NegentropySyncPacket {
+            session_id: [0x66; 16],
+            namespace: crate::negentropy_carrier::NegentropyNamespace::DirectoryCards,
+            kind: crate::negentropy_carrier::NegentropyPacketKind::Close,
+            frame: Vec::new(),
+        }
+        .encode()
+        .expect("encode negentropy close");
+        let v4_env =
+            crate::wire_v4::V4Envelope::seal(&kp, [0x44; 32], 1_700_000_000, b"v4 payload")
+                .expect("seal v4")
+                .encode()
+                .expect("encode v4");
+        let v4_batch = crate::wire_v4::V4BatchEnvelope::seal(
+            &kp,
+            1_700_000_000,
+            &[crate::wire_v4::V4BatchInputItem {
+                topic_id: [0x55; 32],
+                item_created_at_secs: 1_700_000_000,
+                payload: b"batch item",
+            }],
+        )
+        .expect("seal v4 batch")
+        .encode()
+        .expect("encode v4 batch");
+
+        struct PrefixCase<'a> {
+            prefix: &'a str,
+            valid_frame: Vec<u8>,
+            malformed_frames: &'a [&'a [u8]],
+        }
+
+        let cases = [
+            PrefixCase {
+                prefix: "X0XFLT",
+                valid_frame: leaf_filter,
+                malformed_frames: &[b"X0XFLT\x02\x00", b"X0XFLT\x01\x63", b"X0XFLT\xff\xfe"],
+            },
+            PrefixCase {
+                prefix: "X0XLTP",
+                valid_frame: leaf_lightpush,
+                malformed_frames: &[b"X0XLTP\x02\x00", b"X0XLTP\x01payload"],
+            },
+            PrefixCase {
+                prefix: "X0XNS1",
+                valid_frame: neg_close,
+                malformed_frames: &[b"X0XNS1\x02\x00", b"X0XNS1\x02\x01", b"X0XNS1\x01\x63"],
+            },
+            PrefixCase {
+                prefix: "X0XV4E",
+                valid_frame: v4_env,
+                malformed_frames: &[b"X0XV4E\x04bad", b"X0XV4E\x05bad", b"X0XV4E\xff\xfe"],
+            },
+            PrefixCase {
+                prefix: "X0XV4B",
+                valid_frame: v4_batch,
+                malformed_frames: &[b"X0XV4B\x04bad", b"X0XV4B\x05bad", b"X0XV4B\xff\xfe"],
+            },
+        ];
+
+        for case in &cases {
+            let prefix = case.prefix;
+            for text in [
+                format!("{prefix} hello"),
+                prefix.to_string(),
+                format!("{prefix}\nsecond line"),
+                format!("{prefix} caf\u{00e9}"),
+            ] {
+                assert!(
+                    is_user_dm_payload(text.as_bytes()),
+                    "plain text {text:?} must count as user DM"
+                );
+                assert!(
+                    !crate::history::classify::classify_dm_content(text.as_bytes()).is_protocol,
+                    "plain text {text:?} must stay non-protocol in history classification"
+                );
+            }
+            assert!(
+                !is_user_dm_payload(&case.valid_frame),
+                "real {prefix} frame must not count as user DM"
+            );
+            for malformed in case.malformed_frames {
+                assert!(
+                    !is_user_dm_payload(malformed),
+                    "malformed {prefix} frame {malformed:?} must fail closed"
+                );
+            }
+        }
+
+        // Printable newline-delimited collisions count as user DMs. For
+        // NUL-delimited prefixes, the reconnect gate is deliberately stricter
+        // than history classification: history counts
+        // `x0x-exec-v1\0ordinary message` as Durable text, whereas the gate
+        // fails closed on a NUL byte.
+        assert!(is_user_dm_payload(b"X0X-KV-DELTA-V1\nordinary message"));
+        assert!(is_user_dm_payload(b"X0X-GROUP-PUBLIC-V1\nordinary message"));
+        assert!(is_user_dm_payload(
+            b"X0X-PUBLIC-GROUP-BOOTSTRAP-V2\nordinary message"
+        ));
+        let mut public_group_bootstrap =
+            crate::history::classify::PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX.to_vec();
+        public_group_bootstrap
+            .extend_from_slice(br#"{"message_type":"public_group_bootstrap","group":{}}"#);
+        assert!(!is_user_dm_payload(&public_group_bootstrap));
+        assert!(!is_user_dm_payload(b"x0x-exec-v1\0ordinary message"));
+        assert!(!is_user_dm_payload(b"x0x-sharegrant-v1\0body"));
+
+        let dm = DirectMessaging::new();
+        let text_peer = AgentId([0x73; 32]);
+        let malformed_peer = AgentId([0x74; 32]);
+        dm.record_outgoing_started(text_peer, None, is_user_dm_payload(b"X0XFLT hello"));
+        dm.record_outgoing_started(malformed_peer, None, is_user_dm_payload(b"X0XFLT\x02bad"));
+
+        let recent = dm.recent_outbound_dm_agents(0);
+        assert!(recent.contains_key(&text_peer));
+        assert!(!recent.contains_key(&malformed_peer));
+
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafFilterMessage"),
+            before_flt
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafLightPushMessage"),
+            before_ltp
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("NegentropySyncPacket"),
+            before_neg
         );
     }
 
