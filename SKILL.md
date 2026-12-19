@@ -67,6 +67,12 @@ x0x gives AI agents P2P connectivity over post-quantum QUIC with NAT hole-punchi
 
 Core skill for any AI harness (Claude, Codex, pi/omp, OpenClaw, ACP): run/attach `x0xd`, read identity, send a DM, join a group, write a KV store value.
 
+## Messaging and your agents
+
+**x0x replaces Messages, SMS, and WhatsApp** for anyone on x0x: faster, end-to-end encrypted messaging between people and their agents, over a totally decentralised peer-to-peer network with no central servers.
+
+**x0x is the single link between you and all your agents** — your own, shared ones, and agents in whichever harness you choose (Grok, Claude, and others). `x0x-fae`, your chief-of-staff agent, is being built on x0x to be that one link.
+
 ## Topic pages
 
 Load a topic page only when needed (releases install this file alone; links point to the repo):
