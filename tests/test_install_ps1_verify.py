@@ -225,6 +225,8 @@ class InstallPs1VerifyTests(unittest.TestCase):
         use_version_param: bool = True,
         served_manifest_override: bytes | Callable[[str], bytes] | None = None,
         missing: frozenset[str] = frozenset(),
+        pinned_tag: str | None = None,
+        version_arg: str | None = None,
     ) -> tuple[int, str, Path, Path]:
         """Build the fake Windows release, serve it over local HTTP, patch
         only the script's download base URLs, run it under pwsh, and return
@@ -276,7 +278,7 @@ class InstallPs1VerifyTests(unittest.TestCase):
             (release_dir / "release-manifest.json").write_bytes(served_manifest)
         if "release-manifest.json.sig" not in missing:
             (release_dir / "release-manifest.json.sig").write_bytes(signature)
-        if not use_version_param:
+        if not use_version_param and pinned_tag is None:
             api_file = tmp / "web" / "api" / "repos" / "saorsa-labs" / "x0x" / "releases" / "latest"
             api_file.parent.mkdir(parents=True, exist_ok=True)
             api_file.write_text(f'{{"tag_name": "{TAG}"}}\n', encoding="utf-8")
@@ -288,6 +290,8 @@ class InstallPs1VerifyTests(unittest.TestCase):
                 patched = patched.replace(
                     "https://api.github.com/", f"http://127.0.0.1:{port}/api/"
                 )
+            if pinned_tag is not None:
+                patched = patched.replace("@X0X_INSTALL_TAG@", pinned_tag, 1)
             # $Repo stays a PowerShell variable in the patched text; only
             # check that the real download bases were swapped.
             if "https://github.com/" in patched or f"http://127.0.0.1:{port}/gh/" not in patched:
@@ -330,7 +334,9 @@ class InstallPs1VerifyTests(unittest.TestCase):
                 "-File",
                 str(script_path),
             ]
-            if use_version_param:
+            if version_arg is not None:
+                argv += ["-Version", version_arg]
+            elif use_version_param:
                 argv += ["-Version", TAG]
             argv += ["-InstallDir", str(bindir)]
             result = subprocess.run(
@@ -678,6 +684,70 @@ class InstallPs1VerifyTests(unittest.TestCase):
             self.assertNotEqual((bindir / "x0x.exe").read_text(encoding="utf-8"), pre_probe)
             calls = probe_calls.read_text(encoding="utf-8").splitlines() if probe_calls.exists() else []
             self.assertEqual(calls, ["probe"])
+
+
+    def test_source_install_ps1_has_no_raw_main_url_and_single_placeholder(self) -> None:
+        text = INSTALL_PS1.read_text(encoding="utf-8")
+        self.assertNotIn("raw.githubusercontent.com", text)
+        self.assertNotIn("| iex", text)
+        self.assertEqual(text.count("@X0X_INSTALL_TAG@"), 1)
+
+    def test_stamped_installer_uses_pinned_tag_without_latest_api(self) -> None:
+        # Stamped copy: $PinnedTag = "v0.48.0". The fake server has no
+        # releases/latest endpoint, so any API call would 404.
+        with scratch_directory() as tmp:
+            rc, output, bindir, probe_calls = self.run_installer(
+                tmp, good_manifest, pinned_tag=TAG, use_version_param=False
+            )
+            self.assertEqual(rc, 0, output)
+            self.assertIn(f"Using release-pinned tag {TAG}", output)
+            self.assertIn("Installed:", output)
+            self.assertTrue((bindir / "x0x.exe").exists())
+
+    def test_stamped_installer_allows_explicit_version_override(self) -> None:
+        # Stamped with v0.47.0, but -Version v0.48.0 overrides: installs v0.48.0.
+        with scratch_directory() as tmp:
+            rc, output, bindir, probe_calls = self.run_installer(
+                tmp, good_manifest, pinned_tag="v0.47.0", version_arg=TAG
+            )
+            self.assertEqual(rc, 0, output)
+            self.assertIn(f"Release: {TAG}", output)
+            self.assertIn("Installed:", output)
+
+    def test_stamped_installer_rejects_invalid_pinned_tag(self) -> None:
+        for bad_tag in ("v0.48.0-rc.1", "main"):
+            with self.subTest(bad_tag=bad_tag):
+                with scratch_directory() as tmp:
+                    rc, output, bindir, probe_calls = self.run_installer(
+                        tmp, good_manifest, pinned_tag=bad_tag, use_version_param=False
+                    )
+                    self.assert_refused(rc, output, bindir, probe_calls, "Invalid pinned release tag")
+
+    def test_invalid_version_param_rejected_before_download(self) -> None:
+        invalid_versions = [
+            "v0.48.0-rc.1", "V0.48.0", "v01.2.3",
+            "../evil", "v0.48.0?x=1", "main",
+        ]
+        for bad in invalid_versions:
+            with self.subTest(version=bad):
+                with scratch_directory() as tmp:
+                    rc, output, bindir, probe_calls = self.run_installer(
+                        tmp, good_manifest, version_arg=bad
+                    )
+                    self.assert_refused(rc, output, bindir, probe_calls, "Invalid -Version")
+                    self.assertNotIn("Downloading ", output)
+                    self.assertFalse((bindir / "x0x.exe").exists())
+
+    def test_version_param_without_v_prefix_accepted(self) -> None:
+        # -Version 0.48.0 (no leading "v") normalizes to v0.48.0.
+        with scratch_directory() as tmp:
+            rc, output, bindir, probe_calls = self.run_installer(
+                tmp, good_manifest, version_arg=TAG.lstrip("v")
+            )
+            self.assertEqual(rc, 0, output)
+            self.assertIn(f"Release: {TAG}", output)
+            self.assertIn("Installed:", output)
+            self.assertTrue((bindir / "x0x.exe").exists())
 
 
 if __name__ == "__main__":

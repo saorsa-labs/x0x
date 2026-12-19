@@ -56,7 +56,7 @@ The current installer:
    rate-limited on an unstamped run, the install stops.
 3. Checks the archive SHA-256 against the sidecar checksum.
 4. When `gpg` is present, checks the GPG signature against the pinned
-   Saorsa Labs release key.
+   Saorsa Labs release key (`CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29`).
 5. Reads the signed release manifest. The manifest `version` and `channel`
    must name a stable, non-prerelease release, and the version must equal
    the resolved tag with its leading `v` removed. The manifest's archive

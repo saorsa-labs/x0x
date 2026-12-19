@@ -116,7 +116,7 @@ pub(in crate::server) async fn get_onboard(
         "recipe": recipe,
         "steps": steps["steps"],
         "install_script": x0x::onboard::INSTALL_SH_URL,
-        "windows_install": format!("irm {} | iex", x0x::onboard::INSTALL_PS1_URL),
+        "windows_install": x0x::onboard::windows_install_command(),
         "reference": x0x::onboard::SKILL_URL,
     }))
     .into_response()

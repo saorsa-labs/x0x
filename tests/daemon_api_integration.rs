@@ -131,6 +131,23 @@ async fn daemon_api_onboard_recipe() {
     assert!(link.starts_with("x0x://agent/"));
     assert!(!recipe.contains(link));
     assert!(!r["steps"].as_array().unwrap().is_empty());
+    let windows_install = r["windows_install"].as_str().unwrap();
+    assert!(
+        windows_install.contains("install.ps1.sha256"),
+        "windows_install must reference .sha256"
+    );
+    assert!(
+        windows_install.contains("Get-FileHash"),
+        "windows_install must use Get-FileHash"
+    );
+    assert!(
+        !windows_install.contains("raw.githubusercontent.com"),
+        "windows_install must not use raw.githubusercontent.com"
+    );
+    assert!(
+        !windows_install.contains("| iex"),
+        "windows_install must not use pipe-to-iex"
+    );
 
     let lookup: Value = ca(&d)
         .get(d.url("/onboard?card=lookup"))
