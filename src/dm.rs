@@ -1157,10 +1157,11 @@ pub enum DmError {
     },
 
     /// #1158: an obligation-carrying typed send (share grant, predecessor
-    /// relay, requester offer) has no current verified capability advert
-    /// for the recipient, and the wait of one advert period
-    /// ([`crate::dm_capability::OBLIGATION_CAPABILITY_WAIT_SECS`]) is still
-    /// running. Nothing was sent. A targeted advert refresh was requested;
+    /// relay, requester offer) or an owner-to-rider DM (`owner_rider_dm_v1`)
+    /// has no current verified capability advert for the recipient (for
+    /// obligation payloads, while the wait of one advert period
+    /// [`crate::dm_capability::OBLIGATION_CAPABILITY_WAIT_SECS`] is still
+    /// running). Nothing was sent. A targeted advert refresh was requested;
     /// keep the obligation and retry.
     #[error("recipient_capability_pending: {capability}")]
     RecipientCapabilityPending {
@@ -1168,9 +1169,15 @@ pub enum DmError {
         capability: &'static str,
     },
 
-    /// #1158: as [`Self::RecipientCapabilityPending`], but no verified
-    /// advert arrived within one advert period. Nothing was sent and the
-    /// obligation is kept; a later advert from the recipient releases it.
+    /// #1158: no current verified capability advert is available for a
+    /// required payload capability — either an obligation-carrying typed send
+    /// waited one advert period
+    /// ([`crate::dm_capability::OBLIGATION_CAPABILITY_WAIT_SECS`]) without an
+    /// advert, or a strict capability-gated payload had no verified advert.
+    /// Nothing was sent. A protocol-level obligation may still be released by
+    /// a later advert, but a direct-send outbox entry that hits this error is
+    /// terminal (it is not retried); [`Self::RecipientCapabilityPending`] is
+    /// the retryable case.
     #[error("recipient_capability_unavailable: {capability}")]
     RecipientCapabilityUnavailable {
         /// Required named registry bit (ADR 0093).
@@ -1787,6 +1794,111 @@ pub fn is_reserved_owner_rider_dm_payload(payload: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
+/// Reason an owner-to-rider DM envelope failed verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerRiderDmVerifyError {
+    /// Envelope provenance is valid for `author_agent_hex`, but its verified
+    /// owner does not match the receiving daemon's owner.
+    OwnerMismatch,
+    /// Envelope is malformed, targets a different sub-agent, has an invalid
+    /// or expired certificate, or fails author/provenance binding.
+    Invalid(String),
+}
+
+impl std::fmt::Display for OwnerRiderDmVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OwnerMismatch => {
+                f.write_str("owner_provenance user_id does not match receiving daemon owner")
+            }
+            Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for OwnerRiderDmVerifyError {}
+
+/// Verify an owner->rider DM envelope against the authenticated DM `author_agent`,
+/// the receiving daemon's `local_owner_user_hex`, `expected_target_sub_agent_id`, and `seen_at_secs`,
+/// distinguishing owner mismatch from structural or cryptographic errors.
+pub fn verify_owner_rider_dm_envelope_classified(
+    payload: &[u8],
+    expected_target_sub_agent_id: &str,
+    author_agent_hex: &str,
+    local_owner_user_hex: &str,
+    seen_at_secs: u64,
+) -> std::result::Result<VerifiedOwnerRiderDm, OwnerRiderDmVerifyError> {
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine as _;
+
+    let (env, body_b64) =
+        decode_owner_rider_dm_envelope(payload).map_err(OwnerRiderDmVerifyError::Invalid)?;
+    if !env
+        .target_sub_agent_id
+        .eq_ignore_ascii_case(expected_target_sub_agent_id)
+    {
+        return Err(OwnerRiderDmVerifyError::Invalid(
+            "owner-rider DM target_sub_agent_id mismatch".to_string(),
+        ));
+    }
+    let cert_bytes = BASE64.decode(&env.owner_provenance.cert_b64).map_err(|_| {
+        OwnerRiderDmVerifyError::Invalid("owner_provenance cert_b64 is invalid base64".to_string())
+    })?;
+    let cert = crate::identity::AgentCertificate::from_storage_bytes(&cert_bytes).map_err(|e| {
+        OwnerRiderDmVerifyError::Invalid(format!("owner_provenance cert decode failed: {e}"))
+    })?;
+    cert.verify().map_err(|e| {
+        OwnerRiderDmVerifyError::Invalid(format!("owner_provenance cert verification failed: {e}"))
+    })?;
+    // `AgentCertificate::verify()` is signature-only; enforce expiry against ingest wall clock.
+    if cert.is_expired(seen_at_secs) {
+        return Err(OwnerRiderDmVerifyError::Invalid(
+            "owner_provenance cert is expired".to_string(),
+        ));
+    }
+    let cert_agent_hex = cert
+        .agent_id()
+        .map(|id| hex::encode(id.as_bytes()))
+        .map_err(|e| {
+            OwnerRiderDmVerifyError::Invalid(format!("owner_provenance cert agent_id failed: {e}"))
+        })?;
+    if !cert_agent_hex.eq_ignore_ascii_case(author_agent_hex) {
+        return Err(OwnerRiderDmVerifyError::Invalid(
+            "owner_provenance cert agent does not match DM author_agent".to_string(),
+        ));
+    }
+    if !env
+        .owner_provenance
+        .daemon_agent_id
+        .eq_ignore_ascii_case(author_agent_hex)
+    {
+        return Err(OwnerRiderDmVerifyError::Invalid(
+            "owner_provenance daemon_agent_id does not match DM author_agent".to_string(),
+        ));
+    }
+    let cert_user_hex = cert
+        .user_id()
+        .map(|id| hex::encode(id.as_bytes()))
+        .map_err(|e| {
+            OwnerRiderDmVerifyError::Invalid(format!("owner_provenance cert user_id failed: {e}"))
+        })?;
+    if !cert_user_hex.eq_ignore_ascii_case(&env.owner_provenance.owner_user_id) {
+        return Err(OwnerRiderDmVerifyError::Invalid(
+            "owner_provenance owner_user_id does not match cert user_id".to_string(),
+        ));
+    }
+    if !cert_user_hex.eq_ignore_ascii_case(local_owner_user_hex) {
+        return Err(OwnerRiderDmVerifyError::OwnerMismatch);
+    }
+    Ok(VerifiedOwnerRiderDm {
+        target_sub_agent_id: env.target_sub_agent_id,
+        body_b64,
+        owner_user_id: cert_user_hex,
+        daemon_agent_id: cert_agent_hex,
+        same_owner: true,
+    })
+}
+
 /// Verify an owner->rider DM envelope against the authenticated DM `author_agent`,
 /// the receiving daemon's `local_owner_user_hex`, `expected_target_sub_agent_id`, and `seen_at_secs`.
 pub fn verify_owner_rider_dm_envelope(
@@ -1796,58 +1908,14 @@ pub fn verify_owner_rider_dm_envelope(
     local_owner_user_hex: &str,
     seen_at_secs: u64,
 ) -> std::result::Result<VerifiedOwnerRiderDm, String> {
-    use base64::engine::general_purpose::STANDARD as BASE64;
-    use base64::Engine as _;
-
-    let (env, body_b64) = decode_owner_rider_dm_envelope(payload)?;
-    if !env
-        .target_sub_agent_id
-        .eq_ignore_ascii_case(expected_target_sub_agent_id)
-    {
-        return Err("owner-rider DM target_sub_agent_id mismatch".to_string());
-    }
-    let cert_bytes = BASE64
-        .decode(&env.owner_provenance.cert_b64)
-        .map_err(|_| "owner_provenance cert_b64 is invalid base64".to_string())?;
-    let cert = crate::identity::AgentCertificate::from_storage_bytes(&cert_bytes)
-        .map_err(|e| format!("owner_provenance cert decode failed: {e}"))?;
-    cert.verify()
-        .map_err(|e| format!("owner_provenance cert verification failed: {e}"))?;
-    // `AgentCertificate::verify()` is signature-only; enforce expiry against ingest wall clock.
-    if cert.is_expired(seen_at_secs) {
-        return Err("owner_provenance cert is expired".to_string());
-    }
-    let cert_agent_hex = cert
-        .agent_id()
-        .map(|id| hex::encode(id.as_bytes()))
-        .map_err(|e| format!("owner_provenance cert agent_id failed: {e}"))?;
-    if !cert_agent_hex.eq_ignore_ascii_case(author_agent_hex) {
-        return Err("owner_provenance cert agent does not match DM author_agent".to_string());
-    }
-    if !env
-        .owner_provenance
-        .daemon_agent_id
-        .eq_ignore_ascii_case(author_agent_hex)
-    {
-        return Err("owner_provenance daemon_agent_id does not match DM author_agent".to_string());
-    }
-    let cert_user_hex = cert
-        .user_id()
-        .map(|id| hex::encode(id.as_bytes()))
-        .map_err(|e| format!("owner_provenance cert user_id failed: {e}"))?;
-    if !cert_user_hex.eq_ignore_ascii_case(&env.owner_provenance.owner_user_id) {
-        return Err("owner_provenance owner_user_id does not match cert user_id".to_string());
-    }
-    if !cert_user_hex.eq_ignore_ascii_case(local_owner_user_hex) {
-        return Err("owner_provenance user_id does not match receiving daemon owner".to_string());
-    }
-    Ok(VerifiedOwnerRiderDm {
-        target_sub_agent_id: env.target_sub_agent_id,
-        body_b64,
-        owner_user_id: cert_user_hex,
-        daemon_agent_id: cert_agent_hex,
-        same_owner: true,
-    })
+    verify_owner_rider_dm_envelope_classified(
+        payload,
+        expected_target_sub_agent_id,
+        author_agent_hex,
+        local_owner_user_hex,
+        seen_at_secs,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Backoff schedule between send attempts.

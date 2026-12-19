@@ -412,7 +412,7 @@ DM_B64=$(echo -n "$DM_RAW" | base64)
 DM_LOG=$(mktemp)
 DM_PID=$(start_sse_capture "$BT" "$BA/direct/events" "$DM_LOG" 12)
 sleep 1
-R=$(post /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM_B64\"}"); chk "$R" "ok" "POST /direct/send"
+R=$(post /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM_B64\",\"queue_on_ack_timeout_ms\":0}"); chk "$R" "ok" "POST /direct/send"
 sleep 5
 kill "$DM_PID" 2>/dev/null || true
 wait "$DM_PID" 2>/dev/null || true
@@ -432,7 +432,7 @@ sleep 1
 R=$(bpst /agents/connect "{\"agent_id\":\"$AID\"}")
 outcome=$(fld "$R" "outcome")
 if [[ "$outcome" == "Direct" || "$outcome" == "Coordinated" || "$outcome" == "AlreadyConnected" ]]; then ok "bob connects to alice for direct messaging"; else fail "bob connects to alice for direct messaging" "$R"; fi
-R=$(bpst /direct/send "{\"agent_id\":\"$AID\",\"payload\":\"$DM2_B64\"}"); chk "$R" "ok" "POST /direct/send (bob→alice)"
+R=$(bpst /direct/send "{\"agent_id\":\"$AID\",\"payload\":\"$DM2_B64\",\"queue_on_ack_timeout_ms\":0}"); chk "$R" "ok" "POST /direct/send (bob→alice)"
 sleep 5
 kill "$DM2_PID" 2>/dev/null || true
 wait "$DM2_PID" 2>/dev/null || true

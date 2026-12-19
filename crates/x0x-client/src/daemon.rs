@@ -1,6 +1,105 @@
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
+
+/// Maximum share-grant lifetime in seconds (90 days).
+pub const MAX_SHARE_GRANT_LIFETIME_SECS: u64 = 90 * 24 * 60 * 60;
+
+/// Target principal for [`DaemonClient::issue_dm_grant`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DmGrantGrantee {
+    /// Grant DM access to every agent certified by this 64-hex user id.
+    User(String),
+    /// Grant DM access to a single 64-hex agent id.
+    Agent(String),
+}
+
+/// A local harness label resolved from `GET /owner/harnesses`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedHarness {
+    pub label: String,
+    pub sub_agent_id: String,
+    #[serde(default)]
+    pub allow_foreign_wake: Option<bool>,
+    #[serde(default)]
+    pub foreign_wake_profile: Option<String>,
+}
+
+impl ResolvedHarness {
+    /// Whether this harness has both foreign-wake controls enabled
+    /// (`allow_foreign_wake == true` and `foreign_wake_profile == "text_only"`).
+    #[must_use]
+    pub fn is_foreign_wake_enabled(&self) -> bool {
+        self.allow_foreign_wake == Some(true)
+            && self.foreign_wake_profile.as_deref() == Some("text_only")
+    }
+}
+
+/// Options for [`DaemonClient::issue_dm_grant`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmGrantOptions {
+    /// Resolve this owner's certified, non-revoked daemons automatically
+    /// (`all_own_agents: true`). When `false`, `agents` or `harnesses` must be
+    /// non-empty and `all_own_agents` is omitted from the request for backward
+    /// compatibility with older daemons. When `true` and `agents` or `harnesses`
+    /// is non-empty, those explicit agent IDs are unioned with the resolved own
+    /// daemons.
+    pub all_own_agents: bool,
+    /// Explicit 64-hex agent ids to share (required when `all_own_agents` is
+    /// `false` and `harnesses` is empty; unioned with resolved own daemons when
+    /// `all_own_agents` is `true`).
+    pub agents: Vec<String>,
+    /// Local harness labels to resolve via `GET /owner/harnesses` and include
+    /// in `agents`.
+    pub harnesses: Vec<String>,
+    /// Grant lifetime in seconds (default and maximum: 90 days).
+    pub ttl_secs: u64,
+    /// Extra 64-hex agent ids to deliver the grant to.
+    pub deliver_to: Vec<String>,
+    /// ADR 0079: include owner and machine names (`false` sends `"include_names": false`).
+    pub include_names: bool,
+}
+
+impl Default for DmGrantOptions {
+    fn default() -> Self {
+        Self {
+            all_own_agents: true,
+            agents: Vec::new(),
+            harnesses: Vec::new(),
+            ttl_secs: MAX_SHARE_GRANT_LIFETIME_SECS,
+            deliver_to: Vec::new(),
+            include_names: true,
+        }
+    }
+}
+
+/// An own agent skipped during `all_own_agents` grant resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedOwnAgent {
+    pub agent_id: String,
+    pub reason: String,
+}
+
+/// Typed `POST /grants` response returned by [`DaemonClient::issue_dm_grant`].
+///
+/// Additive fields (`user_identity_consented`, `warning`, `skipped_agents`,
+/// `released_count`) default cleanly when talking to older `x0xd` releases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantIssueResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub grant: serde_json::Value,
+    #[serde(default)]
+    pub delivery: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub user_identity_consented: Option<bool>,
+    #[serde(default)]
+    pub warning: Option<String>,
+    #[serde(default)]
+    pub skipped_agents: Vec<SkippedOwnAgent>,
+    #[serde(default)]
+    pub released_count: Option<usize>,
+}
 
 /// Output format for CLI responses.
 #[derive(Debug, Clone, Copy)]
@@ -608,6 +707,36 @@ impl DaemonClient {
         Ok(resp)
     }
 
+    /// Stream `GET /events` (gossip, DM requests, group join requests, and system events).
+    pub async fn events_stream(&self, backfill: Option<usize>) -> Result<reqwest::Response> {
+        let path = match backfill {
+            Some(n) => format!("/events?backfill={n}"),
+            None => "/events".to_string(),
+        };
+        self.get_stream(&path).await
+    }
+
+    /// Stream `GET /direct/events` (incoming direct messages and pending DM requests).
+    pub async fn direct_events_stream(
+        &self,
+        backfill: Option<usize>,
+        include_protocol: bool,
+    ) -> Result<reqwest::Response> {
+        let mut query = Vec::new();
+        if let Some(n) = backfill {
+            query.push(format!("backfill={n}"));
+        }
+        if include_protocol {
+            query.push("include_protocol=true".to_string());
+        }
+        let path = if query.is_empty() {
+            "/direct/events".to_string()
+        } else {
+            format!("/direct/events?{}", query.join("&"))
+        };
+        self.get_stream(&path).await
+    }
+
     /// #477: GET that returns the parsed body even for non-2xx (the
     /// join-status 404 carries the terminal outcome).
     pub async fn get_with_error_body(&self, path: &str) -> Result<serde_json::Value> {
@@ -748,6 +877,136 @@ impl DaemonClient {
         Ok(())
     }
 
+    /// Resolve local harness labels to their enrolled `sub_agent_id` via
+    /// `GET /owner/harnesses`.
+    pub async fn resolve_harnesses(&self, labels: &[String]) -> Result<Vec<ResolvedHarness>> {
+        if labels.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut requested = Vec::new();
+        for raw in labels {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("harness label cannot be empty");
+            }
+            if !requested
+                .iter()
+                .any(|existing: &String| existing == trimmed)
+            {
+                requested.push(trimmed.to_string());
+            }
+        }
+        let resp = self.get("/owner/harnesses").await?;
+        let entries = resp
+            .get("harnesses")
+            .and_then(|v| v.as_array())
+            .context("unexpected GET /owner/harnesses response: missing harnesses array")?;
+        let mut available = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let label = entry
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if label.is_empty() {
+                continue;
+            }
+            let sub_agent_id = entry
+                .get("sub_agent_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let allow_foreign_wake = entry.get("allow_foreign_wake").and_then(|v| v.as_bool());
+            let foreign_wake_profile = entry
+                .get("foreign_wake_profile")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            available.push(ResolvedHarness {
+                label,
+                sub_agent_id,
+                allow_foreign_wake,
+                foreign_wake_profile,
+            });
+        }
+        let available_labels: Vec<&str> = available.iter().map(|h| h.label.as_str()).collect();
+        let mut resolved = Vec::with_capacity(requested.len());
+        for label in requested {
+            let Some(found) = available.iter().find(|h| h.label == label) else {
+                let registered = if available_labels.is_empty() {
+                    "none".to_string()
+                } else {
+                    available_labels.join(", ")
+                };
+                anyhow::bail!(
+                    "unknown local harness label '{label}' (registered: {registered}; run `x0x harness list` to inspect enrolled harnesses)"
+                );
+            };
+            if found.sub_agent_id.trim().is_empty() {
+                anyhow::bail!("local harness '{label}' has no sub_agent_id");
+            }
+            resolved.push(found.clone());
+        }
+        Ok(resolved)
+    }
+
+    /// Issue a `dm` ShareGrant via `POST /grants`.
+    ///
+    /// When `options.all_own_agents` is `true`, `"all_own_agents": true` is sent
+    /// and `"agents"` is included only if explicit `agents` or `harnesses` are
+    /// provided. When `false`, `"agents"` is sent and `"all_own_agents"` is
+    /// omitted so older daemons with `deny_unknown_fields` remain compatible.
+    pub async fn issue_dm_grant(
+        &self,
+        grantee: DmGrantGrantee,
+        options: DmGrantOptions,
+    ) -> Result<GrantIssueResponse> {
+        let resolved_harnesses = self.resolve_harnesses(&options.harnesses).await?;
+        let mut agents = options.agents;
+        for harness in resolved_harnesses {
+            if !agents
+                .iter()
+                .any(|existing| existing == &harness.sub_agent_id)
+            {
+                agents.push(harness.sub_agent_id);
+            }
+        }
+        if !options.all_own_agents && agents.is_empty() {
+            anyhow::bail!("agents must be non-empty when all_own_agents is false");
+        }
+        let mut body = serde_json::Map::new();
+        match grantee {
+            DmGrantGrantee::User(user) => {
+                body.insert("grantee_user".to_string(), serde_json::json!(user));
+            }
+            DmGrantGrantee::Agent(agent) => {
+                body.insert("grantee_agent".to_string(), serde_json::json!(agent));
+            }
+        }
+        if options.all_own_agents {
+            body.insert("all_own_agents".to_string(), serde_json::json!(true));
+            if !agents.is_empty() {
+                body.insert("agents".to_string(), serde_json::json!(agents));
+            }
+        } else {
+            body.insert("agents".to_string(), serde_json::json!(agents));
+        }
+        body.insert("caps".to_string(), serde_json::json!(["dm"]));
+        body.insert("ttl_secs".to_string(), serde_json::json!(options.ttl_secs));
+        if !options.deliver_to.is_empty() {
+            body.insert(
+                "deliver_to".to_string(),
+                serde_json::json!(options.deliver_to),
+            );
+        }
+        if !options.include_names {
+            body.insert("include_names".to_string(), serde_json::json!(false));
+        }
+        let resp = self
+            .post("/grants", &serde_json::Value::Object(body))
+            .await?;
+        serde_json::from_value(resp).context("decode POST /grants response")
+    }
+
     /// Get the output format.
     pub fn format(&self) -> OutputFormat {
         self.format
@@ -860,7 +1119,8 @@ fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> any
         .get("error")
         .and_then(|e| e.as_str())
         .unwrap_or("unknown error");
-    let mut rendered = match body.get("reason").and_then(|r| r.as_str()) {
+    let reason = body.get("reason").and_then(|r| r.as_str());
+    let mut rendered = match reason {
         Some(reason) => format!("{} (HTTP {}, reason: {})", msg, status.as_u16(), reason),
         None => format!("{} (HTTP {})", msg, status.as_u16()),
     };
@@ -881,12 +1141,22 @@ fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> any
             ),
         }
     }
-    if msg == "recipient_rejected" {
+    if msg == "recipient_rejected" || msg == "owner_rider_requires_same_owner" {
         if let Some(hint) = body
-            .get("reason")
-            .and_then(|r| r.as_str())
-            .and_then(recipient_gate_hint)
+            .get("hint")
+            .and_then(|h| h.as_str())
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
         {
+            rendered.push_str(&format!("\n  hint: {hint}"));
+        } else if msg == "recipient_rejected" {
+            if let Some(hint) = reason.and_then(recipient_gate_hint) {
+                rendered.push_str(hint);
+            }
+        }
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        if let Some(hint) = not_found_hint(msg, reason) {
             rendered.push_str(hint);
         }
     }
@@ -899,16 +1169,32 @@ fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> any
 fn recipient_gate_hint(reason: &str) -> Option<&'static str> {
     match reason {
         "reject_unverified_sender" => Some(
-            "\n  cause: the recipient has not set this agent to trusted, and it holds no verified owner identity for this agent\
-             \n  fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (x0x agent shows the id)\
-             \n  or:    on this side, run: x0x announce --include-user --consent   (needs a user key); the recipient then holds each send until its owner approves it",
+            "\n  cause: the recipient has not accepted this agent (known does not deliver DMs) and holds no verified owner certificate for this agent\
+             \n  fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (private, no network disclosure, per-machine so it does not scale; x0x agent shows the id)\
+             \n  or:    for a machine in your owner set (same user.key, paired once with any one existing machine via x0x sync enroll), workaround once on this sender: x0x announce --include-user --consent   (publishes user_id and this agent's link on a public topic; persists across restarts; --withdraw-consent stops future announces but cannot erase earlier broadcasts)\
+             \n  or:    for another owner, that consented announce lets the recipient queue the send for approval (x0x direct requests accept <id>)",
         ),
         "queued_pending_approval" => Some(
-            "\n  held:  the recipient holds this message until its owner approves it; do not send it again, each send adds a copy\
-             \n  next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>",
+            "\n  held:  the recipient has not set this sender to trusted (e.g. known or unknown), so it holds the message until its owner approves it; do not send it again, each send adds a copy\
+             \n  next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>   (delivers once; pass --trust-sender true to trust sender for future DMs)\
+             \n  or:    on the recipient, run: x0x trust set <id of this agent> trusted   (also releases DMs already queued from that agent)",
         ),
         _ => None,
     }
+}
+
+fn not_found_hint(msg: &str, reason: Option<&str>) -> Option<&'static str> {
+    if msg == "recipient_key_unavailable" {
+        return Some(
+            "\n  next: this is not a trust decision; the recipient's capability advert has not arrived yet — wait and send again (do not run 'x0x trust set')",
+        );
+    }
+    if reason == Some("provisioning_pending") {
+        return Some(
+            "\n  next: Home provisioning is still waiting for owner sync; rename works once 'x0x home' shows state: local",
+        );
+    }
+    None
 }
 
 /// Print a JSON value according to the output format.
@@ -1245,7 +1531,9 @@ mod tests {
         });
         assert_eq!(
             error_from_body(reqwest::StatusCode::NOT_FOUND, &body).to_string(),
-            "recipient_key_unavailable (HTTP 404)\n  detail: no capability advert cached for agent abcd"
+            "recipient_key_unavailable (HTTP 404)\n  \
+             detail: no capability advert cached for agent abcd\n  \
+             next: this is not a trust decision; the recipient's capability advert has not arrived yet — wait and send again (do not run 'x0x trust set')"
         );
         let repeated = serde_json::json!({ "ok": false, "error": "bad", "detail": "bad" });
         assert_eq!(
@@ -1285,9 +1573,10 @@ mod tests {
             error_from_body(reqwest::StatusCode::FORBIDDEN, &body).to_string(),
             "recipient_rejected (HTTP 403, reason: reject_unverified_sender)\n  \
              detail: recipient rejected: reject_unverified_sender\n  \
-             cause: the recipient has not set this agent to trusted, and it holds no verified owner identity for this agent\n  \
-             fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (x0x agent shows the id)\n  \
-             or:    on this side, run: x0x announce --include-user --consent   (needs a user key); the recipient then holds each send until its owner approves it"
+             cause: the recipient has not accepted this agent (known does not deliver DMs) and holds no verified owner certificate for this agent\n  \
+             fix:   on the recipient, run: x0x trust set <id of this agent> trusted   (private, no network disclosure, per-machine so it does not scale; x0x agent shows the id)\n  \
+             or:    for a machine in your owner set (same user.key, paired once with any one existing machine via x0x sync enroll), workaround once on this sender: x0x announce --include-user --consent   (publishes user_id and this agent's link on a public topic; persists across restarts; --withdraw-consent stops future announces but cannot erase earlier broadcasts)\n  \
+             or:    for another owner, that consented announce lets the recipient queue the send for approval (x0x direct requests accept <id>)"
         );
     }
 
@@ -1305,8 +1594,9 @@ mod tests {
             error_from_body(reqwest::StatusCode::FORBIDDEN, &body).to_string(),
             "recipient_rejected (HTTP 403, reason: queued_pending_approval)\n  \
              detail: recipient rejected: queued_pending_approval\n  \
-             held:  the recipient holds this message until its owner approves it; do not send it again, each send adds a copy\n  \
-             next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>"
+             held:  the recipient has not set this sender to trusted (e.g. known or unknown), so it holds the message until its owner approves it; do not send it again, each send adds a copy\n  \
+             next:  on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>   (delivers once; pass --trust-sender true to trust sender for future DMs)\n  \
+             or:    on the recipient, run: x0x trust set <id of this agent> trusted   (also releases DMs already queued from that agent)"
         );
     }
 
@@ -1352,6 +1642,262 @@ mod tests {
         .await;
         assert!(
             rendered.contains("next:  on the recipient, run: x0x direct requests list"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn recipient_rejected_server_hint_is_printed_directly() {
+        let queued_hint = "the recipient holds this message pending their approval; do not resend (a resend queues a second copy); on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>";
+        let queued_body = serde_json::json!({
+            "ok": false,
+            "error": "recipient_rejected",
+            "reason": "queued_pending_approval",
+            "detail": "recipient rejected: queued_pending_approval",
+            "hint": queued_hint,
+        });
+        let queued_rendered =
+            error_from_body(reqwest::StatusCode::FORBIDDEN, &queued_body).to_string();
+        assert_eq!(
+            queued_rendered,
+            format!(
+                "recipient_rejected (HTTP 403, reason: queued_pending_approval)\n  \
+                 detail: recipient rejected: queued_pending_approval\n  \
+                 hint: {queued_hint}"
+            )
+        );
+        for fragment in [
+            "holds this message",
+            "do not resend",
+            "second copy",
+            "x0x direct requests list",
+            "x0x direct requests accept <id>",
+        ] {
+            assert!(
+                queued_rendered.contains(fragment),
+                "missing {fragment:?} in {queued_rendered}"
+            );
+        }
+
+        let unverified_hint = "this message was NOT held; on the recipient, run: x0x trust set <id of this agent> trusted (x0x agent shows the id) or grant dm; or on this side, run: x0x announce --include-user --consent (needs a user key) so subsequent sends queue pending approval";
+        let unverified_body = serde_json::json!({
+            "ok": false,
+            "error": "recipient_rejected",
+            "reason": "reject_unverified_sender",
+            "detail": "recipient rejected: reject_unverified_sender",
+            "hint": unverified_hint,
+        });
+        let unverified_rendered =
+            error_from_body(reqwest::StatusCode::FORBIDDEN, &unverified_body).to_string();
+        assert_eq!(
+            unverified_rendered,
+            format!(
+                "recipient_rejected (HTTP 403, reason: reject_unverified_sender)\n  \
+                 detail: recipient rejected: reject_unverified_sender\n  \
+                 hint: {unverified_hint}"
+            )
+        );
+        for fragment in [
+            "NOT held",
+            "x0x announce --include-user --consent",
+            "(needs a user key)",
+            "x0x trust set <id of this agent> trusted",
+            "(x0x agent shows the id)",
+            "grant dm",
+        ] {
+            assert!(
+                unverified_rendered.contains(fragment),
+                "missing {fragment:?} in {unverified_rendered}"
+            );
+        }
+
+        let whitespace_hint_body = serde_json::json!({
+            "ok": false,
+            "error": "recipient_rejected",
+            "reason": "queued_pending_approval",
+            "detail": "recipient rejected: queued_pending_approval",
+            "hint": "   ",
+        });
+        let fallback_rendered =
+            error_from_body(reqwest::StatusCode::FORBIDDEN, &whitespace_hint_body).to_string();
+        assert!(
+            fallback_rendered.contains("next:  on the recipient, run: x0x direct requests list"),
+            "empty/whitespace hint must fall back to recipient_gate_hint: {fallback_rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recipient_rejected_server_hint_through_response_body() {
+        let queued = rendered_error(
+            403,
+            r#"{"ok":false,"error":"recipient_rejected","reason":"queued_pending_approval","detail":"recipient rejected: queued_pending_approval","hint":"the recipient holds this message pending their approval; do not resend (a resend queues a second copy); on the recipient, run: x0x direct requests list, then: x0x direct requests accept <id>"}"#,
+            None,
+        )
+        .await;
+        for fragment in [
+            "do not resend",
+            "x0x direct requests list",
+            "x0x direct requests accept <id>",
+        ] {
+            assert!(
+                queued.contains(fragment),
+                "missing {fragment:?} in {queued}"
+            );
+        }
+
+        let unverified = rendered_error(
+            403,
+            r#"{"ok":false,"error":"recipient_rejected","reason":"reject_unverified_sender","detail":"recipient rejected: reject_unverified_sender","hint":"this message was NOT held; on the recipient, run: x0x trust set <id of this agent> trusted (x0x agent shows the id) or grant dm; or on this side, run: x0x announce --include-user --consent (needs a user key) so subsequent sends queue pending approval"}"#,
+            None,
+        )
+        .await;
+        for fragment in [
+            "x0x announce --include-user --consent",
+            "(needs a user key)",
+            "x0x trust set <id of this agent> trusted",
+            "(x0x agent shows the id)",
+        ] {
+            assert!(
+                unverified.contains(fragment),
+                "missing {fragment:?} in {unverified}"
+            );
+        }
+    }
+
+    #[test]
+    fn recipient_key_unavailable_404_prints_next_hint() {
+        let with_detail = serde_json::json!({
+            "ok": false,
+            "error": "recipient_key_unavailable",
+            "detail": "no capability advert cached for agent abcd",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::NOT_FOUND, &with_detail).to_string(),
+            "recipient_key_unavailable (HTTP 404)\n  \
+             detail: no capability advert cached for agent abcd\n  \
+             next: this is not a trust decision; the recipient's capability advert has not arrived yet — wait and send again (do not run 'x0x trust set')"
+        );
+
+        let without_detail = serde_json::json!({
+            "ok": false,
+            "error": "recipient_key_unavailable",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::NOT_FOUND, &without_detail).to_string(),
+            "recipient_key_unavailable (HTTP 404)\n  \
+             next: this is not a trust decision; the recipient's capability advert has not arrived yet — wait and send again (do not run 'x0x trust set')"
+        );
+
+        let non_404 = serde_json::json!({
+            "ok": false,
+            "error": "recipient_key_unavailable",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::CONFLICT, &non_404).to_string(),
+            "recipient_key_unavailable (HTTP 409)"
+        );
+    }
+
+    #[tokio::test]
+    async fn recipient_key_unavailable_404_hint_through_response_body() {
+        let rendered = rendered_error(
+            404,
+            r#"{"ok":false,"error":"recipient_key_unavailable","detail":"no capability advert cached"}"#,
+            None,
+        )
+        .await;
+        assert!(
+            rendered.contains("next: this is not a trust decision"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("do not run 'x0x trust set'"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn home_rename_404_provisioning_pending_prints_next_hint() {
+        let with_pr2721_hint = serde_json::json!({
+            "ok": false,
+            "error": "no Home provisioned",
+            "reason": "provisioning_pending",
+            "hint": "Home provisioning is waiting for owner sync; retry once `x0x home` shows state: local",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::NOT_FOUND, &with_pr2721_hint).to_string(),
+            "no Home provisioned (HTTP 404, reason: provisioning_pending)\n  \
+             next: Home provisioning is still waiting for owner sync; rename works once 'x0x home' shows state: local"
+        );
+
+        let reason_only = serde_json::json!({
+            "ok": false,
+            "error": "no Home provisioned",
+            "reason": "provisioning_pending",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::NOT_FOUND, &reason_only).to_string(),
+            "no Home provisioned (HTTP 404, reason: provisioning_pending)\n  \
+             next: Home provisioning is still waiting for owner sync; rename works once 'x0x home' shows state: local"
+        );
+
+        let plain_404 = serde_json::json!({
+            "ok": false,
+            "error": "no Home provisioned",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::NOT_FOUND, &plain_404).to_string(),
+            "no Home provisioned (HTTP 404)"
+        );
+
+        let other_reason = serde_json::json!({
+            "ok": false,
+            "error": "no Home provisioned",
+            "reason": "other",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::NOT_FOUND, &other_reason).to_string(),
+            "no Home provisioned (HTTP 404, reason: other)"
+        );
+
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::CONFLICT, &reason_only).to_string(),
+            "no Home provisioned (HTTP 409, reason: provisioning_pending)"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_rename_404_provisioning_pending_hint_through_response_body() {
+        let rendered = rendered_error(
+            404,
+            r#"{"ok":false,"error":"no Home provisioned","reason":"provisioning_pending"}"#,
+            None,
+        )
+        .await;
+        assert!(
+            rendered.contains(
+                "next: Home provisioning is still waiting for owner sync; rename works once 'x0x home' shows state: local"
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn owner_rider_requires_same_owner_prints_detail_and_hint() {
+        let body = serde_json::json!({
+            "ok": false,
+            "error": "owner_rider_requires_same_owner",
+            "detail": "owner-to-rider direct messages (--to-rider / target_sub_agent_id) require the same owner; the recipient daemon belongs to a different verified owner",
+            "hint": "for a rider on another owner's daemon, use: x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> <message> (POST /rider/dm/send)",
+        });
+        let rendered = error_from_body(reqwest::StatusCode::FORBIDDEN, &body).to_string();
+        assert!(
+            rendered.starts_with("owner_rider_requires_same_owner (HTTP 403)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("\n  detail: "), "{rendered}");
+        assert!(
+            rendered.contains("\n  hint: for a rider on another owner's daemon, use: x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> <message>"),
             "{rendered}"
         );
     }
@@ -1402,6 +1948,32 @@ mod tests {
         assert_eq!(
             override_req.timeout().copied(),
             Some(Duration::from_secs(125))
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_send_202_queued_is_returned_as_non_error() {
+        let client = DaemonClient {
+            client: reqwest::Client::new(),
+            base_url: "http://127.0.0.1:1".into(),
+            format: OutputFormat::Json,
+            api_token: None,
+            dump: false,
+            instance_dir: None,
+        };
+        let body = client
+            .handle_response(canned(
+                202,
+                r#"{"ok":true,"outcome":"queued","queued_after":"ack_timeout","logical_id":"auto:11111111-1111-4111-8111-111111111111","deliver_until_ms":1800000900000}"#,
+            ))
+            .await
+            .expect("202 queued must succeed as non-error");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["outcome"], "queued");
+        assert_eq!(body["queued_after"], "ack_timeout");
+        assert_eq!(
+            body["logical_id"],
+            "auto:11111111-1111-4111-8111-111111111111"
         );
     }
 
@@ -1814,5 +2386,875 @@ mod tests {
                 "msg: {msg}"
             );
         });
+    }
+
+    #[tokio::test]
+    async fn daemon_client_harnesses_contract_and_network_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = sock.read(&mut tmp).await.expect("read");
+                    assert!(n > 0, "unexpected EOF before headers");
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = sock.read(&mut tmp).await.expect("read body");
+                    assert!(n > 0, "unexpected EOF in body");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let req_line = head.lines().next().unwrap_or("").to_string();
+                let auth_ok = head
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer owner-secret-tok"));
+                assert!(auth_ok, "missing owner bearer auth in:\n{head}");
+                let body =
+                    String::from_utf8_lossy(&buf[header_end..header_end + content_len]).to_string();
+                captured.push((req_line.clone(), body));
+
+                let resp_json = if req_line.starts_with("POST /owner/harnesses ") {
+                    r#"{"ok":true,"harness":{"label":"claude","wake_delay_secs":5,"max_wakes_per_hour":6,"max_wakes_per_day":40}}"#
+                } else if req_line.starts_with("GET /owner/harnesses ") {
+                    r#"{"ok":true,"harnesses":[{"label":"claude","wake_delay_secs":5,"max_wakes_per_hour":6,"max_wakes_per_day":40}]}"#
+                } else {
+                    panic!("unexpected request line: {req_line}");
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+            captured
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_url = format!("http://{addr}");
+        let client = DaemonClient::new_in(
+            None,
+            Some(&base_url),
+            Some("owner-secret-tok"),
+            dir.path(),
+            OutputFormat::Json,
+        )
+        .expect("client");
+
+        let post_resp = client
+            .post(
+                "/owner/harnesses",
+                &serde_json::json!({
+                    "label": "claude",
+                    "sub_agent_id": "aa".repeat(32),
+                    "group_id": "g1",
+                    "bin": "claude",
+                    "auto_wake": true
+                }),
+            )
+            .await
+            .expect("POST /owner/harnesses");
+        assert_eq!(post_resp["harness"]["wake_delay_secs"], 5);
+
+        let list_resp = client
+            .get("/owner/harnesses")
+            .await
+            .expect("GET /owner/harnesses");
+        assert_eq!(list_resp["harnesses"][0]["wake_delay_secs"], 5);
+        assert_eq!(list_resp["harnesses"][0]["max_wakes_per_hour"], 6);
+        assert_eq!(list_resp["harnesses"][0]["max_wakes_per_day"], 40);
+
+        let captured = server.await.expect("server join");
+        assert!(captured[0].0.starts_with("POST /owner/harnesses "));
+        let posted: serde_json::Value = serde_json::from_str(&captured[0].1).expect("json body");
+        assert_eq!(posted["label"], "claude");
+        assert!(captured[1].0.starts_with("GET /owner/harnesses "));
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let dead_addr = dead_listener.local_addr().expect("addr");
+        drop(dead_listener);
+        let dead_url = format!("http://{dead_addr}");
+        let dead_client = DaemonClient::new_in(
+            None,
+            Some(&dead_url),
+            Some("owner-secret-tok"),
+            dir.path(),
+            OutputFormat::Json,
+        )
+        .expect("dead client");
+        let err = dead_client
+            .post(
+                "/owner/harnesses",
+                &serde_json::json!({ "label": "claude" }),
+            )
+            .await
+            .expect_err("closed port must return error");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("request failed")
+                || msg.contains("Connection refused")
+                || msg.contains("connect"),
+            "unexpected network failure error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_harnesses_sdk_contract_and_network_failures() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for idx in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = match idx {
+                    0 => {
+                        assert!(req.starts_with("POST /owner/harnesses "), "{req}");
+                        assert!(
+                            req.contains("authorization: Bearer sdk-test-token")
+                                || req.contains("Authorization: Bearer sdk-test-token"),
+                            "{req}"
+                        );
+                        assert!(req.contains("max_wakes_per_hour"), "{req}");
+                        assert!(req.contains("max_wakes_per_day"), "{req}");
+                        assert!(req.contains("max_foreign_wakes_per_sender_hour"), "{req}");
+                        assert!(req.contains("max_foreign_wakes_per_sender_day"), "{req}");
+                        assert!(req.contains("foreign_sender_overrides"), "{req}");
+                        (
+                            "200 OK",
+                            r#"{"ok":true,"harness":{"label":"claude","allow_foreign_wake":true,"foreign_wake_profile":"text_only","max_wakes_per_hour":30,"max_wakes_per_day":200,"max_foreign_wakes_per_sender_hour":2,"max_foreign_wakes_per_sender_day":10,"foreign_sender_overrides":[{"sender_agent_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","max_wakes_per_hour":20,"max_wakes_per_day":100}]}}"#,
+                        )
+                    }
+                    1 => {
+                        assert!(req.starts_with("GET /owner/harnesses "), "{req}");
+                        (
+                            "200 OK",
+                            r#"{"ok":true,"harnesses":[{"label":"claude","allow_foreign_wake":true,"foreign_wake_profile":"text_only","max_wakes_per_hour":30,"max_wakes_per_day":200,"max_foreign_wakes_per_sender_hour":2,"max_foreign_wakes_per_sender_day":10,"foreign_sender_overrides":[{"sender_agent_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","max_wakes_per_hour":20,"max_wakes_per_day":100}]}]}"#,
+                        )
+                    }
+                    2 => {
+                        assert!(req.starts_with("POST /owner/harnesses "), "{req}");
+                        (
+                            "403 Forbidden",
+                            r#"{"ok":false,"error":"owner-admin endpoints require the durable API token"}"#,
+                        )
+                    }
+                    _ => {
+                        // Drop immediately without HTTP response to simulate network reset/drop.
+                        drop(sock);
+                        continue;
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DaemonClient::new_in(
+            None,
+            Some(&format!("http://{addr}")),
+            Some("sdk-test-token"),
+            dir.path(),
+            OutputFormat::Json,
+        )
+        .unwrap();
+
+        let post_resp = client
+            .post(
+                "/owner/harnesses",
+                &serde_json::json!({
+                    "label": "claude",
+                    "sub_agent_id": "aa".repeat(32),
+                    "group_id": "g1",
+                    "bin": "claude",
+                    "max_wakes_per_hour": 30,
+                    "max_wakes_per_day": 200,
+                    "max_foreign_wakes_per_sender_hour": 2,
+                    "max_foreign_wakes_per_sender_day": 10,
+                    "foreign_sender_overrides": [{
+                        "sender_agent_id": "bb".repeat(32),
+                        "max_wakes_per_hour": 20,
+                        "max_wakes_per_day": 100,
+                    }],
+                }),
+            )
+            .await
+            .expect("POST /owner/harnesses succeeds");
+        assert_eq!(post_resp["ok"], true);
+        assert_eq!(post_resp["harness"]["allow_foreign_wake"], true);
+        assert_eq!(post_resp["harness"]["foreign_wake_profile"], "text_only");
+        assert_eq!(post_resp["harness"]["max_wakes_per_hour"], 30);
+        assert_eq!(post_resp["harness"]["max_wakes_per_day"], 200);
+        assert_eq!(post_resp["harness"]["max_foreign_wakes_per_sender_hour"], 2);
+        assert_eq!(post_resp["harness"]["max_foreign_wakes_per_sender_day"], 10);
+        assert_eq!(
+            post_resp["harness"]["foreign_sender_overrides"][0]["max_wakes_per_hour"],
+            20
+        );
+
+        let list_resp = client
+            .get("/owner/harnesses")
+            .await
+            .expect("GET /owner/harnesses succeeds");
+        assert_eq!(list_resp["harnesses"][0]["label"], "claude");
+        assert_eq!(
+            list_resp["harnesses"][0]["max_foreign_wakes_per_sender_day"],
+            10
+        );
+        assert_eq!(
+            list_resp["harnesses"][0]["foreign_sender_overrides"][0]["max_wakes_per_day"],
+            100
+        );
+
+        let err_403 = client
+            .post("/owner/harnesses", &serde_json::json!({"label": "claude"}))
+            .await
+            .expect_err("403 must surface error");
+        assert!(err_403.to_string().contains("403"), "{err_403}");
+
+        let err_drop = client
+            .get("/owner/harnesses")
+            .await
+            .expect_err("dropped connection must fail cleanly");
+        assert!(!err_drop.to_string().is_empty());
+
+        server.await.unwrap();
+
+        // Closed loopback port fails cleanly.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let closed_client = DaemonClient::new_in(
+            None,
+            Some(&format!("http://{closed_addr}")),
+            Some("sdk-test-token"),
+            dir.path(),
+            OutputFormat::Json,
+        )
+        .unwrap();
+        let err_closed = closed_client
+            .get("/owner/harnesses")
+            .await
+            .expect_err("unreachable loopback port must fail cleanly");
+        assert!(!err_closed.to_string().is_empty());
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, serde_json::Value) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = socket.read(&mut chunk).await.expect("read");
+            assert!(n > 0, "unexpected EOF before headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let request_line = headers.lines().next().unwrap_or_default().to_string();
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| val.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = socket.read(&mut chunk).await.expect("read body");
+            assert!(n > 0, "unexpected EOF in body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body_bytes = &buf[header_end..header_end + content_len];
+        let body = if body_bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(body_bytes).expect("json body")
+        };
+        (request_line, body)
+    }
+
+    async fn spawn_mock_grant_server(
+        status: u16,
+        resp_body: serde_json::Value,
+    ) -> (
+        String,
+        tokio::sync::oneshot::Receiver<(String, serde_json::Value)>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let req = read_http_request(&mut socket).await;
+            let _ = tx.send(req);
+            let payload = serde_json::to_vec(&resp_body).expect("encode resp");
+            let reason = match status {
+                200 => "OK",
+                400 => "Bad Request",
+                403 => "Forbidden",
+                409 => "Conflict",
+                _ => "Error",
+            };
+            let head = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            socket.write_all(&payload).await.expect("write body");
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[tokio::test]
+    async fn daemon_client_issue_dm_grant_roundtrips_additive_fields() {
+        let user_id = "aa".repeat(32);
+        let skipped_id = "dd".repeat(32);
+        let resp_json = serde_json::json!({
+            "ok": true,
+            "grant": {"grant_id": "11".repeat(32)},
+            "delivery": [{"agent": "22".repeat(32), "delivered": true, "queued": false, "envelope": "v1"}],
+            "user_identity_consented": false,
+            "warning": "user identity is not announced",
+            "skipped_agents": [{"agent_id": skipped_id, "reason": "certificate_not_in_cache"}],
+            "released_count": 3,
+        });
+        let (base_url, rx) = spawn_mock_grant_server(200, resp_json).await;
+        let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).expect("client");
+
+        let resp = client
+            .issue_dm_grant(
+                DmGrantGrantee::User(user_id.clone()),
+                DmGrantOptions::default(),
+            )
+            .await
+            .expect("issue_dm_grant");
+
+        let (req_line, sent_body) = rx.await.expect("req");
+        assert!(req_line.starts_with("POST /grants "), "{req_line}");
+        assert_eq!(sent_body["grantee_user"], user_id);
+        assert_eq!(sent_body["all_own_agents"], true);
+        assert!(sent_body.get("agents").is_none(), "{sent_body}");
+        assert_eq!(sent_body["caps"], serde_json::json!(["dm"]));
+        assert_eq!(sent_body["ttl_secs"], MAX_SHARE_GRANT_LIFETIME_SECS);
+        assert!(sent_body.get("include_names").is_none(), "{sent_body}");
+
+        assert!(resp.ok);
+        assert_eq!(resp.user_identity_consented, Some(false));
+        assert_eq!(
+            resp.warning.as_deref(),
+            Some("user identity is not announced")
+        );
+        assert_eq!(
+            resp.skipped_agents,
+            vec![SkippedOwnAgent {
+                agent_id: skipped_id,
+                reason: "certificate_not_in_cache".to_string(),
+            }]
+        );
+        assert_eq!(resp.released_count, Some(3));
+    }
+
+    #[tokio::test]
+    async fn daemon_client_issue_dm_grant_deserializes_legacy_daemon_response_without_additive_fields(
+    ) {
+        let agent_id = "bb".repeat(32);
+        let own_agent = "ee".repeat(32);
+        let legacy_resp = serde_json::json!({
+            "ok": true,
+            "grant": {"grant_id": "33".repeat(32)},
+            "delivery": [],
+        });
+        let (base_url, rx) = spawn_mock_grant_server(200, legacy_resp).await;
+        let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).expect("client");
+
+        let resp = client
+            .issue_dm_grant(
+                DmGrantGrantee::Agent(agent_id.clone()),
+                DmGrantOptions {
+                    all_own_agents: false,
+                    agents: vec![own_agent.clone()],
+                    harnesses: Vec::new(),
+                    ttl_secs: 3600,
+                    deliver_to: vec![],
+                    include_names: false,
+                },
+            )
+            .await
+            .expect("legacy response");
+
+        let (_req_line, sent_body) = rx.await.expect("req");
+        assert_eq!(sent_body["grantee_agent"], agent_id);
+        assert_eq!(sent_body["agents"], serde_json::json!([own_agent]));
+        assert!(sent_body.get("all_own_agents").is_none(), "{sent_body}");
+        assert_eq!(sent_body["include_names"], false);
+
+        assert!(resp.ok);
+        assert_eq!(resp.user_identity_consented, None);
+        assert_eq!(resp.warning, None);
+        assert!(resp.skipped_agents.is_empty());
+        assert_eq!(resp.released_count, None);
+    }
+
+    #[tokio::test]
+    async fn daemon_client_issue_dm_grant_with_harnesses_resolves_via_owner_harnesses_and_includes_in_agents(
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let user_id = "aa".repeat(32);
+        let claude_sub = "44".repeat(32);
+        let claude_sub_srv = claude_sub.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut recorded = Vec::new();
+            for idx in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let req = read_http_request(&mut socket).await;
+                recorded.push(req);
+                let payload = if idx == 0 {
+                    serde_json::to_vec(&serde_json::json!({
+                        "ok": true,
+                        "harnesses": [
+                            {"label": "claude", "sub_agent_id": claude_sub_srv, "allow_foreign_wake": true, "foreign_wake_profile": "text_only"},
+                            {"label": "other", "sub_agent_id": "55".repeat(32), "allow_foreign_wake": false, "foreign_wake_profile": "off"},
+                        ]
+                    }))
+                    .expect("encode")
+                } else {
+                    serde_json::to_vec(&serde_json::json!({
+                        "ok": true,
+                        "grant": {"grant_id": "11".repeat(32)},
+                        "delivery": [],
+                        "released_count": 2,
+                    }))
+                    .expect("encode")
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                socket.write_all(head.as_bytes()).await.expect("write head");
+                socket.write_all(&payload).await.expect("write body");
+                let _ = socket.shutdown().await;
+            }
+            let _ = tx.send(recorded);
+        });
+
+        let client = DaemonClient::new(None, Some(&format!("http://{addr}")), OutputFormat::Json)
+            .expect("client");
+        let resp = client
+            .issue_dm_grant(
+                DmGrantGrantee::User(user_id.clone()),
+                DmGrantOptions {
+                    harnesses: vec!["claude".to_string()],
+                    ..DmGrantOptions::default()
+                },
+            )
+            .await
+            .expect("issue_dm_grant with harness");
+
+        let recorded = rx.await.expect("recorded");
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            recorded[0].0.starts_with("GET /owner/harnesses "),
+            "{}",
+            recorded[0].0
+        );
+        assert!(
+            recorded[1].0.starts_with("POST /grants "),
+            "{}",
+            recorded[1].0
+        );
+        assert_eq!(recorded[1].1["grantee_user"], user_id);
+        assert_eq!(recorded[1].1["all_own_agents"], true);
+        assert_eq!(recorded[1].1["agents"], serde_json::json!([claude_sub]));
+        assert_eq!(recorded[1].1["caps"], serde_json::json!(["dm"]));
+        assert_eq!(resp.released_count, Some(2));
+    }
+
+    #[tokio::test]
+    async fn daemon_client_issue_dm_grant_with_unknown_harness_label_errors_without_posting_grant()
+    {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let paths_srv = Arc::clone(&paths);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let (req_line, _) = read_http_request(&mut socket).await;
+            paths_srv.lock().expect("lock").push(req_line);
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "harnesses": [
+                    {"label": "claude", "sub_agent_id": "44".repeat(32), "allow_foreign_wake": true, "foreign_wake_profile": "text_only"},
+                ]
+            }))
+            .expect("encode");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            socket.write_all(&payload).await.expect("write body");
+            let _ = socket.shutdown().await;
+        });
+
+        let client = DaemonClient::new(None, Some(&format!("http://{addr}")), OutputFormat::Json)
+            .expect("client");
+        let err = client
+            .issue_dm_grant(
+                DmGrantGrantee::User("aa".repeat(32)),
+                DmGrantOptions {
+                    harnesses: vec!["missing-bot".to_string()],
+                    ..DmGrantOptions::default()
+                },
+            )
+            .await
+            .expect_err("unknown harness label must fail");
+        server.await.expect("server");
+        let msg = err.to_string();
+        assert!(msg.contains("missing-bot"), "{msg}");
+        assert!(msg.contains("claude"), "{msg}");
+        let seen = paths.lock().expect("lock").clone();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].starts_with("GET /owner/harnesses "), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn daemon_client_issue_dm_grant_surfaces_http_and_network_errors() {
+        let user_id = "aa".repeat(32);
+        for (status, msg) in [
+            (400, "unknown field all_own_agents"),
+            (403, "durable token required"),
+            (409, "missing owner identity"),
+        ] {
+            let (base_url, _rx) =
+                spawn_mock_grant_server(status, serde_json::json!({"ok": false, "error": msg}))
+                    .await;
+            let client =
+                DaemonClient::new(None, Some(&base_url), OutputFormat::Json).expect("client");
+            let err = client
+                .issue_dm_grant(
+                    DmGrantGrantee::User(user_id.clone()),
+                    DmGrantOptions::default(),
+                )
+                .await
+                .expect_err("HTTP error must fail");
+            assert!(err.to_string().contains(msg), "status {status}: {err}");
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let dead_addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let client = DaemonClient::new(
+            None,
+            Some(&format!("http://{dead_addr}")),
+            OutputFormat::Json,
+        )
+        .expect("client");
+        let err = client
+            .issue_dm_grant(DmGrantGrantee::User(user_id), DmGrantOptions::default())
+            .await
+            .expect_err("unreachable daemon must fail");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[tokio::test]
+    async fn daemon_client_resolve_harnesses_parses_foreign_wake_profile_and_checks_enabled() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let (req_line, _) = read_http_request(&mut socket).await;
+            assert!(req_line.starts_with("GET /owner/harnesses "), "{req_line}");
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "harnesses": [
+                    {
+                        "label": "claude",
+                        "sub_agent_id": "44".repeat(32),
+                        "allow_foreign_wake": true,
+                        "foreign_wake_profile": "text_only",
+                    },
+                    {
+                        "label": "profile-off",
+                        "sub_agent_id": "55".repeat(32),
+                        "allow_foreign_wake": true,
+                        "foreign_wake_profile": "off",
+                    },
+                    {
+                        "label": "master-off",
+                        "sub_agent_id": "66".repeat(32),
+                        "allow_foreign_wake": false,
+                        "foreign_wake_profile": "text_only",
+                    },
+                    {
+                        "label": "legacy",
+                        "sub_agent_id": "77".repeat(32),
+                    },
+                ]
+            }))
+            .expect("encode");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            socket.write_all(&payload).await.expect("write body");
+            let _ = socket.shutdown().await;
+        });
+
+        let client = DaemonClient::new(None, Some(&format!("http://{addr}")), OutputFormat::Json)
+            .expect("client");
+        let resolved = client
+            .resolve_harnesses(&[
+                "claude".to_string(),
+                "profile-off".to_string(),
+                "master-off".to_string(),
+                "legacy".to_string(),
+            ])
+            .await
+            .expect("resolve_harnesses");
+        server.await.expect("server");
+
+        assert_eq!(resolved.len(), 4);
+        assert!(resolved[0].is_foreign_wake_enabled());
+        assert_eq!(
+            resolved[0].foreign_wake_profile.as_deref(),
+            Some("text_only")
+        );
+        assert!(!resolved[1].is_foreign_wake_enabled());
+        assert_eq!(resolved[1].foreign_wake_profile.as_deref(), Some("off"));
+        assert!(!resolved[2].is_foreign_wake_enabled());
+        assert!(!resolved[3].is_foreign_wake_enabled());
+        assert_eq!(resolved[3].foreign_wake_profile, None);
+    }
+
+    #[tokio::test]
+    async fn daemon_client_resolve_harnesses_handles_http_and_network_failures() {
+        use tokio::io::AsyncWriteExt;
+
+        async fn serve_once(status: &'static str, body: Vec<u8>) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let (req_line, _) = read_http_request(&mut socket).await;
+                assert!(req_line.starts_with("GET /owner/harnesses "), "{req_line}");
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.expect("write head");
+                socket.write_all(&body).await.expect("write body");
+                let _ = socket.shutdown().await;
+            });
+            format!("http://{addr}")
+        }
+
+        // 403 Forbidden (both direct resolve_harnesses and verifying issue_dm_grant never calls POST /grants).
+        let url_403 = serve_once(
+            "403 Forbidden",
+            serde_json::to_vec(&serde_json::json!({"ok": false, "error": "owner token required"}))
+                .unwrap(),
+        )
+        .await;
+        let client_403 = DaemonClient::new(None, Some(&url_403), OutputFormat::Json).unwrap();
+        let err = client_403
+            .issue_dm_grant(
+                DmGrantGrantee::User("aa".repeat(32)),
+                DmGrantOptions {
+                    harnesses: vec!["claude".to_string()],
+                    ..DmGrantOptions::default()
+                },
+            )
+            .await
+            .expect_err("403 from GET /owner/harnesses must abort before POST /grants");
+        assert!(err.to_string().contains("owner token required"), "{err}");
+
+        // 500 Internal Server Error.
+        let url_500 = serve_once(
+            "500 Internal Server Error",
+            serde_json::to_vec(&serde_json::json!({"ok": false, "error": "registry read failed"}))
+                .unwrap(),
+        )
+        .await;
+        let client_500 = DaemonClient::new(None, Some(&url_500), OutputFormat::Json).unwrap();
+        let err = client_500
+            .resolve_harnesses(&["claude".to_string()])
+            .await
+            .expect_err("500 must fail");
+        assert!(err.to_string().contains("registry read failed"), "{err}");
+
+        // Malformed JSON body.
+        let url_bad_json = serve_once("200 OK", b"{not valid json".to_vec()).await;
+        let client_bad_json =
+            DaemonClient::new(None, Some(&url_bad_json), OutputFormat::Json).unwrap();
+        assert!(client_bad_json
+            .resolve_harnesses(&["claude".to_string()])
+            .await
+            .is_err());
+
+        // Valid JSON missing `harnesses` array.
+        let url_missing_arr = serve_once(
+            "200 OK",
+            serde_json::to_vec(&serde_json::json!({"ok": true})).unwrap(),
+        )
+        .await;
+        let client_missing_arr =
+            DaemonClient::new(None, Some(&url_missing_arr), OutputFormat::Json).unwrap();
+        let err = client_missing_arr
+            .resolve_harnesses(&["claude".to_string()])
+            .await
+            .expect_err("missing harnesses array must fail");
+        assert!(err.to_string().contains("missing harnesses array"), "{err}");
+
+        // Connection refused / closed port.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let dead_addr = dead_listener.local_addr().expect("addr");
+        drop(dead_listener);
+        let dead_client = DaemonClient::new(
+            None,
+            Some(&format!("http://{dead_addr}")),
+            OutputFormat::Json,
+        )
+        .unwrap();
+        assert!(dead_client
+            .resolve_harnesses(&["claude".to_string()])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn events_stream_and_direct_events_stream_reconnect_with_backfill() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let paths_srv = Arc::clone(&recorded_paths);
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let attempt_srv = Arc::clone(&attempt);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                paths_srv.lock().unwrap().push(path.clone());
+                let idx = attempt_srv.fetch_add(1, Ordering::SeqCst);
+                let sse_body = if idx == 0 {
+                    // Simulate abrupt connection drop after live marker.
+                    "event: live\ndata: {}\n\n"
+                } else if path.starts_with("/direct/events") {
+                    "event: direct.request\ndata: {\"id\":\"req-1\"}\n\nevent: live\ndata: {}\n\n"
+                } else {
+                    "event: group.join_request\ndata: {\"type\":\"group.join_request\",\"data\":{\"request_id\":\"jr-1\"}}\n\nevent: live\ndata: {\"type\":\"live\",\"data\":{}}\n\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+
+        let first = client.direct_events_stream(Some(50), false).await.unwrap();
+        let body1 = first.text().await.unwrap();
+        assert!(body1.contains("event: live"));
+
+        let reconnected_direct = client.direct_events_stream(Some(50), false).await.unwrap();
+        let body2 = reconnected_direct.text().await.unwrap();
+        assert!(body2.contains("event: direct.request"));
+        assert!(body2.contains("req-1"));
+
+        let reconnected_events = client.events_stream(Some(25)).await.unwrap();
+        let body3 = reconnected_events.text().await.unwrap();
+        assert!(body3.contains("event: group.join_request"));
+        assert!(body3.contains("jr-1"));
+
+        srv.await.unwrap();
+        let paths = recorded_paths.lock().unwrap().clone();
+        assert_eq!(
+            paths,
+            vec![
+                "/direct/events?backfill=50".to_string(),
+                "/direct/events?backfill=50".to_string(),
+                "/events?backfill=25".to_string(),
+            ]
+        );
     }
 }

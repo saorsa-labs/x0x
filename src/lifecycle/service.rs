@@ -24,15 +24,15 @@ use crate::cli::commands::purge::{
 use crate::cli::{DaemonClient, OutputFormat};
 
 /// Bounded timeout for doctor's first `/health` probe (matches `ensure_running`).
-const DOCTOR_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const DOCTOR_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Doctor's single `/health` fetch, shared by the connectivity check and
 /// the #1354 bundle's `health` section (#1997 review). `?detail=redacted`
 /// asks the daemon for the redacted-audience body — reason sentences that
 /// name the crossed bound, not the measurement — so the bundle embeds
 /// exactly what a non-loopback unauthenticated caller gets. The
-/// connectivity check only reads fields identical under redaction
-/// (`status`, `peers`, `degraded_reason`).
+/// connectivity check only reads top-level fields untouched by redaction
+/// (`status`, `peers`, `send_ready_peers`, `uptime_secs`, `degraded_reason`).
 const DOCTOR_HEALTH_PATH: &str = "/health?detail=redacted";
 
 /// The status `x0x start --foreground` exits with after x0xd stops where the
@@ -239,7 +239,7 @@ pub(crate) struct DoctorCheck {
 }
 
 impl DoctorCheck {
-    fn ok_with(detail: impl Into<String>, evidence: serde_json::Value) -> Self {
+    pub(crate) fn ok_with(detail: impl Into<String>, evidence: serde_json::Value) -> Self {
         Self {
             status: DoctorCheckStatus::Ok,
             detail: detail.into(),
@@ -247,7 +247,7 @@ impl DoctorCheck {
         }
     }
 
-    fn warn(detail: impl Into<String>, evidence: Option<serde_json::Value>) -> Self {
+    pub(crate) fn warn(detail: impl Into<String>, evidence: Option<serde_json::Value>) -> Self {
         Self {
             status: DoctorCheckStatus::Warn,
             detail: detail.into(),
@@ -262,13 +262,22 @@ impl DoctorCheck {
             evidence: None,
         }
     }
+
+    fn fail_with(detail: impl Into<String>, evidence: serde_json::Value) -> Self {
+        Self {
+            status: DoctorCheckStatus::Fail,
+            detail: detail.into(),
+            evidence: Some(evidence),
+        }
+    }
 }
 
 /// Machine-readable `x0x doctor` summary (#1382 / M1).
 ///
-/// Fields are the four local health signals named by #1167: connectivity,
-/// key health, store integrity and upgrade state. `ok` is false when any
-/// check is `fail`; warnings alone keep `ok` true (exit zero).
+/// Fields are the four local health signals named by #1167 — connectivity,
+/// key health, store integrity and upgrade state — plus the additive
+/// `supervisor` check (#2696). `ok` is false when any check is `fail`;
+/// warnings alone keep `ok` true (exit zero).
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct DoctorReport {
     pub(crate) ok: bool,
@@ -276,6 +285,7 @@ pub(crate) struct DoctorReport {
     pub(crate) key_health: DoctorCheck,
     pub(crate) store_integrity: DoctorCheck,
     pub(crate) upgrade: DoctorCheck,
+    pub(crate) supervisor: DoctorCheck,
 }
 
 impl DoctorReport {
@@ -284,16 +294,24 @@ impl DoctorReport {
         key_health: DoctorCheck,
         store_integrity: DoctorCheck,
         upgrade: DoctorCheck,
+        supervisor: DoctorCheck,
     ) -> Self {
-        let ok = ![&connectivity, &key_health, &store_integrity, &upgrade]
-            .iter()
-            .any(|c| c.status == DoctorCheckStatus::Fail);
+        let ok = ![
+            &connectivity,
+            &key_health,
+            &store_integrity,
+            &upgrade,
+            &supervisor,
+        ]
+        .iter()
+        .any(|c| c.status == DoctorCheckStatus::Fail);
         Self {
             ok,
             connectivity,
             key_health,
             store_integrity,
             upgrade,
+            supervisor,
         }
     }
 
@@ -303,7 +321,7 @@ impl DoctorReport {
     }
 }
 
-/// Collect the four doctor checks against a live (or mock) daemon.
+/// Collect the doctor checks against a live (or mock) daemon.
 ///
 /// `health` is doctor's single `/health` fetch (shared with the #1354
 /// bundle): `Ok` body feeds the connectivity check, `Err` is the
@@ -330,8 +348,16 @@ pub(crate) async fn collect_doctor_report(
     } else {
         down_upgrade_check(client.instance_dir())
     };
+    let supervisor =
+        crate::lifecycle::supervisor::supervisor_check_async(client.instance_dir()).await;
 
-    DoctorReport::from_checks(connectivity, key_health, store_integrity, upgrade)
+    DoctorReport::from_checks(
+        connectivity,
+        key_health,
+        store_integrity,
+        upgrade,
+        supervisor,
+    )
 }
 
 /// The upgrade check while the daemon is unreachable: the stable
@@ -365,8 +391,8 @@ fn autostart_missing_daemon_check(instance_dir: &std::path::Path) -> Option<Doct
 
 /// The instance a data directory name belongs to: `Some(None)` for the
 /// default `x0x`, `Some(Some(name))` for `x0x-<name>`, `None` for another.
-#[cfg(any(test, target_os = "macos"))]
-fn instance_of_data_dir(dir_name: &str) -> Option<Option<&str>> {
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+pub(crate) fn instance_of_data_dir(dir_name: &str) -> Option<Option<&str>> {
     match dir_name {
         "x0x" => Some(None),
         other => other
@@ -504,14 +530,21 @@ fn check_connectivity(health: &Result<serde_json::Value>) -> DoctorCheck {
                 .get("status")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            let peers = val.get("peers").and_then(|v| v.as_u64()).unwrap_or(0);
-            let detail = format!("{status}, {peers} peers");
+            let peers = val.get("peers").and_then(|v| v.as_u64());
+            let send_ready_peers = val.get("send_ready_peers").and_then(|v| v.as_u64());
+            let peer_count = peers.unwrap_or(0);
+            let detail = format!("{status}, {peer_count} peers");
             let evidence = serde_json::json!({
                 "status": status,
-                "peers": peers,
+                "peers": peer_count,
                 "degraded_reason": val.get("degraded_reason").cloned().unwrap_or(serde_json::Value::Null),
             });
             match status {
+                "healthy" | "ok" | "connected"
+                    if peers == Some(0) || send_ready_peers == Some(0) =>
+                {
+                    DoctorCheck::warn(warming_up_detail(&detail, val), Some(evidence))
+                }
                 "healthy" | "ok" | "connected" => DoctorCheck::ok_with(detail, evidence),
                 "degraded" => DoctorCheck::warn(detail, Some(evidence)),
                 other => DoctorCheck::fail(format!("health status {other}")),
@@ -519,6 +552,18 @@ fn check_connectivity(health: &Result<serde_json::Value>) -> DoctorCheck {
         }
         Err(e) => DoctorCheck::fail(format!("daemon not reachable: {e:#}")),
     }
+}
+
+fn warming_up_detail(base_detail: &str, health: &serde_json::Value) -> String {
+    let uptime = health
+        .get("uptime_secs")
+        .and_then(|v| v.as_u64())
+        .map(|secs| format!(" ({secs}s after start)"))
+        .unwrap_or_default();
+    format!(
+        "warming up: {base_detail}{uptime}, no send-ready peer yet; direct messages may fail \
+         until a peer connects. Run doctor again in a minute"
+    )
 }
 
 async fn check_key_health(client: &DaemonClient) -> DoctorCheck {
@@ -841,6 +886,7 @@ fn write_doctor_text(report: &DoctorReport, out: &mut dyn Write) -> Result<()> {
         ("Key health", &report.key_health),
         ("Store integrity", &report.store_integrity),
         ("Upgrade", &report.upgrade),
+        ("Supervisor", &report.supervisor),
     ] {
         let label = match check.status {
             DoctorCheckStatus::Ok => "OK",
@@ -858,8 +904,9 @@ fn write_doctor_text(report: &DoctorReport, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-/// Four-check failure summary when the daemon cannot be addressed at all
-/// (named instance with no `api.port`, or equivalent discovery failure).
+/// Five-check summary when the daemon cannot be addressed at all
+/// (named instance with no `api.port`, or equivalent discovery failure):
+/// the four daemon checks fail while `supervisor` stays non-failing.
 pub(crate) fn unreachable_doctor_report(detail: impl Into<String>) -> DoctorReport {
     let detail = detail.into();
     DoctorReport::from_checks(
@@ -867,6 +914,7 @@ pub(crate) fn unreachable_doctor_report(detail: impl Into<String>) -> DoctorRepo
         DoctorCheck::fail("skipped: daemon unreachable"),
         DoctorCheck::fail("skipped: daemon unreachable"),
         DoctorCheck::fail("skipped: daemon unreachable"),
+        crate::lifecycle::supervisor::supervisor_check(None),
     )
 }
 
@@ -898,7 +946,8 @@ pub(crate) fn finish_doctor_write(
 /// exists. Still emits the JSON/text summary; does not fall back to default.
 /// With `bundle` (the raw `--bundle` flag value), also writes the diagnostic
 /// bundle (#1354) — its `health` section records the discovery failure, its
-/// `doctor` section is the four-fail unreachable report (including the
+/// `doctor` section is the five-check unreachable report (four daemon checks
+/// fail plus `supervisor`; including the
 /// launcher-refusal check from #2019 when a refusal record is present).
 pub fn doctor_unreachable(
     format: OutputFormat,
@@ -919,13 +968,59 @@ pub(crate) fn doctor_unreachable_with_output(
     bundle: Option<Option<&Path>>,
     out: &mut dyn Write,
 ) -> Result<()> {
+    let key_path = match name {
+        Some(instance) => crate::cli::commands::user_id::instance_user_key_path(instance).ok(),
+        None => crate::cli::commands::user_id::default_user_key_path().ok(),
+    };
+    doctor_unreachable_with_key_path(format, name, err, bundle, key_path.as_deref(), out)
+}
+
+fn down_key_health_check(key_path: &Path, name: Option<&str>) -> Option<DoctorCheck> {
+    let owner_path = x0x_identity::profile::OwnerProfile::path_for_key(key_path);
+    let owner_bytes = std::fs::read(&owner_path).ok()?;
+    let owner: x0x_identity::profile::OwnerProfile = serde_json::from_slice(&owner_bytes).ok()?;
+    let key_bytes = std::fs::read(key_path).ok()?;
+    let keypair = x0x_identity::storage::deserialize_user_keypair(&key_bytes).ok()?;
+    let key_user_id = hex::encode(keypair.user_id().as_bytes());
+    if owner.user_id == key_user_id {
+        return None;
+    }
+    let sel = name.map(|n| format!(" --name {n}")).unwrap_or_default();
+    Some(DoctorCheck::fail_with(
+        format!(
+            "owner.json ({}) disagrees with {} ({}); run `x0x{sel} user-id adopt` to adopt the key on disk",
+            owner.user_id,
+            key_path.display(),
+            key_user_id
+        ),
+        serde_json::json!({
+            "owner_user_id": owner.user_id,
+            "key_user_id": key_user_id,
+            "user_key_path": key_path,
+            "owner_profile_path": owner_path,
+        }),
+    ))
+}
+
+pub(crate) fn doctor_unreachable_with_key_path(
+    format: OutputFormat,
+    name: Option<&str>,
+    err: &anyhow::Error,
+    bundle: Option<Option<&Path>>,
+    key_path: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<()> {
     let detail = format!("daemon not reachable: {err:#}");
     let mut report = unreachable_doctor_report(detail.clone());
+    if let Some(check) = key_path.and_then(|path| down_key_health_check(path, name)) {
+        report.key_health = check;
+    }
     let instance_dir = dirs::data_dir().map(|data| match name {
         Some(name) => data.join(format!("x0x-{name}")),
         None => data.join("x0x"),
     });
     report.upgrade = down_upgrade_check(instance_dir.as_deref());
+    report.supervisor = crate::lifecycle::supervisor::supervisor_check(instance_dir.as_deref());
     let bundle_err = (|| -> Result<()> {
         if let Some(target) = resolve_doctor_bundle_path(bundle)? {
             write_doctor_bundle(serde_json::json!({ "error": detail }), &report, &target)?;
@@ -939,7 +1034,7 @@ pub(crate) fn doctor_unreachable_with_output(
 /// `x0x doctor` — run diagnostics against the daemon.
 ///
 /// With `--json`, prints one summary object (connectivity, key health, store
-/// integrity, upgrade). Exits non-zero when any check is `fail`. With
+/// integrity, upgrade, supervisor). Exits non-zero when any check is `fail`. With
 /// `--bundle` (#1354), writes the redacted diagnostic bundle before the
 /// summary; a bundle write failure is an error but never empties stdout.
 pub async fn doctor(client: &DaemonClient, bundle: Option<Option<&Path>>) -> Result<()> {
@@ -1241,7 +1336,7 @@ pub async fn instances() -> Result<()> {
 /// (the loaded-policy readbacks) can tell a known template from a drifted
 /// one. Bump when the template's semantics change and teach repair about
 /// the migration.
-pub(crate) const AUTOSTART_TEMPLATE_VERSION: u32 = 1;
+pub(crate) const AUTOSTART_TEMPLATE_VERSION: u32 = 2;
 
 /// Escape one argument for a plist `<string>` element: the five XML
 /// predefined entities, so an install path or `--name` carrying `&`, `<`,
@@ -1352,7 +1447,7 @@ fn render_systemd_unit(executable: &str, args: &[String]) -> Result<String> {
             .join(" ")
     };
     Ok(format!(
-        "[Unit]\nDescription=x0x Agent Daemon\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={exec_start}\nEnvironment={env_key}={template_version}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=x0x Agent Daemon\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={exec_start}\nEnvironment={env_key}={template_version}\nRestart=always\nRestartSec=5\nRestartPreventExitStatus=78\n\n[Install]\nWantedBy=default.target\n",
         env_key = crate::upgrade::restart::SYSTEMD_TEMPLATE_ENV_KEY,
         template_version = AUTOSTART_TEMPLATE_VERSION,
     ))
@@ -3746,6 +3841,30 @@ mod tests {
         assert_eq!(parsed["connectivity"]["status"], "ok");
         assert_eq!(parsed["store_integrity"]["status"], "ok");
         assert_eq!(parsed["upgrade"]["status"], "ok");
+        assert_eq!(parsed["supervisor"]["status"], "ok");
+    }
+
+    #[test]
+    fn doctor_supervisor_warn_keeps_ok_true_and_exits_zero() {
+        let report = DoctorReport::from_checks(
+            DoctorCheck::ok_with("peers=2", serde_json::json!({})),
+            DoctorCheck::ok_with("agent_id=abc", serde_json::json!({})),
+            DoctorCheck::ok_with("0 store(s) readable", serde_json::json!({})),
+            DoctorCheck::ok_with("up to date", serde_json::json!({})),
+            DoctorCheck::warn(
+                "x0xd.service is crash-looping; Fix: x0x stop",
+                Some(serde_json::json!({ "checked": true, "n_restarts": 3 })),
+            ),
+        );
+        assert!(report.ok);
+        let parsed = assert_doctor_json_stdout(&report, true);
+        assert_eq!(parsed["supervisor"]["status"], "warn");
+
+        let mut text_out = Vec::new();
+        finish_doctor_write(crate::cli::OutputFormat::Text, &report, &mut text_out)
+            .expect("supervisor warn must exit zero in text mode");
+        let text = String::from_utf8(text_out).expect("utf-8");
+        assert!(text.contains("Supervisor: WARN — x0xd.service is crash-looping"));
     }
 
     #[tokio::test]
@@ -3768,7 +3887,7 @@ mod tests {
         assert_eq!(parsed["connectivity"]["status"], "fail");
     }
 
-    /// Named instance with no api.port: emit four-check JSON and exit non-zero.
+    /// Named instance with no api.port: emit five-check JSON and exit non-zero.
     #[test]
     fn doctor_json_named_instance_missing_port_emits_report() {
         let err = match DaemonClient::new(
@@ -3881,6 +4000,182 @@ mod tests {
         let report = doctor_report_via(&client).await;
         let parsed = assert_doctor_json_stdout(&report, true);
         assert_eq!(parsed["connectivity"]["status"], "warn");
+    }
+
+    #[test]
+    fn doctor_connectivity_warns_while_warming_up_without_send_ready_peers() {
+        let no_peers = check_connectivity(&Ok(serde_json::json!({
+            "status": "healthy",
+            "peers": 0,
+            "send_ready_peers": 0,
+            "uptime_secs": 5,
+        })));
+        assert_eq!(no_peers.status, DoctorCheckStatus::Warn);
+        assert!(
+            no_peers.detail.starts_with("warming up:")
+                && no_peers.detail.contains("5s after start"),
+            "{}",
+            no_peers.detail
+        );
+        assert_eq!(
+            no_peers.evidence,
+            Some(serde_json::json!({
+                "status": "healthy",
+                "peers": 0,
+                "degraded_reason": null,
+            }))
+        );
+
+        let no_peers_minimal = check_connectivity(&Ok(serde_json::json!({
+            "status": "healthy",
+            "peers": 0,
+        })));
+        assert_eq!(no_peers_minimal.status, DoctorCheckStatus::Warn);
+        assert!(
+            no_peers_minimal.detail.starts_with("warming up:"),
+            "{}",
+            no_peers_minimal.detail
+        );
+
+        let not_send_ready = check_connectivity(&Ok(serde_json::json!({
+            "status": "healthy",
+            "peers": 3,
+            "send_ready_peers": 0,
+            "uptime_secs": 12,
+        })));
+        assert_eq!(not_send_ready.status, DoctorCheckStatus::Warn);
+        assert!(
+            not_send_ready.detail.starts_with("warming up:")
+                && not_send_ready.detail.contains("3 peers")
+                && not_send_ready.detail.contains("12s after start"),
+            "{}",
+            not_send_ready.detail
+        );
+        assert_eq!(
+            not_send_ready.evidence,
+            Some(serde_json::json!({
+                "status": "healthy",
+                "peers": 3,
+                "degraded_reason": null,
+            }))
+        );
+
+        for variant in [
+            serde_json::json!({"status": "ok", "peers": 0}),
+            serde_json::json!({"status": "connected", "peers": 2, "send_ready_peers": 0}),
+        ] {
+            let check = check_connectivity(&Ok(variant));
+            assert_eq!(check.status, DoctorCheckStatus::Warn, "{}", check.detail);
+        }
+
+        let ready = check_connectivity(&Ok(serde_json::json!({
+            "status": "healthy",
+            "peers": 3,
+            "send_ready_peers": 2,
+            "uptime_secs": 5,
+        })));
+        assert_eq!(ready.status, DoctorCheckStatus::Ok, "{}", ready.detail);
+        assert!(!ready.detail.contains("warming up"), "{}", ready.detail);
+        assert_eq!(
+            ready.evidence,
+            Some(serde_json::json!({
+                "status": "healthy",
+                "peers": 3,
+                "degraded_reason": null,
+            }))
+        );
+
+        for (body, expected_peers) in [
+            (serde_json::json!({"status": "healthy", "peers": 3}), 3),
+            (serde_json::json!({"status": "healthy"}), 0),
+            (
+                serde_json::json!({"status": "healthy", "send_ready_peers": 1}),
+                0,
+            ),
+        ] {
+            let check = check_connectivity(&Ok(body));
+            assert_eq!(check.status, DoctorCheckStatus::Ok, "{}", check.detail);
+            assert!(!check.detail.contains("warming up"), "{}", check.detail);
+            assert_eq!(
+                check.evidence,
+                Some(serde_json::json!({
+                    "status": "healthy",
+                    "peers": expected_peers,
+                    "degraded_reason": null,
+                }))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_warming_up_preserves_json_shape_and_exits_zero() {
+        for (peers, send_ready_peers) in [(0u64, 0u64), (2u64, 0u64)] {
+            let mock_resp = serde_json::json!({
+                "ok": true,
+                "agent_id": "abc123",
+                "machine_id": "def456",
+                "peers": peers,
+                "send_ready_peers": send_ready_peers,
+                "uptime_secs": 5,
+                "status": "healthy",
+                "stores": [],
+                "update_available": false,
+                "current_version": "0.1.0"
+            });
+            let (url, _shutdown) = start_mock_server(mock_resp).await;
+            let client =
+                DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+            let report = doctor_report_via(&client).await;
+            let parsed = assert_doctor_json_stdout(&report, true);
+
+            let mut top_keys: Vec<&str> = parsed
+                .as_object()
+                .expect("report must be a JSON object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            top_keys.sort();
+            assert_eq!(
+                top_keys,
+                vec![
+                    "connectivity",
+                    "key_health",
+                    "ok",
+                    "store_integrity",
+                    "supervisor",
+                    "upgrade"
+                ]
+            );
+
+            let mut conn_keys: Vec<&str> = parsed["connectivity"]
+                .as_object()
+                .expect("connectivity must be a JSON object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            conn_keys.sort();
+            assert_eq!(conn_keys, vec!["detail", "evidence", "status"]);
+
+            assert_eq!(parsed["connectivity"]["status"], "warn");
+            assert!(
+                parsed["connectivity"]["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.starts_with("warming up:")),
+                "unexpected detail: {}",
+                parsed["connectivity"]["detail"]
+            );
+            assert_eq!(
+                parsed["connectivity"]["evidence"],
+                serde_json::json!({
+                    "status": "healthy",
+                    "peers": peers,
+                    "degraded_reason": null,
+                })
+            );
+            assert_eq!(parsed["key_health"]["status"], "ok");
+            assert_eq!(parsed["store_integrity"]["status"], "ok");
+            assert_eq!(parsed["upgrade"]["status"], "ok");
+        }
     }
 
     // ===================================================================
@@ -4012,7 +4307,7 @@ mod tests {
     }
 
     /// The bundle round-trips the #1354 schema (envelope, redacted health
-    /// body, four-check doctor report) and — against a daemon that serves
+    /// body, five-check doctor report) and — against a daemon that serves
     /// the full body — none of the #1480 gated detail reaches the written
     /// bytes: neither the gated `verdict.inputs` values nor the
     /// measurements inside the full-audience reason sentences, which are
@@ -4105,7 +4400,13 @@ mod tests {
             );
         }
         assert_eq!(parsed["doctor"]["ok"], true);
-        for check in ["connectivity", "key_health", "store_integrity", "upgrade"] {
+        for check in [
+            "connectivity",
+            "key_health",
+            "store_integrity",
+            "upgrade",
+            "supervisor",
+        ] {
             assert!(
                 parsed["doctor"][check].is_object(),
                 "doctor.{check} must be an object: {parsed}"
@@ -4182,7 +4483,8 @@ mod tests {
     }
 
     /// Named instance with no api.port plus `--bundle`: the bundle carries
-    /// the four-fail unreachable report and `health` = discovery error —
+    /// the five-check unreachable report (four daemon checks fail,
+    /// `supervisor` stays non-failing) and `health` = discovery error —
     /// and the summary still reaches stdout before the non-zero exit
     /// (#1997 review finding 2).
     #[test]
@@ -4230,6 +4532,53 @@ mod tests {
                 "stdout report matches the bundle"
             );
         }
+        assert_eq!(parsed["doctor"]["supervisor"], out["supervisor"]);
+        assert_ne!(parsed["doctor"]["supervisor"]["status"], "fail");
+    }
+
+    #[tokio::test]
+    async fn doctor_unreachable_prints_read_only_adopt_hint_on_owner_mismatch() {
+        let err = match DaemonClient::new(
+            Some("absent-instance-doctor-adopt-hint"),
+            None,
+            crate::cli::OutputFormat::Text,
+        ) {
+            Ok(_) => panic!("named instance without api.port must fail discovery"),
+            Err(e) => e,
+        };
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let key_path = dir.path().join("user.key");
+        let kp_a = x0x_identity::identity::UserKeypair::from_seed(&[0x31; 32]).unwrap();
+        let kp_b = x0x_identity::identity::UserKeypair::from_seed(&[0x32; 32]).unwrap();
+        x0x_identity::storage::save_user_keypair_to(&kp_b, &key_path)
+            .await
+            .unwrap();
+        let owner_path = x0x_identity::profile::OwnerProfile::path_for_key(&key_path);
+        x0x_identity::profile::OwnerProfile {
+            user_id: hex::encode(kp_a.user_id().as_bytes()),
+            human_name: None,
+            key_source: None,
+        }
+        .save_to(&owner_path)
+        .await
+        .unwrap();
+
+        let key_before = std::fs::read(&key_path).unwrap();
+        let owner_before = std::fs::read(&owner_path).unwrap();
+        let mut stdout = Vec::new();
+        let result = doctor_unreachable_with_key_path(
+            crate::cli::OutputFormat::Text,
+            None,
+            &err,
+            None,
+            Some(&key_path),
+            &mut stdout,
+        );
+        assert!(result.is_err());
+        let text = String::from_utf8(stdout).expect("utf-8");
+        assert!(text.contains("x0x user-id adopt"), "{text}");
+        assert_eq!(std::fs::read(&key_path).unwrap(), key_before);
+        assert_eq!(std::fs::read(&owner_path).unwrap(), owner_before);
     }
 
     /// #1997 review finding 2: when the bundle write fails (unwritable
@@ -4264,7 +4613,7 @@ mod tests {
         assert_eq!(parsed["ok"], true, "the report itself passed: {parsed}");
         assert!(
             parsed["connectivity"].is_object() && parsed["upgrade"].is_object(),
-            "the four-check summary is emitted: {parsed}"
+            "the five-check summary is emitted: {parsed}"
         );
     }
 
@@ -6224,6 +6573,18 @@ mod tests {
         }));
         assert!(unit.lines().any(|line| line == "Type=simple"));
         assert!(unit.lines().any(|line| line == "Restart=always"));
+    }
+
+    #[test]
+    fn systemd_template_prevents_restart_on_exit_78() {
+        let unit = render_systemd_unit("/opt/x0x/x0xd", &[]).expect("render unit");
+        assert_eq!(AUTOSTART_TEMPLATE_VERSION, 2);
+        assert!(unit
+            .lines()
+            .any(|line| line == "RestartPreventExitStatus=78"));
+        assert!(unit
+            .lines()
+            .any(|line| line == "Environment=X0X_TEMPLATE_VERSION=2"));
     }
 
     /// `$`-bearing executables render the proven `@` argv[0]-override form:

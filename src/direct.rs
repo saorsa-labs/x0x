@@ -476,6 +476,12 @@ pub struct DirectMessage {
     /// IP yields a maskable prefix (loopback/unspecified do not). Never
     /// gossiped, never announced, never on `/peers`.
     pub observed_origin: Option<ObservedOrigin>,
+    /// 32-lowercase-hex encoding of the 16-byte sender request id when the
+    /// message arrived on a path carrying one (gossip inbox or accepted queue).
+    request_id: Option<String>,
+    /// 64-lowercase-hex durable history key (`HistoryRecord.msg_id`) when
+    /// known at dispatch time.
+    msg_id: Option<String>,
     /// Set by the raw-DM stranger gate when it admitted this frame solely as
     /// a verified stranger `FileOffer` (non-Accept trust, no verified owner
     /// cert). Local-only; never serialized on the wire.
@@ -511,8 +517,30 @@ impl DirectMessage {
             verified,
             trust_decision,
             observed_origin: None,
+            request_id: None,
+            msg_id: None,
             stranger_file_offer: false,
         }
+    }
+
+    /// Attach optional sender `request_id` (32 hex) and history `msg_id` (64 hex).
+    #[must_use]
+    pub fn with_ids(mut self, request_id: Option<String>, msg_id: Option<String>) -> Self {
+        self.request_id = request_id;
+        self.msg_id = msg_id;
+        self
+    }
+
+    /// Returns the 32-hex sender request id when available.
+    #[must_use]
+    pub fn request_id(&self) -> Option<&str> {
+        self.request_id.as_deref()
+    }
+
+    /// Returns the 64-hex durable history `msg_id` when available.
+    #[must_use]
+    pub fn msg_id(&self) -> Option<&str> {
+        self.msg_id.as_deref()
     }
 
     /// Returns the payload as a UTF-8 string if valid.
@@ -2287,11 +2315,16 @@ impl DirectMessaging {
             verified,
             trust_decision,
             observed_origin,
+            None,
+            None,
             false,
         )
         .await
     }
 
+    /// Process an incoming direct message with optional `request_id` (32 hex),
+    /// durable history `msg_id` (64 hex), and `stranger_file_offer`
+    /// classification attached to the delivered event.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_incoming_classified(
         &self,
@@ -2301,6 +2334,8 @@ impl DirectMessaging {
         verified: bool,
         trust_decision: Option<TrustDecision>,
         observed_origin: Option<ObservedOrigin>,
+        request_id: Option<String>,
+        msg_id: Option<String>,
         stranger_file_offer: bool,
     ) -> u64 {
         // N12: a sender the trust policy REJECTS (an explicitly blocked
@@ -2340,7 +2375,8 @@ impl DirectMessaging {
             payload,
             verified,
             trust_decision,
-        );
+        )
+        .with_ids(request_id, msg_id);
         msg.observed_origin = observed_origin;
         msg.stranger_file_offer = stranger_file_offer;
 
@@ -3407,6 +3443,19 @@ mod tests {
         let binary_msg =
             DirectMessage::new(AgentId([1u8; 32]), MachineId([2u8; 32]), vec![0xff, 0xfe]);
         assert!(binary_msg.payload_str().is_none());
+    }
+
+    #[test]
+    fn test_direct_message_with_ids_and_getters() {
+        let base = DirectMessage::new(AgentId([1u8; 32]), MachineId([2u8; 32]), b"hi".to_vec());
+        assert_eq!(base.request_id(), None);
+        assert_eq!(base.msg_id(), None);
+
+        let req_id = "ab".repeat(16);
+        let msg_id = "cd".repeat(32);
+        let with_ids = base.with_ids(Some(req_id.clone()), Some(msg_id.clone()));
+        assert_eq!(with_ids.request_id(), Some(req_id.as_str()));
+        assert_eq!(with_ids.msg_id(), Some(msg_id.as_str()));
     }
 
     // ------------------------------------------------------------------

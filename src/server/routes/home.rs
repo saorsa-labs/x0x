@@ -1742,6 +1742,21 @@ pub(in crate::server) async fn rename_home(
             .into_response();
     };
     let Some((group_id, _)) = find_home(state.as_ref(), &user_kp.user_id()).await else {
+        if state
+            .home_provisioning_deferred
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "no Home provisioned",
+                    "reason": "provisioning_pending",
+                    "hint": "Home provisioning is waiting for owner sync; retry once `x0x home` shows state: local",
+                })),
+            )
+                .into_response();
+        }
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({
@@ -5602,6 +5617,52 @@ pub(in crate::server::routes) mod tests {
         let owner = owner_of(&state);
         let (_, info) = find_home(&state, &owner).await.expect("home");
         assert_eq!(info.name, "Irvine HQ");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn home_rename_reports_provisioning_pending_while_deferred() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = owned_state(dir.path(), [0x45; 32]).await?;
+
+        let response = rename_home(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                durable: true,
+            }),
+            Json(RenameHomeRequest {
+                name: "Irvine HQ".to_string(),
+            }),
+        )
+        .await;
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(body["error"], "no Home provisioned", "{body}");
+        assert!(body.get("reason").is_none(), "{body}");
+        assert!(body.get("hint").is_none(), "{body}");
+
+        state
+            .home_provisioning_deferred
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let response = rename_home(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                durable: true,
+            }),
+            Json(RenameHomeRequest {
+                name: "Irvine HQ".to_string(),
+            }),
+        )
+        .await;
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(body["error"], "no Home provisioned", "{body}");
+        assert_eq!(body["reason"], "provisioning_pending", "{body}");
+        let hint = body["hint"].as_str().unwrap_or_default();
+        assert!(hint.contains("x0x home"), "{body}");
+        assert!(hint.contains("state: local"), "{body}");
         Ok(())
     }
 

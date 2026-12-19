@@ -146,10 +146,12 @@ use routes::{
     KV_STORE_DELTA_DM_PREFIX,
 };
 use sse::{direct_events_sse, events_sse, peer_events_handler, presence_events, SseEvent};
+#[cfg(test)]
+pub(crate) use state::resolve_daemon_data_dir_in;
 pub use state::{
-    default_api_address, default_bind_address, default_data_dir, validate_instance_name,
-    DaemonConfig, DaemonGroupsConfig, DaemonReportConfig, InstanceName, ServeOptions, ServerHandle,
-    DEFAULT_QUIC_PORT,
+    default_api_address, default_bind_address, default_data_dir, default_data_dir_for_instance,
+    resolve_daemon_data_dir, validate_instance_name, DaemonConfig, DaemonGroupsConfig,
+    DaemonReportConfig, InstanceName, ServeOptions, ServerHandle, DEFAULT_QUIC_PORT,
 };
 use state::{effective_self_update_enabled, AppState, FileRequestQueue, FileTransferTable};
 
@@ -352,6 +354,36 @@ pub async fn run(config: DaemonConfig, options: ServeOptions) -> anyhow::Result<
     serve_with_options(config, options).await?.wait().await
 }
 
+pub const EXIT_CODE_CONFIG_ERROR: u8 = 78;
+
+#[derive(Debug)]
+pub struct OwnerMismatchError {
+    pub recorded_owner: String,
+    pub key_path: PathBuf,
+    pub loaded_user_id: String,
+}
+
+impl std::fmt::Display for OwnerMismatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "install is owned by user {} but {} resolves to {}; \
+             run `x0x user-id adopt` to adopt the key on disk as this install's owner, \
+             or run `x0x user-id create --rotate-owner` to generate a NEW key and overwrite user.key \
+             (agent certificates are re-issued on the next start)",
+            self.recorded_owner,
+            self.key_path.display(),
+            self.loaded_user_id
+        )
+    }
+}
+
+impl std::error::Error for OwnerMismatchError {}
+
+pub fn is_owner_mismatch_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<OwnerMismatchError>())
+}
+
 fn owner_profile_path(config: &DaemonConfig, identity_dir: &Option<PathBuf>) -> Option<PathBuf> {
     if let Some(ref key_path) = config.user_key_path {
         return Some(x0x::profile::OwnerProfile::path_for_key(key_path));
@@ -434,14 +466,11 @@ async fn enforce_owner_singleton_prebuild(
     let loaded_id = hex::encode(key.user_id().as_bytes());
     match owner {
         Some(owner) if owner.user_id == loaded_id => Ok(()),
-        Some(owner) => Err(anyhow::anyhow!(
-            "install is owned by user {} but {} resolves to {}; \
-             run `x0x user-id create --rotate-owner` to replace the owner \
-             (agent certificates are re-issued on the next start)",
-            owner.user_id,
-            key_path.display(),
-            loaded_id
-        )),
+        Some(owner) => Err(anyhow::Error::new(OwnerMismatchError {
+            recorded_owner: owner.user_id,
+            key_path,
+            loaded_user_id: loaded_id,
+        })),
         None => {
             // Migration (review P0): an install from before ADR-0036 has a
             // user key but no owner record — adopt the resident identity as
@@ -449,6 +478,7 @@ async fn enforce_owner_singleton_prebuild(
             let adopted = x0x::profile::OwnerProfile {
                 user_id: loaded_id,
                 human_name: None,
+                key_source: None,
             };
             adopted.save_to(&owner_path).await.with_context(|| {
                 format!("failed to record adopted owner at {}", owner_path.display())
@@ -1455,6 +1485,7 @@ async fn serve_with_options_inner(
         load_delegation_floors_for_data_dir(&config.data_dir).await;
     let state = Arc::new(AppState {
         agent: Arc::clone(&agent),
+        instance_name,
         inference: std::sync::RwLock::new(None),
         key_move_ceremony_enabled: config.key_move.ceremony_enabled,
         history_record_topics: config.history.record_topics.clone(),
@@ -7627,16 +7658,32 @@ mod owner_singleton_tests {
                     .as_bytes()
             )
         );
+        assert_eq!(adopted.key_source, None);
+
+        // Prebuild check also loads owner.json carrying key_source ("phrase-v1").
+        let with_source = x0x::profile::OwnerProfile {
+            user_id: adopted.user_id.clone(),
+            human_name: None,
+            key_source: Some("phrase-v1".to_string()),
+        };
+        with_source.save_to(&owner_path).await.unwrap();
+        enforce_owner_singleton_prebuild(&config, &None)
+            .await
+            .expect("x0xd prebuild must accept owner.json with key_source");
 
         let second = x0x::identity::UserKeypair::generate().unwrap();
         save_user_keypair_to(&second, &key_path).await.unwrap();
         let err = enforce_owner_singleton_prebuild(&config, &None)
             .await
             .expect_err("mismatched resident key must refuse pre-build");
-        assert!(
-            err.to_string().contains("--rotate-owner"),
-            "error must name the escape hatch: {err}"
-        );
+        assert!(is_owner_mismatch_error(&err));
+        let msg = err.to_string();
+        let adopt_pos = msg.find("x0x user-id adopt").expect("error names adopt");
+        let rotate_pos = msg
+            .find("--rotate-owner")
+            .expect("error must name the escape hatch");
+        assert!(adopt_pos < rotate_pos, "adopt must precede rotate: {msg}");
+        assert!(msg.contains("NEW") && msg.contains("overwrite"), "{msg}");
     }
 
     #[tokio::test]
@@ -7659,6 +7706,7 @@ mod owner_singleton_tests {
         let err = enforce_owner_singleton_prebuild(&config, &None)
             .await
             .expect_err("missing key for a recorded owner must refuse");
+        assert!(!is_owner_mismatch_error(&err));
         assert!(
             err.to_string().contains("user key is missing"),
             "error names the reason: {err}"
@@ -7692,6 +7740,7 @@ mod owner_singleton_tests {
         let err = enforce_owner_singleton_prebuild(&config, &None)
             .await
             .expect_err("corrupt user key must refuse pre-build");
+        assert!(!is_owner_mismatch_error(&err));
         assert!(
             err.to_string().contains("unreadable"),
             "error names the reason: {err}"

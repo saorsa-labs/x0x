@@ -45,6 +45,11 @@ fn gui_dm_composer_exposes_require_ack_toggle() {
         html.contains("require_ack_ms"),
         "sendDm() must include `require_ack_ms` in the /direct/send body when checked"
     );
+    assert!(
+        html.contains("resp.outcome==='queued'")
+            && html.contains("Message queued — will retry for up to 24 h"),
+        "sendDm() must surface a queued toast when /direct/send returns outcome=queued"
+    );
 }
 
 /// Verify the embedded Files app requires an explicit recipient selection.

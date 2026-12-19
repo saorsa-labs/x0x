@@ -25,7 +25,8 @@ states that contract. Decision: D3 of the crate-split plan (9 Dec 2026).
 - `--json` is sent when the CLI got `--json` or `--format json`.
   `--dump-request` is sent when the CLI got `--dump-request`.
 - `x0x stop` is not part of this contract. It stays in the CLI and sends
-  `POST /shutdown`.
+  `POST /shutdown` (it returns before `x0xd` exits; wait for the process to
+  exit before starting or replacing the binary).
 
 ## Finding x0xd
 
@@ -96,12 +97,21 @@ object on stdout:
   "connectivity": { "status": "ok", "detail": "...", "evidence": {} },
   "key_health": { "status": "ok", "detail": "..." },
   "store_integrity": { "status": "ok", "detail": "..." },
-  "upgrade": { "status": "ok", "detail": "..." }
+  "upgrade": { "status": "ok", "detail": "..." },
+  "supervisor": { "status": "ok", "detail": "...", "evidence": {} }
 }
 ```
 
 `status` is `ok`, `warn` or `fail`. `evidence` is optional. `ok` is false
-when any check is `fail`.
+when any check is `fail` (`supervisor` is additive and emits `ok` or `warn`,
+so exit status is unchanged).
+
+While `/health` reports `healthy` (or `ok`/`connected`) with `peers == 0` or
+`send_ready_peers == 0` — typical for about the first minute after a restart
+while the daemon warms up — `connectivity.status` is `warn` with a
+`warming up: ...` detail. Top-level `ok` stays `true`, the exit code stays
+`0`, and the JSON keys (`connectivity.{status,detail,evidence}`) are unchanged.
+A `/health` body without `peers` and `send_ready_peers` stays `ok`.
 
 ## Standalone fallbacks (one release only)
 

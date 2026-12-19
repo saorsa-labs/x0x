@@ -11,6 +11,8 @@ pub(super) mod calls;
 pub(super) mod connect;
 pub(in crate::server) mod contacts;
 mod direct;
+#[cfg(test)]
+pub(in crate::server) use direct::release_queued_dms_for_grant;
 pub(in crate::server) mod direct_outbox;
 mod discovery;
 mod exec;

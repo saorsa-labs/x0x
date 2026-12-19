@@ -21,11 +21,11 @@ use crate::profile::CertMode;
 use crate::server::config::analyze;
 use crate::server::rider_auth::unix_now_secs;
 use crate::server::webhook::{
-    compute_backoff_ms, dm_dedupe_key, group_dedupe_key, hmac_sha256, is_echo_author_with_roster,
-    is_ip_ssrf_blocked, mention_dedupe_key, sign_payload, test_ssrf_resolver, BatchDisposition,
-    DeliveryOutcome, Lane, NotifyConfig, QueuedWebhookItem, ValidatedWebhook, WebhookBodyMode,
-    WebhookConfig, WebhookConfigError, WebhookDedupeStore, WebhookPayloadItem, WebhookPostBody,
-    WebhookScheduler, WebhookService, MAX_RETRYABLE_ATTEMPTS,
+    build_dm_queued_item, compute_backoff_ms, dm_dedupe_key, group_dedupe_key, hmac_sha256,
+    is_echo_author_with_roster, is_ip_ssrf_blocked, mention_dedupe_key, sign_payload,
+    test_ssrf_resolver, BatchDisposition, DeliveryOutcome, Lane, NotifyConfig, QueuedWebhookItem,
+    ValidatedWebhook, WebhookBodyMode, WebhookConfig, WebhookConfigError, WebhookDedupeStore,
+    WebhookPayloadItem, WebhookPostBody, WebhookScheduler, WebhookService, MAX_RETRYABLE_ATTEMPTS,
 };
 use crate::server::ws::{emit_mention_event, MentionFrame};
 use crate::server::{serve_with_options, DaemonConfig, ServeOptions};
@@ -61,6 +61,7 @@ fn sample_item(key: &str, lane: Lane, kind: &str, text: Option<&str>) -> QueuedW
             ts: 1_700_000_000_000,
             text: text.map(str::to_string),
             msg_id: None,
+            request_id: None,
             flags: Vec::new(),
         },
     }
@@ -436,6 +437,7 @@ fn metadata_mode_omits_text_field_in_serialized_post_body() {
             ts: 1_732_698_000_000,
             text: None,
             msg_id: None,
+            request_id: None,
             flags: vec!["unknown_sender".to_string()],
         }],
     };
@@ -1515,4 +1517,46 @@ async fn webhook_metadata_truncation_and_validated_group_delivery_end_to_end() {
     drop(state);
     handle.shutdown_and_wait().await.expect("shutdown");
     recv_task.abort();
+}
+
+#[test]
+fn dm_webhook_item_includes_ids_when_present_and_keeps_dedupe_key() {
+    let wh = WebhookConfig {
+        name: "dm-ids".to_string(),
+        url: "https://example.com/hook".to_string(),
+        allowed_hosts: vec!["example.com".to_string()],
+        events: vec!["dm".to_string()],
+        ..WebhookConfig::default()
+    };
+    let validated = ValidatedWebhook::validate(&wh).expect("valid config");
+    let sender = "aa".repeat(32);
+    let ts = 1_774_860_000_u64;
+    let payload = b"hello ids";
+    let expected_dedupe = dm_dedupe_key(&sender, ts, payload);
+
+    let without_ids =
+        build_dm_queued_item(&validated, &sender, None, ts, payload, true, None, None)
+            .expect("queued without ids");
+    assert_eq!(without_ids.dedupe_key, expected_dedupe);
+    let v_without = serde_json::to_value(&without_ids.item).expect("serialize");
+    assert!(v_without.get("request_id").is_none());
+    assert!(v_without.get("msg_id").is_none());
+
+    let req_id = "11".repeat(16);
+    let msg_id = "22".repeat(32);
+    let with_ids = build_dm_queued_item(
+        &validated,
+        &sender,
+        None,
+        ts,
+        payload,
+        true,
+        Some(req_id.clone()),
+        Some(msg_id.clone()),
+    )
+    .expect("queued with ids");
+    assert_eq!(with_ids.dedupe_key, expected_dedupe);
+    let v_with = serde_json::to_value(&with_ids.item).expect("serialize");
+    assert_eq!(v_with["request_id"], req_id);
+    assert_eq!(v_with["msg_id"], msg_id);
 }

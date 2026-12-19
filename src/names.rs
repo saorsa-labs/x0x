@@ -2171,7 +2171,7 @@ impl crate::Agent {
             names.usable()?;
             return self.user_id().ok_or_else(|| {
                 NameError::UnknownName(
-                    "me: this install has no owner (x0x user-id create, then restart the daemon)"
+                    "me: this install has no owner (run `x0x user-id create --phrase` for a new owner or `x0x user-id create --recover` for an existing owner, then restart the daemon)"
                         .into(),
                 )
             });

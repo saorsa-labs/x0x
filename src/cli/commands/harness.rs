@@ -5,8 +5,9 @@
 //! formatting, non-destructive harness setup, and registration with `x0xd`'s
 //! in-process wake supervisor all live inside `x0x`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,7 +17,9 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{DaemonClient, OutputFormat};
-use x0x_api::harness::{harness_bin_name_matches, is_executable_file, ForeignWakeProfile};
+use x0x_api::harness::{
+    is_executable_file, ForeignSenderWakeOverride, ForeignWakeProfile, RIDER_INBOX_MAX_LIMIT,
+};
 pub use x0x_client::rider::{
     harness_dir, load_local_state, load_rider_token, resolve_daemon_base_url, resolve_data_dir,
     HarnessLocalState, RiderClient,
@@ -73,11 +76,272 @@ fn upsert_peer(data_dir: &Path, entry: HarnessPeerEntry) -> Result<()> {
     write_secret_file(&path, &bytes)
 }
 
-pub(crate) fn default_bin_for_label(label: &str) -> String {
+pub fn default_bin_for_label(label: &str) -> String {
     match label {
         "antigravity" | "agy" => "agy".to_string(),
         other => other.to_string(),
     }
+}
+
+fn profile_bin_name_matches_for_platform(
+    file_name: &str,
+    expected_bin: &str,
+    windows: bool,
+) -> bool {
+    if expected_bin.is_empty() {
+        return false;
+    }
+    if file_name == expected_bin {
+        return true;
+    }
+    if !windows {
+        return false;
+    }
+    if file_name.eq_ignore_ascii_case(expected_bin) {
+        return true;
+    }
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("exe") && stem.eq_ignore_ascii_case(expected_bin)
+}
+
+fn profile_bin_name_matches(path: &Path, expected_bin: &str) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    profile_bin_name_matches_for_platform(file_name, expected_bin, cfg!(windows))
+}
+
+fn builtin_adapters_display() -> String {
+    x0x_api::harness::builtin_adapters_display()
+}
+
+fn custom_profiles_hint(data_dir: &Path) -> String {
+    format!(
+        "{}/<name>.toml",
+        data_dir
+            .join(x0x_api::harness::CUSTOM_PROFILES_DIR)
+            .display()
+    )
+}
+
+fn is_safe_workdir_leaf(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 32
+        && label != "default"
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+/// Optional adapter selection flags for `x0x harness enrol`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnrolAdapterOptions<'a> {
+    /// Explicit `--adapter <name>` (built-in or custom `<data_dir>/harness-profiles/<name>.toml`).
+    pub adapter: Option<&'a str>,
+    /// Explicit `--accept-unverified` opt-in (required for unverified built-ins like `amp`).
+    pub accept_unverified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedEnrolAdapter {
+    name: String,
+    bin: String,
+    has_foreign_text_only: bool,
+    is_custom: bool,
+    /// Value to send as `"adapter"` on `POST /owner/harnesses`; `None` when inferred from `bin`.
+    explicit_adapter: Option<String>,
+    warnings: Vec<String>,
+}
+
+fn resolve_enrol_adapter(
+    data_dir: &Path,
+    label: &str,
+    explicit_adapter: Option<&str>,
+    explicit_bin: Option<&str>,
+    explicit_bin_path: Option<&str>,
+    accept_unverified: bool,
+) -> Result<ResolvedEnrolAdapter> {
+    use x0x_api::harness::{
+        find_builtin_adapter, infer_builtin_adapter_for_bin, is_builtin_bin_exact,
+        BuiltinAdapterVerification,
+    };
+
+    use super::harness_custom_profile::{load_custom_profile, CliCustomProfileError};
+
+    if let Some(raw_adapter) = explicit_adapter {
+        if raw_adapter.is_empty() {
+            bail!(
+                "--adapter cannot be empty; built-in adapters: {}; custom profiles live at {}",
+                builtin_adapters_display(),
+                custom_profiles_hint(data_dir)
+            );
+        }
+        if let Some(builtin_profile) = find_builtin_adapter(raw_adapter) {
+            if let Some(bin_override) = explicit_bin {
+                if bin_override != builtin_profile.bin {
+                    bail!(
+                        "adapter {:?} expects bin {:?}, got {:?}",
+                        builtin_profile.name,
+                        builtin_profile.bin,
+                        bin_override
+                    );
+                }
+            }
+            let mut warnings = Vec::new();
+            if let BuiltinAdapterVerification::Unverified { docs_url } =
+                builtin_profile.verification
+            {
+                if !accept_unverified {
+                    bail!(
+                        "adapter {:?} is unverified (docs: {docs_url}) and runs tools without asking for approval in execute mode; re-run with --adapter {} --accept-unverified to proceed",
+                        builtin_profile.name,
+                        builtin_profile.name
+                    );
+                }
+                warnings.push(format!(
+                    "warning: adapter {:?} is unverified (docs: {docs_url}); in execute mode it runs tools without asking for approval",
+                    builtin_profile.name
+                ));
+            }
+            let inferred_same = infer_builtin_adapter_for_bin(builtin_profile.bin)
+                .is_some_and(|p| p.name == builtin_profile.name);
+            let explicit_adapter = (!inferred_same).then(|| builtin_profile.name.to_string());
+            return Ok(ResolvedEnrolAdapter {
+                name: builtin_profile.name.to_string(),
+                bin: builtin_profile.bin.to_string(),
+                has_foreign_text_only: builtin_profile.has_foreign_text_only,
+                is_custom: false,
+                explicit_adapter,
+                warnings,
+            });
+        }
+
+        match load_custom_profile(data_dir, raw_adapter) {
+            Ok(custom) => {
+                if !is_safe_workdir_leaf(label) {
+                    bail!(
+                        "custom adapter {:?} requires a safe harness label for its workdir (1..=32 lowercase ASCII alphanumeric, '-', or '_', and not \"default\"); got {:?}",
+                        custom.name,
+                        label
+                    );
+                }
+                if let Some(bin_override) = explicit_bin {
+                    if bin_override != custom.bin {
+                        bail!(
+                            "adapter {:?} expects bin {:?}, got {:?}",
+                            custom.name,
+                            custom.bin,
+                            bin_override
+                        );
+                    }
+                }
+                let mut warnings = Vec::new();
+                if explicit_bin_path.is_some() {
+                    warnings.push(format!(
+                        "warning: custom adapter {:?} ignores --bin-path and uses bin_path {:?} from its profile",
+                        custom.name,
+                        custom.bin_path.display()
+                    ));
+                }
+                let explicit_name = custom.name.clone();
+                return Ok(ResolvedEnrolAdapter {
+                    name: custom.name,
+                    bin: custom.bin,
+                    has_foreign_text_only: false,
+                    is_custom: true,
+                    explicit_adapter: Some(explicit_name),
+                    warnings,
+                });
+            }
+            Err(CliCustomProfileError::NotFound(path)) => {
+                bail!(
+                    "unknown harness adapter {raw_adapter:?} (no custom profile at {}); built-in adapters: {}; custom profiles live at {}",
+                    path.display(),
+                    builtin_adapters_display(),
+                    custom_profiles_hint(data_dir)
+                );
+            }
+            Err(CliCustomProfileError::Validation {
+                field: "name",
+                detail,
+            }) => {
+                bail!(
+                    "unknown harness adapter {raw_adapter:?} ({detail}); built-in adapters: {}; custom profiles live at {}",
+                    builtin_adapters_display(),
+                    custom_profiles_hint(data_dir)
+                );
+            }
+            Err(other) => return Err(other.into()),
+        }
+    }
+
+    let bin = explicit_bin
+        .map(str::to_string)
+        .unwrap_or_else(|| default_bin_for_label(label));
+    if let Some(builtin_profile) = infer_builtin_adapter_for_bin(&bin) {
+        return Ok(ResolvedEnrolAdapter {
+            name: builtin_profile.name.to_string(),
+            bin: builtin_profile.bin.to_string(),
+            has_foreign_text_only: builtin_profile.has_foreign_text_only,
+            is_custom: false,
+            explicit_adapter: None,
+            warnings: Vec::new(),
+        });
+    }
+    if is_builtin_bin_exact(&bin) {
+        bail!(
+            "harness bin {bin:?} is unverified and is never inferred automatically; re-run with --adapter {bin} --accept-unverified (warning: {bin} runs tools without asking for approval in execute mode)"
+        );
+    }
+    bail!(
+        "unsupported harness bin {bin:?}; built-in adapters: {}; or add a custom profile at {} and pass --adapter <name>",
+        builtin_adapters_display(),
+        custom_profiles_hint(data_dir)
+    );
+}
+
+/// Resolve `(allow_foreign_wake, foreign_wake_profile)` for `x0x harness enrol`.
+///
+/// Uses `x0x_api::harness::cross_owner_default`: defaults ON (`TextOnly`) only when the
+/// adapter has a verified cross-owner text-only spec (`claude` in 0.65), else OFF.
+/// Rejects invalid profile names (there is no `full` / full-tools mode) and rejects
+/// `--foreign-wake-profile text-only` for adapters without a verified text-only spec.
+pub fn resolve_enrol_foreign_wake(
+    adapter_or_bin: &str,
+    allow_foreign_wake: bool,
+    no_foreign_wake: bool,
+    foreign_wake_profile: Option<&str>,
+) -> Result<(bool, ForeignWakeProfile)> {
+    let canonical = x0x_api::harness::find_builtin_adapter(adapter_or_bin)
+        .or_else(|| x0x_api::harness::infer_builtin_adapter_for_bin(adapter_or_bin))
+        .map_or(adapter_or_bin, |p| p.name);
+    let (default_allow, default_profile) = x0x_api::harness::cross_owner_default(canonical);
+    let effective_allow = if allow_foreign_wake {
+        true
+    } else if no_foreign_wake {
+        false
+    } else {
+        default_allow
+    };
+    let effective_profile = match foreign_wake_profile {
+        Some(raw) => ForeignWakeProfile::parse_cli(raw).ok_or_else(|| {
+            anyhow::anyhow!("invalid --foreign-wake-profile {raw:?}: expected 'off' or 'text-only'")
+        })?,
+        None if no_foreign_wake => ForeignWakeProfile::Off,
+        None => default_profile,
+    };
+    if effective_profile == ForeignWakeProfile::TextOnly {
+        let has_spec = x0x_api::harness::find_builtin_adapter(canonical)
+            .is_some_and(|p| p.has_foreign_text_only);
+        if !has_spec {
+            bail!(
+                "adapter {canonical:?} has no verified text-only spec for cross-owner wake; only adapters with a verified text-only spec (claude) support --foreign-wake-profile text-only"
+            );
+        }
+    }
+    Ok((effective_allow, effective_profile))
 }
 
 fn resolve_enrol_bin_path(
@@ -85,6 +349,13 @@ fn resolve_enrol_bin_path(
     explicit: Option<&str>,
 ) -> Result<(Option<String>, Option<String>)> {
     if let Some(raw) = explicit {
+        if !x0x_api::harness::is_builtin_bin_exact(bin) {
+            bail!(
+                "unsupported harness bin {bin:?}; built-in bins are [{}], or configure a custom profile at <data_dir>/{}/<name>.toml",
+                x0x_api::harness::builtin_bins_display(),
+                x0x_api::harness::CUSTOM_PROFILES_DIR
+            );
+        }
         let path = Path::new(raw);
         if !path.is_absolute() {
             bail!("--bin-path must be an absolute path: {raw:?}");
@@ -95,7 +366,7 @@ fn resolve_enrol_bin_path(
         {
             bail!("--bin-path must not contain parent-directory traversal: {raw:?}");
         }
-        if !harness_bin_name_matches(path, bin) {
+        if !profile_bin_name_matches(path, bin) {
             bail!("--bin-path file name must match harness bin {bin:?}: {raw:?}");
         }
         if !is_executable_file(path) {
@@ -106,7 +377,7 @@ fn resolve_enrol_bin_path(
     match which::which(bin) {
         Ok(found)
             if found.is_absolute()
-                && harness_bin_name_matches(&found, bin)
+                && profile_bin_name_matches(&found, bin)
                 && is_executable_file(&found) =>
         {
             Ok((Some(found.to_string_lossy().into_owned()), None))
@@ -161,24 +432,176 @@ where
     }
 }
 
+fn dedup_non_empty(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if !item.is_empty() && !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Choose a harness group from the daemon's live `/groups` list:
+/// (0) this label's own previously enrolled group if still live,
+/// (a) a group used by an already-registered harness,
+/// (b) a group advertised by a same-owner harness in the directory,
+/// (c) the legacy name match (`harnesses`, `jarvis-harnesses`),
+/// (d) `None` (caller creates a new group).
+fn choose_harness_group(
+    daemon_groups: &[serde_json::Value],
+    own_existing_group: Option<&str>,
+    registered_harness_groups: &[String],
+    directory_harness_groups: &[String],
+) -> Option<String> {
+    let live_ids: HashSet<&str> = daemon_groups
+        .iter()
+        .filter_map(|g| g["group_id"].as_str().filter(|id| !id.is_empty()))
+        .collect();
+
+    if let Some(gid) = own_existing_group.filter(|id| !id.is_empty() && live_ids.contains(*id)) {
+        return Some(gid.to_string());
+    }
+    if let Some(gid) = registered_harness_groups
+        .iter()
+        .find(|gid| live_ids.contains(gid.as_str()))
+    {
+        return Some(gid.clone());
+    }
+    if let Some(gid) = directory_harness_groups
+        .iter()
+        .find(|gid| live_ids.contains(gid.as_str()))
+    {
+        return Some(gid.clone());
+    }
+    for preferred in ["harnesses", "jarvis-harnesses"] {
+        if let Some(found) = daemon_groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some(preferred))
+            .and_then(|g| g["group_id"].as_str())
+            .filter(|id| !id.is_empty())
+        {
+            return Some(found.to_string());
+        }
+    }
+    None
+}
+
+fn local_state_harness_entries(data_dir: &Path) -> Vec<HarnessLocalState> {
+    let harnesses_root = data_dir.join("harnesses");
+    let Ok(entries) = std::fs::read_dir(&harnesses_root) else {
+        return Vec::new();
+    };
+    let mut labels: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    labels.sort();
+    labels
+        .into_iter()
+        .filter_map(|label| load_local_state(data_dir, &label).ok())
+        .collect()
+}
+
+fn synced_directory_harness_groups(data_dir: &Path) -> Vec<String> {
+    let path = data_dir.join("sync").join("harness_directory_records.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(records) = parsed["records"].as_array() else {
+        return Vec::new();
+    };
+    let mut sorted: Vec<&serde_json::Value> = records.iter().collect();
+    sorted.sort_by_key(|rec| rec["key"].as_str().unwrap_or_default());
+
+    let mut groups = Vec::new();
+    for rec in sorted {
+        let dir_val = &rec["value"]["HarnessDirectory"];
+        if let Some(entries) = dir_val["entries"].as_array() {
+            for entry in entries {
+                if let Some(gid) = entry["group_id"].as_str() {
+                    groups.push(gid.to_string());
+                }
+            }
+        }
+        if let Some(gid) = dir_val["group_id"].as_str() {
+            groups.push(gid.to_string());
+        }
+    }
+    dedup_non_empty(groups)
+}
+
 async fn resolve_or_create_harness_group(
     client: &DaemonClient,
+    data_dir: &Path,
+    label: &str,
     explicit_group: Option<&str>,
 ) -> Result<String> {
     if let Some(gid) = explicit_group {
         return Ok(gid.to_string());
     }
     let listed = client.get("/groups").await?;
-    if let Some(arr) = listed["groups"].as_array() {
-        for preferred in ["harnesses", "jarvis-harnesses"] {
-            if let Some(found) = arr
-                .iter()
-                .find(|g| g["name"].as_str() == Some(preferred))
-                .and_then(|g| g["group_id"].as_str())
-            {
-                return Ok(found.to_string());
+    let daemon_groups = listed["groups"].as_array().cloned().unwrap_or_default();
+
+    let own_group = load_local_state(data_dir, label)
+        .ok()
+        .map(|s| s.group_id)
+        .filter(|g| !g.is_empty());
+    if let Some(ref gid) = own_group {
+        if daemon_groups
+            .iter()
+            .any(|g| g["group_id"].as_str() == Some(gid.as_str()))
+        {
+            return Ok(gid.clone());
+        }
+    }
+
+    let mut registered_labels = HashSet::new();
+    let mut registered_groups = Vec::new();
+    if let Ok(harnesses) = client.get("/owner/harnesses").await {
+        if let Some(arr) = harnesses["harnesses"].as_array() {
+            for h in arr {
+                if let Some(lbl) = h["label"].as_str().filter(|l| !l.is_empty()) {
+                    registered_labels.insert(lbl.to_string());
+                }
+                if let Some(gid) = h["group_id"].as_str() {
+                    registered_groups.push(gid.to_string());
+                }
             }
         }
+    }
+    let local_states = local_state_harness_entries(data_dir);
+    registered_groups.extend(
+        local_states
+            .into_iter()
+            .filter(|s| registered_labels.contains(&s.label))
+            .map(|s| s.group_id),
+    );
+    let registered_groups = dedup_non_empty(registered_groups);
+
+    let mut directory_groups = synced_directory_harness_groups(data_dir);
+    if directory_groups.is_empty() {
+        if let Ok(resp) = client.get("/rider/directory").await {
+            if let Some(arr) = resp["harnesses"].as_array() {
+                directory_groups = dedup_non_empty(
+                    arr.iter()
+                        .filter_map(|e| e["group_id"].as_str().map(str::to_string)),
+                );
+            }
+        }
+    }
+
+    if let Some(found) = choose_harness_group(
+        &daemon_groups,
+        own_group.as_deref(),
+        &registered_groups,
+        &directory_groups,
+    ) {
+        return Ok(found);
     }
     let created = client
         .post(
@@ -224,7 +647,8 @@ fn is_owner_missing(err: &anyhow::Error) -> bool {
 fn enrol_step_error(err: anyhow::Error, step: &'static str, label: &str) -> anyhow::Error {
     if is_owner_missing(&err) {
         anyhow::anyhow!(
-            "this daemon has no owner identity. Run `x0x user-id create` and back up the key it writes, \
+            "this daemon has no owner identity. Run `x0x user-id create --phrase` (new owner) or \
+             `x0x user-id create --recover` (existing owner), \
              restart the daemon so it loads the key (`x0x stop`, then `x0x start`, \
              with `--name <instance>` on both for a named instance), \
              then re-run `x0x harness enrol {label}`"
@@ -232,6 +656,14 @@ fn enrol_step_error(err: anyhow::Error, step: &'static str, label: &str) -> anyh
     } else {
         err.context(format!("{step} failed"))
     }
+}
+
+/// Optional wake-budget overrides forwarded to `POST /owner/harnesses` (soak/test use).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnrolWakeBudgets {
+    pub max_wakes_per_hour: Option<usize>,
+    pub max_wakes_per_day: Option<usize>,
+    pub foreign_sender_overrides: Vec<ForeignSenderWakeOverride>,
 }
 
 /// `x0x harness enrol <label>` — one-command enrollment using the owner token.
@@ -249,6 +681,8 @@ pub async fn enrol(
     allow_foreign_wake: bool,
     foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
+    wake_budgets: &EnrolWakeBudgets,
+    adapter_opts: &EnrolAdapterOptions<'_>,
 ) -> Result<()> {
     let data_dir = resolve_data_dir(instance)?;
     enrol_in_dir(
@@ -264,6 +698,8 @@ pub async fn enrol(
         allow_foreign_wake,
         foreign_wake_profile,
         extra_scopes,
+        wake_budgets,
+        adapter_opts,
         bin_path.is_none(),
     )
     .await
@@ -283,6 +719,8 @@ async fn enrol_in_dir(
     allow_foreign_wake: bool,
     foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
+    wake_budgets: &EnrolWakeBudgets,
+    adapter_opts: &EnrolAdapterOptions<'_>,
     allow_drop_bin_path: bool,
 ) -> Result<()> {
     let state = enrol_rider(
@@ -298,6 +736,8 @@ async fn enrol_in_dir(
         allow_foreign_wake,
         foreign_wake_profile,
         extra_scopes,
+        wake_budgets,
+        adapter_opts,
         allow_drop_bin_path,
         &mut |warning| eprintln!("{warning}"),
     )
@@ -316,6 +756,64 @@ async fn enrol_in_dir(
     Ok(())
 }
 
+fn is_active_group_member(members_resp: &serde_json::Value, agent_id: &str) -> bool {
+    members_resp["members"].as_array().is_some_and(|members| {
+        members.iter().any(|member| {
+            member["agent_id"].as_str() == Some(agent_id)
+                && member["state"]
+                    .as_str()
+                    .is_some_and(|state| state.eq_ignore_ascii_case("active"))
+        })
+    })
+}
+
+/// One `(family_id, representative_token_id)` pair per live prior token family
+/// belonging to `sub_agent_id`, preferring an unrotated family head.
+fn superseded_rider_tokens_to_revoke(
+    riders: &[serde_json::Value],
+    sub_agent_id: &str,
+    new_token_id: u64,
+    new_family_id: u64,
+) -> Vec<(u64, u64)> {
+    if new_token_id == 0 {
+        return Vec::new();
+    }
+    let mut by_family: BTreeMap<u64, (u64, bool)> = BTreeMap::new();
+    for row in riders {
+        if row["sub_agent_id"].as_str() != Some(sub_agent_id) {
+            continue;
+        }
+        if !row["revoked_at_unix"].is_null() {
+            continue;
+        }
+        let Some(token_id) = row["token_id"].as_u64().filter(|&id| id > 0) else {
+            continue;
+        };
+        if token_id >= new_token_id {
+            continue;
+        }
+        let family_id = row["family_id"]
+            .as_u64()
+            .filter(|&f| f > 0)
+            .unwrap_or(token_id);
+        if family_id == new_family_id {
+            continue;
+        }
+        let is_head = row["rotated_at_unix"].is_null();
+        match by_family.get_mut(&family_id) {
+            Some(existing) if !existing.1 && is_head => *existing = (token_id, true),
+            Some(_) => {}
+            None => {
+                by_family.insert(family_id, (token_id, is_head));
+            }
+        }
+    }
+    by_family
+        .into_iter()
+        .map(|(family_id, (token_id, _))| (family_id, token_id))
+        .collect()
+}
+
 /// Enrol `label` and return its saved state. Prints nothing: each warning
 /// goes to `warn`.
 #[allow(clippy::too_many_arguments)]
@@ -332,18 +830,45 @@ pub(crate) async fn enrol_rider(
     allow_foreign_wake: bool,
     foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
+    wake_budgets: &EnrolWakeBudgets,
+    adapter_opts: &EnrolAdapterOptions<'_>,
     allow_drop_bin_path: bool,
     warn: &mut (dyn FnMut(String) + Send),
 ) -> Result<HarnessLocalState> {
     validate_label(label)?;
-    let resolved_bin = bin
-        .map(str::to_string)
-        .unwrap_or_else(|| default_bin_for_label(label));
-    let (resolved_bin_path, bin_warning) = resolve_enrol_bin_path(&resolved_bin, bin_path)?;
+    let previous_group_id = load_local_state(data_dir, label)
+        .ok()
+        .map(|s| s.group_id)
+        .filter(|g| !g.is_empty());
+    let resolved_adapter = resolve_enrol_adapter(
+        data_dir,
+        label,
+        adapter_opts.adapter,
+        bin,
+        bin_path,
+        adapter_opts.accept_unverified,
+    )?;
+    if foreign_wake_profile == ForeignWakeProfile::TextOnly
+        && !resolved_adapter.has_foreign_text_only
+    {
+        bail!(
+            "adapter {:?} has no verified text-only spec for cross-owner wake; if this entry was set to text-only before 0.65, run `x0x harness foreign-wake {label} off` first",
+            resolved_adapter.name
+        );
+    }
+    let resolved_bin = resolved_adapter.bin.clone();
+    let (resolved_bin_path, bin_warning) = if resolved_adapter.is_custom {
+        (None, None)
+    } else {
+        resolve_enrol_bin_path(&resolved_bin, bin_path)?
+    };
     client
         .get("/owner/riders")
         .await
         .map_err(|e| enrol_step_error(e, "GET /owner/riders", label))?;
+    for warning in resolved_adapter.warnings {
+        warn(warning);
+    }
     if let Some(warning) = bin_warning {
         warn(warning);
     }
@@ -352,7 +877,7 @@ pub(crate) async fn enrol_rider(
         .as_str()
         .context("GET /agent did not return agent_id")?
         .to_string();
-    let gid = resolve_or_create_harness_group(client, group_id).await?;
+    let gid = resolve_or_create_harness_group(client, data_dir, label, group_id).await?;
 
     let kp = load_or_generate_keypair(data_dir, label)?;
     let sub_agent_id = hex::encode(kp.agent_id().as_bytes());
@@ -370,24 +895,39 @@ pub(crate) async fn enrol_rider(
         .await
         .map_err(|e| enrol_step_error(e, "POST /owner/agents/issue", label))?;
 
-    // Admit the sub-agent to the harness group (idempotent if already present);
-    // supply a real TreeKEM KeyPackage so MlsEncrypted (`private_secure`) groups
-    // admit the sub-agent cleanly too.
-    let tk_seed =
-        *blake3::hash(format!("x0x.harness.tk|{sub_agent_id}|{gid}").as_bytes()).as_bytes();
-    let tk_kp_b64 = x0x_identity::mls_member::prepare_member(kp.agent_id(), &tk_seed)
-        .ok()
-        .map(|pm| BASE64.encode(pm.key_package_bytes()));
-    let mut member_body = serde_json::json!({
-        "agent_id": sub_agent_id,
-        "display_name": label,
-    });
-    if let Some(kp_b64) = tk_kp_b64 {
-        member_body["treekem_key_package_b64"] = serde_json::Value::String(kp_b64);
+    let already_member = match client.get(&format!("/groups/{gid}/members")).await {
+        Ok(members_resp) => is_active_group_member(&members_resp, &sub_agent_id),
+        Err(err) => {
+            warn(format!(
+                "warning: could not check members of group {gid} before admitting {label:?}: {err}"
+            ));
+            false
+        }
+    };
+    if !already_member {
+        // Supply a real TreeKEM KeyPackage so MlsEncrypted (`private_secure`)
+        // groups admit the sub-agent cleanly too.
+        let tk_seed =
+            *blake3::hash(format!("x0x.harness.tk|{sub_agent_id}|{gid}").as_bytes()).as_bytes();
+        let tk_kp_b64 = x0x_identity::mls_member::prepare_member(kp.agent_id(), &tk_seed)
+            .ok()
+            .map(|pm| BASE64.encode(pm.key_package_bytes()));
+        let mut member_body = serde_json::json!({
+            "agent_id": sub_agent_id,
+            "display_name": label,
+        });
+        if let Some(kp_b64) = tk_kp_b64 {
+            member_body["treekem_key_package_b64"] = serde_json::Value::String(kp_b64);
+        }
+        if let Err(err) = client
+            .post(&format!("/groups/{gid}/members"), &member_body)
+            .await
+        {
+            warn(format!(
+                "warning: failed to add harness {label:?} ({sub_agent_id}) to group {gid}: {err}"
+            ));
+        }
     }
-    let _ = client
-        .post(&format!("/groups/{gid}/members"), &member_body)
-        .await;
 
     let mut scopes: Vec<String> = DEFAULT_SCOPES.iter().map(|s| (*s).to_string()).collect();
     for s in extra_scopes {
@@ -432,11 +972,26 @@ pub(crate) async fn enrol_rider(
         .as_str()
         .context("POST /owner/riders missing token")?;
     let token_id = issued["token_id"].as_u64().unwrap_or(0);
-    let family_id = issued["family_id"].as_u64().unwrap_or(token_id);
+    let family_id = issued["family_id"]
+        .as_u64()
+        .filter(|&f| f > 0)
+        .unwrap_or(token_id);
     let expires_at_unix = issued["expires_at_unix"]
         .as_u64()
         .unwrap_or_else(|| now.saturating_add(ttl_secs));
     let max_refresh_until = issued["max_refresh_until"].as_u64();
+
+    let effective_cwd = match cwd.filter(|s| !s.is_empty()) {
+        Some(explicit) => Some(explicit.to_string()),
+        None => {
+            let workdir =
+                x0x_api::harness_workdir::ensure_harness_workdir(data_dir, label, &resolved_bin)
+                    .with_context(|| {
+                        format!("failed to prepare locked-down workdir for {label:?}")
+                    })?;
+            Some(workdir.to_string_lossy().into_owned())
+        }
+    };
 
     let mut state = HarnessLocalState {
         label: label.to_string(),
@@ -452,7 +1007,7 @@ pub(crate) async fn enrol_rider(
         scopes,
         bin: resolved_bin.clone(),
         bin_path: resolved_bin_path.clone(),
-        cwd: cwd.map(str::to_string),
+        cwd: effective_cwd.clone(),
     };
     save_rider_token(data_dir, label, token)?;
     save_local_state(data_dir, &state)?;
@@ -472,13 +1027,26 @@ pub(crate) async fn enrol_rider(
         "sub_agent_id": sub_agent_id,
         "group_id": gid,
         "bin": resolved_bin,
-        "cwd": cwd,
+        "cwd": effective_cwd,
         "auto_wake": auto_wake,
         "allow_foreign_wake": allow_foreign_wake,
         "foreign_wake_profile": foreign_wake_profile,
     });
+    if let Some(ref explicit_adapter) = resolved_adapter.explicit_adapter {
+        reg_body["adapter"] = serde_json::Value::String(explicit_adapter.clone());
+    }
     if let Some(ref bp) = resolved_bin_path {
         reg_body["bin_path"] = serde_json::Value::String(bp.clone());
+    }
+    if let Some(max_hour) = wake_budgets.max_wakes_per_hour {
+        reg_body["max_wakes_per_hour"] = serde_json::json!(max_hour);
+    }
+    if let Some(max_day) = wake_budgets.max_wakes_per_day {
+        reg_body["max_wakes_per_day"] = serde_json::json!(max_day);
+    }
+    if !wake_budgets.foreign_sender_overrides.is_empty() {
+        reg_body["foreign_sender_overrides"] =
+            serde_json::to_value(&wake_budgets.foreign_sender_overrides)?;
     }
     let (final_bin_path, reg_warning) =
         register_harness_with_fallback(reg_body, allow_drop_bin_path, |body| async move {
@@ -500,9 +1068,58 @@ pub(crate) async fn enrol_rider(
     {
         warn(warning);
     }
+    for ov in &wake_budgets.foreign_sender_overrides {
+        if let Some(warning) = foreign_sender_override_noop_warning(label, ov) {
+            warn(warning);
+        }
+    }
     if final_bin_path != state.bin_path {
         state.bin_path = final_bin_path;
         save_local_state(data_dir, &state)?;
+    }
+
+    // Revoke superseded token families only after registration succeeds so a
+    // failed POST /owner/harnesses leaves the previous family valid.
+    if token_id == 0 {
+        warn(format!(
+            "warning: POST /owner/riders response for {label:?} omitted a non-zero token_id; skipping superseded token family revocation"
+        ));
+    } else {
+        match client.get("/owner/riders").await {
+            Ok(riders_resp) => {
+                let riders = riders_resp["riders"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                for (old_family_id, old_token_id) in
+                    superseded_rider_tokens_to_revoke(riders, &sub_agent_id, token_id, family_id)
+                {
+                    if let Err(err) = client
+                        .delete(&format!("/owner/riders/{old_token_id}"))
+                        .await
+                    {
+                        warn(format!(
+                            "warning: could not revoke superseded rider token family {old_family_id} (token {old_token_id}) for {label:?}: {err}"
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                warn(format!(
+                    "warning: could not list rider tokens to revoke superseded families for {label:?}: {err}"
+                ));
+            }
+        }
+    }
+    if let Some(old_gid) = previous_group_id.as_deref().filter(|old| *old != gid) {
+        if let Err(err) = client
+            .delete(&format!("/groups/{old_gid}/members/{sub_agent_id}"))
+            .await
+        {
+            warn(format!(
+                "warning: could not remove harness {label:?} ({sub_agent_id}) from previous group {old_gid}: {err}"
+            ));
+        }
     }
     Ok(state)
 }
@@ -516,7 +1133,7 @@ mod enrol_owner_tests {
 
     use super::*;
 
-    const NO_OWNER_BODY: &str = r#"{"ok":false,"error":"no owner: this daemon has no user identity (run `x0x user-id create`, then restart the daemon so it loads the key)"}"#;
+    const NO_OWNER_BODY: &str = r#"{"ok":false,"error":"no owner: this daemon has no user identity (run `x0x user-id create --phrase` for a new owner or `x0x user-id create --recover` for an existing owner, then restart the daemon so it loads the key)"}"#;
     const NOT_OWNER_BODY: &str = r#"{"ok":false,"error":"harness label already enrolled"}"#;
     const DAEMON_AGENT_ID: &str =
         "1111111111111111111111111111111111111111111111111111111111111111";
@@ -584,6 +1201,8 @@ mod enrol_owner_tests {
                 200,
                 r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.into(),
             ),
+            ("GET /owner/harnesses", 200, r#"{"ok":true,"harnesses":[]}"#.into()),
+            ("GET /groups/g1/members", 200, r#"{"ok":true,"members":[]}"#.into()),
             ("POST /groups/g1/members", 200, r#"{"ok":true}"#.into()),
             ("POST /owner/agents/issue", 200, r#"{"ok":true}"#.into()),
             (
@@ -622,6 +1241,8 @@ mod enrol_owner_tests {
             false,
             ForeignWakeProfile::Off,
             &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
             true,
         )
         .await
@@ -649,8 +1270,8 @@ mod enrol_owner_tests {
         let rendered = format!("{:#}", run_enrol(&mock, dir.path()).await);
         assert!(
             rendered.contains("this daemon has no owner identity")
-                && rendered.contains("Run `x0x user-id create`")
-                && rendered.contains("back up the key")
+                && rendered.contains("Run `x0x user-id create --phrase`")
+                && rendered.contains("`x0x user-id create --recover`")
                 && rendered.contains("restart the daemon")
                 && rendered.contains("`x0x stop`, then `x0x start`")
                 && rendered.contains("then re-run `x0x harness enrol claude`"),
@@ -707,6 +1328,115 @@ mod enrol_owner_tests {
         assert!(
             foreign_wake_master_switch_warning("claude", true, ForeignWakeProfile::Off).is_none()
         );
+    }
+
+    #[test]
+    fn foreign_sender_override_noop_warning_triggers_only_at_or_below_default() {
+        let sender = "aa".repeat(32);
+        for (h, d) in [(2, 10), (1, 5), (2, 5)] {
+            let ov = ForeignSenderWakeOverride {
+                sender_agent_id: sender.clone(),
+                max_wakes_per_hour: h,
+                max_wakes_per_day: d,
+            };
+            let warn = foreign_sender_override_noop_warning("claude", &ov)
+                .expect("override at or below 2/10 must warn");
+            assert!(warn.contains(&sender), "{warn}");
+            assert!(warn.contains("no effect"), "{warn}");
+        }
+        for (h, d) in [(3, 10), (2, 11), (20, 100)] {
+            let ov = ForeignSenderWakeOverride {
+                sender_agent_id: sender.clone(),
+                max_wakes_per_hour: h,
+                max_wakes_per_day: d,
+            };
+            assert!(
+                foreign_sender_override_noop_warning("claude", &ov).is_none(),
+                "override {h}/{d} raises default and must not warn"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn enrol_rider_warns_only_for_noop_sender_override() {
+        let mock = routed_server(healthy_routes()).await;
+        let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Text).unwrap();
+        let sender = "aa".repeat(32);
+
+        let bin_dir = tempfile::tempdir().unwrap();
+        let fake_bin = bin_dir.path().join("claude");
+        std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fake_bin_path = fake_bin.to_str().unwrap();
+
+        let dir_noop = tempfile::tempdir().unwrap();
+        let mut noop_warnings = Vec::new();
+        let noop_budgets = EnrolWakeBudgets {
+            foreign_sender_overrides: vec![ForeignSenderWakeOverride {
+                sender_agent_id: sender.clone(),
+                max_wakes_per_hour: 2,
+                max_wakes_per_day: 10,
+            }],
+            ..Default::default()
+        };
+        enrol_rider(
+            &client,
+            dir_noop.path(),
+            "claude",
+            None,
+            None,
+            Some(fake_bin_path),
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &noop_budgets,
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |w| noop_warnings.push(w),
+        )
+        .await
+        .unwrap();
+        assert_eq!(noop_warnings.len(), 1, "{noop_warnings:?}");
+        assert!(noop_warnings[0].contains("no effect"), "{noop_warnings:?}");
+
+        let dir_raised = tempfile::tempdir().unwrap();
+        let mut raised_warnings = Vec::new();
+        let raised_budgets = EnrolWakeBudgets {
+            foreign_sender_overrides: vec![ForeignSenderWakeOverride {
+                sender_agent_id: sender,
+                max_wakes_per_hour: 20,
+                max_wakes_per_day: 100,
+            }],
+            ..Default::default()
+        };
+        enrol_rider(
+            &client,
+            dir_raised.path(),
+            "claude",
+            None,
+            None,
+            Some(fake_bin_path),
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &raised_budgets,
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |w| raised_warnings.push(w),
+        )
+        .await
+        .unwrap();
+        assert!(raised_warnings.is_empty(), "{raised_warnings:?}");
     }
 
     #[tokio::test]
@@ -766,7 +1496,1888 @@ mod enrol_owner_tests {
             foreign_wake_with_warning(&client_on, "claude", ForeignWakeProfile::TextOnly)
                 .await
                 .unwrap();
-        assert!(warn_on.is_none());
+        assert_eq!(warn_on, None);
+    }
+
+    #[tokio::test]
+    async fn resolve_or_create_harness_group_prefers_registered_then_directory_then_name_then_create(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let groups_payload = serde_json::json!({
+            "ok": true,
+            "groups": [
+                { "name": "harnesses", "group_id": "g-name" },
+                { "name": "team-room", "group_id": "g-dir" },
+                { "name": "custom-room", "group_id": "g-reg" }
+            ]
+        })
+        .to_string();
+
+        // Write a synced HarnessDirectory record advertising g-dir (and an unjoined g-other).
+        std::fs::create_dir_all(dir.path().join("sync")).unwrap();
+        std::fs::write(
+            dir.path().join("sync/harness_directory_records.json"),
+            serde_json::json!({
+                "records": [{
+                    "kind": "HarnessDirectory",
+                    "key": "remote-machine",
+                    "value": {
+                        "HarnessDirectory": {
+                            "machine_id": "remote-machine",
+                            "daemon_agent_id": DAEMON_AGENT_ID,
+                            "group_id": "g-unjoined",
+                            "entries": [
+                                { "label": "codex", "sub_agent_id": "bb".repeat(32), "group_id": "g-unjoined" },
+                                { "label": "claude", "sub_agent_id": "cc".repeat(32), "group_id": "g-dir" }
+                            ]
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // (a) Registered harness group on daemon wins over directory and name match.
+        let mock_reg = routed_server(vec![
+            ("GET /groups", 200, groups_payload.clone()),
+            (
+                "GET /owner/harnesses",
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "harnesses": [{ "label": "gemini", "group_id": "g-reg" }]
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+        let client_reg = DaemonClient::new(None, Some(&mock_reg.url), OutputFormat::Text).unwrap();
+        assert_eq!(
+            resolve_or_create_harness_group(&client_reg, dir.path(), "codex", None)
+                .await
+                .unwrap(),
+            "g-reg"
+        );
+
+        // (b) When registered harnesses list only an absent group, directory group in GET /groups wins over name match.
+        let mock_dir = routed_server(vec![
+            ("GET /groups", 200, groups_payload.clone()),
+            (
+                "GET /owner/harnesses",
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "harnesses": [{ "label": "gemini", "group_id": "g-stale-not-in-groups" }]
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+        let client_dir = DaemonClient::new(None, Some(&mock_dir.url), OutputFormat::Text).unwrap();
+        assert_eq!(
+            resolve_or_create_harness_group(&client_dir, dir.path(), "codex", None)
+                .await
+                .unwrap(),
+            "g-dir"
+        );
+
+        // (c) Without registered or directory match in GET /groups, falls back to "jarvis-harnesses" / "harnesses".
+        let empty_dir = tempfile::tempdir().unwrap();
+        let mock_name = routed_server(vec![
+            ("GET /groups", 200, groups_payload),
+            (
+                "GET /owner/harnesses",
+                200,
+                r#"{"ok":true,"harnesses":[]}"#.into(),
+            ),
+        ])
+        .await;
+        let client_name =
+            DaemonClient::new(None, Some(&mock_name.url), OutputFormat::Text).unwrap();
+        assert_eq!(
+            resolve_or_create_harness_group(&client_name, empty_dir.path(), "codex", None)
+                .await
+                .unwrap(),
+            "g-name"
+        );
+
+        // (d) Without any match in GET /groups, creates a new group via POST /groups.
+        let mock_create = routed_server(vec![
+            ("GET /groups", 200, r#"{"ok":true,"groups":[]}"#.into()),
+            (
+                "GET /owner/harnesses",
+                200,
+                r#"{"ok":true,"harnesses":[]}"#.into(),
+            ),
+            (
+                "POST /groups",
+                200,
+                r#"{"ok":true,"group_id":"g-created"}"#.into(),
+            ),
+        ])
+        .await;
+        let client_create =
+            DaemonClient::new(None, Some(&mock_create.url), OutputFormat::Text).unwrap();
+        assert_eq!(
+            resolve_or_create_harness_group(&client_create, empty_dir.path(), "codex", None)
+                .await
+                .unwrap(),
+            "g-created"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_or_create_harness_group_reuses_own_group_ignores_removed_local_state_and_avoids_rider_refresh(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        save_local_state(
+            dir.path(),
+            &HarnessLocalState {
+                label: "claude".to_string(),
+                sub_agent_id: "aa".repeat(32),
+                daemon_agent_id: DAEMON_AGENT_ID.to_string(),
+                group_id: "g-own".to_string(),
+                token_id: 1,
+                family_id: 1,
+                refresh_seq: 0,
+                expires_at_unix: 1,
+                max_refresh_until: None,
+                groups: vec!["g-own".to_string()],
+                scopes: vec!["inbox:read".to_string()],
+                bin: "claude".to_string(),
+                bin_path: None,
+                cwd: None,
+            },
+        )
+        .unwrap();
+        save_rider_token(dir.path(), "claude", "tok-claude").unwrap();
+
+        save_local_state(
+            dir.path(),
+            &HarnessLocalState {
+                label: "removed".to_string(),
+                sub_agent_id: "bb".repeat(32),
+                daemon_agent_id: DAEMON_AGENT_ID.to_string(),
+                group_id: "g-removed".to_string(),
+                token_id: 2,
+                family_id: 2,
+                refresh_seq: 0,
+                expires_at_unix: 1,
+                max_refresh_until: None,
+                groups: vec!["g-removed".to_string()],
+                scopes: vec!["inbox:read".to_string()],
+                bin: "codex".to_string(),
+                bin_path: None,
+                cwd: None,
+            },
+        )
+        .unwrap();
+        save_rider_token(dir.path(), "removed", "tok-removed").unwrap();
+
+        let groups_payload = serde_json::json!({
+            "ok": true,
+            "groups": [
+                { "name": "harnesses", "group_id": "g-name" },
+                { "name": "own-room", "group_id": "g-own" },
+                { "name": "removed-room", "group_id": "g-removed" },
+                { "name": "reg-room", "group_id": "g-reg" }
+            ]
+        })
+        .to_string();
+
+        // Own group in GET /groups wins over registered/name tiers; --group overrides.
+        let mock_own = routed_server(vec![
+            ("GET /groups", 200, groups_payload.clone()),
+            (
+                "GET /owner/harnesses",
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "harnesses": [{ "label": "gemini", "group_id": "g-reg" }]
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+        let client_own = DaemonClient::new(None, Some(&mock_own.url), OutputFormat::Text).unwrap();
+        assert_eq!(
+            resolve_or_create_harness_group(&client_own, dir.path(), "claude", None)
+                .await
+                .unwrap(),
+            "g-own"
+        );
+        assert_eq!(
+            resolve_or_create_harness_group(&client_own, dir.path(), "claude", Some("g-explicit"))
+                .await
+                .unwrap(),
+            "g-explicit"
+        );
+
+        // When own group is no longer in GET /groups, fall back to registered group.
+        let mock_own_gone = routed_server(vec![
+            (
+                "GET /groups",
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "groups": [
+                        { "name": "harnesses", "group_id": "g-name" },
+                        { "name": "reg-room", "group_id": "g-reg" }
+                    ]
+                })
+                .to_string(),
+            ),
+            (
+                "GET /owner/harnesses",
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "harnesses": [{ "label": "gemini", "group_id": "g-reg" }]
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+        let client_own_gone =
+            DaemonClient::new(None, Some(&mock_own_gone.url), OutputFormat::Text).unwrap();
+        assert_eq!(
+            resolve_or_create_harness_group(&client_own_gone, dir.path(), "claude", None)
+                .await
+                .unwrap(),
+            "g-reg"
+        );
+
+        // Tier (a) ignores stale state.json of an unregistered harness ("removed") and never
+        // triggers rider token refresh on expiring harnesses.
+        let mock_unreg = routed_server(vec![
+            ("GET /groups", 200, groups_payload.clone()),
+            (
+                "GET /owner/harnesses",
+                200,
+                r#"{"ok":true,"harnesses":[]}"#.into(),
+            ),
+            (
+                "GET /rider/directory",
+                403,
+                r#"{"ok":false,"error":"rider only"}"#.into(),
+            ),
+        ])
+        .await;
+        let client_unreg =
+            DaemonClient::new(None, Some(&mock_unreg.url), OutputFormat::Text).unwrap();
+        assert_eq!(
+            resolve_or_create_harness_group(&client_unreg, dir.path(), "codex", None)
+                .await
+                .unwrap(),
+            "g-name"
+        );
+        let seen_unreg = mock_unreg.seen.lock().unwrap().clone();
+        assert!(
+            !seen_unreg.iter().any(|s| s.contains("/rider/refresh")),
+            "must not auto-refresh other harnesses: {seen_unreg:?}"
+        );
+
+        // When "removed" IS still listed in GET /owner/harnesses, its local state group_id counts.
+        let mock_reg_local = routed_server(vec![
+            ("GET /groups", 200, groups_payload),
+            (
+                "GET /owner/harnesses",
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "harnesses": [{ "label": "removed" }]
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+        let client_reg_local =
+            DaemonClient::new(None, Some(&mock_reg_local.url), OutputFormat::Text).unwrap();
+        assert_eq!(
+            resolve_or_create_harness_group(&client_reg_local, dir.path(), "codex", None)
+                .await
+                .unwrap(),
+            "g-removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn enrol_revokes_only_old_families_of_same_sub_agent_after_new_token_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = load_or_generate_keypair(dir.path(), "claude").unwrap();
+        let sub_id = hex::encode(kp.agent_id().as_bytes());
+        let other_sub_id = "99".repeat(32);
+
+        let riders_calls = Arc::new(Mutex::new(0usize));
+        let deleted_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let token_on_disk_at_delete = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let riders_calls_c = Arc::clone(&riders_calls);
+        let deleted_ids_c = Arc::clone(&deleted_ids);
+        let disk_check_c = Arc::clone(&token_on_disk_at_delete);
+        let seen_c = Arc::clone(&seen);
+        let data_dir_path = dir.path().to_path_buf();
+        let sub_id_c = sub_id.clone();
+
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let riders_calls = Arc::clone(&riders_calls_c);
+            let deleted_ids = Arc::clone(&deleted_ids_c);
+            let disk_check = Arc::clone(&disk_check_c);
+            let seen = Arc::clone(&seen_c);
+            let data_dir = data_dir_path.clone();
+            let sub_id = sub_id_c.clone();
+            let other_sub_id = other_sub_id.clone();
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                seen.lock().unwrap().push(format!("{method} {path}"));
+                let (status, body) = match (method.as_str(), path.as_str()) {
+                    ("GET", "/owner/riders") => {
+                        let mut n = riders_calls.lock().unwrap();
+                        *n += 1;
+                        if *n == 1 {
+                            (200, serde_json::json!({ "ok": true, "riders": [] }).to_string())
+                        } else {
+                            (
+                                200,
+                                serde_json::json!({
+                                    "ok": true,
+                                    "riders": [
+                                        // Old family 2 (has rotated predecessor 2 and active head 3): should revoke once via head 3.
+                                        {
+                                            "token_id": 2,
+                                            "family_id": 2,
+                                            "sub_agent_id": sub_id,
+                                            "rotated_at_unix": 100,
+                                            "revoked_at_unix": null
+                                        },
+                                        {
+                                            "token_id": 3,
+                                            "family_id": 2,
+                                            "sub_agent_id": sub_id,
+                                            "rotated_at_unix": null,
+                                            "revoked_at_unix": null
+                                        },
+                                        // Already-revoked old family 4: skip.
+                                        {
+                                            "token_id": 4,
+                                            "family_id": 4,
+                                            "sub_agent_id": sub_id,
+                                            "rotated_at_unix": null,
+                                            "revoked_at_unix": 200
+                                        },
+                                        // Other sub-agent's live token 5: must NEVER be revoked.
+                                        {
+                                            "token_id": 5,
+                                            "family_id": 5,
+                                            "sub_agent_id": other_sub_id,
+                                            "rotated_at_unix": null,
+                                            "revoked_at_unix": null
+                                        },
+                                        // Newly issued token 10 / family 10: must NEVER be revoked.
+                                        {
+                                            "token_id": 10,
+                                            "family_id": 10,
+                                            "sub_agent_id": sub_id,
+                                            "rotated_at_unix": null,
+                                            "revoked_at_unix": null
+                                        },
+                                        // Concurrent newer token 11 / family 11: must NEVER be revoked.
+                                        {
+                                            "token_id": 11,
+                                            "family_id": 11,
+                                            "sub_agent_id": sub_id,
+                                            "rotated_at_unix": null,
+                                            "revoked_at_unix": null
+                                        }
+                                    ]
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    ("GET", "/agent") => (
+                        200,
+                        format!(r#"{{"ok":true,"agent_id":"{DAEMON_AGENT_ID}"}}"#),
+                    ),
+                    ("GET", "/groups") => (
+                        200,
+                        r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.into(),
+                    ),
+                    ("GET", "/owner/harnesses") => {
+                        (200, r#"{"ok":true,"harnesses":[]}"#.into())
+                    }
+                    ("GET", "/groups/g1/members") => {
+                        (200, r#"{"ok":true,"members":[]}"#.into())
+                    }
+                    ("POST", "/groups/g1/members")
+                    | ("POST", "/owner/agents/issue")
+                    | ("POST", "/owner/harnesses") => (200, r#"{"ok":true}"#.into()),
+                    ("POST", "/owner/riders") => (
+                        200,
+                        r#"{"ok":true,"token":"new-fresh-token","token_id":10,"expires_at_unix":4102444800}"#
+                            .into(),
+                    ),
+                    ("DELETE", p) if p.starts_with("/owner/riders/") => {
+                        let tid = p.trim_start_matches("/owner/riders/").to_string();
+                        deleted_ids.lock().unwrap().push(tid);
+                        let saved_tok = load_rider_token(&data_dir, "claude").unwrap();
+                        let saved_st = load_local_state(&data_dir, "claude").unwrap();
+                        disk_check
+                            .lock()
+                            .unwrap()
+                            .push((saved_tok, saved_st.token_id));
+                        (200, r#"{"ok":true,"revoked":true}"#.into())
+                    }
+                    _ => (500, r#"{"ok":false,"error":"unexpected"}"#.into()),
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let client =
+            DaemonClient::new(None, Some(&format!("http://{addr}")), OutputFormat::Text).unwrap();
+        let mut warnings = Vec::new();
+        let state = enrol_rider(
+            &client,
+            dir.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            false,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(state.token_id, 10);
+        assert_eq!(*deleted_ids.lock().unwrap(), vec!["3".to_string()]);
+        assert_eq!(
+            *token_on_disk_at_delete.lock().unwrap(),
+            vec![("new-fresh-token".to_string(), 10)]
+        );
+        assert!(
+            warnings.iter().all(|w| !w.contains("revoke")),
+            "{warnings:?}"
+        );
+        let seen_reqs = seen.lock().unwrap().clone();
+        let reg_pos = seen_reqs
+            .iter()
+            .position(|s| s == "POST /owner/harnesses")
+            .expect("POST /owner/harnesses recorded");
+        let second_riders_pos = seen_reqs
+            .iter()
+            .rposition(|s| s == "GET /owner/riders")
+            .expect("second GET /owner/riders recorded");
+        let delete_pos = seen_reqs
+            .iter()
+            .position(|s| s == "DELETE /owner/riders/3")
+            .expect("DELETE /owner/riders/3 recorded");
+        assert!(
+            reg_pos < second_riders_pos && second_riders_pos < delete_pos,
+            "revoke sweep must run only after registration succeeds: {seen_reqs:?}"
+        );
+        let _ = tx.send(());
+    }
+
+    #[test]
+    fn superseded_rider_tokens_to_revoke_skips_zero_and_equal_or_higher_token_ids() {
+        let sub = "aa".repeat(32);
+        let riders = vec![
+            serde_json::json!({ "token_id": 2, "family_id": 2, "sub_agent_id": sub, "rotated_at_unix": null, "revoked_at_unix": null }),
+            serde_json::json!({ "token_id": 9, "family_id": 10, "sub_agent_id": sub, "rotated_at_unix": null, "revoked_at_unix": null }),
+            serde_json::json!({ "token_id": 10, "family_id": 10, "sub_agent_id": sub, "rotated_at_unix": null, "revoked_at_unix": null }),
+            serde_json::json!({ "token_id": 11, "family_id": 11, "sub_agent_id": sub, "rotated_at_unix": null, "revoked_at_unix": null }),
+        ];
+        assert!(superseded_rider_tokens_to_revoke(&riders, &sub, 0, 0).is_empty());
+        assert_eq!(
+            superseded_rider_tokens_to_revoke(&riders, &sub, 10, 10),
+            vec![(2, 2)]
+        );
+    }
+
+    #[tokio::test]
+    async fn enrol_skips_revoke_sweep_when_token_id_missing_or_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let routes = with_route(
+            healthy_routes(),
+            "POST /owner/riders",
+            200,
+            r#"{"ok":true,"token":"tok-no-id","expires_at_unix":4102444800}"#,
+        );
+        let mock = routed_server(routes).await;
+        let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Text).unwrap();
+        let mut warnings = Vec::new();
+        let state = enrol_rider(
+            &client,
+            dir.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            false,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.token_id, 0);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("token_id") && w.contains("skipping")),
+            "{warnings:?}"
+        );
+        let seen = mock.seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.iter().filter(|s| *s == "GET /owner/riders").count(),
+            1,
+            "{seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|s| s.starts_with("DELETE /owner/riders/")),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn enrol_does_not_revoke_old_family_when_registration_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = load_or_generate_keypair(dir.path(), "claude").unwrap();
+        let sub_id = hex::encode(kp.agent_id().as_bytes());
+        let riders_payload = serde_json::json!({
+            "ok": true,
+            "riders": [{
+                "token_id": 2,
+                "family_id": 2,
+                "sub_agent_id": sub_id,
+                "rotated_at_unix": null,
+                "revoked_at_unix": null
+            }]
+        })
+        .to_string();
+        let mut routes = with_route(healthy_routes(), "GET /owner/riders", 200, &riders_payload);
+        routes = with_route(
+            routes,
+            "POST /owner/harnesses",
+            500,
+            r#"{"ok":false,"error":"supervisor write failed"}"#,
+        );
+        let mock = routed_server(routes).await;
+        let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Text).unwrap();
+        let mut warnings = Vec::new();
+        let err = enrol_rider(
+            &client,
+            dir.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            false,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .expect_err("failed registration must abort enrol");
+        assert!(
+            err.to_string().contains("POST /owner/harnesses failed"),
+            "{err}"
+        );
+        let seen = mock.seen.lock().unwrap().clone();
+        assert!(
+            !seen.iter().any(|s| s.starts_with("DELETE /owner/riders/")),
+            "old family must stay valid when registration fails: {seen:?}"
+        );
+        assert_eq!(
+            seen.iter().filter(|s| *s == "GET /owner/riders").count(),
+            1,
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn enrol_revoke_failure_only_warns_and_does_not_abort() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = load_or_generate_keypair(dir.path(), "claude").unwrap();
+        let sub_id = hex::encode(kp.agent_id().as_bytes());
+        let riders_calls = Arc::new(Mutex::new(0usize));
+        let riders_calls_c = Arc::clone(&riders_calls);
+
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let riders_calls = Arc::clone(&riders_calls_c);
+            let sub_id = sub_id.clone();
+            async move {
+                let (status, body) = match (req.method().as_str(), req.uri().path()) {
+                    ("GET", "/owner/riders") => {
+                        let mut n = riders_calls.lock().unwrap();
+                        *n += 1;
+                        if *n == 1 {
+                            (200, r#"{"ok":true,"riders":[]}"#.to_string())
+                        } else {
+                            (
+                                200,
+                                serde_json::json!({
+                                    "ok": true,
+                                    "riders": [{
+                                        "token_id": 2,
+                                        "family_id": 2,
+                                        "sub_agent_id": sub_id,
+                                        "rotated_at_unix": null,
+                                        "revoked_at_unix": null
+                                    }]
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    ("GET", "/agent") => (
+                        200,
+                        format!(r#"{{"ok":true,"agent_id":"{DAEMON_AGENT_ID}"}}"#),
+                    ),
+                    ("GET", "/groups") => (
+                        200,
+                        r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.into(),
+                    ),
+                    ("GET", "/owner/harnesses") => {
+                        (200, r#"{"ok":true,"harnesses":[]}"#.into())
+                    }
+                    ("GET", "/groups/g1/members") => {
+                        (200, r#"{"ok":true,"members":[]}"#.into())
+                    }
+                    ("POST", "/groups/g1/members")
+                    | ("POST", "/owner/agents/issue")
+                    | ("POST", "/owner/harnesses") => (200, r#"{"ok":true}"#.into()),
+                    ("POST", "/owner/riders") => (
+                        200,
+                        r#"{"ok":true,"token":"tok-10","token_id":10,"expires_at_unix":4102444800}"#
+                            .into(),
+                    ),
+                    ("DELETE", "/owner/riders/2") => (
+                        500,
+                        r#"{"ok":false,"error":"revocation did not persist"}"#.into(),
+                    ),
+                    _ => (500, r#"{"ok":false,"error":"unexpected"}"#.into()),
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let client =
+            DaemonClient::new(None, Some(&format!("http://{addr}")), OutputFormat::Text).unwrap();
+        let mut warnings = Vec::new();
+        let state = enrol_rider(
+            &client,
+            dir.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            false,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(state.token_id, 10);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("could not revoke superseded rider token family 2")),
+            "{warnings:?}"
+        );
+        let _ = tx.send(());
+    }
+
+    #[tokio::test]
+    async fn enrol_skips_add_member_when_active_warns_on_add_failure_and_removes_old_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = load_or_generate_keypair(dir.path(), "claude").unwrap();
+        let sub_id = hex::encode(kp.agent_id().as_bytes());
+        save_local_state(
+            dir.path(),
+            &HarnessLocalState {
+                label: "claude".to_string(),
+                sub_agent_id: sub_id.clone(),
+                daemon_agent_id: DAEMON_AGENT_ID.to_string(),
+                group_id: "g-old".to_string(),
+                token_id: 1,
+                family_id: 1,
+                refresh_seq: 0,
+                expires_at_unix: 4_102_444_800,
+                max_refresh_until: None,
+                groups: vec!["g-old".to_string()],
+                scopes: vec!["inbox:read".to_string()],
+                bin: "claude".to_string(),
+                bin_path: None,
+                cwd: None,
+            },
+        )
+        .unwrap();
+
+        // Case 1: sub_agent_id is already active in g-new -> skip POST /groups/g-new/members,
+        // and remove from g-old via DELETE /groups/g-old/members/{sub_id}.
+        let mut routes_active = healthy_routes();
+        routes_active.retain(|(k, _, _)| !k.contains("members"));
+        routes_active.push((
+            "GET /groups/g-new/members",
+            200,
+            serde_json::json!({
+                "ok": true,
+                "members": [{ "agent_id": sub_id, "state": "active" }]
+            })
+            .to_string(),
+        ));
+        let delete_old_path: &'static str =
+            Box::leak(format!("DELETE /groups/g-old/members/{sub_id}").into_boxed_str());
+        routes_active.push((delete_old_path, 200, r#"{"ok":true}"#.into()));
+
+        let mock_active = routed_server(routes_active).await;
+        let client_active =
+            DaemonClient::new(None, Some(&mock_active.url), OutputFormat::Text).unwrap();
+        let mut warnings = Vec::new();
+        enrol_rider(
+            &client_active,
+            dir.path(),
+            "claude",
+            Some("g-new"),
+            None,
+            None,
+            None,
+            30,
+            false,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .unwrap();
+
+        let seen = mock_active.seen.lock().unwrap().clone();
+        assert!(
+            !seen.iter().any(|s| s == "POST /groups/g-new/members"),
+            "must skip POST /members when already active: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|s| s == delete_old_path),
+            "must remove from old group when group changed: {seen:?}"
+        );
+        assert!(warnings.iter().all(|w| !w.contains("failed to add")));
+
+        // Case 2: not an active member and POST /groups/g-fail/members fails -> warns, does not abort.
+        let mut routes_fail = healthy_routes();
+        routes_fail.push((
+            "GET /groups/g-fail/members",
+            200,
+            r#"{"ok":true,"members":[]}"#.into(),
+        ));
+        routes_fail.push((
+            "POST /groups/g-fail/members",
+            409,
+            r#"{"ok":false,"error":"state commit apply failed"}"#.into(),
+        ));
+        let delete_prev_path: &'static str =
+            Box::leak(format!("DELETE /groups/g-new/members/{sub_id}").into_boxed_str());
+        routes_fail.push((
+            delete_prev_path,
+            404,
+            r#"{"ok":false,"error":"not found"}"#.into(),
+        ));
+
+        let mock_fail = routed_server(routes_fail).await;
+        let client_fail =
+            DaemonClient::new(None, Some(&mock_fail.url), OutputFormat::Text).unwrap();
+        let mut warnings_fail = Vec::new();
+        enrol_rider(
+            &client_fail,
+            dir.path(),
+            "claude",
+            Some("g-fail"),
+            None,
+            None,
+            None,
+            30,
+            false,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |w| warnings_fail.push(w),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            warnings_fail
+                .iter()
+                .any(|w| w.contains("failed to add harness") && w.contains("g-fail")),
+            "{warnings_fail:?}"
+        );
+        assert!(
+            warnings_fail
+                .iter()
+                .any(|w| w.contains("could not remove harness") && w.contains("g-new")),
+            "{warnings_fail:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn enrol_omits_wake_delay_so_daemon_uses_default_and_surfaces_network_failure() {
+        let captured_enrol: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let cap_clone = Arc::clone(&captured_enrol);
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap_clone = Arc::clone(&cap_clone);
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                let body_bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+                    .await
+                    .unwrap_or_default();
+                if key == "POST /owner/harnesses" {
+                    *cap_clone.lock().unwrap() = serde_json::from_slice(&body_bytes).ok();
+                }
+                let (status, body) = match key.as_str() {
+                    "GET /owner/riders" => (200, r#"{"ok":true,"riders":[]}"#.to_string()),
+                    "GET /agent" => (
+                        200,
+                        format!(r#"{{"ok":true,"agent_id":"{DAEMON_AGENT_ID}"}}"#),
+                    ),
+                    "GET /groups" => (
+                        200,
+                        r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.to_string(),
+                    ),
+                    "GET /owner/harnesses" => {
+                        (200, r#"{"ok":true,"harnesses":[]}"#.to_string())
+                    }
+                    "GET /groups/g1/members" => {
+                        (200, r#"{"ok":true,"members":[]}"#.to_string())
+                    }
+                    "POST /groups/g1/members" | "POST /owner/agents/issue" => {
+                        (200, r#"{"ok":true}"#.to_string())
+                    }
+                    "POST /owner/riders" => (
+                        200,
+                        r#"{"ok":true,"token":"rider-token","token_id":7,"family_id":7,"expires_at_unix":4102444800}"#
+                            .to_string(),
+                    ),
+                    "POST /owner/harnesses" => (
+                        200,
+                        r#"{"ok":true,"harness":{"label":"claude","wake_delay_secs":5}}"#
+                            .to_string(),
+                    ),
+                    _ => (500, r#"{"ok":false,"error":"unexpected"}"#.to_string()),
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+        let mut warnings = Vec::new();
+        let state = enrol_rider(
+            &client,
+            dir.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .expect("enrol succeeds against mock daemon");
+        assert_eq!(state.label, "claude");
+        let posted = captured_enrol
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("POST /owner/harnesses body captured");
+        assert_eq!(posted["auto_wake"], true);
+        assert!(
+            posted.get("wake_delay_secs").is_none(),
+            "CLI enrol must omit wake_delay_secs so daemon applies DEFAULT_WAKE_DELAY_SECS: {posted}"
+        );
+        let _ = tx.send(());
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_url = format!("http://{dead_addr}");
+        let dead_client = DaemonClient::new(None, Some(&dead_url), OutputFormat::Json).unwrap();
+        let err = enrol_rider(
+            &dead_client,
+            dir.path(),
+            "gemini",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |_| {},
+        )
+        .await
+        .expect_err("closed daemon port must return a network error");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("request failed")
+                || msg.contains("Connection refused")
+                || msg.contains("connect"),
+            "unexpected network error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn enrol_posts_wake_budgets_only_when_set_and_renew_preserves_them() {
+        let sender_hex = "cd".repeat(32);
+        let posted_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&posted_bodies);
+        let list_payload = serde_json::json!({
+            "ok": true,
+            "harnesses": [{
+                "label": "claude",
+                "sub_agent_id": DAEMON_AGENT_ID,
+                "group_id": "g1",
+                "bin": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "text_only",
+                "max_wakes_per_hour": 30,
+                "max_wakes_per_day": 200,
+                "foreign_sender_overrides": [{
+                    "sender_agent_id": sender_hex,
+                    "max_wakes_per_hour": 20,
+                    "max_wakes_per_day": 100
+                }]
+            }]
+        });
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let captured = Arc::clone(&captured);
+            let list_payload = list_payload.clone();
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                if key == "POST /owner/harnesses" {
+                    let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                    captured.lock().unwrap().push(parsed);
+                }
+                let (status, body) = match key.as_str() {
+                    "GET /owner/riders" => (200, r#"{"ok":true,"riders":[]}"#.to_string()),
+                    "GET /agent" => (200, format!(r#"{{"ok":true,"agent_id":"{DAEMON_AGENT_ID}"}}"#)),
+                    "GET /groups" => (200, r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.to_string()),
+                    "GET /groups/g1/members" => (200, r#"{"ok":true,"members":[]}"#.to_string()),
+                    "POST /groups/g1/members" | "POST /owner/agents/issue" | "POST /owner/harnesses" => {
+                        (200, r#"{"ok":true}"#.to_string())
+                    }
+                    "POST /owner/riders" => (
+                        200,
+                        r#"{"ok":true,"token":"rider-token","token_id":7,"family_id":7,"expires_at_unix":4102444800}"#.to_string(),
+                    ),
+                    "GET /owner/harnesses" => (200, list_payload.to_string()),
+                    _ => (500, r#"{"ok":false,"error":"unexpected"}"#.to_string()),
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+        let url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+
+        // 1. Default budgets: omitted from POST /owner/harnesses.
+        let dir_default = tempfile::tempdir().unwrap();
+        enrol_in_dir(
+            &client,
+            dir_default.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        // 2. Custom budgets + per-sender override: included in POST /owner/harnesses.
+        let dir_custom = tempfile::tempdir().unwrap();
+        let budgets = EnrolWakeBudgets {
+            max_wakes_per_hour: Some(30),
+            max_wakes_per_day: Some(200),
+            foreign_sender_overrides: vec![ForeignSenderWakeOverride {
+                sender_agent_id: sender_hex.clone(),
+                max_wakes_per_hour: 20,
+                max_wakes_per_day: 100,
+            }],
+        };
+        enrol_in_dir(
+            &client,
+            dir_custom.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &budgets,
+            &EnrolAdapterOptions::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        // 3. renew_in-like flow: GET /owner/harnesses preserves overrides and caps on re-enrol.
+        let listed = client.get("/owner/harnesses").await.unwrap();
+        let h = &listed["harnesses"][0];
+        let preserved = EnrolWakeBudgets {
+            max_wakes_per_hour: h["max_wakes_per_hour"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok()),
+            max_wakes_per_day: h["max_wakes_per_day"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok()),
+            foreign_sender_overrides: serde_json::from_value(h["foreign_sender_overrides"].clone())
+                .unwrap(),
+        };
+        enrol_in_dir(
+            &client,
+            dir_custom.path(),
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            true,
+            ForeignWakeProfile::TextOnly,
+            &[],
+            &preserved,
+            &EnrolAdapterOptions::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let bodies = posted_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[0].get("max_wakes_per_hour").is_none());
+        assert!(bodies[0].get("max_wakes_per_day").is_none());
+        assert!(bodies[0].get("foreign_sender_overrides").is_none());
+
+        for idx in [1, 2] {
+            assert_eq!(bodies[idx]["max_wakes_per_hour"], 30);
+            assert_eq!(bodies[idx]["max_wakes_per_day"], 200);
+            assert_eq!(
+                bodies[idx]["foreign_sender_overrides"][0]["sender_agent_id"],
+                sender_hex
+            );
+            assert_eq!(
+                bodies[idx]["foreign_sender_overrides"][0]["max_wakes_per_hour"],
+                20
+            );
+            assert_eq!(
+                bodies[idx]["foreign_sender_overrides"][0]["max_wakes_per_day"],
+                100
+            );
+        }
+        let _ = tx.send(());
+    }
+
+    #[tokio::test]
+    async fn enrol_defaults_cwd_to_locked_workdir_and_keeps_explicit_cwd() {
+        let captured_harnesses: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_post = Arc::clone(&captured_harnesses);
+        let routes: HashMap<&'static str, (u16, String)> = healthy_routes()
+            .into_iter()
+            .map(|(k, s, b)| (k, (s, b)))
+            .collect();
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap_post = Arc::clone(&cap_post);
+            let routes = routes.clone();
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                let body_bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                if key == "POST /owner/harnesses" {
+                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                        cap_post.lock().unwrap().push(json);
+                    }
+                }
+                let (status, body) = routes
+                    .get(key.as_str())
+                    .cloned()
+                    .unwrap_or((500, r#"{"ok":false}"#.to_string()));
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let base_url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let explicit_dir = tempfile::tempdir().unwrap();
+        let explicit_str = explicit_dir.path().display().to_string();
+
+        let grok_state = enrol_rider(
+            &client,
+            data_dir.path(),
+            "grok",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        let expected_grok_workdir =
+            x0x_api::harness_workdir::harness_workdir_path(data_dir.path(), "grok", "grok");
+        assert_eq!(
+            grok_state.cwd.as_deref(),
+            Some(expected_grok_workdir.to_string_lossy().as_ref())
+        );
+        assert!(expected_grok_workdir.join(".grok/config.toml").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&expected_grok_workdir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        let claude_state = enrol_rider(
+            &client,
+            data_dir.path(),
+            "claude",
+            None,
+            None,
+            None,
+            Some(&explicit_str),
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(claude_state.cwd.as_deref(), Some(explicit_str.as_str()));
+        assert!(!x0x_api::harness_workdir::harness_workdir_path(
+            data_dir.path(),
+            "claude",
+            "claude"
+        )
+        .exists());
+
+        // Simulate `renew`: passing prev.cwd preserves the explicit directory.
+        let renewed = enrol_rider(
+            &client,
+            data_dir.path(),
+            "claude",
+            Some(&claude_state.group_id),
+            Some(&claude_state.bin),
+            None,
+            claude_state.cwd.as_deref(),
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(renewed.cwd.as_deref(), Some(explicit_str.as_str()));
+
+        let posted = captured_harnesses.lock().unwrap();
+        assert_eq!(posted.len(), 3);
+        assert_eq!(
+            posted[0]["cwd"].as_str(),
+            Some(expected_grok_workdir.to_string_lossy().as_ref())
+        );
+        assert_eq!(posted[1]["cwd"].as_str(), Some(explicit_str.as_str()));
+        assert_eq!(posted[2]["cwd"].as_str(), Some(explicit_str.as_str()));
+        drop(tx);
+    }
+
+    async fn spawn_capturing_harness_server() -> (
+        String,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_post = Arc::clone(&captured);
+        let routes: HashMap<&'static str, (u16, String)> = healthy_routes()
+            .into_iter()
+            .map(|(k, s, b)| (k, (s, b)))
+            .collect();
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap_post = Arc::clone(&cap_post);
+            let routes = routes.clone();
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                let body_bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                if key == "POST /owner/harnesses" {
+                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                        cap_post.lock().unwrap().push(json);
+                    }
+                }
+                let (status, body) = routes
+                    .get(key.as_str())
+                    .cloned()
+                    .unwrap_or((500, r#"{"ok":false}"#.to_string()));
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+        (format!("http://{addr}"), captured, tx)
+    }
+
+    fn make_dummy_exec(dir: &Path, name: &str) -> PathBuf {
+        let bin = dir.join(name);
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        bin
+    }
+
+    fn write_custom_profile_toml(data_dir: &Path, name: &str, bin: &str, bin_path: &Path) {
+        let profiles_dir = data_dir.join(x0x_api::harness::CUSTOM_PROFILES_DIR);
+        std::fs::create_dir_all(&profiles_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&profiles_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let toml_path = profiles_dir.join(format!("{name}.toml"));
+        let content = format!(
+            "schema_version = 1\n\
+             name = {name:?}\n\
+             bin = {bin:?}\n\
+             bin_path = {:?}\n\
+             pre_args = []\n\
+             same_owner_args = [\"--read-only\"]\n\
+             \n\
+             [prompt]\n\
+             kind = \"argv\"\n\
+             flag = \"--prompt\"\n\
+             \n\
+             [reply]\n\
+             kind = \"stdout\"\n",
+            bin_path.to_string_lossy()
+        );
+        std::fs::write(&toml_path, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&toml_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_enrol_infers_from_bin_and_omits_field_when_inferred() {
+        let (base_url, captured, tx) = spawn_capturing_harness_server().await;
+        let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+
+        for (label, bin, expected_adapter) in [
+            ("claude", "claude", "claude"),
+            ("gemini", "gemini", "gemini"),
+            ("grok", "grok", "grok"),
+            ("antigravity", "agy", "agy"),
+            ("pi", "pi", "pi"),
+            ("omp", "omp", "omp"),
+            ("codex", "codex", "codex"),
+            ("droid", "droid", "droid"),
+            ("cursor", "cursor", "legacy"),
+        ] {
+            let data_dir = tempfile::tempdir().unwrap();
+            let resolved =
+                resolve_enrol_adapter(data_dir.path(), label, None, None, None, false).unwrap();
+            assert_eq!(resolved.name, expected_adapter);
+            assert_eq!(resolved.bin, bin);
+            assert_eq!(resolved.explicit_adapter, None);
+
+            // Also verify explicit --adapter for an inferred profile omits "adapter".
+            let resolved_explicit = resolve_enrol_adapter(
+                data_dir.path(),
+                label,
+                Some(expected_adapter),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(resolved_explicit.explicit_adapter, None);
+
+            // Also verify resolve_enrol_bin_path accepts explicit paths for each inferred built-in.
+            let exe = make_dummy_exec(bin_dir.path(), bin);
+            let (bp, warn) = resolve_enrol_bin_path(bin, exe.to_str()).unwrap();
+            assert_eq!(bp.as_deref(), exe.to_str());
+            assert!(warn.is_none());
+            assert!(resolve_enrol_bin_path(bin, Some("/bin/sh")).is_err());
+        }
+
+        // End-to-end enrol_rider for pi, omp, droid, codex omits "adapter" and sends correct bin.
+        for bin in ["pi", "omp", "droid", "codex"] {
+            let data_dir = tempfile::tempdir().unwrap();
+            let exe = make_dummy_exec(bin_dir.path(), bin);
+            let state = enrol_rider(
+                &client,
+                data_dir.path(),
+                bin,
+                None,
+                None,
+                exe.to_str(),
+                None,
+                30,
+                true,
+                false,
+                ForeignWakeProfile::Off,
+                &[],
+                &EnrolWakeBudgets::default(),
+                &EnrolAdapterOptions::default(),
+                true,
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.bin, bin);
+            assert_eq!(state.bin_path.as_deref(), exe.to_str());
+        }
+
+        let posted = captured.lock().unwrap();
+        assert_eq!(posted.len(), 4);
+        for (idx, bin) in ["pi", "omp", "droid", "codex"].iter().enumerate() {
+            assert_eq!(posted[idx]["bin"].as_str(), Some(*bin));
+            assert!(
+                posted[idx].get("adapter").is_none(),
+                "inferred adapter for {bin} must omit adapter field: {}",
+                posted[idx]
+            );
+        }
+        drop(tx);
+    }
+
+    #[test]
+    fn adapter_enrol_adapter_bin_mismatch_rejected() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let err = resolve_enrol_adapter(
+            data_dir.path(),
+            "claude",
+            Some("claude"),
+            Some("gemini"),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("expects bin"), "{err}");
+
+        let bin_dir = tempfile::tempdir().unwrap();
+        let exe = make_dummy_exec(bin_dir.path(), "mycli");
+        write_custom_profile_toml(data_dir.path(), "mycli", "mycli", &exe);
+        let custom_err = resolve_enrol_adapter(
+            data_dir.path(),
+            "mycli",
+            Some("mycli"),
+            Some("otherbin"),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            custom_err.to_string().contains("expects bin"),
+            "{custom_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn adapter_enrol_amp_requires_accept_unverified() {
+        let data_dir = tempfile::tempdir().unwrap();
+
+        // amp is never inferred without --adapter.
+        let inferred_err =
+            resolve_enrol_adapter(data_dir.path(), "amp", None, None, None, false).unwrap_err();
+        assert!(
+            inferred_err
+                .to_string()
+                .contains("--adapter amp --accept-unverified"),
+            "{inferred_err}"
+        );
+
+        // --adapter amp without --accept-unverified is refused.
+        let no_flag_err =
+            resolve_enrol_adapter(data_dir.path(), "amp", Some("amp"), None, None, false)
+                .unwrap_err();
+        assert!(
+            no_flag_err.to_string().contains("--accept-unverified"),
+            "{no_flag_err}"
+        );
+
+        // --adapter amp --accept-unverified succeeds, warns, and sends "adapter": "amp".
+        let (base_url, captured, tx) = spawn_capturing_harness_server().await;
+        let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let amp_exe = make_dummy_exec(bin_dir.path(), "amp");
+        let mut warnings = Vec::new();
+        let state = enrol_rider(
+            &client,
+            data_dir.path(),
+            "amp",
+            None,
+            None,
+            amp_exe.to_str(),
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions {
+                adapter: Some("amp"),
+                accept_unverified: true,
+            },
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.bin, "amp");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("unverified") && w.contains("without asking for approval")),
+            "{warnings:?}"
+        );
+        let posted = captured.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0]["adapter"].as_str(), Some("amp"));
+        assert_eq!(posted[0]["bin"].as_str(), Some("amp"));
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn adapter_enrol_custom_profile_succeeds_and_ignores_bin_path() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let custom_exe = make_dummy_exec(bin_dir.path(), "mycli");
+        write_custom_profile_toml(data_dir.path(), "mycli", "mycli", &custom_exe);
+
+        // Custom profiles carry their own bin path and never go through
+        // resolve_enrol_bin_path; called directly it refuses a non-built-in bin
+        // and points at the custom profile directory.
+        let err = resolve_enrol_bin_path("mycli", custom_exe.to_str())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("harness-profiles"), "{err}");
+
+        let (base_url, captured, tx) = spawn_capturing_harness_server().await;
+        let client = DaemonClient::new(None, Some(&base_url), OutputFormat::Json).unwrap();
+        let mut warnings = Vec::new();
+        let state = enrol_rider(
+            &client,
+            data_dir.path(),
+            "my-custom-agent",
+            None,
+            None,
+            Some("/tmp/ignored-override"),
+            None,
+            30,
+            true,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions {
+                adapter: Some("mycli"),
+                accept_unverified: false,
+            },
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.bin, "mycli");
+        assert!(state.bin_path.is_none());
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("ignores --bin-path") && w.contains("mycli")),
+            "{warnings:?}"
+        );
+        let posted = captured.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0]["adapter"].as_str(), Some("mycli"));
+        assert_eq!(posted[0]["bin"].as_str(), Some("mycli"));
+        assert!(posted[0].get("bin_path").is_none());
+        drop(tx);
+    }
+
+    #[test]
+    fn adapter_enrol_custom_rejects_unsafe_label_leaf() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let custom_exe = make_dummy_exec(bin_dir.path(), "mycli");
+        write_custom_profile_toml(data_dir.path(), "mycli", "mycli", &custom_exe);
+
+        let too_long = "a".repeat(33);
+        for bad_label in ["", "default", "../evil", "MyCli", "a/b", too_long.as_str()] {
+            let err =
+                resolve_enrol_adapter(data_dir.path(), bad_label, Some("mycli"), None, None, false)
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("safe harness label"),
+                "expected safe label rejection for {bad_label:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn adapter_enrol_unknown_bin_or_adapter_names_builtins_and_custom_path() {
+        let data_dir = tempfile::tempdir().unwrap();
+
+        let unknown_bin =
+            resolve_enrol_adapter(data_dir.path(), "mysterycli", None, None, None, false)
+                .unwrap_err();
+        let msg = unknown_bin.to_string();
+        for expected in ["claude", "pi", "omp", "codex", "droid", "harness-profiles"] {
+            assert!(msg.contains(expected), "missing {expected:?} in: {msg}");
+        }
+
+        let unknown_adapter = resolve_enrol_adapter(
+            data_dir.path(),
+            "mysterycli",
+            Some("mysterycli"),
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        let msg2 = unknown_adapter.to_string();
+        for expected in ["claude", "pi", "omp", "codex", "droid", "harness-profiles"] {
+            assert!(msg2.contains(expected), "missing {expected:?} in: {msg2}");
+        }
+
+        let unknown_case =
+            resolve_enrol_adapter(data_dir.path(), "CLAUDE", None, Some("CLAUDE"), None, false)
+                .unwrap_err();
+        let msg3 = unknown_case.to_string();
+        assert!(
+            msg3.contains("unsupported harness bin")
+                && !msg3.contains("is unverified and is never inferred"),
+            "wrong-case built-in bin must fail as unsupported, got: {msg3}"
+        );
+    }
+
+    #[test]
+    fn resolve_enrol_foreign_wake_defaults_and_validation() {
+        assert_eq!(
+            resolve_enrol_foreign_wake("claude", false, false, None).unwrap(),
+            (true, ForeignWakeProfile::TextOnly)
+        );
+        assert_eq!(
+            resolve_enrol_foreign_wake("claude", false, true, None).unwrap(),
+            (false, ForeignWakeProfile::Off)
+        );
+        for name in [
+            "gemini", "grok", "agy", "pi", "omp", "codex", "droid", "amp", "legacy", "cursor",
+            "mycli",
+        ] {
+            assert_eq!(
+                resolve_enrol_foreign_wake(name, false, false, None).unwrap(),
+                (false, ForeignWakeProfile::Off),
+                "{name} must default cross-owner wake off"
+            );
+            assert!(
+                resolve_enrol_foreign_wake(name, false, false, Some("text-only")).is_err(),
+                "{name} must reject text-only without a verified spec"
+            );
+        }
+        assert!(resolve_enrol_foreign_wake("claude", false, false, Some("full")).is_err());
+    }
+
+    #[test]
+    fn harness_status_and_list_show_adapter_and_flag_unverified() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let custom_exe = make_dummy_exec(bin_dir.path(), "mycli");
+        write_custom_profile_toml(data_dir.path(), "mycli", "mycli", &custom_exe);
+
+        let mut payload = serde_json::json!({
+            "ok": true,
+            "harnesses": [
+                {
+                    "label": "claude",
+                    "bin": "claude",
+                    "allow_foreign_wake": true,
+                    "foreign_wake_profile": "text_only"
+                },
+                {
+                    "label": "pi",
+                    "bin": "pi",
+                    "allow_foreign_wake": false,
+                    "foreign_wake_profile": "off"
+                },
+                {
+                    "label": "amp",
+                    "bin": "amp",
+                    "adapter": "amp",
+                    "allow_foreign_wake": false,
+                    "foreign_wake_profile": "off"
+                },
+                {
+                    "label": "amp-legacy",
+                    "bin": "amp",
+                    "allow_foreign_wake": false,
+                    "foreign_wake_profile": "off"
+                },
+                {
+                    "label": "my-agent",
+                    "bin": "mycli",
+                    "adapter": "mycli",
+                    "allow_foreign_wake": false,
+                    "foreign_wake_profile": "off"
+                },
+                {
+                    "label": "cursor",
+                    "bin": "cursor",
+                    "allow_foreign_wake": false,
+                    "foreign_wake_profile": "off"
+                }
+            ]
+        });
+
+        enrich_harness_list_response(&mut payload, Some(data_dir.path()));
+        let rows = payload["harnesses"].as_array().unwrap();
+
+        // claude: verified, text_only
+        assert_eq!(rows[0]["adapter"], "claude");
+        assert_eq!(rows[0]["adapter_verified"], true);
+        assert_eq!(rows[0]["adapter_verified_version"], "2.1.319");
+        assert_eq!(rows[0]["cross_owner_mode"], "text_only");
+        assert!(rows[0].get("adapter_warning").is_none());
+
+        // pi: verified, off
+        assert_eq!(rows[1]["adapter"], "pi");
+        assert_eq!(rows[1]["adapter_verified"], true);
+        assert_eq!(rows[1]["adapter_verified_version"], "0.80.3");
+        assert_eq!(rows[1]["cross_owner_mode"], "off");
+        assert!(rows[1].get("adapter_warning").is_none());
+
+        // amp (explicit): unverified and flagged
+        assert_eq!(rows[2]["adapter"], "amp");
+        assert_eq!(rows[2]["adapter_verified"], false);
+        assert!(rows[2]["adapter_verification"]
+            .as_str()
+            .unwrap()
+            .contains("unverified"));
+        assert!(rows[2]["adapter_warning"]
+            .as_str()
+            .unwrap()
+            .contains("UNVERIFIED"));
+        assert_eq!(rows[2]["cross_owner_mode"], "off");
+
+        // amp without explicit adapter: flagged as unverified
+        assert_eq!(rows[3]["adapter"], "unknown");
+        assert_eq!(rows[3]["adapter_verified"], false);
+        assert!(rows[3]["adapter_warning"]
+            .as_str()
+            .unwrap()
+            .contains("UNVERIFIED"));
+
+        // custom profile: unverified custom, same-owner only
+        assert_eq!(rows[4]["adapter"], "mycli");
+        assert_eq!(rows[4]["adapter_verified"], false);
+        assert_eq!(rows[4]["adapter_verification"], "unverified (custom)");
+        assert!(rows[4]["adapter_warning"]
+            .as_str()
+            .unwrap()
+            .contains("same-owner only"));
+        assert_eq!(rows[4]["cross_owner_mode"], "off");
+
+        // cursor: inferred legacy
+        assert_eq!(rows[5]["adapter"], "legacy");
+        assert_eq!(rows[5]["adapter_verification"], "legacy (frozen)");
+        assert_eq!(rows[5]["cross_owner_mode"], "off");
     }
 }
 
@@ -782,7 +3393,14 @@ pub async fn renew(
     validate_label(label)?;
     let data_dir = resolve_data_dir(instance)?;
     let prev = load_local_state(&data_dir, label)?;
-    let (auto_wake, allow_foreign_wake, foreign_wake_profile, existing_bin_path) = client
+    let (
+        auto_wake,
+        allow_foreign_wake,
+        foreign_wake_profile,
+        existing_adapter,
+        existing_bin_path,
+        wake_budgets,
+    ) = client
         .get("/owner/harnesses")
         .await
         .ok()
@@ -797,19 +3415,68 @@ pub async fn renew(
                                 serde_json::from_value::<ForeignWakeProfile>(p.clone()).ok()
                             })
                             .unwrap_or_default();
+                        let overrides = h
+                            .get("foreign_sender_overrides")
+                            .and_then(|v| {
+                                serde_json::from_value::<Vec<ForeignSenderWakeOverride>>(v.clone())
+                                    .ok()
+                            })
+                            .unwrap_or_default();
+                        let budgets = EnrolWakeBudgets {
+                            max_wakes_per_hour: h["max_wakes_per_hour"]
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok()),
+                            max_wakes_per_day: h["max_wakes_per_day"]
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok()),
+                            foreign_sender_overrides: overrides,
+                        };
                         (
                             h["auto_wake"].as_bool().unwrap_or(false),
                             h["allow_foreign_wake"].as_bool().unwrap_or(false),
                             profile,
+                            h["adapter"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string),
                             h["bin_path"].as_str().map(str::to_string),
+                            budgets,
                         )
                     })
             })
         })
-        .unwrap_or((false, false, ForeignWakeProfile::Off, None));
-    let carry_bin_path = existing_bin_path
-        .or(prev.bin_path)
-        .filter(|p| is_executable_file(Path::new(p)));
+        .unwrap_or_else(|| {
+            (
+                false,
+                false,
+                ForeignWakeProfile::Off,
+                None,
+                None,
+                EnrolWakeBudgets::default(),
+            )
+        });
+    let is_custom_adapter = existing_adapter
+        .as_deref()
+        .is_some_and(|a| x0x_api::harness::find_builtin_adapter(a).is_none());
+    let carry_bin_path = if is_custom_adapter {
+        None
+    } else {
+        existing_bin_path
+            .or(prev.bin_path)
+            .filter(|p| is_executable_file(Path::new(p)))
+    };
+    let accept_unverified = existing_adapter.as_deref().is_some_and(|a| {
+        x0x_api::harness::find_builtin_adapter(a).is_some_and(|p| {
+            matches!(
+                p.verification,
+                x0x_api::harness::BuiltinAdapterVerification::Unverified { .. }
+            )
+        })
+    });
+    let adapter_opts = EnrolAdapterOptions {
+        adapter: existing_adapter.as_deref(),
+        accept_unverified,
+    };
     enrol_in_dir(
         client,
         &data_dir,
@@ -823,6 +3490,8 @@ pub async fn renew(
         allow_foreign_wake,
         foreign_wake_profile,
         &prev.scopes,
+        &wake_budgets,
+        &adapter_opts,
         true,
     )
     .await?;
@@ -842,6 +3511,26 @@ fn foreign_wake_master_switch_warning(
     if profile == ForeignWakeProfile::TextOnly && !allow_foreign_wake {
         Some(format!(
             "warning: harness {label:?} has foreign_wake_profile=text_only while allow_foreign_wake is off; foreign wakes remain disabled until re-enrolled with --allow-foreign-wake"
+        ))
+    } else {
+        None
+    }
+}
+
+fn foreign_sender_override_noop_warning(
+    label: &str,
+    ov: &ForeignSenderWakeOverride,
+) -> Option<String> {
+    if ov.max_wakes_per_hour <= x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR
+        && ov.max_wakes_per_day <= x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY
+    {
+        Some(format!(
+            "warning: --sender-wake-budget {}: {}/{} on harness {label:?} is at or below the default ({}/{}) and has no effect (overrides can only raise limits)",
+            ov.sender_agent_id,
+            ov.max_wakes_per_hour,
+            ov.max_wakes_per_day,
+            x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+            x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
         ))
     } else {
         None
@@ -890,9 +3579,189 @@ pub async fn foreign_wake(
     Ok(())
 }
 
+fn enrich_harness_list_response(resp: &mut serde_json::Value, data_dir: Option<&Path>) {
+    use x0x_api::harness::{
+        find_builtin_adapter, infer_builtin_adapter_for_bin, is_builtin_bin_exact,
+        resolve_adapter_name, BuiltinAdapterVerification,
+    };
+
+    use super::harness_custom_profile::load_custom_profile;
+
+    let Some(items) = resp.get_mut("harnesses").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+
+    for item in items {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let bin = obj
+            .get("bin")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let explicit_adapter = obj
+            .get("adapter")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let allow_foreign_wake = obj
+            .get("allow_foreign_wake")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let foreign_wake_profile = obj
+            .get("foreign_wake_profile")
+            .and_then(|v| serde_json::from_value::<ForeignWakeProfile>(v.clone()).ok())
+            .unwrap_or_default();
+
+        let resolved_name = resolve_adapter_name(&bin, explicit_adapter.as_deref()).to_string();
+
+        let mut verified = false;
+        let mut verified_version: Option<&'static str> = None;
+        let mut has_verified_spec = false;
+        let verification_label: String;
+        let mut warning: Option<String> = None;
+
+        if let Some(ref name) = explicit_adapter {
+            if let Some(b) = find_builtin_adapter(name) {
+                if b.bin != bin {
+                    verification_label = format!(
+                        "unverified [WARNING: adapter/bin mismatch: expects {:?}, got {:?}]",
+                        b.bin, bin
+                    );
+                    warning = Some(format!(
+                        "adapter {name:?} expects bin {:?}, got {bin:?}; wakes will be refused",
+                        b.bin
+                    ));
+                } else {
+                    has_verified_spec = b.has_foreign_text_only;
+                    match b.verification {
+                        BuiltinAdapterVerification::Verified { version } => {
+                            verified = true;
+                            verified_version = Some(version);
+                            verification_label = format!("verified ({version})");
+                        }
+                        BuiltinAdapterVerification::Unverified { docs_url } => {
+                            verification_label = "unverified [WARNING]".to_string();
+                            warning = Some(format!(
+                                "UNVERIFIED adapter {:?}: runs tools without asking for approval in execute mode (docs: {docs_url})",
+                                b.name
+                            ));
+                        }
+                        BuiltinAdapterVerification::Legacy => {
+                            verification_label = "legacy (frozen)".to_string();
+                        }
+                    }
+                }
+            } else if let Some(dir) = data_dir {
+                match load_custom_profile(dir, name) {
+                    Ok(custom) if custom.bin == bin => {
+                        verification_label = "unverified (custom)".to_string();
+                        warning = Some(format!(
+                            "unverified custom adapter {name:?} (same-owner only)"
+                        ));
+                    }
+                    Ok(custom) => {
+                        verification_label = format!(
+                            "unverified [WARNING: adapter/bin mismatch: expects {:?}, got {:?}]",
+                            custom.bin, bin
+                        );
+                        warning = Some(format!(
+                            "custom adapter {name:?} expects bin {:?}, got {bin:?}; wakes will be refused",
+                            custom.bin
+                        ));
+                    }
+                    Err(err) => {
+                        verification_label =
+                            "unverified [WARNING: invalid custom profile]".to_string();
+                        warning =
+                            Some(format!("UNVERIFIED/INVALID custom adapter {name:?}: {err}"));
+                    }
+                }
+            } else {
+                verification_label = "unverified (custom)".to_string();
+                warning = Some(format!(
+                    "unverified custom adapter {name:?} (same-owner only)"
+                ));
+            }
+        } else if let Some(b) = infer_builtin_adapter_for_bin(&bin) {
+            has_verified_spec = b.has_foreign_text_only;
+            match b.verification {
+                BuiltinAdapterVerification::Verified { version } => {
+                    verified = true;
+                    verified_version = Some(version);
+                    verification_label = format!("verified ({version})");
+                }
+                BuiltinAdapterVerification::Legacy => {
+                    verification_label = "legacy (frozen)".to_string();
+                }
+                BuiltinAdapterVerification::Unverified { docs_url } => {
+                    verification_label = "unverified [WARNING]".to_string();
+                    warning = Some(format!(
+                        "UNVERIFIED adapter {:?}: runs tools without asking for approval in execute mode (docs: {docs_url})",
+                        b.name
+                    ));
+                }
+            }
+        } else if is_builtin_bin_exact(&bin) {
+            verification_label = "unverified [WARNING]".to_string();
+            warning = Some(format!(
+                "UNVERIFIED binary {bin:?} registered without explicit adapter; wakes will be refused until re-enrolled with --adapter {bin} --accept-unverified"
+            ));
+        } else {
+            verification_label = "unverified [WARNING: unknown]".to_string();
+            warning = Some(format!(
+                "UNVERIFIED/UNKNOWN binary {bin:?}: no matching built-in adapter"
+            ));
+        }
+
+        let cross_owner_mode = if allow_foreign_wake
+            && foreign_wake_profile == ForeignWakeProfile::TextOnly
+            && has_verified_spec
+        {
+            "text_only"
+        } else if allow_foreign_wake && foreign_wake_profile == ForeignWakeProfile::TextOnly {
+            "off (unsupported)"
+        } else {
+            "off"
+        };
+
+        obj.insert(
+            "adapter".to_string(),
+            serde_json::Value::String(resolved_name),
+        );
+        obj.insert(
+            "adapter_verified".to_string(),
+            serde_json::Value::Bool(verified),
+        );
+        obj.insert(
+            "adapter_verification".to_string(),
+            serde_json::Value::String(verification_label),
+        );
+        obj.insert(
+            "cross_owner_mode".to_string(),
+            serde_json::Value::String(cross_owner_mode.to_string()),
+        );
+        if let Some(ver) = verified_version {
+            obj.insert(
+                "adapter_verified_version".to_string(),
+                serde_json::Value::String(ver.to_string()),
+            );
+        }
+        if let Some(warn) = warning {
+            obj.insert(
+                "adapter_warning".to_string(),
+                serde_json::Value::String(warn),
+            );
+        }
+    }
+}
+
 /// `x0x harness list` — list local harnesses registered with x0xd's supervisor (`GET /owner/harnesses`).
-pub async fn list(client: &DaemonClient) -> Result<()> {
-    let resp = client.get("/owner/harnesses").await?;
+pub async fn list(client: &DaemonClient, instance: Option<&str>) -> Result<()> {
+    let mut resp = client.get("/owner/harnesses").await?;
+    let data_dir = resolve_data_dir(instance).ok();
+    enrich_harness_list_response(&mut resp, data_dir.as_deref());
     crate::cli::print_value(client.format(), &resp);
     Ok(())
 }
@@ -1103,6 +3972,332 @@ pub fn resolve_target_mentions(data_dir: &Path, target: &str) -> (String, Vec<St
     (format!("@{bare}"), Vec::new())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnreachableTarget {
+    label: String,
+    sub_agent_id: String,
+    groups: Vec<String>,
+    local: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SendRoutePlan {
+    groups: Vec<String>,
+    unreachable: Vec<UnreachableTarget>,
+    group_unknown: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SendRouteError {
+    GroupNotGranted {
+        sender_label: String,
+        requested: String,
+        granted: Vec<String>,
+    },
+    UnreachableTargets {
+        sender_label: String,
+        sender_group: String,
+        targets: Vec<UnreachableTarget>,
+        granted: Vec<String>,
+        is_all: bool,
+    },
+}
+
+fn format_group_list(groups: &[String]) -> String {
+    if groups.is_empty() {
+        "none".to_string()
+    } else {
+        groups.join(", ")
+    }
+}
+
+fn format_unreachable_summary(targets: &[UnreachableTarget]) -> String {
+    targets
+        .iter()
+        .map(|t| format!("{} (group(s): {})", t.label, format_group_list(&t.groups)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn unreachable_enrol_hint(
+    sender_label: &str,
+    sender_group: &str,
+    targets: &[UnreachableTarget],
+) -> String {
+    let sender = if sender_label.is_empty() {
+        "<sender>"
+    } else {
+        sender_label
+    };
+    let target_group = targets
+        .first()
+        .and_then(|t| t.groups.first().map(String::as_str))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<group_id>");
+    if let Some(target) = targets
+        .first()
+        .filter(|t| t.local && !sender_group.is_empty())
+    {
+        let target_label = target
+            .label
+            .split('@')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("<target>");
+        format!(
+            "enrol both harnesses in one group: `x0x harness enrol {sender} --group {target_group}` or `x0x harness enrol {target_label} --group {sender_group}`"
+        )
+    } else {
+        format!(
+            "enrol {sender} in the target's group: `x0x harness enrol {sender} --group {target_group}`"
+        )
+    }
+}
+
+impl fmt::Display for SendRouteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GroupNotGranted {
+                sender_label,
+                requested,
+                granted,
+            } => {
+                let label = if sender_label.is_empty() {
+                    "<label>"
+                } else {
+                    sender_label.as_str()
+                };
+                write!(
+                    f,
+                    "rider token does not grant group {requested:?} (granted groups: {}); re-enrol with `x0x harness enrol {label} --group {requested}`",
+                    format_group_list(granted),
+                )
+            }
+            Self::UnreachableTargets {
+                sender_label,
+                sender_group,
+                targets,
+                granted,
+                is_all,
+            } => {
+                let prefix = if *is_all {
+                    "no @all target shares a granted group with this sender"
+                } else {
+                    "target is not in any group granted to this sender"
+                };
+                write!(
+                    f,
+                    "{prefix}: {}; sender token grants [{}]. Hint: {}",
+                    format_unreachable_summary(targets),
+                    format_group_list(granted),
+                    unreachable_enrol_hint(sender_label, sender_group, targets),
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SendRouteError {}
+
+struct DirectoryEntry {
+    label: String,
+    groups: Vec<String>,
+    local: bool,
+}
+
+fn directory_index(directory_rows: &[serde_json::Value]) -> HashMap<String, DirectoryEntry> {
+    let mut map: HashMap<String, DirectoryEntry> = HashMap::new();
+    for row in directory_rows {
+        let Some(sub_id) = row["sub_agent_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(gid) = row["group_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let display_label = row["qualified_label"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| row["label"].as_str().filter(|s| !s.is_empty()))
+            .unwrap_or(sub_id)
+            .to_string();
+        let is_local = row["local"].as_bool().unwrap_or(false);
+        let entry = map
+            .entry(sub_id.to_string())
+            .or_insert_with(|| DirectoryEntry {
+                label: display_label,
+                groups: Vec::new(),
+                local: is_local,
+            });
+        entry.local |= is_local;
+        if !entry.groups.iter().any(|g| g == gid) {
+            entry.groups.push(gid.to_string());
+        }
+    }
+    map
+}
+
+fn order_selected_groups(
+    selected: Vec<String>,
+    own_group: &str,
+    granted_groups: &[String],
+) -> Vec<String> {
+    let set: HashSet<String> = selected.into_iter().collect();
+    let mut ordered = Vec::new();
+    if set.contains(own_group) {
+        ordered.push(own_group.to_string());
+    }
+    for g in granted_groups {
+        if set.contains(g) && !ordered.contains(g) {
+            ordered.push(g.clone());
+        }
+    }
+    ordered
+}
+
+/// Choose the group(s) a `harness send` call must post to so addressed targets
+/// can actually be woken by their daemon supervisor.
+#[allow(clippy::too_many_arguments)]
+fn choose_send_group(
+    directory_rows: &[serde_json::Value],
+    mention_ids: &[String],
+    own_group: &str,
+    granted_groups: &[String],
+    group_override: Option<&str>,
+    is_all: bool,
+    sender_sub_agent_id: Option<&str>,
+    sender_label: &str,
+) -> std::result::Result<SendRoutePlan, SendRouteError> {
+    if let Some(requested) = group_override {
+        if granted_groups.iter().any(|g| g == requested) {
+            return Ok(SendRoutePlan {
+                groups: vec![requested.to_string()],
+                unreachable: Vec::new(),
+                group_unknown: false,
+            });
+        }
+        return Err(SendRouteError::GroupNotGranted {
+            sender_label: sender_label.to_string(),
+            requested: requested.to_string(),
+            granted: granted_groups.to_vec(),
+        });
+    }
+
+    let dir_map = directory_index(directory_rows);
+    let eval_ids: Vec<&String> = if is_all {
+        mention_ids
+            .iter()
+            .filter(|id| sender_sub_agent_id != Some(id.as_str()))
+            .collect()
+    } else {
+        mention_ids.iter().collect()
+    };
+
+    let mut reachable: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut unreachable: Vec<UnreachableTarget> = Vec::new();
+    let mut unknown_count = 0usize;
+
+    for id in &eval_ids {
+        let Some(entry) = dir_map.get(id.as_str()) else {
+            unknown_count += 1;
+            continue;
+        };
+        let shared: Vec<String> = entry
+            .groups
+            .iter()
+            .filter(|g| granted_groups.iter().any(|granted| granted == *g))
+            .cloned()
+            .collect();
+        if shared.is_empty() {
+            unreachable.push(UnreachableTarget {
+                label: entry.label.clone(),
+                sub_agent_id: (*id).clone(),
+                groups: entry.groups.clone(),
+                local: entry.local,
+            });
+        } else {
+            reachable.push((id.as_str(), shared));
+        }
+    }
+
+    if reachable.is_empty() && unreachable.is_empty() {
+        let group_unknown = !is_all || unknown_count > 0 || dir_map.is_empty();
+        return Ok(SendRoutePlan {
+            groups: vec![own_group.to_string()],
+            unreachable: Vec::new(),
+            group_unknown,
+        });
+    }
+
+    if reachable.is_empty() {
+        let sender_group = if !own_group.is_empty() {
+            own_group
+        } else {
+            granted_groups.first().map(String::as_str).unwrap_or("")
+        };
+        return Err(SendRouteError::UnreachableTargets {
+            sender_label: sender_label.to_string(),
+            sender_group: sender_group.to_string(),
+            targets: unreachable,
+            granted: granted_groups.to_vec(),
+            is_all,
+        });
+    }
+
+    let own_granted = granted_groups.iter().any(|g| g == own_group);
+    let groups = if own_granted
+        && reachable
+            .iter()
+            .all(|(_, shared)| shared.iter().any(|g| g == own_group))
+    {
+        vec![own_group.to_string()]
+    } else if let Some(common) = granted_groups
+        .iter()
+        .find(|g| reachable.iter().all(|(_, shared)| shared.contains(*g)))
+    {
+        vec![common.clone()]
+    } else {
+        let picked: Vec<String> = reachable
+            .iter()
+            .filter_map(|(_, shared)| {
+                if own_granted && shared.iter().any(|g| g == own_group) {
+                    Some(own_group.to_string())
+                } else {
+                    shared.first().cloned()
+                }
+            })
+            .collect();
+        order_selected_groups(picked, own_group, granted_groups)
+    };
+
+    Ok(SendRoutePlan {
+        groups,
+        unreachable,
+        group_unknown: false,
+    })
+}
+
+fn mentions_for_group(
+    directory_rows: &[serde_json::Value],
+    all_mentions: &[String],
+    group_id: &str,
+) -> Vec<String> {
+    let dir_map = directory_index(directory_rows);
+    let filtered: Vec<String> = all_mentions
+        .iter()
+        .filter(|id| {
+            dir_map
+                .get(id.as_str())
+                .is_some_and(|entry| entry.groups.iter().any(|g| g == group_id))
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        all_mentions.to_vec()
+    } else {
+        filtered
+    }
+}
+
 /// `x0x harness send --as <label> [--group <id>] [--auto] <target> <text...>`
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
@@ -1117,21 +4312,47 @@ pub async fn send(
 ) -> Result<()> {
     let mut rc = RiderClient::open(instance, api_override, from_label)?;
     let sent = send_as(&mut rc, group_override, auto_reply, target, message).await?;
+    for note in &sent.notes {
+        eprintln!("{note}");
+    }
+    for warning in &sent.warnings {
+        eprintln!("{warning}");
+    }
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&sent.response)?),
-        OutputFormat::Text => println!(
-            "{}",
-            sent_line(&sent.display_target, &sent.group_id, &sent.response)
-        ),
+        OutputFormat::Text => {
+            if sent.deliveries.len() <= 1 {
+                println!(
+                    "{}",
+                    sent_line(&sent.display_target, &sent.group_id, &sent.response)
+                );
+            } else {
+                for delivery in &sent.deliveries {
+                    println!(
+                        "{}",
+                        sent_line(&sent.display_target, &delivery.group_id, &delivery.response)
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
 
-/// A message a rider sent to its harness group.
+/// One group delivery produced by [`send_as`].
+pub(crate) struct SentDelivery {
+    pub(crate) group_id: String,
+    pub(crate) response: serde_json::Value,
+}
+
+/// A message a rider sent to its harness group(s).
 pub(crate) struct SentMessage {
     pub(crate) display_target: String,
     pub(crate) group_id: String,
     pub(crate) response: serde_json::Value,
+    pub(crate) deliveries: Vec<SentDelivery>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) notes: Vec<String>,
 }
 
 /// Send `message` to `target` as the rider `rc`. Prints nothing.
@@ -1143,9 +4364,6 @@ pub(crate) async fn send_as(
     message: &str,
 ) -> Result<SentMessage> {
     let from_label = rc.label().to_string();
-    let gid = group_override
-        .map(str::to_string)
-        .unwrap_or_else(|| rc.state.group_id.clone());
     let directory = rc
         .get_json("/rider/directory")
         .await
@@ -1154,27 +4372,110 @@ pub(crate) async fn send_as(
         .unwrap_or_default();
     let (display_target, mentions) =
         resolve_target_mentions_with_directory(rc.data_dir(), &directory, target);
+    let is_all = target
+        .strip_prefix('@')
+        .unwrap_or(target)
+        .eq_ignore_ascii_case("all");
+    let plan = choose_send_group(
+        &directory,
+        &mentions,
+        &rc.state.group_id,
+        &rc.state.groups,
+        group_override,
+        is_all,
+        Some(&rc.state.sub_agent_id),
+        &from_label,
+    )?;
+
+    let mut notes = Vec::new();
+    if plan.group_unknown {
+        notes.push(format!(
+            "note: group of {display_target} is unknown (not in /rider/directory); sending to own group {}",
+            rc.state.group_id
+        ));
+    }
+    let mut warnings = Vec::new();
+    if !plan.unreachable.is_empty() {
+        warnings.push(format!(
+            "warning: unreachable target(s) in {display_target} (will not wake): {}; sender token grants [{}]. Hint: {}",
+            format_unreachable_summary(&plan.unreachable),
+            format_group_list(&rc.state.groups),
+            unreachable_enrol_hint(&from_label, &rc.state.group_id, &plan.unreachable),
+        ));
+    }
+
     let body = if auto_reply {
         format!("{from_label} → {display_target} [auto]: {message}")
     } else {
         format!("{from_label} → {display_target}: {message}")
     };
-    let payload = serde_json::json!({
-        "body": body,
-        "mentions": mentions,
-    });
-    let response = match rc.post_json(&format!("/groups/{gid}/send"), &payload).await {
-        Ok(v) => v,
-        Err(err) if err.to_string().contains("not SignedPublic") => {
-            rc.post_json(&format!("/groups/{gid}/secure/send"), &payload)
-                .await?
-        }
-        Err(err) => return Err(err),
+
+    let multi_group = plan.groups.len() > 1;
+    let mut deliveries: Vec<SentDelivery> = Vec::with_capacity(plan.groups.len());
+    for gid in &plan.groups {
+        let group_mentions = if multi_group || !plan.unreachable.is_empty() {
+            mentions_for_group(&directory, &mentions, gid)
+        } else {
+            mentions.clone()
+        };
+        let payload = serde_json::json!({
+            "body": body,
+            "mentions": group_mentions,
+        });
+        let post_result = match rc.post_json(&format!("/groups/{gid}/send"), &payload).await {
+            Ok(v) => Ok(v),
+            Err(err) if err.to_string().contains("not SignedPublic") => {
+                rc.post_json(&format!("/groups/{gid}/secure/send"), &payload)
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        let resp = match post_result {
+            Ok(v) => v,
+            Err(err) => {
+                if deliveries.is_empty() {
+                    return Err(err);
+                }
+                let delivered_groups: Vec<&str> =
+                    deliveries.iter().map(|d| d.group_id.as_str()).collect();
+                return Err(err.context(format!(
+                    "failed to send to group {gid} (already delivered to: {})",
+                    delivered_groups.join(", ")
+                )));
+            }
+        };
+        deliveries.push(SentDelivery {
+            group_id: gid.clone(),
+            response: resp,
+        });
+    }
+
+    let first = deliveries
+        .first()
+        .context("send_as completed with no group deliveries")?;
+    let primary_group = first.group_id.clone();
+    let response = if deliveries.len() == 1 {
+        first.response.clone()
+    } else {
+        serde_json::json!({
+            "ok": true,
+            "deliveries": deliveries
+                .iter()
+                .map(|d| serde_json::json!({
+                    "group_id": d.group_id,
+                    "response": d.response,
+                }))
+                .collect::<Vec<_>>(),
+        })
     };
+
     Ok(SentMessage {
         display_target,
-        group_id: gid,
+        group_id: primary_group,
         response,
+        deliveries,
+        warnings,
+        notes,
     })
 }
 
@@ -1185,31 +4486,224 @@ fn sent_line(display_target: &str, gid: &str, resp: &serde_json::Value) -> Strin
     }
 }
 
-/// `x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> <text...>`
+/// Resolved destination and message body for `x0x harness dm`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDmTarget {
+    pub daemon_agent_id: String,
+    pub target_sub_agent_id: String,
+    pub message: String,
+    pub resolved_label: Option<String>,
+    pub warning: Option<String>,
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Resolve either the raw `(<daemon_agent_id>, <target_sub_agent_id>, <msg...>)`
+/// form or `<label>` / `<label>@<machine>` / `<sub_agent_id>` against `/rider/directory`.
+pub fn resolve_dm_target_with_directory(
+    directory: &[serde_json::Value],
+    first_arg: &str,
+    second_arg: &str,
+    rest_message: &[String],
+) -> Result<ResolvedDmTarget> {
+    if is_hex64(first_arg) && is_hex64(second_arg) {
+        let message = rest_message.join(" ");
+        if message.trim().is_empty() {
+            bail!(
+                "missing message text for raw id form: usage: x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> <message...>"
+            );
+        }
+        let daemon_lower = first_arg.to_ascii_lowercase();
+        let sub_lower = second_arg.to_ascii_lowercase();
+        let matched = directory.iter().find(|e| {
+            e["daemon_agent_id"]
+                .as_str()
+                .is_some_and(|d| d.eq_ignore_ascii_case(&daemon_lower))
+                && e["sub_agent_id"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&sub_lower))
+        });
+        let (resolved_label, warning) = match matched {
+            Some(entry) => (
+                entry["qualified_label"]
+                    .as_str()
+                    .or_else(|| entry["label"].as_str())
+                    .map(str::to_string),
+                None,
+            ),
+            None => (
+                None,
+                Some(format!(
+                    "warning: target ({daemon_lower}, {sub_lower}) not found in /rider/directory; sending anyway (hint: check `x0x harness who` / `x0x harness list` or pass `<label>` / `<label>@<machine>`)"
+                )),
+            ),
+        };
+        return Ok(ResolvedDmTarget {
+            daemon_agent_id: daemon_lower,
+            target_sub_agent_id: sub_lower,
+            message,
+            resolved_label,
+            warning,
+        });
+    }
+
+    let mut parts = Vec::with_capacity(1 + rest_message.len());
+    parts.push(second_arg.to_string());
+    parts.extend(rest_message.iter().cloned());
+    let message = parts.join(" ");
+    if message.trim().is_empty() {
+        bail!("DM message must not be empty");
+    }
+
+    let bare = first_arg.strip_prefix('@').unwrap_or(first_arg);
+    let matches: Vec<&serde_json::Value> = directory
+        .iter()
+        .filter(|e| {
+            let has_ids = e["daemon_agent_id"].as_str().is_some_and(|d| !d.is_empty())
+                && e["sub_agent_id"].as_str().is_some_and(|s| !s.is_empty());
+            if !has_ids {
+                return false;
+            }
+            if let Some((lbl, machine_prefix)) = bare.split_once('@') {
+                let prefix_lower = machine_prefix.to_ascii_lowercase();
+                e["label"].as_str() == Some(lbl)
+                    && e["machine_id"]
+                        .as_str()
+                        .is_some_and(|m| m.to_ascii_lowercase().starts_with(&prefix_lower))
+            } else if is_hex64(bare) {
+                e["sub_agent_id"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(bare))
+            } else {
+                e["label"].as_str() == Some(bare)
+            }
+        })
+        .collect();
+
+    match matches.as_slice() {
+        [entry] => {
+            let daemon_agent_id = entry["daemon_agent_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let target_sub_agent_id = entry["sub_agent_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let resolved_label = entry["qualified_label"]
+                .as_str()
+                .or_else(|| entry["label"].as_str())
+                .map(str::to_string);
+            Ok(ResolvedDmTarget {
+                daemon_agent_id,
+                target_sub_agent_id,
+                message,
+                resolved_label,
+                warning: None,
+            })
+        }
+        [] => bail!(
+            "unknown harness DM target {first_arg:?}: not found in /rider/directory (check `x0x harness who` / `x0x harness list`, or pass `<64-hex daemon_agent_id> <64-hex target_sub_agent_id> <message>`)"
+        ),
+        many => {
+            let mut choices: Vec<String> = many
+                .iter()
+                .filter_map(|e| {
+                    e["qualified_label"]
+                        .as_str()
+                        .or_else(|| e["label"].as_str())
+                        .map(str::to_string)
+                })
+                .collect();
+            choices.sort();
+            choices.dedup();
+            bail!(
+                "ambiguous harness DM target {first_arg:?} matches multiple harnesses ({}); specify <label>@<machine>",
+                choices.join(", ")
+            );
+        }
+    }
+}
+
+fn format_dm_body(from_label: &str, message: &str, auto_reply: bool) -> String {
+    if auto_reply {
+        if from_label.is_empty() {
+            format!("[auto]: {message}")
+        } else {
+            format!("{from_label} [auto]: {message}")
+        }
+    } else {
+        message.to_string()
+    }
+}
+
+/// `x0x harness dm --as <label> [--auto] (<target> | <daemon_agent_id> <target_sub_agent_id>) <text...>`
+#[allow(clippy::too_many_arguments)]
 pub async fn dm(
     instance: Option<&str>,
     api_override: Option<&str>,
     from_label: &str,
+    auto_reply: bool,
     daemon_agent_id: &str,
     target_sub_agent_id: &str,
-    message: &str,
+    message: &[String],
     format: OutputFormat,
 ) -> Result<()> {
     let mut rc = RiderClient::open(instance, api_override, from_label)?;
-    let resp = rc
+    let directory = rc
+        .get_json("/rider/directory")
+        .await
+        .ok()
+        .and_then(|v| v["harnesses"].as_array().cloned())
+        .unwrap_or_default();
+    let resolved = resolve_dm_target_with_directory(
+        &directory,
+        daemon_agent_id,
+        target_sub_agent_id,
+        message,
+    )?;
+    if let Some(warning) = &resolved.warning {
+        eprintln!("{warning}");
+    }
+    let body = format_dm_body(rc.label(), &resolved.message, auto_reply);
+    let mut resp = rc
         .post_json(
             "/rider/dm/send",
             &serde_json::json!({
-                "daemon_agent_id": daemon_agent_id,
-                "target_sub_agent_id": target_sub_agent_id,
-                "body": message,
+                "daemon_agent_id": resolved.daemon_agent_id,
+                "target_sub_agent_id": resolved.target_sub_agent_id,
+                "body": body,
             }),
         )
         .await?;
+    if let Some(map) = resp.as_object_mut() {
+        if let Some(label) = &resolved.resolved_label {
+            map.insert(
+                "resolved_target".to_string(),
+                serde_json::Value::String(label.clone()),
+            );
+        }
+        if let Some(warning) = &resolved.warning {
+            map.insert(
+                "warning".to_string(),
+                serde_json::Value::String(warning.clone()),
+            );
+        }
+    }
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp)?),
         OutputFormat::Text => {
-            println!("Sent rider DM to {target_sub_agent_id} via daemon {daemon_agent_id}");
+            let target_desc = resolved
+                .resolved_label
+                .as_deref()
+                .map(|l| format!("{l} ({})", resolved.target_sub_agent_id))
+                .unwrap_or_else(|| resolved.target_sub_agent_id.clone());
+            println!(
+                "Daemon accepted rider DM for {target_desc} via daemon {} (appears in receiver inbox once receiver verifies sender's owner)",
+                resolved.daemon_agent_id
+            );
         }
     }
     Ok(())
@@ -1470,7 +4964,10 @@ async fn inbox_with_client<W: std::io::Write>(
     }
 
     let resp = rc
-        .get_json(&format!("/rider/inbox?limit={}", limit.clamp(1, 200)))
+        .get_json(&format!(
+            "/rider/inbox?limit={}",
+            limit.clamp(1, RIDER_INBOX_MAX_LIMIT)
+        ))
         .await?;
     let items = resp["items"].as_array().cloned().unwrap_or_default();
     let max_id = items.iter().filter_map(|it| it["id"].as_u64()).max();
@@ -1958,7 +5455,7 @@ fn find_bin_in_search_dirs(bin: &str, path_env: Option<&OsStr>, fallback_dirs: &
     for dir in dirs {
         for name in &candidates {
             let candidate = dir.join(name);
-            if harness_bin_name_matches(&candidate, bin) && is_executable_file(&candidate) {
+            if profile_bin_name_matches(&candidate, bin) && is_executable_file(&candidate) {
                 return true;
             }
         }
@@ -3010,5 +6507,723 @@ mod tests {
             resolve_x0x_exe_path(Some(unrelated.as_os_str()), real_bin.clone(), None),
             real_bin
         );
+    }
+
+    #[tokio::test]
+    async fn inbox_clamps_limit_to_server_cap() {
+        use axum::extract::OriginalUri;
+        use std::sync::{Arc, Mutex};
+        use x0x_client::rider::{save_local_state, save_rider_token, HarnessLocalState};
+
+        let recorded_uris: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded_uris);
+        let app = axum::Router::new().fallback(move |OriginalUri(uri): OriginalUri| {
+            let recorded = Arc::clone(&recorded_clone);
+            async move {
+                recorded.lock().unwrap().push(uri.to_string());
+                axum::Json(serde_json::json!({
+                    "ok": true,
+                    "cursor": 0,
+                    "count": 0,
+                    "items": []
+                }))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: "aa".repeat(32),
+            daemon_agent_id: "bb".repeat(32),
+            group_id: "cc".repeat(32),
+            token_id: 1,
+            family_id: 1,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["cc".repeat(32)],
+            scopes: vec!["inbox:read".to_string()],
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(dir.path(), &state).unwrap();
+        save_rider_token(dir.path(), "claude", "tok").unwrap();
+
+        let mut rc =
+            RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "claude")
+                .unwrap();
+        let mut out = Vec::new();
+        inbox_with_client(
+            &mut rc,
+            "claude",
+            true,
+            false,
+            200,
+            "plain",
+            None,
+            OutputFormat::Json,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        inbox_with_client(
+            &mut rc,
+            "claude",
+            true,
+            false,
+            0,
+            "plain",
+            None,
+            OutputFormat::Json,
+            &mut out,
+        )
+        .await
+        .unwrap();
+
+        let _ = tx.send(());
+        let uris = recorded_uris.lock().unwrap().clone();
+        assert_eq!(
+            uris,
+            vec![
+                format!("/rider/inbox?limit={RIDER_INBOX_MAX_LIMIT}"),
+                "/rider/inbox?limit=1".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn choose_send_group_routes_by_target_and_rejects_unreachable() {
+        let dir = vec![
+            serde_json::json!({ "label": "claude", "sub_agent_id": "aa".repeat(32), "group_id": "g1" }),
+            serde_json::json!({ "label": "gemini", "sub_agent_id": "bb".repeat(32), "group_id": "g2" }),
+            serde_json::json!({ "label": "codex", "sub_agent_id": "cc".repeat(32), "group_id": "g3" }),
+        ];
+
+        // Target in own group -> selects own group.
+        let plan = choose_send_group(
+            &dir,
+            &["aa".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            None,
+            false,
+            Some(&"dd".repeat(32)),
+            "claude",
+        )
+        .unwrap();
+        assert_eq!(plan.groups, vec!["g1"]);
+        assert!(!plan.group_unknown);
+
+        // Target in another granted group -> selects that group.
+        let plan = choose_send_group(
+            &dir,
+            &["bb".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            None,
+            false,
+            Some(&"dd".repeat(32)),
+            "claude",
+        )
+        .unwrap();
+        assert_eq!(plan.groups, vec!["g2"]);
+        assert!(!plan.group_unknown);
+
+        // Target in both own group and another granted group -> prefers own group.
+        let multi_dir = vec![
+            serde_json::json!({ "label": "gemini", "sub_agent_id": "bb".repeat(32), "group_id": "g2" }),
+            serde_json::json!({ "label": "gemini", "sub_agent_id": "bb".repeat(32), "group_id": "g1" }),
+        ];
+        let plan = choose_send_group(
+            &multi_dir,
+            &["bb".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            None,
+            false,
+            None,
+            "claude",
+        )
+        .unwrap();
+        assert_eq!(plan.groups, vec!["g1"]);
+
+        // Remote target in no granted group -> error hinting to enrol the SENDER in target's group.
+        let err = choose_send_group(
+            &dir,
+            &["cc".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            None,
+            false,
+            None,
+            "claude",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("codex") && msg.contains("g3"), "{msg}");
+        assert!(msg.contains("x0x harness enrol claude --group g3"), "{msg}");
+        assert!(
+            !msg.contains("x0x harness enrol codex --group g3"),
+            "must not hint enrolling target into its own group: {msg}"
+        );
+
+        // Local target in no granted group -> hint offers either enroling sender or local target.
+        let local_dir = vec![
+            serde_json::json!({ "label": "codex", "sub_agent_id": "cc".repeat(32), "group_id": "g3", "local": true }),
+        ];
+        let local_err = choose_send_group(
+            &local_dir,
+            &["cc".repeat(32)],
+            "g1",
+            &["g1".into()],
+            None,
+            false,
+            None,
+            "claude",
+        )
+        .unwrap_err();
+        let local_msg = local_err.to_string();
+        assert!(
+            local_msg.contains("x0x harness enrol claude --group g3")
+                && local_msg.contains("x0x harness enrol codex --group g1"),
+            "{local_msg}"
+        );
+
+        // Explicit --group not granted -> clear error naming granted groups.
+        let err = choose_send_group(
+            &dir,
+            &["aa".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            Some("g9"),
+            false,
+            None,
+            "claude",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("g9") && msg.contains("g1, g2"), "{msg}");
+
+        // Explicit --group granted -> wins even if target is in another group.
+        let plan = choose_send_group(
+            &dir,
+            &["aa".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            Some("g2"),
+            false,
+            None,
+            "claude",
+        )
+        .unwrap();
+        assert_eq!(plan.groups, vec!["g2"]);
+
+        // Unknown target (not in directory) -> keeps own group and flags unknown.
+        let plan = choose_send_group(
+            &dir,
+            &["ee".repeat(32)],
+            "g1",
+            &["g1".into()],
+            None,
+            false,
+            None,
+            "claude",
+        )
+        .unwrap();
+        assert_eq!(plan.groups, vec!["g1"]);
+        assert!(plan.group_unknown);
+
+        // @all mix: reachable targets in g1 & g2, unreachable codex in g3 -> sends to g1 & g2, warns on codex.
+        let plan = choose_send_group(
+            &dir,
+            &["aa".repeat(32), "bb".repeat(32), "cc".repeat(32)],
+            "g1",
+            &["g1".into(), "g2".into()],
+            None,
+            true,
+            None,
+            "claude",
+        )
+        .unwrap();
+        assert_eq!(plan.groups, vec!["g1", "g2"]);
+        assert_eq!(plan.unreachable.len(), 1);
+        assert_eq!(plan.unreachable[0].label, "codex");
+
+        // @all with only self + unreachable target -> error (never prints Sent).
+        let err = choose_send_group(
+            &dir,
+            &["aa".repeat(32), "cc".repeat(32)],
+            "g1",
+            &["g1".into()],
+            None,
+            true,
+            Some(&"aa".repeat(32)),
+            "claude",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("codex"), "{err}");
+
+        // Non-@all duplicate bare label: one match in g1 (reachable), one in g3 (unreachable)
+        // -> sends to g1 and records the unreachable match for warning.
+        let dup_dir = vec![
+            serde_json::json!({ "label": "claude", "sub_agent_id": "aa".repeat(32), "group_id": "g1", "local": true }),
+            serde_json::json!({ "label": "claude", "sub_agent_id": "cc".repeat(32), "group_id": "g3", "local": false }),
+        ];
+        let plan = choose_send_group(
+            &dup_dir,
+            &["aa".repeat(32), "cc".repeat(32)],
+            "g1",
+            &["g1".into()],
+            None,
+            false,
+            None,
+            "gemini",
+        )
+        .unwrap();
+        assert_eq!(plan.groups, vec!["g1"]);
+        assert_eq!(plan.unreachable.len(), 1);
+        assert_eq!(plan.unreachable[0].groups, vec!["g3"]);
+    }
+
+    #[tokio::test]
+    async fn send_as_routes_to_targets_group_and_names_used_group_in_sent_line() {
+        use x0x_client::rider::{save_local_state, save_rider_token, HarnessLocalState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: "aa".repeat(32),
+            daemon_agent_id: "00".repeat(32),
+            group_id: "g1".to_string(),
+            token_id: 1,
+            family_id: 1,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["g1".to_string(), "g2".to_string()],
+            scopes: vec!["inbox:read".to_string()],
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(dir.path(), &state).unwrap();
+        save_rider_token(dir.path(), "claude", "tok").unwrap();
+
+        let posted = std::sync::Arc::new(std::sync::Mutex::new(
+            Vec::<(String, serde_json::Value)>::new(),
+        ));
+        let posted_c = std::sync::Arc::clone(&posted);
+        let directory_body = serde_json::json!({
+            "ok": true,
+            "harnesses": [
+                { "label": "claude", "sub_agent_id": "aa".repeat(32), "group_id": "g1" },
+                { "label": "agy", "sub_agent_id": "bb".repeat(32), "group_id": "g2" },
+                { "label": "codex", "sub_agent_id": "cc".repeat(32), "group_id": "g3" }
+            ]
+        });
+
+        let app = axum::Router::new()
+            .route(
+                "/rider/directory",
+                axum::routing::get(move || {
+                    let body = directory_body.clone();
+                    async move { axum::Json(body) }
+                }),
+            )
+            .route(
+                "/groups/:gid/send",
+                axum::routing::post(
+                    move |axum::extract::Path(gid): axum::extract::Path<String>,
+                          axum::Json(body): axum::Json<serde_json::Value>| {
+                        let posted = std::sync::Arc::clone(&posted_c);
+                        async move {
+                            posted.lock().unwrap().push((gid.clone(), body));
+                            axum::Json(
+                                serde_json::json!({ "ok": true, "msg_id": format!("msg-{gid}") }),
+                            )
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let mut rc =
+            RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "claude")
+                .unwrap();
+
+        // Sends to agy in g2 (not sender's own g1), and sent_line names g2.
+        let sent = send_as(&mut rc, None, false, "agy", "hello").await.unwrap();
+        assert_eq!(sent.group_id, "g2");
+        assert_eq!(
+            sent_line(&sent.display_target, &sent.group_id, &sent.response),
+            "Sent to @agy in g2 (msg_id=msg-g2)"
+        );
+
+        // Sending to codex (g3, ungranted) fails without posting.
+        let count_before = posted.lock().unwrap().len();
+        let err = send_as(&mut rc, None, false, "codex", "hello")
+            .await
+            .err()
+            .expect("must fail for unreachable group");
+        assert!(
+            err.to_string()
+                .contains("x0x harness enrol claude --group g3"),
+            "{err}"
+        );
+        assert!(
+            !err.to_string()
+                .contains("x0x harness enrol codex --group g3"),
+            "{err}"
+        );
+        assert_eq!(posted.lock().unwrap().len(), count_before);
+
+        // Sending with ungranted --group fails cleanly without hitting /send.
+        let err = send_as(&mut rc, Some("g9"), false, "agy", "hello")
+            .await
+            .err()
+            .expect("must fail for ungranted --group");
+        assert!(err.to_string().contains("g1, g2"), "{err}");
+        assert_eq!(posted.lock().unwrap().len(), count_before);
+
+        // Unknown raw 64-hex target falls back to own group g1 with a note.
+        let sent_unknown = send_as(&mut rc, None, false, &"ee".repeat(32), "ping")
+            .await
+            .unwrap();
+        assert_eq!(sent_unknown.group_id, "g1");
+        assert!(sent_unknown.notes.iter().any(|n| n.contains("unknown")));
+
+        // @all sends to reachable g2 (for agy) and warns about unreachable codex (g3).
+        let sent_all = send_as(&mut rc, None, false, "@all", "roll call")
+            .await
+            .unwrap();
+        assert_eq!(sent_all.deliveries.len(), 1);
+        assert_eq!(sent_all.deliveries[0].group_id, "g2");
+        assert!(
+            sent_all
+                .warnings
+                .iter()
+                .any(|w| w.contains("codex") && w.contains("g3")),
+            "{:?}",
+            sent_all.warnings
+        );
+
+        let _ = tx.send(());
+    }
+
+    #[tokio::test]
+    async fn send_as_partial_match_bare_label_sends_to_reachable_and_warns_for_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = HarnessLocalState {
+            label: "gemini".to_string(),
+            sub_agent_id: "dd".repeat(32),
+            daemon_agent_id: "00".repeat(32),
+            group_id: "g1".to_string(),
+            token_id: 1,
+            family_id: 1,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["g1".to_string()],
+            scopes: vec!["inbox:read".to_string()],
+            bin: "gemini".to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(dir.path(), &state).unwrap();
+        save_rider_token(dir.path(), "gemini", "tok").unwrap();
+
+        let posted = std::sync::Arc::new(std::sync::Mutex::new(
+            Vec::<(String, serde_json::Value)>::new(),
+        ));
+        let posted_c = std::sync::Arc::clone(&posted);
+        let directory_body = serde_json::json!({
+            "ok": true,
+            "harnesses": [
+                { "label": "claude", "sub_agent_id": "aa".repeat(32), "group_id": "g1", "local": true },
+                { "label": "claude", "qualified_label": "claude@remote01", "sub_agent_id": "bb".repeat(32), "group_id": "g2", "local": false }
+            ]
+        });
+
+        let app = axum::Router::new()
+            .route(
+                "/rider/directory",
+                axum::routing::get(move || {
+                    let body = directory_body.clone();
+                    async move { axum::Json(body) }
+                }),
+            )
+            .route(
+                "/groups/:gid/send",
+                axum::routing::post(
+                    move |axum::extract::Path(gid): axum::extract::Path<String>,
+                          axum::Json(body): axum::Json<serde_json::Value>| {
+                        let posted = std::sync::Arc::clone(&posted_c);
+                        async move {
+                            posted.lock().unwrap().push((gid.clone(), body));
+                            axum::Json(
+                                serde_json::json!({ "ok": true, "msg_id": format!("msg-{gid}") }),
+                            )
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let mut rc =
+            RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "gemini")
+                .unwrap();
+
+        let sent = send_as(&mut rc, None, false, "claude", "hello")
+            .await
+            .unwrap();
+        assert_eq!(sent.group_id, "g1");
+        assert_eq!(sent.deliveries.len(), 1);
+        let posts = posted.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].0, "g1");
+        assert_eq!(posts[0].1["mentions"], serde_json::json!(["aa".repeat(32)]));
+        assert_eq!(sent.warnings.len(), 1);
+        assert!(
+            sent.warnings[0].contains("claude@remote01")
+                && sent.warnings[0].contains("g2")
+                && sent.warnings[0].contains("x0x harness enrol gemini --group g2"),
+            "{:?}",
+            sent.warnings
+        );
+
+        // When NONE of the matching rows is in a granted group, error without posting.
+        rc.state.group_id = "g3".to_string();
+        rc.state.groups = vec!["g3".to_string()];
+        save_local_state(dir.path(), &rc.state).unwrap();
+        let err = send_as(&mut rc, None, false, "claude", "hello")
+            .await
+            .err()
+            .expect("must fail when no match is reachable");
+        assert!(err.to_string().contains("g1"), "{err}");
+        assert_eq!(posted.lock().unwrap().len(), 1);
+
+        let _ = tx.send(());
+    }
+
+    #[tokio::test]
+    async fn send_as_partial_multigroup_failure_names_delivered_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: "aa".repeat(32),
+            daemon_agent_id: "00".repeat(32),
+            group_id: "g1".to_string(),
+            token_id: 1,
+            family_id: 1,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["g1".to_string(), "g2".to_string()],
+            scopes: vec!["inbox:read".to_string()],
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(dir.path(), &state).unwrap();
+        save_rider_token(dir.path(), "claude", "tok").unwrap();
+
+        let directory_body = serde_json::json!({
+            "ok": true,
+            "harnesses": [
+                { "label": "gemini", "sub_agent_id": "bb".repeat(32), "group_id": "g1" },
+                { "label": "codex", "sub_agent_id": "cc".repeat(32), "group_id": "g2" }
+            ]
+        });
+
+        let app = axum::Router::new()
+            .route(
+                "/rider/directory",
+                axum::routing::get(move || {
+                    let body = directory_body.clone();
+                    async move { axum::Json(body) }
+                }),
+            )
+            .route(
+                "/groups/:gid/send",
+                axum::routing::post(
+                    move |axum::extract::Path(gid): axum::extract::Path<String>| async move {
+                        if gid == "g1" {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({ "ok": true, "msg_id": "m1" })),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(serde_json::json!({ "ok": false, "error": "boom" })),
+                            )
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let mut rc =
+            RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "claude")
+                .unwrap();
+
+        let err = send_as(&mut rc, None, false, "@all", "roll call")
+            .await
+            .err()
+            .expect("second group failure must fail");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("g2") && rendered.contains("already delivered to: g1"),
+            "{rendered}"
+        );
+
+        let _ = tx.send(());
+    }
+
+    #[test]
+    fn resolve_dm_target_with_directory_handles_labels_qualified_and_raw_hex() {
+        let d1 = "11".repeat(32);
+        let s1 = "aa".repeat(32);
+        let m1 = "12345678".to_string() + &"00".repeat(28);
+        let d2 = "22".repeat(32);
+        let s2 = "bb".repeat(32);
+        let m2 = "abcdef99".to_string() + &"00".repeat(28);
+        let d3 = "33".repeat(32);
+        let s3 = "cc".repeat(32);
+        let m3 = "deadbeef".to_string() + &"00".repeat(28);
+
+        let directory = vec![
+            serde_json::json!({
+                "label": "codex",
+                "qualified_label": "codex@12345678",
+                "daemon_agent_id": d1,
+                "sub_agent_id": s1,
+                "machine_id": m1,
+            }),
+            serde_json::json!({
+                "label": "claude",
+                "qualified_label": "claude@abcdef99",
+                "daemon_agent_id": d2,
+                "sub_agent_id": s2,
+                "machine_id": m2,
+            }),
+            serde_json::json!({
+                "label": "claude",
+                "qualified_label": "claude@deadbeef",
+                "daemon_agent_id": d3,
+                "sub_agent_id": s3,
+                "machine_id": m3,
+            }),
+        ];
+
+        // Unique label + single-word/multi-word body.
+        let r = resolve_dm_target_with_directory(&directory, "codex", "hello", &["world".into()])
+            .unwrap();
+        assert_eq!(r.daemon_agent_id, d1);
+        assert_eq!(r.target_sub_agent_id, s1);
+        assert_eq!(r.message, "hello world");
+        assert_eq!(r.resolved_label.as_deref(), Some("codex@12345678"));
+        assert!(r.warning.is_none());
+
+        // Leading `@` works too.
+        let r_at = resolve_dm_target_with_directory(&directory, "@codex", "ping", &[]).unwrap();
+        assert_eq!(r_at.target_sub_agent_id, s1);
+        assert_eq!(r_at.message, "ping");
+
+        // Ambiguous bare label fails with guidance.
+        let amb_err = resolve_dm_target_with_directory(&directory, "claude", "hi", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(amb_err.contains("ambiguous"), "{amb_err}");
+        assert!(amb_err.contains("claude@abcdef99"), "{amb_err}");
+        assert!(amb_err.contains("claude@deadbeef"), "{amb_err}");
+
+        // Disambiguated `<label>@<machine>` prefix resolves cleanly.
+        let qual = resolve_dm_target_with_directory(&directory, "claude@dead", "hi", &[]).unwrap();
+        assert_eq!(qual.daemon_agent_id, d3);
+        assert_eq!(qual.target_sub_agent_id, s3);
+        assert_eq!(qual.resolved_label.as_deref(), Some("claude@deadbeef"));
+
+        // Raw known hex (uppercase) normalizes and has no warning.
+        let raw_known = resolve_dm_target_with_directory(
+            &directory,
+            &d1.to_ascii_uppercase(),
+            &s1.to_ascii_uppercase(),
+            &["hi".into(), "there".into()],
+        )
+        .unwrap();
+        assert_eq!(raw_known.daemon_agent_id, d1);
+        assert_eq!(raw_known.target_sub_agent_id, s1);
+        assert_eq!(raw_known.message, "hi there");
+        assert!(raw_known.warning.is_none());
+
+        // Raw unknown hex warns with hint but still sends.
+        let unknown_d = "44".repeat(32);
+        let unknown_s = "dd".repeat(32);
+        let raw_unknown =
+            resolve_dm_target_with_directory(&directory, &unknown_d, &unknown_s, &["hi".into()])
+                .unwrap();
+        assert_eq!(raw_unknown.daemon_agent_id, unknown_d);
+        assert_eq!(raw_unknown.target_sub_agent_id, unknown_s);
+        let warn = raw_unknown.warning.unwrap();
+        assert!(warn.contains("not found in /rider/directory"), "{warn}");
+        assert!(warn.contains("x0x harness who"), "{warn}");
+
+        // Raw hex without message fails cleanly.
+        assert!(resolve_dm_target_with_directory(&directory, &d1, &s1, &[]).is_err());
+
+        // Unknown label fails cleanly.
+        assert!(resolve_dm_target_with_directory(&directory, "ghost", "hi", &[]).is_err());
+    }
+
+    #[test]
+    fn format_dm_body_handles_auto_reply_and_empty_label() {
+        assert_eq!(
+            format_dm_body("claude", "hello", true),
+            "claude [auto]: hello"
+        );
+        assert_eq!(format_dm_body("", "hello", true), "[auto]: hello");
+        assert_eq!(format_dm_body("claude", "hello", false), "hello");
     }
 }

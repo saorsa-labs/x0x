@@ -484,10 +484,19 @@ async fn restart_cold_dm_sent_first_completes_within_5s() {
         let resp = b
             .post(
                 "/direct/send",
-                serde_json::json!({"agent_id": a_hex, "payload": payload}),
+                serde_json::json!({
+                    "agent_id": a_hex,
+                    "payload": payload,
+                    "queue_on_ack_timeout_ms": 0,
+                }),
             )
             .await;
-        if resp.status().is_success() {
+        assert_ne!(
+            resp.status(),
+            reqwest::StatusCode::ACCEPTED,
+            "D30(a): queued 202 must fail the 5 s cold-restart delivery gate"
+        );
+        if resp.status() == reqwest::StatusCode::OK {
             let body: Value = resp.json().await.expect("send json");
             if body["ok"] == true {
                 sent = true;

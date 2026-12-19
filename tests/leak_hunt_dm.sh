@@ -198,11 +198,11 @@ log "DM ping-pong — total rate=${MSG_RATE}/s, ending at $(date -u -r $END '+%H
 
 while [ "$(date +%s)" -lt "$END" ]; do
     # alice -> bob
-    OUT=$(api 1 POST /direct/send "{\"agent_id\":\"${AGENTS[1]}\",\"payload\":\"$PAYLOAD_B64\"}" 2>&1) || ERRS=$((ERRS+1))
+    OUT=$(api 1 POST /direct/send "{\"agent_id\":\"${AGENTS[1]}\",\"payload\":\"$PAYLOAD_B64\",\"queue_on_ack_timeout_ms\":0}" 2>&1) || ERRS=$((ERRS+1))
     case "$OUT" in *'"ok":true'*) ;; *) ERRS=$((ERRS+1));; esac
     sleep "$SLEEP_SEC"
     # bob -> alice
-    OUT=$(api 2 POST /direct/send "{\"agent_id\":\"${AGENTS[0]}\",\"payload\":\"$PAYLOAD_B64\"}" 2>&1) || ERRS=$((ERRS+1))
+    OUT=$(api 2 POST /direct/send "{\"agent_id\":\"${AGENTS[0]}\",\"payload\":\"$PAYLOAD_B64\",\"queue_on_ack_timeout_ms\":0}" 2>&1) || ERRS=$((ERRS+1))
     case "$OUT" in *'"ok":true'*) ;; *) ERRS=$((ERRS+1));; esac
     COUNT=$((COUNT+2))
     sleep "$SLEEP_SEC"

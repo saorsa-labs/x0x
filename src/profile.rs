@@ -40,6 +40,9 @@ pub struct OwnerProfile {
     /// Human-readable owner name, e.g. "David Irvine".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_name: Option<String>,
+    /// Local provenance tag (`"phrase-v1"`, `"random"`, `"seed"`). Absent means `"unknown"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_source: Option<String>,
 }
 
 impl OwnerProfile {
@@ -224,18 +227,12 @@ pub(crate) async fn rename_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Returns the IO error of an fsync, or of an open other than a missing
 /// file.
 pub(crate) async fn make_durable(path: &Path) -> std::io::Result<()> {
-    match crate::w3h_inline::fs::File::open(path).await {
-        Ok(file) => file.sync_all().await?,
+    match crate::durable_fs::sync_existing_file_w3h(path).await {
+        Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    #[cfg(unix)]
-    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        crate::w3h_inline::fs::File::open(dir)
-            .await?
-            .sync_all()
-            .await?;
-    }
+    crate::durable_fs::sync_parent_dir_w3h(path).await?;
     #[cfg(test)]
     if path.exists() {
         crash_sim::note_durable(path);
@@ -275,6 +272,7 @@ pub(crate) async fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Resu
         let mut file = crate::w3h_inline::fs::File::create(&tmp).await?;
         file.write_all(bytes).await?;
         file.sync_all().await?;
+        drop(file);
         rename_file(&tmp, path).await
     }
     .await;
@@ -962,10 +960,21 @@ mod tests {
         let owner = OwnerProfile {
             user_id: "ab".repeat(32),
             human_name: Some("David Irvine".to_string()),
+            key_source: Some("phrase-v1".to_string()),
         };
         owner.save_to(&path).await.unwrap();
         let loaded = OwnerProfile::load_from(&path).await.unwrap();
         assert_eq!(loaded.as_ref(), Some(&owner));
+
+        // Legacy owner.json without key_source must still deserialize.
+        crate::w3h_inline::fs::write(
+            &path,
+            format!("{{\"user_id\":\"{}\"}}", "cd".repeat(32)).as_bytes(),
+        )
+        .await
+        .unwrap();
+        let legacy = OwnerProfile::load_from(&path).await.unwrap().unwrap();
+        assert_eq!(legacy.key_source, None);
     }
 
     #[tokio::test]

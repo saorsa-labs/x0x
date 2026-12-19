@@ -432,6 +432,11 @@ class InstallManifestVerifyTests(unittest.TestCase):
         archive_probe_delegates: bool = True,
         tag: str | None = "v0.48.0",
         tools_dir: Path | None = None,
+        extra_env: dict[str, str] | None = None,
+        pinned_tag: str | None = None,
+        urls_log: Path | None = None,
+        bad_sha256: bool = False,
+        fast_sleep: bool = False,
     ) -> tuple[int, str, Path, Path]:
         """Build a fake release, serve it through a fake curl, run install.sh
         in a scratch HOME, and return (rc, combined output, probe-calls log,
@@ -469,6 +474,12 @@ class InstallManifestVerifyTests(unittest.TestCase):
             fake_bin / "uname",
             '#!/usr/bin/env sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n',
         )
+        write_executable(
+            fake_bin / "getconf",
+            '#!/usr/bin/env sh\ncase "$1" in GNU_LIBC_VERSION) echo "glibc 2.39" ;; *) exit 1 ;; esac\n',
+        )
+        if fast_sleep:
+            write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
 
         write_executable(
             archive_dir / "x0xd",
@@ -503,9 +514,12 @@ class InstallManifestVerifyTests(unittest.TestCase):
                 tar.addfile(info, io.BytesIO(data))
 
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        served_digest = (
+            ("f" if digest[0] != "f" else "0") + digest[1:] if bad_sha256 else digest
+        )
         served = {
             archive.name: archive.read_bytes(),
-            f"{archive.name}.sha256": f"{digest}  {archive.name}\n".encode(),
+            f"{archive.name}.sha256": f"{served_digest}  {archive.name}\n".encode(),
         }
         if manifest is not None:
             if callable(manifest):
@@ -533,11 +547,12 @@ class InstallManifestVerifyTests(unittest.TestCase):
         # the served release files it is neither signed nor in `served`: the
         # gate must treat it only as a hint to check the manifest against.
         tag_serve = (
-            "        *api.github.com/repos/*/releases/latest*) "
+            "        *api.github.com/repos/*/releases/latest*|*latest.json) "
             f"printf '%s\\n' '{{\"tag_name\": \"{tag}\"}}' > \"$OUT\"; exit 0 ;;\n"
             if tag is not None
             else ""
         )
+        log_line = f'printf \'%s\\n\' "$URL" >> "{urls_log}"\n' if urls_log else ""
         write_executable(
             fake_bin / "curl",
             f"""#!/usr/bin/env sh
@@ -550,7 +565,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-if [ -n "$OUT" ]; then
+{log_line}if [ -n "$OUT" ]; then
     case "$URL" in
 {tag_serve}{missing_patterns}{serve}        *) exit 1 ;;
     esac
@@ -572,8 +587,18 @@ esac
                 "PROBE_CALLS": str(probe_calls),
             }
         )
+        env.update(extra_env or {})
+        script = INSTALL_SH
+        if pinned_tag is not None:
+            script = tmp / "install.sh"
+            script.write_text(
+                INSTALL_SH.read_text(encoding="utf-8").replace(
+                    "@X0X_INSTALL_TAG@", pinned_tag, 1
+                ),
+                encoding="utf-8",
+            )
         result = subprocess.run(
-            ["sh", str(INSTALL_SH)],
+            ["sh", str(script)],
             cwd=ROOT,
             env=env,
             capture_output=True,
@@ -1081,6 +1106,124 @@ esac
             self.assertEqual(
                 probe_calls.read_text(encoding="utf-8").splitlines(), ["probe"]
             )
+
+    def test_test_base_url_override_keeps_real_verification_enforced(self) -> None:
+        base_url = "http://127.0.0.1:8123"
+        override_env = {
+            "X0X_INSTALL_TEST_BASE_URL": base_url,
+            "X0X_INSTALL_TEST_ALLOW_PRERELEASE": "1",
+        }
+
+        # Valid signed rc.2 release served from the local override URL installs.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            urls_log = tmp / "urls.log"
+            rc, output, probe_calls, bin_dir = self.run_installer(
+                tmp,
+                lambda digest: manifest_bytes(
+                    digest, version="0.64.0-rc.2", channel="prerelease"
+                ),
+                pinned_tag="v0.64.0-rc.2",
+                extra_env=override_env,
+                urls_log=urls_log,
+                fast_sleep=True,
+            )
+            self.assertEqual(rc, 0, output)
+            self.assertIn("WARNING: TEST-ONLY OVERRIDE ACTIVE", output)
+            self.assertIn(
+                "Manifest version 0.64.0-rc.2 (prerelease) matches v0.64.0-rc.2",
+                output,
+            )
+            self.assertIn("ML-DSA-65 manifest signature verified", output)
+            self.assertTrue((bin_dir / "x0x").exists())
+            self.assertEqual(
+                probe_calls.read_text(encoding="utf-8").splitlines(), ["probe"]
+            )
+            urls = urls_log.read_text(encoding="utf-8").splitlines()
+            download_urls = [u for u in urls if not u.startswith("http://127.0.0.1:65535/")]
+            self.assertEqual(
+                download_urls,
+                [
+                    f"{base_url}/x0x-{PLATFORM}.tar.gz",
+                    f"{base_url}/x0x-{PLATFORM}.tar.gz.sha256",
+                    f"{base_url}/release-manifest.json",
+                    f"{base_url}/release-manifest.json.sig",
+                ],
+            )
+
+        # Bad SHA-256 still fails before the probe runs.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            rc, output, probe_calls, bin_dir = self.run_installer(
+                tmp,
+                lambda digest: manifest_bytes(
+                    digest, version="0.64.0-rc.2", channel="prerelease"
+                ),
+                pinned_tag="v0.64.0-rc.2",
+                extra_env=override_env,
+                bad_sha256=True,
+                fast_sleep=True,
+            )
+            self.assert_refused(
+                rc, output, bin_dir, probe_calls, "SHA-256 mismatch", probe_ran=False
+            )
+
+        # Missing signature still fails before the probe runs.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            rc, output, probe_calls, bin_dir = self.run_installer(
+                tmp,
+                lambda digest: manifest_bytes(
+                    digest, version="0.64.0-rc.2", channel="prerelease"
+                ),
+                pinned_tag="v0.64.0-rc.2",
+                missing=frozenset({"release-manifest.json.sig"}),
+                extra_env=override_env,
+                fast_sleep=True,
+            )
+            self.assert_refused(
+                rc,
+                output,
+                bin_dir,
+                probe_calls,
+                "download failed",
+                "release-manifest.json.sig",
+                probe_ran=False,
+            )
+
+        # Tampered manifest and wrong signing key are rejected by the real ML-DSA verifier.
+        for label, served_fn, use_wrong_key in (
+            (
+                "tampered",
+                lambda digest: manifest_bytes(
+                    digest, version="0.64.0-rc.2", channel="prerelease"
+                ).replace(b'"timestamp": 0', b'"timestamp": 1'),
+                False,
+            ),
+            ("wrong_key", None, True),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                secret = self.keygen(tmp) if use_wrong_key else None
+                rc, output, probe_calls, bin_dir = self.run_installer(
+                    tmp,
+                    lambda digest: manifest_bytes(
+                        digest, version="0.64.0-rc.2", channel="prerelease"
+                    ),
+                    served_manifest=served_fn,
+                    secret=secret,
+                    pinned_tag="v0.64.0-rc.2",
+                    extra_env=override_env,
+                    fast_sleep=True,
+                )
+                self.assert_refused(
+                    rc,
+                    output,
+                    bin_dir,
+                    probe_calls,
+                    "failed ML-DSA signature verification",
+                    probe_ran=True,
+                )
 
 
 if __name__ == "__main__":

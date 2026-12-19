@@ -8,6 +8,7 @@
 
 pub mod admin;
 pub mod service;
+pub(crate) mod supervisor;
 
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;

@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -818,10 +818,45 @@ pub fn default_api_address() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 12700))
 }
 
+pub(crate) fn default_data_dir_in(data_base: Option<&Path>, name: Option<&str>) -> PathBuf {
+    x0x_api::daemon_paths::default_data_dir_in(data_base, name)
+}
+
+pub fn default_data_dir_for_instance(name: Option<&str>) -> PathBuf {
+    default_data_dir_in(dirs::data_dir().as_deref(), name)
+}
+
 pub fn default_data_dir() -> PathBuf {
-    dirs::data_dir()
-        .map(|d| d.join("x0x"))
-        .unwrap_or_else(|| PathBuf::from("/var/lib/x0x"))
+    default_data_dir_for_instance(None)
+}
+
+pub(crate) fn resolve_daemon_data_dir_in(
+    config_base: Option<&Path>,
+    data_base: Option<&Path>,
+    name: Option<&str>,
+) -> PathBuf {
+    x0x_api::daemon_paths::resolve_daemon_data_dir_with(config_base, data_base, name, |text| {
+        let parsed = toml::from_str::<toml::Table>(text).ok();
+        let instance_name = parsed
+            .as_ref()
+            .and_then(|t| t.get("instance_name"))
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let data_dir = parsed
+            .as_ref()
+            .and_then(|t| t.get("data_dir"))
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        (instance_name, data_dir)
+    })
+}
+
+pub fn resolve_daemon_data_dir(name: Option<&str>) -> PathBuf {
+    resolve_daemon_data_dir_in(
+        dirs::config_dir().as_deref(),
+        dirs::data_dir().as_deref(),
+        name,
+    )
 }
 
 /// The well-known gossip plane every x0xd joins when its TOML does not
@@ -1430,6 +1465,7 @@ impl FileRequestQueue {
 /// Shared state accessible from all route handlers.
 pub(super) struct AppState {
     pub(super) agent: Arc<Agent>,
+    pub(super) instance_name: Option<String>,
     /// The `/v1` inference backend and its gate. `None` (the default) makes
     /// every `/v1` route answer `503 inference_disabled`.
     pub(super) inference: StdRwLock<Option<Arc<crate::ai::InferenceGate>>>,

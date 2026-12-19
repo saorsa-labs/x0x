@@ -222,7 +222,7 @@ const TOMBSTONES_FILE: &str = "unenroll_tombstones.json";
 /// the load closed instead of decoding into a guessed shape.
 const TOMBSTONES_FORMAT_VERSION: u32 = 1;
 /// Directory under the instance data dir holding all sync state.
-const SYNC_DIR: &str = "sync";
+const SYNC_DIR: &str = x0x_api::owner_quarantine::OWNER_SYNC_SUBDIR;
 
 /// The Tier-1 kinds — exhaustive, no catch-all (ADR-0041; gapcheck 32).
 ///
@@ -1330,6 +1330,7 @@ pub struct OwnerSyncStore {
     /// ADR-0074 §4: woken when the owner device set changes (an enrollment
     /// or unenrollment).
     device_change_notify: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
+    last_session_error_class: tokio::sync::RwLock<BTreeMap<[u8; 32], &'static str>>,
 }
 
 /// The key of a pending apply (`OwnerSyncStore::pending_apply`).
@@ -1639,6 +1640,7 @@ impl OwnerSyncStore {
             #[cfg(test)]
             stop_between_journal_writes: std::sync::atomic::AtomicBool::new(false),
             device_change_notify: std::sync::Mutex::new(None),
+            last_session_error_class: tokio::sync::RwLock::new(BTreeMap::new()),
         })
     }
 
@@ -1723,11 +1725,8 @@ impl OwnerSyncStore {
     /// fsync the renamed file `path` and its parent directory, so the new
     /// name survives a crash. (Directory fds support fsync on Unix.)
     async fn sync_renamed(path: &Path) -> std::io::Result<()> {
-        tokio::fs::File::open(path).await?.sync_all().await?;
-        #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            tokio::fs::File::open(parent).await?.sync_all().await?;
-        }
+        crate::durable_fs::sync_existing_file_async(path).await?;
+        crate::durable_fs::sync_parent_dir_async(path).await?;
         #[cfg(test)]
         crate::profile::crash_sim::note_durable(path);
         Ok(())
@@ -2441,6 +2440,39 @@ impl OwnerSyncStore {
         })
     }
 
+    pub(crate) async fn has_unenroll_tombstone(&self, machine: &MachineId) -> bool {
+        self.unenroll_tombstones
+            .read()
+            .await
+            .contains_key(&machine.0)
+    }
+
+    pub(crate) async fn current_enrollment(
+        &self,
+        machine: &MachineId,
+        owner: &UserId,
+        now_ms: u64,
+    ) -> Option<OwnerEnrollment> {
+        let tombstones = self.unenroll_tombstones.read().await;
+        let devices = self.devices.read().await;
+        devices.get(&machine.0).and_then(|e| {
+            (e.verify_owner(owner).is_ok()
+                && e.is_current_at(now_ms)
+                && tombstones
+                    .get(&machine.0)
+                    .is_none_or(|deleted_at| e.enrolled_at_ms > *deleted_at))
+            .then(|| e.clone())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn clear_device_without_tombstone_for_test(&self, machine: &MachineId) {
+        self.devices.write().await.remove(&machine.0);
+        if let Ok(mut verified) = self.evidence_owners.write() {
+            verified.remove(&machine.0);
+        }
+    }
+
     /// [`Self::evidence_enrolled`] without ever blocking (x0x #1150 r7c,
     /// synchronous seams): `None` while either lock is held.
     pub(crate) fn try_evidence_enrolled(
@@ -2516,6 +2548,24 @@ impl OwnerSyncStore {
     /// not durable — the mutation STAYS (disk already advanced) and the
     /// store refuses further sync until reload (review R5 finding 2).
     pub async fn enroll(&self, enrollment: OwnerEnrollment) -> Result<(), SyncError> {
+        self.enroll_inner(enrollment, false).await
+    }
+
+    /// Enroll `enrollment` only if the machine has never been tombstoned,
+    /// checking `unenroll_tombstones` under the same lock held across the
+    /// insert so an auto-enrollment cannot race a concurrent `unenroll`.
+    pub(crate) async fn enroll_if_never_tombstoned(
+        &self,
+        enrollment: OwnerEnrollment,
+    ) -> Result<(), SyncError> {
+        self.enroll_inner(enrollment, true).await
+    }
+
+    async fn enroll_inner(
+        &self,
+        enrollment: OwnerEnrollment,
+        refuse_any_tombstone: bool,
+    ) -> Result<(), SyncError> {
         if let Some(err) = self.poison_refusal() {
             return Err(err);
         }
@@ -2525,10 +2575,14 @@ impl OwnerSyncStore {
         // deletion are serialized by `unenroll_tombstones` (RC1; lock
         // order: tombstones → devices).
         let tombstones = Arc::clone(&self.unenroll_tombstones).read_owned().await;
-        if tombstones
-            .get(&enrollment.machine_id)
-            .is_some_and(|deleted_at| enrollment.enrolled_at_ms <= *deleted_at)
-        {
+        let tombstoned = if refuse_any_tombstone {
+            tombstones.contains_key(&enrollment.machine_id)
+        } else {
+            tombstones
+                .get(&enrollment.machine_id)
+                .is_some_and(|deleted_at| enrollment.enrolled_at_ms <= *deleted_at)
+        };
+        if tombstoned {
             return Err(SyncError::EnrollmentTombstoned {
                 machine: enrollment.machine_id,
             });
@@ -3719,7 +3773,8 @@ impl OwnerSyncStore {
         };
         let records = Arc::clone(&self.records).write_owned().await;
         let stored = records.get(&(kind, key.to_string()));
-        if stored.is_some_and(|r| r.value == *desired) {
+        let owner_id = owner.user_id();
+        if stored.is_some_and(|r| r.value == *desired && r.verify_owner(&owner_id).is_ok()) {
             return Ok(());
         }
         if let Some(epoch) = live_epoch {
@@ -3836,6 +3891,18 @@ impl OwnerSyncStore {
             .await
             .get(&(kind, key.to_string()))
             .map(|record| record.value.clone())
+    }
+
+    pub(crate) async fn stored_value_for_owner(
+        &self,
+        kind: SyncKind,
+        key: &str,
+        owner: &UserId,
+    ) -> Option<SyncValue> {
+        let records = self.records.read().await;
+        let record = records.get(&(kind, key.to_string()))?;
+        record.verify_owner(owner).ok()?;
+        Some(record.value.clone())
     }
 
     /// The `Hello` version this side sends to `peer` (#1107).
@@ -3976,6 +4043,16 @@ impl OwnerSyncStore {
 
     /// Record the outcome of a session with `machine`.
     pub async fn set_session_status(&self, machine: &MachineId, ok: bool) {
+        self.set_session_status_with_error_class(machine, ok, None)
+            .await;
+    }
+
+    pub(crate) async fn set_session_status_with_error_class(
+        &self,
+        machine: &MachineId,
+        ok: bool,
+        error_class: Option<&'static str>,
+    ) {
         let mut last = self.last_session.write().await;
         last.insert(
             machine.0,
@@ -3985,6 +4062,15 @@ impl OwnerSyncStore {
             },
         );
         drop(last);
+        let mut classes = self.last_session_error_class.write().await;
+        if ok {
+            classes.remove(&machine.0);
+        } else if let Some(class) = error_class {
+            classes.insert(machine.0, class);
+        } else {
+            classes.remove(&machine.0);
+        }
+        drop(classes);
         if ok {
             self.sessions_ok_tx
                 .send_modify(|count| *count = count.wrapping_add(1));
@@ -4001,6 +4087,10 @@ impl OwnerSyncStore {
     /// Last-session status per device (for `GET /sync/devices`).
     pub async fn session_statuses(&self) -> BTreeMap<[u8; 32], DeviceSyncStatus> {
         self.last_session.read().await.clone()
+    }
+
+    pub(crate) async fn session_error_classes(&self) -> BTreeMap<[u8; 32], &'static str> {
+        self.last_session_error_class.read().await.clone()
     }
 
     /// #1107: the enrolled devices, each with the machine that wrote its
@@ -4055,6 +4145,395 @@ impl OwnerSyncStore {
         next.insert((record.kind, record.key.clone()), record);
         let _ = self.replace_records(records, next, canonical_gate).await;
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct QuarantinedItem {
+    pub source_path: PathBuf,
+    pub record_id: String,
+    pub expected_owner: String,
+    pub found_owner: String,
+    pub destination_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct QuarantineSummary {
+    pub quarantine_dir: Option<PathBuf>,
+    pub records_moved: usize,
+    pub enrollments_moved: usize,
+    pub pending_applies_moved: usize,
+    pub journal_intents_moved: usize,
+    pub items: Vec<QuarantinedItem>,
+}
+
+impl QuarantineSummary {
+    pub(crate) fn total_moved(&self) -> usize {
+        self.records_moved
+            + self.enrollments_moved
+            + self.pending_applies_moved
+            + self.journal_intents_moved
+    }
+}
+
+impl From<QuarantineSummary> for x0x_api::owner_quarantine::QuarantineReport {
+    fn from(s: QuarantineSummary) -> Self {
+        Self {
+            quarantine_dir: s.quarantine_dir,
+            records_moved: s.records_moved,
+            enrollments_moved: s.enrollments_moved,
+            pending_applies_moved: s.pending_applies_moved,
+            journal_intents_moved: s.journal_intents_moved,
+        }
+    }
+}
+
+fn cli_quarantine_hook(
+    data_dir: &Path,
+    new_owner_id: [u8; 32],
+) -> x0x_api::owner_quarantine::QuarantineFuture<'_> {
+    Box::pin(async move {
+        let owner = UserId(new_owner_id);
+        quarantine_foreign_owner_state(data_dir, &owner)
+            .await
+            .map(x0x_api::owner_quarantine::QuarantineReport::from)
+            .map_err(|e| e.to_string())
+    })
+}
+
+pub(crate) fn register_cli_quarantine_hook() {
+    x0x_api::owner_quarantine::register_quarantine_hook(cli_quarantine_hook);
+}
+
+fn owner_id_hex_from_public_key_bytes(bytes: &[u8]) -> String {
+    MlDsaPublicKey::from_bytes(bytes)
+        .map(|pk| hex::encode(derive_peer_id_from_public_key(&pk).0))
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+fn verify_enrollment_signature_then_owner(
+    enrollment: &OwnerEnrollment,
+    owner: &UserId,
+) -> Result<(), SyncError> {
+    let pubkey = MlDsaPublicKey::from_bytes(&enrollment.owner_public_key)
+        .map_err(|_| SyncError::BadSignature("invalid owner public key".into()))?;
+    let signature = MlDsaSignature::from_bytes(&enrollment.signature)
+        .map_err(|e| SyncError::BadSignature(format!("invalid signature format: {e:?}")))?;
+    let message = OwnerEnrollment::canonical_message(
+        &enrollment.machine_id,
+        enrollment.enrolled_at_ms,
+        enrollment.expires_at_ms,
+        &enrollment.owner_public_key,
+    );
+    verify_with_ml_dsa(&pubkey, &message, &signature)
+        .map_err(|e| SyncError::BadSignature(format!("bad signature: {e:?}")))?;
+    if derive_peer_id_from_public_key(&pubkey).0 != owner.0 {
+        return Err(SyncError::OwnerMismatch);
+    }
+    Ok(())
+}
+
+struct PlannedQuarantineWrite {
+    filename: &'static str,
+    orig_path: PathBuf,
+    moved_bytes: Vec<u8>,
+    kept_bytes: Vec<u8>,
+    remove_when_kept_empty: bool,
+}
+
+struct PlannedQuarantinedItem {
+    filename: &'static str,
+    source_path: PathBuf,
+    record_id: String,
+    found_owner: String,
+}
+
+pub(crate) async fn quarantine_foreign_owner_state(
+    data_dir: &Path,
+    new_owner: &UserId,
+) -> Result<QuarantineSummary, SyncError> {
+    let sync_dir = data_dir.join(SYNC_DIR);
+    if !tokio::fs::try_exists(&sync_dir)
+        .await
+        .map_err(|e| SyncError::Io(e.to_string()))?
+    {
+        return Ok(QuarantineSummary::default());
+    }
+
+    let expected_owner_hex = hex::encode(new_owner.0);
+    let mut summary = QuarantineSummary::default();
+    let mut planned: Vec<PlannedQuarantineWrite> = Vec::new();
+    let mut planned_items: Vec<PlannedQuarantinedItem> = Vec::new();
+
+    for filename in [
+        RECORDS_FILE,
+        ENROLLMENT_RECORDS_FILE,
+        MODE_RECORDS_FILE,
+        HARNESS_DIRECTORY_RECORDS_FILE,
+    ] {
+        let orig_path = sync_dir.join(filename);
+        if !tokio::fs::try_exists(&orig_path)
+            .await
+            .map_err(|e| SyncError::Io(e.to_string()))?
+        {
+            continue;
+        }
+        let persisted: PersistedRecords = OwnerSyncStore::load_json(&orig_path).await?;
+        let mut kept = Vec::with_capacity(persisted.records.len());
+        let mut moved = Vec::new();
+        for record in persisted.records {
+            if matches!(
+                record.verify_owner(new_owner),
+                Err(SyncError::OwnerMismatch)
+            ) {
+                planned_items.push(PlannedQuarantinedItem {
+                    filename,
+                    source_path: orig_path.clone(),
+                    record_id: format!("{:?}:{}", record.kind, record.key),
+                    found_owner: owner_id_hex_from_public_key_bytes(&record.owner_public_key),
+                });
+                moved.push(record);
+            } else {
+                kept.push(record);
+            }
+        }
+        if !moved.is_empty() {
+            summary.records_moved += moved.len();
+            let moved_bytes = serde_json::to_vec(&PersistedRecords { records: moved })
+                .map_err(|e| SyncError::Io(format!("encode quarantine {filename}: {e}")))?;
+            let kept_bytes = serde_json::to_vec(&PersistedRecords { records: kept })
+                .map_err(|e| SyncError::Io(format!("encode kept {filename}: {e}")))?;
+            planned.push(PlannedQuarantineWrite {
+                filename,
+                orig_path,
+                moved_bytes,
+                kept_bytes,
+                remove_when_kept_empty: false,
+            });
+        }
+    }
+
+    let pending_path = sync_dir.join(APPLY_PENDING_FILE);
+    if tokio::fs::try_exists(&pending_path)
+        .await
+        .map_err(|e| SyncError::Io(e.to_string()))?
+    {
+        let persisted: PersistedPendingApplies = OwnerSyncStore::load_json(&pending_path).await?;
+        let mut kept = Vec::with_capacity(persisted.applies.len());
+        let mut moved = Vec::new();
+        for entry in persisted.applies {
+            if matches!(
+                entry.record.verify_owner(new_owner),
+                Err(SyncError::OwnerMismatch)
+            ) {
+                planned_items.push(PlannedQuarantinedItem {
+                    filename: APPLY_PENDING_FILE,
+                    source_path: pending_path.clone(),
+                    record_id: format!(
+                        "pending_apply:{:?}:{}",
+                        entry.record.kind, entry.record.key
+                    ),
+                    found_owner: owner_id_hex_from_public_key_bytes(&entry.record.owner_public_key),
+                });
+                moved.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        if !moved.is_empty() {
+            summary.pending_applies_moved = moved.len();
+            let moved_bytes = serde_json::to_vec(&PersistedPendingApplies { applies: moved })
+                .map_err(|e| {
+                    SyncError::Io(format!("encode quarantine {APPLY_PENDING_FILE}: {e}"))
+                })?;
+            let kept_bytes = serde_json::to_vec(&PersistedPendingApplies { applies: kept })
+                .map_err(|e| SyncError::Io(format!("encode kept {APPLY_PENDING_FILE}: {e}")))?;
+            planned.push(PlannedQuarantineWrite {
+                filename: APPLY_PENDING_FILE,
+                orig_path: pending_path,
+                moved_bytes,
+                kept_bytes,
+                remove_when_kept_empty: false,
+            });
+        }
+    }
+
+    let intent_path = sync_dir.join(JOURNAL_INTENT_FILE);
+    if tokio::fs::try_exists(&intent_path)
+        .await
+        .map_err(|e| SyncError::Io(e.to_string()))?
+    {
+        let persisted: PersistedRecords = OwnerSyncStore::load_json(&intent_path).await?;
+        let mut kept = Vec::with_capacity(persisted.records.len());
+        let mut moved = Vec::new();
+        for record in persisted.records {
+            if matches!(
+                record.verify_owner(new_owner),
+                Err(SyncError::OwnerMismatch)
+            ) {
+                planned_items.push(PlannedQuarantinedItem {
+                    filename: JOURNAL_INTENT_FILE,
+                    source_path: intent_path.clone(),
+                    record_id: format!("journal_intent:{:?}:{}", record.kind, record.key),
+                    found_owner: owner_id_hex_from_public_key_bytes(&record.owner_public_key),
+                });
+                moved.push(record);
+            } else {
+                kept.push(record);
+            }
+        }
+        if !moved.is_empty() {
+            summary.journal_intents_moved = moved.len();
+            let remove_when_kept_empty = kept.is_empty();
+            let moved_bytes =
+                serde_json::to_vec(&PersistedRecords { records: moved }).map_err(|e| {
+                    SyncError::Io(format!("encode quarantine {JOURNAL_INTENT_FILE}: {e}"))
+                })?;
+            let kept_bytes = if remove_when_kept_empty {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&PersistedRecords { records: kept })
+                    .map_err(|e| SyncError::Io(format!("encode kept {JOURNAL_INTENT_FILE}: {e}")))?
+            };
+            planned.push(PlannedQuarantineWrite {
+                filename: JOURNAL_INTENT_FILE,
+                orig_path: intent_path,
+                moved_bytes,
+                kept_bytes,
+                remove_when_kept_empty,
+            });
+        }
+    }
+
+    let devices_path = sync_dir.join(DEVICES_FILE);
+    if tokio::fs::try_exists(&devices_path)
+        .await
+        .map_err(|e| SyncError::Io(e.to_string()))?
+    {
+        let persisted: PersistedDevices = OwnerSyncStore::load_json(&devices_path).await?;
+        let mut kept = Vec::with_capacity(persisted.devices.len());
+        let mut moved = Vec::new();
+        for device in persisted.devices {
+            if matches!(
+                verify_enrollment_signature_then_owner(&device, new_owner),
+                Err(SyncError::OwnerMismatch)
+            ) {
+                planned_items.push(PlannedQuarantinedItem {
+                    filename: DEVICES_FILE,
+                    source_path: devices_path.clone(),
+                    record_id: format!("enrollment:{}", hex::encode(device.machine_id)),
+                    found_owner: owner_id_hex_from_public_key_bytes(&device.owner_public_key),
+                });
+                moved.push(device);
+            } else {
+                kept.push(device);
+            }
+        }
+        if !moved.is_empty() {
+            summary.enrollments_moved = moved.len();
+            let moved_bytes = serde_json::to_vec(&PersistedDevices { devices: moved })
+                .map_err(|e| SyncError::Io(format!("encode quarantine {DEVICES_FILE}: {e}")))?;
+            let kept_bytes = serde_json::to_vec(&PersistedDevices { devices: kept })
+                .map_err(|e| SyncError::Io(format!("encode kept {DEVICES_FILE}: {e}")))?;
+            planned.push(PlannedQuarantineWrite {
+                filename: DEVICES_FILE,
+                orig_path: devices_path,
+                moved_bytes,
+                kept_bytes,
+                remove_when_kept_empty: false,
+            });
+        }
+    }
+
+    if summary.total_moved() == 0 {
+        return Ok(summary);
+    }
+
+    let unix_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut qdir = sync_dir.join(format!("quarantine-{unix_ts}"));
+    let mut suffix = 1usize;
+    while tokio::fs::try_exists(&qdir)
+        .await
+        .map_err(|e| SyncError::Io(e.to_string()))?
+    {
+        qdir = sync_dir.join(format!("quarantine-{unix_ts}-{suffix}"));
+        suffix += 1;
+    }
+    tokio::fs::create_dir_all(&qdir)
+        .await
+        .map_err(|e| SyncError::Io(format!("create quarantine dir {}: {e}", qdir.display())))?;
+
+    for item in &planned {
+        let qpath = qdir.join(item.filename);
+        OwnerSyncStore::write_atomically(&qpath, &item.moved_bytes, false)
+            .await
+            .map_err(|e| match e {
+                DurableWriteError::BeforeRename(io) | DurableWriteError::AfterRename(io) => {
+                    SyncError::Io(format!("write quarantine file {}: {io}", qpath.display()))
+                }
+            })?;
+    }
+
+    for item in &planned {
+        if item.remove_when_kept_empty {
+            match tokio::fs::remove_file(&item.orig_path).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(SyncError::Io(format!(
+                        "remove empty {}: {e}",
+                        item.orig_path.display()
+                    )));
+                }
+            }
+        } else {
+            OwnerSyncStore::write_atomically(&item.orig_path, &item.kept_bytes, false)
+                .await
+                .map_err(|e| match e {
+                    DurableWriteError::BeforeRename(io) | DurableWriteError::AfterRename(io) => {
+                        SyncError::Io(format!("rewrite {}: {io}", item.orig_path.display()))
+                    }
+                })?;
+        }
+    }
+
+    let mut items = Vec::with_capacity(planned_items.len());
+    for item in planned_items {
+        let destination_path = qdir.join(item.filename);
+        tracing::warn!(
+            target: "x0x::owner_sync",
+            source_path = %item.source_path.display(),
+            record_id = %item.record_id,
+            expected_owner = %expected_owner_hex,
+            found_owner = %item.found_owner,
+            destination_path = %destination_path.display(),
+            "quarantined foreign-owner Tier-1 sync item"
+        );
+        items.push(QuarantinedItem {
+            source_path: item.source_path,
+            record_id: item.record_id,
+            expected_owner: expected_owner_hex.clone(),
+            found_owner: item.found_owner,
+            destination_path,
+        });
+    }
+    tracing::warn!(
+        target: "x0x::owner_sync",
+        quarantine_dir = %qdir.display(),
+        total_moved = summary.total_moved(),
+        records_moved = summary.records_moved,
+        enrollments_moved = summary.enrollments_moved,
+        pending_applies_moved = summary.pending_applies_moved,
+        journal_intents_moved = summary.journal_intents_moved,
+        expected_owner = %expected_owner_hex,
+        "quarantined foreign-owner Tier-1 sync state"
+    );
+
+    summary.items = items;
+    summary.quarantine_dir = Some(qdir);
+    Ok(summary)
 }
 
 /// Unix epoch milliseconds.
@@ -4162,6 +4641,63 @@ where
 /// mid-session aborts the session instead of waiting for the next one.
 /// Local-only change: no new wire frame — an aborted session stops
 /// writing and drops the stream halves, exactly as any other failure.
+#[derive(Debug, Clone)]
+struct ClassifiedSyncError {
+    error: SyncError,
+    class_override: Option<&'static str>,
+}
+
+impl ClassifiedSyncError {
+    fn new(error: SyncError) -> Self {
+        Self {
+            error,
+            class_override: None,
+        }
+    }
+
+    fn with_class(error: SyncError, class: &'static str) -> Self {
+        Self {
+            error,
+            class_override: Some(class),
+        }
+    }
+
+    fn class(&self) -> &'static str {
+        self.class_override.unwrap_or_else(|| self.error.class())
+    }
+}
+
+impl From<SyncError> for ClassifiedSyncError {
+    fn from(error: SyncError) -> Self {
+        Self::new(error)
+    }
+}
+
+impl From<std::io::Error> for ClassifiedSyncError {
+    fn from(error: std::io::Error) -> Self {
+        Self::new(SyncError::from(error))
+    }
+}
+
+async fn record_session_outcome(
+    store: &OwnerSyncStore,
+    peer: &MachineId,
+    result: &Result<SessionSummary, ClassifiedSyncError>,
+) {
+    match result {
+        Ok(_) => {
+            store
+                .set_session_status_with_error_class(peer, true, None)
+                .await;
+        }
+        Err(e) => {
+            store
+                .set_session_status_with_error_class(peer, false, Some(e.class()))
+                .await;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_sync_session_with_recheck<S, R, F>(
     budget: Duration,
@@ -4172,8 +4708,40 @@ pub(crate) async fn run_sync_session_with_recheck<S, R, F>(
     owner: &UserKeypair,
     local_machine: &MachineId,
     peer_machine: &MachineId,
-    mut on_accept: F,
+    on_accept: F,
 ) -> Result<SessionSummary, SyncError>
+where
+    S: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(&VersionedRecord),
+{
+    run_sync_session_with_recheck_classified(
+        budget,
+        send,
+        recv,
+        store,
+        revocations,
+        owner,
+        local_machine,
+        peer_machine,
+        on_accept,
+    )
+    .await
+    .map_err(|e| e.error)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_sync_session_with_recheck_classified<S, R, F>(
+    budget: Duration,
+    send: &mut S,
+    recv: &mut R,
+    store: &OwnerSyncStore,
+    revocations: Option<&Arc<tokio::sync::RwLock<crate::revocation::RevocationSet>>>,
+    owner: &UserKeypair,
+    local_machine: &MachineId,
+    peer_machine: &MachineId,
+    mut on_accept: F,
+) -> Result<SessionSummary, ClassifiedSyncError>
 where
     S: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
@@ -4196,7 +4764,7 @@ where
         ),
     )
     .await
-    .map_err(|_| SyncError::SessionTimeout)?;
+    .map_err(|_| ClassifiedSyncError::new(SyncError::SessionTimeout))?;
     let pending = negotiated?;
     let owner_id = owner.user_id();
     // #1055 RC1: the commit re-validates the peer's admission AFTER the
@@ -4228,7 +4796,12 @@ where
             on_accept(&record);
         }
     }
-    let outcome = outcome?;
+    let outcome = outcome.map_err(|e| match e {
+        SyncError::OwnerMismatch => {
+            ClassifiedSyncError::with_class(SyncError::OwnerMismatch, "record_owner_mismatch")
+        }
+        other => ClassifiedSyncError::new(other),
+    })?;
     // #1107: only a durably committed session raises the Hello version
     // remembered for this peer.
     store.note_session_completed(peer_machine, pending.version_after_success);
@@ -4270,7 +4843,7 @@ async fn negotiate_sync_session<S, R>(
     owner: &UserKeypair,
     local_machine: &MachineId,
     peer_machine: &MachineId,
-) -> Result<PendingCommit, SyncError>
+) -> Result<PendingCommit, ClassifiedSyncError>
 where
     S: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
@@ -4281,17 +4854,18 @@ where
     // A poisoned store never syncs: memory/disk agreement is unrecoverable
     // until the process reloads state from disk (review R5 finding 2).
     if let Some(reason) = store.poisoned_reason() {
-        return Err(SyncError::Poisoned(reason));
+        return Err(SyncError::Poisoned(reason).into());
     }
     // Same-owner gate: a peer machine that is not enrolled locally (and
     // current) never gets past the first byte (blocker 30).
     if peer_machine.0 == local_machine.0 {
-        return Err(SyncError::SelfSync);
+        return Err(SyncError::SelfSync.into());
     }
     if !store.is_enrolled(peer_machine, &owner_id).await {
         return Err(SyncError::NotEnrolled {
             machine: peer_machine.0,
-        });
+        }
+        .into());
     }
     // #1055 (ADR 0084 finding 4): the checks below re-validate this
     // admission at every phase boundary while the session runs.
@@ -4322,19 +4896,24 @@ where
                 nonce,
             } => {
                 if owner_user_id != owner_id.0 {
-                    return Err(SyncError::OwnerMismatch);
+                    return Err(ClassifiedSyncError::with_class(
+                        SyncError::OwnerMismatch,
+                        "hello_owner_mismatch",
+                    ));
                 }
                 if machine_id != peer_machine.0 {
                     // Hello machine must match the transport-authenticated peer.
                     return Err(SyncError::MalformedFrame(
                         "hello machine differs from transport peer".into(),
-                    ));
+                    )
+                    .into());
                 }
                 let Some(protocol) = store.session_protocol(sent_protocol, protocol_version) else {
                     return Err(SyncError::ProtocolVersion {
                         local: sent_protocol,
                         remote: protocol_version,
-                    });
+                    }
+                    .into());
                 };
                 // Remember it only from the transport-authenticated peer
                 // machine, so the next session opens at the version it speaks.
@@ -4344,9 +4923,9 @@ where
                 (nonce, protocol, sent_protocol.max(protocol_version))
             }
             other => {
-                return Err(SyncError::MalformedFrame(format!(
-                    "expected hello, got {other:?}"
-                )));
+                return Err(
+                    SyncError::MalformedFrame(format!("expected hello, got {other:?}")).into(),
+                );
             }
         };
 
@@ -4375,9 +4954,7 @@ where
                 .map_err(|e| SyncError::ChallengeFailed(format!("bad proof: {e:?}")))?;
         }
         other => {
-            return Err(SyncError::MalformedFrame(format!(
-                "expected proof, got {other:?}"
-            )));
+            return Err(SyncError::MalformedFrame(format!("expected proof, got {other:?}")).into());
         }
     }
     // Phase boundary (post-proof): a session admitted before an unenroll,
@@ -4430,7 +5007,12 @@ where
     admission.still_admissible().await?;
     let mut verified = Vec::with_capacity(inbound.len());
     for record in inbound {
-        record.verify_owner(&owner_id)?;
+        record.verify_owner(&owner_id).map_err(|e| match e {
+            SyncError::OwnerMismatch => {
+                ClassifiedSyncError::with_class(SyncError::OwnerMismatch, "record_owner_mismatch")
+            }
+            other => ClassifiedSyncError::new(other),
+        })?;
         verified.push(record);
     }
     Ok(PendingCommit {
@@ -4833,6 +5415,32 @@ async fn write_paged_records<S: AsyncWrite + Unpin>(
 /// its provisioning deadline. Owner sync itself does not depend on it.
 pub const OWNER_REANNOUNCE_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Per-machine cooldown for automatic same-owner device enrollment.
+pub(crate) const OWNER_AUTO_ENROLL_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Maximum lifetime of an auto-enrolled owner device record (capped at `cert.not_after` if earlier).
+pub(crate) const AUTO_ENROLL_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Renew an auto-enrolled device when its expiry is within this window.
+pub(crate) const AUTO_ENROLL_RENEW_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+const AUTO_ENROLL_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const AUTO_ENROLL_BUSY_RETRY_DELAY: Duration = Duration::from_millis(250);
+const AUTO_ENROLL_BUSY_MAX_ATTEMPTS: u8 = 5;
+const AUTO_ENROLL_BUSY_MAX_PENDING: usize = 64;
+
+fn auto_enroll_busy_retry_delay(attempt: u8) -> Duration {
+    let shift = u32::from(attempt.saturating_sub(1).min(4));
+    AUTO_ENROLL_BUSY_RETRY_DELAY.saturating_mul(1u32 << shift)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoEnrollOutcome {
+    Enrolled,
+    Skipped,
+    Busy,
+}
+
 /// Per-machine rate limiter for owner-connect re-announcements (#1040):
 /// [`Self::allow`] returns `true` at most once per machine per interval.
 /// Expired entries are pruned on every call, so memory is bounded by the
@@ -4968,7 +5576,10 @@ pub struct OwnerSyncService {
     /// background (#1545, see [`Self::attach_daemon_view`]).
     persisted_names: std::sync::RwLock<Option<Arc<dyn PersistedNames>>>,
     tasks: tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    auto_enroll_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     session_permits: Arc<tokio::sync::Semaphore>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    startup_quarantine: Option<QuarantineSummary>,
 }
 
 impl OwnerSyncService {
@@ -4985,7 +5596,31 @@ impl OwnerSyncService {
         agent: Arc<crate::Agent>,
         data_dir: &Path,
     ) -> crate::error::NetworkResult<Arc<Self>> {
+        Self::new_inner(agent, data_dir, true).await
+    }
+
+    async fn new_inner(
+        agent: Arc<crate::Agent>,
+        data_dir: &Path,
+        spawn_reannounce: bool,
+    ) -> crate::error::NetworkResult<Arc<Self>> {
         let acceptor = agent.register_stream_acceptor(crate::streams::StreamProtocol::SyncV1)?;
+        let startup_quarantine = if let Some(owner) = agent.identity().user_keypair() {
+            match quarantine_foreign_owner_state(data_dir, &owner.user_id()).await {
+                Ok(summary) => Some(summary),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "x0x::owner_sync",
+                        data_dir = %data_dir.display(),
+                        error = %e,
+                        "startup foreign-owner quarantine failed; continuing with fail-closed sync"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let journal_path = agent.cert_journal_path().map(Path::to_path_buf);
         let store = OwnerSyncStore::load(data_dir)
             .await
@@ -5011,11 +5646,21 @@ impl OwnerSyncService {
             view: std::sync::RwLock::new(None),
             persisted_names: std::sync::RwLock::new(None),
             tasks: tokio::sync::Mutex::new(Vec::new()),
+            auto_enroll_task: tokio::sync::Mutex::new(None),
             session_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SESSIONS)),
+            startup_quarantine,
         });
         service.spawn_acceptor_loop(acceptor).await;
-        service.spawn_reannounce_on_owner_connect().await;
+        if spawn_reannounce {
+            service.spawn_reannounce_on_owner_connect().await;
+        }
+        service.spawn_same_owner_auto_enroll().await;
         Ok(service)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn startup_quarantine(&self) -> Option<&QuarantineSummary> {
+        self.startup_quarantine.as_ref()
     }
 
     /// #843 fixture: the real `SyncV1` acceptor and enrollment admission,
@@ -5028,36 +5673,7 @@ impl OwnerSyncService {
         agent: Arc<crate::Agent>,
         data_dir: &Path,
     ) -> crate::error::NetworkResult<Arc<Self>> {
-        let acceptor = agent.register_stream_acceptor(crate::streams::StreamProtocol::SyncV1)?;
-        let journal_path = agent.cert_journal_path().map(Path::to_path_buf);
-        let store = OwnerSyncStore::load(data_dir)
-            .await
-            .map_err(|e| crate::error::NetworkError::CacheError(format!("sync store: {e}")))?;
-        if let Some(path) = journal_path.as_ref() {
-            store.set_journal_path(path.clone());
-        }
-        // #1107 (A02 rule 8): before any session, apply the stored kind
-        // 0x05 records and mint the local device set.
-        if let Some(owner) = agent.identity().user_keypair() {
-            if let Err(e) = store
-                .reconcile_device_enrollments(owner, agent.machine_id())
-                .await
-            {
-                tracing::warn!(target: "x0x::owner_sync", error = %e,
-                    "device enrollment start-up reconcile failed");
-            }
-        }
-        let service = Arc::new(Self {
-            agent,
-            store: Arc::new(store),
-            journal_path,
-            view: std::sync::RwLock::new(None),
-            persisted_names: std::sync::RwLock::new(None),
-            tasks: tokio::sync::Mutex::new(Vec::new()),
-            session_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SESSIONS)),
-        });
-        service.spawn_acceptor_loop(acceptor).await;
-        Ok(service)
+        Self::new_inner(agent, data_dir, false).await
     }
 
     /// #1040: when an enrolled owner machine newly connects, re-announce
@@ -5092,6 +5708,437 @@ impl OwnerSyncService {
             }
         });
         self.tasks.lock().await.push(task);
+    }
+
+    /// Auto-enrol remote machines that present a valid, unexpired same-owner
+    /// certificate over an authenticated machine binding or usable evidence.
+    async fn spawn_same_owner_auto_enroll(self: &Arc<Self>) {
+        self.spawn_same_owner_auto_enroll_with_interval(AUTO_ENROLL_SWEEP_INTERVAL)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn respawn_same_owner_auto_enroll_for_test(
+        self: &Arc<Self>,
+        sweep_period: Duration,
+    ) {
+        self.spawn_same_owner_auto_enroll_with_interval(sweep_period)
+            .await;
+    }
+
+    async fn spawn_same_owner_auto_enroll_with_interval(self: &Arc<Self>, sweep_period: Duration) {
+        if self.owner_kp().is_none() {
+            return;
+        }
+        let mut cert_events = self.agent.subscribe_verified_certificates();
+        let mut binding_events = self.agent.subscribe_authenticated_bindings();
+        let service = Arc::downgrade(self);
+        let task = tokio::spawn(async move {
+            let mut limiter = ReannounceLimiter::new(OWNER_AUTO_ENROLL_MIN_INTERVAL);
+            let mut pending_busy: std::collections::HashMap<
+                crate::identity::AgentId,
+                (Option<crate::identity::AgentCertificate>, u8),
+            > = std::collections::HashMap::new();
+            let retry_sleep = tokio::time::sleep(AUTO_ENROLL_BUSY_RETRY_DELAY);
+            tokio::pin!(retry_sleep);
+            let mut retry_armed = false;
+
+            let queue_busy =
+                |pending_busy: &mut std::collections::HashMap<
+                    crate::identity::AgentId,
+                    (Option<crate::identity::AgentCertificate>, u8),
+                >,
+                 retry_sleep: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+                 retry_armed: &mut bool,
+                 agent_id: crate::identity::AgentId,
+                 cert: Option<crate::identity::AgentCertificate>| {
+                    if let Some((slot_cert, _)) = pending_busy.get_mut(&agent_id) {
+                        if cert.is_some() {
+                            *slot_cert = cert;
+                        }
+                    } else if pending_busy.len() < AUTO_ENROLL_BUSY_MAX_PENDING {
+                        pending_busy.insert(agent_id, (cert, 1));
+                    }
+                    if !*retry_armed && !pending_busy.is_empty() {
+                        retry_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + AUTO_ENROLL_BUSY_RETRY_DELAY);
+                        *retry_armed = true;
+                    }
+                };
+
+            if let Some(svc) = service.upgrade() {
+                for (agent_id, cert) in svc.sweep_same_owner_auto_enroll(&mut limiter).await {
+                    queue_busy(
+                        &mut pending_busy,
+                        &mut retry_sleep,
+                        &mut retry_armed,
+                        agent_id,
+                        Some(cert),
+                    );
+                }
+            } else {
+                return;
+            }
+            let mut sweep_interval = tokio::time::interval(sweep_period);
+            sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            sweep_interval.tick().await;
+            loop {
+                tokio::select! {
+                    recv = cert_events.recv() => match recv {
+                        Ok(verified) => {
+                            let Some(svc) = service.upgrade() else { break; };
+                            let cert = verified.certificate;
+                            match svc
+                                .try_auto_enroll_same_owner_outcome(
+                                    verified.agent_id,
+                                    Some(cert.clone()),
+                                    &mut limiter,
+                                )
+                                .await
+                            {
+                                AutoEnrollOutcome::Busy => queue_busy(
+                                    &mut pending_busy,
+                                    &mut retry_sleep,
+                                    &mut retry_armed,
+                                    verified.agent_id,
+                                    Some(cert),
+                                ),
+                                AutoEnrollOutcome::Enrolled | AutoEnrollOutcome::Skipped => {
+                                    pending_busy.remove(&verified.agent_id);
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let Some(svc) = service.upgrade() else { break; };
+                            for (agent_id, cert) in svc.sweep_same_owner_auto_enroll(&mut limiter).await {
+                                queue_busy(
+                                    &mut pending_busy,
+                                    &mut retry_sleep,
+                                    &mut retry_armed,
+                                    agent_id,
+                                    Some(cert),
+                                );
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    recv = binding_events.recv() => match recv {
+                        Ok((agent_id, _machine_id)) => {
+                            let Some(svc) = service.upgrade() else { break; };
+                            match svc
+                                .try_auto_enroll_same_owner_outcome(agent_id, None, &mut limiter)
+                                .await
+                            {
+                                AutoEnrollOutcome::Busy => queue_busy(
+                                    &mut pending_busy,
+                                    &mut retry_sleep,
+                                    &mut retry_armed,
+                                    agent_id,
+                                    None,
+                                ),
+                                AutoEnrollOutcome::Enrolled | AutoEnrollOutcome::Skipped => {
+                                    pending_busy.remove(&agent_id);
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let Some(svc) = service.upgrade() else { break; };
+                            for (agent_id, cert) in svc.sweep_same_owner_auto_enroll(&mut limiter).await {
+                                queue_busy(
+                                    &mut pending_busy,
+                                    &mut retry_sleep,
+                                    &mut retry_armed,
+                                    agent_id,
+                                    Some(cert),
+                                );
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    _ = sweep_interval.tick() => {
+                        let Some(svc) = service.upgrade() else { break; };
+                        for (agent_id, cert) in svc.sweep_same_owner_auto_enroll(&mut limiter).await {
+                            queue_busy(
+                                &mut pending_busy,
+                                &mut retry_sleep,
+                                &mut retry_armed,
+                                agent_id,
+                                Some(cert),
+                            );
+                        }
+                    },
+                    () = &mut retry_sleep, if retry_armed => {
+                        retry_armed = false;
+                        let Some(svc) = service.upgrade() else { break; };
+                        let batch: Vec<_> = pending_busy.drain().collect();
+                        for (agent_id, (cert, attempts)) in batch {
+                            if svc
+                                .try_auto_enroll_same_owner_outcome(
+                                    agent_id,
+                                    cert.clone(),
+                                    &mut limiter,
+                                )
+                                .await
+                                == AutoEnrollOutcome::Busy
+                                && attempts < AUTO_ENROLL_BUSY_MAX_ATTEMPTS
+                            {
+                                pending_busy.insert(agent_id, (cert, attempts + 1));
+                            }
+                        }
+                        if !pending_busy.is_empty() {
+                            let min_attempts = pending_busy
+                                .values()
+                                .map(|(_, attempts)| *attempts)
+                                .min()
+                                .unwrap_or(1);
+                            retry_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + auto_enroll_busy_retry_delay(min_attempts));
+                            retry_armed = true;
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(prev) = self.auto_enroll_task.lock().await.replace(task) {
+            prev.abort();
+        }
+    }
+
+    async fn sweep_same_owner_auto_enroll(
+        &self,
+        limiter: &mut ReannounceLimiter,
+    ) -> Vec<(crate::identity::AgentId, crate::identity::AgentCertificate)> {
+        let mut busy = Vec::new();
+        for (agent_id, cert) in self.agent.cached_verified_certificates().await {
+            if self
+                .try_auto_enroll_same_owner_outcome(agent_id, Some(cert.clone()), limiter)
+                .await
+                == AutoEnrollOutcome::Busy
+            {
+                busy.push((agent_id, cert));
+            }
+        }
+        busy
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn sweep_same_owner_auto_enroll_for_test(
+        &self,
+        limiter: &mut ReannounceLimiter,
+    ) -> Vec<crate::identity::AgentId> {
+        self.sweep_same_owner_auto_enroll(limiter)
+            .await
+            .into_iter()
+            .map(|(agent_id, _)| agent_id)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn try_auto_enroll_same_owner(
+        &self,
+        agent_id: crate::identity::AgentId,
+        cert: Option<crate::identity::AgentCertificate>,
+        limiter: &mut ReannounceLimiter,
+    ) -> bool {
+        matches!(
+            self.try_auto_enroll_same_owner_outcome(agent_id, cert, limiter)
+                .await,
+            AutoEnrollOutcome::Enrolled
+        )
+    }
+
+    async fn try_auto_enroll_same_owner_outcome(
+        &self,
+        agent_id: crate::identity::AgentId,
+        cert: Option<crate::identity::AgentCertificate>,
+        limiter: &mut ReannounceLimiter,
+    ) -> AutoEnrollOutcome {
+        let Some(owner_kp) = self.owner_kp() else {
+            return AutoEnrollOutcome::Skipped;
+        };
+        let owner = owner_kp.user_id();
+        let now_secs = self.agent.owner_trust().now_unix_secs();
+        let verified_cert = match cert {
+            Some(cert) => Some(cert),
+            None => {
+                let cache_arc = self.agent.identity_discovery_cache();
+                let cache = cache_arc.read().await;
+                cache
+                    .get(&agent_id)
+                    .and_then(|entry| entry.agent_certificate.clone())
+            }
+        };
+        // Reject foreign or invalid certs before querying authority/evidence so they
+        // cannot occupy the bounded Busy retry queue.
+        if let Some(ref cert) = verified_cert {
+            if !crate::owner_trust::certificate_chains_to_owner(
+                &owner, &agent_id, cert, false, now_secs,
+            ) {
+                return AutoEnrollOutcome::Skipped;
+            }
+        }
+        let local_machine = self.agent.machine_id();
+        let machine_id = match self
+            .agent
+            .owner_trust()
+            .try_authority_machine(&agent_id)
+            .await
+        {
+            crate::owner_trust::NonblockingEval::Done(Some(machine)) if machine.0 != [0u8; 32] => {
+                machine
+            }
+            crate::owner_trust::NonblockingEval::Busy => return AutoEnrollOutcome::Busy,
+            _ => return AutoEnrollOutcome::Skipped,
+        };
+        if machine_id == local_machine {
+            return AutoEnrollOutcome::Skipped;
+        }
+        if self.store.has_unenroll_tombstone(&machine_id).await {
+            return AutoEnrollOutcome::Skipped;
+        }
+        let check_now_ms = now_unix_ms();
+        let renew_window_ms =
+            u64::try_from(AUTO_ENROLL_RENEW_WINDOW.as_millis()).unwrap_or(u64::MAX);
+        let renewal_target: Option<(u64, u64)> = match self
+            .store
+            .current_enrollment(&machine_id, &owner, check_now_ms)
+            .await
+        {
+            None => None,
+            Some(existing) => match existing.expires_at_ms {
+                // Indefinite manual enrolment: never overwrite its semantics.
+                None => return AutoEnrollOutcome::Skipped,
+                Some(existing_expiry) => {
+                    if existing_expiry > check_now_ms.saturating_add(renew_window_ms) {
+                        return AutoEnrollOutcome::Skipped;
+                    }
+                    Some((existing.enrolled_at_ms, existing_expiry))
+                }
+            },
+        };
+        {
+            let rev_arc = self.agent.revocation_set();
+            let revoked = rev_arc.read().await;
+            if revoked.revocation_resync_required()
+                || revoked.is_agent_revoked(&agent_id)
+                || revoked.is_machine_revoked(&machine_id)
+                || revoked.is_binding_revoked(&agent_id, &machine_id)
+            {
+                return AutoEnrollOutcome::Skipped;
+            }
+        }
+        {
+            let contacts = self.agent.contacts().read().await;
+            if contacts.is_revoked(&agent_id)
+                || matches!(
+                    crate::trust::TrustEvaluator::new(&contacts).evaluate(
+                        &crate::trust::TrustContext {
+                            agent_id: &agent_id,
+                            machine_id: &machine_id,
+                        }
+                    ),
+                    crate::trust::TrustDecision::RejectBlocked
+                        | crate::trust::TrustDecision::RejectMachineMismatch
+                )
+            {
+                return AutoEnrollOutcome::Skipped;
+            }
+        }
+        let cert = match verified_cert {
+            Some(cert) => cert,
+            None => {
+                let Some(runtime) = self.agent.owner_trust().evidence() else {
+                    return AutoEnrollOutcome::Skipped;
+                };
+                if !runtime.ready_now() {
+                    return AutoEnrollOutcome::Busy;
+                }
+                let now_ms = now_secs.saturating_mul(1000);
+                let ev_cert = match runtime.try_usable(agent_id, machine_id, now_ms) {
+                    Ok(Some(view)) => match &view.certificate {
+                        Some(cert) => cert.clone(),
+                        None => return AutoEnrollOutcome::Skipped,
+                    },
+                    Ok(None) => return AutoEnrollOutcome::Skipped,
+                    Err(()) => return AutoEnrollOutcome::Busy,
+                };
+                if !crate::owner_trust::certificate_chains_to_owner(
+                    &owner, &agent_id, &ev_cert, false, now_secs,
+                ) {
+                    return AutoEnrollOutcome::Skipped;
+                }
+                ev_cert
+            }
+        };
+        let now_ms = now_unix_ms();
+        let enrolled_at_ms = match renewal_target {
+            Some((prev_enrolled_at_ms, _)) => now_ms.max(prev_enrolled_at_ms.saturating_add(1)),
+            None => now_ms,
+        };
+        let ttl_ms = u64::try_from(AUTO_ENROLL_TTL.as_millis()).unwrap_or(u64::MAX);
+        let default_expiry_ms = enrolled_at_ms.saturating_add(ttl_ms);
+        let expires_at_ms = Some(match cert.not_after() {
+            Some(not_after_secs) => not_after_secs.saturating_mul(1000).min(default_expiry_ms),
+            None => default_expiry_ms,
+        });
+        if let Some(expiry) = expires_at_ms {
+            if enrolled_at_ms > expiry {
+                return AutoEnrollOutcome::Skipped;
+            }
+            if let Some((_, existing_expiry)) = renewal_target {
+                if expiry <= existing_expiry {
+                    return AutoEnrollOutcome::Skipped;
+                }
+            }
+        }
+        if !limiter.allow(&machine_id, tokio::time::Instant::now()) {
+            return AutoEnrollOutcome::Skipped;
+        }
+        let enrollment =
+            match OwnerEnrollment::sign(machine_id, owner_kp, enrolled_at_ms, expires_at_ms) {
+                Ok(enrollment) => enrollment,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "x0x::owner_sync",
+                        machine = %hex::encode(machine_id.0),
+                        error = %e,
+                        "same-owner auto-enrollment signing failed"
+                    );
+                    return AutoEnrollOutcome::Skipped;
+                }
+            };
+        match self.store.enroll_if_never_tombstoned(enrollment).await {
+            Ok(()) => {
+                tracing::info!(
+                    target: "x0x::owner_sync",
+                    agent = %hex::encode(agent_id.0),
+                    machine = %hex::encode(machine_id.0),
+                    expires_at_ms = ?expires_at_ms,
+                    "auto-enrolled same-owner machine from verified certificate"
+                );
+                self.kick();
+                AutoEnrollOutcome::Enrolled
+            }
+            Err(SyncError::EnrollmentTombstoned { .. }) => {
+                tracing::debug!(
+                    target: "x0x::owner_sync",
+                    machine = %hex::encode(machine_id.0),
+                    "skipped auto-enrollment for tombstoned machine"
+                );
+                AutoEnrollOutcome::Skipped
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "x0x::owner_sync",
+                    machine = %hex::encode(machine_id.0),
+                    error = %e,
+                    "same-owner auto-enrollment persist failed"
+                );
+                AutoEnrollOutcome::Skipped
+            }
+        }
     }
 
     async fn on_peer_connected(&self, machine: MachineId, limiter: &mut ReannounceLimiter) {
@@ -5299,9 +6346,15 @@ impl OwnerSyncService {
         // no local Home, never a timing artifact (see
         // session_with_home_publication).
         let result = self
-            .session_with_home_publication(&mut send, &mut recv, owner_kp, &local_machine, &peer)
+            .session_with_home_publication_classified(
+                &mut send,
+                &mut recv,
+                owner_kp,
+                &local_machine,
+                &peer,
+            )
             .await;
-        match result {
+        match &result {
             Ok(summary) => {
                 tracing::debug!(
                     target: "x0x::owner_sync",
@@ -5312,19 +6365,18 @@ impl OwnerSyncService {
                     shipped = summary.shipped,
                     "Tier-1 sync session complete"
                 );
-                self.store.set_session_status(&peer, true).await;
             }
             Err(e) => {
                 tracing::warn!(
                     target: "x0x::owner_sync",
                     machine = %hex::encode(peer.0),
                     error_class = e.class(),
-                    error = %e,
+                    error = %e.error,
                     "Tier-1 sync session failed (fail closed)"
                 );
-                self.store.set_session_status(&peer, false).await;
             }
         }
+        record_session_outcome(&self.store, &peer, &result).await;
     }
 
     /// Dial the enrolled `machine` by its id, on the verified enrollment
@@ -5429,10 +6481,29 @@ impl OwnerSyncService {
         // an unpublication-capable view fails the session CLOSED (never
         // an empty HomePointer vector).
         let result = self
-            .session_with_home_publication(&mut send, &mut recv, owner_kp, &local_machine, &peer)
+            .session_with_home_publication_classified(
+                &mut send,
+                &mut recv,
+                owner_kp,
+                &local_machine,
+                &peer,
+            )
             .await;
-        self.store.set_session_status(&peer, result.is_ok()).await;
-        result.map_err(|e| (e.class(), e.to_string()))
+        record_session_outcome(&self.store, &peer, &result).await;
+        match result {
+            Ok(summary) => Ok(summary),
+            Err(e) => {
+                let error_class = e.class();
+                tracing::debug!(
+                    target: "x0x::owner_sync",
+                    machine = %hex::encode(peer.0),
+                    error_class = error_class,
+                    error = %e.error,
+                    "Tier-1 sync session failed (fail closed)"
+                );
+                Err((error_class, e.error.to_string()))
+            }
+        }
     }
 
     /// #824: wait for every in-flight owner-sync session to finish and hold
@@ -5517,6 +6588,7 @@ impl OwnerSyncService {
     /// until BOTH ends run this build. #863 stays open in a
     /// mixed-version owner fleet by design; the fix closes it fleet-wide
     /// as the rollout completes.
+    #[cfg(test)]
     pub(crate) async fn session_with_home_publication<S, R>(
         &self,
         send: &mut S,
@@ -5529,6 +6601,23 @@ impl OwnerSyncService {
         S: tokio::io::AsyncWrite + Unpin,
         R: tokio::io::AsyncRead + Unpin,
     {
+        self.session_with_home_publication_classified(send, recv, owner_kp, local_machine, peer)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    async fn session_with_home_publication_classified<S, R>(
+        &self,
+        send: &mut S,
+        recv: &mut R,
+        owner_kp: &crate::identity::UserKeypair,
+        local_machine: &MachineId,
+        peer: &MachineId,
+    ) -> Result<SessionSummary, ClassifiedSyncError>
+    where
+        S: tokio::io::AsyncWrite + Unpin,
+        R: tokio::io::AsyncRead + Unpin,
+    {
         // Fail closed on an unreadable view: an empty HomePointer vector
         // must be proof of no Home, never a timing artifact.
         match self.definitive_local_home_pointer().await {
@@ -5536,7 +6625,8 @@ impl OwnerSyncService {
                 return Err(SyncError::MalformedFrame(
                     "local daemon view unreadable; refusing to understate the Home pointer"
                         .to_string(),
-                ));
+                )
+                .into());
             }
             Ok(home_value) => {
                 if let Some(home_value) = home_value {
@@ -5562,7 +6652,7 @@ impl OwnerSyncService {
         // #1055: the daemon's live sessions re-check enrollment AND the
         // ADR-0018 machine revocation set at every phase boundary.
         let revocations = self.agent.revocation_set();
-        run_sync_session_with_recheck(
+        run_sync_session_with_recheck_classified(
             SESSION_TIMEOUT,
             send,
             recv,
@@ -5746,9 +6836,10 @@ impl OwnerSyncService {
     /// not heard one. Callers must treat absence as "unknown", never as
     /// "none exists".
     pub async fn canonical_home(&self) -> Option<CanonicalHome> {
+        let owner_id = self.owner_kp()?.user_id();
         match self
             .store
-            .stored_value(SyncKind::HomePointer, HOME_POINTER_KEY)
+            .stored_value_for_owner(SyncKind::HomePointer, HOME_POINTER_KEY, &owner_id)
             .await
         {
             Some(SyncValue::HomePointer {
@@ -5768,10 +6859,14 @@ impl OwnerSyncService {
     }
 
     /// Thin async wrapper over [`home_pointer_mint_decision`] (#449 D3).
-    async fn should_mint_home_pointer(&self, desired: &SyncValue) -> bool {
+    pub(crate) async fn should_mint_home_pointer(&self, desired: &SyncValue) -> bool {
+        let Some(owner_kp) = self.owner_kp() else {
+            return false;
+        };
+        let owner_id = owner_kp.user_id();
         let stored = self
             .store
-            .stored_value(SyncKind::HomePointer, HOME_POINTER_KEY)
+            .stored_value_for_owner(SyncKind::HomePointer, HOME_POINTER_KEY, &owner_id)
             .await;
         // r3 P2: a stored pointer naming a Home we hold and know to be
         // retired must not keep the slot. Without this the ordering rule
@@ -6265,6 +7360,11 @@ impl Drop for OwnerSyncService {
                 task.abort();
             }
         }
+        if let Ok(mut auto_enroll) = self.auto_enroll_task.try_lock() {
+            if let Some(task) = auto_enroll.take() {
+                task.abort();
+            }
+        }
     }
 }
 
@@ -6283,6 +7383,10 @@ mod register_write_tests;
 #[cfg(test)]
 #[path = "owner_sync_issuance_mode_tests.rs"]
 mod issuance_mode_tests;
+
+#[cfg(test)]
+#[path = "owner_sync_user_id_quarantine_tests.rs"]
+mod user_id_quarantine_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7646,7 +8750,12 @@ mod tests {
         assert_eq!(
             service.tasks.lock().await.len(),
             1,
-            "SyncV1 acceptor must be the only owner-sync task; the connect re-announcement probes a non-loopback route"
+            "SyncV1 acceptor must be the only non-auto-enroll owner-sync task; the connect re-announcement probes a non-loopback route"
+        );
+        assert_eq!(
+            service.auto_enroll_task.lock().await.is_some(),
+            service.owner_kp().is_some(),
+            "same-owner auto-enroll task must run if and only if the service holds the owner key"
         );
     }
 
@@ -7660,6 +8769,865 @@ mod tests {
         socket_boundary::assert_clear(when);
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let _ = when;
+    }
+
+    async fn build_test_agent(dir: &Path, name: &str, owner_seed: [u8; 32]) -> Arc<crate::Agent> {
+        let owner = UserKeypair::from_seed(&owner_seed).expect("owner key");
+        let agent = crate::Agent::builder()
+            .with_identity_dir(dir.join(format!("{name}-identity")))
+            .with_machine_key(dir.join(format!("{name}-machine.key")))
+            .with_agent_key_path(dir.join(format!("{name}-agent.key")))
+            .with_agent_cert_path(dir.join(format!("{name}-agent.cert")))
+            .with_user_key(owner)
+            .with_contact_store_path(dir.join(format!("{name}-contacts.json")))
+            .with_peer_cache_dir(dir.join(format!("{name}-peers")))
+            .with_network_config(loopback_owner_sync_config())
+            .build()
+            .await
+            .expect("owner device");
+        let agent = Arc::new(agent);
+        agent.start_stream_accept_loop();
+        agent
+    }
+
+    async fn start_owner_sync_service(
+        dir: &Path,
+        name: &str,
+        data_dir: &Path,
+        owner_seed: [u8; 32],
+    ) -> (Arc<crate::Agent>, Arc<OwnerSyncService>) {
+        let agent = build_test_agent(dir, name, owner_seed).await;
+        let service = OwnerSyncService::new(Arc::clone(&agent), data_dir)
+            .await
+            .expect("owner sync service");
+        agent.install_owner_device_store(Arc::clone(service.store()));
+        (agent, service)
+    }
+
+    #[derive(Clone, Default)]
+    struct StartupQuarantineLogSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for StartupQuarantineLogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log sink").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for StartupQuarantineLogSink {
+        type Writer = StartupQuarantineLogSink;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture_warn_json_subscriber(
+    ) -> (StartupQuarantineLogSink, tracing::subscriber::DefaultGuard) {
+        let sink = StartupQuarantineLogSink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        (sink, guard)
+    }
+
+    fn drain_json_logs(sink: &StartupQuarantineLogSink) -> Vec<serde_json::Value> {
+        let bytes = std::mem::take(&mut *sink.0.lock().expect("log sink"));
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn startup_quarantine_moves_foreign_state_and_reports_structured_details() {
+        install_loopback_socket_boundary();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let data_dir = dir.path().join("node");
+        let sync_dir = data_dir.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir).expect("mkdir sync");
+
+        let old_owner = owner_kp(0xA1);
+        let new_seed = [0xA2; 32];
+        let new_owner = UserKeypair::from_seed(&new_seed).expect("new owner");
+        let old_owner_hex = hex::encode(old_owner.user_id().0);
+        let new_owner_hex = hex::encode(new_owner.user_id().0);
+
+        let foreign_rec = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(1).0),
+            &names_value("foreign-machine"),
+            clock(1, 1_000, 1),
+            &old_owner,
+        )
+        .expect("sign foreign rec");
+        std::fs::write(
+            sync_dir.join(RECORDS_FILE),
+            serde_json::to_vec(&PersistedRecords {
+                records: vec![foreign_rec],
+            })
+            .expect("encode records"),
+        )
+        .expect("write records");
+
+        let foreign_enroll =
+            OwnerEnrollment::sign(machine(3), &old_owner, 1_000, None).expect("sign enroll");
+        std::fs::write(
+            sync_dir.join(DEVICES_FILE),
+            serde_json::to_vec(&PersistedDevices {
+                devices: vec![foreign_enroll],
+            })
+            .expect("encode devices"),
+        )
+        .expect("write devices");
+
+        let foreign_pending = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(4).0),
+            &names_value("foreign-pending"),
+            clock(1, 1_100, 4),
+            &old_owner,
+        )
+        .expect("sign pending");
+        std::fs::write(
+            sync_dir.join(APPLY_PENDING_FILE),
+            serde_json::to_vec(&PersistedPendingApplies {
+                applies: vec![PendingApply {
+                    record: foreign_pending,
+                    saved_in: Vec::new(),
+                    discharged: false,
+                }],
+            })
+            .expect("encode pending"),
+        )
+        .expect("write pending");
+
+        let foreign_intent = VersionedRecord::sign(
+            SyncKind::IssuanceJournal,
+            &hex::encode(machine(5).0),
+            &SyncValue::IssuanceJournal {
+                agent_id: hex::encode(machine(5).0),
+                cert_digest: "aa".repeat(32),
+                issued_at: 100,
+                not_after: None,
+            },
+            clock(1, 1_200, 5),
+            &old_owner,
+        )
+        .expect("sign intent");
+        std::fs::write(
+            sync_dir.join(JOURNAL_INTENT_FILE),
+            serde_json::to_vec(&PersistedRecords {
+                records: vec![foreign_intent],
+            })
+            .expect("encode intent"),
+        )
+        .expect("write intent");
+
+        let tombstones_bytes = serde_json::to_vec(&PersistedTombstones {
+            version: TOMBSTONES_FORMAT_VERSION,
+            tombstones: vec![UnenrollTombstone {
+                machine_id: machine(6).0,
+                deleted_at_ms: 1_500,
+            }],
+        })
+        .expect("encode tombstones");
+        let tombstones_path = sync_dir.join(TOMBSTONES_FILE);
+        std::fs::write(&tombstones_path, &tombstones_bytes).expect("write tombstones");
+
+        let home_bytes = b"{\"home\":\"untouched\"}".to_vec();
+        let home_path = data_dir.join("home.json");
+        std::fs::write(&home_path, &home_bytes).expect("write home");
+
+        let agent = build_test_agent(dir.path(), "node", new_seed).await;
+        let cert_path = dir.path().join("node-agent.cert");
+        let cert_bytes = std::fs::read(&cert_path).expect("read cert");
+        let journal_path = agent
+            .cert_journal_path()
+            .expect("journal path")
+            .to_path_buf();
+        if !journal_path.exists() {
+            std::fs::write(&journal_path, b"{\"journal\":1}\n").expect("write journal");
+        }
+        let journal_bytes = std::fs::read(&journal_path).expect("read journal");
+
+        let (sink, guard) = capture_warn_json_subscriber();
+        let service = OwnerSyncService::new(Arc::clone(&agent), &data_dir)
+            .await
+            .expect("owner sync service");
+        agent.install_owner_device_store(Arc::clone(service.store()));
+        drop(guard);
+        let logs = drain_json_logs(&sink);
+
+        let summary = service
+            .startup_quarantine()
+            .expect("startup quarantine summary");
+        assert_eq!(summary.records_moved, 1);
+        assert_eq!(summary.enrollments_moved, 1);
+        assert_eq!(summary.pending_applies_moved, 1);
+        assert_eq!(summary.journal_intents_moved, 1);
+        assert_eq!(summary.total_moved(), 4);
+        let qdir = summary.quarantine_dir.as_ref().expect("quarantine dir");
+        assert!(qdir.join(RECORDS_FILE).is_file());
+        assert!(qdir.join(DEVICES_FILE).is_file());
+        assert!(qdir.join(APPLY_PENDING_FILE).is_file());
+        assert!(qdir.join(JOURNAL_INTENT_FILE).is_file());
+        assert!(!sync_dir.join(JOURNAL_INTENT_FILE).exists());
+        assert_eq!(summary.items.len(), 4);
+
+        let expected_items = vec![
+            QuarantinedItem {
+                source_path: sync_dir.join(RECORDS_FILE),
+                record_id: format!("MachineNames:{}", hex::encode(machine(1).0)),
+                expected_owner: new_owner_hex.clone(),
+                found_owner: old_owner_hex.clone(),
+                destination_path: qdir.join(RECORDS_FILE),
+            },
+            QuarantinedItem {
+                source_path: sync_dir.join(APPLY_PENDING_FILE),
+                record_id: format!("pending_apply:MachineNames:{}", hex::encode(machine(4).0)),
+                expected_owner: new_owner_hex.clone(),
+                found_owner: old_owner_hex.clone(),
+                destination_path: qdir.join(APPLY_PENDING_FILE),
+            },
+            QuarantinedItem {
+                source_path: sync_dir.join(JOURNAL_INTENT_FILE),
+                record_id: format!(
+                    "journal_intent:IssuanceJournal:{}",
+                    hex::encode(machine(5).0)
+                ),
+                expected_owner: new_owner_hex.clone(),
+                found_owner: old_owner_hex.clone(),
+                destination_path: qdir.join(JOURNAL_INTENT_FILE),
+            },
+            QuarantinedItem {
+                source_path: sync_dir.join(DEVICES_FILE),
+                record_id: format!("enrollment:{}", hex::encode(machine(3).0)),
+                expected_owner: new_owner_hex.clone(),
+                found_owner: old_owner_hex.clone(),
+                destination_path: qdir.join(DEVICES_FILE),
+            },
+        ];
+        assert_eq!(summary.items, expected_items);
+
+        let item_logs: Vec<&serde_json::Value> = logs
+            .iter()
+            .filter(|entry| {
+                entry["fields"]["message"] == "quarantined foreign-owner Tier-1 sync item"
+            })
+            .collect();
+        assert_eq!(item_logs.len(), 4, "{logs:?}");
+        for expected in &expected_items {
+            assert!(
+                item_logs.iter().any(|entry| {
+                    entry["fields"]["source_path"] == expected.source_path.display().to_string()
+                        && entry["fields"]["record_id"] == expected.record_id
+                        && entry["fields"]["expected_owner"] == expected.expected_owner
+                        && entry["fields"]["found_owner"] == expected.found_owner
+                        && entry["fields"]["destination_path"]
+                            == expected.destination_path.display().to_string()
+                }),
+                "missing item log for {expected:?} in {item_logs:?}"
+            );
+        }
+
+        let summary_logs: Vec<&serde_json::Value> = logs
+            .iter()
+            .filter(|entry| {
+                entry["fields"]["message"] == "quarantined foreign-owner Tier-1 sync state"
+            })
+            .collect();
+        assert_eq!(summary_logs.len(), 1, "{logs:?}");
+        assert_eq!(summary_logs[0]["fields"]["total_moved"], 4);
+        assert_eq!(summary_logs[0]["fields"]["records_moved"], 1);
+        assert_eq!(summary_logs[0]["fields"]["enrollments_moved"], 1);
+        assert_eq!(summary_logs[0]["fields"]["pending_applies_moved"], 1);
+        assert_eq!(summary_logs[0]["fields"]["journal_intents_moved"], 1);
+        assert_eq!(
+            summary_logs[0]["fields"]["quarantine_dir"],
+            qdir.display().to_string()
+        );
+
+        assert!(service
+            .store()
+            .stored_value(SyncKind::MachineNames, &hex::encode(machine(1).0))
+            .await
+            .is_none());
+        assert!(service
+            .store()
+            .records_snapshot()
+            .await
+            .iter()
+            .all(|r| r.verify_owner(&new_owner.user_id()).is_ok()));
+        assert!(service.store().enrolled_devices().await.is_empty());
+        assert_eq!(
+            std::fs::read(&tombstones_path).expect("tombstones"),
+            tombstones_bytes
+        );
+        assert_eq!(std::fs::read(&home_path).expect("home"), home_bytes);
+        assert_eq!(std::fs::read(&cert_path).expect("cert"), cert_bytes);
+        assert_eq!(
+            std::fs::read(&journal_path).expect("journal"),
+            journal_bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_quarantine_preserves_five_valid_enrollments_and_records_and_session_succeeds()
+    {
+        install_loopback_socket_boundary();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let data_dir = dir.path().join("node");
+        let sync_dir = data_dir.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir).expect("mkdir sync");
+
+        let old_owner = owner_kp(0xB1);
+        let new_seed = [0xB2; 32];
+        let new_owner = UserKeypair::from_seed(&new_seed).expect("new owner");
+
+        let valid_enrollments: Vec<OwnerEnrollment> = (11u8..=15)
+            .map(|id| {
+                OwnerEnrollment::sign(machine(id), &new_owner, 2_000 + u64::from(id), None)
+                    .expect("sign valid enroll")
+            })
+            .collect();
+        let foreign_enroll =
+            OwnerEnrollment::sign(machine(99), &old_owner, 1_000, None).expect("sign foreign");
+        let mut all_enrollments = valid_enrollments.clone();
+        all_enrollments.push(foreign_enroll);
+        std::fs::write(
+            sync_dir.join(DEVICES_FILE),
+            serde_json::to_vec(&PersistedDevices {
+                devices: all_enrollments,
+            })
+            .expect("encode devices"),
+        )
+        .expect("write devices");
+        let expected_devices_bytes = serde_json::to_vec(&PersistedDevices {
+            devices: valid_enrollments.clone(),
+        })
+        .expect("encode expected devices");
+
+        let valid_profile = VersionedRecord::sign(
+            SyncKind::OwnerProfile,
+            "owner",
+            &SyncValue::OwnerProfile {
+                human_name: Some("Valid Owner".to_string()),
+            },
+            clock(1, 2_000, 11),
+            &new_owner,
+        )
+        .expect("sign valid profile");
+        let valid_names = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(11).0),
+            &names_value("valid-machine"),
+            clock(1, 2_001, 11),
+            &new_owner,
+        )
+        .expect("sign valid names");
+        let foreign_names = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(99).0),
+            &names_value("foreign-machine"),
+            clock(1, 1_000, 99),
+            &old_owner,
+        )
+        .expect("sign foreign names");
+        let valid_records = vec![valid_profile.clone(), valid_names.clone()];
+        let mut all_records = valid_records.clone();
+        all_records.push(foreign_names);
+        std::fs::write(
+            sync_dir.join(RECORDS_FILE),
+            serde_json::to_vec(&PersistedRecords {
+                records: all_records,
+            })
+            .expect("encode records"),
+        )
+        .expect("write records");
+        let expected_records_bytes = serde_json::to_vec(&PersistedRecords {
+            records: valid_records,
+        })
+        .expect("encode expected records");
+
+        let tombstones_bytes = serde_json::to_vec(&PersistedTombstones {
+            version: TOMBSTONES_FORMAT_VERSION,
+            tombstones: vec![UnenrollTombstone {
+                machine_id: machine(20).0,
+                deleted_at_ms: 1_800,
+            }],
+        })
+        .expect("encode tombstones");
+        std::fs::write(sync_dir.join(TOMBSTONES_FILE), &tombstones_bytes)
+            .expect("write tombstones");
+
+        let (agent, service) =
+            start_owner_sync_service(dir.path(), "node", &data_dir, new_seed).await;
+        let summary = service
+            .startup_quarantine()
+            .expect("startup quarantine summary");
+        assert_eq!(summary.records_moved, 1);
+        assert_eq!(summary.enrollments_moved, 1);
+        assert_eq!(summary.total_moved(), 2);
+
+        assert_eq!(
+            std::fs::read(sync_dir.join(DEVICES_FILE)).expect("read kept devices"),
+            expected_devices_bytes
+        );
+        assert_eq!(
+            std::fs::read(sync_dir.join(RECORDS_FILE)).expect("read kept records"),
+            expected_records_bytes
+        );
+        assert_eq!(
+            std::fs::read(sync_dir.join(TOMBSTONES_FILE)).expect("read tombstones"),
+            tombstones_bytes
+        );
+
+        for enrollment in &valid_enrollments {
+            assert!(
+                service
+                    .store()
+                    .is_enrolled(&MachineId(enrollment.machine_id), &new_owner.user_id())
+                    .await
+            );
+        }
+        assert!(
+            !service
+                .store()
+                .is_enrolled(&machine(99), &old_owner.user_id())
+                .await
+        );
+        assert_eq!(
+            service
+                .store()
+                .stored_value(SyncKind::OwnerProfile, "owner")
+                .await,
+            Some(valid_profile.value.clone())
+        );
+        assert_eq!(
+            service
+                .store()
+                .stored_value(SyncKind::MachineNames, &hex::encode(machine(11).0))
+                .await,
+            Some(valid_names.value.clone())
+        );
+
+        let peer_store = OwnerSyncStore::load(&dir.path().join("peer"))
+            .await
+            .expect("peer store");
+        peer_store
+            .enroll(
+                OwnerEnrollment::sign(agent.machine_id(), &new_owner, 2_500, None)
+                    .expect("sign peer enroll"),
+            )
+            .await
+            .expect("enroll local on peer");
+
+        let (sa, sb) = tokio::io::duplex(64 * 1024);
+        let (mut ra, mut wa) = tokio::io::split(sa);
+        let (mut rb, mut wb) = tokio::io::split(sb);
+        let local_m = agent.machine_id();
+        let peer_m = machine(11);
+        let (res_a, res_b) = tokio::join!(
+            run_sync_session(
+                &mut wa,
+                &mut ra,
+                service.store(),
+                &new_owner,
+                &local_m,
+                &peer_m,
+                |_| {}
+            ),
+            run_sync_session(
+                &mut wb,
+                &mut rb,
+                &peer_store,
+                &new_owner,
+                &peer_m,
+                &local_m,
+                |_| {}
+            )
+        );
+        assert!(res_a.is_ok(), "local session must succeed: {res_a:?}");
+        assert!(res_b.is_ok(), "peer session must succeed: {res_b:?}");
+        assert_eq!(
+            peer_store
+                .stored_value(SyncKind::OwnerProfile, "owner")
+                .await,
+            Some(valid_profile.value)
+        );
+        assert_eq!(
+            peer_store
+                .stored_value(SyncKind::MachineNames, &hex::encode(machine(11).0))
+                .await,
+            Some(valid_names.value)
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_quarantine_leaves_bad_signature_kind_mismatch_and_corrupt_untouched() {
+        install_loopback_socket_boundary();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let old_owner = owner_kp(0xC1);
+        let new_seed = [0xC2; 32];
+        let new_owner = UserKeypair::from_seed(&new_seed).expect("new owner");
+
+        let data_dir_a = dir.path().join("node-a");
+        let sync_dir_a = data_dir_a.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir_a).expect("mkdir sync a");
+
+        let mut rec_bad = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(1).0),
+            &names_value("bad-sig"),
+            clock(1, 1_000, 1),
+            &old_owner,
+        )
+        .expect("sign bad");
+        rec_bad.signature[0] ^= 0xff;
+
+        let mut rec_kind = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(2).0),
+            &names_value("kind-mismatch"),
+            clock(1, 1_100, 2),
+            &old_owner,
+        )
+        .expect("sign kind");
+        rec_kind.kind = SyncKind::OwnerProfile;
+
+        let rec_foreign = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(3).0),
+            &names_value("foreign"),
+            clock(1, 1_200, 3),
+            &old_owner,
+        )
+        .expect("sign foreign");
+
+        std::fs::write(
+            sync_dir_a.join(RECORDS_FILE),
+            serde_json::to_vec(&PersistedRecords {
+                records: vec![rec_bad.clone(), rec_kind.clone(), rec_foreign],
+            })
+            .expect("encode records a"),
+        )
+        .expect("write records a");
+        let expected_kept_records_a = serde_json::to_vec(&PersistedRecords {
+            records: vec![rec_bad.clone(), rec_kind],
+        })
+        .expect("encode expected a");
+
+        let mut dev_bad =
+            OwnerEnrollment::sign(machine(4), &old_owner, 1_000, None).expect("sign dev bad");
+        dev_bad.signature[0] ^= 0xff;
+        let expected_kept_devices_a = serde_json::to_vec(&PersistedDevices {
+            devices: vec![dev_bad],
+        })
+        .expect("encode expected dev a");
+        std::fs::write(sync_dir_a.join(DEVICES_FILE), &expected_kept_devices_a)
+            .expect("write dev a");
+
+        let (_agent_a, service_a) =
+            start_owner_sync_service(dir.path(), "node-a", &data_dir_a, new_seed).await;
+        let summary_a = service_a
+            .startup_quarantine()
+            .expect("startup quarantine summary a");
+        assert_eq!(summary_a.records_moved, 1);
+        assert_eq!(summary_a.enrollments_moved, 0);
+        assert_eq!(summary_a.items.len(), 1);
+        assert_eq!(
+            summary_a.items[0].record_id,
+            format!("MachineNames:{}", hex::encode(machine(3).0))
+        );
+        let qdir_a = summary_a.quarantine_dir.as_ref().expect("qdir a");
+        assert!(qdir_a.join(RECORDS_FILE).is_file());
+        assert!(!qdir_a.join(DEVICES_FILE).exists());
+        assert_eq!(
+            std::fs::read(sync_dir_a.join(RECORDS_FILE)).expect("read records a"),
+            expected_kept_records_a
+        );
+        assert_eq!(
+            std::fs::read(sync_dir_a.join(DEVICES_FILE)).expect("read devices a"),
+            expected_kept_devices_a
+        );
+
+        let data_dir_b = dir.path().join("node-b");
+        let sync_dir_b = data_dir_b.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir_b).expect("mkdir sync b");
+        let raw_bad_only = serde_json::to_vec(&PersistedRecords {
+            records: vec![rec_bad],
+        })
+        .expect("encode bad only");
+        std::fs::write(sync_dir_b.join(RECORDS_FILE), &raw_bad_only).expect("write bad only");
+
+        let (_agent_b, service_b) =
+            start_owner_sync_service(dir.path(), "node-b", &data_dir_b, new_seed).await;
+        let summary_b = service_b
+            .startup_quarantine()
+            .expect("startup quarantine summary b");
+        assert_eq!(summary_b.total_moved(), 0);
+        assert!(summary_b.quarantine_dir.is_none());
+        assert_eq!(
+            std::fs::read(sync_dir_b.join(RECORDS_FILE)).expect("read bad only"),
+            raw_bad_only
+        );
+        let has_qdir_b = std::fs::read_dir(&sync_dir_b)
+            .expect("read dir b")
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with("quarantine-"));
+        assert!(!has_qdir_b);
+
+        let data_dir_c = dir.path().join("node-c");
+        let sync_dir_c = data_dir_c.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir_c).expect("mkdir sync c");
+        let corrupt = b"{corrupt";
+        std::fs::write(sync_dir_c.join(RECORDS_FILE), corrupt).expect("write corrupt");
+        assert!(
+            quarantine_foreign_owner_state(&data_dir_c, &new_owner.user_id())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(sync_dir_c.join(RECORDS_FILE)).expect("read corrupt"),
+            corrupt
+        );
+        let has_qdir_c = std::fs::read_dir(&sync_dir_c)
+            .expect("read dir c")
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with("quarantine-"));
+        assert!(!has_qdir_c);
+    }
+
+    #[tokio::test]
+    async fn startup_quarantine_second_start_is_noop() {
+        install_loopback_socket_boundary();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let data_dir = dir.path().join("node");
+        let sync_dir = data_dir.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir).expect("mkdir sync");
+
+        let old_owner = owner_kp(0xD1);
+        let new_seed = [0xD2; 32];
+        let new_owner = UserKeypair::from_seed(&new_seed).expect("new owner");
+
+        let foreign_rec = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(1).0),
+            &names_value("foreign"),
+            clock(1, 1_000, 1),
+            &old_owner,
+        )
+        .expect("sign foreign");
+        let valid_rec = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(2).0),
+            &names_value("valid"),
+            clock(1, 2_000, 2),
+            &new_owner,
+        )
+        .expect("sign valid");
+        std::fs::write(
+            sync_dir.join(RECORDS_FILE),
+            serde_json::to_vec(&PersistedRecords {
+                records: vec![foreign_rec, valid_rec],
+            })
+            .expect("encode records"),
+        )
+        .expect("write records");
+
+        let foreign_enroll =
+            OwnerEnrollment::sign(machine(1), &old_owner, 1_000, None).expect("sign foreign");
+        let valid_enroll =
+            OwnerEnrollment::sign(machine(2), &new_owner, 2_000, None).expect("sign valid");
+        std::fs::write(
+            sync_dir.join(DEVICES_FILE),
+            serde_json::to_vec(&PersistedDevices {
+                devices: vec![foreign_enroll, valid_enroll],
+            })
+            .expect("encode devices"),
+        )
+        .expect("write devices");
+
+        let (agent1, service1) =
+            start_owner_sync_service(dir.path(), "node", &data_dir, new_seed).await;
+        let summary1 = service1
+            .startup_quarantine()
+            .expect("first startup quarantine");
+        assert_eq!(summary1.total_moved(), 2);
+        assert!(summary1.quarantine_dir.is_some());
+        drop(service1);
+        drop(agent1);
+
+        let mut entries_before: Vec<String> = std::fs::read_dir(&sync_dir)
+            .expect("read sync dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        entries_before.sort();
+        let records_before = std::fs::read(sync_dir.join(RECORDS_FILE)).expect("records before");
+        let devices_before = std::fs::read(sync_dir.join(DEVICES_FILE)).expect("devices before");
+
+        let (sink, guard) = capture_warn_json_subscriber();
+        let (_agent2, service2) =
+            start_owner_sync_service(dir.path(), "node", &data_dir, new_seed).await;
+        drop(guard);
+        let logs = drain_json_logs(&sink);
+
+        let summary2 = service2
+            .startup_quarantine()
+            .expect("second startup quarantine");
+        assert_eq!(summary2.total_moved(), 0);
+        assert!(summary2.quarantine_dir.is_none());
+        assert!(summary2.items.is_empty());
+        assert!(
+            logs.iter().all(|entry| {
+                entry["fields"]["message"] != "quarantined foreign-owner Tier-1 sync item"
+                    && entry["fields"]["message"] != "quarantined foreign-owner Tier-1 sync state"
+            }),
+            "no quarantine warn logs expected on no-op restart: {logs:?}"
+        );
+
+        let mut entries_after: Vec<String> = std::fs::read_dir(&sync_dir)
+            .expect("read sync dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        entries_after.sort();
+        assert_eq!(entries_after, entries_before);
+        assert_eq!(
+            std::fs::read(sync_dir.join(RECORDS_FILE)).expect("records after"),
+            records_before
+        );
+        assert_eq!(
+            std::fs::read(sync_dir.join(DEVICES_FILE)).expect("devices after"),
+            devices_before
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_quarantine_io_error_logs_and_continues_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        install_loopback_socket_boundary();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let data_dir = dir.path().join("node");
+        let sync_dir = data_dir.join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir).expect("mkdir sync");
+
+        let old_owner = owner_kp(0xE1);
+        let new_seed = [0xE2; 32];
+        let new_owner = UserKeypair::from_seed(&new_seed).expect("new owner");
+
+        let foreign_rec = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(1).0),
+            &names_value("foreign"),
+            clock(1, 1_000, 1),
+            &old_owner,
+        )
+        .expect("sign foreign");
+        std::fs::write(
+            sync_dir.join(RECORDS_FILE),
+            serde_json::to_vec(&PersistedRecords {
+                records: vec![foreign_rec],
+            })
+            .expect("encode records"),
+        )
+        .expect("write records");
+
+        let peer_m = machine(2);
+        let valid_enroll =
+            OwnerEnrollment::sign(peer_m, &new_owner, 2_000, None).expect("sign valid enroll");
+        std::fs::write(
+            sync_dir.join(DEVICES_FILE),
+            serde_json::to_vec(&PersistedDevices {
+                devices: vec![valid_enroll],
+            })
+            .expect("encode devices"),
+        )
+        .expect("write devices");
+
+        std::fs::set_permissions(&sync_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod 0o555");
+        let probe = sync_dir.join(".perm-probe");
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .is_ok()
+        {
+            let _ = std::fs::remove_file(&probe);
+            let _ = std::fs::set_permissions(&sync_dir, std::fs::Permissions::from_mode(0o755));
+            return;
+        }
+
+        let (sink, guard) = capture_warn_json_subscriber();
+        let (agent, service) =
+            start_owner_sync_service(dir.path(), "node", &data_dir, new_seed).await;
+        drop(guard);
+        std::fs::set_permissions(&sync_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore 0o755");
+        let logs = drain_json_logs(&sink);
+
+        assert!(service.startup_quarantine().is_none());
+        assert!(
+            logs.iter().any(|entry| {
+                entry["fields"]["message"]
+                    == "startup foreign-owner quarantine failed; continuing with fail-closed sync"
+            }),
+            "expected startup quarantine error warn log: {logs:?}"
+        );
+        assert_eq!(service.store().records_snapshot().await.len(), 1);
+
+        let peer_store = OwnerSyncStore::load(&dir.path().join("peer"))
+            .await
+            .expect("peer store");
+        peer_store
+            .enroll(
+                OwnerEnrollment::sign(agent.machine_id(), &new_owner, 2_500, None)
+                    .expect("sign peer enroll"),
+            )
+            .await
+            .expect("enroll local on peer");
+
+        let (sa, sb) = tokio::io::duplex(64 * 1024);
+        let (mut ra, mut wa) = tokio::io::split(sa);
+        let (mut rb, mut wb) = tokio::io::split(sb);
+        let local_m = agent.machine_id();
+        let (_res_a, res_b) = tokio::join!(
+            run_sync_session(
+                &mut wa,
+                &mut ra,
+                service.store(),
+                &new_owner,
+                &local_m,
+                &peer_m,
+                |_| {}
+            ),
+            run_sync_session(
+                &mut wb,
+                &mut rb,
+                &peer_store,
+                &new_owner,
+                &peer_m,
+                &local_m,
+                |_| {}
+            )
+        );
+        assert_eq!(
+            res_b.expect_err("peer must fail closed"),
+            SyncError::OwnerMismatch
+        );
     }
 
     /// Process-scoped audit of `bind` and `connect`. The kernel reports
@@ -10832,6 +12800,98 @@ mod cancellation_tests {
             "a host crash must not take back the register that a restart loaded"
         );
     }
+
+    /// Regression for Windows `x0xd` second start: fsyncing an existing file
+    /// opened read-only returns `ERROR_ACCESS_DENIED` (os error 5) on Windows,
+    /// and opening a directory for `sync_all` fails without Unix gating.
+    /// Runs in the Windows CI job (`cargo test --lib windows_durable_storage`)
+    /// and on every other platform.
+    mod windows_durable_storage {
+        use super::*;
+
+        #[tokio::test]
+        async fn windows_durable_storage_make_durable_and_sync_renamed_existing_file() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sync_dir = dir.path().join(SYNC_DIR);
+            std::fs::create_dir_all(&sync_dir).expect("create sync dir");
+            let path = sync_dir.join(RECORDS_FILE);
+
+            // Missing file is a no-op for make_durable (first start).
+            crate::profile::make_durable(&path)
+                .await
+                .expect("make_durable on missing sync state file");
+            assert!(!path.exists(), "make_durable must not create missing files");
+
+            let payload = br#"{"records":[]}"#;
+            crate::profile::write_atomically(&path, payload)
+                .await
+                .expect("write sync state file");
+
+            crate::profile::make_durable(&path)
+                .await
+                .expect("first make_durable on existing file");
+            crate::profile::make_durable(&path)
+                .await
+                .expect("second make_durable on existing file");
+            OwnerSyncStore::sync_renamed(&path)
+                .await
+                .expect("sync_renamed on existing file");
+            crate::durable_fs::sync_existing_file(&path)
+                .expect("sync_existing_file on existing file");
+            crate::durable_fs::sync_parent_dir(&path).expect("sync_parent_dir on existing file");
+
+            assert_eq!(
+                std::fs::read(&path).expect("read back sync state file"),
+                payload,
+                "fsync reopen must not truncate or alter file contents"
+            );
+        }
+
+        #[tokio::test]
+        async fn windows_durable_storage_owner_sync_load_reopens_existing_state() {
+            let dir = tempfile::tempdir().expect("tempdir");
+
+            // First start: sync dir has no state files yet; write one record.
+            {
+                let first = OwnerSyncStore::load(dir.path())
+                    .await
+                    .expect("first OwnerSyncStore::load");
+                first
+                    .mint(
+                        SyncKind::OwnerProfile,
+                        "owner",
+                        &profile("Alice"),
+                        &owner_kp(42),
+                        machine(1),
+                    )
+                    .await
+                    .expect("mint owner profile");
+            }
+            assert!(
+                dir.path().join(SYNC_DIR).join(RECORDS_FILE).exists(),
+                "records.json must exist before second start"
+            );
+
+            // Second and third starts on the same data dir exercise
+            // make_durable on existing sync state files.
+            let second = OwnerSyncStore::load(dir.path())
+                .await
+                .expect("second OwnerSyncStore::load");
+            assert_eq!(
+                second.stored_value(SyncKind::OwnerProfile, "owner").await,
+                Some(profile("Alice"))
+            );
+            drop(second);
+
+            let third = OwnerSyncStore::load(dir.path())
+                .await
+                .expect("third OwnerSyncStore::load");
+            assert_eq!(
+                third.stored_value(SyncKind::OwnerProfile, "owner").await,
+                Some(profile("Alice"))
+            );
+        }
+    }
 }
 
 /// #1055 (ADR 0084 findings 3–4): unenroll must leave a durable tombstone
@@ -10841,7 +12901,7 @@ mod cancellation_tests {
 /// pipes; no daemon, no network, no mesh join.
 #[cfg(test)]
 mod issue_1055_tests {
-    use super::tests::{clock, machine, owner_kp, sign_names};
+    use super::tests::{clock, cross_enroll_for_tests, machine, names_value, owner_kp, sign_names};
     use super::*;
 
     /// WHY (#1055, ADR 0084 finding 3): DELETE leaves a tombstone; an
@@ -12068,5 +14128,416 @@ mod issue_1055_tests {
             .await
             .expect_err("a poisoned store refuses enroll");
         assert!(matches!(err, SyncError::Poisoned(_)));
+    }
+
+    #[tokio::test]
+    async fn quarantine_moves_foreign_records_and_enrollments_preserves_current_and_allows_sync() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let dir_a = dir.path().join("a");
+        let dir_b = dir.path().join("b");
+        let old_owner = owner_kp(10);
+        let new_owner = owner_kp(11);
+        let peer_foreign = machine(3);
+        let peer_deleted = machine(4);
+
+        let store_a = OwnerSyncStore::load(&dir_a).await.expect("store a");
+        let foreign_rec = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(1).0),
+            &names_value("old-name"),
+            clock(1, 1_000, 1),
+            &old_owner,
+        )
+        .expect("sign foreign");
+        store_a
+            .commit_batch(vec![foreign_rec.clone()], &old_owner.user_id())
+            .await
+            .expect("commit foreign");
+        store_a
+            .enroll(OwnerEnrollment::sign(peer_foreign, &old_owner, 1_000, None).expect("sign"))
+            .await
+            .expect("enroll foreign");
+        store_a
+            .enroll(OwnerEnrollment::sign(peer_deleted, &new_owner, 1_000, None).expect("sign"))
+            .await
+            .expect("enroll deleted");
+        assert!(store_a.unenroll(&peer_deleted).await.expect("unenroll"));
+        store_a
+            .enroll(OwnerEnrollment::sign(machine(2), &new_owner, 2_000, None).expect("sign"))
+            .await
+            .expect("enroll current");
+        let valid_rec = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(2).0),
+            &names_value("new-name"),
+            clock(1, 2_000, 2),
+            &new_owner,
+        )
+        .expect("sign current");
+        store_a
+            .commit_batch(vec![valid_rec.clone()], &new_owner.user_id())
+            .await
+            .expect("commit current");
+        drop(store_a);
+
+        let summary = quarantine_foreign_owner_state(&dir_a, &new_owner.user_id())
+            .await
+            .expect("quarantine");
+        assert_eq!(summary.records_moved, 1);
+        assert_eq!(summary.enrollments_moved, 1);
+        assert_eq!(summary.pending_applies_moved, 1);
+        assert_eq!(summary.journal_intents_moved, 0);
+        let qdir = summary.quarantine_dir.expect("quarantine dir");
+        assert!(qdir.join(RECORDS_FILE).is_file());
+        assert!(qdir.join(DEVICES_FILE).is_file());
+        assert!(qdir.join(APPLY_PENDING_FILE).is_file());
+        assert!(!qdir.join(TOMBSTONES_FILE).exists());
+
+        let idempotent = quarantine_foreign_owner_state(&dir_a, &new_owner.user_id())
+            .await
+            .expect("idempotent quarantine");
+        assert_eq!(idempotent.total_moved(), 0);
+        assert!(idempotent.quarantine_dir.is_none());
+
+        let reloaded_a = OwnerSyncStore::load(&dir_a).await.expect("reload a");
+        assert!(
+            reloaded_a
+                .is_enrolled(&machine(2), &new_owner.user_id())
+                .await
+        );
+        assert!(
+            !reloaded_a
+                .is_enrolled(&peer_foreign, &old_owner.user_id())
+                .await
+        );
+        assert!(reloaded_a
+            .stored_value(SyncKind::MachineNames, &hex::encode(machine(1).0))
+            .await
+            .is_none());
+        assert_eq!(
+            reloaded_a
+                .stored_value(SyncKind::MachineNames, &hex::encode(machine(2).0))
+                .await,
+            Some(names_value("new-name"))
+        );
+        let replay = reloaded_a
+            .enroll(OwnerEnrollment::sign(peer_deleted, &new_owner, 1_000, None).expect("sign"))
+            .await;
+        assert!(matches!(
+            replay,
+            Err(SyncError::EnrollmentTombstoned { .. })
+        ));
+
+        let store_b = OwnerSyncStore::load(&dir_b).await.expect("store b");
+        store_b
+            .enroll(OwnerEnrollment::sign(machine(1), &new_owner, 2_000, None).expect("sign"))
+            .await
+            .expect("enroll a on b");
+
+        let (sa, sb) = tokio::io::duplex(64 * 1024);
+        let (mut ra, mut wa) = tokio::io::split(sa);
+        let (mut rb, mut wb) = tokio::io::split(sb);
+        let m1 = machine(1);
+        let m2 = machine(2);
+        reloaded_a
+            .set_session_status_with_error_class(&m2, false, Some("record_owner_mismatch"))
+            .await;
+        let (res_a, res_b) = tokio::join!(
+            run_sync_session_with_recheck_classified(
+                Duration::from_secs(5),
+                &mut wa,
+                &mut ra,
+                &reloaded_a,
+                None,
+                &new_owner,
+                &m1,
+                &m2,
+                |_| {}
+            ),
+            run_sync_session_with_recheck_classified(
+                Duration::from_secs(5),
+                &mut wb,
+                &mut rb,
+                &store_b,
+                None,
+                &new_owner,
+                &m2,
+                &m1,
+                |_| {}
+            )
+        );
+        record_session_outcome(&reloaded_a, &m2, &res_a).await;
+        assert!(res_a.is_ok(), "session a must succeed: {res_a:?}");
+        assert!(res_b.is_ok(), "session b must succeed: {res_b:?}");
+        assert_eq!(
+            store_b
+                .stored_value(SyncKind::MachineNames, &hex::encode(m2.0))
+                .await,
+            Some(names_value("new-name"))
+        );
+        assert!(reloaded_a.session_statuses().await[&m2.0].last_session_ok);
+        assert!(!reloaded_a.session_error_classes().await.contains_key(&m2.0));
+    }
+
+    #[tokio::test]
+    async fn quarantine_leaves_bad_signature_records_and_enrollments_fail_closed() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let old_owner = owner_kp(12);
+        let new_owner = owner_kp(13);
+        let sync_dir = dir.path().join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir).expect("mkdir sync");
+
+        let mut bad_rec = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(1).0),
+            &names_value("tampered"),
+            clock(1, 1_000, 1),
+            &old_owner,
+        )
+        .expect("sign rec");
+        bad_rec.signature[0] ^= 0xff;
+        let rec_bytes = serde_json::to_vec(&PersistedRecords {
+            records: vec![bad_rec.clone()],
+        })
+        .expect("encode");
+        std::fs::write(sync_dir.join(RECORDS_FILE), &rec_bytes).expect("write records");
+
+        let mut bad_enroll =
+            OwnerEnrollment::sign(machine(2), &old_owner, 1_000, None).expect("sign enroll");
+        bad_enroll.signature[0] ^= 0xff;
+        let dev_bytes = serde_json::to_vec(&PersistedDevices {
+            devices: vec![bad_enroll.clone()],
+        })
+        .expect("encode");
+        std::fs::write(sync_dir.join(DEVICES_FILE), &dev_bytes).expect("write devices");
+
+        let summary = quarantine_foreign_owner_state(dir.path(), &new_owner.user_id())
+            .await
+            .expect("quarantine");
+        assert_eq!(summary.total_moved(), 0);
+        assert!(summary.quarantine_dir.is_none());
+
+        let reloaded = OwnerSyncStore::load(dir.path()).await.expect("reload");
+        assert!(reloaded
+            .stored_value(SyncKind::MachineNames, &hex::encode(machine(1).0))
+            .await
+            .is_some());
+        assert_eq!(reloaded.enrolled_devices().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn quarantine_filters_apply_pending_and_journal_intent() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let old_owner = owner_kp(14);
+        let new_owner = owner_kp(15);
+        let sync_dir = dir.path().join(SYNC_DIR);
+        std::fs::create_dir_all(&sync_dir).expect("mkdir sync");
+
+        let foreign_pending = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(1).0),
+            &names_value("foreign"),
+            clock(1, 1_000, 1),
+            &old_owner,
+        )
+        .expect("sign");
+        let current_pending = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(2).0),
+            &names_value("current"),
+            clock(1, 2_000, 2),
+            &new_owner,
+        )
+        .expect("sign");
+        let pending_bytes = serde_json::to_vec(&PersistedPendingApplies {
+            applies: vec![
+                PendingApply {
+                    record: foreign_pending,
+                    saved_in: Vec::new(),
+                    discharged: false,
+                },
+                PendingApply {
+                    record: current_pending.clone(),
+                    saved_in: Vec::new(),
+                    discharged: false,
+                },
+            ],
+        })
+        .expect("encode pending");
+        std::fs::write(sync_dir.join(APPLY_PENDING_FILE), &pending_bytes).expect("write pending");
+
+        let foreign_intent = VersionedRecord::sign(
+            SyncKind::IssuanceJournal,
+            &hex::encode(machine(5).0),
+            &SyncValue::IssuanceJournal {
+                agent_id: hex::encode(machine(5).0),
+                cert_digest: "11".repeat(32),
+                issued_at: 100,
+                not_after: None,
+            },
+            clock(1, 1_000, 1),
+            &old_owner,
+        )
+        .expect("sign intent");
+        let intent_bytes = serde_json::to_vec(&PersistedRecords {
+            records: vec![foreign_intent],
+        })
+        .expect("encode intent");
+        std::fs::write(sync_dir.join(JOURNAL_INTENT_FILE), &intent_bytes).expect("write intent");
+
+        let summary = quarantine_foreign_owner_state(dir.path(), &new_owner.user_id())
+            .await
+            .expect("quarantine");
+        assert_eq!(summary.pending_applies_moved, 1);
+        assert_eq!(summary.journal_intents_moved, 1);
+        let qdir = summary.quarantine_dir.expect("qdir");
+        assert!(qdir.join(APPLY_PENDING_FILE).is_file());
+        assert!(qdir.join(JOURNAL_INTENT_FILE).is_file());
+        assert!(!sync_dir.join(JOURNAL_INTENT_FILE).exists());
+
+        let kept_pending: PersistedPendingApplies =
+            OwnerSyncStore::load_json(&sync_dir.join(APPLY_PENDING_FILE))
+                .await
+                .expect("load kept pending");
+        assert_eq!(kept_pending.applies.len(), 1);
+        assert_eq!(
+            kept_pending.applies[0].record.record_hash(),
+            current_pending.record_hash()
+        );
+    }
+
+    #[tokio::test]
+    async fn mint_when_remints_over_foreign_record_with_same_value() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let old_owner = owner_kp(16);
+        let new_owner = owner_kp(17);
+        let store = OwnerSyncStore::load(dir.path()).await.expect("store");
+        let value = names_value("same");
+        let foreign = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(1).0),
+            &value,
+            clock(4, 1_000, 1),
+            &old_owner,
+        )
+        .expect("sign foreign");
+        store.records_insert_for_testing(foreign).await;
+
+        store
+            .mint(
+                SyncKind::MachineNames,
+                &hex::encode(machine(1).0),
+                &value,
+                &new_owner,
+                machine(1),
+            )
+            .await
+            .expect("mint");
+
+        let snap = store.records_snapshot().await;
+        assert_eq!(snap.len(), 1);
+        assert!(snap[0].verify_owner(&new_owner.user_id()).is_ok());
+        assert_eq!(snap[0].clock.version, 5);
+    }
+
+    #[tokio::test]
+    async fn owner_mismatch_error_classes_distinguish_hello_and_record() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let owner_a = owner_kp(20);
+        let owner_b = owner_kp(21);
+
+        let store_a = OwnerSyncStore::load(&dir.path().join("hello-a"))
+            .await
+            .expect("store a");
+        let store_b = OwnerSyncStore::load(&dir.path().join("hello-b"))
+            .await
+            .expect("store b");
+        store_a
+            .enroll(OwnerEnrollment::sign(machine(2), &owner_a, 1_000, None).expect("sign"))
+            .await
+            .expect("enroll");
+        store_b
+            .enroll(OwnerEnrollment::sign(machine(1), &owner_b, 1_000, None).expect("sign"))
+            .await
+            .expect("enroll");
+
+        let (sa, sb) = tokio::io::duplex(64 * 1024);
+        let (mut ra, mut wa) = tokio::io::split(sa);
+        let (mut rb, mut wb) = tokio::io::split(sb);
+        let m1 = machine(1);
+        let m2 = machine(2);
+        let (res_a, _) = tokio::join!(
+            run_sync_session_with_recheck_classified(
+                Duration::from_secs(5),
+                &mut wa,
+                &mut ra,
+                &store_a,
+                None,
+                &owner_a,
+                &m1,
+                &m2,
+                |_| {}
+            ),
+            run_sync_session_with_recheck_classified(
+                Duration::from_secs(5),
+                &mut wb,
+                &mut rb,
+                &store_b,
+                None,
+                &owner_b,
+                &m2,
+                &m1,
+                |_| {}
+            )
+        );
+        let err_hello = res_a.expect_err("hello mismatch must fail");
+        assert_eq!(err_hello.class(), "hello_owner_mismatch");
+
+        let store_c = OwnerSyncStore::load(&dir.path().join("rec-c"))
+            .await
+            .expect("store c");
+        let store_d = OwnerSyncStore::load(&dir.path().join("rec-d"))
+            .await
+            .expect("store d");
+        cross_enroll_for_tests(&store_c, &store_d, &owner_a).await;
+        let foreign_rec = VersionedRecord::sign(
+            SyncKind::MachineNames,
+            &hex::encode(machine(2).0),
+            &names_value("poison"),
+            clock(1, 1_000, 2),
+            &owner_b,
+        )
+        .expect("sign");
+        store_d.records_insert_for_testing(foreign_rec).await;
+
+        let (sc, sd) = tokio::io::duplex(64 * 1024);
+        let (mut rc, mut wc) = tokio::io::split(sc);
+        let (mut rd, mut wd) = tokio::io::split(sd);
+        let (res_c, _) = tokio::join!(
+            run_sync_session_with_recheck_classified(
+                Duration::from_secs(5),
+                &mut wc,
+                &mut rc,
+                &store_c,
+                None,
+                &owner_a,
+                &m1,
+                &m2,
+                |_| {}
+            ),
+            run_sync_session_with_recheck_classified(
+                Duration::from_secs(5),
+                &mut wd,
+                &mut rd,
+                &store_d,
+                None,
+                &owner_a,
+                &m2,
+                &m1,
+                |_| {}
+            )
+        );
+        let err_record = res_c.expect_err("record mismatch must fail");
+        assert_eq!(err_record.class(), "record_owner_mismatch");
     }
 }

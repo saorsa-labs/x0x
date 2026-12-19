@@ -2014,22 +2014,30 @@ struct PooledConnection {
     last_used: Instant,
 }
 
+#[derive(Debug, Default)]
+struct ConnectionPoolState {
+    peers: HashMap<AntPeerId, PooledConnection>,
+    last_sweep: Option<Instant>,
+}
+
 #[derive(Debug)]
 struct ConnectionPool {
-    inner: Mutex<HashMap<AntPeerId, PooledConnection>>,
+    inner: Mutex<ConnectionPoolState>,
     max_connections: usize,
     idle_evict_after: Duration,
+    sweep_interval: Duration,
     idle_evictions_total: AtomicU64,
     lru_evictions_total: AtomicU64,
     establish_failures_total: AtomicU64,
 }
 
 impl ConnectionPool {
-    fn new(max_connections: usize, idle_evict_after: Duration) -> Self {
+    fn new(max_connections: usize, idle_evict_after: Duration, sweep_interval: Duration) -> Self {
         Self {
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(ConnectionPoolState::default()),
             max_connections: max_connections.max(1),
             idle_evict_after,
+            sweep_interval,
             idle_evictions_total: AtomicU64::new(0),
             lru_evictions_total: AtomicU64::new(0),
             establish_failures_total: AtomicU64::new(0),
@@ -2042,8 +2050,10 @@ impl ConnectionPool {
             error!("connection pool map poisoned while recording activity");
             return Vec::new();
         };
-        inner.insert(peer_id, PooledConnection { last_used: now });
-        self.enforce_lru_cap_locked(&mut inner)
+        inner
+            .peers
+            .insert(peer_id, PooledConnection { last_used: now });
+        self.enforce_lru_cap_locked(&mut inner.peers)
     }
 
     fn sync_connected_peers(&self, peers: Vec<(AntPeerId, Instant)>) -> Vec<AntPeerId> {
@@ -2056,6 +2066,7 @@ impl ConnectionPool {
         for (peer_id, last_activity) in peers {
             connected.insert(peer_id);
             inner
+                .peers
                 .entry(peer_id)
                 .and_modify(|entry| {
                     if last_activity > entry.last_used {
@@ -2066,8 +2077,8 @@ impl ConnectionPool {
                     last_used: last_activity,
                 });
         }
-        inner.retain(|peer_id, _| connected.contains(peer_id));
-        self.enforce_lru_cap_locked(&mut inner)
+        inner.peers.retain(|peer_id, _| connected.contains(peer_id));
+        self.enforce_lru_cap_locked(&mut inner.peers)
     }
 
     fn evict_idle(&self, now: Instant) -> Vec<AntPeerId> {
@@ -2076,8 +2087,28 @@ impl ConnectionPool {
             return Vec::new();
         };
 
+        // Instant advances while the process is stopped (SIGSTOP, cgroup
+        // freezer, VM pause); credit sweep delay past one interval so pause
+        // time is not counted as peer idleness.
+        let stall_credit = inner.last_sweep.map_or(Duration::ZERO, |prev| {
+            now.saturating_duration_since(prev)
+                .saturating_sub(self.sweep_interval)
+        });
+        inner.last_sweep = Some(inner.last_sweep.map_or(now, |prev| prev.max(now)));
+
+        if !stall_credit.is_zero() {
+            for pooled in inner.peers.values_mut() {
+                if pooled.last_used < now {
+                    pooled.last_used = pooled
+                        .last_used
+                        .checked_add(stall_credit)
+                        .map_or(now, |credited| credited.min(now));
+                }
+            }
+        }
+
         let mut evicted = Vec::new();
-        inner.retain(|peer_id, pooled| {
+        inner.peers.retain(|peer_id, pooled| {
             let should_keep =
                 now.saturating_duration_since(pooled.last_used) < self.idle_evict_after;
             if !should_keep {
@@ -2097,7 +2128,7 @@ impl ConnectionPool {
             error!("connection pool map poisoned while removing disconnected peer");
             return;
         };
-        inner.remove(peer_id);
+        inner.peers.remove(peer_id);
     }
 
     fn record_establish_failure(&self) {
@@ -2107,7 +2138,7 @@ impl ConnectionPool {
 
     fn snapshot(&self) -> ConnectionPoolDiagnosticsSnapshot {
         let active_count = match self.inner.lock() {
-            Ok(inner) => inner.len(),
+            Ok(inner) => inner.peers.len(),
             Err(e) => {
                 error!("connection pool diagnostics poisoned: {e}");
                 0
@@ -3279,6 +3310,46 @@ async fn disconnect_pool_candidates(
     }
 }
 
+async fn run_connection_pool_eviction_sweep(
+    node: &LinkNode,
+    event_sender: &broadcast::Sender<NetworkEvent>,
+    connection_pool: &ConnectionPool,
+    reconnect_suppressions: &Mutex<HashMap<[u8; 32], ReconnectSuppression>>,
+    last_disconnect_reasons: &Mutex<HashMap<[u8; 32], DisconnectReason>>,
+    now: Instant,
+) {
+    let connected_peers = node
+        .connected_peers()
+        .await
+        .into_iter()
+        .map(|conn| (conn.peer_id, conn.last_activity))
+        .collect();
+    let lru_evicted = connection_pool.sync_connected_peers(connected_peers);
+    disconnect_pool_candidates(
+        node,
+        event_sender,
+        connection_pool,
+        reconnect_suppressions,
+        last_disconnect_reasons,
+        lru_evicted,
+        "lru",
+    )
+    .await;
+
+    let idle_evicted = connection_pool.evict_idle(now);
+
+    disconnect_pool_candidates(
+        node,
+        event_sender,
+        connection_pool,
+        reconnect_suppressions,
+        last_disconnect_reasons,
+        idle_evicted,
+        "idle",
+    )
+    .await;
+}
+
 #[derive(Debug, Clone)]
 pub struct NetworkNode {
     /// ant-quic P2P node (wrapped in `Arc<RwLock>` for shared async access).
@@ -3396,9 +3467,10 @@ pub struct NetworkNode {
     reconnect_suppressions: Arc<Mutex<HashMap<[u8; 32], ReconnectSuppression>>>,
     last_disconnect_reasons: Arc<Mutex<HashMap<[u8; 32], DisconnectReason>>>,
     /// Short-lived markers for connections closed intentionally by the
-    /// background feeler probe so the `PeerLifecycleEvent::Closed` watcher
-    /// skips proactive `schedule_reconnect` without writing a suppression
-    /// tombstone that would block demand dials, inbound connections, or gossip.
+    /// background feeler probe so disconnect watchers (`Closed` and raw
+    /// `P2pEvent::PeerDisconnected`) skip proactive `schedule_reconnect`
+    /// without writing a suppression tombstone that would block demand dials,
+    /// inbound connections, or gossip. Cleared on reconnect or expiry.
     feeler_probe_closes: Arc<Mutex<HashMap<[u8; 32], Instant>>>,
     /// #1112: live seed-pin rejections, scoped to the address that
     /// mismatched (never the whole identity) and expiring after
@@ -3924,6 +3996,7 @@ impl NetworkNode {
         let connection_pool = Arc::new(ConnectionPool::new(
             pool_max_connections,
             CONNECTION_POOL_IDLE_EVICT_AFTER,
+            CONNECTION_POOL_EVICTION_INTERVAL,
         ));
         let shutdown_state = Arc::new(NetworkShutdownCoordinator::new());
         // The registry shares the teardown token so it refuses inserts once
@@ -4975,6 +5048,15 @@ impl NetworkNode {
         Some(node.subscribe_all_peer_events())
     }
 
+    /// Subscribe to raw ant-quic endpoint events, returning `None` if no QUIC
+    /// endpoint is active.
+    pub(crate) async fn subscribe_p2p_events(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<ant_quic::P2pEvent>> {
+        let node = self.node.read().await.as_ref().cloned()?;
+        node.quic().map(ant_quic::Node::subscribe_raw)
+    }
+
     /// Get current network statistics.
     ///
     /// # Returns
@@ -5223,9 +5305,11 @@ impl NetworkNode {
     ///
     /// * `event` - The event to emit.
     pub fn emit_event(&self, event: NetworkEvent) {
+        // Do not clear last_disconnect_reason on PeerConnected here: a dial can
+        // emit it after the link already closed; Agent clears it once verified live.
         match &event {
             NetworkEvent::PeerConnected { peer_id, .. } => {
-                self.clear_last_disconnect_reason(*peer_id);
+                self.clear_feeler_probe_close(*peer_id);
             }
             NetworkEvent::PeerDisconnected { peer_id, reason } => {
                 self.record_disconnect_reason(*peer_id, *reason);
@@ -6774,11 +6858,14 @@ impl NetworkNode {
     /// Unlike [`Self::disconnect_with_reason`] with `PoolEviction` or `Admin`,
     /// this writes **no** reconnect-suppression tombstone — so immediate demand
     /// dials, inbound connections, gossip frames, and auto-connect continue to
-    /// work uninterrupted — while still marking the close so the lifecycle
-    /// `Closed` watcher does not immediately schedule a proactive redial.
+    /// work uninterrupted — while still marking the close so the disconnect
+    /// watchers do not immediately schedule a proactive redial.
     pub(crate) async fn disconnect_feeler_probe(&self, peer_id: &AntPeerId) -> NetworkResult<()> {
-        const FEELER_CLOSE_WINDOW: Duration = Duration::from_secs(15);
-        if let Ok(mut map) = self.feeler_probe_closes.lock() {
+        {
+            let mut map = self
+                .feeler_probe_closes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let now = Instant::now();
             map.retain(|_, when| now.duration_since(*when) < FEELER_CLOSE_WINDOW);
             map.insert(peer_id.0, now);
@@ -6793,19 +6880,27 @@ impl NetworkNode {
         res
     }
 
-    /// Consume a pending feeler-probe close marker for `peer_id`.
+    /// Returns `true` while a recent [`Self::disconnect_feeler_probe`] marker
+    /// for `peer_id` is still active.
     ///
-    /// Returns `true` once if the peer was closed by [`Self::disconnect_feeler_probe`]
-    /// within the last 15 seconds, suppressing only the resulting proactive
-    /// `schedule_reconnect` trigger.
-    pub(crate) fn take_feeler_probe_close(&self, peer_id: [u8; 32]) -> bool {
-        const FEELER_CLOSE_WINDOW: Duration = Duration::from_secs(15);
-        let Ok(mut map) = self.feeler_probe_closes.lock() else {
-            return false;
-        };
+    /// Non-consuming so both the lifecycle `Closed` watcher and the raw
+    /// `P2pEvent::PeerDisconnected` watcher suppress proactive redial for the
+    /// same feeler close; cleared on reconnect or window expiry.
+    pub(crate) fn is_feeler_probe_close(&self, peer_id: [u8; 32]) -> bool {
+        let mut map = self
+            .feeler_probe_closes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         map.retain(|_, when| now.duration_since(*when) < FEELER_CLOSE_WINDOW);
-        map.remove(&peer_id).is_some()
+        map.contains_key(&peer_id)
+    }
+
+    pub(crate) fn clear_feeler_probe_close(&self, peer_id: [u8; 32]) {
+        self.feeler_probe_closes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&peer_id);
     }
 
     /// Record a reconnect-suppression tombstone for `peer_id`.
@@ -9152,6 +9247,7 @@ impl NetworkNode {
         let bootstrap_cache = self.bootstrap_cache.clone();
         let reconnect_suppressions = Arc::clone(&self.reconnect_suppressions);
         let last_disconnect_reasons = Arc::clone(&self.last_disconnect_reasons);
+        let feeler_probe_closes = Arc::clone(&self.feeler_probe_closes);
         let connection_pool = Arc::clone(&self.connection_pool);
         let inbound_allowlist = self.config.inbound_allowlist.clone();
         let session_addr_ledger = Arc::clone(&self.session_addr_ledger);
@@ -9365,7 +9461,7 @@ impl NetworkNode {
                             .await;
                             continue;
                         };
-                        last_disconnect_reasons
+                        feeler_probe_closes
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remove(&peer_conn.peer_id.0);
@@ -9429,38 +9525,33 @@ impl NetworkNode {
                     break;
                 };
 
-                let connected_peers = node_ref
-                    .connected_peers()
-                    .await
-                    .into_iter()
-                    .map(|conn| (conn.peer_id, conn.last_activity))
-                    .collect();
-                let lru_evicted = connection_pool.sync_connected_peers(connected_peers);
-                disconnect_pool_candidates(
+                run_connection_pool_eviction_sweep(
                     &node_ref,
                     &event_sender,
                     connection_pool.as_ref(),
                     reconnect_suppressions.as_ref(),
                     last_disconnect_reasons.as_ref(),
-                    lru_evicted,
-                    "lru",
-                )
-                .await;
-
-                let idle_evicted = connection_pool.evict_idle(Instant::now());
-
-                disconnect_pool_candidates(
-                    &node_ref,
-                    &event_sender,
-                    connection_pool.as_ref(),
-                    reconnect_suppressions.as_ref(),
-                    last_disconnect_reasons.as_ref(),
-                    idle_evicted,
-                    "idle",
+                    Instant::now(),
                 )
                 .await;
             }
         })
+    }
+
+    #[cfg(test)]
+    async fn run_connection_pool_eviction_sweep_at(&self, now: Instant) {
+        let Some(node_ref) = self.node.read().await.as_ref().cloned() else {
+            return;
+        };
+        run_connection_pool_eviction_sweep(
+            &node_ref,
+            &self.event_sender,
+            self.connection_pool.as_ref(),
+            self.reconnect_suppressions.as_ref(),
+            self.last_disconnect_reasons.as_ref(),
+            now,
+        )
+        .await;
     }
 }
 
@@ -10871,6 +10962,7 @@ impl DisconnectReason {
 /// no new disconnect event to re-arm the proactive path, so the peer only
 /// returns via explicit demand (send-path reconnect, auto-connect).
 const RECONNECT_SUPPRESSION_BOUNDED_TTL: Duration = Duration::from_secs(120);
+const FEELER_CLOSE_WINDOW: Duration = Duration::from_secs(15);
 
 /// Reconnect-suppression tombstone for a peer.
 #[derive(Debug, Clone, Copy)]
@@ -12526,7 +12618,11 @@ mod tests {
             },
         )]));
         let (tx, mut rx) = broadcast::channel(16);
-        let pool = ConnectionPool::new(8, Duration::from_secs(300));
+        let pool = ConnectionPool::new(
+            8,
+            Duration::from_secs(300),
+            CONNECTION_POOL_EVICTION_INTERVAL,
+        );
         let addr = "127.0.0.1:1".parse().unwrap();
 
         assert!(
@@ -12554,7 +12650,11 @@ mod tests {
     fn inbound_admit_emits_peer_connected_when_peer_is_unsuppressed() {
         let map = Mutex::new(HashMap::new());
         let (tx, mut rx) = broadcast::channel(16);
-        let pool = ConnectionPool::new(8, Duration::from_secs(300));
+        let pool = ConnectionPool::new(
+            8,
+            Duration::from_secs(300),
+            CONNECTION_POOL_EVICTION_INTERVAL,
+        );
         let addr = "127.0.0.1:2".parse().unwrap();
 
         let evicted = try_admit_inbound_peer(&map, &tx, &pool, [2u8; 32], addr)
@@ -12728,7 +12828,8 @@ mod tests {
 
     #[test]
     fn pool_evicts_after_idle_threshold() {
-        let pool = ConnectionPool::new(8, Duration::from_secs(5));
+        let pool =
+            ConnectionPool::new(8, Duration::from_secs(5), CONNECTION_POOL_EVICTION_INTERVAL);
         let now = Instant::now();
         let old = now.checked_sub(Duration::from_secs(10)).unwrap_or(now);
         let fresh = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
@@ -12749,7 +12850,11 @@ mod tests {
 
     #[test]
     fn pool_caps_active_connections_at_max() {
-        let pool = ConnectionPool::new(2, Duration::from_secs(60));
+        let pool = ConnectionPool::new(
+            2,
+            Duration::from_secs(60),
+            CONNECTION_POOL_EVICTION_INTERVAL,
+        );
         let now = Instant::now();
         let p1 = test_ant_peer(1);
         let p2 = test_ant_peer(2);
@@ -12770,7 +12875,11 @@ mod tests {
 
     #[test]
     fn pool_lru_eviction_respects_recent_activity() {
-        let pool = ConnectionPool::new(2, Duration::from_secs(60));
+        let pool = ConnectionPool::new(
+            2,
+            Duration::from_secs(60),
+            CONNECTION_POOL_EVICTION_INTERVAL,
+        );
         let now = Instant::now();
         let p1 = test_ant_peer(1);
         let p2 = test_ant_peer(2);
@@ -12790,6 +12899,180 @@ mod tests {
         let snapshot = pool.snapshot();
         assert_eq!(snapshot.active_count, 2);
         assert_eq!(snapshot.lru_evictions_total, 1);
+    }
+
+    #[test]
+    fn pool_stall_credit_prevents_false_eviction_after_pause_and_evicts_after_observed_silence() {
+        let pool = ConnectionPool::new(
+            8,
+            CONNECTION_POOL_IDLE_EVICT_AFTER,
+            CONNECTION_POOL_EVICTION_INTERVAL,
+        );
+        let t0 = Instant::now();
+        let p1 = test_ant_peer(1);
+        let p2 = test_ant_peer(2);
+
+        assert!(pool.sync_connected_peers(vec![(p1, t0)]).is_empty());
+        assert!(pool.evict_idle(t0).is_empty());
+
+        // Peers were active just before a 420 s process pause.
+        assert!(pool
+            .sync_connected_peers(vec![
+                (p1, t0 + Duration::from_secs(60)),
+                (p2, t0 + Duration::from_secs(55)),
+            ])
+            .is_empty());
+
+        // First sweep after resume credits 420 - 60 = 360 s: neither peer is evicted.
+        let t_resume = t0 + Duration::from_secs(420);
+        assert!(pool.evict_idle(t_resume).is_empty());
+        let snap = pool.snapshot();
+        assert_eq!(snap.active_count, 2);
+        assert_eq!(snap.idle_evictions_total, 0);
+
+        for secs in [60, 120, 180, 240, 294] {
+            assert!(pool
+                .evict_idle(t_resume + Duration::from_secs(secs))
+                .is_empty());
+        }
+
+        // p2 had 5 s of pre-pause silence and hits 300 s observed silence at +295 s.
+        assert_eq!(
+            pool.evict_idle(t_resume + Duration::from_secs(295)),
+            vec![p2]
+        );
+        assert!(pool
+            .evict_idle(t_resume + Duration::from_secs(299))
+            .is_empty());
+
+        // p1 had 0 s of pre-pause silence and hits 300 s observed silence at +300 s.
+        assert_eq!(
+            pool.evict_idle(t_resume + Duration::from_secs(300)),
+            vec![p1]
+        );
+        let snap = pool.snapshot();
+        assert_eq!(snap.active_count, 0);
+        assert_eq!(snap.idle_evictions_total, 2);
+    }
+
+    #[test]
+    fn pool_stall_credit_preserves_pre_pause_idleness_without_over_credit() {
+        let pool = ConnectionPool::new(
+            8,
+            CONNECTION_POOL_IDLE_EVICT_AFTER,
+            CONNECTION_POOL_EVICTION_INTERVAL,
+        );
+        let t0 = Instant::now();
+        let peer = test_ant_peer(1);
+
+        assert!(pool.sync_connected_peers(vec![(peer, t0)]).is_empty());
+        for secs in [10, 70, 130, 190] {
+            assert!(pool.evict_idle(t0 + Duration::from_secs(secs)).is_empty());
+        }
+
+        // Next sweep was due at t0 + 250 s; a 420 s pause delays it to t0 + 670 s.
+        // Observed idle time is 250 s, which must be preserved without over-crediting.
+        let t_resume = t0 + Duration::from_secs(670);
+        assert!(pool.evict_idle(t_resume).is_empty());
+        assert_eq!(pool.snapshot().idle_evictions_total, 0);
+
+        assert!(pool
+            .evict_idle(t_resume + Duration::from_secs(49))
+            .is_empty());
+        assert_eq!(
+            pool.evict_idle(t_resume + Duration::from_secs(60)),
+            vec![peer]
+        );
+        let snap = pool.snapshot();
+        assert_eq!(snap.active_count, 0);
+        assert_eq!(snap.idle_evictions_total, 1);
+    }
+
+    #[test]
+    fn pool_stall_credit_handles_missed_tick_burst_without_eviction() {
+        let pool = ConnectionPool::new(
+            8,
+            CONNECTION_POOL_IDLE_EVICT_AFTER,
+            CONNECTION_POOL_EVICTION_INTERVAL,
+        );
+        let t0 = Instant::now();
+        let peer = test_ant_peer(1);
+
+        assert!(pool.sync_connected_peers(vec![(peer, t0)]).is_empty());
+        assert!(pool.evict_idle(t0).is_empty());
+
+        let pre_pause = t0 + Duration::from_secs(50);
+        assert!(pool
+            .sync_connected_peers(vec![(peer, pre_pause)])
+            .is_empty());
+
+        // Several back-to-back burst ticks at the same resume Instant must not evict
+        // or over-credit beyond the actual pause duration.
+        let t_resume = t0 + Duration::from_secs(420);
+        for _ in 0..7 {
+            assert!(pool
+                .sync_connected_peers(vec![(peer, pre_pause)])
+                .is_empty());
+            assert!(pool.evict_idle(t_resume).is_empty());
+        }
+        let snap = pool.snapshot();
+        assert_eq!(snap.active_count, 1);
+        assert_eq!(snap.idle_evictions_total, 0);
+
+        for secs in [60, 120, 180, 240, 289] {
+            assert!(pool
+                .evict_idle(t_resume + Duration::from_secs(secs))
+                .is_empty());
+        }
+        assert_eq!(
+            pool.evict_idle(t_resume + Duration::from_secs(290)),
+            vec![peer]
+        );
+    }
+
+    #[tokio::test]
+    async fn node_pool_sweep_after_simulated_pause_keeps_peer_and_avoids_suppression() {
+        let node_a = NetworkNode::new(test_network_config(), None, None)
+            .await
+            .unwrap();
+        let node_b = NetworkNode::new(test_network_config(), None, None)
+            .await
+            .unwrap();
+
+        let b_addr: SocketAddr = format!("127.0.0.1:{}", node_b.bound_addr().await.unwrap().port())
+            .parse()
+            .unwrap();
+        let b_id = node_b.peer_id();
+
+        let (_, connected_id) = node_a
+            .connect_peer_with_addrs(b_id, vec![b_addr])
+            .await
+            .expect("loopback connect must succeed");
+        assert_eq!(connected_id, b_id);
+
+        let t0 = Instant::now();
+        node_a.run_connection_pool_eviction_sweep_at(t0).await;
+        let baseline = node_a.connection_pool_diagnostics();
+        assert_eq!(baseline.active_count, 1);
+        assert_eq!(baseline.idle_evictions_total, 0);
+        assert!(!node_a.is_reconnect_suppressed(b_id.0));
+
+        let t_after_pause = t0 + Duration::from_secs(420);
+        node_a
+            .run_connection_pool_eviction_sweep_at(t_after_pause)
+            .await;
+        node_a
+            .run_connection_pool_eviction_sweep_at(t_after_pause)
+            .await;
+
+        let after = node_a.connection_pool_diagnostics();
+        assert_eq!(after.idle_evictions_total, 0);
+        assert_eq!(after.active_count, 1);
+        assert!(!node_a.is_reconnect_suppressed(b_id.0));
+        assert!(node_a.connected_peers().await.contains(&b_id));
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
     }
 
     #[test]
@@ -18826,12 +19109,12 @@ mod merge_peer_tests {
             "feeler probe close must NOT write a reconnect-suppression tombstone"
         );
         assert!(
-            node_a.take_feeler_probe_close(b_id.0),
-            "one-shot feeler close marker must be set for the lifecycle Closed watcher"
+            node_a.is_feeler_probe_close(b_id.0),
+            "feeler close marker must be set for disconnect watchers"
         );
         assert!(
-            !node_a.take_feeler_probe_close(b_id.0),
-            "feeler close marker must be consumed on first take"
+            node_a.is_feeler_probe_close(b_id.0),
+            "feeler close marker must remain readable by multiple watchers"
         );
 
         // Immediate outbound demand dial A -> B must succeed without any 120s blackout.
@@ -18840,12 +19123,20 @@ mod merge_peer_tests {
             .await
             .expect("immediate outbound demand dial after feeler probe must succeed");
         assert_eq!(redialed, b_id);
+        assert!(
+            !node_a.is_feeler_probe_close(b_id.0),
+            "outbound reconnect must clear the feeler close marker"
+        );
 
         // Close via feeler probe again and verify an immediate INBOUND dial B -> A succeeds.
         node_a
             .disconnect_feeler_probe(&b_id)
             .await
             .expect("second disconnect_feeler_probe must succeed");
+        assert!(
+            node_a.is_feeler_probe_close(b_id.0),
+            "second feeler close marker must be set"
+        );
         let _ = node_b.disconnect(&a_id).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -18854,6 +19145,13 @@ mod merge_peer_tests {
             .await
             .expect("immediate inbound connection after feeler probe must succeed");
         assert_eq!(inbound, a_id);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while node_a.is_feeler_probe_close(b_id.0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("inbound reconnect must clear the feeler close marker");
         assert!(
             !node_a.is_reconnect_suppressed(b_id.0),
             "inbound peer must remain unsuppressed"

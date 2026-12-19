@@ -471,6 +471,8 @@ pub(in crate::server) struct SyncDeviceEntry {
     expires_at_ms: Option<u64>,
     last_session_ms: Option<u64>,
     last_session_ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_session_error_class: Option<&'static str>,
     #[serde(rename = "is_this_machine")]
     is_this_machine: bool,
     /// #1107: `"local"` when this machine wrote the synced kind 0x05 record
@@ -505,6 +507,7 @@ pub(in crate::server) async fn get_sync_devices(
     };
     let this_machine = state.agent.machine_id();
     let statuses = sync.store().session_statuses().await;
+    let error_classes = sync.store().session_error_classes().await;
     let mut devices: Vec<SyncDeviceEntry> = sync
         .store()
         .enrolled_devices_with_writers()
@@ -518,6 +521,12 @@ pub(in crate::server) async fn get_sync_devices(
                 expires_at_ms: enrollment.expires_at_ms,
                 last_session_ms: status.map(|s| s.last_session_ms),
                 last_session_ok: status.map(|s| s.last_session_ok),
+                last_session_error_class: match status {
+                    Some(s) if !s.last_session_ok => {
+                        error_classes.get(&enrollment.machine_id).copied()
+                    }
+                    _ => None,
+                },
                 is_this_machine: enrollment.machine_id == this_machine.0,
                 record_source: writer.map(|w| {
                     if w == this_machine.0 {
@@ -2491,6 +2500,110 @@ mod tests {
         );
         assert!(row(fresh)["record_source"].is_null(), "{body:?}");
         assert!(row(fresh)["record_writer_machine_id"].is_null());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn canonical_home_and_should_mint_ignore_foreign_home_pointer() {
+        use crate::server::routes::home::tests::owned_state;
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let state = owned_state(dir.path(), [0x8E; 32])
+            .await
+            .expect("owned state");
+        let sync = state.owner_sync.as_ref().expect("sync");
+        let foreign_kp = crate::identity::UserKeypair::from_seed(&[0x9F; 32]).expect("kp");
+        let foreign_value = SyncValue::HomePointer {
+            group_id: "foreign-home".to_string(),
+            policy: crate::groups::GroupPolicy::default(),
+            roster: Vec::new(),
+            primary_agent: "foreign-agent".to_string(),
+            provisioned_at_ms: 1_000,
+        };
+        let foreign_rec = VersionedRecord::sign(
+            crate::owner_sync::SyncKind::HomePointer,
+            crate::owner_sync::HOME_POINTER_KEY,
+            &foreign_value,
+            crate::owner_sync::RecordClock {
+                version: 10,
+                signed_at_ms: 1_000,
+                writer_machine: [0x44; 32],
+            },
+            &foreign_kp,
+        )
+        .expect("sign");
+        sync.store().records_insert_for_testing(foreign_rec).await;
+
+        assert!(sync.canonical_home().await.is_none());
+
+        let desired = SyncValue::HomePointer {
+            group_id: "local-home".to_string(),
+            policy: crate::groups::GroupPolicy::default(),
+            roster: Vec::new(),
+            primary_agent: hex::encode(state.agent.agent_id().as_bytes()),
+            provisioned_at_ms: 500,
+        };
+        assert!(sync.should_mint_home_pointer(&desired).await);
+    }
+
+    #[tokio::test]
+    async fn sync_devices_surfaces_distinct_error_classes_when_last_session_failed(
+    ) -> anyhow::Result<()> {
+        use crate::server::routes::home::tests::owned_state;
+        let dir = tempfile::tempdir()?;
+        let state = owned_state(dir.path(), [0x71; 32]).await?;
+        let sync = state.owner_sync.as_ref().expect("sync");
+        let owner = state.agent.identity().user_keypair().expect("owner");
+        let m1 = crate::identity::MachineId([0x11; 32]);
+        let m2 = crate::identity::MachineId([0x22; 32]);
+        let m3 = crate::identity::MachineId([0x33; 32]);
+        for m in [m1, m2, m3] {
+            sync.store()
+                .enroll(OwnerEnrollment::sign(m, owner, 1_000, None)?)
+                .await?;
+        }
+        sync.store()
+            .set_session_status_with_error_class(&m1, false, Some("hello_owner_mismatch"))
+            .await;
+        sync.store()
+            .set_session_status_with_error_class(&m2, false, Some("record_owner_mismatch"))
+            .await;
+        sync.store()
+            .set_session_status_with_error_class(&m3, true, None)
+            .await;
+
+        let (status, Json(body)) = get_sync_devices(State(Arc::clone(&state))).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let row = |m: crate::identity::MachineId| {
+            body["devices"]
+                .as_array()
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|r| r["machine_id"] == hex::encode(m.0))
+                        .cloned()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(row(m1)["last_session_ok"], false);
+        assert_eq!(row(m1)["last_session_error_class"], "hello_owner_mismatch");
+        assert_eq!(row(m2)["last_session_ok"], false);
+        assert_eq!(row(m2)["last_session_error_class"], "record_owner_mismatch");
+        assert_eq!(row(m3)["last_session_ok"], true);
+        assert!(row(m3).get("last_session_error_class").is_none());
+
+        sync.store()
+            .set_session_status_with_error_class(&m1, true, None)
+            .await;
+        let (_, Json(body_ok)) = get_sync_devices(State(Arc::clone(&state))).await;
+        let row_m1 = body_ok["devices"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|r| r["machine_id"] == hex::encode(m1.0))
+                    .cloned()
+            })
+            .unwrap_or_default();
+        assert_eq!(row_m1["last_session_ok"], true);
+        assert!(row_m1.get("last_session_error_class").is_none());
         Ok(())
     }
 }

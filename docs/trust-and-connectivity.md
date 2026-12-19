@@ -21,13 +21,21 @@ Each agent maintains a `ContactStore` of known peers with:
 
 The identity listener applies trust evaluation to every incoming announcement. Blocked and machine-mismatched announcements are silently dropped.
 
+Direct messages enforce a stricter gate (`dm_inbox::evaluate_post_decrypt_trust` for inbound DMs, `require_owner_allows_dm` for outbound rider DMs). The DM inbox delivers directly only on `TrustDecision::Accept`: `Trusted` contacts, pinned machine matches, verified same-owner agents, or holders of a current `Dm` share grant. `Known` stays `AcceptWithFlag` unless promoted by owner trust or a `Dm` grant — so `x0x agent import --trust known` does not deliver DMs. An `AcceptWithFlag` or `Unknown` sender with a verified owner certificate is held as a DM request (`queued_pending_approval`); without one it is refused (`reject_unverified_sender`), and sending to a `Known` target via rider DM returns `403 target_not_allowed`.
+
+To link any number of machines under one owner: move `user.key` (the owner secret; `x0x setup` gives no seed or recovery phrase, and `--from-seed` only re-derives from a 64-hex seed chosen at creation) to each new machine only over a private encrypted channel, run `chmod 600 ~/.x0x/user.key`, stop `x0xd` and wait for it to exit (`x0x stop` returns before shutdown finishes), start `x0xd`, pair the new machine once with any one already-linked machine (`x0x sync enroll <existing_machine_id>` on the new machine and `x0x sync enroll <new_machine_id>` on that one existing machine, since the first owner-sync session requires mutual enrollment), and run `x0x announce --include-user --consent` once on each sending machine. Every other machine learns of the enrollment automatically through owner sync — no extra `sync enroll` is needed on them — and the same steps repeat for each further machine (`x0x sync devices` lists the enrolled set; `x0x sync revoke <MACHINE_ID>` or `x0x owner lose-device <MACHINE_ID>` removes a machine from any one machine).
+
+Trust of the new machine by your other machines is automatic once they hold both its enrollment (by sync) and its owner certificate: same-owner DMs deliver with no `x0x trust set`, no request accept, and no grant. Enrollment alone (and the owner-certificate journal, which records digests only) is not enough; until a recipient holds that certificate, sends fail with `403 reject_unverified_sender`. Today the certificate arrives on a receiving machine via: (1) a consented identity announce (`x0x announce --include-user --consent`) run once on the **sending** machine, or (2) a direct connection between daemons, which is timing-dependent and must not be relied on (waiting or restarting alone does not reliably clear `403 reject_unverified_sender`). Note plainly: `x0x announce --include-user --consent` **publishes your `user_id` and its link to that machine's agent to the whole network on a public topic** (one public disclosure per machine linked), consent persists across restarts, and `x0x announce --withdraw-consent` stops further announces **but cannot erase earlier broadcasts**. Treat this as the current workaround; the private alternative today is `x0x trust set <agent_id> trusted` on each **receiving** machine (no network disclosure, but it is per machine and so does not scale). `x0x trust evaluate` reads the contact list only and shows `Unknown` for your own other machines, which is expected.
+
 ## User-identity consent across restarts (#1107)
 
 An agent includes its user ID and agent certificate in announcements only
 after the user consents: `POST /announce` with `include_user_identity: true`
-and `human_consent: true`. A peer that receives a later announcement without
-the certificate drops the certificate from its cache. Owner trust then fails
-on a peer that holds no ADR 0089 evidence record for that agent.
+and `human_consent: true` (`x0x announce --include-user --consent`). That
+consented announce **publishes your `user_id` and its link to this agent to the
+whole network on a public topic**. A peer that receives a later announcement
+without the certificate drops the certificate from its cache. Owner trust then
+fails on a peer that holds no ADR 0089 evidence record for that agent.
 
 Before #1107 the consent was in memory only. After each restart the daemon
 announced without the identity until someone repeated the consented
@@ -48,8 +56,8 @@ announce. The consent is now durable:
   key is not a production configuration today.
 - A missing, unreadable or damaged record means "not consented". The daemon
   starts.
-- `POST /announce` with `withdraw_consent: true` removes the record and
-  stops the disclosure. See the API reference.
+- `POST /announce` with `withdraw_consent: true` (`x0x announce --withdraw-consent`) removes the record and
+  stops further disclosure, **but cannot erase earlier broadcasts**. See the API reference.
 - An identity announce that is already in flight can reach a peer after
   the anonymous announce of the withdrawal. That peer drops the cached
   certificate at the next anonymous heartbeat (default 600 s).

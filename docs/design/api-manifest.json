@@ -872,6 +872,12 @@
           {
             "cli": "default",
             "in": "body",
+            "name": "adapter",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
             "name": "bin_path",
             "required": false
           },
@@ -906,15 +912,33 @@
             "required": false
           },
           {
-            "cli": "api-only",
+            "cli": "default",
             "in": "body",
             "name": "max_wakes_per_hour",
             "required": false
           },
           {
-            "cli": "api-only",
+            "cli": "default",
             "in": "body",
             "name": "max_wakes_per_day",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "body",
+            "name": "max_foreign_wakes_per_sender_hour",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "body",
+            "name": "max_foreign_wakes_per_sender_day",
+            "required": false
+          },
+          {
+            "cli": "--sender-wake-budget",
+            "in": "body",
+            "name": "foreign_sender_overrides",
             "required": false
           }
         ],
@@ -1768,7 +1792,15 @@
       "method": "GET",
       "path": "/events",
       "request": {
-        "kind": "none"
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "backfill",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
@@ -2378,7 +2410,7 @@
       "request": {
         "fields": [
           {
-            "cli": "bool-value",
+            "cli": "default",
             "in": "body",
             "name": "trust_sender",
             "required": false
@@ -4317,7 +4349,13 @@
             "cli": "json-doc",
             "in": "body",
             "name": "agents",
-            "required": true
+            "required": false
+          },
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "all_own_agents",
+            "required": false
           },
           {
             "cli": "json-doc",

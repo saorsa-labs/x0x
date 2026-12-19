@@ -1016,11 +1016,112 @@ async fn sse_high_water_advances_past_unverified_rows() {
         "{first_text}"
     );
 
+    // While `unannounced` is still unverified, a later verified message from `own`
+    // is delivered immediately without head-of-line blocking on the unverified row.
+    let (while_unverified, _) =
+        rider_dm_from(&own, &local.owner, &rider.sub_hex, "while-unverified");
+    local.deliver(&own, while_unverified).await;
+    let _ = local.state.rider_wake_tx.send(());
+
+    let chunk_unblocked = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text_unblocked = String::from_utf8_lossy(&chunk_unblocked);
+    assert!(
+        text_unblocked.contains(&BASE64.encode(b"while-unverified")),
+        "live SSE must not head-of-line block verified rows behind Unverified row: {text_unblocked}"
+    );
+
     // Now announce the certificate and wake SSE + send a later verified message.
+    // Both the previously-unverified row and the later verified row must arrive on
+    // the already-open stream in row-id order without duplicates.
     local.announce(&unannounced, Some(&user_b)).await;
     let (later, _) = rider_dm_from(&unannounced, &user_b, &rider.sub_hex, "after-cert");
     local.deliver(&unannounced, later).await;
     let _ = local.state.rider_wake_tx.send(());
+
+    let mut combined = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !(combined.contains(&BASE64.encode(b"arrived-before-cert"))
+        && combined.contains(&BASE64.encode(b"after-cert")))
+    {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let chunk = tokio::time::timeout(remaining, stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        combined.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    let idx_before = combined
+        .find(&BASE64.encode(b"arrived-before-cert"))
+        .expect("previously-unverified row delivered on open SSE");
+    let idx_after = combined
+        .find(&BASE64.encode(b"after-cert"))
+        .expect("later verified row delivered on open SSE");
+    assert!(
+        idx_before < idx_after,
+        "previously-unverified row should precede later row: {combined}"
+    );
+
+    // `GET /rider/inbox` (cursor-based) still surfaces all four rows!
+    assert_eq!(
+        bodies(&local.inbox(&rider).await),
+        vec![
+            "seed-row".to_string(),
+            "arrived-before-cert".to_string(),
+            "while-unverified".to_string(),
+            "after-cert".to_string(),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sse_delivers_unverified_row_on_open_stream_when_verified_cert_lands() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let user_b = UserKeypair::generate().unwrap();
+    let unannounced = local.trusted_daemon(None).await;
+
+    // Deliver a rider DM while the sender has no certificate yet, then open SSE.
+    let (payload, _) = rider_dm_from(&unannounced, &user_b, &rider.sub_hex, "arrived-before-cert");
+    local.deliver(&unannounced, payload).await;
+
+    let resp = rider_events_sse(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Query(RiderEventsParams { after_id: None }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+
+    use futures::StreamExt as _;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), stream.next())
+            .await
+            .is_err(),
+        "unverified row must not be emitted before certificate verification"
+    );
+
+    // Landing the verified certificate via discovery upsert emits `VerifiedCertificate`
+    // and wakes the open SSE stream to deliver the deferred row immediately without
+    // any new DM arriving.
+    let cert = AgentCertificate::issue(&user_b, &unannounced.daemon).unwrap();
+    let mut seen = crate::discovered_agent_fixture(0, unix_now_secs(), &[], Some(user_b.user_id()));
+    seen.agent_id = unannounced.id();
+    seen.machine_id = unannounced.machine;
+    seen.agent_public_key = unannounced.daemon.public_key().as_bytes().to_vec();
+    seen.agent_certificate = Some(cert);
+    assert!(
+        local
+            .state
+            .agent
+            .upsert_discovered_agent_for_test(seen)
+            .await
+    );
 
     let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
         .await
@@ -1029,22 +1130,17 @@ async fn sse_high_water_advances_past_unverified_rows() {
         .unwrap();
     let text = String::from_utf8_lossy(&chunk);
     assert!(
-        text.contains(&BASE64.encode(b"after-cert")),
-        "live SSE delivers later verified row: {text}"
-    );
-    assert!(
-        !text.contains(&BASE64.encode(b"arrived-before-cert")),
-        "live SSE high_water advanced past Unverified row: {text}"
+        text.contains(&BASE64.encode(b"arrived-before-cert")),
+        "verified certificate landing must push deferred row on open SSE: {text}"
     );
 
-    // `GET /rider/inbox` (cursor-based) still surfaces all three rows!
-    assert_eq!(
-        bodies(&local.inbox(&rider).await),
-        vec![
-            "seed-row".to_string(),
-            "arrived-before-cert".to_string(),
-            "after-cert".to_string()
-        ]
+    // Subsequent wakeups must not re-deliver the already-emitted row.
+    let _ = local.state.rider_wake_tx.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), stream.next())
+            .await
+            .is_err(),
+        "deferred row must not be duplicated after delivery"
     );
 }
 
@@ -1358,7 +1454,7 @@ async fn pinned_contact_after_restart_uses_evidence_store() {
     let local = Local::at_dir_with_history(dir.path(), owner, false).await;
     let store = local.start_evidence().await;
 
-    let admitted = require_owner_allows_dm(&local.state, &pinned_match.id())
+    let admitted = require_owner_allows_dm(&local.state, &pinned_match.id(), None)
         .await
         .expect("pinned contact matching retained evidence machine must be admitted after restart");
     assert_eq!(admitted, Some(pinned_match.machine));
@@ -1370,7 +1466,7 @@ async fn pinned_contact_after_restart_uses_evidence_store() {
     assert!(!busy);
     assert_eq!(inbound_decision, x0x::trust::TrustDecision::Accept);
 
-    let err = require_owner_allows_dm(&local.state, &pinned_mismatch.id())
+    let err = require_owner_allows_dm(&local.state, &pinned_mismatch.id(), None)
         .await
         .expect_err("pinned contact with mismatched evidence machine must refuse");
     assert_eq!(err.status(), StatusCode::FORBIDDEN);
@@ -1380,7 +1476,7 @@ async fn pinned_contact_after_restart_uses_evidence_store() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["reason"], "target_machine_mismatch");
 
-    let err = require_owner_allows_dm(&local.state, &pinned_missing.id())
+    let err = require_owner_allows_dm(&local.state, &pinned_missing.id(), None)
         .await
         .expect_err("pinned contact with no evidence after restart must refuse");
     assert_eq!(err.status(), StatusCode::FORBIDDEN);
@@ -1392,7 +1488,7 @@ async fn pinned_contact_after_restart_uses_evidence_store() {
 
     // Busy evidence store returns 503 trust_evidence_busy for the pinned contact.
     let _held = store.hold_state_for_testing();
-    let err = require_owner_allows_dm(&local.state, &pinned_match.id())
+    let err = require_owner_allows_dm(&local.state, &pinned_match.id(), None)
         .await
         .expect_err("busy evidence store must return 503 for pinned contact");
     assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1401,4 +1497,589 @@ async fn pinned_contact_after_restart_uses_evidence_store() {
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["reason"], "trust_evidence_busy");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reevaluate_pending_unverified_keeps_row_on_resync_hold() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let user_b = UserKeypair::generate().unwrap();
+    let unannounced = local.trusted_daemon(None).await;
+
+    let (payload, _) = rider_dm_from(&unannounced, &user_b, &rider.sub_hex, "resync-hold-row");
+    local.deliver(&unannounced, payload).await;
+
+    let (rows, _, _, _, deferred) =
+        visible_rows_for_rider_with_deferred(&local.state, &rider.record, 0, 100, None)
+            .await
+            .unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(deferred.len(), 1);
+    let mut pending = BTreeMap::new();
+    insert_pending_unverified(&mut pending, deferred);
+
+    // Announce the cert so re-evaluation reaches the delivery gate, then hold resync.
+    local.announce(&unannounced, Some(&user_b)).await;
+    let saved_set = local.state.agent.revocation_set().read().await.clone();
+    *local.state.agent.revocation_set().write().await =
+        x0x::revocation::RevocationSet::quarantined_carrier(
+            crate::revocation::REVOCATION_CARRIER_V1,
+        );
+    assert_eq!(
+        crate::server::delivery_gate::history_record_delivery_decision(
+            &local.state,
+            &pending.values().next().unwrap().row.record,
+        )
+        .await,
+        crate::server::delivery_gate::DeliveryDecision::ResyncHold
+    );
+
+    let ready_while_held =
+        reevaluate_pending_unverified(&local.state, &rider.record, &mut pending, None).await;
+    assert!(ready_while_held.is_empty());
+    assert_eq!(
+        pending.len(),
+        1,
+        "row must remain pending rather than be dropped on resync hold"
+    );
+
+    // Once the resync hold clears, the row is emitted and removed from pending.
+    *local.state.agent.revocation_set().write().await = saved_set;
+    let ready_after =
+        reevaluate_pending_unverified(&local.state, &rider.record, &mut pending, None).await;
+    assert_eq!(ready_after.len(), 1);
+    assert!(pending.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_unverified_eviction_expiry_and_midstream_revocations() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let user_b = UserKeypair::generate().unwrap();
+    let unannounced = local.trusted_daemon(None).await;
+
+    let (payload, sender_sub) = rider_dm_from(
+        &unannounced,
+        &user_b,
+        &rider.sub_hex,
+        "revoked-while-deferred",
+    );
+    local.deliver(&unannounced, payload).await;
+    let (_, _, _, _, deferred) =
+        visible_rows_for_rider_with_deferred(&local.state, &rider.record, 0, 100, None)
+            .await
+            .unwrap();
+    assert_eq!(deferred.len(), 1);
+    let template = deferred[0].clone();
+
+    // 1. >256 eviction keeps the newest MAX_PENDING_UNVERIFIED_ROWS entries.
+    let mut cap_pending = BTreeMap::new();
+    let total = MAX_PENDING_UNVERIFIED_ROWS + 5;
+    let mut batch = Vec::with_capacity(total);
+    for i in 1..=total {
+        let mut entry = template.clone();
+        entry.row.id = i as i64;
+        batch.push(entry);
+    }
+    insert_pending_unverified(&mut cap_pending, batch);
+    assert_eq!(cap_pending.len(), MAX_PENDING_UNVERIFIED_ROWS);
+    assert_eq!(
+        *cap_pending.keys().next().unwrap(),
+        6,
+        "oldest 5 entries should be evicted"
+    );
+    assert_eq!(*cap_pending.keys().last().unwrap(), total as u64);
+
+    // 2. Age-out at PENDING_UNVERIFIED_MAX_AGE drops stale rows.
+    let mut aged_pending = BTreeMap::new();
+    aged_pending.insert(row_id_u64(template.row.id), template.clone());
+    let ready_aged = reevaluate_pending_unverified_at(
+        &local.state,
+        &rider.record,
+        &mut aged_pending,
+        None,
+        template.deferred_at + PENDING_UNVERIFIED_MAX_AGE,
+        unix_now_secs(),
+        PENDING_UNVERIFIED_MAX_AGE,
+    )
+    .await;
+    assert!(ready_aged.is_empty());
+    assert!(aged_pending.is_empty(), "aged-out row must be evicted");
+
+    // 3. Grant TTL expiry clears pending rows.
+    let mut ttl_pending = BTreeMap::new();
+    ttl_pending.insert(row_id_u64(template.row.id), template.clone());
+    let ready_ttl = reevaluate_pending_unverified_at(
+        &local.state,
+        &rider.record,
+        &mut ttl_pending,
+        None,
+        template.deferred_at,
+        rider.record.expires_at,
+        PENDING_UNVERIFIED_MAX_AGE,
+    )
+    .await;
+    assert!(ready_ttl.is_empty());
+    assert!(ttl_pending.is_empty(), "expired grant must clear pending");
+
+    // 4. Mid-stream `dm:read` scope revocation clears pending rows.
+    let mut scope_pending = BTreeMap::new();
+    scope_pending.insert(row_id_u64(template.row.id), template.clone());
+    let mut without_dm_read = rider.record.clone();
+    without_dm_read.scopes = vec!["inbox:read".to_string()];
+    let ready_scope =
+        reevaluate_pending_unverified(&local.state, &without_dm_read, &mut scope_pending, None)
+            .await;
+    assert!(ready_scope.is_empty());
+    assert!(
+        scope_pending.is_empty(),
+        "removing dm:read must clear pending"
+    );
+
+    // 5. Mid-stream sender sub-agent revocation while deferred drops the row
+    //    even after the sending daemon's certificate lands.
+    let mut rev_pending = BTreeMap::new();
+    rev_pending.insert(row_id_u64(template.row.id), template);
+    let sub_rev = x0x::revocation::RevocationRecord::sign(
+        x0x::revocation::RevokedSubject::Agent(sender_sub.agent_id()),
+        sender_sub.public_key(),
+        sender_sub.secret_key(),
+        unix_now_secs(),
+        Some("sub-revoked".to_string()),
+    )
+    .unwrap();
+    assert!(local
+        .state
+        .agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(sub_rev, None)
+        .unwrap());
+    local.announce(&unannounced, Some(&user_b)).await;
+    let ready_rev =
+        reevaluate_pending_unverified(&local.state, &rider.record, &mut rev_pending, None).await;
+    assert!(ready_rev.is_empty());
+    assert!(
+        rev_pending.is_empty(),
+        "revoked sender must drop deferred row"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_rider_sse_ignores_unrelated_verified_certificates() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let user_b = UserKeypair::generate().unwrap();
+    let sender_a = local.trusted_daemon(None).await;
+    let unrelated_b = Remote::new();
+
+    let (payload, _) = rider_dm_from(&sender_a, &user_b, &rider.sub_hex, "arrived-from-a");
+    local.deliver(&sender_a, payload).await;
+
+    let resp = rider_events_sse(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Query(RiderEventsParams { after_id: None }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+
+    use futures::StreamExt as _;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), stream.next())
+            .await
+            .is_err(),
+        "deferred row must wait for sender_a cert"
+    );
+
+    // Upsert a verified cert for unrelated agent B: SSE must ignore it and emit nothing.
+    let cert_b = AgentCertificate::issue(&user_b, &unrelated_b.daemon).unwrap();
+    let mut seen_b =
+        crate::discovered_agent_fixture(0, unix_now_secs(), &[], Some(user_b.user_id()));
+    seen_b.agent_id = unrelated_b.id();
+    seen_b.machine_id = unrelated_b.machine;
+    seen_b.agent_public_key = unrelated_b.daemon.public_key().as_bytes().to_vec();
+    seen_b.agent_certificate = Some(cert_b);
+    assert!(
+        local
+            .state
+            .agent
+            .upsert_discovered_agent_for_test(seen_b)
+            .await
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), stream.next())
+            .await
+            .is_err(),
+        "unrelated verified certificate must not emit or disturb deferred row"
+    );
+
+    // Now upsert sender_a's verified cert: deferred row arrives immediately.
+    let cert_a = AgentCertificate::issue(&user_b, &sender_a.daemon).unwrap();
+    let mut seen_a =
+        crate::discovered_agent_fixture(0, unix_now_secs(), &[], Some(user_b.user_id()));
+    seen_a.agent_id = sender_a.id();
+    seen_a.machine_id = sender_a.machine;
+    seen_a.agent_public_key = sender_a.daemon.public_key().as_bytes().to_vec();
+    seen_a.agent_certificate = Some(cert_a);
+    assert!(
+        local
+            .state
+            .agent
+            .upsert_discovered_agent_for_test(seen_a)
+            .await
+    );
+
+    let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&chunk);
+    assert!(
+        text.contains(&BASE64.encode(b"arrived-from-a")),
+        "matching verified certificate must deliver deferred row: {text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_unverified_cap_256_age_out_10m_and_reinsert_preserves_deferred_at() {
+    assert_eq!(MAX_PENDING_UNVERIFIED_ROWS, 256);
+    assert_eq!(PENDING_UNVERIFIED_MAX_AGE, Duration::from_secs(600));
+
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let user_b = UserKeypair::generate().unwrap();
+    let unannounced = local.trusted_daemon(None).await;
+
+    let (payload, _) = rider_dm_from(&unannounced, &user_b, &rider.sub_hex, "cap-age-row");
+    local.deliver(&unannounced, payload).await;
+    let (_, _, _, _, deferred) =
+        visible_rows_for_rider_with_deferred(&local.state, &rider.record, 0, 100, None)
+            .await
+            .unwrap();
+    assert_eq!(deferred.len(), 1);
+    let template = deferred[0].clone();
+    let orig_deferred_at = template.deferred_at;
+
+    // 1. Inserting 261 rows enforces the 256-row cap by evicting the oldest 5 rows.
+    let mut pending = BTreeMap::new();
+    let total = 261usize;
+    let mut batch = Vec::with_capacity(total);
+    for i in 1..=total {
+        let mut entry = template.clone();
+        entry.row.id = i as i64;
+        batch.push(entry);
+    }
+    insert_pending_unverified(&mut pending, batch);
+    assert_eq!(pending.len(), 256);
+    assert_eq!(*pending.keys().next().unwrap(), 6);
+    assert_eq!(*pending.keys().last().unwrap(), 261);
+
+    // 2. Re-inserting an existing key does not refresh `deferred_at`.
+    let mut refreshed = template.clone();
+    refreshed.row.id = 6;
+    refreshed.deferred_at = orig_deferred_at + Duration::from_secs(300);
+    insert_pending_unverified(&mut pending, vec![refreshed]);
+    assert_eq!(
+        pending.get(&6).unwrap().deferred_at,
+        orig_deferred_at,
+        "re-inserting an existing key must preserve its original deferred_at"
+    );
+
+    // 3. Before 10 minutes (599s), row 6 remains pending; at 10 minutes (600s), it ages out
+    //    and is not delivered even if the sender cert arrives afterward.
+    let mut age_pending = BTreeMap::new();
+    let mut tracked = template.clone();
+    tracked.row.id = 6;
+    insert_pending_unverified(&mut age_pending, vec![tracked]);
+    let before_expiry = reevaluate_pending_unverified_at(
+        &local.state,
+        &rider.record,
+        &mut age_pending,
+        None,
+        orig_deferred_at + Duration::from_secs(599),
+        unix_now_secs(),
+        PENDING_UNVERIFIED_MAX_AGE,
+    )
+    .await;
+    assert!(before_expiry.is_empty());
+    assert!(age_pending.contains_key(&6));
+
+    let at_expiry = reevaluate_pending_unverified_at(
+        &local.state,
+        &rider.record,
+        &mut age_pending,
+        None,
+        orig_deferred_at + Duration::from_secs(600),
+        unix_now_secs(),
+        PENDING_UNVERIFIED_MAX_AGE,
+    )
+    .await;
+    assert!(at_expiry.is_empty());
+    assert!(
+        !age_pending.contains_key(&6),
+        "row must age out after 10 minutes"
+    );
+
+    local.announce(&unannounced, Some(&user_b)).await;
+    let after_cert =
+        reevaluate_pending_unverified(&local.state, &rider.record, &mut age_pending, None).await;
+    assert!(after_cert.is_empty());
+}
+
+#[tokio::test]
+async fn rider_dm_same_owner_enrolled_without_cert_is_hidden_then_visible_after_cert() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let remote = Remote::new();
+    local.enroll(&remote).await;
+    local.bind(&remote).await;
+    local
+        .set_trust(&remote, x0x::contacts::TrustLevel::Trusted)
+        .await;
+    local.announce(&remote, None).await;
+
+    let (payload, _) = rider_dm_from(&remote, &local.owner, &rider.sub_hex, "missing-cert-dm");
+    local.deliver(&remote, payload).await;
+
+    assert!(local.inbox(&rider).await.is_empty());
+
+    let stored = local
+        .state
+        .agent
+        .history()
+        .unwrap()
+        .store()
+        .query(&HistoryQuery {
+            scope: Some(Scope::Dm(remote.hex())),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+
+    let reason = rider_dm_hide_reason_for_row(&local.state, &rider.record, &stored[0]).await;
+    assert_eq!(reason, Some(RiderDmHideReason::SenderOwnerUnverified));
+    assert_eq!(
+        reason.unwrap().remedy(),
+        Some("run 'x0x announce --include-user --consent' on the sending machine")
+    );
+
+    local.announce(&remote, Some(&local.owner)).await;
+    let reason_after = rider_dm_hide_reason_for_row(&local.state, &rider.record, &stored[0]).await;
+    assert_eq!(reason_after, None);
+    let visible = local.inbox(&rider).await;
+    assert_eq!(bodies(&visible), vec!["missing-cert-dm".to_string()]);
+}
+
+#[tokio::test]
+async fn rider_dm_uppercase_hex_target_is_visible() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let own = local.same_owner_daemon().await;
+    let upper_target = rider.sub_hex.to_ascii_uppercase();
+
+    let (payload, _) = rider_dm_from(&own, &local.owner, &upper_target, "uppercase-target");
+    local.deliver(&own, payload).await;
+
+    let visible = local.inbox(&rider).await;
+    assert_eq!(bodies(&visible), vec!["uppercase-target".to_string()]);
+    assert_eq!(visible[0]["addressed_to_me"], true);
+
+    // Outbound normalization in `rider_dm_send`: uppercase inputs normalize to
+    // lowercase inside `RiderDmEnvelope` and `rider_provenance.scope`.
+    let moved = MachineId([0x89; 32]);
+    let stamp = x0x::dm::now_unix_ms();
+    let caps = x0x::dm::DmCapabilities::v3_durable_gossip_ready(vec![1; 1184]);
+    assert!(local
+        .state
+        .agent
+        .capability_store()
+        .insert(own.id(), moved, caps, stamp));
+    let _resp = rider_dm_send(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Json(RiderDmSendRequest {
+            daemon_agent_id: own.hex().to_ascii_uppercase(),
+            target_sub_agent_id: upper_target.clone(),
+            body: "normalized-outbound".to_string(),
+        }),
+    )
+    .await;
+    local.drain_history().await;
+    let outbound = local
+        .state
+        .agent
+        .history()
+        .unwrap()
+        .store()
+        .query(&HistoryQuery {
+            scope: Some(Scope::Dm(own.hex())),
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.record.direction == x0x::history::Direction::Outbound)
+        .collect::<Vec<_>>();
+    assert_eq!(outbound.len(), 1);
+    let env: RiderDmEnvelope = serde_json::from_slice(&outbound[0].record.payload).unwrap();
+    assert_eq!(env.target_sub_agent_id, rider.sub_hex);
+    assert_eq!(env.rider_provenance.scope, format!("dm:{}", rider.sub_hex));
+}
+
+#[tokio::test]
+async fn rider_dm_send_rejects_target_equal_to_daemon_id() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let daemon_hex = local.hex();
+
+    for (d, s) in [
+        (daemon_hex.clone(), daemon_hex.clone()),
+        (daemon_hex.to_ascii_uppercase(), daemon_hex),
+    ] {
+        let resp = rider_dm_send(
+            State(Arc::clone(&local.state)),
+            axum::extract::Extension(rider.actor.clone()),
+            Json(RiderDmSendRequest {
+                daemon_agent_id: d,
+                target_sub_agent_id: s,
+                body: "should-reject".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let err = body["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("target_sub_agent_id cannot equal daemon_agent_id"),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rider_dm_different_rider_target_stays_hidden() {
+    let local = Local::new().await;
+    let rider_a = local.rider().await;
+    let rider_b = local.rider().await;
+    let own = local.same_owner_daemon().await;
+
+    let (for_b, _) = rider_dm_from(&own, &local.owner, &rider_b.sub_hex, "for-rider-b");
+    local.deliver(&own, for_b).await;
+
+    let unknown_sub = "ef".repeat(32);
+    let (for_unknown, _) = rider_dm_from(&own, &local.owner, &unknown_sub, "for-unknown-rider");
+    local.deliver(&own, for_unknown).await;
+
+    assert!(local.inbox(&rider_a).await.is_empty());
+    let b_items = local.inbox(&rider_b).await;
+    assert_eq!(bodies(&b_items), vec!["for-rider-b".to_string()]);
+
+    let rows = local
+        .state
+        .agent
+        .history()
+        .unwrap()
+        .store()
+        .query(&HistoryQuery {
+            scope: Some(Scope::Dm(own.hex())),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+
+    let reasons: Vec<_> = futures::future::join_all(
+        rows.iter()
+            .map(|r| rider_dm_hide_reason_for_row(&local.state, &rider_a.record, r)),
+    )
+    .await;
+    assert!(reasons.contains(&Some(RiderDmHideReason::OtherRiderTarget)));
+    assert!(reasons.contains(&Some(RiderDmHideReason::UnknownTargetSubAgent)));
+    assert_eq!(
+        RiderDmHideReason::UnknownTargetSubAgent.remedy(),
+        Some("target_sub_agent_id does not match any rider on this daemon")
+    );
+}
+
+#[tokio::test]
+async fn rider_dm_ack_by_msg_id_keeps_earlier_unread_dm_visible() {
+    let local = Local::new().await;
+    let group_id = "g-ack-msgid-dm".to_string();
+    let rider = local.rider_with_groups(vec![group_id.clone()]).await;
+    let own = local.same_owner_daemon().await;
+
+    let (dm_payload, _) = rider_dm_from(&own, &local.owner, &rider.sub_hex, "earlier-dm");
+    local.deliver(&own, dm_payload).await;
+
+    let group_msg = x0x::groups::GroupPublicMessage::sign(
+        group_id.clone(),
+        "state".to_string(),
+        1,
+        &own.daemon,
+        None,
+        x0x::groups::GroupPublicMessageKind::Chat,
+        "later-group-msg".to_string(),
+        x0x::dm::now_unix_ms(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let group_msg_id = group_msg.msg_id();
+    local
+        .state
+        .agent
+        .history()
+        .unwrap()
+        .record_committed(x0x::history::HistoryRecord {
+            msg_id: x0x::history::HistoryRecord::compute_msg_id(
+                Some(&serde_json::to_vec(&group_msg).unwrap()),
+                group_msg.body.as_bytes(),
+            ),
+            scope: Scope::Group(group_id),
+            author_agent: Some(own.hex()),
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: i64::try_from(x0x::dm::now_unix_ms()).unwrap(),
+            seen_at_ms: i64::try_from(x0x::dm::now_unix_ms()).unwrap(),
+            direction: x0x::history::Direction::Inbound,
+            content_type: "text/plain".to_string(),
+            payload: group_msg.body.as_bytes().to_vec(),
+            signed_artifact: Some(serde_json::to_vec(&group_msg).unwrap()),
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        })
+        .await
+        .unwrap();
+
+    let before = local.inbox(&rider).await;
+    assert_eq!(
+        bodies(&before),
+        vec!["earlier-dm".to_string(), "later-group-msg".to_string()]
+    );
+    let group_row_id = before[1]["id"].as_u64().unwrap();
+
+    local
+        .state
+        .rider_inbox
+        .ack_msg_ids(
+            &rider.sub_hex,
+            &[(group_msg_id, group_row_id)],
+            x0x::dm::now_unix_ms(),
+        )
+        .unwrap();
+
+    let after = local.inbox(&rider).await;
+    assert_eq!(bodies(&after), vec!["earlier-dm".to_string()]);
 }

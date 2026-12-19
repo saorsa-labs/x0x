@@ -195,7 +195,8 @@ jobs:
       matrix:
         include:
           - platform: linux-x64-gnu
-            os: ubuntu-latest
+            # Pinned: the install.sh glibc floor (2.39) is this image's glibc.
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             cross: false
             archive: tar.gz
@@ -802,6 +803,37 @@ jobs:
               --detach-sign --armor --output "${archive}.asc" "$archive" <<< "$GPG_PASSPHRASE"
           done
 
+      - name: Prepare release-pinned install.sh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::RELEASE_TAG '$RELEASE_TAG' is not a valid vX.Y.Z release tag"
+            exit 1
+          fi
+          mkdir -p release-files
+          python3 - "$RELEASE_TAG" <<'PY'
+          import sys
+          from pathlib import Path
+
+          tag = sys.argv[1]
+          src = Path("scripts/install.sh").read_text(encoding="utf-8")
+          placeholder = "@X0X_INSTALL_TAG@"
+          count = src.count(placeholder)
+          if count != 1:
+              raise SystemExit(
+                  f"expected exactly 1 occurrence of {placeholder!r} in scripts/install.sh, found {count}"
+              )
+          dst = Path("release-files/install.sh")
+          dst.write_text(src.replace(placeholder, tag, 1), encoding="utf-8")
+          dst.chmod(0o755)
+          PY
+          bash -n release-files/install.sh
+          sh -n release-files/install.sh
+          (cd release-files && sha256sum install.sh > install.sh.sha256)
+          (cd release-files && sha256sum -c install.sh.sha256)
+
       - name: Collect all release files
         run: |
           mkdir -p release-files
@@ -854,6 +886,11 @@ jobs:
 
             ### Installation
 
+            **macOS & Linux:**
+            ```bash
+            curl -sfL https://github.com/saorsa-labs/x0x/releases/download/${{ github.ref_name }}/install.sh | sh
+            ```
+
             **Rust:** crates.io publishing is paused (#2365). Depend on this release's tag:
             ```toml
             x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "${{ github.ref_name }}" }
@@ -892,6 +929,12 @@ jobs:
             ### Verify SHA-256 Checksums
 
             ```bash
+            # Download and verify the installer before running it
+            curl -sfLO https://github.com/saorsa-labs/x0x/releases/download/${{ github.ref_name }}/install.sh
+            curl -sfLO https://github.com/saorsa-labs/x0x/releases/download/${{ github.ref_name }}/install.sh.sha256
+            sha256sum -c install.sh.sha256
+
+            # Verify a downloaded release archive (with its .sha256 file alongside)
             sha256sum -c x0x-linux-x64-gnu.tar.gz.sha256
             ```
 

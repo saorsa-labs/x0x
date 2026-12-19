@@ -334,6 +334,16 @@ const CLIENT_ENFORCED_REQUIRED: &[(&str, &str, &str, &str)] = &[
         "q",
         "src/cli/commands/history.rs::split_search_args (clap's mandatory first positional becomes `q` when no second positional is given)",
     ),
+    // `x0x harness status` is a two-form command: bare `x0x harness status`
+    // lists enrolled harnesses, while `--as <LABEL> <STATE>` posts to
+    // `POST /rider/status`. Mutual clap `requires` and the pre-dispatch
+    // match guarantee `state` is never absent when posting.
+    (
+        "POST",
+        "/rider/status",
+        "state",
+        "src/bin/x0x.rs::HarnessSub::Status (clap mutual `requires` on `--as` and `<STATE>` + pre-dispatch bail)",
+    ),
 ];
 
 /// WHY (review r3, item 1): registry `required` must match clap's own
@@ -1224,8 +1234,16 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
 const API_ONLY_FIELDS: &[(&str, &str, &str)] = &[
     ("PATCH", "/task-lists/:id/tasks/:tid", "to_agent"),
     ("POST", "/owner/harnesses", "wake_delay_secs"),
-    ("POST", "/owner/harnesses", "max_wakes_per_hour"),
-    ("POST", "/owner/harnesses", "max_wakes_per_day"),
+    (
+        "POST",
+        "/owner/harnesses",
+        "max_foreign_wakes_per_sender_hour",
+    ),
+    (
+        "POST",
+        "/owner/harnesses",
+        "max_foreign_wakes_per_sender_day",
+    ),
     ("GET", "/rider/inbox", "after_id"),
     ("GET", "/rider/inbox", "scope"),
     ("GET", "/rider/inbox", "include_acked"),

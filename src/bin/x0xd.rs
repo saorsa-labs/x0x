@@ -138,7 +138,29 @@ fn resolve_instance_startup(
     Ok((instance_name, connect_acl_path))
 }
 
-fn main() -> anyhow::Result<()> {
+fn exit_status_for_error(err: &anyhow::Error) -> u8 {
+    if x0x::server::is_owner_mismatch_error(err) {
+        x0x::server::EXIT_CODE_CONFIG_ERROR
+    } else {
+        1
+    }
+}
+
+fn exit_code_for_error(err: &anyhow::Error) -> std::process::ExitCode {
+    std::process::ExitCode::from(exit_status_for_error(err))
+}
+
+fn main() -> std::process::ExitCode {
+    match run_main() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            exit_code_for_error(&err)
+        }
+    }
+}
+
+fn run_main() -> anyhow::Result<()> {
     if let Some(result) = x0x::upgrade::verification_probe::run_if_requested(x0x::VERSION) {
         return result;
     }
@@ -361,9 +383,7 @@ async fn run_daemon() -> anyhow::Result<()> {
     if let Some(ref name) = instance_name {
         let default_data_dir = x0x::server::default_data_dir();
         if config.data_dir == default_data_dir {
-            config.data_dir = dirs::data_dir()
-                .map(|d| d.join(format!("x0x-{}", name.as_str())))
-                .unwrap_or_else(|| PathBuf::from(format!("/var/lib/x0x-{}", name.as_str())));
+            config.data_dir = x0x::server::default_data_dir_for_instance(Some(name.as_str()));
         }
         if config.api_address == x0x::server::default_api_address() {
             config.api_address = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -953,7 +973,7 @@ fn open_file_sink(
 ///
 /// Filter resolution order:
 /// 1. `RUST_LOG` env var if set (supports targets like `ant_quic=debug,x0x=info`)
-/// 2. Falls back to the `log_level` config value applied as a global directive
+/// 2. Falls back to `log_flush::default_filter_directive` for the `log_level` config value
 ///
 /// The effective filter string is logged at startup so operators can verify
 /// what ended up active.
@@ -962,23 +982,18 @@ fn open_file_sink(
 fn init_logging(level: &str, format: &str, data_dir: &Path) -> Result<Vec<log_flush::LogGuard>> {
     use tracing_subscriber::EnvFilter;
 
-    let fallback = level.to_lowercase();
-    let fallback_directive = match fallback.as_str() {
-        "trace" | "debug" | "info" | "warn" | "error" => fallback.as_str(),
-        // Unknown values fall back to the privacy-preserving default (#85).
-        _ => "warn",
-    };
+    let fallback_directive = log_flush::default_filter_directive(level);
 
     let (filter, source) = match std::env::var("RUST_LOG") {
         Ok(val) if !val.trim().is_empty() => match EnvFilter::try_new(&val) {
             Ok(f) => (f, format!("RUST_LOG={val}")),
             Err(e) => (
-                EnvFilter::new(fallback_directive),
+                EnvFilter::new(&fallback_directive),
                 format!("RUST_LOG invalid ({e}), falling back to {fallback_directive}"),
             ),
         },
         _ => (
-            EnvFilter::new(fallback_directive),
+            EnvFilter::new(&fallback_directive),
             format!("config log_level={fallback_directive}"),
         ),
     };
@@ -1622,5 +1637,34 @@ mod tests {
         for i in 0..5 {
             assert!(contents.contains(&format!("audit-line-{i}-payload-xxxxxxxx")));
         }
+    }
+
+    #[test]
+    fn exit_code_maps_owner_mismatch_to_78_and_other_errors_to_1() {
+        let mismatch = anyhow::Error::new(x0x::server::OwnerMismatchError {
+            recorded_owner: "aa".repeat(32),
+            key_path: PathBuf::from("/tmp/user.key"),
+            loaded_user_id: "bb".repeat(32),
+        });
+        assert_eq!(exit_status_for_error(&mismatch), 78);
+        assert_eq!(
+            format!("{:?}", exit_code_for_error(&mismatch)),
+            format!("{:?}", std::process::ExitCode::from(78))
+        );
+
+        let wrapped = anyhow::Error::new(x0x::server::OwnerMismatchError {
+            recorded_owner: "aa".repeat(32),
+            key_path: PathBuf::from("/tmp/user.key"),
+            loaded_user_id: "bb".repeat(32),
+        })
+        .context("startup failed");
+        assert_eq!(exit_status_for_error(&wrapped), 78);
+
+        let other = anyhow::anyhow!("other startup failure");
+        assert_eq!(exit_status_for_error(&other), 1);
+        assert_eq!(
+            format!("{:?}", exit_code_for_error(&other)),
+            format!("{:?}", std::process::ExitCode::from(1))
+        );
     }
 }

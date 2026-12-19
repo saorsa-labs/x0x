@@ -489,10 +489,72 @@ fn doctor_fallback_without_x0xd() {
         port_file.display()
     );
 
+    #[cfg(not(target_os = "linux"))]
+    fn assert_supervisor_json(supervisor: &serde_json::Value) {
+        assert_eq!(
+            supervisor,
+            &serde_json::json!({
+                "detail": "not checked on this platform",
+                "evidence": { "checked": false, "platform": std::env::consts::OS },
+                "status": "ok",
+            })
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_supervisor_json(supervisor: &serde_json::Value) {
+        let status = supervisor["status"].as_str();
+        assert!(
+            matches!(status, Some("ok" | "warn")),
+            "supervisor status must be ok or warn, got: {supervisor}"
+        );
+        let detail = supervisor["detail"].as_str().unwrap_or("");
+        assert!(
+            !detail.is_empty(),
+            "supervisor detail must be non-empty: {supervisor}"
+        );
+        assert!(
+            supervisor["evidence"].is_object(),
+            "supervisor evidence must be an object: {supervisor}"
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn assert_supervisor_text_line(line: &str) {
+        assert!(
+            !line.contains('\n'),
+            "unexpected multiline supervisor: {line:?}"
+        );
+        assert_eq!(line, "Supervisor: OK — not checked on this platform");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_supervisor_text_line(line: &str) {
+        assert!(
+            !line.contains('\n'),
+            "unexpected multiline supervisor: {line:?}"
+        );
+        let suffix = line
+            .strip_prefix("Supervisor: OK — ")
+            .or_else(|| line.strip_prefix("Supervisor: WARN — "))
+            .unwrap_or_else(|| panic!("supervisor line must be OK or WARN, got: {line:?}"));
+        assert!(
+            !suffix.is_empty(),
+            "supervisor detail must be non-empty: {line:?}"
+        );
+    }
+
     let output = fixture.run(&["--name", "nobody", "--json", "doctor"], "", &[]);
     assert_eq!(output.status.code(), Some(1));
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON value");
+    let mut report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON value");
     let skipped = serde_json::json!({"detail": "skipped: daemon unreachable", "status": "fail"});
+    let supervisor = report
+        .as_object_mut()
+        .expect("JSON object")
+        .remove("supervisor")
+        .expect("supervisor field");
+    assert_supervisor_json(&supervisor);
     assert_eq!(
         report,
         serde_json::json!({
@@ -510,12 +572,16 @@ fn doctor_fallback_without_x0xd() {
 
     let output = fixture.run(&["--name", "nobody", "doctor"], "", &[]);
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        text(&output.stdout),
-        format!(
-            "Running diagnostics...\n\nConnectivity: FAIL — {unreachable}\nKey health: FAIL — skipped: daemon unreachable\nStore integrity: FAIL — skipped: daemon unreachable\nUpgrade: FAIL — skipped: daemon unreachable\n\nDiagnostics complete with failures.\n"
-        )
+    let stdout = text(&output.stdout);
+    let prefix = format!(
+        "Running diagnostics...\n\nConnectivity: FAIL — {unreachable}\nKey health: FAIL — skipped: daemon unreachable\nStore integrity: FAIL — skipped: daemon unreachable\nUpgrade: FAIL — skipped: daemon unreachable\n"
     );
+    let suffix = "\n\nDiagnostics complete with failures.\n";
+    let supervisor_line = stdout
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_suffix(suffix))
+        .unwrap_or_else(|| panic!("unexpected doctor output: {stdout:?}"));
+    assert_supervisor_text_line(supervisor_line);
     assert_eq!(
         text(&output.stderr),
         format!("{note}error: doctor detected failures\n")
@@ -528,7 +594,14 @@ fn doctor_fallback_without_x0xd() {
     );
     let output = fixture.run(&["--json", "doctor"], "", &[]);
     assert_eq!(output.status.code(), Some(1));
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON value");
+    let mut report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON value");
+    let supervisor = report
+        .as_object_mut()
+        .expect("JSON object")
+        .remove("supervisor")
+        .expect("supervisor field");
+    assert_supervisor_json(&supervisor);
     assert_eq!(
         report,
         serde_json::json!({

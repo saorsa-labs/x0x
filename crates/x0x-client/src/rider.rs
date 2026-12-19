@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use x0x_api::harness::{RIDER_INBOX_DEFAULT_LIMIT, RIDER_INBOX_MAX_LIMIT};
 use x0x_identity::identity::AgentKeypair;
 use x0x_identity::rider::sign_rider_delegation_v2;
 
@@ -386,6 +387,21 @@ impl RiderClient {
         Ok(val)
     }
 
+    pub async fn get_inbox(&mut self, limit: Option<usize>) -> Result<serde_json::Value> {
+        let clamped = limit
+            .unwrap_or(RIDER_INBOX_DEFAULT_LIMIT)
+            .clamp(1, RIDER_INBOX_MAX_LIMIT);
+        self.get_json(&format!("/rider/inbox?limit={clamped}"))
+            .await
+    }
+
+    /// Open the `/rider/events` SSE stream, optionally starting after `after_id`.
+    ///
+    /// SSE `id:` values on `/rider/events` are **not** guaranteed monotonic:
+    /// deferred `Unverified` rows keep their original history row id when
+    /// emitted after newer rows once the sending daemon's certificate
+    /// verifies. Callers that resume using the highest observed `id:` can skip
+    /// late-verified rows and should reconcile via [`Self::get_inbox`].
     pub async fn get_events_stream(&mut self, after_id: Option<u64>) -> Result<reqwest::Response> {
         self.maybe_auto_refresh().await?;
         let mut url = format!("{}/rider/events", self.base_url);
@@ -544,6 +560,177 @@ mod tests {
         assert!(
             dbg.contains("token: \"<hidden>\""),
             "Debug output must redact token as <hidden>: {dbg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rider_client_get_inbox_clamps_limit_to_server_cap() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                recorded_srv.lock().unwrap().push(path);
+                let body = r#"{"ok":true,"cursor":0,"count":0,"items":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        save_local_state(dir.path(), &sample_state("claude", 7, 2)).expect("save state");
+        save_rider_token(dir.path(), "claude", "tok").expect("save token");
+        let mut rc =
+            RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "claude")
+                .expect("open rider client");
+
+        rc.get_inbox(Some(200)).await.unwrap();
+        rc.get_inbox(Some(0)).await.unwrap();
+        rc.get_inbox(None).await.unwrap();
+        srv.await.unwrap();
+
+        let paths = recorded.lock().unwrap().clone();
+        assert_eq!(
+            paths,
+            vec![
+                format!("/rider/inbox?limit={RIDER_INBOX_MAX_LIMIT}"),
+                "/rider/inbox?limit=1".to_string(),
+                format!("/rider/inbox?limit={RIDER_INBOX_DEFAULT_LIMIT}"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn rider_client_inbox_and_ack_contract_and_network_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = sock.read(&mut tmp).await.expect("read");
+                    assert!(n > 0, "unexpected EOF before headers");
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = sock.read(&mut tmp).await.expect("read body");
+                    assert!(n > 0, "unexpected EOF in body");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let req_line = head.lines().next().unwrap_or("").to_string();
+                let auth_ok = head
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer rider-tok-123"));
+                assert!(auth_ok, "missing rider bearer auth in:\n{head}");
+                let body =
+                    String::from_utf8_lossy(&buf[header_end..header_end + content_len]).to_string();
+                captured.push((req_line.clone(), body));
+
+                let resp_json = if req_line.starts_with("GET /rider/inbox") {
+                    r#"{"ok":true,"cursor":0,"count":1,"items":[{"id":9}]}"#
+                } else if req_line.starts_with("POST /rider/inbox/ack ") {
+                    r#"{"ok":true,"cursor":9,"acked_msg_ids":0}"#
+                } else {
+                    panic!("unexpected request line: {req_line}");
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+            captured
+        });
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        save_local_state(dir.path(), &sample_state("claude", 7, 2)).expect("save state");
+        save_rider_token(dir.path(), "claude", "rider-tok-123").expect("save token");
+
+        let mut rc =
+            RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "claude")
+                .expect("open rider client");
+
+        let inbox = rc
+            .get_json("/rider/inbox?limit=10")
+            .await
+            .expect("get inbox");
+        assert_eq!(inbox["items"][0]["id"], 9);
+
+        let ack = rc
+            .post_json("/rider/inbox/ack", &serde_json::json!({ "up_to_id": 9 }))
+            .await
+            .expect("post ack");
+        assert_eq!(ack["cursor"], 9);
+
+        let captured = server.await.expect("server join");
+        assert!(captured[0].0.starts_with("GET /rider/inbox?limit=10 "));
+        assert!(captured[1].0.starts_with("POST /rider/inbox/ack "));
+        let ack_body: serde_json::Value = serde_json::from_str(&captured[1].1).expect("ack json");
+        assert_eq!(ack_body["up_to_id"], 9);
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let dead_addr = dead_listener.local_addr().expect("addr");
+        drop(dead_listener);
+        let mut dead_rc = RiderClient::open_in(
+            dir.path().to_path_buf(),
+            format!("http://{dead_addr}"),
+            "claude",
+        )
+        .expect("open dead rider client");
+        let err = dead_rc
+            .post_json("/rider/inbox/ack", &serde_json::json!({ "up_to_id": 9 }))
+            .await
+            .expect_err("closed port must return error");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("request failed")
+                || msg.contains("Connection refused")
+                || msg.contains("connect"),
+            "unexpected network failure error: {msg}"
         );
     }
 }

@@ -281,7 +281,7 @@ async fn run_x0x_allow_failure(
 }
 
 /// Contract shape of the bundle: pretty JSON with the pinned envelope,
-/// the redacted /health body and the four doctor checks. The presence
+/// the redacted /health body and the doctor checks. The presence
 /// assertions keep the absence scan non-vacuous — they prove the bundle
 /// really diagnosed this fixture daemon.
 fn assert_bundle_shape(label: &str, bytes: &[u8]) {
@@ -308,7 +308,13 @@ fn assert_bundle_shape(label: &str, bytes: &[u8]) {
         doctor["ok"].is_boolean(),
         "{label}: doctor.ok must be a bool"
     );
-    for check in ["connectivity", "key_health", "store_integrity", "upgrade"] {
+    for check in [
+        "connectivity",
+        "key_health",
+        "store_integrity",
+        "upgrade",
+        "supervisor",
+    ] {
         assert!(
             doctor[check]["status"].is_string(),
             "{label}: doctor.{check}.status must be a string — got {}",

@@ -14,16 +14,16 @@ No root or sudo is required.
 
 ## Install
 
-Primary install command:
+Primary install command (latest release):
 
 ```bash
-curl -sfL https://x0x.md | sh
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh
 ```
 
-GitHub fallback:
+Pinned release (replace `vX.Y.Z` with a release tag; `install.sh.sha256` is published beside it):
 
 ```bash
-curl -sfL https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.sh | sh
+curl -sfL https://github.com/saorsa-labs/x0x/releases/download/vX.Y.Z/install.sh | sh
 ```
 
 ## Useful install modes
@@ -31,29 +31,29 @@ curl -sfL https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install
 Download and verify only; install nothing:
 
 ```bash
-curl -sfL https://x0x.md | sh -s -- --verify-only
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --verify-only
 ```
 
 Install, start, and configure autostart:
 
 ```bash
-curl -sfL https://x0x.md | sh -s -- --autostart
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --autostart
 ```
 
 Install for a named instance:
 
 ```bash
-curl -sfL https://x0x.md | sh -s -- --name alice
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --name alice
 ```
 
 ## What the installer does
 
 The current installer:
 
-1. Detects platform (`linux-x64-gnu`, `linux-arm64-gnu`, `macos-x64`, `macos-arm64`)
-2. Resolves the latest release tag through the GitHub API. Every file is
+1. Detects platform (`linux-x64-gnu`, `linux-x64-musl`, `linux-arm64-gnu`, `macos-x64`, `macos-arm64`); Linux x64 hosts older than glibc 2.39 (Debian 12, Ubuntu 22.04, RHEL 9) and musl hosts such as Alpine get the static `linux-x64-musl` build, and Linux aarch64 requires glibc 2.18+
+2. Uses the tag baked into a release-attached `install.sh` (or, for an unstamped checkout, resolves the latest release tag through the GitHub API). Every file is
    then downloaded from that one tag. If the API is unreachable or
-   rate-limited, the install stops.
+   rate-limited on an unstamped run, the install stops.
 3. Checks the archive SHA-256 against the sidecar checksum.
 4. When `gpg` is present, checks the GPG signature against the pinned
    Saorsa Labs release key.
@@ -188,8 +188,10 @@ For the full verification flow, see [verify.md](verify.md).
 
 `--autostart` configures a user-level service:
 
-- Linux: systemd user service
-- macOS: launchd user agent
+- Linux: systemd user service (sets `RestartPreventExitStatus=78` so `x0xd` exit `78` on an `owner.json`/`user.key` mismatch stops instead of crash-looping; re-run `x0x autostart` to refresh an existing `X0X_TEMPLATE_VERSION=1` user unit while keeping custom `Environment` / `EnvironmentFile` lines)
+- macOS: launchd user agent (`KeepAlive` has no exit-status exclusion, so launchd still restarts on exit `78`)
+
+On Linux hosts without a running systemd user session (such as containers or WSL without systemd), `install.sh --autostart` warns, prints the manual start command, and finishes cleanly while leaving `x0xd` running.
 
 You can also configure this later with:
 
@@ -227,7 +229,7 @@ Each named instance has **two** directories. Both belong to the identity:
 
 To back up, move or remove one instance:
 
-1. Stop it: `x0x stop --name alice`.
+1. Stop it: `x0x stop --name alice`, and wait for the `x0xd` process to exit (`x0x stop` returns before shutdown finishes).
 2. Copy, move or delete **both** directories.
 
 If you delete only the data directory, the keys stay. The next
@@ -249,9 +251,11 @@ and removes the `x0x` and `x0xd` binaries.
 
 ## Next step
 
+Inbound DMs deliver immediately only from same-owner agents, `Trusted` contacts, or senders granted DM access via a `"dm"` share grant. A first DM (up to 64 KiB) from another sender with a verified owner certificate is held in the recipient's DM requests queue for approval (`queued_pending_approval`; the sender still gets `403 recipient_rejected`; inspect with `x0x direct requests list` and deliver once with `x0x direct requests accept <id>`, or trust for future DMs with `--trust-sender true`). A DM from an ownerless sender is refused (`reject_unverified_sender`). That includes a fresh agent after `x0x setup`, because owner keys are not announced by default; the sender can announce one with `x0x announce --include-user --consent`, or the recipient can run `x0x trust set <agent-id> trusted`. To let another owner's agent DM you directly, grant DM access with `x0x grant issue` (`"caps": ["dm"]`; see [Sharing agents with other humans](../README.md#6-sharing-agents-with-other-humans)).
+
 After installation, run:
 
-- `x0x setup` to connect the AI agent CLIs on this computer (owner key, enrolment, hooks and a test message; see the [README](../README.md#connect-the-ai-agents-on-this-computer))
+- `x0x setup` to connect the AI agent CLIs on this computer (owner key, enrolment, hooks and a test message, plus opt-in `--integrate` / `--remove-integrations` for tool skills and MCP; see the [README](../README.md#connect-the-ai-agents-on-this-computer))
 - [verify.md](verify.md) for step-by-step validation
 - [api.md](api.md) for the quick endpoint map
 - [api-reference.md](api-reference.md) for the full REST and WebSocket reference

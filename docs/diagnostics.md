@@ -67,6 +67,14 @@ x0xd doctor
 # PASS  all checks passed
 ```
 
+While `/health` reports `healthy` with `0` peers or `0` send-ready peers
+(normal for about the first minute after a start or restart), `x0x doctor` (and
+`x0xd service doctor`) reports `connectivity` as `warn` with a `warming up: ...`
+detail. Top-level `ok` stays `true`, the exit code stays `0`, and the JSON keys
+(`connectivity.{status,detail,evidence}`) are unchanged; a `/health` body without
+those fields stays `ok`. After 120 s without a send-ready peer, `/health` itself
+reports `degraded`. `x0xd doctor` (the daemon-native check) is unchanged.
+
 Diagnostic bundle (owner-local):
 
 ```bash
@@ -76,8 +84,8 @@ x0x doctor --bundle PATH      # writes PATH, which must not exist yet
 
 One JSON file: an envelope (`schema`, `version`, `created_unix`,
 `generator`), the redacted `/health` body (fetched as
-`GET /health?detail=redacted`) and the four doctor checks
-(`connectivity`, `key_health`, `store_integrity`, `upgrade`). The file
+`GET /health?detail=redacted`) and the doctor checks
+(`connectivity`, `key_health`, `store_integrity`, `upgrade`, `supervisor`). The file
 is always created fresh (mode 0600 on unix); an existing file or a
 symlink at the path is refused. The `doctor` section still carries agent, machine and
 user ids and versions, so it is owner-local only: slice 2 of #1354 must

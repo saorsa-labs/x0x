@@ -2,10 +2,10 @@
 //! refresh, advisory peer veto, and attributed rider DM routes (A04 / A11 /
 //! A03 amendments, 8 Dec 2026).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -32,8 +32,11 @@ use crate::server::{
 };
 
 pub(in crate::server) const MAX_RIDER_SSE_PER_TOKEN: usize = 4;
+const MAX_PENDING_UNVERIFIED_ROWS: usize = 256;
+const PENDING_UNVERIFIED_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+const PENDING_UNVERIFIED_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 pub(in crate::server) const RIDER_DM_CONTENT_TYPE: &str = "application/x0x-rider-dm+json";
-const RIDER_DM_ENVELOPE_VERSION: u8 = 1;
+pub(in crate::server) const RIDER_DM_ENVELOPE_VERSION: u8 = 1;
 const ALLOWED_VETO_REASONS: [&str; 4] = [
     "anomalous_behavior",
     "unexpected_scope",
@@ -214,6 +217,19 @@ async fn collect_candidate_rows_for_rider(
     }
 
     let dm_allowed = scopes_allow_dm_read(&record.scopes) && scope_filter.is_none();
+    let has_dm_scan = dm_allowed || scopes.iter().any(|s| matches!(s, Scope::Dm(_)));
+    let known_rider_subs: HashSet<String> = if has_dm_scan {
+        state
+            .rider_tokens
+            .lock()
+            .await
+            .list()
+            .into_iter()
+            .map(|r| r.sub_agent_id.to_ascii_lowercase())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let sub_agent_id = record.sub_agent_id.clone();
     let (local_daemon_hex, local_owner_user_hex) = local_owner_identity_hex(state);
     let local_daemon_for_task = local_daemon_hex.clone();
@@ -256,15 +272,15 @@ async fn collect_candidate_rows_for_rider(
                         continue;
                     }
                     if is_dm_scope {
-                        if parse_and_verify_inbox_dm_envelope(
+                        match parse_and_verify_inbox_dm_envelope_classified(
                             &row,
                             &sub_agent_id,
                             &local_daemon_for_task,
                             local_owner_for_task.as_deref(),
-                        )
-                        .is_some()
-                        {
-                            collected.push(row);
+                            &known_rider_subs,
+                        ) {
+                            Ok(_) => collected.push(row),
+                            Err(reason) => log_rider_dm_hidden(&row, reason),
                         }
                     } else {
                         collected.push(row);
@@ -302,15 +318,15 @@ async fn collect_candidate_rows_for_rider(
                         hit_after = true;
                         continue;
                     }
-                    if parse_and_verify_inbox_dm_envelope(
+                    match parse_and_verify_inbox_dm_envelope_classified(
                         &row,
                         &sub_agent_id,
                         &local_daemon_for_task,
                         local_owner_for_task.as_deref(),
-                    )
-                    .is_some()
-                    {
-                        collected.push(row);
+                        &known_rider_subs,
+                    ) {
+                        Ok(_) => collected.push(row),
+                        Err(reason) => log_rider_dm_hidden(&row, reason),
                     }
                 }
                 if reached_end || hit_after {
@@ -335,16 +351,263 @@ async fn collect_candidate_rows_for_rider(
     .map_err(|e| format!("join history query: {e}"))?
 }
 
+const RIDER_DM_HIDE_LOG_INTERVAL: Duration = Duration::from_secs(60);
+const RIDER_DM_HIDE_LOG_MAX_ENTRIES: usize = 256;
+
+pub(in crate::server) fn is_rider_dm_payload(payload: &[u8]) -> bool {
+    let Ok(env) = serde_json::from_slice::<RiderDmEnvelope>(payload) else {
+        return false;
+    };
+    env.version == RIDER_DM_ENVELOPE_VERSION && env.content_type == RIDER_DM_CONTENT_TYPE
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(in crate::server) enum RiderDmHideReason {
+    SenderOwnerUnverified,
+    SenderOwnerMismatch,
+    UnknownTargetSubAgent,
+    OtherRiderTarget,
+    ScopeMismatch,
+    OwnerRiderOwnerMismatch,
+    InvalidEnvelopeOrProvenance,
+    SenderRevoked,
+    LocalRevoked,
+}
+
+impl RiderDmHideReason {
+    fn code(self) -> &'static str {
+        match self {
+            Self::SenderOwnerUnverified => "sender_owner_unverified",
+            Self::SenderOwnerMismatch => "sender_owner_mismatch",
+            Self::UnknownTargetSubAgent => "target_sub_agent_mismatch",
+            Self::OtherRiderTarget => "other_rider_target",
+            Self::ScopeMismatch => "scope_mismatch",
+            Self::OwnerRiderOwnerMismatch => "owner_rider_owner_mismatch",
+            Self::InvalidEnvelopeOrProvenance => "invalid_envelope_or_provenance",
+            Self::SenderRevoked => "sender_revoked",
+            Self::LocalRevoked => "local_revoked",
+        }
+    }
+
+    fn remedy(self) -> Option<&'static str> {
+        match self {
+            Self::SenderOwnerUnverified => {
+                Some("run 'x0x announce --include-user --consent' on the sending machine")
+            }
+            Self::SenderOwnerMismatch => {
+                Some("ensure the sending rider's certificate and sending daemon share the same verified owner")
+            }
+            Self::UnknownTargetSubAgent | Self::ScopeMismatch => {
+                Some("target_sub_agent_id does not match any rider on this daemon")
+            }
+            Self::OwnerRiderOwnerMismatch => Some(
+                "owner-to-rider DMs (--to-rider) require the same owner; for another owner use 'x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> <message>'",
+            ),
+            Self::OtherRiderTarget
+            | Self::InvalidEnvelopeOrProvenance
+            | Self::SenderRevoked
+            | Self::LocalRevoked => None,
+        }
+    }
+}
+
+enum RiderDmVisibility {
+    Visible,
+    DeferredUnverified { sender_sub_agent_id: String },
+    Hidden(RiderDmHideReason),
+    Busy,
+}
+
+static RIDER_DM_HIDE_LOG_LIMITER: LazyLock<Mutex<HashMap<(String, RiderDmHideReason), Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn should_log_rider_dm_hide(author: &str, reason: RiderDmHideReason, now: Instant) -> bool {
+    let Ok(mut map) = RIDER_DM_HIDE_LOG_LIMITER.lock() else {
+        return false;
+    };
+    if map.len() >= RIDER_DM_HIDE_LOG_MAX_ENTRIES {
+        map.retain(|_, last| now.saturating_duration_since(*last) < RIDER_DM_HIDE_LOG_INTERVAL);
+    }
+    let key = (author.to_ascii_lowercase(), reason);
+    match map.get_mut(&key) {
+        Some(last) => {
+            if now.saturating_duration_since(*last) < RIDER_DM_HIDE_LOG_INTERVAL {
+                false
+            } else {
+                *last = now;
+                true
+            }
+        }
+        None => {
+            map.insert(key, now);
+            true
+        }
+    }
+}
+
+fn log_rider_dm_hidden(row: &StoredRecord, reason: RiderDmHideReason) {
+    let Some(remedy) = reason.remedy() else {
+        return;
+    };
+    let author = row.record.author_agent.as_deref().unwrap_or("");
+    if should_log_rider_dm_hide(author, reason, Instant::now()) {
+        tracing::info!(
+            row_id = row.id,
+            author,
+            reason = reason.code(),
+            remedy,
+            "rider DM hidden from inbox"
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn classify_rider_dm_row(
+    state: &AppState,
+    row: &StoredRecord,
+    target_sub_agent_id: &str,
+    local_daemon_hex: &str,
+    local_owner_user_hex: Option<&str>,
+    revocations: &[x0x::revocation::RevocationRecord],
+    revocation_set: &Arc<tokio::sync::RwLock<x0x::revocation::RevocationSet>>,
+    known_rider_subs: &HashSet<String>,
+) -> RiderDmVisibility {
+    match parse_and_verify_inbox_dm_envelope_classified(
+        row,
+        target_sub_agent_id,
+        local_daemon_hex,
+        local_owner_user_hex,
+        known_rider_subs,
+    ) {
+        Ok(VerifiedRiderInboxDm::Rider(env, rider_owner)) => {
+            let sender_revoked = revocations.iter().any(|rec| {
+                rec.subject_kind() == "agent"
+                    && rec
+                        .subject_hex()
+                        .eq_ignore_ascii_case(&env.rider_provenance.sub_agent_id)
+            });
+            if sender_revoked {
+                return RiderDmVisibility::Hidden(RiderDmHideReason::SenderRevoked);
+            }
+            match sending_daemon_owner(state, &row.record).await {
+                SenderOwner::Verified(owner) if owner == rider_owner => RiderDmVisibility::Visible,
+                SenderOwner::Verified(_) => {
+                    RiderDmVisibility::Hidden(RiderDmHideReason::SenderOwnerMismatch)
+                }
+                SenderOwner::Unverified => RiderDmVisibility::DeferredUnverified {
+                    sender_sub_agent_id: env.rider_provenance.sub_agent_id,
+                },
+                SenderOwner::Busy => RiderDmVisibility::Busy,
+            }
+        }
+        Ok(VerifiedRiderInboxDm::Owner(owner)) => {
+            let sender_revoked = revocations.iter().any(|rec| {
+                rec.subject_kind() == "agent"
+                    && rec
+                        .subject_hex()
+                        .eq_ignore_ascii_case(&owner.daemon_agent_id)
+            });
+            if sender_revoked {
+                return RiderDmVisibility::Hidden(RiderDmHideReason::SenderRevoked);
+            }
+            if owner.daemon_agent_id.eq_ignore_ascii_case(local_daemon_hex) {
+                let local_agent = state.agent.agent_id();
+                let local_machine = state.agent.machine_id();
+                let r = revocation_set.read().await;
+                if r.is_machine_revoked(&local_machine)
+                    || r.is_binding_revoked(&local_agent, &local_machine)
+                {
+                    return RiderDmVisibility::Hidden(RiderDmHideReason::LocalRevoked);
+                }
+            }
+            RiderDmVisibility::Visible
+        }
+        Err(reason) => RiderDmVisibility::Hidden(reason),
+    }
+}
+
+#[cfg(test)]
+async fn rider_dm_hide_reason_for_row(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    row: &StoredRecord,
+) -> Option<RiderDmHideReason> {
+    let revocations = state.agent.revocation_records().await;
+    let revocation_set = state.agent.revocation_set();
+    let (local_daemon_hex, local_owner_user_hex) = local_owner_identity_hex(state);
+    let known_rider_subs: HashSet<String> = state
+        .rider_tokens
+        .lock()
+        .await
+        .list()
+        .into_iter()
+        .map(|r| r.sub_agent_id.to_ascii_lowercase())
+        .collect();
+    match classify_rider_dm_row(
+        state,
+        row,
+        &record.sub_agent_id,
+        &local_daemon_hex,
+        local_owner_user_hex.as_deref(),
+        &revocations,
+        &revocation_set,
+        &known_rider_subs,
+    )
+    .await
+    {
+        RiderDmVisibility::Hidden(reason) => Some(reason),
+        RiderDmVisibility::DeferredUnverified { .. } => {
+            Some(RiderDmHideReason::SenderOwnerUnverified)
+        }
+        RiderDmVisibility::Visible | RiderDmVisibility::Busy => None,
+    }
+}
+
 async fn filter_visible_rows_for_rider(
     state: &AppState,
     record: &RiderTokenRecord,
     raw_rows: Vec<StoredRecord>,
-    mut batch_max_id: u64,
+    batch_max_id: u64,
 ) -> (Vec<StoredRecord>, u64) {
+    let (filtered, batch_max_id, _) =
+        filter_visible_rows_for_rider_with_deferred(state, record, raw_rows, batch_max_id).await;
+    (filtered, batch_max_id)
+}
+
+#[derive(Debug, Clone)]
+struct PendingUnverifiedRow {
+    row: StoredRecord,
+    deferred_at: tokio::time::Instant,
+    sender_sub_agent_id: String,
+    author_agent_hex: Option<String>,
+}
+
+async fn filter_visible_rows_for_rider_with_deferred(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    raw_rows: Vec<StoredRecord>,
+    mut batch_max_id: u64,
+) -> (Vec<StoredRecord>, u64, Vec<PendingUnverifiedRow>) {
     let revocations = state.agent.revocation_records().await;
     let revocation_set = state.agent.revocation_set();
     let (local_daemon_hex, local_owner_user_hex) = local_owner_identity_hex(state);
+    let known_rider_subs: HashSet<String> = if raw_rows
+        .iter()
+        .any(|r| matches!(r.record.scope, Scope::Dm(_)))
+    {
+        state
+            .rider_tokens
+            .lock()
+            .await
+            .list()
+            .into_iter()
+            .map(|r| r.sub_agent_id.to_ascii_lowercase())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut filtered = Vec::with_capacity(raw_rows.len());
+    let mut deferred_unverified = Vec::new();
     for row in raw_rows {
         // A revocation resync hold is temporary and not a verdict (same as
         // `SenderOwner::Busy`): hold back `batch_max_id` before the row so an
@@ -354,61 +617,47 @@ async fn filter_visible_rows_for_rider(
             break;
         }
         if matches!(row.record.scope, Scope::Dm(_)) {
-            match parse_and_verify_inbox_dm_envelope(
+            match classify_rider_dm_row(
+                state,
                 &row,
                 &record.sub_agent_id,
                 &local_daemon_hex,
                 local_owner_user_hex.as_deref(),
-            ) {
-                Some(VerifiedRiderInboxDm::Rider(env, rider_owner)) => {
-                    let sender_revoked = revocations.iter().any(|rec| {
-                        rec.subject_kind() == "agent"
-                            && rec.subject_hex() == env.rider_provenance.sub_agent_id
+                &revocations,
+                &revocation_set,
+                &known_rider_subs,
+            )
+            .await
+            {
+                RiderDmVisibility::Visible => {}
+                RiderDmVisibility::DeferredUnverified {
+                    sender_sub_agent_id,
+                } => {
+                    log_rider_dm_hidden(&row, RiderDmHideReason::SenderOwnerUnverified);
+                    let author_agent_hex = row
+                        .record
+                        .author_agent
+                        .as_deref()
+                        .map(str::to_ascii_lowercase);
+                    deferred_unverified.push(PendingUnverifiedRow {
+                        row,
+                        deferred_at: tokio::time::Instant::now(),
+                        sender_sub_agent_id,
+                        author_agent_hex,
                     });
-                    if sender_revoked {
-                        continue;
-                    }
-                    match sending_daemon_owner(state, &row.record).await {
-                        SenderOwner::Verified(owner) if owner == rider_owner => {}
-                        SenderOwner::Verified(_) | SenderOwner::Unverified => {
-                            tracing::debug!(
-                                row_id = row.id,
-                                author = row.record.author_agent.as_deref().unwrap_or(""),
-                                "rider DM hidden: the rider's certificate is not from the sending daemon's verified owner"
-                            );
-                            continue;
-                        }
-                        SenderOwner::Busy => {
-                            // Not a verdict. This row and the rows after it wait for
-                            // the next read, so a stream cursor cannot pass a row
-                            // that was never judged.
-                            batch_max_id = row_id_u64(row.id).saturating_sub(1);
-                            break;
-                        }
-                    }
+                    continue;
                 }
-                Some(VerifiedRiderInboxDm::Owner(owner)) => {
-                    let sender_revoked = revocations.iter().any(|rec| {
-                        rec.subject_kind() == "agent" && rec.subject_hex() == owner.daemon_agent_id
-                    });
-                    if sender_revoked {
-                        continue;
-                    }
-                    if owner
-                        .daemon_agent_id
-                        .eq_ignore_ascii_case(&local_daemon_hex)
-                    {
-                        let local_agent = state.agent.agent_id();
-                        let local_machine = state.agent.machine_id();
-                        let r = revocation_set.read().await;
-                        if r.is_machine_revoked(&local_machine)
-                            || r.is_binding_revoked(&local_agent, &local_machine)
-                        {
-                            continue;
-                        }
-                    }
+                RiderDmVisibility::Hidden(reason) => {
+                    log_rider_dm_hidden(&row, reason);
+                    continue;
                 }
-                None => continue,
+                RiderDmVisibility::Busy => {
+                    // Not a verdict. This row and the rows after it wait for
+                    // the next read, so a stream cursor cannot pass a row
+                    // that was never judged.
+                    batch_max_id = row_id_u64(row.id).saturating_sub(1);
+                    break;
+                }
             }
         }
         if revocation_set.read().await.revocation_resync_required() {
@@ -420,7 +669,7 @@ async fn filter_visible_rows_for_rider(
             filtered.push(row);
         }
     }
-    (filtered, batch_max_id)
+    (filtered, batch_max_id, deferred_unverified)
 }
 
 async fn visible_rows_for_rider(
@@ -430,16 +679,280 @@ async fn visible_rows_for_rider(
     limit: usize,
     scope_filter: Option<&str>,
 ) -> Result<(Vec<StoredRecord>, Option<u64>, u64, u64), String> {
-    let (raw_rows, oldest_seen, batch_max_id, all_visible_max_id) =
-        collect_candidate_rows_for_rider(state, record, after_id, Some(limit), scope_filter)
-            .await?;
-    let (filtered, batch_max_id) =
-        filter_visible_rows_for_rider(state, record, raw_rows, batch_max_id).await;
+    let (filtered, oldest_seen, batch_max_id, all_visible_max_id, _) =
+        visible_rows_for_rider_with_deferred(state, record, after_id, limit, scope_filter).await?;
     Ok((filtered, oldest_seen, batch_max_id, all_visible_max_id))
 }
 
+async fn visible_rows_for_rider_with_deferred(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    after_id: u64,
+    limit: usize,
+    scope_filter: Option<&str>,
+) -> Result<
+    (
+        Vec<StoredRecord>,
+        Option<u64>,
+        u64,
+        u64,
+        Vec<PendingUnverifiedRow>,
+    ),
+    String,
+> {
+    let (raw_rows, oldest_seen, batch_max_id, all_visible_max_id) =
+        collect_candidate_rows_for_rider(state, record, after_id, Some(limit), scope_filter)
+            .await?;
+    let (filtered, batch_max_id, deferred) =
+        filter_visible_rows_for_rider_with_deferred(state, record, raw_rows, batch_max_id).await;
+    Ok((
+        filtered,
+        oldest_seen,
+        batch_max_id,
+        all_visible_max_id,
+        deferred,
+    ))
+}
+
+fn insert_pending_unverified(
+    pending: &mut BTreeMap<u64, PendingUnverifiedRow>,
+    rows: Vec<PendingUnverifiedRow>,
+) {
+    let mut evicted_count: usize = 0;
+    let mut oldest_evicted: Option<u64> = None;
+    let mut newest_evicted: Option<u64> = None;
+    for entry in rows {
+        let id = row_id_u64(entry.row.id);
+        if pending.contains_key(&id) {
+            // Preserve the initial `deferred_at` timestamp so re-insertion
+            // cannot reset the 10-minute age-out deadline.
+            continue;
+        }
+        while pending.len() >= MAX_PENDING_UNVERIFIED_ROWS {
+            if let Some((evicted_id, _)) = pending.pop_first() {
+                oldest_evicted.get_or_insert(evicted_id);
+                newest_evicted = Some(evicted_id);
+                evicted_count += 1;
+            }
+        }
+        pending.insert(id, entry);
+    }
+    if evicted_count > 0 {
+        tracing::warn!(
+            evicted_count,
+            oldest_evicted_row_id = ?oldest_evicted,
+            newest_evicted_row_id = ?newest_evicted,
+            cap = MAX_PENDING_UNVERIFIED_ROWS,
+            "rider pending-unverified set full; evicted oldest deferred rows"
+        );
+    }
+}
+
+fn pending_has_author(pending: &BTreeMap<u64, PendingUnverifiedRow>, author_hex: &str) -> bool {
+    let needle = author_hex.to_ascii_lowercase();
+    pending
+        .values()
+        .any(|entry| entry.author_agent_hex.as_deref() == Some(needle.as_str()))
+}
+
+async fn reevaluate_pending_unverified(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    pending: &mut BTreeMap<u64, PendingUnverifiedRow>,
+    author_filter: Option<&str>,
+) -> Vec<StoredRecord> {
+    reevaluate_pending_unverified_at(
+        state,
+        record,
+        pending,
+        author_filter,
+        tokio::time::Instant::now(),
+        unix_now_secs(),
+        PENDING_UNVERIFIED_MAX_AGE,
+    )
+    .await
+}
+
+async fn reevaluate_pending_unverified_at(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    pending: &mut BTreeMap<u64, PendingUnverifiedRow>,
+    author_filter: Option<&str>,
+    now: tokio::time::Instant,
+    now_unix: u64,
+    max_age: Duration,
+) -> Vec<StoredRecord> {
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    if !scopes_allow_dm_read(&record.scopes) {
+        pending.clear();
+        return Vec::new();
+    }
+    let grant_deadline = record
+        .cert_not_after
+        .map_or(record.expires_at, |c| c.min(record.expires_at));
+    if now_unix >= grant_deadline {
+        pending.clear();
+        return Vec::new();
+    }
+    let revocation_set = state.agent.revocation_set();
+    if revocation_set.read().await.revocation_resync_required() {
+        return Vec::new();
+    }
+    let revocations = state.agent.revocation_records().await;
+    let (local_daemon_hex, local_owner_user_hex) = local_owner_identity_hex(state);
+    let floor_ms =
+        i64::try_from(record.effective_granted_at().saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let target_author = author_filter.map(str::to_ascii_lowercase);
+    let keys: Vec<u64> = pending.keys().copied().collect();
+    let mut ready = Vec::new();
+
+    for key in keys {
+        if revocation_set.read().await.revocation_resync_required() {
+            break;
+        }
+        let Some(entry) = pending.get(&key).cloned() else {
+            continue;
+        };
+        if now.saturating_duration_since(entry.deferred_at) >= max_age
+            || entry.row.record.seen_at_ms < floor_ms
+        {
+            pending.remove(&key);
+            continue;
+        }
+        if let Some(ref target) = target_author {
+            if entry.author_agent_hex.as_deref() != Some(target.as_str()) {
+                continue;
+            }
+        }
+        let cached_sender_revoked = revocations.iter().any(|rec| {
+            rec.subject_kind() == "agent" && rec.subject_hex() == entry.sender_sub_agent_id
+        });
+        if cached_sender_revoked {
+            pending.remove(&key);
+            continue;
+        }
+        // Check daemon owner before running ML-DSA envelope verification so
+        // still-unverified senders do not pay signature-verify CPU on ticks.
+        match sending_daemon_owner(state, &entry.row.record).await {
+            SenderOwner::Verified(daemon_owner) => {
+                match parse_and_verify_inbox_dm_envelope(
+                    &entry.row,
+                    &record.sub_agent_id,
+                    &local_daemon_hex,
+                    local_owner_user_hex.as_deref(),
+                ) {
+                    Some(VerifiedRiderInboxDm::Rider(env, rider_owner))
+                        if daemon_owner == rider_owner =>
+                    {
+                        let sender_revoked = revocations.iter().any(|rec| {
+                            rec.subject_kind() == "agent"
+                                && rec.subject_hex() == env.rider_provenance.sub_agent_id
+                        });
+                        if sender_revoked {
+                            pending.remove(&key);
+                            continue;
+                        }
+                        match crate::server::delivery_gate::history_record_delivery_decision(
+                            state,
+                            &entry.row.record,
+                        )
+                        .await
+                        {
+                            crate::server::delivery_gate::DeliveryDecision::ResyncHold => {
+                                break;
+                            }
+                            crate::server::delivery_gate::DeliveryDecision::Refuse => {
+                                pending.remove(&key);
+                            }
+                            crate::server::delivery_gate::DeliveryDecision::Allow => {
+                                if revocation_set.read().await.revocation_resync_required() {
+                                    break;
+                                }
+                                pending.remove(&key);
+                                ready.push(entry.row);
+                            }
+                        }
+                    }
+                    _ => {
+                        pending.remove(&key);
+                    }
+                }
+            }
+            SenderOwner::Unverified | SenderOwner::Busy => {}
+        }
+    }
+    ready
+}
+
+async fn visible_held_rows_for_rider(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    held_row_ids: &[u64],
+    scope_filter: Option<&str>,
+) -> Result<Vec<StoredRecord>, String> {
+    if held_row_ids.is_empty() || !scopes_allow_dm_read(&record.scopes) {
+        return Ok(Vec::new());
+    }
+    let dm_scope_filter = match scope_filter {
+        Some(filter) => match Scope::parse(filter) {
+            Ok(scope @ Scope::Dm(_)) => Some(scope),
+            Ok(_) => return Ok(Vec::new()),
+            Err(e) => return Err(format!("invalid scope {filter:?}: {e}")),
+        },
+        None => None,
+    };
+    let Some(history) = state.agent.history() else {
+        return Err("history store disabled".to_string());
+    };
+    let floor_ms =
+        i64::try_from(record.effective_granted_at().saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let known_rider_subs: HashSet<String> = state
+        .rider_tokens
+        .lock()
+        .await
+        .list()
+        .into_iter()
+        .map(|r| r.sub_agent_id.to_ascii_lowercase())
+        .collect();
+    let sub_agent_id = record.sub_agent_id.clone();
+    let (local_daemon_hex, local_owner_user_hex) = local_owner_identity_hex(state);
+    let store = Arc::clone(history.store());
+    let ids: Vec<i64> = held_row_ids
+        .iter()
+        .filter_map(|&id| i64::try_from(id).ok())
+        .collect();
+
+    let raw_rows = tokio::task::spawn_blocking(move || {
+        let rows = store
+            .query_dm_rows_by_ids(&ids, dm_scope_filter.as_ref(), floor_ms)
+            .map_err(|e| format!("held dm batch query: {e}"))?;
+        let mut collected = Vec::new();
+        for row in rows {
+            match parse_and_verify_inbox_dm_envelope_classified(
+                &row,
+                &sub_agent_id,
+                &local_daemon_hex,
+                local_owner_user_hex.as_deref(),
+                &known_rider_subs,
+            ) {
+                Ok(_) => collected.push(row),
+                Err(reason) => log_rider_dm_hidden(&row, reason),
+            }
+        }
+        Ok::<_, String>(collected)
+    })
+    .await
+    .map_err(|e| format!("join held dm batch query: {e}"))??;
+
+    let batch_max_id = raw_rows.last().map(|r| row_id_u64(r.id)).unwrap_or(0);
+    let (filtered, _) = filter_visible_rows_for_rider(state, record, raw_rows, batch_max_id).await;
+    Ok(filtered)
+}
+
 /// The user that owns the daemon which sent a stored rider DM.
-enum SenderOwner {
+pub(in crate::server) enum SenderOwner {
     Verified(x0x::identity::UserId),
     /// No certificate for the sender verifies, or the row does not name it.
     Unverified,
@@ -452,7 +965,7 @@ enum SenderOwner {
 /// A row this daemon authored is a rider DM between two of its own riders,
 /// and its owner is the local user. Every other author needs a certificate
 /// in the discovery cache or the evidence store that binds exactly that agent.
-async fn sending_daemon_owner(
+pub(in crate::server) async fn sending_daemon_owner(
     state: &AppState,
     record: &x0x::history::HistoryRecord,
 ) -> SenderOwner {
@@ -610,12 +1123,12 @@ pub(in crate::server) async fn verified_group_daemon_owner(
 }
 
 #[derive(Debug, Clone)]
-enum VerifiedRiderInboxDm {
+pub(in crate::server) enum VerifiedRiderInboxDm {
     Rider(RiderDmEnvelope, x0x::identity::UserId),
     Owner(x0x::dm::VerifiedOwnerRiderDm),
 }
 
-fn local_owner_identity_hex(state: &AppState) -> (String, Option<String>) {
+pub(in crate::server) fn local_owner_identity_hex(state: &AppState) -> (String, Option<String>) {
     (
         hex::encode(state.agent.agent_id().as_bytes()),
         state
@@ -626,12 +1139,13 @@ fn local_owner_identity_hex(state: &AppState) -> (String, Option<String>) {
     )
 }
 
-fn parse_and_verify_inbox_dm_envelope(
+pub(in crate::server) fn parse_and_verify_inbox_dm_envelope_classified(
     row: &StoredRecord,
     target_sub_agent_id: &str,
     local_daemon_hex: &str,
     local_owner_user_hex: Option<&str>,
-) -> Option<VerifiedRiderInboxDm> {
+    known_rider_subs: &HashSet<String>,
+) -> Result<VerifiedRiderInboxDm, RiderDmHideReason> {
     if row
         .record
         .payload
@@ -644,24 +1158,65 @@ fn parse_and_verify_inbox_dm_envelope(
             }
         };
         if !direction_ok {
-            return None;
+            return Err(RiderDmHideReason::InvalidEnvelopeOrProvenance);
         }
-        let local_owner_hex = local_owner_user_hex?;
-        let author_agent = row.record.author_agent.as_deref()?;
+        let local_owner_hex =
+            local_owner_user_hex.ok_or(RiderDmHideReason::InvalidEnvelopeOrProvenance)?;
+        let author_agent = row
+            .record
+            .author_agent
+            .as_deref()
+            .ok_or(RiderDmHideReason::InvalidEnvelopeOrProvenance)?;
         let seen_at_secs = u64::try_from(row.record.seen_at_ms.max(0)).unwrap_or(0) / 1_000;
-        let verified = x0x::dm::verify_owner_rider_dm_envelope(
+        let verified = x0x::dm::verify_owner_rider_dm_envelope_classified(
             &row.record.payload,
             target_sub_agent_id,
             author_agent,
             local_owner_hex,
             seen_at_secs,
         )
-        .ok()?;
-        Some(VerifiedRiderInboxDm::Owner(verified))
+        .map_err(|err| match err {
+            x0x::dm::OwnerRiderDmVerifyError::OwnerMismatch => {
+                RiderDmHideReason::OwnerRiderOwnerMismatch
+            }
+            x0x::dm::OwnerRiderDmVerifyError::Invalid(_) => {
+                RiderDmHideReason::InvalidEnvelopeOrProvenance
+            }
+        })?;
+        Ok(VerifiedRiderInboxDm::Owner(verified))
     } else {
-        verified_rider_dm(row, target_sub_agent_id)
-            .map(|(env, rider_owner)| VerifiedRiderInboxDm::Rider(env, rider_owner))
+        match verify_rider_dm_classified(row, target_sub_agent_id) {
+            Ok((env, rider_owner)) => Ok(VerifiedRiderInboxDm::Rider(env, rider_owner)),
+            Err(RiderDmEnvelopeReject::TargetSubAgentMismatch(target)) => {
+                if known_rider_subs.contains(&target.to_ascii_lowercase()) {
+                    Err(RiderDmHideReason::OtherRiderTarget)
+                } else {
+                    Err(RiderDmHideReason::UnknownTargetSubAgent)
+                }
+            }
+            Err(RiderDmEnvelopeReject::ScopeMismatch) => Err(RiderDmHideReason::ScopeMismatch),
+            Err(
+                RiderDmEnvelopeReject::NotRiderDmEnvelope
+                | RiderDmEnvelopeReject::InvalidProvenance,
+            ) => Err(RiderDmHideReason::InvalidEnvelopeOrProvenance),
+        }
     }
+}
+
+pub(in crate::server) fn parse_and_verify_inbox_dm_envelope(
+    row: &StoredRecord,
+    target_sub_agent_id: &str,
+    local_daemon_hex: &str,
+    local_owner_user_hex: Option<&str>,
+) -> Option<VerifiedRiderInboxDm> {
+    parse_and_verify_inbox_dm_envelope_classified(
+        row,
+        target_sub_agent_id,
+        local_daemon_hex,
+        local_owner_user_hex,
+        &HashSet::new(),
+    )
+    .ok()
 }
 
 #[cfg(test)]
@@ -672,28 +1227,43 @@ fn parse_and_verify_rider_dm_envelope(
     verified_rider_dm(row, target_sub_agent_id).map(|(env, _rider_owner)| env)
 }
 
-/// A rider DM envelope addressed to `target_sub_agent_id` whose provenance
-/// verifies against the row's author, and the user that certified the
-/// sending rider.
-///
-/// That user is not yet bound to the sending daemon. `visible_rows_for_rider`
-/// shows the row only when it is the daemon's verified owner.
-fn verified_rider_dm(
+pub(in crate::server) enum RiderDmEnvelopeReject {
+    NotRiderDmEnvelope,
+    TargetSubAgentMismatch(String),
+    ScopeMismatch,
+    InvalidProvenance,
+}
+
+pub(in crate::server) fn verify_rider_dm_classified(
     row: &StoredRecord,
     target_sub_agent_id: &str,
-) -> Option<(RiderDmEnvelope, x0x::identity::UserId)> {
-    let env: RiderDmEnvelope = serde_json::from_slice(&row.record.payload).ok()?;
+) -> Result<(RiderDmEnvelope, x0x::identity::UserId), RiderDmEnvelopeReject> {
+    let env: RiderDmEnvelope = serde_json::from_slice(&row.record.payload)
+        .map_err(|_| RiderDmEnvelopeReject::NotRiderDmEnvelope)?;
     if env.version != RIDER_DM_ENVELOPE_VERSION || env.content_type != RIDER_DM_CONTENT_TYPE {
-        return None;
+        return Err(RiderDmEnvelopeReject::NotRiderDmEnvelope);
     }
-    if env.target_sub_agent_id != target_sub_agent_id {
-        return None;
+    if !env
+        .target_sub_agent_id
+        .eq_ignore_ascii_case(target_sub_agent_id)
+    {
+        return Err(RiderDmEnvelopeReject::TargetSubAgentMismatch(
+            env.target_sub_agent_id,
+        ));
     }
-    let expected_scope = format!("dm:{target_sub_agent_id}");
-    if env.rider_provenance.scope != expected_scope {
-        return None;
+    let expected_scope = format!("dm:{}", target_sub_agent_id.to_ascii_lowercase());
+    if !env
+        .rider_provenance
+        .scope
+        .eq_ignore_ascii_case(&expected_scope)
+    {
+        return Err(RiderDmEnvelopeReject::ScopeMismatch);
     }
-    let author_agent = row.record.author_agent.as_deref()?;
+    let author_agent = row
+        .record
+        .author_agent
+        .as_deref()
+        .ok_or(RiderDmEnvelopeReject::InvalidProvenance)?;
     // Verify expiry against local daemon ingest time (never trusting remote sent_at_ms).
     let seen_at_secs = u64::try_from(row.record.seen_at_ms.max(0)).unwrap_or(0) / 1_000;
     let (_sub_agent_id, rider_owner) = x0x::groups::public_message::verify_rider_provenance_owner(
@@ -703,8 +1273,22 @@ fn verified_rider_dm(
         false,
         seen_at_secs,
     )
-    .ok()?;
-    Some((env, rider_owner))
+    .map_err(|_| RiderDmEnvelopeReject::InvalidProvenance)?;
+    Ok((env, rider_owner))
+}
+
+/// A rider DM envelope addressed to `target_sub_agent_id` whose provenance
+/// verifies against the row's author, and the user that certified the
+/// sending rider.
+///
+/// That user is not yet bound to the sending daemon. `visible_rows_for_rider`
+/// shows the row only when it is the daemon's verified owner.
+#[cfg(test)]
+fn verified_rider_dm(
+    row: &StoredRecord,
+    target_sub_agent_id: &str,
+) -> Option<(RiderDmEnvelope, x0x::identity::UserId)> {
+    verify_rider_dm_classified(row, target_sub_agent_id).ok()
 }
 
 async fn latest_visible_id_for_rider(
@@ -989,12 +1573,14 @@ async fn serialize_inbox_row(
         });
 
     let sender_sub_agent = rider_prov.map(|rp| rp.sub_agent_id.as_str());
-    let is_self = sender_sub_agent.is_some_and(|s| s == rider_sub_agent_id);
+    let is_self = sender_sub_agent.is_some_and(|s| s.eq_ignore_ascii_case(rider_sub_agent_id));
     // Strict sub_agent_id matching: a mention of the daemon AgentId never fans
     // out as `addressed_to_me` to every rider hosted on the daemon.
     let addressed_to_me = mentions.iter().any(|m| m == rider_sub_agent_id)
         || dm_env.as_ref().is_some_and(|e| match e {
-            VerifiedRiderInboxDm::Rider(env, _) => env.target_sub_agent_id == rider_sub_agent_id,
+            VerifiedRiderInboxDm::Rider(env, _) => env
+                .target_sub_agent_id
+                .eq_ignore_ascii_case(rider_sub_agent_id),
             VerifiedRiderInboxDm::Owner(owner) => owner
                 .target_sub_agent_id
                 .eq_ignore_ascii_case(rider_sub_agent_id),
@@ -1126,9 +1712,14 @@ pub(in crate::server) async fn rider_inbox(
 
     let inbox = Arc::clone(&state.rider_inbox);
     let sub_for_cursor = sub_agent_id.clone();
-    let cursor = match tokio::task::spawn_blocking(move || inbox.get_cursor(&sub_for_cursor)).await
+    let (cursor, held_unread) = match tokio::task::spawn_blocking(move || {
+        let cursor = inbox.get_cursor(&sub_for_cursor)?;
+        let held_unread = inbox.unread_holds(&sub_for_cursor)?;
+        Ok::<_, String>((cursor, held_unread))
+    })
+    .await
     {
-        Ok(Ok(c)) => c,
+        Ok(Ok(v)) => v,
         Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         Err(e) => {
             return api_error(
@@ -1139,15 +1730,17 @@ pub(in crate::server) async fn rider_inbox(
         }
     };
     let include_acked = params.include_acked.unwrap_or(false);
-    let after_id = params
-        .after_id
-        .unwrap_or(if include_acked { 0 } else { cursor });
+    let after_id = if include_acked {
+        params.after_id.unwrap_or(0)
+    } else {
+        params.after_id.unwrap_or(cursor).max(cursor)
+    };
     let limit = params
         .limit
         .unwrap_or(RIDER_HISTORY_MAX_LIMIT)
         .clamp(1, RIDER_HISTORY_MAX_LIMIT);
 
-    let (rows, oldest_retained, _, _) =
+    let (mut rows, oldest_retained, _, _) =
         match visible_rows_for_rider(&state, &record, after_id, limit, params.scope.as_deref())
             .await
         {
@@ -1161,6 +1754,38 @@ pub(in crate::server) async fn rider_inbox(
                 return api_error(status, msg).into_response();
             }
         };
+
+    let held_set: HashSet<u64> = held_unread.iter().copied().collect();
+    if !include_acked {
+        let min_held_after = params.after_id.unwrap_or(0);
+        let held_below_cursor: Vec<u64> = held_unread
+            .iter()
+            .copied()
+            .filter(|id| *id > min_held_after && *id <= cursor)
+            .collect();
+        if !held_below_cursor.is_empty() {
+            match visible_held_rows_for_rider(
+                &state,
+                &record,
+                &held_below_cursor,
+                params.scope.as_deref(),
+            )
+            .await
+            {
+                Ok(mut held_rows) => {
+                    if !held_rows.is_empty() {
+                        held_rows.append(&mut rows);
+                        held_rows.sort_by_key(|r| r.id);
+                        held_rows.dedup_by_key(|r| r.id);
+                        rows = held_rows;
+                    }
+                }
+                Err(msg) => {
+                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, msg).into_response();
+                }
+            }
+        }
+    }
 
     let acked_ids = match (rows.first(), rows.last()) {
         (Some(first), Some(last)) => {
@@ -1180,13 +1805,22 @@ pub(in crate::server) async fn rider_inbox(
     let resync_required =
         cursor > 0 && oldest_retained.is_some_and(|old| old > cursor.saturating_add(1));
 
-    let mut items = Vec::with_capacity(rows.len());
+    let mut items = Vec::with_capacity(rows.len().min(limit));
     for row in &rows {
-        let item = serialize_inbox_row(&state, row, &sub_agent_id, cursor, &acked_ids).await;
+        let mut item = serialize_inbox_row(&state, row, &sub_agent_id, cursor, &acked_ids).await;
+        let msg_id_acked = item["msg_id"]
+            .as_str()
+            .is_some_and(|mid| acked_ids.contains(mid));
+        if held_set.contains(&row_id_u64(row.id)) && !msg_id_acked {
+            item["acked"] = serde_json::Value::Bool(false);
+        }
         if !include_acked && item["acked"].as_bool() == Some(true) {
             continue;
         }
         items.push(item);
+        if items.len() >= limit {
+            break;
+        }
     }
 
     (
@@ -1254,7 +1888,11 @@ pub(in crate::server) async fn rider_inbox_ack(
         let clamped = requested_up_to.min(all_visible_max_id);
         let inbox = Arc::clone(&state.rider_inbox);
         let sub = sub_agent_id.clone();
-        match tokio::task::spawn_blocking(move || inbox.ack_up_to(&sub, clamped, now_ms)).await {
+        match tokio::task::spawn_blocking(move || {
+            inbox.ack_up_to_and_release_holds(&sub, clamped, now_ms)
+        })
+        .await
+        {
             Ok(Ok(updated)) => cursor = updated,
             Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
             Err(e) => {
@@ -1323,13 +1961,20 @@ impl Drop for RiderSseSlotGuard {
 /// replay, live revocation termination, and mid-stream grant pruning.
 ///
 /// Note on `high_water`: `high_water` advances past `Unverified` rows (rider
-/// DMs whose sending daemon has no verified owner certificate yet), holding back
-/// on `Busy` evidence reads or an active `revocation_resync_required()` hold.
-/// Consequently, when a missing daemon certificate arrives later, the row
-/// becomes visible on `GET /rider/inbox` (cursor-based) and newly opened
-/// `/rider/events` streams, but is not replayed onto an already-open live
-/// stream; rows held back by `Busy` evidence or a resync hold are delivered on
-/// the open live stream once the store or resync clears.
+/// DMs whose sending daemon has no verified owner certificate yet) so later
+/// verified messages are never head-of-line blocked, while tracking those
+/// `Unverified` rows in a bounded pending set (`MAX_PENDING_UNVERIFIED_ROWS`)
+/// that ages out after `PENDING_UNVERIFIED_MAX_AGE` (10 minutes) or grant
+/// expiry and is re-evaluated when a matching `VerifiedCertificate` lands, on
+/// a matching-author DM wakeup, or on the slower 30-second fallback tick. Rows
+/// held back by `Busy` evidence or an active `revocation_resync_required()`
+/// hold keep `high_water` behind them and are delivered once the store or
+/// resync clears.
+///
+/// Note on `id:`: because a deferred `Unverified` row keeps its original
+/// history row id when emitted after later rows, SSE `id:` values on
+/// `/rider/events` are **not guaranteed to be monotonic**. Clients must not
+/// treat the last received SSE `id:` as a monotonic cursor.
 pub(in crate::server) async fn rider_events_sse(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(actor): axum::extract::Extension<ActorContext>,
@@ -1387,18 +2032,22 @@ pub(in crate::server) async fn rider_events_sse(
     let mut token_changes = state.rider_tokens.lock().await.subscribe_changes();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
     let mut wake_rx = state.rider_wake_tx.subscribe();
+    let mut cert_rx = state.agent.subscribe_verified_certificates();
     let state_clone = Arc::clone(&state);
 
     let stream = async_stream::stream! {
         let _guard = slot_guard;
+        let mut pending_unverified: BTreeMap<u64, PendingUnverifiedRow> = BTreeMap::new();
+        let mut cert_rx_open = true;
         // Bounded initial replay strictly within granted scopes.
-        if let Ok((rows, _, batch_max_id, _)) = visible_rows_for_rider(
+        if let Ok((rows, _, batch_max_id, _, deferred)) = visible_rows_for_rider_with_deferred(
             &state_clone,
             &initial_record,
             high_water,
             RIDER_HISTORY_MAX_LIMIT,
             None,
         ).await {
+            insert_pending_unverified(&mut pending_unverified, deferred);
             let acked = match (rows.first(), rows.last()) {
                 (Some(first), Some(last)) => {
                     let inbox = Arc::clone(&state_clone.rider_inbox);
@@ -1429,8 +2078,17 @@ pub(in crate::server) async fn rider_events_sse(
 
         let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pending_recheck_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + PENDING_UNVERIFIED_RECHECK_INTERVAL,
+            PENDING_UNVERIFIED_RECHECK_INTERVAL,
+        );
+        pending_recheck_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            let mut scan_history = false;
+            let mut recheck_pending = false;
+            let mut cert_author_filter: Option<String> = None;
+
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 changed = token_changes.changed() => {
@@ -1440,31 +2098,104 @@ pub(in crate::server) async fn rider_events_sse(
                     if resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await.is_err() {
                         break;
                     }
+                    scan_history = true;
                 }
-                _ = wake_rx.recv() => {}
-                _ = poll_tick.tick() => {}
+                _ = wake_rx.recv() => {
+                    scan_history = true;
+                }
+                cert = cert_rx.recv(), if cert_rx_open => {
+                    match cert {
+                        Ok(verified) => {
+                            if pending_unverified.is_empty() {
+                                continue;
+                            }
+                            let author_hex = hex::encode(verified.agent_id.as_bytes());
+                            if !pending_has_author(&pending_unverified, &author_hex) {
+                                continue;
+                            }
+                            recheck_pending = true;
+                            cert_author_filter = Some(author_hex);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if pending_unverified.is_empty() {
+                                continue;
+                            }
+                            recheck_pending = true;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            cert_rx_open = false;
+                            continue;
+                        }
+                    }
+                }
+                _ = poll_tick.tick() => {
+                    scan_history = true;
+                }
+                _ = pending_recheck_tick.tick(), if !pending_unverified.is_empty() => {
+                    recheck_pending = true;
+                }
             }
 
             let Ok(live_record) = resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await else {
                 break;
             };
-            let cursor = {
-                let inbox = Arc::clone(&state_clone.rider_inbox);
-                let sub = sub_agent_id.clone();
-                tokio::task::spawn_blocking(move || inbox.get_cursor(&sub))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or(0)
+            let mut to_emit = if recheck_pending {
+                reevaluate_pending_unverified(
+                    &state_clone,
+                    &live_record,
+                    &mut pending_unverified,
+                    cert_author_filter.as_deref(),
+                )
+                .await
+            } else {
+                Vec::new()
             };
-            if let Ok((rows, _, batch_max_id, _)) = visible_rows_for_rider(
-                &state_clone,
-                &live_record,
-                high_water,
-                RIDER_HISTORY_MAX_LIMIT,
-                None,
-            ).await {
-                let acked = match (rows.first(), rows.last()) {
+            if scan_history {
+                if let Ok((mut rows, _, batch_max_id, _, deferred)) = visible_rows_for_rider_with_deferred(
+                    &state_clone,
+                    &live_record,
+                    high_water,
+                    RIDER_HISTORY_MAX_LIMIT,
+                    None,
+                ).await {
+                    high_water = high_water.max(batch_max_id);
+                    if !pending_unverified.is_empty() {
+                        let matching_authors: HashSet<String> = rows
+                            .iter()
+                            .filter(|r| matches!(r.record.scope, Scope::Dm(_)))
+                            .filter_map(|r| r.record.author_agent.as_deref())
+                            .map(str::to_ascii_lowercase)
+                            .filter(|author| pending_has_author(&pending_unverified, author))
+                            .collect();
+                        for author in matching_authors {
+                            to_emit.extend(
+                                reevaluate_pending_unverified(
+                                    &state_clone,
+                                    &live_record,
+                                    &mut pending_unverified,
+                                    Some(&author),
+                                )
+                                .await,
+                            );
+                        }
+                    }
+                    insert_pending_unverified(&mut pending_unverified, deferred);
+                    to_emit.append(&mut rows);
+                }
+            }
+            if !to_emit.is_empty() {
+                let cursor = {
+                    let inbox = Arc::clone(&state_clone.rider_inbox);
+                    let sub = sub_agent_id.clone();
+                    tokio::task::spawn_blocking(move || inbox.get_cursor(&sub))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(0)
+                };
+                to_emit.sort_by_key(|r| r.id);
+                to_emit.dedup_by_key(|r| r.id);
+                let acked = match (to_emit.first(), to_emit.last()) {
                     (Some(first), Some(last)) => {
                         let inbox = Arc::clone(&state_clone.rider_inbox);
                         let sub = sub_agent_id.clone();
@@ -1478,8 +2209,7 @@ pub(in crate::server) async fn rider_events_sse(
                     }
                     _ => HashSet::new(),
                 };
-                high_water = high_water.max(batch_max_id);
-                for row in rows {
+                for row in to_emit {
                     let payload = serialize_inbox_row(
                         &state_clone,
                         &row,
@@ -2004,49 +2734,361 @@ fn verify_refresh_v2_pop(
     ))
 }
 
+/// Policy switch for decision D3 (16 Dec 2026): one grant covers both ways —
+/// whether an active, unrevoked received `ShareCap::Dm` grant from a verified
+/// grantor who is a Known or Trusted contact authorizes outbound rider DMs
+/// (`POST /rider/dm/send`) to the grantor's covered target daemon. Setting this
+/// to `false` restores issued-only grant behaviour.
+pub(crate) const RECEIVED_DM_GRANT_ALLOWS_OUTBOUND: bool = true;
+
+/// Matches the grantor's inbound `ShareGrantStore::candidates_in` check:
+/// listing `target_daemon` covers that daemon and its riders, while a grant
+/// naming only a sub-agent without `target_daemon` does not cover the target.
+fn grant_covers_target(
+    grant: &x0x::share_grant::ShareGrant,
+    target_daemon: &x0x::identity::AgentId,
+) -> bool {
+    grant.agents.contains(target_daemon)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn received_dm_grant_admits_target(
+    allow_received_grant: bool,
+    candidates: &[x0x::share_grant::ShareGrant],
+    local_owner: Option<x0x::identity::UserId>,
+    local_agent: x0x::identity::AgentId,
+    target_owner: x0x::identity::UserId,
+    target_daemon: &x0x::identity::AgentId,
+    target_sub_agent: Option<&x0x::identity::AgentId>,
+    revoked: &x0x::revocation::RevocationSet,
+    now_unix: u64,
+) -> bool {
+    if !allow_received_grant || now_unix == 0 || revoked.revocation_resync_required() {
+        return false;
+    }
+    if revoked.is_agent_revoked(target_daemon)
+        || target_sub_agent.is_some_and(|sub| revoked.is_agent_revoked(sub))
+    {
+        return false;
+    }
+    candidates.iter().any(|grant| {
+        let grantee_is_us = match grant.grantee {
+            x0x::share_grant::Grantee::Agent(agent) => agent == local_agent,
+            x0x::share_grant::Grantee::User(user) => local_owner == Some(user),
+        };
+        grantee_is_us
+            && grant.owner == target_owner
+            && grant.is_active_at(now_unix)
+            && grant.caps.contains(&x0x::share_grant::ShareCap::Dm)
+            && !revoked.is_share_grant_revoked(&grant.grant_id, &grant.owner)
+            && grant_covers_target(grant, target_daemon)
+    })
+}
+
+fn target_blocked_error(detail: &str) -> Response {
+    api_error_with_reason(StatusCode::FORBIDDEN, detail, "target_blocked").into_response()
+}
+
+fn revocation_resync_error() -> Response {
+    api_error_with_reason(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "revocation state requires resync; retry the send",
+        "trust_evidence_busy",
+    )
+    .into_response()
+}
+
+/// Mirrors ADR 0079's `names::owner_is_known_or_trusted_contact`, adding
+/// retained-evidence fallback so grantor standing survives restarts and
+/// returning `NonblockingEval::Busy` when evidence is not ready or contended.
+#[allow(clippy::result_large_err)]
+async fn grantor_is_known_or_trusted_contact(
+    state: &AppState,
+    owner: x0x::identity::UserId,
+    verified_target: &x0x::identity::AgentId,
+    now_unix: u64,
+) -> Result<crate::owner_trust::NonblockingEval<bool>, Response> {
+    let candidates: Vec<x0x::identity::AgentId> = {
+        let contacts = state.contacts.read().await;
+        contacts
+            .list()
+            .into_iter()
+            .filter(|c| {
+                !contacts.is_revoked(&c.agent_id)
+                    && matches!(
+                        c.trust_level,
+                        x0x::contacts::TrustLevel::Known | x0x::contacts::TrustLevel::Trusted
+                    )
+            })
+            .map(|c| c.agent_id)
+            .collect()
+    };
+    if candidates.is_empty() {
+        return Ok(crate::owner_trust::NonblockingEval::Done(false));
+    }
+    if candidates.contains(verified_target) {
+        return Ok(crate::owner_trust::NonblockingEval::Done(true));
+    }
+    let cached: Vec<(
+        x0x::identity::AgentId,
+        Option<(x0x::identity::AgentCertificate, x0x::identity::MachineId)>,
+    )> = {
+        let cache_arc = state.agent.identity_discovery_cache();
+        let cache = cache_arc.read().await;
+        candidates
+            .into_iter()
+            .map(|agent_id| {
+                let entry = cache.get(&agent_id).and_then(|e| {
+                    e.agent_certificate
+                        .as_ref()
+                        .map(|cert| (cert.clone(), e.machine_id))
+                });
+                (agent_id, entry)
+            })
+            .collect()
+    };
+    let evidence = state.agent.owner_trust().evidence();
+    let now_ms = now_unix.saturating_mul(1_000);
+    let mut saw_busy = false;
+    let mut resolved = Vec::new();
+    for (agent_id, entry) in cached {
+        if let Some((cert, machine_id)) = entry {
+            resolved.push((agent_id, cert, machine_id));
+            continue;
+        }
+        match evidence.as_deref() {
+            Some(runtime) if !runtime.ready_now() => {
+                saw_busy = true;
+            }
+            Some(runtime) => match runtime.try_usable_agent(agent_id, now_ms) {
+                Ok(Some(view)) => {
+                    if let Some(cert) = view.certificate.clone() {
+                        resolved.push((agent_id, cert, view.announcement.machine_id));
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    saw_busy = true;
+                }
+            },
+            None => {}
+        }
+    }
+    let matched = {
+        let revocation_arc = state.agent.revocation_set();
+        let revocations = revocation_arc.read().await;
+        if revocations.revocation_resync_required() {
+            return Err(revocation_resync_error());
+        }
+        resolved.into_iter().any(|(agent_id, cert, machine_id)| {
+            let revoked = revocations.is_agent_revoked(&agent_id)
+                || revocations.is_machine_revoked(&machine_id)
+                || revocations.is_binding_revoked(&agent_id, &machine_id);
+            x0x::owner_trust::certificate_chains_to_owner(
+                &owner, &agent_id, &cert, revoked, now_unix,
+            )
+        })
+    };
+    if matched {
+        Ok(crate::owner_trust::NonblockingEval::Done(true))
+    } else if saw_busy {
+        Ok(crate::owner_trust::NonblockingEval::Busy)
+    } else {
+        Ok(crate::owner_trust::NonblockingEval::Done(false))
+    }
+}
+
+#[allow(clippy::result_large_err)]
+async fn received_dm_grant_allows_outbound(
+    state: &AppState,
+    target: &x0x::identity::AgentId,
+    machine: &x0x::identity::MachineId,
+    target_sub_agent: Option<&x0x::identity::AgentId>,
+) -> Result<crate::owner_trust::NonblockingEval<bool>, Response> {
+    let owner_trust = state.agent.owner_trust();
+    let Some(store) = owner_trust.share_grant_store() else {
+        return Ok(crate::owner_trust::NonblockingEval::Done(false));
+    };
+    let now_unix = owner_trust.now_unix_secs();
+    if now_unix == 0 {
+        return Ok(crate::owner_trust::NonblockingEval::Done(false));
+    }
+    let evaluated_at = std::time::Instant::now();
+    let deadline = tokio::time::Instant::now() + x0x::share_grant::EVIDENCE_READ_BUDGET;
+    let candidates = match store
+        .received_dm_candidates_before(*target, now_unix, deadline)
+        .await
+    {
+        Ok(candidates) => candidates,
+        Err(()) => return Ok(crate::owner_trust::NonblockingEval::Busy),
+    };
+    let local_owner = store.local_owner();
+    let local_agent = store.local_agent();
+    if candidates.is_empty() {
+        return Ok(crate::owner_trust::NonblockingEval::Done(false));
+    }
+    if let Some(sub) = target_sub_agent {
+        {
+            let contacts = state.contacts.read().await;
+            if contacts.is_revoked(sub)
+                || contacts
+                    .get(sub)
+                    .is_some_and(|c| c.trust_level == x0x::contacts::TrustLevel::Blocked)
+            {
+                return Err(target_blocked_error(
+                    "the target sub-agent is blocked or revoked",
+                ));
+            }
+        }
+        let revoked = state.agent.revocation_set();
+        let revoked = revoked.read().await;
+        if revoked.revocation_resync_required() {
+            return Err(revocation_resync_error());
+        }
+        if revoked.is_agent_revoked(sub) || revoked.is_binding_revoked(sub, machine) {
+            return Err(target_blocked_error("the target sub-agent is revoked"));
+        }
+    }
+    let cache = state.agent.identity_discovery_cache();
+    let revoked_set = state.agent.revocation_set();
+    let target_owner = match owner_trust
+        .try_verified_sender_owner(cache.as_ref(), revoked_set.as_ref(), target, machine)
+        .await
+    {
+        crate::owner_trust::NonblockingEval::Busy => {
+            return Ok(crate::owner_trust::NonblockingEval::Busy);
+        }
+        crate::owner_trust::NonblockingEval::Done(None) => {
+            if revoked_set.read().await.revocation_resync_required() {
+                return Err(revocation_resync_error());
+            }
+            return Ok(crate::owner_trust::NonblockingEval::Done(false));
+        }
+        crate::owner_trust::NonblockingEval::Done(Some(owner)) => owner,
+    };
+    let now_unix = now_unix.saturating_add(evaluated_at.elapsed().as_secs());
+    {
+        let revoked = revoked_set.read().await;
+        if revoked.revocation_resync_required() {
+            return Err(revocation_resync_error());
+        }
+        if revoked.is_agent_revoked(target)
+            || revoked.is_machine_revoked(machine)
+            || revoked.is_binding_revoked(target, machine)
+            || target_sub_agent.is_some_and(|sub| {
+                revoked.is_agent_revoked(sub) || revoked.is_binding_revoked(sub, machine)
+            })
+        {
+            return Err(target_blocked_error(
+                "the target daemon or sub-agent is revoked",
+            ));
+        }
+        if !received_dm_grant_admits_target(
+            true,
+            &candidates,
+            local_owner,
+            local_agent,
+            target_owner,
+            target,
+            target_sub_agent,
+            &revoked,
+            now_unix,
+        ) {
+            return Ok(crate::owner_trust::NonblockingEval::Done(false));
+        }
+    }
+    match grantor_is_known_or_trusted_contact(state, target_owner, target, now_unix).await? {
+        crate::owner_trust::NonblockingEval::Done(true) => {}
+        crate::owner_trust::NonblockingEval::Done(false) => {
+            return Ok(crate::owner_trust::NonblockingEval::Done(false));
+        }
+        crate::owner_trust::NonblockingEval::Busy => {
+            return Ok(crate::owner_trust::NonblockingEval::Busy);
+        }
+    }
+    // Final contact read, as in `OwnerTrust::grant_access_eval`: a `Blocked` or
+    // re-pin that landed while the grant was being evaluated still wins.
+    let contacts = state.contacts.read().await;
+    if contacts.is_revoked(target)
+        || target_sub_agent.is_some_and(|sub| {
+            contacts.is_revoked(sub)
+                || contacts
+                    .get(sub)
+                    .is_some_and(|c| c.trust_level == x0x::contacts::TrustLevel::Blocked)
+        })
+    {
+        return Err(target_blocked_error(
+            "the target daemon or sub-agent is blocked or revoked",
+        ));
+    }
+    let contact_decision =
+        x0x::trust::TrustEvaluator::new(&contacts).evaluate(&x0x::trust::TrustContext {
+            agent_id: target,
+            machine_id: machine,
+        });
+    match contact_decision {
+        x0x::trust::TrustDecision::RejectBlocked => Err(target_blocked_error(
+            "the owner has blocked the target daemon",
+        )),
+        x0x::trust::TrustDecision::RejectMachineMismatch => Err(api_error_with_reason(
+            StatusCode::FORBIDDEN,
+            "the target daemon is pinned to a machine that no authority store names for it",
+            "target_machine_mismatch",
+        )
+        .into_response()),
+        _ => Ok(crate::owner_trust::NonblockingEval::Done(true)),
+    }
+}
+
 /// The owner's allow policy for a rider DM to the daemon `target`.
 ///
-/// It is the ladder the DM gate runs on inbound DMs, so a rider can write
-/// only to a daemon whose DMs this daemon delivers: this daemon, a same-owner
-/// agent (owner trust), a `Trusted` or pinned contact, or a holder of a
-/// current `Dm` ShareGrant. Every other target is refused with `403` and a
-/// reason. Returns the admitted target machine when an authority store names
-/// one, so `rider_dm_send` binds delivery to that machine.
+/// It is the ladder the DM gate runs on inbound DMs (this daemon, a same-owner
+/// agent via owner trust, a `Trusted` or pinned contact, or a holder of a
+/// current issued `Dm` ShareGrant), plus — when
+/// [`RECEIVED_DM_GRANT_ALLOWS_OUTBOUND`] is enabled — an active, unrevoked,
+/// received `Dm` ShareGrant whose verified grantor is a Known or Trusted
+/// contact, owns `target`, and whose scope covers `target` (covering its riders
+/// too, while blocked or revoked `target_sub_agent` still denies). Every other
+/// target is refused with `403` and a reason. Returns the admitted target
+/// machine when an authority store names one, so `rider_dm_send` binds
+/// delivery to that machine.
 #[allow(clippy::result_large_err)]
 async fn require_owner_allows_dm(
     state: &AppState,
     target: &x0x::identity::AgentId,
+    target_sub_agent: Option<&x0x::identity::AgentId>,
+) -> Result<Option<x0x::identity::MachineId>, Response> {
+    require_owner_allows_dm_with_policy(
+        state,
+        target,
+        target_sub_agent,
+        RECEIVED_DM_GRANT_ALLOWS_OUTBOUND,
+    )
+    .await
+}
+
+#[allow(clippy::result_large_err)]
+async fn require_owner_allows_dm_with_policy(
+    state: &AppState,
+    target: &x0x::identity::AgentId,
+    target_sub_agent: Option<&x0x::identity::AgentId>,
+    allow_received_grant: bool,
 ) -> Result<Option<x0x::identity::MachineId>, Response> {
     {
         let revoked = state.agent.revocation_set();
         let revoked = revoked.read().await;
         if revoked.revocation_resync_required() {
-            return Err(api_error_with_reason(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "revocation state requires resync; retry the send",
-                "trust_evidence_busy",
-            )
-            .into_response());
+            return Err(revocation_resync_error());
         }
         if revoked.is_agent_revoked(target) {
-            return Err(api_error_with_reason(
-                StatusCode::FORBIDDEN,
-                "the target daemon is revoked",
-                "target_blocked",
-            )
-            .into_response());
+            return Err(target_blocked_error("the target daemon is revoked"));
         }
     }
     if *target == state.agent.agent_id() {
         return Ok(None);
     }
     if state.contacts.read().await.is_revoked(target) {
-        return Err(api_error_with_reason(
-            StatusCode::FORBIDDEN,
-            "the target daemon is revoked",
-            "target_blocked",
-        )
-        .into_response());
+        return Err(target_blocked_error("the target daemon is revoked"));
     }
     let (admitted_machine, (decision, evidence_busy)) = match state
         .agent
@@ -2059,32 +3101,39 @@ async fn require_owner_allows_dm(
                 let revoked = state.agent.revocation_set();
                 let revoked = revoked.read().await;
                 if revoked.revocation_resync_required() {
-                    return Err(api_error_with_reason(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "revocation state requires resync; retry the send",
-                        "trust_evidence_busy",
-                    )
-                    .into_response());
+                    return Err(revocation_resync_error());
                 }
                 if revoked.is_agent_revoked(target)
                     || revoked.is_machine_revoked(&machine)
                     || revoked.is_binding_revoked(target, &machine)
                 {
-                    return Err(api_error_with_reason(
-                        StatusCode::FORBIDDEN,
-                        "the target daemon is revoked",
-                        "target_blocked",
-                    )
-                    .into_response());
+                    return Err(target_blocked_error("the target daemon is revoked"));
                 }
             }
-            (
-                Some(machine),
-                state
-                    .agent
-                    .dm_allow_decision_nonblocking(target, &machine)
-                    .await,
-            )
+            let (mut decision, mut evidence_busy) = state
+                .agent
+                .dm_allow_decision_nonblocking(target, &machine)
+                .await;
+            if allow_received_grant
+                && !evidence_busy
+                && matches!(
+                    decision,
+                    x0x::trust::TrustDecision::Unknown | x0x::trust::TrustDecision::AcceptWithFlag
+                )
+            {
+                match received_dm_grant_allows_outbound(state, target, &machine, target_sub_agent)
+                    .await?
+                {
+                    crate::owner_trust::NonblockingEval::Done(true) => {
+                        decision = x0x::trust::TrustDecision::Accept;
+                    }
+                    crate::owner_trust::NonblockingEval::Done(false) => {}
+                    crate::owner_trust::NonblockingEval::Busy => {
+                        evidence_busy = true;
+                    }
+                }
+            }
+            (Some(machine), (decision, evidence_busy))
         }
         crate::owner_trust::NonblockingEval::Done(None) => {
             let contacts = state.contacts.read().await;
@@ -2125,10 +3174,9 @@ async fn require_owner_allows_dm(
     };
     let (reason, detail) = match decision {
         x0x::trust::TrustDecision::Accept => return Ok(admitted_machine),
-        x0x::trust::TrustDecision::RejectBlocked => (
-            "target_blocked",
-            "the owner has blocked the target daemon",
-        ),
+        x0x::trust::TrustDecision::RejectBlocked => {
+            ("target_blocked", "the owner has blocked the target daemon")
+        }
         _ if evidence_busy => {
             return Err(api_error_with_reason(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2147,6 +3195,19 @@ async fn require_owner_allows_dm(
         ),
     };
     Err(api_error_with_reason(StatusCode::FORBIDDEN, detail, reason).into_response())
+}
+
+fn rider_dm_send_config() -> x0x::dm::DmSendConfig {
+    // Rider DMs carry no per-message nonce in RiderDmEnvelope, so raw-QUIC
+    // history rows (keyed by msg_id = BLAKE3(payload) with UNIQUE(msg_id))
+    // drop repeated identical text while returning 200, and a raw
+    // receive-ACK timeout falling back to gossip writes both a raw row
+    // (logical_request_id = None) and a gossip row (Some), double-waking.
+    x0x::dm::DmSendConfig {
+        prefer_raw_quic_if_connected: false,
+        dial_for_raw_quic: false,
+        ..direct_message_send_config()
+    }
 }
 
 /// `POST /rider/dm/send` — scoped rider direct message carrying verified
@@ -2176,9 +3237,22 @@ pub(in crate::server) async fn rider_dm_send(
         Ok(id) => id,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, e).into_response(),
     };
-    if parse_agent_id_hex(&req.target_sub_agent_id).is_err() {
-        return api_error(StatusCode::BAD_REQUEST, "invalid target_sub_agent_id").into_response();
+    let target_sub_agent = match parse_agent_id_hex(&req.target_sub_agent_id) {
+        Ok(id) => id,
+        Err(_) => {
+            return api_error(StatusCode::BAD_REQUEST, "invalid target_sub_agent_id")
+                .into_response();
+        }
+    };
+    if target_sub_agent == target_daemon {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "target_sub_agent_id cannot equal daemon_agent_id (a daemon id is never a rider id)",
+        )
+        .into_response();
     }
+    let daemon_agent_id = hex::encode(target_daemon.as_bytes());
+    let target_sub_agent_id = hex::encode(target_sub_agent.as_bytes());
     let record = match resolve_live_rider_record(&state, token_id, &sub_agent_id).await {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -2190,7 +3264,7 @@ pub(in crate::server) async fn rider_dm_send(
         sub_agent_id: sub_agent_id.clone(),
         rider_token_id: token_id,
         rider_token_hash: record.token_hash.clone(),
-        scope: format!("dm:{}", req.target_sub_agent_id),
+        scope: format!("dm:{target_sub_agent_id}"),
         delegation,
     };
     let local_daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
@@ -2208,22 +3282,23 @@ pub(in crate::server) async fn rider_dm_send(
         )
         .into_response();
     }
-    let admitted_machine = match require_owner_allows_dm(&state, &target_daemon).await {
-        Ok(machine) => machine,
-        Err(refusal) => {
-            tracing::info!(
-                sub_agent = %sub_agent_id,
-                target_daemon = %req.daemon_agent_id,
-                status = %refusal.status(),
-                "rider DM not sent: the owner's allow policy did not admit the target daemon"
-            );
-            return refusal;
-        }
-    };
+    let admitted_machine =
+        match require_owner_allows_dm(&state, &target_daemon, Some(&target_sub_agent)).await {
+            Ok(machine) => machine,
+            Err(refusal) => {
+                tracing::info!(
+                    sub_agent = %sub_agent_id,
+                    target_daemon = %daemon_agent_id,
+                    status = %refusal.status(),
+                    "rider DM not sent: the owner's allow policy did not admit the target daemon"
+                );
+                return refusal;
+            }
+        };
     let envelope = RiderDmEnvelope {
         version: RIDER_DM_ENVELOPE_VERSION,
         content_type: RIDER_DM_CONTENT_TYPE.to_string(),
-        target_sub_agent_id: req.target_sub_agent_id.clone(),
+        target_sub_agent_id: target_sub_agent_id.clone(),
         body: req.body,
         rider_provenance: provenance,
     };
@@ -2238,7 +3313,7 @@ pub(in crate::server) async fn rider_dm_send(
         }
     };
 
-    let config = direct_message_send_config();
+    let config = rider_dm_send_config();
     let send_res = match admitted_machine {
         Some(machine) => {
             state
@@ -2254,16 +3329,21 @@ pub(in crate::server) async fn rider_dm_send(
         }
     };
     match send_res {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "from_sub_agent_id": sub_agent_id,
-                "daemon_agent_id": req.daemon_agent_id,
-                "target_sub_agent_id": req.target_sub_agent_id,
-            })),
-        )
-            .into_response(),
+        Ok(receipt) => {
+            if receipt.path == x0x::dm::DmPath::Loopback {
+                let _ = state.rider_wake_tx.send(());
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "from_sub_agent_id": sub_agent_id,
+                    "daemon_agent_id": daemon_agent_id,
+                    "target_sub_agent_id": target_sub_agent_id,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => api_error(
             StatusCode::BAD_GATEWAY,
             format!("rider DM delivery failed: {e}"),
@@ -2836,6 +3916,155 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owner_rider_dm_owner_mismatch_classifies_with_remedy() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let other_owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let owner_hex = hex::encode(owner_kp.user_id().as_bytes());
+        let other_owner_hex = hex::encode(other_owner_kp.user_id().as_bytes());
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+
+        let sender_own = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_own_hex = hex::encode(sender_own.agent_id().as_bytes());
+        let own_cert = x0x::identity::AgentCertificate::issue(&owner_kp, &sender_own).unwrap();
+
+        let sender_other = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_other_hex = hex::encode(sender_other.agent_id().as_bytes());
+        let other_cert =
+            x0x::identity::AgentCertificate::issue(&other_owner_kp, &sender_other).unwrap();
+
+        let sub_hex = "ab".repeat(32);
+        let wrong_sub_hex = "cd".repeat(32);
+        let rider = issue_rider_token_for_test(&state, &sub_hex, &["inbox:read", "dm:read"]).await;
+        let now = unix_now_secs();
+
+        let own_payload = build_owner_rider_dm_payload(
+            &own_cert,
+            &owner_hex,
+            &sender_own_hex,
+            &sub_hex,
+            b"same owner",
+        );
+        let other_payload = build_owner_rider_dm_payload(
+            &other_cert,
+            &other_owner_hex,
+            &sender_other_hex,
+            &sub_hex,
+            b"other owner",
+        );
+        let wrong_target_payload = build_owner_rider_dm_payload(
+            &own_cert,
+            &owner_hex,
+            &sender_own_hex,
+            &wrong_sub_hex,
+            b"wrong rider",
+        );
+
+        insert_dm_history_row(
+            &state,
+            10,
+            &sender_own_hex,
+            Some(&sender_own_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            own_payload.clone(),
+        )
+        .await;
+        insert_dm_history_row(
+            &state,
+            11,
+            &sender_other_hex,
+            Some(&sender_other_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            other_payload.clone(),
+        )
+        .await;
+        insert_dm_history_row(
+            &state,
+            12,
+            &sender_own_hex,
+            Some(&sender_own_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            wrong_target_payload.clone(),
+        )
+        .await;
+
+        let store = state.agent.history().unwrap().store();
+        let own_rows = store
+            .query(&x0x::history::HistoryQuery {
+                scope: Some(Scope::Dm(sender_own_hex.clone())),
+                ..Default::default()
+            })
+            .unwrap();
+        let other_rows = store
+            .query(&x0x::history::HistoryQuery {
+                scope: Some(Scope::Dm(sender_other_hex.clone())),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let same_owner_row = own_rows
+            .iter()
+            .find(|r| r.record.payload == own_payload)
+            .expect("same owner row");
+        assert_eq!(
+            rider_dm_hide_reason_for_row(&state, &rider, same_owner_row).await,
+            None
+        );
+
+        let wrong_target_row = own_rows
+            .iter()
+            .find(|r| r.record.payload == wrong_target_payload)
+            .expect("wrong target row");
+        assert_eq!(
+            rider_dm_hide_reason_for_row(&state, &rider, wrong_target_row).await,
+            Some(RiderDmHideReason::InvalidEnvelopeOrProvenance)
+        );
+        assert_eq!(
+            RiderDmHideReason::InvalidEnvelopeOrProvenance.remedy(),
+            None
+        );
+
+        let mismatch_row = other_rows
+            .iter()
+            .find(|r| r.record.payload == other_payload)
+            .expect("mismatch row");
+        let reason = rider_dm_hide_reason_for_row(&state, &rider, mismatch_row).await;
+        assert_eq!(reason, Some(RiderDmHideReason::OwnerRiderOwnerMismatch));
+        let reason = reason.unwrap();
+        assert_eq!(reason.code(), "owner_rider_owner_mismatch");
+        let remedy = reason
+            .remedy()
+            .expect("OwnerRiderOwnerMismatch must emit a remedy");
+        assert!(
+            remedy
+                .contains("x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> <message>"),
+            "{remedy}"
+        );
+
+        let resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider)),
+            Query(RiderInboxParams {
+                after_id: None,
+                limit: None,
+                scope: None,
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (status, body) = read_json_response(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1, "{body}");
+        assert_eq!(items[0]["body_b64"], BASE64.encode(b"same owner"));
+    }
+
+    #[tokio::test]
     async fn owner_rider_dm_rejects_expired_cert_at_seen_at() {
         let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
         let owner_hex = hex::encode(owner_kp.user_id().as_bytes());
@@ -3293,16 +4522,14 @@ mod tests {
         .await
         .into_response();
         let (status_unk, body_unk) = read_json_response(resp_unk).await;
-        assert_eq!(status_unk, StatusCode::CONFLICT, "{body_unk}");
+        // #2725: an unknown (not yet advertised) capability is held as the
+        // retryable RecipientCapabilityPending and, with the durable outbox,
+        // queued instead of failing: the DM is kept until the advert arrives.
+        assert_eq!(status_unk, StatusCode::ACCEPTED, "{body_unk}");
+        assert_eq!(body_unk["ok"], true, "{body_unk}");
+        assert_eq!(body_unk["outcome"], "queued", "{body_unk}");
         assert_eq!(
-            body_unk["error"], "recipient_capability_unavailable",
-            "{body_unk}"
-        );
-        assert!(
-            body_unk["detail"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("owner_rider_dm_v1"),
+            body_unk["queued_after"], "recipient_capability_pending",
             "{body_unk}"
         );
     }
@@ -3340,5 +4567,250 @@ mod tests {
             queued[0].payload.starts_with(b"x0x-owner-rider-dm-v1\0"),
             "outbox payload must carry the owner-rider envelope"
         );
+    }
+
+    #[test]
+    fn rider_dm_send_config_prefers_gossip_over_raw_quic_without_changing_shared_default() {
+        let config = rider_dm_send_config();
+        let shared = direct_message_send_config();
+        assert!(!config.prefer_raw_quic_if_connected);
+        assert!(!config.dial_for_raw_quic);
+        assert!(!config.require_durable_app_ack);
+        assert!(config.require_gossip_ack);
+        assert_eq!(config.timeout_per_attempt, shared.timeout_per_attempt);
+        assert_eq!(
+            config.raw_quic_receive_ack_timeout,
+            shared.raw_quic_receive_ack_timeout
+        );
+        assert!(shared.prefer_raw_quic_if_connected);
+        assert!(shared.dial_for_raw_quic);
+        assert!(!shared.require_durable_app_ack);
+    }
+
+    #[tokio::test]
+    async fn rider_inbox_held_unread_dm_does_not_starve_newer_unread_rows() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let owner_hex = hex::encode(owner_kp.user_id().as_bytes());
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let local_daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let local_cert = state.agent.identity().agent_certificate().unwrap().clone();
+        let sub_kp = x0x::identity::AgentKeypair::generate().unwrap();
+        let sub_hex = hex::encode(sub_kp.agent_id().as_bytes());
+        let group_id = "g-hold-test";
+        let now_secs = unix_now_secs();
+        let (_tok, record) = state
+            .rider_tokens
+            .lock()
+            .await
+            .issue(
+                sub_hex.clone(),
+                vec![group_id.to_string()],
+                Some("hold-test-rider".to_string()),
+                3_600,
+                "00".repeat(32),
+                None,
+                None,
+                now_secs,
+                vec!["inbox:read".to_string(), "dm:read".to_string()],
+            )
+            .await
+            .expect("issue rider token");
+        let actor = rider_actor_from_record(&record);
+
+        let dm_payload = build_owner_rider_dm_payload(
+            &local_cert,
+            &owner_hex,
+            &local_daemon_hex,
+            &sub_hex,
+            b"held stale dm",
+        );
+        let mut dm_rec = x0x::history::HistoryRecord {
+            msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &dm_payload),
+            scope: Scope::Dm(local_daemon_hex.clone()),
+            author_agent: Some(local_daemon_hex.clone()),
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: i64::try_from(now_secs * 1_000).unwrap(),
+            seen_at_ms: i64::try_from(now_secs * 1_000).unwrap(),
+            direction: x0x::history::Direction::Inbound,
+            content_type: x0x::dm::OWNER_RIDER_DM_CONTENT_TYPE.to_string(),
+            payload: dm_payload,
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+        dm_rec.msg_id = x0x::history::HistoryRecord::compute_msg_id(None, &dm_rec.payload);
+        let history = state.agent.history().expect("history enabled");
+        history.record_committed(dm_rec.clone()).await.unwrap();
+        let old_dm_row = history
+            .store()
+            .get_by_msg_id(dm_rec.msg_id)
+            .unwrap()
+            .unwrap()
+            .id;
+        let old_dm_row_u64 = row_id_u64(old_dm_row);
+        state
+            .rider_inbox
+            .hold_unread(&sub_hex, old_dm_row_u64, x0x::dm::now_unix_ms())
+            .unwrap();
+
+        let mut last_acked_group_row = 0u64;
+        for idx in 0..10 {
+            let body = format!("acked group msg {idx}").into_bytes();
+            let rec = x0x::history::HistoryRecord {
+                msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &body),
+                scope: Scope::Group(group_id.to_string()),
+                author_agent: Some(local_daemon_hex.clone()),
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms: i64::try_from(now_secs * 1_000).unwrap(),
+                seen_at_ms: i64::try_from(now_secs * 1_000).unwrap(),
+                direction: x0x::history::Direction::Inbound,
+                content_type: "text/plain".to_string(),
+                payload: body,
+                signed_artifact: None,
+                signature: None,
+                sig_context: None,
+                provenance: x0x::history::Provenance::LocalAppDecrypt,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            };
+            history.record_committed(rec.clone()).await.unwrap();
+            last_acked_group_row = row_id_u64(
+                history
+                    .store()
+                    .get_by_msg_id(rec.msg_id)
+                    .unwrap()
+                    .unwrap()
+                    .id,
+            );
+        }
+        state
+            .rider_inbox
+            .ack_up_to(&sub_hex, last_acked_group_row, x0x::dm::now_unix_ms())
+            .unwrap();
+
+        for idx in 0..2 {
+            let body = format!("fresh unread group {idx}").into_bytes();
+            let rec = x0x::history::HistoryRecord {
+                msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &body),
+                scope: Scope::Group(group_id.to_string()),
+                author_agent: Some(local_daemon_hex.clone()),
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms: i64::try_from(now_secs * 1_000).unwrap(),
+                seen_at_ms: i64::try_from(now_secs * 1_000).unwrap(),
+                direction: x0x::history::Direction::Inbound,
+                content_type: "text/plain".to_string(),
+                payload: body,
+                signed_artifact: None,
+                signature: None,
+                sig_context: None,
+                provenance: x0x::history::Provenance::LocalAppDecrypt,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            };
+            history.record_committed(rec).await.unwrap();
+        }
+
+        let resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(actor.clone()),
+            axum::extract::Query(RiderInboxParams {
+                scope: None,
+                after_id: None,
+                limit: Some(5),
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (status, body) = read_json_response(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "{body}");
+        assert_eq!(items[0]["id"].as_i64(), Some(old_dm_row));
+        assert_eq!(items[0]["acked"].as_bool(), Some(false));
+        let bodies: Vec<String> = items
+            .iter()
+            .map(|it| {
+                String::from_utf8(BASE64.decode(it["body_b64"].as_str().unwrap()).unwrap()).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![
+                "held stale dm".to_string(),
+                "fresh unread group 0".to_string(),
+                "fresh unread group 1".to_string(),
+            ]
+        );
+
+        let group_resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(actor.clone()),
+            axum::extract::Query(RiderInboxParams {
+                scope: Some(format!("group:{group_id}")),
+                after_id: None,
+                limit: Some(5),
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (group_status, group_body) = read_json_response(group_resp).await;
+        assert_eq!(group_status, StatusCode::OK, "{group_body}");
+        assert_eq!(group_body["items"].as_array().unwrap().len(), 2);
+
+        let after_resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(actor.clone()),
+            axum::extract::Query(RiderInboxParams {
+                scope: None,
+                after_id: Some(old_dm_row_u64),
+                limit: Some(5),
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (after_status, after_body) = read_json_response(after_resp).await;
+        assert_eq!(after_status, StatusCode::OK, "{after_body}");
+        assert_eq!(after_body["items"].as_array().unwrap().len(), 2);
+
+        let ack_resp = rider_inbox_ack(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(actor.clone()),
+            Json(RiderAckRequest {
+                up_to_id: Some(old_dm_row_u64),
+                msg_ids: Vec::new(),
+            }),
+        )
+        .await;
+        assert_eq!(ack_resp.status(), StatusCode::OK);
+
+        let final_resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(actor),
+            axum::extract::Query(RiderInboxParams {
+                scope: None,
+                after_id: None,
+                limit: Some(5),
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (final_status, final_body) = read_json_response(final_resp).await;
+        assert_eq!(final_status, StatusCode::OK, "{final_body}");
+        assert_eq!(final_body["items"].as_array().unwrap().len(), 2);
     }
 }

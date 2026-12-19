@@ -115,6 +115,84 @@ pub(in crate::server) async fn stored_dm_delivery_refused(
     false
 }
 
+/// Verdict for stored-history delivery checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::server) enum DeliveryDecision {
+    Allow,
+    Refuse,
+    ResyncHold,
+}
+
+/// Evaluate whether a stored history row may be delivered, keeping a
+/// temporary `revocation_resync_required()` hold distinct from refusal.
+pub(in crate::server) async fn history_record_delivery_decision(
+    state: &AppState,
+    record: &HistoryRecord,
+) -> DeliveryDecision {
+    let author_agent = record
+        .author_agent
+        .as_deref()
+        .and_then(|hex| parse_agent_id_hex(hex).ok());
+    let author_machine = if matches!(record.scope, Scope::Dm(_)) {
+        record
+            .author_machine
+            .as_deref()
+            .and_then(|hex| parse_machine_id_hex(hex).ok())
+    } else {
+        None
+    };
+
+    {
+        let set = state.agent.revocation_set();
+        let revoked = set.read().await;
+        if revoked.revocation_resync_required() {
+            tracing::debug!("stored delivery held: revocation state requires resync");
+            return DeliveryDecision::ResyncHold;
+        }
+        if let Some(agent) = author_agent {
+            if revoked.is_agent_revoked(&agent) {
+                tracing::debug!(
+                    author = record.author_agent.as_deref().unwrap_or(""),
+                    "stored delivery skipped: sender is revoked"
+                );
+                return DeliveryDecision::Refuse;
+            }
+        }
+        if let Some(machine) = author_machine {
+            if revoked.is_machine_revoked(&machine) {
+                tracing::debug!(
+                    machine = record.author_machine.as_deref().unwrap_or(""),
+                    "stored DM skipped: originating machine is revoked"
+                );
+                return DeliveryDecision::Refuse;
+            }
+            if let Some(agent) = author_agent {
+                if revoked.is_binding_revoked(&agent, &machine) {
+                    tracing::debug!(
+                        author = record.author_agent.as_deref().unwrap_or(""),
+                        machine = record.author_machine.as_deref().unwrap_or(""),
+                        "stored DM skipped: agent-machine binding is revoked"
+                    );
+                    return DeliveryDecision::Refuse;
+                }
+            }
+        }
+    }
+
+    if let Some(agent) = author_agent {
+        let contacts = state.contacts.read().await;
+        if contacts.is_revoked(&agent) || contacts.trust_level(&agent) == TrustLevel::Blocked {
+            tracing::debug!(
+                author = record.author_agent.as_deref().unwrap_or(""),
+                "stored delivery skipped: sender is blocked"
+            );
+            return DeliveryDecision::Refuse;
+        }
+    }
+
+    DeliveryDecision::Allow
+}
+
 /// True when a history read must hide this row.
 ///
 /// Direct-message rows use [`stored_dm_delivery_refused`]. Every other scope
@@ -124,19 +202,8 @@ pub(in crate::server) async fn history_record_delivery_refused(
     state: &AppState,
     record: &HistoryRecord,
 ) -> bool {
-    if revocation_resync_required(state).await {
-        return true;
-    }
-    if matches!(record.scope, Scope::Dm(_)) {
-        stored_dm_delivery_refused(
-            state,
-            record.author_agent.as_deref(),
-            record.author_machine.as_deref(),
-        )
-        .await
-    } else if let Some(author) = record.author_agent.as_deref() {
-        stored_sender_delivery_refused(state, author).await
-    } else {
-        false
-    }
+    !matches!(
+        history_record_delivery_decision(state, record).await,
+        DeliveryDecision::Allow
+    )
 }

@@ -372,6 +372,9 @@ pub struct Store {
     /// ([`close_watch`]).
     _before_close: BeforeClose,
     conn: Mutex<Connection>,
+    /// Broadcasts a notification whenever a newly committed group or DM row becomes
+    /// visible in SQLite (see [`Self::subscribe_wake_commits`]).
+    wake_commits_tx: tokio::sync::watch::Sender<()>,
     /// Serialises whole retention passes (review round 2, R2-D): the
     /// reaper and any embedder call on one shared `Arc<Store>` must not
     /// interleave phases. A pass holds this lock AND the connection for
@@ -776,6 +779,7 @@ impl Store {
         Ok(Some(Self {
             _before_close: before_close,
             conn: Mutex::new(conn),
+            wake_commits_tx: tokio::sync::watch::channel(()).0,
             retention: Mutex::new(()),
             unsettled_passes: AtomicU32::new(0),
             skipped_scope_limits: AtomicU64::new(0),
@@ -835,7 +839,27 @@ impl Store {
         let outcome = insert_in_tx(&tx, record)?;
         tx.commit()
             .map_err(|e| HistoryError::Database(format!("commit failed: {e}")))?;
+        drop(guard);
+        if matches!(outcome, InsertOutcome::Inserted | InsertOutcome::Replaced) {
+            self.notify_if_wake_scope(&record.scope);
+        }
         Ok(outcome)
+    }
+
+    fn notify_if_wake_scope(&self, scope: &Scope) {
+        if matches!(scope, Scope::Group(_) | Scope::Dm(_)) {
+            self.wake_commits_tx.send_replace(());
+        }
+    }
+
+    /// Subscribe to post-commit notifications for newly inserted or replaced
+    /// [`Scope::Group`] and [`Scope::Dm`] rows.
+    ///
+    /// Producers commonly queue writes asynchronously on the history writer and
+    /// raise a wake signal immediately; listening to this watch receiver guarantees
+    /// a wake scan runs after the row is committed and readable.
+    pub(crate) fn subscribe_wake_commits(&self) -> tokio::sync::watch::Receiver<()> {
+        self.wake_commits_tx.subscribe()
     }
 
     /// Query rows newest-first with a keyset cursor.
@@ -914,6 +938,71 @@ impl Store {
         Ok(collect_rows(&guard, sql, params)?.into_iter().next())
     }
 
+    /// Batch lookup of DM rows by their history `id` values, queried in
+    /// chunks of 256 ids to stay well under SQLite's bind-parameter limit.
+    /// Returns rows sorted ascending by `id`.
+    pub(crate) fn query_dm_rows_by_ids(
+        &self,
+        ids: &[i64],
+        scope: Option<&Scope>,
+        since_ms: i64,
+    ) -> HistoryResult<Vec<StoredRecord>> {
+        const ID_CHUNK: usize = 256;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = lock_conn(&self.conn)?;
+        let dm_kind = Scope::Dm(String::new()).kind();
+        let mut out: Vec<StoredRecord> = Vec::new();
+        for chunk in ids.chunks(ID_CHUNK) {
+            let placeholders = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let base_param = chunk.len() + 1;
+            let (scope_clause, scope_offset) = match scope {
+                Some(_) => (
+                    format!(
+                        "AND scope_kind = ?{base_param} AND scope_id = ?{}",
+                        base_param + 1
+                    ),
+                    2usize,
+                ),
+                None => (format!("AND scope_kind = ?{base_param}"), 1usize),
+            };
+            let since_param = base_param + scope_offset;
+            let sql = format!(
+                "SELECT id, msg_id, scope_kind, scope_id, author_agent, author_machine, \
+                 author_pubkey, sent_at_ms, seen_at_ms, direction, content_type, payload, \
+                 signed_artifact, signature, sig_context, provenance, replace_key, \
+                 thread_root, thread_parent, ingress_sender_agent, logical_request_id \
+                 FROM history \
+                 WHERE id IN ({placeholders}) {scope_clause} AND seen_at_ms >= ?{since_param} \
+                 ORDER BY id ASC"
+            );
+            let mut params: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|&id| rusqlite::types::Value::from(id))
+                .collect();
+            match scope {
+                Some(s) => {
+                    params.push(rusqlite::types::Value::from(s.kind()));
+                    params.push(rusqlite::types::Value::from(s.id().to_string()));
+                }
+                None => {
+                    params.push(rusqlite::types::Value::from(dm_kind));
+                }
+            }
+            params.push(rusqlite::types::Value::from(since_ms));
+            out.extend(collect_rows(&guard, &sql, params)?);
+        }
+        out.sort_by_key(|r| r.id);
+        out.dedup_by_key(|r| r.id);
+        Ok(out)
+    }
+
     /// Insert a locally-sent DM row and its state under `request_id` in one
     /// transaction (#2454). A retry of the same logical send keeps its one
     /// row, and `write` decides its state ([`DmDeliveryState::on_write`]).
@@ -986,6 +1075,10 @@ impl Store {
         tx.commit()?;
         if created_schema {
             self.dm_delivery_ready.store(true, Ordering::Release);
+        }
+        drop(guard);
+        if result == OutboundDmInsert::Created {
+            self.notify_if_wake_scope(&record.scope);
         }
         Ok(result)
     }
@@ -4839,6 +4932,83 @@ mod tests {
         assert_eq!(stored.thread_parent, r.thread_parent);
         assert_eq!(stored.ingress_sender_agent, r.ingress_sender_agent);
         assert_eq!(stored.logical_request_id, Some([0x31; 16]));
+    }
+
+    #[test]
+    fn wake_commit_signal_triggers_for_new_group_and_dm_rows_only() {
+        let (store, _dir) = open();
+        let mut commits = store.subscribe_wake_commits();
+        assert!(!commits.has_changed().unwrap());
+
+        let (group_rec, _) = group_record("g-wake", "hello group", 1);
+        assert_eq!(store.insert(&group_rec).unwrap(), InsertOutcome::Inserted);
+        assert!(commits.has_changed().unwrap());
+        commits.mark_unchanged();
+
+        assert_eq!(store.insert(&group_rec).unwrap(), InsertOutcome::Duplicate);
+        assert!(
+            !commits.has_changed().unwrap(),
+            "duplicate group row must not trigger commit signal"
+        );
+
+        let dm_in = rec(b"inbound dm payload", Scope::Dm("peer-in".into()));
+        assert_eq!(store.insert(&dm_in).unwrap(), InsertOutcome::Inserted);
+        assert!(commits.has_changed().unwrap());
+        commits.mark_unchanged();
+
+        assert_eq!(store.insert(&dm_in).unwrap(), InsertOutcome::Duplicate);
+        assert!(
+            !commits.has_changed().unwrap(),
+            "duplicate dm row must not trigger commit signal"
+        );
+
+        let req_id = [0x42; 16];
+        let mut dm_out = rec(b"outbound dm payload", Scope::Dm("peer-out".into()));
+        dm_out.direction = Direction::Outbound;
+        dm_out.provenance = Provenance::LocalSend;
+        dm_out.msg_id = HistoryRecord::compute_local_send_msg_id(&req_id, &dm_out.payload);
+        assert_eq!(
+            store
+                .insert_outbound_dm(&dm_out, req_id, OutboundDmWrite::Attempt)
+                .unwrap(),
+            OutboundDmInsert::Created
+        );
+        assert!(commits.has_changed().unwrap());
+        commits.mark_unchanged();
+
+        assert_eq!(
+            store
+                .insert_outbound_dm(&dm_out, req_id, OutboundDmWrite::Attempt)
+                .unwrap(),
+            OutboundDmInsert::Existing
+        );
+        assert!(
+            !commits.has_changed().unwrap(),
+            "existing outbound dm must not trigger commit signal"
+        );
+
+        let mut dm_conflict = rec(b"conflicting dm payload", Scope::Dm("peer-out".into()));
+        dm_conflict.direction = Direction::Outbound;
+        dm_conflict.provenance = Provenance::LocalSend;
+        dm_conflict.msg_id =
+            HistoryRecord::compute_local_send_msg_id(&req_id, &dm_conflict.payload);
+        assert_eq!(
+            store
+                .insert_outbound_dm(&dm_conflict, req_id, OutboundDmWrite::Attempt)
+                .unwrap(),
+            OutboundDmInsert::Conflict
+        );
+        assert!(
+            !commits.has_changed().unwrap(),
+            "conflicting outbound dm must not trigger commit signal"
+        );
+
+        let topic_rec = rec(b"topic payload", Scope::Topic("topic-only".into()));
+        assert_eq!(store.insert(&topic_rec).unwrap(), InsertOutcome::Inserted);
+        assert!(
+            !commits.has_changed().unwrap(),
+            "topic row must not trigger wake commit signal"
+        );
     }
 
     fn group_record(group_id: &str, body: &str, timestamp: u64) -> (HistoryRecord, [u8; 32]) {

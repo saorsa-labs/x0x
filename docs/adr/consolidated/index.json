@@ -19,14 +19,14 @@
       "revision": 1,
       "path": "A02-r01-identity-keys-and-device-enrollment.md",
       "title": "Identity Keys and Device Enrollment",
-      "sha256": "c30356f3397f44b97714515b35f36e5d9a631e83061929f4fb2b889bae0f7d91"
+      "sha256": "1568a7fc745579c7e652d00f58537f8b364e072f6d075e948740161c21b65ad7"
     },
     {
       "id": "A03",
       "revision": 1,
       "path": "A03-r01-trust-permissions-sharing-and-revocation.md",
       "title": "Trust Permissions Sharing and Revocation",
-      "sha256": "28647d13374a2397345344f94d370c27b07110b417bdac8440b0f7d31a61d017"
+      "sha256": "bc108bdf7845f1b9ae8c7dc7a03fb6ce94128059542dcac992bd36fea202d106"
     },
     {
       "id": "A04",
@@ -40,7 +40,7 @@
       "revision": 1,
       "path": "A05-r01-connectivity-discovery-and-names.md",
       "title": "Connectivity Discovery and Names",
-      "sha256": "9be034371a336e7bd9202560be95655476c98c9642ceb84526236e5d9123fc42"
+      "sha256": "edb27c9ff2f5b0ca69333abd6d99afc04a05782c7fa0a866713437c93f6c485d"
     },
     {
       "id": "A06",
@@ -54,7 +54,7 @@
       "revision": 1,
       "path": "A07-r01-messages-receipts-history-and-retry.md",
       "title": "Messages Receipts History and Retry",
-      "sha256": "56f1e2f1b0661474536cdec06976e951056ffac600e31beca3b0df7eb20bfe1c"
+      "sha256": "6d8c3263e623e854c9c501eeadf1c246c6e384a99aeaa9332e89b9690114b0c9"
     },
     {
       "id": "A08",
@@ -89,7 +89,7 @@
       "revision": 1,
       "path": "A12-r01-agent-teams-delegation-and-task-coordination.md",
       "title": "Agent Teams Delegation and Task Coordination",
-      "sha256": "20f2aeb493a7f92f81fcb666e8862b659c420e4e45718cc04d6820390764c2c3"
+      "sha256": "f2d246ab5f6c6d30c266f64d252b55b6122f7bfef036e970d77e200b36a22450"
     },
     {
       "id": "A13",

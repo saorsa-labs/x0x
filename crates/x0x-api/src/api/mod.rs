@@ -648,7 +648,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness enrol",
         description: "Register or update a local harness in x0xd's bundled in-process wake supervisor (durable owner only)",
         category: "identity",
-        request: RequestSpec::Fields(&[RequestField::body("label", true), RequestField::body_derived("sub_agent_id", true), RequestField::body_derived("group_id", true), RequestField::body_derived("bin", true), RequestField::body("bin_path", false), RequestField::body("cwd", false), RequestField::body_as("auto_wake", false, "--no-auto-wake"), RequestField::body("allow_foreign_wake", false), RequestField::body("foreign_wake_profile", false), RequestField::body_api_only("wake_delay_secs"), RequestField::body_api_only("max_wakes_per_hour"), RequestField::body_api_only("max_wakes_per_day")]),
+        request: RequestSpec::Fields(&[RequestField::body("label", true), RequestField::body_derived("sub_agent_id", true), RequestField::body_derived("group_id", true), RequestField::body_derived("bin", true), RequestField::body("adapter", false), RequestField::body("bin_path", false), RequestField::body("cwd", false), RequestField::body_as("auto_wake", false, "--no-auto-wake"), RequestField::body("allow_foreign_wake", false), RequestField::body("foreign_wake_profile", false), RequestField::body_api_only("wake_delay_secs"), RequestField::body("max_wakes_per_hour", false), RequestField::body("max_wakes_per_day", false), RequestField::body_api_only("max_foreign_wakes_per_sender_hour"), RequestField::body_api_only("max_foreign_wakes_per_sender_day"), RequestField::body_as("foreign_sender_overrides", false, "--sender-wake-budget")]),
     },
     EndpointDef {
         method: Method::Delete,
@@ -1068,7 +1068,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "events",
         description: "SSE event stream",
         category: "messaging",
-        request: RequestSpec::None,
+        request: RequestSpec::Fields(&[RequestField::query("backfill", false)]),
     },
     // ── Discovery ───────────────────────────────────────────────────────
     EndpointDef {
@@ -1337,7 +1337,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Accept a pending direct-message request and replay it into DM history and events",
         category: "direct",
         request: RequestSpec::Fields(&[
-            RequestField::body_bool_default_true("trust_sender"),
+            RequestField::body("trust_sender", false),
             RequestField::body("accept_all_from_sender", false),
         ]),
     },
@@ -2280,7 +2280,8 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::Fields(&[
             RequestField::body_json_doc("grantee_user", false),
             RequestField::body_json_doc("grantee_agent", false),
-            RequestField::body_json_doc("agents", true),
+            RequestField::body_json_doc("agents", false),
+            RequestField::body_json_doc("all_own_agents", false),
             RequestField::body_json_doc("caps", true),
             RequestField::body_json_doc("not_before", false),
             RequestField::body_json_doc("expiry", false),

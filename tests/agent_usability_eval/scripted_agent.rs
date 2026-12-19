@@ -55,6 +55,15 @@ pub const SCRATCH_VALUE: &str = "agent-usability-eval scratch entry";
 
 /// Success signal the texts document for CLI JSON responses (`ok: true`).
 const OK_SIGNAL: &str = "ok: true";
+/// Queued outcome line printed by `x0x direct send` on HTTP 202 (`queued`).
+const QUEUED_SIGNAL: &str = "pending: queued";
+
+/// Returns `true` only when a `x0x direct send` CLI output reports durable
+/// commit (`ok: true` without `pending: queued`).
+#[must_use]
+pub fn is_durable_commit_output(exit_ok: bool, output: &str) -> bool {
+    exit_ok && output.contains(OK_SIGNAL) && !output.contains(QUEUED_SIGNAL)
+}
 /// Member state the skill names for a seated joiner ("until your
 /// `agent_id` is `active`").
 const MEMBER_STATE_ACTIVE: &str = "active";
@@ -1005,7 +1014,7 @@ async fn step_send_dm(ctx: &DocContext) -> StepResult {
     while attempts < DM_RETRY_MAX {
         attempts += 1;
         let out = run_cli(ctx, &send_argv, DM_SEND_CALL_TIMEOUT).await;
-        if out.exit_ok && out.output.contains(OK_SIGNAL) {
+        if is_durable_commit_output(out.exit_ok, &out.output) {
             return pass(
                 STEP,
                 format!(
@@ -1040,7 +1049,7 @@ async fn step_send_dm(ctx: &DocContext) -> StepResult {
                 let mut argv: Vec<&str> = send_argv.clone();
                 argv.push("--no-durable-ack");
                 let out = run_cli(ctx, &argv, DM_SEND_CALL_TIMEOUT).await;
-                if out.exit_ok && out.output.contains(OK_SIGNAL) {
+                if is_durable_commit_output(out.exit_ok, &out.output) {
                     pass(
                         STEP,
                         format!(
@@ -1063,6 +1072,16 @@ async fn step_send_dm(ctx: &DocContext) -> StepResult {
             }
             Err(gap) => fail(STEP, gap),
         };
+    }
+    if last.contains(QUEUED_SIGNAL) {
+        return fail(
+            STEP,
+            format!(
+                "direct send was queued (`{QUEUED_SIGNAL}`), not durably committed, within \
+                 {attempts} attempts over the ~180 s budget; last output: {}",
+                excerpt(&last)
+            ),
+        );
     }
     fail(
         STEP,

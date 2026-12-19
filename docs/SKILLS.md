@@ -67,12 +67,12 @@ This document describes all capabilities available through the x0x library and `
 
 ### Trust Levels
 
-| Level | Meaning |
-|-------|---------|
-| `Blocked` | Messages silently dropped, never rebroadcast |
-| `Unknown` | Messages delivered with unknown tag (default) |
-| `Known` | Messages delivered normally — agent has been seen before |
-| `Trusted` | Full delivery, can trigger actions |
+| Level | Gossip | Direct messages (inbound and outbound) |
+|-------|--------|----------------------------------------|
+| `Blocked` | Silently dropped, never rebroadcast | Inbound DMs refused (`reject_blocked`); outbound rider DMs refused (`403 target_blocked`) |
+| `Unknown` | Delivered with unknown tag (default) | Inbound DMs held as a DM request (`queued_pending_approval` with a verified owner certificate) or refused (`reject_unverified_sender` without one); outbound rider DMs refused (`403 target_not_allowed`) |
+| `Known` | Evaluates to `AcceptWithFlag`; gossip delivered with flag | **Does not deliver DMs directly.** Inbound DMs held as a DM request (`queued_pending_approval` with a verified owner certificate) or refused (`reject_unverified_sender` without one); sending to a `Known` target via rider DM returns `403 target_not_allowed` |
+| `Trusted` | Full delivery, can trigger actions | Inbound and outbound DMs delivered directly (`Accept`). Verified same-owner agents and current `dm` share-grant holders also deliver DMs directly |
 
 ### Identity Types
 
@@ -162,8 +162,8 @@ Groups use ChaCha20-Poly1305 with `MlsKeySchedule`-derived epoch keys.
 
 | Decision | Meaning |
 |----------|---------|
-| `Accept` | Identity and machine are trusted |
-| `AcceptWithFlag` | Identity is known/trusted, no machine constraint |
+| `Accept` | Identity and machine are trusted — gossip and DMs delivered directly |
+| `AcceptWithFlag` | `Known` contact without machine constraint — gossip delivered with flag; DMs held as a DM request or refused unless promoted by same-owner trust or a current `dm` grant |
 | `RejectMachineMismatch` | Contact is pinned to other machines |
 | `RejectBlocked` | Identity is explicitly blocked |
 | `Unknown` | Not in contact store — deliver with unknown tag |

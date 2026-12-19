@@ -551,8 +551,10 @@ impl CapabilityStore {
     ///   `RecipientCapabilityPending`, and with
     ///   `RecipientCapabilityUnavailable` once
     ///   [`OBLIGATION_CAPABILITY_WAIT_SECS`] have passed since the first
-    ///   hold. Every other payload, ordinary DMs included, is sent as
-    ///   before.
+    ///   hold; an owner-to-rider DM (`OWNER_RIDER_DM_V1`) is held with
+    ///   `RecipientCapabilityPending` (no 600 s cutoff, so queued sends
+    ///   retry until `deliver_until_ms` or an advert arrives). Every other
+    ///   payload, ordinary DMs included, is sent as before.
     ///
     /// A hold starts (or continues) this recipient's wait; a verified
     /// advert ends it and signals [`Self::subscribe_obligation_adverts`].
@@ -591,17 +593,18 @@ impl CapabilityStore {
         now: Instant,
     ) -> Result<(), crate::dm::DmError> {
         let Ok(mut inner) = self.inner.lock() else {
-            if let Some((
-                crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE
-                | crate::dm::CapabilityRegistry::NEGENTROPY_SYNC_V1
-                | crate::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1
-                | crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1,
-                capability,
-            )) = crate::dm::CapabilityRegistry::required_for_payload(payload)
-            {
-                return Err(crate::dm::DmError::RecipientCapabilityUnavailable { capability });
-            }
-            return Ok(());
+            return match crate::dm::CapabilityRegistry::required_for_payload(payload) {
+                Some((crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1, capability)) => {
+                    Err(crate::dm::DmError::RecipientCapabilityPending { capability })
+                }
+                Some((
+                    crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE
+                    | crate::dm::CapabilityRegistry::NEGENTROPY_SYNC_V1
+                    | crate::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1,
+                    capability,
+                )) => Err(crate::dm::DmError::RecipientCapabilityUnavailable { capability }),
+                _ => Ok(()),
+            };
         };
         if let Some(entry) = inner.adverts.get(recipient.as_bytes()) {
             if entry.verified_advert && entry.machine_id != [0; 32] && now <= entry.expires_at {
@@ -611,15 +614,19 @@ impl CapabilityStore {
                     .require_payload(payload);
             }
         }
-        if let Some((
-            crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE
-            | crate::dm::CapabilityRegistry::NEGENTROPY_SYNC_V1
-            | crate::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1
-            | crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1,
-            capability,
-        )) = crate::dm::CapabilityRegistry::required_for_payload(payload)
-        {
-            return Err(crate::dm::DmError::RecipientCapabilityUnavailable { capability });
+        match crate::dm::CapabilityRegistry::required_for_payload(payload) {
+            Some((crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1, capability)) => {
+                return Err(crate::dm::DmError::RecipientCapabilityPending { capability });
+            }
+            Some((
+                crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE
+                | crate::dm::CapabilityRegistry::NEGENTROPY_SYNC_V1
+                | crate::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1,
+                capability,
+            )) => {
+                return Err(crate::dm::DmError::RecipientCapabilityUnavailable { capability });
+            }
+            _ => {}
         }
         let Some((_, capability)) = crate::dm::CapabilityRegistry::obligation_for_payload(payload)
         else {
@@ -2481,5 +2488,96 @@ mod s5_bit2_tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod owner_rider_capability_tests {
+    use super::*;
+    use crate::dm::{CapabilityRegistry, DmCapabilities, DmError, OWNER_RIDER_DM_PREFIX};
+
+    #[test]
+    fn owner_rider_dm_missing_or_expired_advert_is_pending_and_lacking_bit_is_upgrade_required() {
+        let store = CapabilityStore::new();
+        let recipient = AgentId([9; 32]);
+        let payload = [OWNER_RIDER_DM_PREFIX, br#"{"v":1}"#].concat();
+        let now = Instant::now();
+
+        // Empty advert cache -> retryable Pending for OWNER_RIDER_DM_V1.
+        assert!(matches!(
+            store.require_payload_capability_at(&recipient, &payload, now),
+            Err(DmError::RecipientCapabilityPending {
+                capability: "owner_rider_dm_v1"
+            })
+        ));
+        // Control: internal carrier bits remain Unavailable on empty cache.
+        assert!(matches!(
+            store.require_payload_capability_at(
+                &recipient,
+                crate::wire_v4::WIRE_V4_ENVELOPE_PREFIX,
+                now
+            ),
+            Err(DmError::RecipientCapabilityUnavailable {
+                capability: "wire_v4_envelope"
+            })
+        ));
+
+        // Verified advert with bit 28 passes.
+        let t0 = now_unix_ms();
+        assert!(store.insert(
+            recipient,
+            MachineId([7; 32]),
+            DmCapabilities::v2_durable_gossip_ready(vec![42; 1184]),
+            t0,
+        ));
+        store
+            .require_payload_capability_at(&recipient, &payload, now)
+            .expect("advert with owner_rider_dm_v1 bit must pass");
+
+        // Expired advert -> retryable Pending (not terminal Unavailable).
+        let after_ttl = now + Duration::from_secs(ADVERT_CACHE_TTL_SECS + 1);
+        assert!(matches!(
+            store.require_payload_capability_at(&recipient, &payload, after_ttl),
+            Err(DmError::RecipientCapabilityPending {
+                capability: "owner_rider_dm_v1"
+            })
+        ));
+
+        // Verified advert lacking bit 28 -> terminal RecipientUpgradeRequired.
+        let mut legacy = DmCapabilities::v2_durable_gossip_ready(vec![42; 1184]);
+        legacy.application_registry = CapabilityRegistry {
+            version: 1,
+            bits: CapabilityRegistry::current().bits & !CapabilityRegistry::OWNER_RIDER_DM_V1,
+        };
+        assert!(store.insert(recipient, MachineId([7; 32]), legacy, t0 + 1));
+        assert!(matches!(
+            store.require_payload_capability_at(&recipient, &payload, now),
+            Err(DmError::RecipientUpgradeRequired {
+                capability: "owner_rider_dm_v1"
+            })
+        ));
+
+        // Poisoned lock -> retryable Pending for OWNER_RIDER_DM_V1, Unavailable for wire_v4.
+        let poisoned = CapabilityStore::new();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = poisoned.inner.lock().expect("lock for deliberate poison");
+            panic!("deliberate poison");
+        });
+        assert!(matches!(
+            poisoned.require_payload_capability_at(&recipient, &payload, now),
+            Err(DmError::RecipientCapabilityPending {
+                capability: "owner_rider_dm_v1"
+            })
+        ));
+        assert!(matches!(
+            poisoned.require_payload_capability_at(
+                &recipient,
+                crate::wire_v4::WIRE_V4_ENVELOPE_PREFIX,
+                now
+            ),
+            Err(DmError::RecipientCapabilityUnavailable {
+                capability: "wire_v4_envelope"
+            })
+        ));
     }
 }

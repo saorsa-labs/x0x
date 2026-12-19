@@ -99,7 +99,8 @@ jobs:
     name: Build linux-x64-gnu
     if: *run-unless-member-draft
     needs: [validate-release-metadata, prepare-m2-signing-controls]
-    runs-on: ubuntu-latest
+    # Pinned with release.yml's linux-x64-gnu leg: the install.sh glibc floor (2.39).
+    runs-on: ubuntu-24.04
     env:
       BUILD_PLATFORM: linux-x64-gnu
       BUILD_TARGET: x86_64-unknown-linux-gnu

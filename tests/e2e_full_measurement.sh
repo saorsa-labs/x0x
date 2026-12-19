@@ -190,7 +190,7 @@ log "DM round-trip from node-1 → node-2 with require_ack_ms=2000"
 NODE2_AGENT="${AGENT_IDS[1]}"
 DM_PAYLOAD=$(printf 'dm-measure' | base64 | tr -d '\n')
 api 1 POST /direct/send \
-    "{\"agent_id\":\"$NODE2_AGENT\",\"payload\":\"$DM_PAYLOAD\",\"require_ack_ms\":2000}" \
+    "{\"agent_id\":\"$NODE2_AGENT\",\"payload\":\"$DM_PAYLOAD\",\"require_ack_ms\":2000,\"queue_on_ack_timeout_ms\":0}" \
     > "$PROOF_DIR/logs/node-1/dm-send.json" || true
 
 DM_OK=$(python3 -c "import json; d=json.load(open('$PROOF_DIR/logs/node-1/dm-send.json')); print('ok' if d.get('ok') else 'fail')" 2>/dev/null || echo "fail")

@@ -46,7 +46,7 @@ pub(super) const RIDER_MAX_REFRESHES_PER_HOUR: usize = 10;
 /// Minimum interval between self-reported adapter status updates per token.
 pub(super) const RIDER_STATUS_MIN_INTERVAL_SECS: u64 = 2;
 /// Maximum rows a rider may pull from `GET /history` or `GET /rider/inbox` per request.
-pub(super) const RIDER_HISTORY_MAX_LIMIT: usize = 100;
+pub(super) const RIDER_HISTORY_MAX_LIMIT: usize = x0x_api::harness::RIDER_INBOX_MAX_LIMIT;
 
 /// The first defined rider-token scope (ADR 0083 slice 2).
 pub(super) const GUI_SHOW_SCOPE: &str = "gui:show";
@@ -2103,5 +2103,13 @@ mod tests {
         );
         assert!(store.validate(&tok2, 2_201).is_none());
         assert!(store.lookup_for_refresh(&tok2, 2_201).is_none());
+    }
+
+    #[test]
+    fn mcp_inbox_max_limit_matches_rider_history_cap() {
+        assert_eq!(
+            crate::cli::commands::mcp::INBOX_MAX_LIMIT,
+            RIDER_HISTORY_MAX_LIMIT as u64
+        );
     }
 }

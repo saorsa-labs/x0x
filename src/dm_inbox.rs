@@ -510,6 +510,8 @@ pub struct AuthenticatedMachineBindingCache {
     clock: u64,
     /// ADR-0074 §4: wake open-stream reauth after a retained-machine change.
     change_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// Broadcast `(AgentId, MachineId)` whenever an authenticated binding lands or updates.
+    binding_events: Option<tokio::sync::broadcast::Sender<(AgentId, MachineId)>>,
     /// #901: roster members that had no retained binding at a roster
     /// resolve. Counts resolve-time misses, not distinct agents. Internal;
     /// the debug line in [`Self::note_roster_misses`] reports it.
@@ -572,6 +574,7 @@ impl Default for AuthenticatedMachineBindingCache {
             capacity: AUTHENTICATED_MACHINE_BINDING_CAPACITY,
             clock: 0,
             change_notify: None,
+            binding_events: None,
             roster_members_without_binding: 0,
             roster_members_evicted: 0,
             roster_miss_log_ms: 0,
@@ -638,6 +641,7 @@ impl AuthenticatedMachineBindingCache {
             capacity: capacity.max(1),
             clock: 0,
             change_notify: None,
+            binding_events: None,
             roster_members_without_binding: 0,
             roster_members_evicted: 0,
             roster_miss_log_ms: 0,
@@ -1848,6 +1852,19 @@ impl AuthenticatedMachineBindingCache {
         self.change_notify = Some(notify);
     }
 
+    pub(crate) fn set_binding_events(
+        &mut self,
+        tx: tokio::sync::broadcast::Sender<(AgentId, MachineId)>,
+    ) {
+        self.binding_events = Some(tx);
+    }
+
+    fn emit_binding_event(&self, agent_id: AgentId, machine_id: MachineId) {
+        if let Some(tx) = &self.binding_events {
+            let _ = tx.send((agent_id, machine_id));
+        }
+    }
+
     fn notify_changed(&self) {
         if let Some(notify) = &self.change_notify {
             notify.notify_one();
@@ -2037,6 +2054,7 @@ impl AuthenticatedMachineBindingCache {
             self.recency.insert((tick.0, tick.1, agent_id.0));
             if authority_changed {
                 self.notify_changed();
+                self.emit_binding_event(agent_id, machine_id);
             }
             return;
         }
@@ -2076,6 +2094,7 @@ impl AuthenticatedMachineBindingCache {
         self.recency.insert((tick.0, tick.1, agent_id.0));
         // New retained binding (and any capacity eviction above) wakes reauth.
         self.notify_changed();
+        self.emit_binding_event(agent_id, machine_id);
     }
 
     /// The retained binding for `agent_id`, without touching its recency
@@ -3346,7 +3365,7 @@ pub(crate) async fn warm_reverse_ack_topics(
     self_agent: &AgentId,
     peer: &AgentId,
 ) {
-    if !should_warm_reverse_ack(true, self_agent, peer) {
+    if !should_warm_reverse_ack(ReverseAckWarmEligibility::TrustedContact, self_agent, peer) {
         return;
     }
     pubsub
@@ -3374,10 +3393,152 @@ pub(crate) async fn warm_reverse_ack_topics(
         .await;
 }
 
-/// Reverse-ACK pre-warm is for a Trusted *other* peer. Self and untrusted
-/// peers must not join extra inbox topics on connect.
-pub(crate) fn should_warm_reverse_ack(trusted: bool, self_agent: &AgentId, peer: &AgentId) -> bool {
-    trusted && self_agent != peer
+pub(crate) const SAME_OWNER_WARM_DEDUPE_CAP: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReverseAckWarmEligibility {
+    Ineligible,
+    TrustedContact,
+    VerifiedSameOwner,
+}
+
+#[derive(Debug)]
+pub(crate) struct SameOwnerWarmDedupe {
+    order: std::collections::VecDeque<AgentId>,
+    members: std::collections::HashSet<AgentId>,
+    cap: usize,
+}
+
+impl Default for SameOwnerWarmDedupe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SameOwnerWarmDedupe {
+    pub(crate) fn new() -> Self {
+        Self::with_cap(SAME_OWNER_WARM_DEDUPE_CAP)
+    }
+
+    pub(crate) fn with_cap(cap: usize) -> Self {
+        Self {
+            order: std::collections::VecDeque::with_capacity(cap.min(SAME_OWNER_WARM_DEDUPE_CAP)),
+            members: std::collections::HashSet::with_capacity(cap.min(SAME_OWNER_WARM_DEDUPE_CAP)),
+            cap,
+        }
+    }
+
+    pub(crate) fn contains(&self, agent_id: &AgentId) -> bool {
+        self.members.contains(agent_id)
+    }
+
+    pub(crate) fn record(&mut self, agent_id: AgentId) {
+        if self.cap == 0 || self.members.contains(&agent_id) {
+            return;
+        }
+        while self.members.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.members.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(agent_id);
+        self.members.insert(agent_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.members.len()
+    }
+}
+
+/// Reverse-ACK pre-warm is for a Trusted or verified same-owner *other* peer.
+/// Self and ineligible peers must not join extra inbox topics on connect.
+pub(crate) fn should_warm_reverse_ack(
+    eligibility: ReverseAckWarmEligibility,
+    self_agent: &AgentId,
+    peer: &AgentId,
+) -> bool {
+    !matches!(eligibility, ReverseAckWarmEligibility::Ineligible) && self_agent != peer
+}
+
+pub(crate) struct ReverseAckWarmContext<'a> {
+    pub(crate) pubsub: &'a PubSubManager,
+    pub(crate) contact_store: &'a RwLock<ContactStore>,
+    pub(crate) discovery_cache: &'a RwLock<HashMap<AgentId, crate::DiscoveredAgent>>,
+    pub(crate) revocation_set: &'a RwLock<RevocationSet>,
+    pub(crate) owner_trust: &'a crate::owner_trust::OwnerTrust,
+    pub(crate) same_owner_dedupe: &'a std::sync::Mutex<SameOwnerWarmDedupe>,
+    pub(crate) self_agent: &'a AgentId,
+}
+
+pub(crate) async fn maybe_warm_reverse_ack_for_peer(
+    ctx: &ReverseAckWarmContext<'_>,
+    peer: &AgentId,
+    machine_id: Option<&MachineId>,
+) -> bool {
+    if ctx.self_agent == peer {
+        return false;
+    }
+    let (trusted, blocked) = {
+        let contacts = ctx.contact_store.read().await;
+        (contacts.is_trusted(peer), contacts.is_blocked(peer))
+    };
+    let eligibility = if trusted {
+        ReverseAckWarmEligibility::TrustedContact
+    } else if blocked {
+        ReverseAckWarmEligibility::Ineligible
+    } else {
+        let already_warmed = ctx
+            .same_owner_dedupe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(peer);
+        if already_warmed {
+            return false;
+        }
+        let resolved_machine_id = match machine_id {
+            Some(m) if m.0 != [0u8; 32] => Some(*m),
+            _ => {
+                let cache = ctx.discovery_cache.read().await;
+                cache
+                    .get(peer)
+                    .map(|entry| entry.machine_id)
+                    .filter(|m| m.0 != [0u8; 32])
+            }
+        };
+        let same_owner = match resolved_machine_id {
+            Some(mid) => {
+                ctx.owner_trust
+                    .is_cached_same_owner(
+                        ctx.discovery_cache,
+                        ctx.revocation_set,
+                        peer,
+                        &mid,
+                        false,
+                    )
+                    .await
+            }
+            None => false,
+        };
+        if same_owner {
+            ReverseAckWarmEligibility::VerifiedSameOwner
+        } else {
+            ReverseAckWarmEligibility::Ineligible
+        }
+    };
+    if !should_warm_reverse_ack(eligibility, ctx.self_agent, peer) {
+        return false;
+    }
+    warm_reverse_ack_topics(ctx.pubsub, ctx.self_agent, peer).await;
+    if eligibility == ReverseAckWarmEligibility::VerifiedSameOwner {
+        ctx.same_owner_dedupe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(*peer);
+    }
+    true
 }
 
 /// #1964: how long the bus waits for the Direct ACK send before it is
@@ -4436,7 +4597,6 @@ impl InboxPipeline {
         base_decision: TrustDecision,
         sender_agent_id: &AgentId,
         sender_machine_id: &MachineId,
-        origin_authenticated: bool,
     ) -> bool {
         if matches!(
             base_decision,
@@ -4451,12 +4611,11 @@ impl InboxPipeline {
             (&self.owner_trust, &self.discovery_cache)
         {
             return owner_trust
-                .is_cached_same_owner(
+                .is_cached_same_owner_dm(
                     discovery_cache,
                     &self.revocation_set,
                     sender_agent_id,
                     sender_machine_id,
-                    origin_authenticated,
                 )
                 .await;
         }
@@ -4520,6 +4679,51 @@ impl InboxPipeline {
             TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
         ) {
             return (decision, false);
+        }
+        if matches!(
+            decision,
+            TrustDecision::Unknown | TrustDecision::AcceptWithFlag
+        ) {
+            if let (Some(owner_trust), Some(discovery_cache)) =
+                (&self.owner_trust, &self.discovery_cache)
+            {
+                match owner_trust
+                    .is_same_owner_certified_dm_eval(
+                        discovery_cache,
+                        &self.revocation_set,
+                        sender_agent_id,
+                        sender_machine_id,
+                        origin_authenticated,
+                    )
+                    .await
+                {
+                    crate::owner_trust::NonblockingEval::Done(true) => {
+                        let fresh = {
+                            let store = self.contacts.read().await;
+                            TrustEvaluator::new(&store).evaluate(&TrustContext {
+                                agent_id: sender_agent_id,
+                                machine_id: sender_machine_id,
+                            })
+                        };
+                        if matches!(
+                            fresh,
+                            TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
+                        ) {
+                            return (fresh, false);
+                        }
+                        decision = TrustDecision::Accept;
+                    }
+                    crate::owner_trust::NonblockingEval::Done(false) => {}
+                    crate::owner_trust::NonblockingEval::Busy => {
+                        let non_accept_base = if base == TrustDecision::Accept {
+                            TrustDecision::Unknown
+                        } else {
+                            base
+                        };
+                        return (non_accept_base, true);
+                    }
+                }
+            }
         }
         if matches!(
             decision,
@@ -4749,12 +4953,7 @@ impl InboxPipeline {
 
         // Bound KEM decapsulation CPU from untrusted strangers.
         let rate_exempt = self
-            .is_pre_decrypt_rate_limit_exempt(
-                base_decision,
-                &sender_agent_id,
-                &sender_machine_id,
-                origin_authenticated,
-            )
+            .is_pre_decrypt_rate_limit_exempt(base_decision, &sender_agent_id, &sender_machine_id)
             .await;
         if !rate_exempt
             && !self
@@ -5083,6 +5282,7 @@ impl InboxPipeline {
         }
 
         if !is_typed_payload {
+            let mut msg_id_hex = None;
             // Only `Accept` traffic enters DM history; exempt internal plumbing
             // from non-Trusted peers never lands in `history.db` (and SSE/WS/
             // webhooks filter non-`Accept` frames on the live bus).
@@ -5096,6 +5296,9 @@ impl InboxPipeline {
                 ) {
                     Ok(Some(record)) => {
                         if let Some(history) = self.history.as_ref() {
+                            if !history.policy().suppresses_ordinary_dms() {
+                                msg_id_hex = Some(hex::encode(record.msg_id));
+                            }
                             history.record(record);
                         }
                     }
@@ -5108,7 +5311,7 @@ impl InboxPipeline {
                 }
             }
             self.dm
-                .handle_incoming(
+                .handle_incoming_classified(
                     sender_machine_id,
                     sender_agent_id,
                     plaintext.payload,
@@ -5117,6 +5320,9 @@ impl InboxPipeline {
                     // Gossip-inbox deliveries carry no point-to-point
                     // transport observation (issue #120).
                     None,
+                    Some(hex::encode(envelope.request_id)),
+                    msg_id_hex,
+                    false,
                 )
                 .await;
 
@@ -5394,11 +5600,12 @@ impl InboxPipeline {
             };
         }
 
-        // 3. Durable-history lookup before the allowlist gate so a request
-        //    already accepted via `/direct/requests/:id/accept` with
-        //    `trust_sender = false` before a restart replays `Accepted` instead
-        //    of re-queuing and delivering a second time.
-        let lookup = match durable_history_logical_request(
+        // 3. Durable-history lookup before the allowlist gate: a logical
+        //    request that is already committed (`Exact`, for any trust
+        //    decision including `Accept` as well as prior `/direct/requests`
+        //    accepts) replays `Accepted` without re-committing or re-emitting
+        //    live (owner decision 2026-12-17, #2733).
+        match durable_history_logical_request(
             &history,
             sender_agent_id,
             request_id,
@@ -5406,9 +5613,46 @@ impl InboxPipeline {
         )
         .await
         {
-            Ok(
-                found @ (DurableLogicalRequestLookup::Missing | DurableLogicalRequestLookup::Exact),
-            ) => found,
+            Ok(DurableLogicalRequestLookup::Missing) => {}
+            Ok(DurableLogicalRequestLookup::Exact) => {
+                // Already committed; populate the replay cache and acknowledge
+                // without re-queuing, re-committing, or re-emitting live.
+                if let Err(error) = self.cache.complete_durable(
+                    dedupe,
+                    DmAckOutcome::Accepted,
+                    envelope.protocol_version,
+                    binding,
+                ) {
+                    tracing::warn!(
+                        target: "dm.trace",
+                        stage = "inbound_durable_replay_publish_failed",
+                        request_id = %hex::encode(request_id),
+                        ?error,
+                        "v2 ACK withheld: durable completion could not be made replay-safe"
+                    );
+                    return DurableAckDecision::Withheld("replay_publish_failed");
+                }
+                let _ = self
+                    .publish_ack_for_protocol(
+                        sender_agent_id,
+                        request_id,
+                        DmAckOutcome::Accepted,
+                        envelope.protocol_version,
+                        ack_legacy_bus,
+                    )
+                    .await;
+                tracing::debug!(
+                    target: "dm.trace",
+                    stage = "inbound_durable_exact_reacked",
+                    request_id = %hex::encode(request_id),
+                    sender = %hex::encode(sender_agent_id.as_bytes()),
+                    protocol_version = envelope.protocol_version,
+                );
+                return DurableAckDecision::Acked {
+                    protocol_version: envelope.protocol_version,
+                    accepted: true,
+                };
+            }
             Ok(DurableLogicalRequestLookup::Conflict) => {
                 tracing::warn!(
                     target: "dm.trace",
@@ -5444,42 +5688,9 @@ impl InboxPipeline {
                 );
                 return DurableAckDecision::Withheld("history_lookup_failed");
             }
-        };
+        }
 
         if evidence_busy || decision != TrustDecision::Accept {
-            if lookup == DurableLogicalRequestLookup::Exact {
-                // Already committed (e.g. accepted with `trust_sender = false`
-                // before restart); complete the replay cache and acknowledge
-                // without re-queuing or re-dispatching live.
-                if let Err(error) = self.cache.complete_durable(
-                    dedupe,
-                    DmAckOutcome::Accepted,
-                    envelope.protocol_version,
-                    binding,
-                ) {
-                    tracing::warn!(
-                        target: "dm.trace",
-                        stage = "inbound_durable_replay_publish_failed",
-                        request_id = %hex::encode(request_id),
-                        ?error,
-                        "v2 ACK withheld: durable completion could not be made replay-safe"
-                    );
-                    return DurableAckDecision::Withheld("replay_publish_failed");
-                }
-                let _ = self
-                    .publish_ack_for_protocol(
-                        sender_agent_id,
-                        request_id,
-                        DmAckOutcome::Accepted,
-                        envelope.protocol_version,
-                        ack_legacy_bus,
-                    )
-                    .await;
-                return DurableAckDecision::Acked {
-                    protocol_version: envelope.protocol_version,
-                    accepted: true,
-                };
-            }
             if self.is_internal_plumbing(&application_payload) {
                 tracing::warn!(
                     target: "dm.trace",
@@ -5554,19 +5765,11 @@ impl InboxPipeline {
 
         // ADR 0116 §3 / ADR 0030 §1: a generic durable DM is never
         // acknowledged without its commit. Under `dm_recording =
-        // "ephemeral"` the commit is suppressed, so a request with no
-        // committed row (`Missing`) is withheld here, BEFORE dispatch. The
-        // reason is counted locally only. No typed refusal is sent (no
-        // `AckSemanticsUnavailable`), no weaker ACK, and the v2 advert
-        // stays; the sender sees its ordinary bounded retry or timeout.
-        //
-        // Ruling Q4 (an interpretation of the Validation "pre-policy
-        // committed duplicate" cell): an `Exact` lookup means the commit
-        // was made before the policy, so the request is not suppressed. It
-        // takes main's path below: re-dispatch (at-least-once) and a v2
-        // ACK from the existing row, with no new commit attempted.
-        let policy_suppresses_commit = history.policy().suppresses_ordinary_dms();
-        if policy_suppresses_commit && lookup == DurableLogicalRequestLookup::Missing {
+        // "ephemeral"` the commit is suppressed, so a missing request is
+        // withheld here BEFORE dispatch (any pre-policy `Exact` request
+        // already short-circuited at step 3 above). No typed refusal is sent,
+        // no weaker ACK, and the v2 advert stays.
+        if history.policy().suppresses_ordinary_dms() {
             history
                 .counters()
                 .policy_durable_receipt_withheld_total
@@ -5580,9 +5783,12 @@ impl InboxPipeline {
             return DurableAckDecision::Withheld("history_policy_ephemeral");
         }
 
+        let request_id_hex = hex::encode(request_id);
+        let msg_id_hex = hex::encode(record.msg_id);
+
         // 4. Dispatch.
         self.dm
-            .handle_incoming(
+            .handle_incoming_classified(
                 sender_machine_id,
                 sender_agent_id,
                 application_payload.clone(),
@@ -5591,38 +5797,35 @@ impl InboxPipeline {
                 // Gossip-inbox deliveries carry no point-to-point transport
                 // observation (issue #120).
                 None,
+                Some(request_id_hex),
+                Some(msg_id_hex),
+                false,
             )
             .await;
 
         // 5. Commit awaited. This is the step the v2 receipt is actually
         //    about: the ACK below may not exist unless this returned.
-        //    ADR 0116 §3 (ruling Q4): under an ephemeral DM policy only an
-        //    `Exact` lookup reaches this point. Its pre-policy row is the
-        //    commit the receipt needs, so no new commit is attempted; the
-        //    handle would refuse one, and none is fabricated.
-        if !policy_suppresses_commit {
-            match history.record_committed(record).await {
-                Ok(outcome) if exact_durable_history_outcome(outcome) => {}
-                Ok(outcome) => {
-                    tracing::warn!(
-                        target: "dm.trace",
-                        stage = "inbound_durable_commit_inexact",
-                        request_id = %hex::encode(request_id),
-                        ?outcome,
-                        "v2 ACK withheld: history commit did not yield exactly one durable row"
-                    );
-                    return DurableAckDecision::Withheld("commit_inexact");
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        target: "dm.trace",
-                        stage = "inbound_durable_commit_failed",
-                        request_id = %hex::encode(request_id),
-                        %error,
-                        "v2 ACK withheld: durable history commit failed"
-                    );
-                    return DurableAckDecision::Withheld("commit_failed");
-                }
+        match history.record_committed(record).await {
+            Ok(outcome) if exact_durable_history_outcome(outcome) => {}
+            Ok(outcome) => {
+                tracing::warn!(
+                    target: "dm.trace",
+                    stage = "inbound_durable_commit_inexact",
+                    request_id = %hex::encode(request_id),
+                    ?outcome,
+                    "v2 ACK withheld: history commit did not yield exactly one durable row"
+                );
+                return DurableAckDecision::Withheld("commit_inexact");
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "dm.trace",
+                    stage = "inbound_durable_commit_failed",
+                    request_id = %hex::encode(request_id),
+                    %error,
+                    "v2 ACK withheld: durable history commit failed"
+                );
+                return DurableAckDecision::Withheld("commit_failed");
             }
         }
 
@@ -7825,17 +8028,458 @@ pub(crate) mod tests {
         let self_id = AgentId([1; 32]);
         let peer = AgentId([2; 32]);
         assert!(
-            should_warm_reverse_ack(true, &self_id, &peer),
-            "a Trusted other peer is the Direct-connect pre-warm case"
+            should_warm_reverse_ack(ReverseAckWarmEligibility::TrustedContact, &self_id, &peer),
+            "a Trusted other peer is eligible for reverse-ACK pre-warm"
         );
         assert!(
-            !should_warm_reverse_ack(false, &self_id, &peer),
-            "untrusted peers must not join extra inbox topics on connect"
+            should_warm_reverse_ack(
+                ReverseAckWarmEligibility::VerifiedSameOwner,
+                &self_id,
+                &peer
+            ),
+            "a verified same-owner other peer is eligible for reverse-ACK pre-warm"
         );
         assert!(
-            !should_warm_reverse_ack(true, &self_id, &self_id),
+            !should_warm_reverse_ack(ReverseAckWarmEligibility::Ineligible, &self_id, &peer),
+            "ineligible peers must not join extra inbox topics on connect"
+        );
+        assert!(
+            !should_warm_reverse_ack(
+                ReverseAckWarmEligibility::TrustedContact,
+                &self_id,
+                &self_id
+            ),
             "self-connect must not pre-warm"
         );
+        assert!(
+            !should_warm_reverse_ack(
+                ReverseAckWarmEligibility::VerifiedSameOwner,
+                &self_id,
+                &self_id
+            ),
+            "self-connect must not pre-warm even as verified same-owner"
+        );
+    }
+
+    #[test]
+    fn same_owner_warm_dedupe_bounds_and_evicts_oldest() {
+        assert_eq!(SAME_OWNER_WARM_DEDUPE_CAP, 256);
+        let mut dedupe = SameOwnerWarmDedupe::with_cap(3);
+        let a = AgentId([1; 32]);
+        let b = AgentId([2; 32]);
+        let c = AgentId([3; 32]);
+        let d = AgentId([4; 32]);
+        dedupe.record(a);
+        dedupe.record(b);
+        dedupe.record(a);
+        dedupe.record(c);
+        assert_eq!(dedupe.len(), 3);
+        assert!(dedupe.contains(&a));
+        assert!(dedupe.contains(&b));
+        assert!(dedupe.contains(&c));
+
+        dedupe.record(d);
+        assert_eq!(dedupe.len(), 3);
+        assert!(!dedupe.contains(&a));
+        assert!(dedupe.contains(&b));
+        assert!(dedupe.contains(&c));
+        assert!(dedupe.contains(&d));
+    }
+
+    #[tokio::test]
+    async fn reverse_ack_prewarm_warms_verified_same_owner_not_in_contacts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = Arc::new(
+            NetworkNode::new(test_network_config(), None, None)
+                .await
+                .expect("network node"),
+        );
+        let pubsub =
+            PubSubManager::new(node, crate::gossip::pubsub::test_support::signing_context())
+                .expect("pubsub");
+
+        let local_owner = crate::identity::UserKeypair::generate().expect("owner");
+        let self_id = AgentId([0xE1; 32]);
+        let peer_agent = test_keypair();
+        let peer_id = peer_agent.agent_id();
+        let peer_machine = MachineKeypair::generate().expect("machine");
+        let peer_machine_id = peer_machine.machine_id();
+        let peer2_agent = test_keypair();
+        let peer2_id = peer2_agent.agent_id();
+        let peer2_machine = MachineKeypair::generate().expect("machine 2");
+        let peer2_machine_id = peer2_machine.machine_id();
+
+        let now_secs = now_unix_ms() / 1000;
+        let now_ms = now_secs.saturating_mul(1000);
+        let cert1 =
+            crate::identity::AgentCertificate::issue(&local_owner, &peer_agent).expect("cert1");
+        let cert2 =
+            crate::identity::AgentCertificate::issue(&local_owner, &peer2_agent).expect("cert2");
+
+        let devices = Arc::new(
+            crate::owner_sync::OwnerSyncStore::load(dir.path())
+                .await
+                .expect("device store"),
+        );
+        devices
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    peer_machine_id,
+                    &local_owner,
+                    now_ms,
+                    None,
+                )
+                .expect("enroll 1"),
+            )
+            .await
+            .expect("store enroll 1");
+        devices
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    peer2_machine_id,
+                    &local_owner,
+                    now_ms,
+                    None,
+                )
+                .expect("enroll 2"),
+            )
+            .await
+            .expect("store enroll 2");
+
+        let bindings = Arc::new(RwLock::new(AuthenticatedMachineBindingCache::default()));
+        record_authenticated_machine_binding(&bindings, peer_id, peer_machine_id, now_secs).await;
+        record_authenticated_machine_binding(&bindings, peer2_id, peer2_machine_id, now_secs).await;
+
+        let owner_trust =
+            crate::owner_trust::OwnerTrust::new(Some(local_owner.user_id()), bindings);
+        owner_trust.install_device_store(devices);
+
+        let discovery_cache = Arc::new(RwLock::new(HashMap::new()));
+        {
+            let mut cache = discovery_cache.write().await;
+            cache.insert(
+                peer_id,
+                make_discovered_agent(&peer_agent, peer_machine_id, Some(cert1)),
+            );
+            cache.insert(
+                peer2_id,
+                make_discovered_agent(&peer2_agent, peer2_machine_id, Some(cert2)),
+            );
+        }
+
+        let contacts = Arc::new(RwLock::new(ContactStore::new(
+            dir.path().join("contacts.json"),
+        )));
+        let revocation_set = Arc::new(RwLock::new(RevocationSet::new()));
+        let dedupe = std::sync::Mutex::new(SameOwnerWarmDedupe::new());
+        let ctx = ReverseAckWarmContext {
+            pubsub: &pubsub,
+            contact_store: &contacts,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocation_set,
+            owner_trust: &owner_trust,
+            same_owner_dedupe: &dedupe,
+            self_agent: &self_id,
+        };
+
+        assert!(
+            !contacts.read().await.is_trusted(&peer_id),
+            "peer must not be a trusted contact"
+        );
+        assert!(
+            maybe_warm_reverse_ack_for_peer(&ctx, &peer_id, Some(&peer_machine_id)).await,
+            "verified same-owner non-contact must warm"
+        );
+        assert!(
+            pubsub
+                .is_topic_subscribed(&DmInboxService::inbox_topic_name(&peer_id))
+                .await,
+            "sender must subscribe to dm_inbox_topic(peer) after warm"
+        );
+        assert!(
+            pubsub
+                .plumtree_topic_ids()
+                .await
+                .contains(&dm_inbox_topic(&peer_id)),
+            "plumtree topics must contain dm_inbox_topic(peer)"
+        );
+        assert!(
+            !maybe_warm_reverse_ack_for_peer(&ctx, &peer_id, Some(&peer_machine_id)).await,
+            "repeat warm for same verified same-owner peer must be deduplicated"
+        );
+        assert!(
+            pubsub
+                .is_topic_subscribed(&DmInboxService::inbox_topic_name(&peer_id))
+                .await
+        );
+
+        assert!(
+            maybe_warm_reverse_ack_for_peer(&ctx, &peer2_id, None).await,
+            "verified same-owner non-contact must also warm when machine_id resolves from cache"
+        );
+        assert!(
+            pubsub
+                .is_topic_subscribed(&DmInboxService::inbox_topic_name(&peer2_id))
+                .await
+        );
+        assert!(pubsub
+            .plumtree_topic_ids()
+            .await
+            .contains(&dm_inbox_topic(&peer2_id)));
+    }
+
+    #[tokio::test]
+    async fn reverse_ack_prewarm_skips_unenrolled_foreign_unauthenticated_and_revoked_peers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = Arc::new(
+            NetworkNode::new(test_network_config(), None, None)
+                .await
+                .expect("network node"),
+        );
+        let pubsub =
+            PubSubManager::new(node, crate::gossip::pubsub::test_support::signing_context())
+                .expect("pubsub");
+
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = crate::identity::UserKeypair::generate().expect("foreign owner");
+        let self_id = AgentId([0xE2; 32]);
+        let now_secs = now_unix_ms() / 1000;
+        let now_ms = now_secs.saturating_mul(1000);
+
+        let devices = Arc::new(
+            crate::owner_sync::OwnerSyncStore::load(dir.path())
+                .await
+                .expect("device store"),
+        );
+        let bindings = Arc::new(RwLock::new(AuthenticatedMachineBindingCache::default()));
+        let discovery_cache = Arc::new(RwLock::new(HashMap::new()));
+        let contacts = Arc::new(RwLock::new(ContactStore::new(
+            dir.path().join("contacts.json"),
+        )));
+        let revocation_set = Arc::new(RwLock::new(RevocationSet::new()));
+
+        let unenrolled_agent = test_keypair();
+        let unenrolled_machine = MachineKeypair::generate().expect("unenrolled machine");
+        let unenrolled_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &unenrolled_agent)
+                .expect("unenrolled cert");
+        record_authenticated_machine_binding(
+            &bindings,
+            unenrolled_agent.agent_id(),
+            unenrolled_machine.machine_id(),
+            now_secs,
+        )
+        .await;
+        discovery_cache.write().await.insert(
+            unenrolled_agent.agent_id(),
+            make_discovered_agent(
+                &unenrolled_agent,
+                unenrolled_machine.machine_id(),
+                Some(unenrolled_cert),
+            ),
+        );
+
+        let foreign_agent = test_keypair();
+        let foreign_machine = MachineKeypair::generate().expect("foreign machine");
+        let foreign_cert = crate::identity::AgentCertificate::issue(&foreign_owner, &foreign_agent)
+            .expect("foreign cert");
+        devices
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    foreign_machine.machine_id(),
+                    &local_owner,
+                    now_ms,
+                    None,
+                )
+                .expect("enroll foreign machine"),
+            )
+            .await
+            .expect("store enroll");
+        record_authenticated_machine_binding(
+            &bindings,
+            foreign_agent.agent_id(),
+            foreign_machine.machine_id(),
+            now_secs,
+        )
+        .await;
+        discovery_cache.write().await.insert(
+            foreign_agent.agent_id(),
+            make_discovered_agent(
+                &foreign_agent,
+                foreign_machine.machine_id(),
+                Some(foreign_cert),
+            ),
+        );
+
+        let unauth_agent = test_keypair();
+        let unauth_machine = MachineKeypair::generate().expect("unauth machine");
+        let unauth_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &unauth_agent).expect("cert");
+        devices
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    unauth_machine.machine_id(),
+                    &local_owner,
+                    now_ms,
+                    None,
+                )
+                .expect("enroll unauth"),
+            )
+            .await
+            .expect("store enroll");
+        discovery_cache.write().await.insert(
+            unauth_agent.agent_id(),
+            make_discovered_agent(
+                &unauth_agent,
+                unauth_machine.machine_id(),
+                Some(unauth_cert),
+            ),
+        );
+
+        let revoked_agent = test_keypair();
+        let revoked_machine = MachineKeypair::generate().expect("revoked machine");
+        let revoked_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &revoked_agent).expect("cert");
+        devices
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    revoked_machine.machine_id(),
+                    &local_owner,
+                    now_ms,
+                    None,
+                )
+                .expect("enroll revoked"),
+            )
+            .await
+            .expect("store enroll");
+        record_authenticated_machine_binding(
+            &bindings,
+            revoked_agent.agent_id(),
+            revoked_machine.machine_id(),
+            now_secs,
+        )
+        .await;
+        discovery_cache.write().await.insert(
+            revoked_agent.agent_id(),
+            make_discovered_agent(
+                &revoked_agent,
+                revoked_machine.machine_id(),
+                Some(revoked_cert),
+            ),
+        );
+        let rev_rec = crate::revocation::RevocationRecord::sign(
+            crate::revocation::RevokedSubject::Agent(revoked_agent.agent_id()),
+            revoked_agent.public_key(),
+            revoked_agent.secret_key(),
+            now_secs,
+            Some("revoked".to_string()),
+        )
+        .expect("revocation sign");
+        revocation_set
+            .write()
+            .await
+            .verify_and_insert(rev_rec, None)
+            .expect("insert revocation");
+
+        let blocked_agent = test_keypair();
+        let blocked_machine = MachineKeypair::generate().expect("blocked machine");
+        let blocked_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &blocked_agent).expect("cert");
+        devices
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    blocked_machine.machine_id(),
+                    &local_owner,
+                    now_ms,
+                    None,
+                )
+                .expect("enroll blocked"),
+            )
+            .await
+            .expect("store enroll");
+        record_authenticated_machine_binding(
+            &bindings,
+            blocked_agent.agent_id(),
+            blocked_machine.machine_id(),
+            now_secs,
+        )
+        .await;
+        discovery_cache.write().await.insert(
+            blocked_agent.agent_id(),
+            make_discovered_agent(
+                &blocked_agent,
+                blocked_machine.machine_id(),
+                Some(blocked_cert),
+            ),
+        );
+        contacts
+            .write()
+            .await
+            .set_trust(&blocked_agent.agent_id(), TrustLevel::Blocked);
+
+        let owner_trust =
+            crate::owner_trust::OwnerTrust::new(Some(local_owner.user_id()), bindings);
+        owner_trust.install_device_store(devices);
+        let dedupe = std::sync::Mutex::new(SameOwnerWarmDedupe::new());
+        let ctx = ReverseAckWarmContext {
+            pubsub: &pubsub,
+            contact_store: &contacts,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocation_set,
+            owner_trust: &owner_trust,
+            same_owner_dedupe: &dedupe,
+            self_agent: &self_id,
+        };
+
+        for (label, agent_id, machine_id) in [
+            (
+                "unenrolled",
+                unenrolled_agent.agent_id(),
+                unenrolled_machine.machine_id(),
+            ),
+            (
+                "foreign owner",
+                foreign_agent.agent_id(),
+                foreign_machine.machine_id(),
+            ),
+            (
+                "unauthenticated binding",
+                unauth_agent.agent_id(),
+                unauth_machine.machine_id(),
+            ),
+            (
+                "revoked",
+                revoked_agent.agent_id(),
+                revoked_machine.machine_id(),
+            ),
+            (
+                "blocked",
+                blocked_agent.agent_id(),
+                blocked_machine.machine_id(),
+            ),
+        ] {
+            assert!(
+                !maybe_warm_reverse_ack_for_peer(&ctx, &agent_id, Some(&machine_id)).await,
+                "{label} peer must not warm reverse-ACK topics"
+            );
+            assert!(
+                !pubsub
+                    .is_topic_subscribed(&DmInboxService::inbox_topic_name(&agent_id))
+                    .await,
+                "{label} peer inbox topic must stay unsubscribed"
+            );
+            assert!(
+                !pubsub
+                    .plumtree_topic_ids()
+                    .await
+                    .contains(&dm_inbox_topic(&agent_id)),
+                "{label} peer inbox TopicId must not be joined"
+            );
+            assert!(
+                !dedupe.lock().expect("dedupe lock").contains(&agent_id),
+                "{label} peer must not enter dedupe cache"
+            );
+        }
     }
 
     /// Invariant: first durable send to a Direct-connected peer must not be
@@ -13611,15 +14255,14 @@ pub(crate) mod tests {
         assert!(committed_rows(&history, &sender, 0xE3).is_empty());
     }
 
-    /// Ruling Q4, an interpretation of the Validation cell "a pre-policy
-    /// committed duplicate without fabricating a new commit". A DM
+    /// Ruling Q4, amended by owner decision 2026-12-17 (#2733): a DM
     /// committed before the policy was set already has its required commit,
     /// so it is not "suppressed". After a restart under `ephemeral`, its
-    /// retry takes main's Exact path: re-dispatched (at-least-once, ADR 0030
-    /// §1) and re-ACKed v2 from the existing row. No new row is written and
-    /// no commit is attempted.
+    /// retry takes the `Exact` short-circuit: re-ACKed `Accepted` v2 from
+    /// the existing row without re-emitting live, writing a new row, or
+    /// attempting a new commit.
     #[tokio::test]
-    async fn adr0116_c_pre_policy_committed_duplicate_keeps_mains_exact_path() {
+    async fn adr0116_c_pre_policy_committed_duplicate_acks_without_live_reemit() {
         let sender = test_keypair();
         let machine = MachineId([0xE4; 32]);
         let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
@@ -13653,10 +14296,7 @@ pub(crate) mod tests {
             acked,
             "the pre-policy commit still backs a v2 receipt"
         );
-        tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
-            .await
-            .expect("Exact re-dispatch")
-            .expect("delivery stream");
+        assert_no_delivery(&mut harness.receiver).await;
         assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
         let history = harness.pipeline.history.clone().expect("history handle");
         assert_eq!(
@@ -13670,6 +14310,113 @@ pub(crate) mod tests {
             0,
             "no commit was attempted"
         );
+    }
+
+    /// Issue #2733 (owner decision 2026-12-17): after committing a durable DM
+    /// and replacing the in-memory `RecentDeliveryCache` with a cold one,
+    /// redelivering the identical envelope must ACK `Accepted`, emit no live
+    /// delivery, keep exactly one history row, and repopulate the cache.
+    #[tokio::test]
+    async fn durable_exact_replay_after_cold_cache_acks_without_live_reemit() {
+        let sender = test_keypair();
+        let machine = MachineId([0xE7; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let envelope = signed_durable_envelope(&harness, &sender, machine, 0xE7, b"durable hello");
+        let acked = DurableAckDecision::Acked {
+            protocol_version: DM_PROTOCOL_DURABLE_ACK,
+            accepted: true,
+        };
+        assert_eq!(
+            deliver_durable(
+                &harness,
+                envelope.clone(),
+                b"durable hello",
+                machine,
+                &sender
+            )
+            .await,
+            acked
+        );
+        let delivered = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("initial dispatch")
+            .expect("delivery stream");
+        let history = harness.pipeline.history.clone().expect("history handle");
+        let rows = committed_rows(&history, &sender, 0xE7);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            delivered.request_id(),
+            Some(hex::encode([0xE7; 16]).as_str())
+        );
+        assert_eq!(
+            delivered.msg_id(),
+            Some(hex::encode(rows[0].record.msg_id).as_str())
+        );
+
+        harness.pipeline.cache = Arc::new(crate::dm::RecentDeliveryCache::with_defaults());
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        assert_eq!(
+            deliver_durable(&harness, envelope, b"durable hello", machine, &sender).await,
+            acked
+        );
+        assert_no_delivery(&mut harness.receiver).await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        assert_eq!(committed_rows(&history, &sender, 0xE7).len(), 1);
+        assert!(harness
+            .pipeline
+            .cache
+            .lookup(&crate::dm::DedupeKey::new(
+                *sender.agent_id().as_bytes(),
+                [0xE7; 16]
+            ))
+            .is_some());
+    }
+
+    /// Issue #2733 side-bug check: a sender retry using a fresh signed
+    /// envelope (distinct wire bytes / `msg_id`, same `request_id` and
+    /// payload) against a cold cache hits `DurableLogicalRequestLookup::Exact`
+    /// and short-circuits before `history.record_committed`, so no second
+    /// history row is inserted.
+    #[tokio::test]
+    async fn durable_fresh_envelope_retry_after_cold_cache_keeps_single_history_row() {
+        let sender = test_keypair();
+        let machine = MachineId([0xE8; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let envelope1 = signed_durable_envelope(&harness, &sender, machine, 0xE8, b"durable retry");
+        let wire1 = envelope1.to_wire_bytes().expect("wire1");
+        let acked = DurableAckDecision::Acked {
+            protocol_version: DM_PROTOCOL_DURABLE_ACK,
+            accepted: true,
+        };
+        assert_eq!(
+            deliver_durable(&harness, envelope1, b"durable retry", machine, &sender).await,
+            acked
+        );
+        tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("initial dispatch")
+            .expect("delivery stream");
+
+        harness.pipeline.cache = Arc::new(crate::dm::RecentDeliveryCache::with_defaults());
+        let envelope2 = signed_durable_envelope(&harness, &sender, machine, 0xE8, b"durable retry");
+        let wire2 = envelope2.to_wire_bytes().expect("wire2");
+        assert_ne!(
+            blake3::hash(&wire1),
+            blake3::hash(&wire2),
+            "fresh envelope must produce distinct signed-artifact msg_id"
+        );
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        assert_eq!(
+            deliver_durable(&harness, envelope2, b"durable retry", machine, &sender).await,
+            acked
+        );
+        assert_no_delivery(&mut harness.receiver).await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        let history = harness.pipeline.history.clone().expect("history handle");
+        assert_eq!(committed_rows(&history, &sender, 0xE8).len(), 1);
     }
 
     /// Validation "Receipts": a typed durable route keeps its own receipt
@@ -13728,6 +14475,11 @@ pub(crate) mod tests {
             .expect("v1 delivery timeout")
             .expect("v1 delivery stream closed");
         assert_eq!(delivered.sender, sender.agent_id());
+        assert_eq!(
+            delivered.request_id(),
+            Some(hex::encode([0xE6; 16]).as_str())
+        );
+        assert_eq!(delivered.msg_id(), None);
         assert!(harness
             .pipeline
             .cache
@@ -13741,6 +14493,36 @@ pub(crate) mod tests {
         let history = harness.pipeline.history.clone().expect("history handle");
         assert_eq!(history.store().table_counts_for_tests(), (0, 0, 0));
         assert_eq!(suppressed, 1, "the suppressed DM is counted");
+    }
+
+    #[tokio::test]
+    async fn v1_dm_delivers_live_with_request_id_and_matching_history_msg_id() {
+        let sender = test_keypair();
+        let machine = MachineId([0xE9; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let message = payload_message(&harness, &sender, machine, 0xE9);
+        harness
+            .pipeline
+            .handle_incoming(message, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+        let delivered = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("v1 delivery timeout")
+            .expect("v1 delivery stream closed");
+        assert_eq!(delivered.sender, sender.agent_id());
+        assert_eq!(
+            delivered.request_id(),
+            Some(hex::encode([0xE9; 16]).as_str())
+        );
+        let _service = restart_inbox(&mut harness, service, DmRecording::Inherit).await;
+        let history = harness.pipeline.history.clone().expect("history handle");
+        let rows = committed_rows(&history, &sender, 0xE9);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            delivered.msg_id(),
+            Some(hex::encode(rows[0].record.msg_id).as_str())
+        );
     }
 
     /// ADR 0116 §3: the ADR 0030 capability advert is unchanged. A node with
@@ -16114,5 +16896,695 @@ pub(crate) mod tests {
             .query(&crate::history::HistoryQuery::default())
             .expect("query")
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_first_dm_accepted_without_enrollment_v1_and_v2() {
+        let owner = crate::identity::UserKeypair::generate().expect("owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+        let (mut harness, discovery_cache, devices, dm_requests, _hist) =
+            setup_2470_harness(&owner, &sender, &sender_machine, None, true).await;
+
+        assert!(
+            !devices
+                .is_enrolled(&sender_machine.machine_id(), &owner.user_id())
+                .await,
+            "precondition: sender machine is NOT enrolled"
+        );
+        let cert = crate::identity::AgentCertificate::issue(&owner, &sender).expect("cert");
+        discovery_cache.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(cert)),
+        );
+
+        // Exhaust stranger rate limiter completely to prove same-owner cert bypasses it.
+        harness.pipeline.stranger_rate_limiter = Arc::new(
+            crate::dm_requests::DualTokenBucketLimiter::new(crate::dm_requests::RateLimitConfig {
+                per_sender_per_sec: 0.0,
+                per_sender_burst: 0.0,
+                global_per_sec: 0.0,
+                global_burst: 0.0,
+                max_senders: 4,
+            }),
+        );
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0xE1,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"first same-owner v2".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        let delivered_v2 = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("v2 delivered")
+            .expect("stream open");
+        assert_eq!(delivered_v2.payload, b"first same-owner v2");
+        assert_eq!(delivered_v2.trust_decision, Some(TrustDecision::Accept));
+
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0xE2,
+            DM_PROTOCOL_V1,
+            b"first same-owner v1".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        let delivered_v1 = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("v1 delivered")
+            .expect("stream open");
+        assert_eq!(delivered_v1.payload, b"first same-owner v1");
+        assert_eq!(delivered_v1.trust_decision, Some(TrustDecision::Accept));
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_cert_only_receiver_accepts_same_owner_dm_and_rejects_expired_local_cert(
+    ) {
+        let owner = crate::identity::UserKeypair::generate().expect("owner");
+        let local_agent = test_keypair();
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+        let (mut harness, discovery_cache, _devices, dm_requests, _hist) =
+            setup_2470_harness(&owner, &sender, &sender_machine, None, true).await;
+
+        let valid_local_cert =
+            crate::identity::AgentCertificate::issue(&owner, &local_agent).expect("local cert");
+        let cert_only_trust = crate::owner_trust::OwnerTrust::new(
+            None,
+            Arc::clone(&harness.pipeline.authenticated_machine_bindings),
+        );
+        cert_only_trust.install_local_owner_cert(valid_local_cert);
+        harness.pipeline.owner_trust = Some(cert_only_trust.clone());
+
+        let sender_cert = crate::identity::AgentCertificate::issue(&owner, &sender).expect("cert");
+        discovery_cache.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(sender_cert)),
+        );
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0xE3,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"to cert-only daemon".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        assert!(harness.receiver.try_recv().is_some());
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+
+        // Expired local agent.cert must stop accepting same-owner DMs.
+        let expired_local_cert =
+            crate::identity::AgentCertificate::issue_with_expiry(&owner, &local_agent, Some(1))
+                .expect("expired local cert");
+        cert_only_trust.install_local_owner_cert(expired_local_cert);
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0xE4,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"expired local cert".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            }
+        );
+        assert!(harness.receiver.try_recv().is_none());
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 1);
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_foreign_gated_and_blocked_tombstoned_unattested_same_owner_rejected(
+    ) {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = crate::identity::UserKeypair::generate().expect("foreign owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+
+        // 1. Foreign valid cert -> queued_pending_approval.
+        let (mut h_foreign, cache_f, _dev_f, reqs_f, _hist_f) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        let f_cert =
+            crate::identity::AgentCertificate::issue(&foreign_owner, &sender).expect("f cert");
+        cache_f.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(f_cert)),
+        );
+        let mut acks_f = watch_acks_to(&h_foreign, &sender).await;
+        send_payload(
+            &h_foreign,
+            &sender,
+            &sender_machine,
+            0xE5,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"foreign dm".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_f).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            }
+        );
+        assert!(h_foreign.receiver.try_recv().is_none());
+        assert_eq!(reqs_f.count(now_unix_ms()).expect("count"), 1);
+
+        // 2. Stranger without cert -> reject_unverified_sender.
+        let (mut h_none, _cache_n, _dev_n, reqs_n, _hist_n) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        let mut acks_n = watch_acks_to(&h_none, &sender).await;
+        send_payload(
+            &h_none,
+            &sender,
+            &sender_machine,
+            0xE6,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"no cert dm".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_n).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_REJECT_UNVERIFIED_SENDER.to_string(),
+            }
+        );
+        assert!(h_none.receiver.try_recv().is_none());
+        assert_eq!(reqs_n.count(now_unix_ms()).expect("count"), 0);
+
+        // 3. Blocked same-owner -> refused (RejectBlocked).
+        let (mut h_blk, cache_b, _dev_b, reqs_b, _hist_b) = setup_2470_harness(
+            &local_owner,
+            &sender,
+            &sender_machine,
+            Some(TrustLevel::Blocked),
+            true,
+        )
+        .await;
+        let same_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &sender).expect("same cert");
+        cache_b.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(
+                &sender,
+                sender_machine.machine_id(),
+                Some(same_cert.clone()),
+            ),
+        );
+        let mut acks_b = watch_acks_to(&h_blk, &sender).await;
+        send_payload(
+            &h_blk,
+            &sender,
+            &sender_machine,
+            0xE7,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"blocked same-owner".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_b).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: TrustDecision::RejectBlocked.to_string(),
+            }
+        );
+        assert!(h_blk.receiver.try_recv().is_none());
+        assert_eq!(reqs_b.count(now_unix_ms()).expect("count"), 0);
+
+        // 3b. Pinned-machine mismatch on same-owner contact -> refused (RejectMachineMismatch).
+        let (mut h_pin, cache_p, _dev_p, reqs_p, _hist_p) = setup_2470_harness(
+            &local_owner,
+            &sender,
+            &sender_machine,
+            Some(TrustLevel::Known),
+            true,
+        )
+        .await;
+        {
+            let mut contacts = h_pin.pipeline.contacts.write().await;
+            let pinned_machine = MachineId([0x99; 32]);
+            contacts.add_machine(
+                &sender.agent_id(),
+                crate::contacts::MachineRecord::new(pinned_machine, None),
+            );
+            assert!(contacts.pin_machine(&sender.agent_id(), &pinned_machine));
+        }
+        cache_p.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(
+                &sender,
+                sender_machine.machine_id(),
+                Some(same_cert.clone()),
+            ),
+        );
+        let mut acks_p = watch_acks_to(&h_pin, &sender).await;
+        send_payload(
+            &h_pin,
+            &sender,
+            &sender_machine,
+            0xEF,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"pinned mismatch same-owner".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_p).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: TrustDecision::RejectMachineMismatch.to_string(),
+            }
+        );
+        assert!(h_pin.receiver.try_recv().is_none());
+        assert_eq!(reqs_p.count(now_unix_ms()).expect("count"), 0);
+
+        // 4. Tombstoned same-owner machine -> not accepted.
+        let (mut h_tomb, cache_t, dev_t, _reqs_t, _hist_t) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        cache_t.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(
+                &sender,
+                sender_machine.machine_id(),
+                Some(same_cert.clone()),
+            ),
+        );
+        dev_t
+            .unenroll(&sender_machine.machine_id())
+            .await
+            .expect("tombstone");
+        let mut acks_t = watch_acks_to(&h_tomb, &sender).await;
+        send_payload(
+            &h_tomb,
+            &sender,
+            &sender_machine,
+            0xE8,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"tombstoned same-owner".to_vec(),
+        )
+        .await;
+        assert_ne!(next_ack_outcome(&mut acks_t).await, DmAckOutcome::Accepted);
+        assert!(h_tomb.receiver.try_recv().is_none());
+
+        // 5. Unattested raw claim (no binding, no attestation, no evidence) -> not accepted.
+        let (mut h_unatt, cache_u, _dev_u, _reqs_u, _hist_u) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        h_unatt
+            .pipeline
+            .authenticated_machine_bindings
+            .write()
+            .await
+            .clear_for_test();
+        cache_u.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(same_cert)),
+        );
+        let mut acks_u = watch_acks_to(&h_unatt, &sender).await;
+        send_payload(
+            &h_unatt,
+            &sender,
+            &sender_machine,
+            0xE9,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"unattested same-owner".to_vec(),
+        )
+        .await;
+        assert_ne!(next_ack_outcome(&mut acks_u).await, DmAckOutcome::Accepted);
+        assert!(h_unatt.receiver.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_revoked_and_expired_same_owner_not_accepted() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+
+        // 1. Expired same-owner cert -> refused (not accepted).
+        let (mut h_exp, cache_e, _dev_e, _reqs_e, _hist_e) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        let exp_cert =
+            crate::identity::AgentCertificate::issue_with_expiry(&local_owner, &sender, Some(1))
+                .expect("expired cert");
+        cache_e.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(exp_cert)),
+        );
+        let mut acks_e = watch_acks_to(&h_exp, &sender).await;
+        send_payload(
+            &h_exp,
+            &sender,
+            &sender_machine,
+            0xEA,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"expired cert".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_e).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_REJECT_UNVERIFIED_SENDER.to_string(),
+            }
+        );
+        assert!(h_exp.receiver.try_recv().is_none());
+
+        // 2. Revoked agent, machine, and binding -> dropped/not accepted.
+        let valid_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &sender).expect("cert");
+        for kind in 0..3u8 {
+            let (mut h_rev, cache_r, _dev_r, _reqs_r, _hist_r) =
+                setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+            cache_r.write().await.insert(
+                sender.agent_id(),
+                make_discovered_agent(
+                    &sender,
+                    sender_machine.machine_id(),
+                    Some(valid_cert.clone()),
+                ),
+            );
+            let record = match kind {
+                0 => crate::revocation::RevocationRecord::sign(
+                    crate::revocation::RevokedSubject::Agent(sender.agent_id()),
+                    sender.public_key(),
+                    sender.secret_key(),
+                    now_unix_ms() / 1000,
+                    None,
+                )
+                .expect("agent rev"),
+                1 => crate::revocation::RevocationRecord::sign(
+                    crate::revocation::RevokedSubject::Machine(sender_machine.machine_id()),
+                    sender_machine.public_key(),
+                    sender_machine.secret_key(),
+                    now_unix_ms() / 1000,
+                    None,
+                )
+                .expect("machine rev"),
+                _ => crate::revocation::RevocationRecord::sign(
+                    crate::revocation::RevokedSubject::AgentMachineBinding(
+                        crate::revocation::AgentMachineBinding {
+                            agent: sender.agent_id(),
+                            machine: sender_machine.machine_id(),
+                            move_epoch: 1,
+                        },
+                    ),
+                    local_owner.public_key(),
+                    local_owner.secret_key(),
+                    now_unix_ms() / 1000,
+                    None,
+                )
+                .expect("binding rev"),
+            };
+            h_rev
+                .pipeline
+                .revocation_set
+                .write()
+                .await
+                .verify_and_insert(record, Some(&valid_cert))
+                .expect("insert rev");
+            send_payload(
+                &h_rev,
+                &sender,
+                &sender_machine,
+                0xEB + kind,
+                DM_PROTOCOL_DURABLE_ACK,
+                b"revoked same-owner".to_vec(),
+            )
+            .await;
+            assert!(
+                h_rev.receiver.try_recv().is_none(),
+                "revocation kind {kind} must never accept"
+            );
+        }
+
+        // 3. Revocation resync hold -> dropped/not accepted.
+        let (mut h_hold, cache_h, _dev_h, _reqs_h, _hist_h) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        cache_h.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(valid_cert)),
+        );
+        *h_hold.pipeline.revocation_set.write().await =
+            crate::revocation::RevocationSet::quarantined_carrier(
+                crate::revocation::REVOCATION_CARRIER_V1,
+            );
+        send_payload(
+            &h_hold,
+            &sender,
+            &sender_machine,
+            0xED,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"resync hold same-owner".to_vec(),
+        )
+        .await;
+        assert!(h_hold.receiver.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_busy_evidence_withholds_ack_never_accepts() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+        let (mut harness, _discovery_cache, _devices, dm_requests, _hist) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+
+        let now_ms = now_unix_ms();
+        let same_cert =
+            crate::identity::AgentCertificate::issue(&local_owner, &sender).expect("cert");
+        let mut evidence_record =
+            crate::peer_evidence::record_for_test(&sender, &sender_machine, now_ms, now_ms);
+        evidence_record.certificate = Some(same_cert.to_storage_bytes().expect("cert bytes"));
+        let policy = Arc::new(crate::peer_evidence::RuntimePolicy::new(
+            harness.recipient_agent_id,
+            harness
+                .pipeline
+                .owner_trust
+                .as_ref()
+                .expect("owner_trust")
+                .clone(),
+            Arc::clone(&harness.pipeline.revocation_set),
+        ));
+        policy.set_groups(Arc::new(|_| Some(true)));
+        let evidence_store = Arc::new(
+            crate::peer_evidence::PeerEvidenceStore::open(
+                harness._tempdir.path(),
+                crate::peer_evidence::EvidenceConfig::default(),
+                policy,
+                now_ms,
+            )
+            .expect("open evidence store"),
+        );
+        evidence_store
+            .ingest(
+                evidence_record,
+                crate::peer_evidence::IngestSource::Hello,
+                now_ms,
+            )
+            .expect("ingest evidence");
+        let (evidence_runtime, ready) =
+            crate::peer_evidence::EvidenceRuntime::loading_store_for_test(evidence_store);
+        harness
+            .pipeline
+            .owner_trust
+            .as_ref()
+            .expect("owner_trust")
+            .install_evidence(&evidence_runtime);
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0xEE,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"same-owner busy".to_vec(),
+        )
+        .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), acks.recv())
+                .await
+                .is_err(),
+            "Busy evidence runtime must withhold ACK rather than accept or refuse"
+        );
+        assert!(harness.receiver.try_recv().is_none());
+        assert!(harness
+            .pipeline
+            .cache
+            .lookup(&crate::dm::DedupeKey::new(
+                *sender.agent_id().as_bytes(),
+                [0xEE; 16],
+            ))
+            .is_none());
+
+        ready.cancel();
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0xEE,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"same-owner busy".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        assert!(harness.receiver.try_recv().is_some());
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_spoofed_agent_without_binding_spends_stranger_tokens() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let sender = test_keypair();
+        let spoofed_machine = MachineKeypair::generate().expect("spoofed machine");
+        let (mut harness, discovery_cache, _devices, _dm_requests, _hist) =
+            setup_2470_harness(&local_owner, &sender, &spoofed_machine, None, false).await;
+
+        harness
+            .pipeline
+            .authenticated_machine_bindings
+            .write()
+            .await
+            .clear_for_test();
+        let cert = crate::identity::AgentCertificate::issue(&local_owner, &sender).expect("cert");
+        discovery_cache.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, spoofed_machine.machine_id(), Some(cert)),
+        );
+
+        harness.pipeline.stranger_rate_limiter = Arc::new(
+            crate::dm_requests::DualTokenBucketLimiter::new(crate::dm_requests::RateLimitConfig {
+                per_sender_per_sec: 0.0,
+                per_sender_burst: 0.0,
+                global_per_sec: 0.0,
+                global_burst: 0.0,
+                max_senders: 4,
+            }),
+        );
+
+        send_payload(
+            &harness,
+            &sender,
+            &spoofed_machine,
+            0xEF,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"spoofed same-owner".to_vec(),
+        )
+        .await;
+
+        assert_eq!(
+            harness
+                .pipeline
+                .dm
+                .diagnostics_snapshot()
+                .stats
+                .incoming_stranger_rate_limited,
+            1,
+            "spoofed same-owner agent_id without binding or evidence must spend stranger tokens"
+        );
+        assert_eq!(
+            harness
+                .pipeline
+                .decrypt_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "rate-limited frame must be dropped pre-decrypt"
+        );
+        assert!(harness.receiver.try_recv().is_none());
+
+        // Exercise `origin_authenticated == true` with no binding.
+        let mut auth_env = craft_unsigned_payload_envelope_versioned(
+            &harness,
+            &sender,
+            spoofed_machine.machine_id(),
+            0xF0,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"spoofed auth origin no binding".to_vec(),
+        );
+        sign_envelope_with_agent(&mut auth_env, &sender);
+        harness
+            .pipeline
+            .handle_payload_with_wire_len(
+                auth_env,
+                spoofed_machine.machine_id(),
+                PayloadOrigin::FreshAttestation,
+                sender.public_key().0.to_vec(),
+                false,
+                128,
+            )
+            .await;
+        assert_eq!(
+            harness
+                .pipeline
+                .dm
+                .diagnostics_snapshot()
+                .stats
+                .incoming_stranger_rate_limited,
+            2,
+            "origin_authenticated without binding must still spend stranger tokens"
+        );
+        assert_eq!(
+            harness
+                .pipeline
+                .decrypt_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Exercise mismatched retained binding: agent bound to real_machine, frame claims spoofed_machine.
+        let real_machine = MachineKeypair::generate().expect("real machine");
+        record_authenticated_machine_binding(
+            &harness.pipeline.authenticated_machine_bindings,
+            sender.agent_id(),
+            real_machine.machine_id(),
+            now_unix_ms() / 1000,
+        )
+        .await;
+        let mut mismatch_env = craft_unsigned_payload_envelope_versioned(
+            &harness,
+            &sender,
+            spoofed_machine.machine_id(),
+            0xF1,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"spoofed auth origin mismatched binding".to_vec(),
+        );
+        sign_envelope_with_agent(&mut mismatch_env, &sender);
+        harness
+            .pipeline
+            .handle_payload_with_wire_len(
+                mismatch_env,
+                spoofed_machine.machine_id(),
+                PayloadOrigin::FreshAttestation,
+                sender.public_key().0.to_vec(),
+                false,
+                128,
+            )
+            .await;
+        assert_eq!(
+            harness
+                .pipeline
+                .dm
+                .diagnostics_snapshot()
+                .stats
+                .incoming_stranger_rate_limited,
+            3,
+            "mismatched retained binding must spend stranger tokens"
+        );
+        assert_eq!(
+            harness
+                .pipeline
+                .decrypt_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 }

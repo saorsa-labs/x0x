@@ -689,6 +689,7 @@ class X0xdHandle:
                 "payload": b64,
                 "require_durable_app_ack": True,
                 "prefer_raw_quic_if_connected": False,
+                "queue_on_ack_timeout_ms": 0,
             },
             timeout=timeout,
         )

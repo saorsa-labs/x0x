@@ -243,20 +243,34 @@ class AgentIdentity:
 
 @dataclass(frozen=True)
 class SendReceipt:
-    """A successful ``POST /direct/send``.
+    """A successful ``POST /direct/send`` (200 delivered or 202 queued).
 
     ``path`` names the payload send strategy, not the transport that carried
-    the winning ACK. With the durable default (``require_durable_app_ack``,
-    on since v0.38.0), a receipt means the recipient daemon durably committed
-    the message and completed local dispatch — at-least-once across a
-    recipient restart, never exactly-once and never "a human read it".
-    ``observed_ack_ingress`` (``"direct_typed"`` or ``"subscription"``) is the
-    ACK's return transport when known; absence proves nothing.
+    the winning ACK. When ``outcome == "queued"`` (``receipt.queued`` is
+    ``True``), the daemon returned HTTP 202 and held the send in its durable
+    outbox under ``logical_id`` until ``deliver_until_ms`` (24 h by default);
+    it has NOT been committed by the recipient yet — poll
+    ``GET /direct/receipts/{logical_id}`` for terminal state. With the durable
+    default (``require_durable_app_ack``, on since v0.38.0), a 200 receipt
+    means the recipient daemon durably committed the message and completed
+    local dispatch — at-least-once across a recipient restart, never
+    exactly-once and never "a human read it". ``observed_ack_ingress``
+    (``"direct_typed"`` or ``"subscription"``) is the ACK's return transport
+    when known; absence proves nothing.
     """
 
     path: str
     observed_ack_ingress: str | None
     raw: dict[str, Any] = field(repr=False)
+    outcome: str | None = None
+    logical_id: str | None = None
+    deliver_until_ms: int | None = None
+    queued_after: str | None = None
+
+    @property
+    def queued(self) -> bool:
+        """True when HTTP 202 queued the send in the outbox (not yet delivered)."""
+        return self.outcome == "queued"
 
 
 @dataclass(frozen=True)
@@ -654,19 +668,26 @@ class X0xClient:
         *,
         durable: bool = True,
         logical_id: str | None = None,
+        queue_on_ack_timeout_ms: int | None = None,
         timeout: float = SLOW_TIMEOUT_SECS,
     ) -> SendReceipt:
         """``POST /direct/send`` — send a direct message.
 
-        ``durable=True`` (the daemon default since v0.38.0): a receipt means
-        the recipient durably committed the message. ``logical_id`` (durable
+        ``durable=True`` (the daemon default since v0.38.0): a 200 receipt
+        means the recipient durably committed the message. When a durable send
+        hits a retryable failure (timeout, peer offline, etc.), the daemon
+        queues it for up to 24 h by default and returns HTTP 202 with
+        ``receipt.queued == True`` (``outcome == "queued"``) under
+        ``receipt.logical_id``; pass ``queue_on_ack_timeout_ms=0`` to opt out
+        and receive the synchronous error instead. ``logical_id`` (durable
         only; ``[a-z0-9._:-]``, 1–128 chars) makes a resend after a timeout or
         restart the *same* request instead of a duplicate.
 
         ``timeout`` defaults above the server's own send budget (about 70 s),
-        so the server's 504 arrives as :class:`SendTimeout`. If the client
-        timeout still fires, :class:`X0xTimeout` is raised; a durable resend
-        with the same ``logical_id`` is safe.
+        so the server's 504 (when queueing is disabled) arrives as
+        :class:`SendTimeout`. If the client timeout still fires,
+        :class:`X0xTimeout` is raised; a durable resend with the same
+        ``logical_id`` is safe.
 
         Raises a :class:`DirectSendError` subclass on the documented codes —
         see each class's docstring for the repair it prescribes. The two 409s
@@ -682,6 +703,8 @@ class X0xClient:
             request["require_durable_app_ack"] = False
         if logical_id is not None:
             request["logical_id"] = logical_id
+        if queue_on_ack_timeout_ms is not None:
+            request["queue_on_ack_timeout_ms"] = queue_on_ack_timeout_ms
         try:
             body = self._request("POST", "/direct/send", body=request, timeout=timeout)
         except ApiError as exc:
@@ -689,10 +712,19 @@ class X0xClient:
             if mapped is not None:
                 raise mapped(exc.status, exc.error, exc.reason, exc.detail, exc.body) from None
             raise DirectSendError(exc.status, exc.error, exc.reason, exc.detail, exc.body) from None
+        deliver_until = body.get("deliver_until_ms")
         return SendReceipt(
             path=str(body.get("path", "")),
             observed_ack_ingress=_opt_str(body, "observed_ack_ingress"),
             raw=body,
+            outcome=_opt_str(body, "outcome"),
+            logical_id=_opt_str(body, "logical_id"),
+            deliver_until_ms=(
+                deliver_until
+                if isinstance(deliver_until, int) and not isinstance(deliver_until, bool)
+                else None
+            ),
+            queued_after=_opt_str(body, "queued_after"),
         )
 
     def ws_direct(self, backfill: int | None = None) -> WsDirectSession:

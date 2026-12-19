@@ -82,6 +82,7 @@ pub use x0x_identity::identity;
 /// persistent storage of MachineKeypair and AgentKeypair.
 pub mod storage;
 
+pub(crate) mod durable_fs;
 mod w3h_inline;
 
 /// Cross-process advisory file locks (instance lock, revocations-v3 writer).
@@ -259,6 +260,9 @@ pub mod logging;
 /// Shared API endpoint registry consumed by both x0xd and the x0x CLI.
 pub use x0x_api::api;
 
+/// Per-harness locked-down working directories for headless wakes.
+pub(crate) use x0x_api::harness_workdir;
+
 /// CLI infrastructure and command implementations.
 pub mod cli;
 
@@ -276,6 +280,9 @@ pub mod allocator;
 
 /// Forward compatibility for wire-format enums (#1604).
 pub(crate) mod wire_compat;
+
+/// Generic CLI harness adapter profiles, planning, and reply extraction.
+pub(crate) mod harness_adapter;
 
 // Re-export key gossip types (including new pubsub components)
 pub use gossip::{
@@ -853,6 +860,10 @@ pub struct Agent {
     identity_listener_started: std::sync::atomic::AtomicBool,
     /// Ensures the feeler verification loop is spawned at most once.
     feeler_started: std::sync::atomic::AtomicBool,
+    /// Ensures the peerless bootstrap re-dial loop is spawned at most once.
+    peerless_rebootstrap_started: std::sync::atomic::AtomicBool,
+    /// Coordinates single-flight bootstrap seed dials and backoff resets.
+    bootstrap_dial_state: std::sync::Arc<BootstrapDialState>,
     /// How often to re-announce identity (seconds).
     heartbeat_interval_secs: u64,
     /// Whether to keep publishing the legacy V2 announce set (V2 identity +
@@ -998,6 +1009,9 @@ pub struct Agent {
     /// reconcile from the cache instead.
     pub(crate) verified_cert_tx:
         std::sync::Arc<tokio::sync::broadcast::Sender<VerifiedCertificate>>,
+    /// Broadcast `(AgentId, MachineId)` when an authenticated machine binding lands or updates.
+    pub(crate) authenticated_binding_tx:
+        std::sync::Arc<tokio::sync::broadcast::Sender<(identity::AgentId, identity::MachineId)>>,
     /// ADR-0035 metering: relay/coordinator selection-skew counters.
     pub(crate) selection_skew: std::sync::Arc<SelectionSkew>,
     /// This daemon's live `(user_id, agent_certificate)` pair, served to
@@ -1107,6 +1121,7 @@ pub struct Agent {
     /// ADR-0070 §1 owner trust (local owner + owner device set), consulted
     /// by the stream gates; see [`owner_trust`].
     owner_trust: owner_trust::OwnerTrust,
+    same_owner_warm_dedupe: std::sync::Arc<std::sync::Mutex<crate::dm_inbox::SameOwnerWarmDedupe>>,
     /// ADR-0043 §2.1: this machine's ML-KEM-768 enrollment keypair — the
     /// export-envelope recipient key. Generated at first start, persisted
     /// beside the machine key (`machine-kem.key`); `None` when no
@@ -9751,6 +9766,48 @@ async fn evaluate_raw_direct_post_phase_a_trust(
     if matches!(
         decision,
         trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
+    ) {
+        match owner_trust
+            .is_same_owner_certified_dm_eval(
+                discovery_cache,
+                revocation_set,
+                sender,
+                machine_id,
+                verified,
+            )
+            .await
+        {
+            owner_trust::NonblockingEval::Done(true) => {
+                let fresh = {
+                    let contacts = contact_store.read().await;
+                    trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                        agent_id: sender,
+                        machine_id,
+                    })
+                };
+                if matches!(
+                    fresh,
+                    trust::TrustDecision::RejectBlocked
+                        | trust::TrustDecision::RejectMachineMismatch
+                ) {
+                    return (fresh, false);
+                }
+                decision = trust::TrustDecision::Accept;
+            }
+            owner_trust::NonblockingEval::Done(false) => {}
+            owner_trust::NonblockingEval::Busy => {
+                let non_accept_base = if base == trust::TrustDecision::Accept {
+                    trust::TrustDecision::Unknown
+                } else {
+                    base
+                };
+                return (non_accept_base, true);
+            }
+        }
+    }
+    if matches!(
+        decision,
+        trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
     ) && share_grant_gate
         .dm_allowed(contact_store, revocation_set, sender, machine_id)
         .await
@@ -9815,7 +9872,7 @@ impl Agent {
         ) {
             return (base, false);
         }
-        let decision = match self
+        let mut decision = match self
             .owner_trust
             .evaluate_pair_with_origin_eval(
                 &self.contact_store,
@@ -9836,6 +9893,45 @@ impl Agent {
                 | trust::TrustDecision::RejectBlocked
                 | trust::TrustDecision::RejectMachineMismatch
         ) {
+            return (decision, false);
+        }
+        if matches!(
+            decision,
+            trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
+        ) {
+            match self
+                .owner_trust
+                .is_same_owner_certified_dm_eval(
+                    &self.identity_discovery_cache,
+                    &self.revocation_set,
+                    agent,
+                    machine,
+                    false,
+                )
+                .await
+            {
+                owner_trust::NonblockingEval::Done(true) => {
+                    let fresh = {
+                        let contacts = self.contact_store.read().await;
+                        trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                            agent_id: agent,
+                            machine_id: machine,
+                        })
+                    };
+                    if matches!(
+                        fresh,
+                        trust::TrustDecision::RejectBlocked
+                            | trust::TrustDecision::RejectMachineMismatch
+                    ) {
+                        return (fresh, false);
+                    }
+                    decision = trust::TrustDecision::Accept;
+                }
+                owner_trust::NonblockingEval::Done(false) => {}
+                owner_trust::NonblockingEval::Busy => return (base, true),
+            }
+        }
+        if decision == trust::TrustDecision::Accept {
             return (decision, false);
         }
         match self
@@ -10266,6 +10362,8 @@ async fn dispatch_raw_direct_after_gates_with_policy(
             verified,
             trust_decision,
             observed_origin,
+            None,
+            None,
             is_stranger_file_offer,
         )
         .await;
@@ -10993,6 +11091,9 @@ impl Agent {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             (self.identity.disclosed_user_id(), Some(renewal.clone()));
+        if self.identity.user_id().is_none() {
+            self.owner_trust.install_local_owner_cert(renewal.clone());
+        }
         tracing::info!(
             agent_id = %hex::encode(self.agent_id().as_bytes()),
             not_after = ?renewal.not_after(),
@@ -11481,6 +11582,22 @@ impl Agent {
         self.verified_cert_tx.subscribe()
     }
 
+    pub(crate) fn subscribe_authenticated_bindings(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(identity::AgentId, identity::MachineId)> {
+        self.authenticated_binding_tx.subscribe()
+    }
+
+    #[cfg(test)]
+    pub async fn upsert_discovered_agent_for_test(&self, agent: DiscoveredAgent) -> bool {
+        upsert_discovered_agent(
+            &self.identity_discovery_cache,
+            &self.verified_cert_tx,
+            agent,
+        )
+        .await
+    }
+
     /// Snapshot of every authenticated `(agent_id, certificate)` pair
     /// currently held in the identity-discovery cache — the authoritative
     /// hydration source for digest-only member seats. A full reconcile
@@ -11534,21 +11651,37 @@ impl Agent {
         .await
     }
 
-    /// When a live Direct path exists to a Trusted peer, join reverse-ACK
-    /// topics before the caller can POST the first durable send (#380 C2).
-    async fn maybe_warm_reverse_ack_topics(&self, peer: &identity::AgentId) {
-        let trusted = {
-            let contacts = self.contact_store.read().await;
-            contacts.is_trusted(peer)
-        };
-        if !crate::dm_inbox::should_warm_reverse_ack(trusted, &self.agent_id(), peer) {
-            return;
-        }
+    /// When a live Direct path exists to a Trusted or verified same-owner peer,
+    /// join reverse-ACK topics before the caller can POST the first durable send (#380 C2).
+    async fn maybe_warm_reverse_ack_topics(
+        &self,
+        peer: &identity::AgentId,
+        machine_id: Option<&identity::MachineId>,
+    ) {
         let Some(runtime) = self.gossip_runtime.as_ref() else {
             return;
         };
-        crate::dm_inbox::warm_reverse_ack_topics(runtime.pubsub().as_ref(), &self.agent_id(), peer)
-            .await;
+        let dm_machine_id = if machine_id.is_none() {
+            self.direct_messaging.get_machine_id(peer).await
+        } else {
+            None
+        };
+        let self_agent = self.agent_id();
+        let ctx = crate::dm_inbox::ReverseAckWarmContext {
+            pubsub: runtime.pubsub().as_ref(),
+            contact_store: &self.contact_store,
+            discovery_cache: &self.identity_discovery_cache,
+            revocation_set: &self.revocation_set,
+            owner_trust: &self.owner_trust,
+            same_owner_dedupe: &self.same_owner_warm_dedupe,
+            self_agent: &self_agent,
+        };
+        crate::dm_inbox::maybe_warm_reverse_ack_for_peer(
+            &ctx,
+            peer,
+            machine_id.or(dm_machine_id.as_ref()),
+        )
+        .await;
     }
 
     /// Attempt to connect to an agent by its identity.
@@ -11600,7 +11733,7 @@ impl Agent {
             .connect_to_agent_inner(agent_id, cold, selection_skew_recorded)
             .await?;
         if outcome.is_live_path() {
-            self.maybe_warm_reverse_ack_topics(agent_id).await;
+            self.maybe_warm_reverse_ack_topics(agent_id, None).await;
         }
         Ok(outcome)
     }
@@ -12477,7 +12610,8 @@ impl Agent {
                     .unwrap_or_default()
             };
             for agent_id in agent_ids {
-                self.maybe_warm_reverse_ack_topics(&agent_id).await;
+                self.maybe_warm_reverse_ack_topics(&agent_id, Some(machine_id))
+                    .await;
             }
         }
         Ok(outcome)
@@ -13562,6 +13696,12 @@ impl Agent {
         (phi > 8.0).then_some((phi, Some(age_secs.saturating_mul(1000))))
     }
 
+    /// Wake the background [`connect::OnlineReconnector`] so a pending contact
+    /// or recently queued DM peer is scanned without waiting for the next tick.
+    pub fn wake_online_reconnector(&self) {
+        self.online_reconnector_wake.notify_one();
+    }
+
     /// Like [`Self::send_direct`] with caller-provided [`dm::DmSendConfig`].
     ///
     /// # Errors
@@ -14196,6 +14336,7 @@ impl Agent {
                 }
             }
         }
+        let require_durable = config.require_durable_app_ack;
         let result = self
             .send_direct_with_config_inner_with_provenance(
                 to,
@@ -14205,6 +14346,11 @@ impl Agent {
                 bound_machine,
             )
             .await;
+        if require_durable && result.is_err() {
+            // Durable sends skip the preferred raw-QUIC live-check branch, so
+            // `observed_live_direct` stays None and never wakes R1 on its own.
+            self.online_reconnector_wake.notify_one();
+        }
         if let Some(guard) = guard.as_mut() {
             let proven = match &result {
                 Ok((receipt, _)) => {
@@ -14318,6 +14464,48 @@ impl Agent {
     pub(crate) fn remove_queued_dm(&self, msg_id: [u8; 32]) {
         if let Some(history_handle) = self.history_handle.as_ref() {
             history_handle.remove_outbound_dm(msg_id);
+        }
+    }
+
+    /// Ensure an outbound DM row exists and returns to `pending` (unless
+    /// already `delivered`) before `queue_after_ack_timeout` stores the
+    /// obligation in the outbox. Returns `(msg_id, created_new_row)`.
+    /// Awaits the FIFO history writer so this runs after any preceding
+    /// `OutboundDmMirror::drop` update from the failed synchronous send.
+    pub(crate) async fn record_requeued_dm(
+        &self,
+        to: &identity::AgentId,
+        payload: &[u8],
+        request_id: [u8; 16],
+    ) -> Option<([u8; 32], bool)> {
+        let history_handle = self.history_handle.as_ref()?;
+        let (record, request_id) = self.outbound_dm_record(to, payload, || request_id)?;
+        let msg_id = record.msg_id;
+        match history_handle
+            .record_outbound_dm_committed(record, request_id, history::OutboundDmWrite::Attempt)
+            .await
+        {
+            Ok(Some(history::OutboundDmInsert::Created)) => Some((msg_id, true)),
+            Ok(Some(history::OutboundDmInsert::Existing)) => Some((msg_id, false)),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, "[history] requeued DM row not written");
+                None
+            }
+        }
+    }
+
+    /// Mirror a delivery state onto one outbound DM row (`msg_id`), used
+    /// when a `queue_on_ack_timeout_ms` enqueue is refused and an existing
+    /// row must return from `pending` to `ack_unknown` or `failed`.
+    pub(crate) fn mirror_dm_delivery_for_row(
+        &self,
+        request_id: [u8; 16],
+        msg_id: [u8; 32],
+        state: history::DmDeliveryState,
+    ) {
+        if let Some(history_handle) = self.history_handle.as_ref() {
+            history_handle.mirror_dm_delivery(request_id, Some(msg_id), state);
         }
     }
 
@@ -18896,6 +19084,7 @@ impl Agent {
         // blob cache (hit) or fires a background fetch (miss) — never
         // blocking the discovery pipeline.
         let announce_blob_cache = std::sync::Arc::clone(&self.announce_blob_cache);
+        let own_cert_pair = std::sync::Arc::clone(&self.own_cert_pair);
         let blob_pubsub = std::sync::Arc::clone(runtime.pubsub());
         // ADR-0043 subscriptions: V3 machine announces (KEM enrollment +
         // placement digests), the binding-revocation v2 carrier, and
@@ -19576,7 +19765,29 @@ impl Agent {
                     if is_v31 && converted.self_name.is_none() {
                         converted.self_name = Some(String::new());
                     }
-                    if announce_blob::fetch_warranted(&cert_digest) {
+                    let needs_blob = announce_blob::fetch_warranted(&cert_digest);
+                    // Own-agent V3 announcements matching `own_cert_pair`
+                    // resolve locally so looped-back self-announces never
+                    // trigger a blob self-fetch or burn the responder's
+                    // coalescing window. Any other digest (including a renewed
+                    // cert for `own_agent_id` from another machine) still
+                    // falls through to the cache/fetch path below.
+                    let resolved_locally = if needs_blob && converted.agent_id == own_agent_id {
+                        let (own_user, own_cert) = own_cert_pair
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if announce_v3::cert_digest(&own_user, &own_cert) == cert_digest {
+                            converted.user_id = own_user;
+                            converted.agent_certificate = own_cert;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if needs_blob && !resolved_locally {
                         match announce_blob_cache.get(&cert_digest).await {
                             // SECURITY: the digest is attacker-choosable — any
                             // agent can copy another agent's digest into its
@@ -20670,6 +20881,23 @@ impl Agent {
             tracing::warn!("failed to start capability advert service: {e}");
         }
 
+        if !bootstrap_nodes.is_empty()
+            && !self.shutdown_token.is_cancelled()
+            && !self
+                .peerless_rebootstrap_started
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.spawn_tracked(run_peerless_bootstrap_loop(
+                std::sync::Arc::clone(network),
+                self.gossip_runtime.clone(),
+                std::sync::Arc::clone(&self.active_reconnects),
+                std::sync::Arc::clone(&self.bootstrap_dial_state),
+                self.bootstrap_dial_state
+                    .initial_delay(PEERLESS_REBOOTSTRAP_INITIAL_DELAY),
+                self.shutdown_token.clone(),
+            ));
+        }
+
         if let Some(ref cache) = self.bootstrap_cache {
             if !allow_local_discovery_addresses(network.config())
                 && !self
@@ -21213,7 +21441,7 @@ impl Agent {
 
         if !port443.is_empty() && !stopped() {
             let (ok, failed_443) = self
-                .connect_bootstrap_happy_eyeballs(network, &port443, stop)
+                .connect_bootstrap_happy_eyeballs_serialized(network, &port443, stop)
                 .await;
             candidates.extend(ok.iter().copied());
             all_failed.extend(failed_443);
@@ -21227,7 +21455,7 @@ impl Agent {
         let usable = candidates.usable(network.as_ref(), stop).await;
         if usable.is_none_or(|u| u < min_connected) && !port_other.is_empty() && !stopped() {
             let (ok, failed) = self
-                .connect_bootstrap_happy_eyeballs(network, &port_other, stop)
+                .connect_bootstrap_happy_eyeballs_serialized(network, &port_other, stop)
                 .await;
             candidates.extend(ok.iter().copied());
             all_failed.extend(failed);
@@ -21246,7 +21474,7 @@ impl Agent {
                 () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
             }
             let (ok2, still_failed) = self
-                .connect_bootstrap_happy_eyeballs(network, &all_failed, stop)
+                .connect_bootstrap_happy_eyeballs_serialized(network, &all_failed, stop)
                 .await;
             candidates.extend(ok2.iter().copied());
             all_failed = still_failed;
@@ -21260,7 +21488,7 @@ impl Agent {
                 () = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
             }
             let (ok3, still_failed) = self
-                .connect_bootstrap_happy_eyeballs(network, &all_failed, stop)
+                .connect_bootstrap_happy_eyeballs_serialized(network, &all_failed, stop)
                 .await;
             candidates.extend(ok3.iter().copied());
             all_failed = still_failed;
@@ -21316,15 +21544,165 @@ impl Agent {
     /// Eyeballs racing: addresses sharing a compiled-in pinned listener
     /// identity race IPv6 (250 ms head start) against IPv4; the first
     /// success aborts the loser. Unpinned addresses dial in parallel.
+    ///
+    /// Preserved external re-dial entry point (e.g. for resume handlers); skips
+    /// duplicate dials when one is already in flight and requests one
+    /// coalesced follow-up round on failure.
+    #[allow(dead_code)]
     async fn connect_bootstrap_happy_eyeballs(
         &self,
         network: &std::sync::Arc<network::NetworkNode>,
         addrs: &[std::net::SocketAddr],
         stop: &tokio_util::sync::CancellationToken,
-    ) -> (
-        Vec<(std::net::SocketAddr, ant_quic::PeerId)>,
-        Vec<std::net::SocketAddr>,
-    ) {
+    ) -> BootstrapDialOutcome {
+        Self::dial_bootstrap_single_flight(network, addrs, stop, &self.bootstrap_dial_state)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Serialize `join_phase2_bootstrap` behind any in-flight bootstrap dial so
+    /// startup retry accounting never confuses contention with zero failures.
+    async fn connect_bootstrap_happy_eyeballs_serialized(
+        &self,
+        network: &std::sync::Arc<network::NetworkNode>,
+        addrs: &[std::net::SocketAddr],
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> BootstrapDialOutcome {
+        Self::dial_bootstrap_serialized(network, addrs, stop, &self.bootstrap_dial_state).await
+    }
+
+    async fn dial_bootstrap_serialized(
+        network: &std::sync::Arc<network::NetworkNode>,
+        addrs: &[std::net::SocketAddr],
+        stop: &tokio_util::sync::CancellationToken,
+        dial_state: &std::sync::Arc<BootstrapDialState>,
+    ) -> BootstrapDialOutcome {
+        if stop.is_cancelled() || addrs.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let flight_guard = tokio::select! {
+            biased;
+            () = stop.cancelled() => return (Vec::new(), Vec::new()),
+            guard = dial_state.in_flight.lock() => guard,
+        };
+        #[cfg(test)]
+        {
+            if let Some((entered, release)) = dial_state.take_in_flight_gate() {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
+        let result =
+            Self::dial_bootstrap_happy_eyeballs_inner(network, addrs, stop, dial_state).await;
+        let succeeded = !result.0.is_empty();
+        if succeeded {
+            dial_state.notify_success();
+        }
+        drop(flight_guard);
+        if !succeeded && dial_state.has_pending_redial() {
+            dial_state.notify_reset();
+        }
+        result
+    }
+
+    /// Single-flight entry point for external bootstrap re-dials.
+    ///
+    /// Returns `None` when another bootstrap dial is already in flight and
+    /// records a coalesced pending re-dial / backoff reset so the peerless loop
+    /// runs one follow-up round if the in-flight round connects zero peers.
+    #[allow(dead_code)]
+    async fn dial_bootstrap_single_flight(
+        network: &std::sync::Arc<network::NetworkNode>,
+        addrs: &[std::net::SocketAddr],
+        stop: &tokio_util::sync::CancellationToken,
+        dial_state: &std::sync::Arc<BootstrapDialState>,
+    ) -> Option<BootstrapDialOutcome> {
+        if stop.is_cancelled() || addrs.is_empty() {
+            return Some((Vec::new(), Vec::new()));
+        }
+        let flight_guard = match dial_state.in_flight.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                dial_state.request_pending_redial();
+                tracing::debug!(
+                    target: "x0x::connect",
+                    "skipping bootstrap dial: another dial is already in flight (pending redial recorded)",
+                );
+                return None;
+            }
+        };
+        dial_state.clear_pending_redial();
+        #[cfg(test)]
+        {
+            if let Some((entered, release)) = dial_state.take_in_flight_gate() {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
+        let result =
+            Self::dial_bootstrap_happy_eyeballs_inner(network, addrs, stop, dial_state).await;
+        let succeeded = !result.0.is_empty();
+        if succeeded {
+            dial_state.notify_success();
+        }
+        drop(flight_guard);
+        if !succeeded && dial_state.has_pending_redial() {
+            dial_state.notify_reset();
+        }
+        Some(result)
+    }
+
+    /// Single-flight entry point for the peerless bootstrap loop.
+    ///
+    /// Stages `:443` addresses before other ports (ADR-0011) and skips without
+    /// setting `pending_redial` when another dial is already in flight.
+    async fn dial_bootstrap_staged_single_flight(
+        network: &std::sync::Arc<network::NetworkNode>,
+        addrs: &[std::net::SocketAddr],
+        stop: &tokio_util::sync::CancellationToken,
+        dial_state: &std::sync::Arc<BootstrapDialState>,
+    ) -> Option<BootstrapDialOutcome> {
+        if stop.is_cancelled() || addrs.is_empty() {
+            return Some((Vec::new(), Vec::new()));
+        }
+        let flight_guard = match dial_state.in_flight.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                tracing::debug!(
+                    target: "x0x::connect",
+                    "skipping peerless bootstrap dial: another dial is already in flight",
+                );
+                return None;
+            }
+        };
+        dial_state.clear_pending_redial();
+        #[cfg(test)]
+        {
+            if let Some((entered, release)) = dial_state.take_in_flight_gate() {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
+        let result = dial_bootstrap_staged_with(addrs, stop, |batch| {
+            let net = network;
+            let st = dial_state;
+            let tok = stop;
+            async move { Self::dial_bootstrap_happy_eyeballs_inner(net, &batch, tok, st).await }
+        })
+        .await;
+        if !result.0.is_empty() {
+            dial_state.notify_success();
+        }
+        drop(flight_guard);
+        Some(result)
+    }
+
+    async fn dial_bootstrap_happy_eyeballs_inner(
+        network: &std::sync::Arc<network::NetworkNode>,
+        addrs: &[std::net::SocketAddr],
+        stop: &tokio_util::sync::CancellationToken,
+        dial_state: &std::sync::Arc<BootstrapDialState>,
+    ) -> BootstrapDialOutcome {
         use tokio::time::{timeout, Duration};
         const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
         const EYEBALL_STAGGER: Duration = Duration::from_millis(250);
@@ -21342,6 +21720,7 @@ impl Agent {
         for group in groups {
             let net = network.clone();
             let stop = stop.clone();
+            let state = std::sync::Arc::clone(dial_state);
             handles.push(tokio::spawn(async move {
                 let (v6, v4): (Vec<_>, Vec<_>) = group.iter().copied().partition(|a| a.is_ipv6());
                 let all = group.clone();
@@ -21350,9 +21729,13 @@ impl Agent {
                 for addr in &v6 {
                     let n = net.clone();
                     let s = stop.clone();
+                    let st = std::sync::Arc::clone(&state);
                     let a = *addr;
                     set.spawn(async move {
                         tracing::debug!("Connecting to peer: {}", a);
+                        if !s.is_cancelled() {
+                            st.record_dial_attempt(a);
+                        }
                         let d = tokio::select! {
                             biased;
                             () = s.cancelled() => return Err(a),
@@ -21390,9 +21773,13 @@ impl Agent {
                 for addr in &v4 {
                     let n = net.clone();
                     let s = stop.clone();
+                    let st = std::sync::Arc::clone(&state);
                     let a = *addr;
                     set.spawn(async move {
                         tracing::debug!("Connecting to peer: {}", a);
+                        if !s.is_cancelled() {
+                            st.record_dial_attempt(a);
+                        }
                         let d = tokio::select! {
                             biased;
                             () = s.cancelled() => return Err(a),
@@ -21423,9 +21810,13 @@ impl Agent {
         for addr in &ungrouped {
             let net = network.clone();
             let stop = stop.clone();
+            let state = std::sync::Arc::clone(dial_state);
             let a = *addr;
             handles.push(tokio::spawn(async move {
                 tracing::debug!("Connecting to peer: {}", a);
+                if !stop.is_cancelled() {
+                    state.record_dial_attempt(a);
+                }
                 let d = tokio::select! {
                     biased;
                     () = stop.cancelled() => return Err(vec![a]),
@@ -24709,6 +25100,9 @@ impl Agent {
         let cache = std::sync::Arc::clone(&self.identity_discovery_cache);
         let dm = std::sync::Arc::clone(&self.direct_messaging);
         let contact_store = std::sync::Arc::clone(&self.contact_store);
+        let revocation_set = std::sync::Arc::clone(&self.revocation_set);
+        let owner_trust = self.owner_trust.clone();
+        let same_owner_warm_dedupe = std::sync::Arc::clone(&self.same_owner_warm_dedupe);
         let gossip_runtime = self.gossip_runtime.clone();
         let self_agent_id = self.agent_id();
 
@@ -24723,6 +25117,19 @@ impl Agent {
         let lifecycle_reconnects = std::sync::Arc::clone(&active_reconnects);
         let event_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
         let lifecycle_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
+        let event_r1_handoff = R1ReconnectHandoff {
+            peer_source: std::sync::Arc::new(self.build_reconnect_peer_source(
+                std::sync::Arc::clone(&network),
+                connect::reconnector::DEFAULT_RECENT_DM_WINDOW,
+            )),
+            clock: std::sync::Arc::new(connect::reconnector::SystemReconnectClock::new()),
+            recent_dm_window_ms: u64::try_from(
+                connect::reconnector::DEFAULT_RECENT_DM_WINDOW.as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            online_reconnector_wake: std::sync::Arc::clone(&event_online_wake),
+        };
+        let lifecycle_r1_handoff = event_r1_handoff.clone();
         let revocation_snapshot_gate = std::sync::Arc::clone(&self.revocation_snapshot_gate);
         let revocation_snapshot_wake = std::sync::Arc::clone(&self.revocation_snapshot_wake);
         self.spawn_tracked(async move {
@@ -24764,33 +25171,34 @@ impl Agent {
                             dm.mark_connected(agent_id, machine_id).await;
                             // Inbound / equivalent live Direct path: warm
                             // reverse-ACK topics before the first durable POST.
-                            let trusted = {
-                                let contacts = contact_store.read().await;
-                                contacts.is_trusted(&agent_id)
-                            };
                             if let Some(runtime) = gossip_runtime.as_ref() {
-                                if crate::dm_inbox::should_warm_reverse_ack(
-                                    trusted,
-                                    &self_agent_id,
+                                let ctx = crate::dm_inbox::ReverseAckWarmContext {
+                                    pubsub: runtime.pubsub().as_ref(),
+                                    contact_store: &contact_store,
+                                    discovery_cache: &cache,
+                                    revocation_set: &revocation_set,
+                                    owner_trust: &owner_trust,
+                                    same_owner_dedupe: &same_owner_warm_dedupe,
+                                    self_agent: &self_agent_id,
+                                };
+                                crate::dm_inbox::maybe_warm_reverse_ack_for_peer(
+                                    &ctx,
                                     &agent_id,
-                                ) {
-                                    crate::dm_inbox::warm_reverse_ack_topics(
-                                        runtime.pubsub().as_ref(),
-                                        &self_agent_id,
-                                        &agent_id,
-                                    )
-                                    .await;
+                                    Some(&machine_id),
+                                )
+                                .await;
+                            }
+                        }
+                        // A stale PeerConnected can arrive after the peer has already
+                        // closed; only cancel the redial and clear the reason while live.
+                        if network.is_connected(&ant_quic::PeerId(peer_id)).await {
+                            if let Ok(mut tracker) = active_reconnects.lock() {
+                                if let Some(handle) = tracker.remove(&peer_id) {
+                                    handle.abort();
                                 }
                             }
+                            network.clear_last_disconnect_reason(peer_id);
                         }
-                        // Cancel any pending proactive reconnect for this peer
-                        // — the connection is back, no need to keep trying.
-                        if let Ok(mut tracker) = active_reconnects.lock() {
-                            if let Some(handle) = tracker.remove(&peer_id) {
-                                handle.abort();
-                            }
-                        }
-                        network.clear_last_disconnect_reason(peer_id);
                         event_online_wake.notify_one();
                         if let Ok(mut gate) = revocation_snapshot_gate.lock() {
                             match gate.enqueue(peer_id, std::time::Instant::now()) {
@@ -24876,12 +25284,13 @@ impl Agent {
                         // security/eviction decision (final review P1).
                         network.record_disconnect_reason(peer_id, reason);
                         if reason.reconnect_eligible() {
-                            schedule_reconnect(
+                            schedule_reconnect_with_r1_handoff(
                                 std::sync::Arc::clone(&network),
                                 std::sync::Arc::clone(&machine_cache),
                                 event_token.clone(),
                                 peer_id,
                                 std::sync::Arc::clone(&active_reconnects),
+                                Some(event_r1_handoff.clone()),
                             );
                         }
                         event_online_wake.notify_one();
@@ -24889,6 +25298,28 @@ impl Agent {
                     _ => {}
                 }
             }
+        });
+
+        let p2p_network = std::sync::Arc::clone(&lifecycle_network);
+        let p2p_machine_cache = std::sync::Arc::clone(&lifecycle_machine_cache);
+        let p2p_token = lifecycle_token.clone();
+        let p2p_reconnects = std::sync::Arc::clone(&lifecycle_reconnects);
+        let p2p_online_wake = std::sync::Arc::clone(&lifecycle_online_wake);
+        let p2p_r1_handoff = lifecycle_r1_handoff.clone();
+        self.spawn_tracked(async move {
+            let Some(events) = p2p_network.subscribe_p2p_events().await else {
+                return;
+            };
+            watch_p2p_peer_disconnected(
+                events,
+                p2p_network,
+                p2p_machine_cache,
+                p2p_token,
+                p2p_reconnects,
+                p2p_online_wake,
+                Some(p2p_r1_handoff),
+            )
+            .await;
         });
 
         self.spawn_tracked(async move {
@@ -24945,16 +25376,17 @@ impl Agent {
                         // this is the second event stream the review flagged.
                         // Genuine transport closes leave no tombstone and are
                         // reconnect-eligible (the named-node restart path).
-                        if !lifecycle_network.is_reconnect_suppressed(peer_id.0)
-                            && !lifecycle_network.take_feeler_probe_close(peer_id.0)
+                        if !skip_lifecycle_closed_reconnect_for_test(peer_id.0)
+                            && !lifecycle_network.is_reconnect_suppressed(peer_id.0)
+                            && !lifecycle_network.is_feeler_probe_close(peer_id.0)
                         {
-                            lifecycle_network.record_transport_disconnect_if_clear(peer_id.0);
-                            schedule_reconnect(
-                                std::sync::Arc::clone(&lifecycle_network),
-                                std::sync::Arc::clone(&lifecycle_machine_cache),
-                                lifecycle_token.clone(),
+                            schedule_transport_loss_reconnect(
+                                &lifecycle_network,
+                                &lifecycle_machine_cache,
+                                &lifecycle_token,
                                 peer_id.0,
-                                std::sync::Arc::clone(&lifecycle_reconnects),
+                                &lifecycle_reconnects,
+                                Some(lifecycle_r1_handoff.clone()),
                             );
                         }
                         lifecycle_online_wake.notify_one();
@@ -25520,12 +25952,11 @@ impl Agent {
                 )
                 .await
                     || owner_trust
-                        .is_cached_same_owner(
+                        .is_cached_same_owner_dm(
                             &discovery_cache,
                             &revocation_set,
                             &sender,
                             &machine_id,
-                            verified,
                         )
                         .await;
                 let stranger_limiters = RawDirectStrangerRateLimiters {
@@ -28248,6 +28679,158 @@ const RECONNECT_BACKOFF_DELAYS: &[std::time::Duration] = &[
 /// removes+aborts the entry, ending the cooldown immediately.
 const RECONNECT_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Outer bound on Phase 1 discovery-cache dials on the first reconnect
+/// attempt (`attempt == 0`) so a multi-address blackholed peer still reaches
+/// Phase 2 and hands off to [`connect::OnlineReconnector`] in ~45–60 s.
+const RECONNECT_PHASE1_FIRST_ATTEMPT_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(15);
+
+/// Outer bound on Phase 2 (`connect_cached_peer`) in [`schedule_reconnect`].
+/// Each candidate inside `connect_cached_peer` can otherwise burn the 30 s QUIC
+/// idle/connect timeout sequentially and stall `OnlineReconnector` past 200 s.
+const RECONNECT_PHASE2_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// For peers eligible for [`connect::OnlineReconnector`] (R1), hand off after
+/// this elapsed proactive-reconnect budget and hold only a short jittered
+/// cooldown (floored at [`RECONNECT_FAILURE_COOLDOWN_R1_FLOOR`]). Non-R1 peers
+/// keep the full 60 s [`RECONNECT_FAILURE_COOLDOWN`] to avoid tight hole-punch
+/// churn on dead endpoints; R1-eligible peers are already governed by R1's own
+/// exponential backoff, concurrency cap, and upload-cap pacing, and keeping a
+/// >=5 s floor prevents transport-close bursts from re-entering before R1 steps.
+const RECONNECT_R1_HANDOFF_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+const RECONNECT_R1_MAX_HOLD: std::time::Duration = std::time::Duration::from_secs(50);
+const RECONNECT_FAILURE_COOLDOWN_R1: std::time::Duration = std::time::Duration::from_secs(10);
+const RECONNECT_FAILURE_COOLDOWN_R1_FLOOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone)]
+struct R1ReconnectHandoff {
+    peer_source: std::sync::Arc<dyn connect::reconnector::ReconnectPeerSource>,
+    clock: std::sync::Arc<dyn connect::reconnector::ReconnectClock>,
+    recent_dm_window_ms: u64,
+    online_reconnector_wake: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl R1ReconnectHandoff {
+    async fn is_r1_eligible(&self, machine_id: identity::MachineId) -> bool {
+        let reading = self.clock.now();
+        let snapshot = self.peer_source.snapshot().await;
+        snapshot
+            .candidates
+            .iter()
+            .find(|cand| cand.machine_id == machine_id)
+            .is_some_and(|cand| {
+                connect::reconnector::candidate_is_eligible(
+                    cand,
+                    reading.unix_secs,
+                    reading.unix_ms,
+                    snapshot.announce_freshness_secs,
+                    self.recent_dm_window_ms,
+                )
+            })
+    }
+}
+
+async fn bound_phase2_connect<F, T, E>(fut: F) -> Result<Result<T, E>, tokio::time::error::Elapsed>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    tokio::time::timeout(RECONNECT_PHASE2_DIAL_TIMEOUT, fut).await
+}
+
+fn reconnect_r1_should_handoff(elapsed: std::time::Duration, attempt: usize) -> bool {
+    attempt > 0 && elapsed >= RECONNECT_R1_HANDOFF_BUDGET
+}
+
+fn reconnect_r1_should_handoff_before_phase2(elapsed: std::time::Duration) -> bool {
+    elapsed >= RECONNECT_R1_HANDOFF_BUDGET
+}
+
+#[async_trait::async_trait]
+trait ProactiveReconnectBackend: Send + Sync + 'static {
+    fn is_reconnect_suppressed(&self, peer_id: [u8; 32]) -> bool;
+    fn one_sided_repair_backoff_remaining(&self, peer_id: [u8; 32]) -> Option<std::time::Duration>;
+    fn one_sided_dial_gate(
+        &self,
+        peer_id: ant_quic::PeerId,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>>;
+    fn arm_one_sided_scheduler_attempt(
+        &self,
+        peer_id: &ant_quic::PeerId,
+    ) -> tokio_util::sync::CancellationToken;
+    async fn is_connected(&self, peer_id: &ant_quic::PeerId) -> bool;
+    async fn dial_discovery_addr(
+        &self,
+        peer_id: ant_quic::PeerId,
+        addr: std::net::SocketAddr,
+    ) -> Result<ant_quic::PeerId, String>;
+    async fn dial_cached_peer(&self, peer_id: ant_quic::PeerId) -> Result<(), String>;
+}
+
+#[async_trait::async_trait]
+impl ProactiveReconnectBackend for network::NetworkNode {
+    fn is_reconnect_suppressed(&self, peer_id: [u8; 32]) -> bool {
+        Self::is_reconnect_suppressed(self, peer_id)
+    }
+
+    fn one_sided_repair_backoff_remaining(&self, peer_id: [u8; 32]) -> Option<std::time::Duration> {
+        Self::one_sided_repair_backoff_remaining(self, peer_id)
+    }
+
+    fn one_sided_dial_gate(
+        &self,
+        peer_id: ant_quic::PeerId,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        Self::one_sided_dial_gate(self, peer_id)
+    }
+
+    fn arm_one_sided_scheduler_attempt(
+        &self,
+        peer_id: &ant_quic::PeerId,
+    ) -> tokio_util::sync::CancellationToken {
+        Self::arm_one_sided_scheduler_attempt(self, peer_id)
+    }
+
+    async fn is_connected(&self, peer_id: &ant_quic::PeerId) -> bool {
+        Self::is_connected(self, peer_id).await
+    }
+
+    async fn dial_discovery_addr(
+        &self,
+        peer_id: ant_quic::PeerId,
+        addr: std::net::SocketAddr,
+    ) -> Result<ant_quic::PeerId, String> {
+        Self::connect_peer_with_addrs(self, peer_id, vec![addr])
+            .await
+            .map(|(_, connected_peer)| connected_peer)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn dial_cached_peer(&self, peer_id: ant_quic::PeerId) -> Result<(), String> {
+        Self::connect_cached_peer(self, peer_id)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn reconnect_failure_cooldown(
+    r1_eligible: bool,
+    elapsed: std::time::Duration,
+    jitter_unit: f64,
+) -> std::time::Duration {
+    if !r1_eligible {
+        return RECONNECT_FAILURE_COOLDOWN;
+    }
+    let factor = 0.8 + jitter_unit.clamp(0.0, 1.0) * 0.4;
+    let nominal = RECONNECT_FAILURE_COOLDOWN_R1.mul_f64(factor);
+    let remaining_budget = RECONNECT_R1_MAX_HOLD
+        .saturating_sub(elapsed)
+        .max(RECONNECT_FAILURE_COOLDOWN_R1_FLOOR);
+    nominal
+        .min(remaining_budget)
+        .max(RECONNECT_FAILURE_COOLDOWN_R1_FLOOR)
+}
+
 /// Whether a discovered peer's identity announcement should trigger an
 /// auto-connect dial.
 ///
@@ -28349,6 +28932,511 @@ static RECONNECT_CACHE_WAITS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<[u8; 32], u32>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// Test-only hook forcing the lifecycle `Closed` watcher to skip redial for
+/// a peer without touching feeler-probe or suppression state.
+#[cfg(test)]
+static SKIP_LIFECYCLE_CLOSED_RECONNECT_FOR_TEST: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(test)]
+fn skip_lifecycle_closed_reconnect_for_test(peer_id: [u8; 32]) -> bool {
+    SKIP_LIFECYCLE_CLOSED_RECONNECT_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&peer_id)
+}
+
+#[cfg(not(test))]
+fn skip_lifecycle_closed_reconnect_for_test(_peer_id: [u8; 32]) -> bool {
+    false
+}
+
+/// Record a transport-level disconnect when no stricter reason is set and start
+/// the bounded single-flight redial for `peer_id_bytes`.
+fn schedule_transport_loss_reconnect(
+    network: &std::sync::Arc<network::NetworkNode>,
+    machine_cache: &std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    shutdown_token: &tokio_util::sync::CancellationToken,
+    peer_id_bytes: [u8; 32],
+    active_reconnects: &ReconnectTracker,
+    r1_handoff: Option<R1ReconnectHandoff>,
+) {
+    network.record_transport_disconnect_if_clear(peer_id_bytes);
+    schedule_reconnect_with_r1_handoff(
+        std::sync::Arc::clone(network),
+        std::sync::Arc::clone(machine_cache),
+        shutdown_token.clone(),
+        peer_id_bytes,
+        std::sync::Arc::clone(active_reconnects),
+        r1_handoff,
+    );
+}
+
+/// Watch raw `ant_quic::P2pEvent::PeerDisconnected` events and start the
+/// bounded redial on transport losses when `PeerLifecycleEvent::Closed` was
+/// missed.
+async fn watch_p2p_peer_disconnected(
+    mut events: tokio::sync::broadcast::Receiver<ant_quic::P2pEvent>,
+    network: std::sync::Arc<network::NetworkNode>,
+    machine_cache: std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    shutdown_token: tokio_util::sync::CancellationToken,
+    active_reconnects: ReconnectTracker,
+    online_wake: std::sync::Arc<tokio::sync::Notify>,
+    r1_handoff: Option<R1ReconnectHandoff>,
+) {
+    use ant_quic::{DisconnectReason, P2pEvent};
+    use tokio::sync::broadcast::error::RecvError;
+
+    loop {
+        let event = tokio::select! {
+            _ = shutdown_token.cancelled() => break,
+            event = events.recv() => event,
+        };
+        let peer_id = match event {
+            Ok(P2pEvent::PeerDisconnected {
+                peer_id,
+                reason: DisconnectReason::ConnectionLost | DisconnectReason::Timeout,
+            }) => peer_id,
+            Ok(_) => continue,
+            Err(RecvError::Lagged(skipped)) => {
+                tracing::warn!("Raw P2P disconnect watcher lagged by {skipped} events");
+                continue;
+            }
+            Err(RecvError::Closed) => break,
+        };
+        if network.is_reconnect_suppressed(peer_id.0)
+            || network.is_feeler_probe_close(peer_id.0)
+            || network.is_connected(&peer_id).await
+        {
+            continue;
+        }
+        schedule_transport_loss_reconnect(
+            &network,
+            &machine_cache,
+            &shutdown_token,
+            peer_id.0,
+            &active_reconnects,
+            r1_handoff.clone(),
+        );
+        online_wake.notify_one();
+    }
+}
+
+type BootstrapDialOutcome = (
+    Vec<(std::net::SocketAddr, ant_quic::PeerId)>,
+    Vec<std::net::SocketAddr>,
+);
+
+#[cfg(test)]
+type BootstrapDialTestGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+/// Shared single-flight gate, coalesced pending-redial flag, and reset signal
+/// for bootstrap seed dials.
+struct BootstrapDialState {
+    in_flight: tokio::sync::Mutex<()>,
+    reset_tx: tokio::sync::watch::Sender<u64>,
+    pending_redial: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    dial_counts: std::sync::Mutex<std::collections::HashMap<std::net::SocketAddr, usize>>,
+    #[cfg(test)]
+    in_flight_test_gate: std::sync::Mutex<Option<BootstrapDialTestGate>>,
+    #[cfg(test)]
+    test_initial_delay_ms: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    test_disable_jitter: std::sync::atomic::AtomicBool,
+}
+
+impl BootstrapDialState {
+    fn new() -> Self {
+        let (reset_tx, _rx) = tokio::sync::watch::channel(0u64);
+        Self {
+            in_flight: tokio::sync::Mutex::new(()),
+            reset_tx,
+            pending_redial: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            dial_counts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(test)]
+            in_flight_test_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_initial_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            test_disable_jitter: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn notify_reset(&self) {
+        self.reset_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
+    fn notify_success(&self) {
+        self.pending_redial
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.notify_reset();
+    }
+
+    #[allow(dead_code)]
+    fn request_pending_redial(&self) {
+        self.pending_redial
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify_reset();
+    }
+
+    fn has_pending_redial(&self) -> bool {
+        self.pending_redial
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn take_pending_redial(&self) -> bool {
+        self.pending_redial
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    fn clear_pending_redial(&self) {
+        self.pending_redial
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    fn subscribe_reset(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.reset_tx.subscribe()
+    }
+
+    fn initial_delay(&self, default: std::time::Duration) -> std::time::Duration {
+        #[cfg(test)]
+        {
+            let ms = self
+                .test_initial_delay_ms
+                .load(std::sync::atomic::Ordering::Acquire);
+            if ms > 0 {
+                return std::time::Duration::from_millis(ms);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = self;
+        default
+    }
+
+    fn backoff_sleep_delay(&self, base: std::time::Duration) -> std::time::Duration {
+        #[cfg(test)]
+        {
+            if self
+                .test_disable_jitter
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return base;
+            }
+        }
+        #[cfg(not(test))]
+        let _ = self;
+        jittered_backoff_delay(base)
+    }
+
+    fn record_dial_attempt(&self, addr: std::net::SocketAddr) {
+        #[cfg(test)]
+        {
+            if let Ok(mut counts) = self.dial_counts.lock() {
+                *counts.entry(addr).or_insert(0) += 1;
+            }
+        }
+        #[cfg(not(test))]
+        let _ = addr;
+    }
+
+    #[cfg(test)]
+    fn dial_count(&self, addr: &std::net::SocketAddr) -> usize {
+        self.dial_counts
+            .lock()
+            .ok()
+            .and_then(|counts| counts.get(addr).copied())
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn total_dials(&self) -> usize {
+        self.dial_counts
+            .lock()
+            .ok()
+            .map(|counts| counts.values().sum())
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn set_in_flight_gate(&self, gate: BootstrapDialTestGate) {
+        if let Ok(mut slot) = self.in_flight_test_gate.lock() {
+            *slot = Some(gate);
+        }
+    }
+
+    #[cfg(test)]
+    fn take_in_flight_gate(&self) -> Option<BootstrapDialTestGate> {
+        self.in_flight_test_gate
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    #[cfg(test)]
+    fn set_test_initial_delay(&self, delay: std::time::Duration) {
+        let ms = if delay.is_zero() {
+            0
+        } else {
+            u64::try_from(delay.as_millis()).unwrap_or(u64::MAX).max(1)
+        };
+        self.test_initial_delay_ms
+            .store(ms, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn set_test_disable_jitter(&self, disabled: bool) {
+        self.test_disable_jitter
+            .store(disabled, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn reset_subscriber_count(&self) -> usize {
+        self.reset_tx.receiver_count()
+    }
+}
+
+/// Initial wait before re-dialing configured bootstrap nodes at zero peers.
+const PEERLESS_REBOOTSTRAP_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Maximum backoff wait between peerless bootstrap re-dial rounds.
+const PEERLESS_REBOOTSTRAP_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn peerless_next_backoff(current: std::time::Duration) -> std::time::Duration {
+    current
+        .saturating_mul(2)
+        .min(PEERLESS_REBOOTSTRAP_MAX_DELAY)
+}
+
+enum PeerlessRoundOutcome {
+    Skipped,
+    Failed,
+    Connected,
+}
+
+/// Stage `:443` bootstrap addresses first and fall back to other ports only if
+/// `:443` connects no peers (ADR-0011).
+async fn dial_bootstrap_staged_with<F, Fut>(
+    addrs: &[std::net::SocketAddr],
+    stop: &tokio_util::sync::CancellationToken,
+    mut dial_batch: F,
+) -> BootstrapDialOutcome
+where
+    F: FnMut(Vec<std::net::SocketAddr>) -> Fut,
+    Fut: std::future::Future<Output = BootstrapDialOutcome>,
+{
+    if stop.is_cancelled() || addrs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let (port443, port_other): (Vec<_>, Vec<_>) =
+        addrs.iter().copied().partition(|a| a.port() == 443);
+
+    let mut connected = Vec::new();
+    let mut failed = Vec::new();
+
+    if !port443.is_empty() && !stop.is_cancelled() {
+        let (ok, err) = dial_batch(port443).await;
+        connected.extend(ok);
+        failed.extend(err);
+    }
+
+    if connected.is_empty() && !port_other.is_empty() && !stop.is_cancelled() {
+        let (ok, err) = dial_batch(port_other).await;
+        connected.extend(ok);
+        failed.extend(err);
+    }
+
+    (connected, failed)
+}
+
+async fn run_peerless_bootstrap_loop_driver<P, PFut, D, DFut>(
+    active_reconnects: ReconnectTracker,
+    dial_state: std::sync::Arc<BootstrapDialState>,
+    initial_delay: std::time::Duration,
+    stop: tokio_util::sync::CancellationToken,
+    mut has_connected_peers: P,
+    mut dial_round: D,
+) where
+    P: FnMut() -> PFut,
+    PFut: std::future::Future<Output = bool>,
+    D: FnMut() -> DFut,
+    DFut: std::future::Future<Output = PeerlessRoundOutcome>,
+{
+    let mut reset_rx = dial_state.subscribe_reset();
+    let mut wait = initial_delay;
+    let mut run_immediately = dial_state.has_pending_redial();
+    loop {
+        let was_immediate = run_immediately;
+        if run_immediately {
+            run_immediately = false;
+        } else {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                changed = reset_rx.changed() => {
+                    if changed.is_ok() {
+                        wait = initial_delay;
+                        if dial_state.has_pending_redial() {
+                            run_immediately = true;
+                        }
+                    }
+                    continue;
+                }
+                () = tokio::time::sleep(dial_state.backoff_sleep_delay(wait)) => {}
+            }
+        }
+
+        if stop.is_cancelled() {
+            return;
+        }
+        if has_connected_peers().await {
+            dial_state.clear_pending_redial();
+            wait = initial_delay;
+            continue;
+        }
+        if active_reconnects
+            .lock()
+            .is_ok_and(|tracker| !tracker.is_empty())
+        {
+            continue;
+        }
+
+        match dial_round().await {
+            PeerlessRoundOutcome::Skipped => {
+                if stop.is_cancelled() {
+                    return;
+                }
+            }
+            PeerlessRoundOutcome::Failed => {
+                if stop.is_cancelled() {
+                    return;
+                }
+                if dial_state.take_pending_redial() {
+                    wait = initial_delay;
+                    let _ = reset_rx.borrow_and_update();
+                    run_immediately = true;
+                } else if was_immediate {
+                    wait = initial_delay;
+                } else {
+                    wait = peerless_next_backoff(wait);
+                }
+            }
+            PeerlessRoundOutcome::Connected => {
+                if stop.is_cancelled() {
+                    return;
+                }
+                wait = initial_delay;
+                let _ = reset_rx.borrow_and_update();
+            }
+        }
+    }
+}
+
+/// Periodically re-dial configured bootstrap nodes while the node has zero
+/// connected peers and no bounded per-peer redial is active.
+async fn run_peerless_bootstrap_loop(
+    network: std::sync::Arc<network::NetworkNode>,
+    gossip_runtime: Option<std::sync::Arc<gossip::GossipRuntime>>,
+    active_reconnects: ReconnectTracker,
+    dial_state: std::sync::Arc<BootstrapDialState>,
+    initial_delay: std::time::Duration,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    if network.config().bootstrap_nodes.is_empty() {
+        return;
+    }
+    let peer_net = std::sync::Arc::clone(&network);
+    let dial_net = std::sync::Arc::clone(&network);
+    let dial_state_for_round = std::sync::Arc::clone(&dial_state);
+    let stop_for_round = stop.clone();
+
+    run_peerless_bootstrap_loop_driver(
+        active_reconnects,
+        dial_state,
+        initial_delay,
+        stop,
+        move || {
+            let net = std::sync::Arc::clone(&peer_net);
+            async move { !net.connected_peers().await.is_empty() }
+        },
+        move || {
+            let net = std::sync::Arc::clone(&dial_net);
+            let runtime = gossip_runtime.clone();
+            let state = std::sync::Arc::clone(&dial_state_for_round);
+            let stop = stop_for_round.clone();
+            async move {
+                let bootstrap_nodes = &net.config().bootstrap_nodes;
+                if bootstrap_nodes.is_empty() {
+                    return PeerlessRoundOutcome::Skipped;
+                }
+                let Some((connected, failed)) = Agent::dial_bootstrap_staged_single_flight(
+                    &net,
+                    bootstrap_nodes,
+                    &stop,
+                    &state,
+                )
+                .await
+                else {
+                    return PeerlessRoundOutcome::Skipped;
+                };
+                if stop.is_cancelled() {
+                    return PeerlessRoundOutcome::Skipped;
+                }
+                tracing::info!(
+                    target: "x0x::connect",
+                    connected = connected.len(),
+                    failed = failed.len(),
+                    "peerless bootstrap re-dial round finished",
+                );
+
+                if connected.is_empty() {
+                    return PeerlessRoundOutcome::Failed;
+                }
+
+                if let Some(runtime) = runtime.as_ref() {
+                    let mut candidates = gossip::join_seeds::JoinCandidates::default();
+                    candidates.extend(connected);
+                    let plan = candidates.settle(net.as_ref(), 1, &stop).await;
+                    candidates.log_plan(&plan);
+                    match candidates
+                        .join_overlay(runtime.membership().as_ref(), net.as_ref(), &stop)
+                        .await
+                    {
+                        gossip::join_seeds::JoinOutcome::Joined(_)
+                        | gossip::join_seeds::JoinOutcome::Cancelled => {}
+                        gossip::join_seeds::JoinOutcome::NoSeed { attempts } => {
+                            if attempts > 0 {
+                                tracing::warn!(
+                                    target: "x0x::connect",
+                                    "peerless re-bootstrap HyParView JOIN failed: no admitted seed",
+                                );
+                            }
+                        }
+                        gossip::join_seeds::JoinOutcome::Failed(e) => {
+                            tracing::warn!(
+                                target: "x0x::connect",
+                                "peerless re-bootstrap HyParView JOIN failed: {e}",
+                            );
+                        }
+                    }
+                }
+                PeerlessRoundOutcome::Connected
+            }
+        },
+    )
+    .await;
+}
+
 /// Schedule a bounded, backoff reconnect for a peer that just disconnected.
 ///
 /// This closes the gap identified in the post-restart transport failure: when a
@@ -28376,6 +29464,7 @@ static RECONNECT_CACHE_WAITS: std::sync::LazyLock<
 ///   task.
 /// - Is **bounded** to `RECONNECT_BACKOFF_DELAYS.len()` attempts with
 ///   exponential backoff, preventing reconnect storms.
+#[cfg(test)]
 fn schedule_reconnect(
     network: std::sync::Arc<network::NetworkNode>,
     machine_cache: std::sync::Arc<
@@ -28384,6 +29473,46 @@ fn schedule_reconnect(
     shutdown_token: tokio_util::sync::CancellationToken,
     peer_id_bytes: [u8; 32],
     active_reconnects: ReconnectTracker,
+) {
+    schedule_reconnect_with_r1_handoff(
+        network,
+        machine_cache,
+        shutdown_token,
+        peer_id_bytes,
+        active_reconnects,
+        None,
+    );
+}
+
+fn schedule_reconnect_with_r1_handoff(
+    network: std::sync::Arc<network::NetworkNode>,
+    machine_cache: std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    shutdown_token: tokio_util::sync::CancellationToken,
+    peer_id_bytes: [u8; 32],
+    active_reconnects: ReconnectTracker,
+    r1_handoff: Option<R1ReconnectHandoff>,
+) {
+    schedule_reconnect_with_backend(
+        network,
+        machine_cache,
+        shutdown_token,
+        peer_id_bytes,
+        active_reconnects,
+        r1_handoff,
+    );
+}
+
+fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
+    network: std::sync::Arc<B>,
+    machine_cache: std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    shutdown_token: tokio_util::sync::CancellationToken,
+    peer_id_bytes: [u8; 32],
+    active_reconnects: ReconnectTracker,
+    r1_handoff: Option<R1ReconnectHandoff>,
 ) {
     // Defense in depth: never schedule a reconnect for a peer whose redial is
     // suppressed (revocation, policy rejection, admin teardown, capacity
@@ -28409,6 +29538,7 @@ fn schedule_reconnect(
         let peer_id = ant_quic::PeerId(peer_id_bytes);
         let machine_id = identity::MachineId(peer_id_bytes);
         let prefix = network::hex_prefix(&peer_id_bytes, 4);
+        let reconnect_started = tokio::time::Instant::now();
 
         // Candidate discovery-cache addresses are refreshed on every attempt
         // (see the per-attempt read inside the loop) so a named daemon that
@@ -28421,6 +29551,20 @@ fn schedule_reconnect(
         );
 
         'attempts: for (attempt, &delay) in RECONNECT_BACKOFF_DELAYS.iter().enumerate() {
+            if let Some(ref handoff) = r1_handoff {
+                if reconnect_r1_should_handoff(reconnect_started.elapsed(), attempt)
+                    && handoff.is_r1_eligible(machine_id).await
+                {
+                    tracing::debug!(
+                        target: "x0x::connect",
+                        peer_id_prefix = %prefix,
+                        attempt,
+                        elapsed_ms = reconnect_started.elapsed().as_millis(),
+                        "handing R1-eligible peer off from proactive reconnect to OnlineReconnector",
+                    );
+                    break 'attempts;
+                }
+            }
             // A one-sided repair disconnects with Transport, which reaches
             // this scheduler. That repair already dialled (or is dialling).
             // Wait out its backoff before this ladder's first dial so the
@@ -28577,8 +29721,31 @@ fn schedule_reconnect(
             let mut connected = false;
 
             // Phase 1: discovery-cache addresses (LAN/loopback for same-host).
+            let phase1_started = tokio::time::Instant::now();
             let mut repair_claimed = false;
+            let mut handed_off = false;
             for addr in &candidate_addrs {
+                if attempt == 0 && phase1_started.elapsed() >= RECONNECT_PHASE1_FIRST_ATTEMPT_BUDGET
+                {
+                    break;
+                }
+                if attempt > 0 {
+                    if let Some(ref handoff) = r1_handoff {
+                        if reconnect_r1_should_handoff(reconnect_started.elapsed(), attempt)
+                            && handoff.is_r1_eligible(machine_id).await
+                        {
+                            tracing::debug!(
+                                target: "x0x::connect",
+                                peer_id_prefix = %prefix,
+                                attempt,
+                                elapsed_ms = reconnect_started.elapsed().as_millis(),
+                                "handing R1-eligible peer off during Phase 1 to OnlineReconnector",
+                            );
+                            handed_off = true;
+                            break;
+                        }
+                    }
+                }
                 // Final suppression gate immediately before the dial: closes the
                 // TOCTOU window left open by the awaits above (and by prior dials
                 // in this same loop), so a peer revoked/evicted mid-backoff is
@@ -28603,6 +29770,16 @@ fn schedule_reconnect(
                     repair_claimed = true;
                     break;
                 }
+                let candidate_timeout = if attempt == 0 {
+                    let remaining = RECONNECT_PHASE1_FIRST_ATTEMPT_BUDGET
+                        .saturating_sub(phase1_started.elapsed());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    RECONNECT_CANDIDATE_DIAL_TIMEOUT.min(remaining)
+                } else {
+                    RECONNECT_CANDIDATE_DIAL_TIMEOUT
+                };
                 #[cfg(test)]
                 {
                     if let Ok(mut phase1_dials) = RECONNECT_PHASE1_DIALS.lock() {
@@ -28613,8 +29790,8 @@ fn schedule_reconnect(
                     biased;
                     _ = attempt_cancel.cancelled() => None,
                     result = tokio::time::timeout(
-                        RECONNECT_CANDIDATE_DIAL_TIMEOUT,
-                        network.connect_peer_with_addrs(peer_id, vec![*addr]),
+                        candidate_timeout,
+                        network.dial_discovery_addr(peer_id, *addr),
                     ) => Some(result),
                 };
                 let Some(dial_result) = dial_result else {
@@ -28622,7 +29799,7 @@ fn schedule_reconnect(
                     break;
                 };
                 match dial_result {
-                    Ok(Ok((_, connected_peer))) if connected_peer == peer_id => {
+                    Ok(Ok(connected_peer)) if connected_peer == peer_id => {
                         tracing::info!(
                             target: "x0x::connect",
                             peer_id_prefix = %prefix,
@@ -28633,7 +29810,7 @@ fn schedule_reconnect(
                         connected = true;
                         break;
                     }
-                    Ok(Ok((_, other))) => {
+                    Ok(Ok(other)) => {
                         tracing::warn!(
                             target: "x0x::connect",
                             peer_id_prefix = %prefix,
@@ -28662,6 +29839,10 @@ fn schedule_reconnect(
                 }
             }
 
+            if handed_off {
+                drop(permit);
+                break 'attempts;
+            }
             // Phase 2: bootstrap-cache fallback (public addresses for remote
             // peers that may have NAT-stable endpoints).
             if repair_claimed {
@@ -28699,6 +29880,21 @@ fn schedule_reconnect(
                     );
                     break 'attempts;
                 }
+                if let Some(ref handoff) = r1_handoff {
+                    if reconnect_r1_should_handoff_before_phase2(reconnect_started.elapsed())
+                        && handoff.is_r1_eligible(machine_id).await
+                    {
+                        tracing::debug!(
+                            target: "x0x::connect",
+                            peer_id_prefix = %prefix,
+                            attempt,
+                            elapsed_ms = reconnect_started.elapsed().as_millis(),
+                            "handing R1-eligible peer off after Phase 1 before Phase 2 to OnlineReconnector",
+                        );
+                        drop(permit);
+                        break 'attempts;
+                    }
+                }
                 // A claim during Phase 1 or during the connected check owns
                 // the permit. Do not start the fallback dial.
                 if attempt_cancel.is_cancelled()
@@ -28718,14 +29914,14 @@ fn schedule_reconnect(
                 let phase2_result = tokio::select! {
                     biased;
                     _ = attempt_cancel.cancelled() => None,
-                    result = network.connect_cached_peer(peer_id) => Some(result),
+                    result = bound_phase2_connect(network.dial_cached_peer(peer_id)) => Some(result),
                 };
                 let Some(phase2_result) = phase2_result else {
                     drop(permit);
                     continue;
                 };
                 match phase2_result {
-                    Ok(_) => {
+                    Ok(Ok(_)) => {
                         tracing::info!(
                             target: "x0x::connect",
                             peer_id_prefix = %prefix,
@@ -28734,12 +29930,20 @@ fn schedule_reconnect(
                         );
                         connected = true;
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         tracing::debug!(
                             target: "x0x::connect",
                             peer_id_prefix = %prefix,
                             error = %e,
                             "reconnect via bootstrap cache failed",
+                        );
+                    }
+                    Err(_elapsed) => {
+                        tracing::debug!(
+                            target: "x0x::connect",
+                            peer_id_prefix = %prefix,
+                            timeout_secs = RECONNECT_PHASE2_DIAL_TIMEOUT.as_secs(),
+                            "reconnect via bootstrap cache timed out",
                         );
                     }
                 }
@@ -28760,10 +29964,20 @@ fn schedule_reconnect(
         // present makes the existing single-flight guard suppress re-scheduling
         // for the window. A genuine recovery via any path (PeerConnected aborts
         // this task and removes the entry) ends the cooldown early.
+        let mut r1_eligible = false;
         if !network.is_connected(&peer_id).await {
+            r1_eligible = match r1_handoff.as_ref() {
+                Some(handoff) => handoff.is_r1_eligible(machine_id).await,
+                None => false,
+            };
+            let cooldown = reconnect_failure_cooldown(
+                r1_eligible,
+                reconnect_started.elapsed(),
+                rand::random::<f64>(),
+            );
             tokio::select! {
                 _ = shutdown_token.cancelled() => {}
-                _ = tokio::time::sleep(RECONNECT_FAILURE_COOLDOWN) => {}
+                _ = tokio::time::sleep(cooldown) => {}
             }
         }
 
@@ -28771,6 +29985,11 @@ fn schedule_reconnect(
         // event already aborted us and removed the entry, this is a no-op.
         if let Ok(mut t) = tracker_clone.lock() {
             t.remove(&peer_id_bytes);
+        }
+        if r1_eligible && !shutdown_token.is_cancelled() && !network.is_connected(&peer_id).await {
+            if let Some(handoff) = r1_handoff {
+                handoff.online_reconnector_wake.notify_one();
+            }
         }
     });
 
@@ -30491,15 +31710,24 @@ impl AgentBuilder {
         let direct_messaging = std::sync::Arc::new(direct::DirectMessaging::new());
         // ADR-0074 §4: authenticated + announced binding mutations wake
         // stream reauth (DM attestation, announcements, cert-landed expiry).
+        let authenticated_binding_tx = std::sync::Arc::new(tokio::sync::broadcast::Sender::new(
+            VERIFIED_CERT_EVENT_CAPACITY,
+        ));
         let authenticated_machine_bindings = {
             let mut cache = dm_inbox::AuthenticatedMachineBindingCache::default();
             cache.set_change_notify(std::sync::Arc::clone(&stream_reauth));
+            cache.set_binding_events((*authenticated_binding_tx).clone());
             std::sync::Arc::new(tokio::sync::RwLock::new(cache))
         };
         let owner_trust = owner_trust::OwnerTrust::new(
             identity.user_id(),
             std::sync::Arc::clone(&authenticated_machine_bindings),
         );
+        if identity.user_id().is_none() {
+            if let Some(cert) = identity.agent_certificate() {
+                owner_trust.install_local_owner_cert(cert.clone());
+            }
+        }
         // ADR 0115 §2: the announced-binding store is an
         // authority store for every OwnerTrust-held reader.
         let announced_machine_bindings = {
@@ -30681,6 +31909,8 @@ impl AgentBuilder {
             )),
             identity_listener_started: std::sync::atomic::AtomicBool::new(false),
             feeler_started: std::sync::atomic::AtomicBool::new(false),
+            peerless_rebootstrap_started: std::sync::atomic::AtomicBool::new(false),
+            bootstrap_dial_state: std::sync::Arc::new(BootstrapDialState::new()),
             heartbeat_interval_secs: self
                 .heartbeat_interval_secs
                 .unwrap_or(IDENTITY_HEARTBEAT_INTERVAL_SECS),
@@ -30704,6 +31934,9 @@ impl AgentBuilder {
             plumbing_validator: std::sync::Arc::new(std::sync::RwLock::new(None)),
             file_continuation: std::sync::Arc::new(std::sync::RwLock::new(None)),
             network_event_listener_started: std::sync::atomic::AtomicBool::new(false),
+            same_owner_warm_dedupe: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::dm_inbox::SameOwnerWarmDedupe::new(),
+            )),
             revocation_snapshot_gate: std::sync::Arc::new(std::sync::Mutex::new(
                 RevocationSnapshotGate::new(std::time::Instant::now()),
             )),
@@ -30747,6 +31980,7 @@ impl AgentBuilder {
             verified_cert_tx: std::sync::Arc::new(tokio::sync::broadcast::Sender::new(
                 VERIFIED_CERT_EVENT_CAPACITY,
             )),
+            authenticated_binding_tx,
             dm_inflight_acks,
             recent_delivery_cache: std::sync::Arc::new(dm::RecentDeliveryCache::with_defaults()),
             capability_advert_service: tokio::sync::Mutex::new(None),
@@ -36988,6 +38222,190 @@ mod tests {
         assert_eq!(grant_out, dm_inbox::TypedRouteOutcome::RejectedPrefix);
         assert!(grant_rx.try_recv().is_err());
         assert!(generic.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn same_owner_autolink_raw_direct_and_allow_decision_accept_unenrolled_same_owner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_owner = identity::UserKeypair::from_seed(&[0x41; 32]).expect("local owner");
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+        let sender = identity::AgentKeypair::generate().expect("sender");
+        let sender_machine = identity::MachineId([0x81; 32]);
+
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("m.key"))
+            .with_agent_key_path(dir.path().join("a.key"))
+            .with_agent_cert_path(dir.path().join("a.cert"))
+            .with_user_key(identity::UserKeypair::from_seed(&[0x41; 32]).expect("local owner"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .build()
+            .await
+            .expect("offline agent");
+        let devices = std::sync::Arc::new(
+            owner_sync::OwnerSyncStore::load(&dir.path().join("sync"))
+                .await
+                .expect("store"),
+        );
+        agent.install_owner_device_store(std::sync::Arc::clone(&devices));
+
+        let same_cert = identity::AgentCertificate::issue(&local_owner, &sender).expect("cert");
+        agent.identity_discovery_cache.write().await.insert(
+            sender.agent_id(),
+            DiscoveredAgent {
+                agent_id: sender.agent_id(),
+                machine_id: sender_machine,
+                user_id: Some(local_owner.user_id()),
+                addresses: Vec::new(),
+                announced_at: 100,
+                last_seen: 100,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: None,
+                cert_digest: None,
+                agent_certificate: Some(same_cert.clone()),
+                agent_public_key: sender.public_key().0.to_vec(),
+                self_name: None,
+            },
+        );
+        let share_grant_gate = share_grant::ShareGrantDmGate::new(
+            agent.owner_trust.clone(),
+            std::sync::Arc::clone(&agent.identity_discovery_cache),
+        );
+
+        // Unattested (no binding and verified=false) must NOT accept.
+        assert_eq!(
+            evaluate_raw_direct_post_phase_a_trust(
+                &agent.contact_store,
+                &agent.owner_trust,
+                &agent.identity_discovery_cache,
+                &agent.revocation_set,
+                &share_grant_gate,
+                &sender.agent_id(),
+                &sender_machine,
+                false,
+            )
+            .await,
+            (trust::TrustDecision::Unknown, false)
+        );
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
+                .await,
+            (trust::TrustDecision::Unknown, false)
+        );
+
+        // With verified transport origin -> raw direct accepts without enrollment.
+        assert_eq!(
+            evaluate_raw_direct_post_phase_a_trust(
+                &agent.contact_store,
+                &agent.owner_trust,
+                &agent.identity_discovery_cache,
+                &agent.revocation_set,
+                &share_grant_gate,
+                &sender.agent_id(),
+                &sender_machine,
+                true,
+            )
+            .await,
+            (trust::TrustDecision::Accept, false)
+        );
+
+        // With authenticated binding -> both paths accept without enrollment, and rule 5 stays false.
+        agent
+            .record_authenticated_machine_binding_for_testing(sender.agent_id(), sender_machine)
+            .await;
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
+                .await,
+            (trust::TrustDecision::Accept, false)
+        );
+        assert!(
+            !agent
+                .is_owner_trusted_pair(&sender.agent_id(), &sender_machine)
+                .await
+        );
+
+        // Blocked overrides same-owner cert.
+        agent
+            .contact_store
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), contacts::TrustLevel::Blocked);
+        assert_eq!(
+            evaluate_raw_direct_post_phase_a_trust(
+                &agent.contact_store,
+                &agent.owner_trust,
+                &agent.identity_discovery_cache,
+                &agent.revocation_set,
+                &share_grant_gate,
+                &sender.agent_id(),
+                &sender_machine,
+                true,
+            )
+            .await,
+            (trust::TrustDecision::RejectBlocked, false)
+        );
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
+                .await,
+            (trust::TrustDecision::RejectBlocked, false)
+        );
+
+        // Clear block, test tombstoned, expired, and foreign cert -> none accepted.
+        agent.contact_store.write().await.remove(&sender.agent_id());
+        devices.unenroll(&sender_machine).await.expect("tombstone");
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
+                .await,
+            (trust::TrustDecision::Unknown, false)
+        );
+
+        let clean_machine = identity::MachineId([0x82; 32]);
+        agent
+            .record_authenticated_machine_binding_for_testing(sender.agent_id(), clean_machine)
+            .await;
+        let expired_cert =
+            identity::AgentCertificate::issue_with_expiry(&local_owner, &sender, Some(1))
+                .expect("expired");
+        if let Some(entry) = agent
+            .identity_discovery_cache
+            .write()
+            .await
+            .get_mut(&sender.agent_id())
+        {
+            entry.agent_certificate = Some(expired_cert);
+        }
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &clean_machine)
+                .await,
+            (trust::TrustDecision::Unknown, false)
+        );
+
+        let foreign_cert =
+            identity::AgentCertificate::issue(&foreign_owner, &sender).expect("foreign");
+        if let Some(entry) = agent
+            .identity_discovery_cache
+            .write()
+            .await
+            .get_mut(&sender.agent_id())
+        {
+            entry.agent_certificate = Some(foreign_cert);
+        }
+        assert_eq!(
+            agent
+                .dm_allow_decision_nonblocking(&sender.agent_id(), &clean_machine)
+                .await,
+            (trust::TrustDecision::Unknown, false)
+        );
     }
 
     #[tokio::test]
@@ -43657,6 +45075,261 @@ mod tests {
         );
     }
 
+    /// Build two isolated loopback agents with a quiesced connection from
+    /// `alice` to `bob` and neither agent's event listeners started yet.
+    async fn setup_loopback_peer_pair(base: &std::path::Path) -> (Agent, Agent) {
+        let alice = build_isolated_loopback_agent(base, "alice").await;
+        let bob = build_isolated_loopback_agent(base, "bob").await;
+        let alice_net = alice.network().expect("alice net");
+        let bob_net = bob.network().expect("bob net");
+        let bob_addr = normalize_loopback_addr(bob_net.bound_addr().await.expect("bob bound"));
+        alice_net
+            .connect_addr(bob_addr)
+            .await
+            .expect("alice connects to bob");
+        let quiesce = std::time::Duration::from_secs(1) * test_time_multiplier();
+        for (net, peer_id) in [(alice_net, bob.machine_id()), (bob_net, alice.machine_id())] {
+            await_quiesced_connection(net, &ant_quic::PeerId(peer_id.0), quiesce).await;
+        }
+        (alice, bob)
+    }
+
+    async fn wait_until_peer_connected(
+        network: &network::NetworkNode,
+        peer: identity::MachineId,
+        expected: bool,
+    ) {
+        let peer = ant_quic::PeerId(peer.0);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(90) * test_time_multiplier(),
+            async {
+                while network.is_connected(&peer).await != expected {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("expected peer connected == {expected}"));
+    }
+
+    struct SkipClosedReconnectGuard([u8; 32]);
+
+    impl SkipClosedReconnectGuard {
+        fn new(peer_id: [u8; 32]) -> Self {
+            SKIP_LIFECYCLE_CLOSED_RECONNECT_FOR_TEST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(peer_id);
+            Self(peer_id)
+        }
+    }
+
+    impl Drop for SkipClosedReconnectGuard {
+        fn drop(&mut self) {
+            SKIP_LIFECYCLE_CLOSED_RECONNECT_FOR_TEST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// When ant-quic drops a peer and emits `P2pEvent::PeerDisconnected`
+    /// without `PeerLifecycleEvent::Closed`, the raw disconnect watcher starts
+    /// the bounded redial for transport-loss reasons while skipping connected
+    /// peers, local `Normal` closes, and suppressed peers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p2p_peer_disconnected_without_closed_triggers_bounded_reconnect() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let (alice, bob) = setup_loopback_peer_pair(dir.path()).await;
+        let alice_net = alice.network().expect("alice net").clone();
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+
+        let (events_tx, events_rx) = tokio::sync::broadcast::channel(8);
+        tokio::spawn(watch_p2p_peer_disconnected(
+            events_rx,
+            std::sync::Arc::clone(&alice_net),
+            std::sync::Arc::clone(&alice.machine_discovery_cache),
+            alice.shutdown_token.clone(),
+            std::sync::Arc::clone(&alice.active_reconnects),
+            std::sync::Arc::clone(&alice.online_reconnector_wake),
+            None,
+        ));
+
+        let disconnect_event = |reason| ant_quic::P2pEvent::PeerDisconnected {
+            peer_id: bob_peer,
+            reason,
+        };
+
+        events_tx
+            .send(disconnect_event(ant_quic::DisconnectReason::ConnectionLost))
+            .expect("watcher subscribed");
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            alice.active_reconnects.lock().expect("lock").is_empty(),
+            "currently connected peer must not start a redial"
+        );
+
+        bob.network()
+            .expect("bob net")
+            .disconnect(&ant_quic::PeerId(alice.machine_id().0))
+            .await
+            .expect("bob disconnects alice");
+        wait_until_peer_connected(&alice_net, bob.machine_id(), false).await;
+
+        events_tx
+            .send(disconnect_event(ant_quic::DisconnectReason::Normal))
+            .expect("watcher subscribed");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            alice.active_reconnects.lock().expect("lock").is_empty(),
+            "intentional Normal close must not start a redial"
+        );
+
+        let _ = alice_net
+            .disconnect_with_reason(&bob_peer, network::DisconnectReason::Admin)
+            .await;
+        assert!(
+            alice_net.is_reconnect_suppressed(bob.machine_id().0),
+            "admin disconnect must set reconnect suppression"
+        );
+        events_tx
+            .send(disconnect_event(ant_quic::DisconnectReason::ConnectionLost))
+            .expect("watcher subscribed");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            alice.active_reconnects.lock().expect("lock").is_empty(),
+            "suppressed peer must not start a redial"
+        );
+        alice_net.expire_reconnect_suppression_for_test(bob.machine_id().0);
+        assert!(!alice_net.is_reconnect_suppressed(bob.machine_id().0));
+
+        events_tx
+            .send(disconnect_event(ant_quic::DisconnectReason::Timeout))
+            .expect("watcher subscribed");
+        wait_until_peer_connected(&alice_net, bob.machine_id(), true).await;
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+    }
+
+    /// Through `start_network_event_listener`'s real watchers, a transport loss
+    /// skipped by the `Closed` watcher still triggers the bounded redial via
+    /// `P2pEvent::PeerDisconnected` and restores the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn skipped_closed_event_still_redials_via_p2p_peer_disconnected() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let (alice, bob) = setup_loopback_peer_pair(dir.path()).await;
+        let alice_net = alice.network().expect("alice net").clone();
+        alice.start_network_event_listener();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let _skip_closed = SkipClosedReconnectGuard::new(bob.machine_id().0);
+        bob.network()
+            .expect("bob net")
+            .disconnect(&ant_quic::PeerId(alice.machine_id().0))
+            .await
+            .expect("bob disconnects alice");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60) * test_time_multiplier(),
+            async {
+                while !alice
+                    .active_reconnects
+                    .lock()
+                    .expect("lock")
+                    .contains_key(&bob.machine_id().0)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            },
+        )
+        .await
+        .expect("transport loss should schedule a bounded redial");
+        wait_until_peer_connected(&alice_net, bob.machine_id(), true).await;
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+    }
+
+    /// A feeler-probe disconnect suppresses both the lifecycle `Closed`
+    /// watcher and `watch_p2p_peer_disconnected` until the peer reconnects,
+    /// after which subsequent transport drops redial normally.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn feeler_probe_close_suppresses_p2p_peer_disconnected_until_reconnect() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let (alice, bob) = setup_loopback_peer_pair(dir.path()).await;
+        let alice_net = alice.network().expect("alice net").clone();
+        let bob_net = bob.network().expect("bob net").clone();
+        let alice_peer = ant_quic::PeerId(alice.machine_id().0);
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let bob_addr = normalize_loopback_addr(bob_net.bound_addr().await.expect("bob bound"));
+
+        alice.start_network_event_listener();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let (events_tx, events_rx) = tokio::sync::broadcast::channel(8);
+        tokio::spawn(watch_p2p_peer_disconnected(
+            events_rx,
+            std::sync::Arc::clone(&alice_net),
+            std::sync::Arc::clone(&alice.machine_discovery_cache),
+            alice.shutdown_token.clone(),
+            std::sync::Arc::clone(&alice.active_reconnects),
+            std::sync::Arc::clone(&alice.online_reconnector_wake),
+            None,
+        ));
+
+        alice_net
+            .disconnect_feeler_probe(&bob_peer)
+            .await
+            .expect("feeler probe disconnect");
+        let _ = bob_net.disconnect(&alice_peer).await;
+        wait_until_peer_connected(&alice_net, bob.machine_id(), false).await;
+        wait_until_peer_connected(&bob_net, alice.machine_id(), false).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        assert!(
+            alice.active_reconnects.lock().expect("lock").is_empty(),
+            "Closed watcher must not schedule a redial for a feeler-probe close"
+        );
+        assert!(
+            alice_net.is_feeler_probe_close(bob.machine_id().0),
+            "feeler close marker must stay active for watch_p2p_peer_disconnected"
+        );
+
+        events_tx
+            .send(ant_quic::P2pEvent::PeerDisconnected {
+                peer_id: bob_peer,
+                reason: ant_quic::DisconnectReason::ConnectionLost,
+            })
+            .expect("watcher subscribed");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            alice.active_reconnects.lock().expect("lock").is_empty(),
+            "watch_p2p_peer_disconnected must not schedule a redial for a feeler-probe close"
+        );
+
+        alice_net
+            .connect_addr(bob_addr)
+            .await
+            .expect("demand redial after feeler probe");
+        let quiesce = std::time::Duration::from_secs(1) * test_time_multiplier();
+        await_quiesced_connection(&alice_net, &bob_peer, quiesce).await;
+        await_quiesced_connection(&bob_net, &alice_peer, quiesce).await;
+        assert!(
+            !alice_net.is_feeler_probe_close(bob.machine_id().0),
+            "reconnect must clear the feeler close marker"
+        );
+
+        bob_net
+            .disconnect(&alice_peer)
+            .await
+            .expect("bob disconnects alice");
+        wait_until_peer_connected(&alice_net, bob.machine_id(), false).await;
+        wait_until_peer_connected(&alice_net, bob.machine_id(), true).await;
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+    }
+
     /// Default global-bootstrap config (allow_local_scope=FALSE): same-host
     /// reconnect must still work because the bootstrap cache retains the raw
     /// loopback address from the initial connection and Phase 2 of
@@ -43831,6 +45504,247 @@ mod tests {
             .await
             .expect("DM should succeed over the recovered connection");
         assert_eq!(receipt.path, dm::DmPath::RawQuic);
+    }
+
+    /// Regression (issue #2692): a stale `PeerConnected` arriving after a peer
+    /// has already disconnected must not cancel the in-flight bounded redial or
+    /// clear the transport disconnect reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stale_peer_connected_preserves_pending_redial_and_disconnect_reason() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = Agent::builder()
+            .with_machine_key(dir.path().join("alice-machine.key"))
+            .with_agent_key_path(dir.path().join("alice-agent.key"))
+            .with_contact_store_path(dir.path().join("alice-contacts.json"))
+            .with_peer_cache_dir(dir.path().join("alice-peers"))
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("build alice");
+        let bob = Agent::builder()
+            .with_machine_key(dir.path().join("bob-machine.key"))
+            .with_agent_key_path(dir.path().join("bob-agent.key"))
+            .with_contact_store_path(dir.path().join("bob-contacts.json"))
+            .with_peer_cache_dir(dir.path().join("bob-peers"))
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("build bob");
+
+        let alice_net = std::sync::Arc::clone(alice.network().expect("alice network"));
+        let bob_net = std::sync::Arc::clone(bob.network().expect("bob network"));
+        let raw_bob_addr = bob_net.bound_addr().await.expect("bob bound");
+        let bob_addr = normalize_loopback_addr(raw_bob_addr);
+        let bob_machine = bob.machine_id();
+        let bob_peer = ant_quic::PeerId(bob_machine.0);
+        let alice_peer = ant_quic::PeerId(alice.machine_id().0);
+
+        let connected = alice_net.connect_addr(bob_addr).await.expect("connect");
+        assert_eq!(connected.0, bob_machine.0);
+
+        let connect_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        loop {
+            let alice_up = alice_net.is_connected(&bob_peer).await;
+            let bob_up = bob_net.is_connected(&alice_peer).await;
+            if alice_up && bob_up {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < connect_deadline,
+                "initial connection did not register on both peers"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        alice.start_network_event_listener();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        bob_net.disconnect(&alice_peer).await.expect("disconnect");
+
+        let has_live_redial = || {
+            let tracker = alice.active_reconnects.lock().expect("lock");
+            tracker
+                .get(&bob_machine.0)
+                .is_some_and(|handle| !handle.is_finished())
+        };
+        let redial_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        while !has_live_redial() {
+            assert!(
+                tokio::time::Instant::now() < redial_deadline,
+                "remote close must schedule a bounded redial"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        alice.machine_discovery_cache.write().await.clear();
+        alice_net.emit_event(network::NetworkEvent::PeerConnected {
+            peer_id: bob_machine.0,
+            address: bob_addr,
+        });
+
+        let handle_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        loop {
+            let handled = {
+                let cache = alice.machine_discovery_cache.read().await;
+                cache.contains_key(&bob_machine)
+            };
+            if handled {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < handle_deadline,
+                "PeerConnected handler did not process the stale event"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+
+        assert!(
+            has_live_redial(),
+            "stale PeerConnected must not abort an active redial"
+        );
+        assert_eq!(
+            alice_net.last_disconnect_reason(bob_machine.0),
+            Some(network::DisconnectReason::Transport),
+            "stale PeerConnected must not clear the transport disconnect reason"
+        );
+
+        let recover_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(15) * test_time_multiplier();
+        loop {
+            let reconnected = alice_net.is_connected(&bob_peer).await;
+            let cleared = alice_net.last_disconnect_reason(bob_machine.0).is_none();
+            if reconnected && cleared {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < recover_deadline,
+                "preserved redial must reconnect and clear the disconnect reason"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn inbound_accept_preserves_disconnect_reason_until_live_listener_clears_it() {
+        async fn wait_for_peer_connected(
+            rx: &mut tokio::sync::broadcast::Receiver<network::NetworkEvent>,
+            expected_peer: [u8; 32],
+            timeout: std::time::Duration,
+            label: &str,
+        ) {
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for inbound PeerConnected for {label}"
+                );
+                match tokio::time::timeout(remaining, rx.recv()).await {
+                    Ok(Ok(network::NetworkEvent::PeerConnected { peer_id, .. })) => {
+                        if peer_id == expected_peer {
+                            return;
+                        }
+                    }
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                        panic!("event channel closed while waiting for {label}");
+                    }
+                    Err(_) => {
+                        panic!("timed out waiting for inbound PeerConnected for {label}");
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let host = build_isolated_loopback_agent(dir.path(), "host").await;
+        let peer_a = build_isolated_loopback_agent(dir.path(), "peer-a").await;
+        let peer_b = build_isolated_loopback_agent(dir.path(), "peer-b").await;
+
+        let host_net = std::sync::Arc::clone(host.network().expect("host net"));
+        let a_net = std::sync::Arc::clone(peer_a.network().expect("peer_a net"));
+        let b_net = std::sync::Arc::clone(peer_b.network().expect("peer_b net"));
+
+        let raw_addr = host_net.bound_addr().await.expect("host bound");
+        let host_addr = normalize_loopback_addr(raw_addr);
+        let host_peer = ant_quic::PeerId(host.machine_id().0);
+        let a_id = peer_a.machine_id().0;
+        let a_peer = ant_quic::PeerId(a_id);
+        let b_id = peer_b.machine_id().0;
+        let transport = network::DisconnectReason::Transport;
+
+        let mut events = host_net.subscribe();
+        host_net.record_disconnect_reason(a_id, transport);
+
+        let connected_a = a_net.connect_addr(host_addr).await.expect("a connect");
+        assert_eq!(connected_a.0, host.machine_id().0);
+        let event_timeout = std::time::Duration::from_secs(5) * test_time_multiplier();
+        wait_for_peer_connected(&mut events, a_id, event_timeout, "peer_a").await;
+
+        // A second accepted peer proves spawn_accept_loop finished peer_a's iteration.
+        let connected_b = b_net.connect_addr(host_addr).await.expect("b connect");
+        assert_eq!(connected_b.0, host.machine_id().0);
+        wait_for_peer_connected(&mut events, b_id, event_timeout, "peer_b").await;
+
+        assert_eq!(
+            host_net.last_disconnect_reason(a_id),
+            Some(transport),
+            "spawn_accept_loop must not unconditionally clear last_disconnect_reasons"
+        );
+
+        a_net.disconnect(&host_peer).await.expect("a disconnect");
+        let disconnect_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        loop {
+            let receiver_down = !host_net.is_connected(&a_peer).await;
+            let peer_a_down = !a_net.is_connected(&host_peer).await;
+            if receiver_down && peer_a_down {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < disconnect_deadline,
+                "peer_a disconnect did not settle on both peers"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        host.start_network_event_listener();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        assert_eq!(
+            host_net.last_disconnect_reason(a_id),
+            Some(transport),
+            "disconnect reason must remain set until a live inbound connect is handled"
+        );
+
+        let reconnected = a_net.connect_addr(host_addr).await.expect("a redial");
+        assert_eq!(reconnected.0, host.machine_id().0);
+
+        let clear_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(15) * test_time_multiplier();
+        loop {
+            let live = host_net.is_connected(&a_peer).await;
+            let cleared = host_net.last_disconnect_reason(a_id).is_none();
+            if live && cleared {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < clear_deadline,
+                "live inbound PeerConnected must clear last_disconnect_reason via Agent listener"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        host.shutdown().await;
+        peer_a.shutdown().await;
+        peer_b.shutdown().await;
     }
 
     /// Regression (issue #295): `connect_cached_peer` now dials with the known
@@ -44828,6 +46742,641 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_phase2_timeout_bounds_hanging_connect_to_10s() {
+        let start = tokio::time::Instant::now();
+        let res = bound_phase2_connect(std::future::pending::<Result<(), ()>>()).await;
+        assert!(res.is_err(), "hanging Phase 2 connect must time out");
+        assert_eq!(start.elapsed(), RECONNECT_PHASE2_DIAL_TIMEOUT);
+        assert_eq!(
+            RECONNECT_PHASE2_DIAL_TIMEOUT,
+            std::time::Duration::from_secs(10)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r1_eligible_first_redial_fires_within_60s() {
+        use std::sync::Arc;
+
+        struct PausedClock {
+            epoch: tokio::time::Instant,
+            unix_base: u64,
+        }
+        impl connect::reconnector::ReconnectClock for PausedClock {
+            fn now(&self) -> connect::reconnector::ReconnectClockReading {
+                let mono = self.epoch.elapsed();
+                let secs = mono.as_secs();
+                connect::reconnector::ReconnectClockReading {
+                    mono,
+                    unix_secs: self.unix_base + secs,
+                    unix_ms: (self.unix_base + secs) * 1000 + u64::from(mono.subsec_millis()),
+                }
+            }
+        }
+
+        struct SinglePeerSource {
+            cand: connect::reconnector::ReconnectCandidate,
+        }
+        #[async_trait::async_trait]
+        impl connect::reconnector::ReconnectPeerSource for SinglePeerSource {
+            async fn snapshot(&self) -> connect::reconnector::ReconnectScanSnapshot {
+                connect::reconnector::ReconnectScanSnapshot {
+                    candidates: vec![self.cand.clone()],
+                    announce_freshness_secs: 1200,
+                    leaf_mode: false,
+                }
+            }
+        }
+
+        struct GatedDialer {
+            active_reconnects: ReconnectTracker,
+            dialed_at: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
+            epoch: tokio::time::Instant,
+        }
+        #[async_trait::async_trait]
+        impl connect::reconnector::ReconnectDialer for GatedDialer {
+            async fn pre_dial(
+                &self,
+                cand: &connect::reconnector::ReconnectCandidate,
+                _path: connect::reconnector::DialPath,
+                _shutdown: &tokio_util::sync::CancellationToken,
+            ) -> bool {
+                !self.active_reconnects.lock().ok().is_some_and(|tracker| {
+                    tracker
+                        .get(&cand.machine_id.0)
+                        .is_some_and(|handle| !handle.is_finished())
+                })
+            }
+
+            async fn dial(
+                &self,
+                _cand: &connect::reconnector::ReconnectCandidate,
+                _path: connect::reconnector::DialPath,
+                _shutdown: &tokio_util::sync::CancellationToken,
+            ) -> connect::reconnector::DialOutcome {
+                *self.dialed_at.lock().expect("lock") = Some(self.epoch.elapsed());
+                connect::reconnector::DialOutcome::Connected(
+                    connect::reconnector::EstablishedPath::Direct,
+                )
+            }
+        }
+
+        struct MockReconnectBackend {
+            blackhole: bool,
+            gates:
+                std::sync::Mutex<std::collections::HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>,
+        }
+        impl MockReconnectBackend {
+            fn new(blackhole: bool) -> Self {
+                Self {
+                    blackhole,
+                    gates: std::sync::Mutex::new(std::collections::HashMap::new()),
+                }
+            }
+        }
+        #[async_trait::async_trait]
+        impl ProactiveReconnectBackend for MockReconnectBackend {
+            fn is_reconnect_suppressed(&self, _peer_id: [u8; 32]) -> bool {
+                false
+            }
+
+            fn one_sided_repair_backoff_remaining(
+                &self,
+                _peer_id: [u8; 32],
+            ) -> Option<std::time::Duration> {
+                None
+            }
+
+            fn one_sided_dial_gate(
+                &self,
+                peer_id: ant_quic::PeerId,
+            ) -> Arc<tokio::sync::Mutex<()>> {
+                let mut map = self.gates.lock().expect("gates");
+                Arc::clone(
+                    map.entry(peer_id.0)
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                )
+            }
+
+            fn arm_one_sided_scheduler_attempt(
+                &self,
+                _peer_id: &ant_quic::PeerId,
+            ) -> tokio_util::sync::CancellationToken {
+                tokio_util::sync::CancellationToken::new()
+            }
+
+            async fn is_connected(&self, _peer_id: &ant_quic::PeerId) -> bool {
+                false
+            }
+
+            async fn dial_discovery_addr(
+                &self,
+                _peer_id: ant_quic::PeerId,
+                _addr: std::net::SocketAddr,
+            ) -> Result<ant_quic::PeerId, String> {
+                if self.blackhole {
+                    std::future::pending::<()>().await;
+                }
+                Err("connection refused".to_string())
+            }
+
+            async fn dial_cached_peer(&self, _peer_id: ant_quic::PeerId) -> Result<(), String> {
+                if self.blackhole {
+                    std::future::pending::<()>().await;
+                }
+                Err("connection refused".to_string())
+            }
+        }
+
+        // Non-R1 peers retain the full 60 s failure cooldown against NAT churn.
+        assert_eq!(
+            reconnect_failure_cooldown(false, std::time::Duration::from_secs(33), 0.5),
+            RECONNECT_FAILURE_COOLDOWN
+        );
+        assert_eq!(
+            RECONNECT_FAILURE_COOLDOWN,
+            std::time::Duration::from_secs(60)
+        );
+
+        // R1-eligible peers enforce the >=5 s floor and <=12 s jittered cap,
+        // bounded by RECONNECT_R1_MAX_HOLD (50 s).
+        for (elapsed_secs, jitter) in [(10u64, 0.0f64), (33, 1.0), (48, 1.0)] {
+            let cd = reconnect_failure_cooldown(
+                true,
+                std::time::Duration::from_secs(elapsed_secs),
+                jitter,
+            );
+            assert!(
+                cd >= RECONNECT_FAILURE_COOLDOWN_R1_FLOOR,
+                "cooldown below floor: {cd:?}"
+            );
+            assert!(cd <= std::time::Duration::from_secs(12), "cd={cd:?}");
+        }
+
+        // Drive the real `schedule_reconnect_with_backend` + `R1ReconnectHandoff`
+        // + `OnlineReconnector` across fast-fail and 1-, 3-, and 8-address blackholes
+        // (with real `jittered_backoff_delay` and `candidate_is_eligible`).
+        for (scenario, addr_count, blackhole) in [
+            ("fast-fail", 1usize, false),
+            ("1-addr-blackhole", 1usize, true),
+            ("3-addr-blackhole", 3usize, true),
+            ("8-addr-blackhole", 8usize, true),
+        ] {
+            let epoch = tokio::time::Instant::now();
+            let active_reconnects: ReconnectTracker =
+                Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+            let dialed_at = Arc::new(std::sync::Mutex::new(None));
+            let wake = Arc::new(tokio::sync::Notify::new());
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let machine_id = identity::MachineId([0x22; 32]);
+            let addrs: Vec<std::net::SocketAddr> = (0..addr_count)
+                .map(|i| {
+                    std::net::SocketAddr::from((
+                        std::net::Ipv4Addr::new(127, 0, 0, 1),
+                        12345 + i as u16,
+                    ))
+                })
+                .collect();
+
+            let cand = connect::reconnector::ReconnectCandidate {
+                agent_id: identity::AgentId([0x11; 32]),
+                machine_id,
+                addresses: addrs.clone(),
+                announced_at: 1_700_000_000,
+                last_seen: 1_700_000_000,
+                has_live_presence: true,
+                nat_type: Some("FullCone".to_string()),
+                can_receive_direct: Some(true),
+                reachable_via: Vec::new(),
+                is_contact: true,
+                last_outbound_dm_ms: Some(1_700_000_000_000),
+                last_disconnect_reason: Some(network::DisconnectReason::Transport),
+                is_connected: false,
+                is_revoked: false,
+                is_denied: false,
+                is_suppressed: false,
+            };
+
+            let clock = Arc::new(PausedClock {
+                epoch,
+                unix_base: 1_700_000_000,
+            });
+            let peer_source = Arc::new(SinglePeerSource { cand });
+            let reconnector = connect::OnlineReconnector::new(
+                connect::ReconnectorConfig::default(),
+                Arc::clone(&clock) as Arc<dyn connect::reconnector::ReconnectClock>,
+                Arc::clone(&peer_source) as Arc<dyn connect::reconnector::ReconnectPeerSource>,
+                Arc::new(GatedDialer {
+                    active_reconnects: Arc::clone(&active_reconnects),
+                    dialed_at: Arc::clone(&dialed_at),
+                    epoch,
+                }),
+                Arc::new(connect::ReconnectDiagnostics::new()),
+            )
+            .with_jitter(Arc::new(|| 1.0));
+            let r1_task = tokio::spawn(reconnector.run(Arc::clone(&wake), shutdown.clone()));
+
+            let machine_cache =
+                Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+            upsert_discovered_machine(
+                &machine_cache,
+                DiscoveredMachine {
+                    machine_id,
+                    addresses: addrs,
+                    announced_at: 1_700_000_000,
+                    last_seen: 1_700_000_000,
+                    machine_public_key: Vec::new(),
+                    nat_type: Some("FullCone".to_string()),
+                    can_receive_direct: Some(true),
+                    is_relay: None,
+                    is_coordinator: None,
+                    reachable_via: Vec::new(),
+                    relay_candidates: Vec::new(),
+                    machine_kem_public_key: None,
+                    placement_digests: Vec::new(),
+                    agent_ids: vec![identity::AgentId([0x11; 32])],
+                    user_ids: Vec::new(),
+                },
+            )
+            .await;
+
+            let handoff = R1ReconnectHandoff {
+                peer_source: Arc::clone(&peer_source)
+                    as Arc<dyn connect::reconnector::ReconnectPeerSource>,
+                clock: Arc::clone(&clock) as Arc<dyn connect::reconnector::ReconnectClock>,
+                recent_dm_window_ms: u64::try_from(
+                    connect::reconnector::DEFAULT_RECENT_DM_WINDOW.as_millis(),
+                )
+                .unwrap_or(u64::MAX),
+                online_reconnector_wake: Arc::clone(&wake),
+            };
+            let backend = Arc::new(MockReconnectBackend::new(blackhole));
+            schedule_reconnect_with_backend(
+                backend,
+                machine_cache,
+                shutdown.clone(),
+                machine_id.0,
+                Arc::clone(&active_reconnects),
+                Some(handoff),
+            );
+
+            for _ in 0..70 {
+                if dialed_at.lock().expect("lock").is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            shutdown.cancel();
+            let _ = r1_task.await;
+            let handle = active_reconnects
+                .lock()
+                .expect("lock")
+                .remove(&machine_id.0);
+            if let Some(h) = handle {
+                h.abort();
+                let _ = h.await;
+            }
+
+            let fired = dialed_at
+                .lock()
+                .expect("lock")
+                .unwrap_or_else(|| panic!("{scenario}: R1 never dialed within 70 s"));
+            assert!(
+                fired <= std::time::Duration::from_secs(60),
+                "{scenario}: R1 first redial must fire <= 60 s (got {fired:?})"
+            );
+            assert!(
+                fired >= std::time::Duration::from_secs(30),
+                "{scenario}: R1 first redial must respect floor+jitter (got {fired:?})"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_or_ineligible_contact_keeps_60s_cooldown_and_no_r1_handoff() {
+        use std::sync::Arc;
+
+        struct PausedClock {
+            epoch: tokio::time::Instant,
+            unix_base: u64,
+        }
+        impl connect::reconnector::ReconnectClock for PausedClock {
+            fn now(&self) -> connect::reconnector::ReconnectClockReading {
+                let mono = self.epoch.elapsed();
+                let secs = mono.as_secs();
+                connect::reconnector::ReconnectClockReading {
+                    mono,
+                    unix_secs: self.unix_base + secs,
+                    unix_ms: (self.unix_base + secs) * 1000 + u64::from(mono.subsec_millis()),
+                }
+            }
+        }
+
+        struct StaticPeerSource {
+            cand: connect::reconnector::ReconnectCandidate,
+        }
+        #[async_trait::async_trait]
+        impl connect::reconnector::ReconnectPeerSource for StaticPeerSource {
+            async fn snapshot(&self) -> connect::reconnector::ReconnectScanSnapshot {
+                connect::reconnector::ReconnectScanSnapshot {
+                    candidates: vec![self.cand.clone()],
+                    announce_freshness_secs: 1200,
+                    leaf_mode: false,
+                }
+            }
+        }
+
+        struct FastFailBackend {
+            gates:
+                std::sync::Mutex<std::collections::HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>,
+        }
+        impl FastFailBackend {
+            fn new() -> Self {
+                Self {
+                    gates: std::sync::Mutex::new(std::collections::HashMap::new()),
+                }
+            }
+        }
+        #[async_trait::async_trait]
+        impl ProactiveReconnectBackend for FastFailBackend {
+            fn is_reconnect_suppressed(&self, _peer_id: [u8; 32]) -> bool {
+                false
+            }
+            fn one_sided_repair_backoff_remaining(
+                &self,
+                _peer_id: [u8; 32],
+            ) -> Option<std::time::Duration> {
+                None
+            }
+            fn one_sided_dial_gate(
+                &self,
+                peer_id: ant_quic::PeerId,
+            ) -> Arc<tokio::sync::Mutex<()>> {
+                let mut map = self.gates.lock().expect("gates");
+                Arc::clone(
+                    map.entry(peer_id.0)
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                )
+            }
+            fn arm_one_sided_scheduler_attempt(
+                &self,
+                _peer_id: &ant_quic::PeerId,
+            ) -> tokio_util::sync::CancellationToken {
+                tokio_util::sync::CancellationToken::new()
+            }
+            async fn is_connected(&self, _peer_id: &ant_quic::PeerId) -> bool {
+                false
+            }
+            async fn dial_discovery_addr(
+                &self,
+                _peer_id: ant_quic::PeerId,
+                _addr: std::net::SocketAddr,
+            ) -> Result<ant_quic::PeerId, String> {
+                Err("refused".to_string())
+            }
+            async fn dial_cached_peer(&self, _peer_id: ant_quic::PeerId) -> Result<(), String> {
+                Err("refused".to_string())
+            }
+        }
+
+        let machine_id = identity::MachineId([0x33; 32]);
+        let base_cand = connect::reconnector::ReconnectCandidate {
+            agent_id: identity::AgentId([0x12; 32]),
+            machine_id,
+            addresses: vec!["127.0.0.1:19999".parse().expect("addr")],
+            announced_at: 1_700_000_000,
+            last_seen: 1_700_000_000,
+            has_live_presence: true,
+            nat_type: Some("FullCone".to_string()),
+            can_receive_direct: Some(true),
+            reachable_via: Vec::new(),
+            is_contact: true,
+            last_outbound_dm_ms: Some(1_700_000_000_000),
+            last_disconnect_reason: Some(network::DisconnectReason::Transport),
+            is_connected: false,
+            is_revoked: false,
+            is_denied: false,
+            is_suppressed: false,
+        };
+
+        let make_handoff = |cand| {
+            let epoch = tokio::time::Instant::now();
+            R1ReconnectHandoff {
+                peer_source: Arc::new(StaticPeerSource { cand }),
+                clock: Arc::new(PausedClock {
+                    epoch,
+                    unix_base: 1_700_000_000,
+                }),
+                recent_dm_window_ms: u64::try_from(
+                    connect::reconnector::DEFAULT_RECENT_DM_WINDOW.as_millis(),
+                )
+                .unwrap_or(u64::MAX),
+                online_reconnector_wake: Arc::new(tokio::sync::Notify::new()),
+            }
+        };
+
+        // 1. Fresh contact is eligible.
+        assert!(
+            make_handoff(base_cand.clone())
+                .is_r1_eligible(machine_id)
+                .await
+        );
+
+        // 2. Stale/dead contact (expired announcement + no live presence), revoked,
+        //    denied, or suppressed must NOT qualify for the short R1 cooldown.
+        let mut stale = base_cand.clone();
+        stale.announced_at = 1_699_990_000;
+        stale.last_seen = 1_699_990_000;
+        stale.has_live_presence = false;
+        assert!(!make_handoff(stale.clone()).is_r1_eligible(machine_id).await);
+
+        let mut revoked = base_cand.clone();
+        revoked.is_revoked = true;
+        assert!(!make_handoff(revoked).is_r1_eligible(machine_id).await);
+
+        let mut denied = base_cand.clone();
+        denied.is_denied = true;
+        assert!(!make_handoff(denied).is_r1_eligible(machine_id).await);
+
+        let mut suppressed = base_cand.clone();
+        suppressed.is_suppressed = true;
+        assert!(!make_handoff(suppressed).is_r1_eligible(machine_id).await);
+
+        // 3. Driving `schedule_reconnect_with_backend` on the stale contact keeps
+        //    `active_reconnects` held for the full 60 s cooldown (> 80 s total).
+        let epoch = tokio::time::Instant::now();
+        let active_reconnects: ReconnectTracker =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let machine_cache = Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let stale_handoff = R1ReconnectHandoff {
+            peer_source: Arc::new(StaticPeerSource { cand: stale }),
+            clock: Arc::new(PausedClock {
+                epoch,
+                unix_base: 1_700_000_000,
+            }),
+            recent_dm_window_ms: u64::try_from(
+                connect::reconnector::DEFAULT_RECENT_DM_WINDOW.as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            online_reconnector_wake: Arc::new(tokio::sync::Notify::new()),
+        };
+        schedule_reconnect_with_backend(
+            Arc::new(FastFailBackend::new()),
+            machine_cache,
+            shutdown.clone(),
+            machine_id.0,
+            Arc::clone(&active_reconnects),
+            Some(stale_handoff),
+        );
+
+        let mut released_at = None;
+        for _ in 0..120 {
+            if !active_reconnects
+                .lock()
+                .expect("lock")
+                .contains_key(&machine_id.0)
+            {
+                released_at = Some(epoch.elapsed());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        shutdown.cancel();
+        let released = released_at.expect("stale reconnect must finish within 120 s");
+        assert!(
+            released >= RECONNECT_FAILURE_COOLDOWN + std::time::Duration::from_secs(20),
+            "stale contact must retain full 60 s cooldown after ladder (released at {released:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_reconnect_peer_source_blocks_r1_handoff_when_sibling_agent_revoked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_dir(dir.path().join("peers"))
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("agent");
+
+        let network = agent.network().expect("network");
+        let machine = identity::MachineKeypair::generate().expect("machine");
+        let trusted_sibling = identity::AgentKeypair::generate().expect("trusted");
+        let revoked_sibling = identity::AgentKeypair::generate().expect("revoked");
+        let now_secs = dm::now_unix_ms() / 1000;
+
+        let make_discovered = |aid: identity::AgentId| DiscoveredAgent {
+            self_name: None,
+            cert_digest: None,
+            agent_id: aid,
+            machine_id: machine.machine_id(),
+            user_id: None,
+            addresses: vec!["127.0.0.1:19998".parse().expect("addr")],
+            announced_at: now_secs,
+            last_seen: now_secs,
+            machine_public_key: machine.public_key().as_bytes().to_vec(),
+            nat_type: Some("FullCone".to_string()),
+            can_receive_direct: Some(true),
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: Vec::new(),
+            relay_candidates: Vec::new(),
+            cert_not_after: None,
+            agent_certificate: None,
+            agent_public_key: Vec::new(),
+        };
+
+        agent
+            .insert_discovered_agent_for_testing(make_discovered(trusted_sibling.agent_id()))
+            .await;
+        agent
+            .insert_discovered_agent_for_testing(make_discovered(revoked_sibling.agent_id()))
+            .await;
+        {
+            let mut contacts = agent.contact_store.write().await;
+            contacts.add(contacts::Contact {
+                agent_id: trusted_sibling.agent_id(),
+                trust_level: contacts::TrustLevel::Trusted,
+                label: None,
+                added_at: now_secs,
+                last_seen: Some(now_secs),
+                identity_type: contacts::IdentityType::Known,
+                machines: Vec::new(),
+                dm_capabilities: None,
+            });
+        }
+        network.record_transport_disconnect_if_clear(machine.machine_id().0);
+
+        let handoff = R1ReconnectHandoff {
+            peer_source: std::sync::Arc::new(agent.build_reconnect_peer_source(
+                std::sync::Arc::clone(network),
+                connect::reconnector::DEFAULT_RECENT_DM_WINDOW,
+            )),
+            clock: std::sync::Arc::new(connect::reconnector::SystemReconnectClock::new()),
+            recent_dm_window_ms: u64::try_from(
+                connect::reconnector::DEFAULT_RECENT_DM_WINDOW.as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            online_reconnector_wake: std::sync::Arc::clone(&agent.online_reconnector_wake),
+        };
+
+        assert!(
+            handoff.is_r1_eligible(machine.machine_id()).await,
+            "fresh trusted contact with transport disconnect must be R1-eligible"
+        );
+
+        assert!(agent.revocation_set().write().await.union_bundle_retired(&[
+            revocation::AgentMachineBinding {
+                agent: revoked_sibling.agent_id(),
+                machine: machine.machine_id(),
+                move_epoch: 1,
+            }
+        ]));
+
+        assert!(
+            !handoff.is_r1_eligible(machine.machine_id()).await,
+            "revoked sibling agent on same machine must fail-closed R1 eligibility"
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_send_failure_wakes_online_reconnector() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_dir(dir.path().join("peers"))
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("agent");
+
+        let wake = std::sync::Arc::clone(&agent.online_reconnector_wake);
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        let peer = identity::AgentId([0x44; 32]);
+        let err = agent
+            .send_direct_with_config(
+                &peer,
+                b"wake-check".to_vec(),
+                dm::DmSendConfig {
+                    require_durable_app_ack: true,
+                    ..dm::DmSendConfig::default()
+                },
+            )
+            .await
+            .expect_err("unknown peer durable send must fail");
+        assert!(matches!(err, dm::DmError::RecipientKeyUnavailable(_)));
+        tokio::time::timeout(std::time::Duration::from_millis(200), notified)
+            .await
+            .expect("failing durable send must notify online_reconnector_wake");
     }
 
     /// A peer rejected by pinned-bootstrap policy must stay disconnected for
@@ -55682,6 +58231,738 @@ mod tests {
             let _ = agent.shutdown().await;
         }
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn peerless_rebootstrap_loop_redials_seed_once_bounded_redial_clears() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let seed = build_isolated_loopback_agent(dir.path(), "seed").await;
+        let seed_addr = normalize_loopback_addr(
+            seed.network()
+                .expect("seed net")
+                .bound_addr()
+                .await
+                .expect("seed bound"),
+        );
+        let node_dir = dir.path().join("node");
+        let node = Agent::builder()
+            .with_identity_dir(&node_dir)
+            .with_machine_key(node_dir.join("machine.key"))
+            .with_agent_key_path(node_dir.join("agent.key"))
+            .with_agent_cert_path(node_dir.join("agent.cert"))
+            .with_contact_store_path(node_dir.join("contacts.json"))
+            .with_peer_cache_dir(node_dir.join("peers"))
+            .with_network_config(network::NetworkConfig {
+                bootstrap_nodes: vec![seed_addr],
+                ..loopback_network_config()
+            })
+            .build()
+            .await
+            .expect("node");
+        let node_net = node.network().expect("node net").clone();
+
+        let placeholder_peer = [0x42; 32];
+        node.active_reconnects
+            .lock()
+            .expect("active_reconnects lock")
+            .insert(placeholder_peer, tokio::spawn(std::future::pending::<()>()));
+        let loop_handle = tokio::spawn(run_peerless_bootstrap_loop(
+            std::sync::Arc::clone(&node_net),
+            None,
+            std::sync::Arc::clone(&node.active_reconnects),
+            std::sync::Arc::clone(&node.bootstrap_dial_state),
+            std::time::Duration::from_millis(50),
+            node.shutdown_token.clone(),
+        ));
+
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            node_net.connected_peers().await.is_empty(),
+            "loop must not dial bootstrap seeds while bounded redial is active",
+        );
+
+        let placeholder_handle = node
+            .active_reconnects
+            .lock()
+            .expect("active_reconnects lock")
+            .remove(&placeholder_peer);
+        if let Some(handle) = placeholder_handle {
+            handle.abort();
+        }
+
+        let seed_peer = ant_quic::PeerId(seed.machine_id().0);
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(10) * test_time_multiplier();
+        loop {
+            if node_net.is_connected(&seed_peer).await {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "peerless node did not re-dial its configured bootstrap seed",
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        node.shutdown().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), loop_handle)
+            .await
+            .expect("re-bootstrap loop stops on shutdown")
+            .expect("re-bootstrap loop join");
+        seed.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_bootstrap_redials_produce_one_dial_per_seed() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let seed_a = build_isolated_loopback_agent(dir.path(), "seed-a").await;
+        let seed_b = build_isolated_loopback_agent(dir.path(), "seed-b").await;
+        let seed_a_addr = normalize_loopback_addr(
+            seed_a
+                .network()
+                .expect("seed_a net")
+                .bound_addr()
+                .await
+                .expect("seed_a bound"),
+        );
+        let seed_b_addr = normalize_loopback_addr(
+            seed_b
+                .network()
+                .expect("seed_b net")
+                .bound_addr()
+                .await
+                .expect("seed_b bound"),
+        );
+        let node_dir = dir.path().join("node");
+        let node = std::sync::Arc::new(
+            Agent::builder()
+                .with_identity_dir(&node_dir)
+                .with_machine_key(node_dir.join("machine.key"))
+                .with_agent_key_path(node_dir.join("agent.key"))
+                .with_agent_cert_path(node_dir.join("agent.cert"))
+                .with_contact_store_path(node_dir.join("contacts.json"))
+                .with_peer_cache_dir(node_dir.join("peers"))
+                .with_network_config(network::NetworkConfig {
+                    bootstrap_nodes: vec![seed_a_addr, seed_b_addr],
+                    ..loopback_network_config()
+                })
+                .build()
+                .await
+                .expect("node"),
+        );
+        let node_net = node.network().expect("node net").clone();
+        let seeds = vec![seed_a_addr, seed_b_addr];
+        let stop = node.shutdown_token.clone();
+        let reset_rx = node.bootstrap_dial_state.subscribe_reset();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        node.bootstrap_dial_state
+            .set_in_flight_gate((entered_tx, release_rx));
+
+        let caller_node = std::sync::Arc::clone(&node);
+        let caller_net = std::sync::Arc::clone(&node_net);
+        let caller_seeds = seeds.clone();
+        let caller_stop = stop.clone();
+        let caller1 = tokio::spawn(async move {
+            caller_node
+                .connect_bootstrap_happy_eyeballs(&caller_net, &caller_seeds, &caller_stop)
+                .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .expect("caller 1 entered single-flight guard")
+            .expect("entered signal");
+
+        let skipped = Agent::dial_bootstrap_single_flight(
+            &node_net,
+            &seeds,
+            &stop,
+            &node.bootstrap_dial_state,
+        )
+        .await;
+        assert!(
+            skipped.is_none(),
+            "concurrent entry must skip while another bootstrap dial is in flight",
+        );
+
+        let (dup_ok, dup_failed) = node
+            .connect_bootstrap_happy_eyeballs(&node_net, &seeds, &stop)
+            .await;
+        assert!(dup_ok.is_empty());
+        assert!(dup_failed.is_empty());
+        assert!(
+            node.bootstrap_dial_state.has_pending_redial(),
+            "external re-dial contention must record coalesced pending_redial",
+        );
+
+        let _ = release_tx.send(());
+        let (connected, failed) = tokio::time::timeout(
+            std::time::Duration::from_secs(15) * test_time_multiplier(),
+            caller1,
+        )
+        .await
+        .expect("caller 1 finished")
+        .expect("caller 1 join");
+
+        assert_eq!(connected.len(), 2);
+        assert!(failed.is_empty());
+        assert!(
+            !node.bootstrap_dial_state.has_pending_redial(),
+            "successful in-flight round must clear pending_redial",
+        );
+        assert_eq!(node.bootstrap_dial_state.dial_count(&seed_a_addr), 1);
+        assert_eq!(node.bootstrap_dial_state.dial_count(&seed_b_addr), 1);
+        assert_eq!(node.bootstrap_dial_state.total_dials(), 2);
+        assert!(reset_rx.has_changed().expect("reset watch remains open"));
+        assert!(node.bootstrap_dial_state.in_flight.try_lock().is_ok());
+
+        node.shutdown().await;
+        seed_a.shutdown().await;
+        seed_b.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn join_phase2_bootstrap_serializes_behind_in_flight_dial() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let seed = build_isolated_loopback_agent(dir.path(), "seed").await;
+        let seed_addr = normalize_loopback_addr(
+            seed.network()
+                .expect("seed net")
+                .bound_addr()
+                .await
+                .expect("seed bound"),
+        );
+        let node_dir = dir.path().join("node");
+        let node = std::sync::Arc::new(
+            Agent::builder()
+                .with_identity_dir(&node_dir)
+                .with_machine_key(node_dir.join("machine.key"))
+                .with_agent_key_path(node_dir.join("agent.key"))
+                .with_agent_cert_path(node_dir.join("agent.cert"))
+                .with_contact_store_path(node_dir.join("contacts.json"))
+                .with_peer_cache_dir(node_dir.join("peers"))
+                .with_network_config(network::NetworkConfig {
+                    bootstrap_nodes: vec![seed_addr],
+                    ..loopback_network_config()
+                })
+                .build()
+                .await
+                .expect("node"),
+        );
+        let node_net = node.network().expect("node net").clone();
+        let stop = node.shutdown_token.clone();
+
+        let guard = node.bootstrap_dial_state.in_flight.lock().await;
+
+        let join_node = std::sync::Arc::clone(&node);
+        let join_net = std::sync::Arc::clone(&node_net);
+        let join_stop = stop.clone();
+        let join_handle = tokio::spawn(async move {
+            let mut candidates = gossip::join_seeds::JoinCandidates::default();
+            join_node
+                .join_phase2_bootstrap(&join_net, &[seed_addr], &mut candidates, 1, &join_stop)
+                .await;
+            candidates
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            node.bootstrap_dial_state.total_dials(),
+            0,
+            "join_phase2_bootstrap must wait for in_flight rather than double-dialing or skipping",
+        );
+
+        drop(guard);
+        let candidates = tokio::time::timeout(
+            std::time::Duration::from_secs(15) * test_time_multiplier(),
+            join_handle,
+        )
+        .await
+        .expect("join_phase2_bootstrap finished after lock release")
+        .expect("join_phase2_bootstrap task");
+
+        let seed_peer = ant_quic::PeerId(seed.machine_id().0);
+        assert!(
+            node_net.is_connected(&seed_peer).await,
+            "serialized join_phase2_bootstrap must connect to the seed",
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(node.bootstrap_dial_state.dial_count(&seed_addr), 1);
+
+        let _held = node.bootstrap_dial_state.in_flight.lock().await;
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let (ok, failed) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            Agent::dial_bootstrap_serialized(
+                &node_net,
+                &[seed_addr],
+                &cancelled,
+                &node.bootstrap_dial_state,
+            ),
+        )
+        .await
+        .expect("cancelled serialized dial must return immediately");
+        assert!(ok.is_empty());
+        assert!(failed.is_empty());
+        drop(_held);
+
+        node.shutdown().await;
+        seed.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn peerless_staged_bootstrap_dials_443_before_other_ports() {
+        let addr_443_a: std::net::SocketAddr = "127.0.0.1:443".parse().expect("443 a");
+        let addr_443_b: std::net::SocketAddr = "127.0.0.2:443".parse().expect("443 b");
+        let addr_5483_a: std::net::SocketAddr = "127.0.0.1:5483".parse().expect("5483 a");
+        let addr_5483_b: std::net::SocketAddr = "127.0.0.2:5483".parse().expect("5483 b");
+        let mixed = [addr_443_a, addr_5483_a, addr_443_b, addr_5483_b];
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut batches_443_ok: Vec<Vec<std::net::SocketAddr>> = Vec::new();
+        let (ok, failed) = dial_bootstrap_staged_with(&mixed, &stop, |batch| {
+            batches_443_ok.push(batch);
+            async move {
+                (
+                    vec![(addr_443_a, ant_quic::PeerId([1u8; 32]))],
+                    vec![addr_443_b],
+                )
+            }
+        })
+        .await;
+        assert_eq!(batches_443_ok, vec![vec![addr_443_a, addr_443_b]]);
+        assert_eq!(ok.len(), 1);
+        assert_eq!(failed, vec![addr_443_b]);
+
+        let mut batches_fallback: Vec<Vec<std::net::SocketAddr>> = Vec::new();
+        let (ok, failed) = dial_bootstrap_staged_with(&mixed, &stop, |batch| {
+            let is_first = batches_fallback.is_empty();
+            batches_fallback.push(batch.clone());
+            async move {
+                if is_first {
+                    (Vec::new(), batch)
+                } else {
+                    (
+                        vec![(addr_5483_a, ant_quic::PeerId([2u8; 32]))],
+                        vec![addr_5483_b],
+                    )
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            batches_fallback,
+            vec![vec![addr_443_a, addr_443_b], vec![addr_5483_a, addr_5483_b]]
+        );
+        assert_eq!(ok.len(), 1);
+        assert_eq!(failed, vec![addr_443_a, addr_443_b, addr_5483_b]);
+
+        let cancel_stop = tokio_util::sync::CancellationToken::new();
+        let mut batches_cancelled: Vec<Vec<std::net::SocketAddr>> = Vec::new();
+        let _ = dial_bootstrap_staged_with(&mixed, &cancel_stop, |batch| {
+            batches_cancelled.push(batch.clone());
+            let tok = cancel_stop.clone();
+            async move {
+                tok.cancel();
+                (Vec::new(), batch)
+            }
+        })
+        .await;
+        assert_eq!(batches_cancelled, vec![vec![addr_443_a, addr_443_b]]);
+
+        let only_other = [addr_5483_a, addr_5483_b];
+        let mut batches_other: Vec<Vec<std::net::SocketAddr>> = Vec::new();
+        let (ok, failed) = dial_bootstrap_staged_with(&only_other, &stop, |batch| {
+            batches_other.push(batch.clone());
+            async move {
+                let connected = batch
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, a)| (a, ant_quic::PeerId([u8::try_from(i + 3).unwrap_or(3); 32])))
+                    .collect();
+                (connected, Vec::new())
+            }
+        })
+        .await;
+        assert_eq!(batches_other, vec![vec![addr_5483_a, addr_5483_b]]);
+        assert_eq!(ok.len(), 2);
+        assert!(failed.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peerless_loop_backoff_doubles_caps_and_resets_on_notification() {
+        let dial_state = std::sync::Arc::new(BootstrapDialState::new());
+        dial_state.set_test_disable_jitter(true);
+        let active_reconnects: ReconnectTracker =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (tick_tx, mut tick_rx) = tokio::sync::mpsc::unbounded_channel::<tokio::time::Instant>();
+
+        let loop_handle = tokio::spawn(run_peerless_bootstrap_loop_driver(
+            active_reconnects,
+            std::sync::Arc::clone(&dial_state),
+            PEERLESS_REBOOTSTRAP_INITIAL_DELAY,
+            stop.clone(),
+            {
+                let connected = std::sync::Arc::clone(&connected);
+                move || {
+                    let has_peers = connected.load(std::sync::atomic::Ordering::Acquire);
+                    async move { has_peers }
+                }
+            },
+            move || {
+                let tx = tick_tx.clone();
+                async move {
+                    let _ = tx.send(tokio::time::Instant::now());
+                    PeerlessRoundOutcome::Failed
+                }
+            },
+        ));
+
+        let mut prev = tokio::time::Instant::now();
+        for expected_secs in [60u64, 120, 240, 480, 600, 600] {
+            let next = tokio::time::timeout(
+                std::time::Duration::from_secs(expected_secs + 1),
+                tick_rx.recv(),
+            )
+            .await
+            .expect("backoff tick arrived")
+            .expect("tick timestamp");
+            assert_eq!(next - prev, std::time::Duration::from_secs(expected_secs));
+            prev = next;
+        }
+
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        assert!(tick_rx.try_recv().is_err());
+        dial_state.notify_success();
+        tokio::task::yield_now().await;
+        assert!(
+            tick_rx.try_recv().is_err(),
+            "notify_success must reset backoff without firing an immediate dial",
+        );
+
+        let after_reset = tokio::time::timeout(std::time::Duration::from_secs(61), tick_rx.recv())
+            .await
+            .expect("reset tick arrived")
+            .expect("reset timestamp");
+        assert_eq!(after_reset - prev, std::time::Duration::from_secs(70));
+        prev = after_reset;
+
+        connected.store(true, std::sync::atomic::Ordering::Release);
+        tokio::time::sleep(std::time::Duration::from_secs(125)).await;
+        assert!(
+            tick_rx.try_recv().is_err(),
+            "connected peers must skip dialing and reset backoff",
+        );
+        connected.store(false, std::sync::atomic::Ordering::Release);
+
+        let after_peer_drop =
+            tokio::time::timeout(std::time::Duration::from_secs(61), tick_rx.recv())
+                .await
+                .expect("post-connected reset tick arrived")
+                .expect("post-connected timestamp");
+        assert_eq!(after_peer_drop - prev, std::time::Duration::from_secs(180),);
+
+        stop.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), loop_handle)
+            .await
+            .expect("loop stops on cancel")
+            .expect("loop join");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn external_redial_coalesces_followup_when_in_flight_loop_round_fails() {
+        let dial_state = std::sync::Arc::new(BootstrapDialState::new());
+        dial_state.set_test_disable_jitter(true);
+        let active_reconnects: ReconnectTracker =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let round_num = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered_slot: std::sync::Arc<
+            std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let gate_slot: std::sync::Arc<
+            std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<PeerlessRoundOutcome>>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (tick_tx, mut tick_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(usize, tokio::time::Instant)>();
+
+        let loop_handle = tokio::spawn(run_peerless_bootstrap_loop_driver(
+            active_reconnects,
+            std::sync::Arc::clone(&dial_state),
+            PEERLESS_REBOOTSTRAP_INITIAL_DELAY,
+            stop.clone(),
+            || async { false },
+            {
+                let state = std::sync::Arc::clone(&dial_state);
+                let round_num = std::sync::Arc::clone(&round_num);
+                let entered_slot = std::sync::Arc::clone(&entered_slot);
+                let gate_slot = std::sync::Arc::clone(&gate_slot);
+                move || {
+                    let state = std::sync::Arc::clone(&state);
+                    let round_num = std::sync::Arc::clone(&round_num);
+                    let entered_slot = std::sync::Arc::clone(&entered_slot);
+                    let gate_slot = std::sync::Arc::clone(&gate_slot);
+                    let tx = tick_tx.clone();
+                    async move {
+                        let idx = round_num.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                        let guard = state
+                            .in_flight
+                            .try_lock()
+                            .expect("loop round must acquire in_flight");
+                        state.clear_pending_redial();
+                        let _ = tx.send((idx, tokio::time::Instant::now()));
+                        let entered = entered_slot.lock().expect("entered lock").take();
+                        if let Some(entered_tx) = entered {
+                            let _ = entered_tx.send(());
+                        }
+                        let rx = gate_slot.lock().expect("gate lock").take();
+                        let outcome = if let Some(rx) = rx {
+                            rx.await.expect("gate outcome")
+                        } else {
+                            PeerlessRoundOutcome::Failed
+                        };
+                        if matches!(outcome, PeerlessRoundOutcome::Connected) {
+                            state.notify_success();
+                        }
+                        drop(guard);
+                        outcome
+                    }
+                }
+            },
+        ));
+
+        let t0 = tokio::time::Instant::now();
+        let (r1, t1) = tokio::time::timeout(std::time::Duration::from_secs(61), tick_rx.recv())
+            .await
+            .expect("round 1")
+            .expect("r1 tick");
+        assert_eq!(r1, 1);
+        assert_eq!(t1 - t0, std::time::Duration::from_secs(60));
+
+        let (r2, t2) = tokio::time::timeout(std::time::Duration::from_secs(121), tick_rx.recv())
+            .await
+            .expect("round 2")
+            .expect("r2 tick");
+        assert_eq!(r2, 2);
+        assert_eq!(t2 - t1, std::time::Duration::from_secs(120));
+
+        let (r3_entered_tx, r3_entered_rx) = tokio::sync::oneshot::channel();
+        let (r3_release_tx, r3_release_rx) = tokio::sync::oneshot::channel();
+        *entered_slot.lock().expect("entered lock") = Some(r3_entered_tx);
+        *gate_slot.lock().expect("gate lock") = Some(r3_release_rx);
+
+        let (r3, t3) = tokio::time::timeout(std::time::Duration::from_secs(241), tick_rx.recv())
+            .await
+            .expect("round 3")
+            .expect("r3 tick");
+        assert_eq!(r3, 3);
+        assert_eq!(t3 - t2, std::time::Duration::from_secs(240));
+        r3_entered_rx.await.expect("round 3 entered in_flight");
+        assert!(dial_state.in_flight.try_lock().is_err());
+
+        dial_state.request_pending_redial();
+        dial_state.request_pending_redial();
+        assert!(dial_state.has_pending_redial());
+
+        let _ = r3_release_tx.send(PeerlessRoundOutcome::Failed);
+        let (r4, t4) = tokio::time::timeout(std::time::Duration::from_secs(1), tick_rx.recv())
+            .await
+            .expect("coalesced follow-up round 4 ran immediately")
+            .expect("r4 tick");
+        assert_eq!(r4, 4);
+        assert_eq!(t4 - t3, std::time::Duration::ZERO);
+        assert!(!dial_state.has_pending_redial());
+
+        tokio::time::sleep(std::time::Duration::from_secs(59)).await;
+        assert!(
+            tick_rx.try_recv().is_err(),
+            "multiple external skips must coalesce into a single follow-up round",
+        );
+
+        let (r5_entered_tx, r5_entered_rx) = tokio::sync::oneshot::channel();
+        let (r5_release_tx, r5_release_rx) = tokio::sync::oneshot::channel();
+        *entered_slot.lock().expect("entered lock") = Some(r5_entered_tx);
+        *gate_slot.lock().expect("gate lock") = Some(r5_release_rx);
+
+        let (r5, t5) = tokio::time::timeout(std::time::Duration::from_secs(5), tick_rx.recv())
+            .await
+            .expect("round 5 ran after reset 60s backoff")
+            .expect("r5 tick");
+        assert_eq!(r5, 5);
+        assert_eq!(t5 - t4, std::time::Duration::from_secs(60));
+        r5_entered_rx.await.expect("round 5 entered in_flight");
+
+        dial_state.request_pending_redial();
+        let _ = r5_release_tx.send(PeerlessRoundOutcome::Connected);
+
+        tokio::time::sleep(std::time::Duration::from_secs(59)).await;
+        assert!(!dial_state.has_pending_redial());
+        assert!(
+            tick_rx.try_recv().is_err(),
+            "successful in-flight round must clear pending_redial with no follow-up",
+        );
+
+        stop.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), loop_handle)
+            .await
+            .expect("loop stops on cancel")
+            .expect("loop join");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn join_network_spawns_peerless_loop_and_recovers_gossip_overlay() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+
+        let solo = build_isolated_loopback_agent(dir.path(), "solo").await;
+        solo.join_network().await.expect("solo join");
+        assert!(
+            !solo
+                .peerless_rebootstrap_started
+                .load(std::sync::atomic::Ordering::Acquire),
+            "empty bootstrap_nodes must not spawn peerless bootstrap loop",
+        );
+        assert_eq!(solo.bootstrap_dial_state.reset_subscriber_count(), 0);
+        solo.shutdown().await;
+
+        let seed1 = build_isolated_loopback_agent(dir.path(), "seed-1").await;
+        seed1.join_network().await.expect("seed1 join");
+        let seed_addr = normalize_loopback_addr(
+            seed1
+                .network()
+                .expect("seed1 net")
+                .bound_addr()
+                .await
+                .expect("seed1 bound"),
+        );
+        let seed1_peer = ant_quic::PeerId(seed1.machine_id().0);
+
+        let node_dir = dir.path().join("node");
+        let node = Agent::builder()
+            .with_identity_dir(&node_dir)
+            .with_machine_key(node_dir.join("machine.key"))
+            .with_agent_key_path(node_dir.join("agent.key"))
+            .with_agent_cert_path(node_dir.join("agent.cert"))
+            .with_contact_store_path(node_dir.join("contacts.json"))
+            .with_peer_cache_dir(node_dir.join("peers"))
+            .with_network_config(network::NetworkConfig {
+                bootstrap_nodes: vec![seed_addr],
+                ..loopback_network_config()
+            })
+            .build()
+            .await
+            .expect("node");
+        node.bootstrap_dial_state
+            .set_test_initial_delay(std::time::Duration::from_millis(50));
+
+        node.join_network().await.expect("node join");
+        assert!(
+            node.peerless_rebootstrap_started
+                .load(std::sync::atomic::Ordering::Acquire),
+            "non-empty bootstrap_nodes must spawn peerless bootstrap loop",
+        );
+        let sub_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while node.bootstrap_dial_state.reset_subscriber_count() != 1 {
+            assert!(
+                tokio::time::Instant::now() < sub_deadline,
+                "peerless loop task did not subscribe to reset_tx",
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let node_net = node.network().expect("node net").clone();
+        assert!(node_net.is_connected(&seed1_peer).await);
+        let dials_after_join = node.bootstrap_dial_state.dial_count(&seed_addr);
+        assert!(dials_after_join >= 1);
+
+        let hold_peer = [0x99; 32];
+        node.active_reconnects
+            .lock()
+            .expect("active_reconnects lock")
+            .insert(hold_peer, tokio::spawn(std::future::pending::<()>()));
+
+        seed1.shutdown().await;
+        drop(seed1);
+
+        let drop_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(10) * test_time_multiplier();
+        while !node_net.connected_peers().await.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < drop_deadline,
+                "node did not drop to zero connected peers after seed1 shutdown",
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let seed2_dir = dir.path().join("seed-2");
+        let seed2 = Agent::builder()
+            .with_identity_dir(&seed2_dir)
+            .with_machine_key(seed2_dir.join("machine.key"))
+            .with_agent_key_path(seed2_dir.join("agent.key"))
+            .with_agent_cert_path(seed2_dir.join("agent.cert"))
+            .with_contact_store_path(seed2_dir.join("contacts.json"))
+            .with_peer_cache_dir(seed2_dir.join("peers"))
+            .with_network_config(network::NetworkConfig {
+                bind_addr: Some(seed_addr),
+                ..loopback_network_config()
+            })
+            .build()
+            .await
+            .expect("seed2");
+        seed2.join_network().await.expect("seed2 join");
+        let seed2_ant_peer = ant_quic::PeerId(seed2.machine_id().0);
+        let seed2_gossip_peer = saorsa_gossip_types::PeerId::new(seed2.machine_id().0);
+
+        let drained: Vec<tokio::task::JoinHandle<()>> = {
+            let mut tracker = node
+                .active_reconnects
+                .lock()
+                .expect("active_reconnects lock");
+            tracker.drain().map(|(_, handle)| handle).collect()
+        };
+        for handle in drained {
+            handle.abort();
+        }
+
+        let membership = node
+            .gossip_runtime
+            .as_ref()
+            .expect("gossip runtime")
+            .membership();
+        let recover_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(15) * test_time_multiplier();
+        loop {
+            let late: Vec<tokio::task::JoinHandle<()>> = {
+                let mut tracker = node
+                    .active_reconnects
+                    .lock()
+                    .expect("active_reconnects lock");
+                tracker.drain().map(|(_, handle)| handle).collect()
+            };
+            for handle in late {
+                handle.abort();
+            }
+
+            let reconnected = node_net.is_connected(&seed2_ant_peer).await;
+            let redialed = node.bootstrap_dial_state.dial_count(&seed_addr) > dials_after_join;
+            let joined = membership.active_view().contains(&seed2_gossip_peer);
+            if reconnected && redialed && joined {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < recover_deadline,
+                "peerless node did not recover connection and HyParView overlay \
+                 (reconnected={reconnected}, redialed={redialed}, joined={joined})",
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        node.shutdown().await;
+        seed2.shutdown().await;
+    }
 }
 #[test]
 fn agent_shard_topic_is_deterministic() {
@@ -58972,6 +62253,270 @@ mod peer_connected_handler_integration_tests {
              so the proactive-reconnect candidate loop finds a non-empty dial set"
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_connected_warms_reverse_ack_for_verified_same_owner_not_in_contacts() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let owner = identity::UserKeypair::generate().expect("owner");
+        let owner_user_id = owner.user_id();
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+
+        let bob = Agent::builder()
+            .with_machine_key(dir.path().join("bob-machine.key"))
+            .with_agent_key_path(dir.path().join("bob-agent.key"))
+            .with_agent_cert_path(dir.path().join("bob-agent.cert"))
+            .with_user_key_path(dir.path().join("bob-user.key"))
+            .with_contact_store_path(dir.path().join("bob-contacts.json"))
+            .with_identity_dir(dir.path().join("bob-id"))
+            .with_peer_cache_dir(dir.path().join("bob-peers"))
+            .with_peer_cache_disabled()
+            .with_network_config(network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                ..network::NetworkConfig::default()
+            })
+            .build()
+            .await
+            .expect("bob");
+
+        let now_secs = dm::now_unix_ms() / 1000;
+        let now_ms = now_secs.saturating_mul(1000);
+        let devices = std::sync::Arc::new(
+            owner_sync::OwnerSyncStore::load(dir.path())
+                .await
+                .expect("device store"),
+        );
+        let bob_machine_id = MachineId(bob.machine_id().0);
+        devices
+            .enroll(
+                owner_sync::OwnerEnrollment::sign(bob_machine_id, &owner, now_ms, None)
+                    .expect("enroll bob"),
+            )
+            .await
+            .expect("store enroll bob");
+        let bob_cert = identity::AgentCertificate::issue(&owner, bob.identity.agent_keypair())
+            .expect("bob cert");
+
+        let unenrolled_agent_kp = identity::AgentKeypair::generate().expect("unenrolled agent");
+        let unenrolled_machine_kp =
+            identity::MachineKeypair::generate().expect("unenrolled machine");
+        let unenrolled_cert = identity::AgentCertificate::issue(&owner, &unenrolled_agent_kp)
+            .expect("unenrolled cert");
+
+        let alice = Agent::builder()
+            .with_machine_key(dir.path().join("alice-machine.key"))
+            .with_agent_key_path(dir.path().join("alice-agent.key"))
+            .with_agent_cert_path(dir.path().join("alice-agent.cert"))
+            .with_contact_store_path(dir.path().join("alice-contacts.json"))
+            .with_identity_dir(dir.path().join("alice-id"))
+            .with_peer_cache_dir(dir.path().join("alice-peers"))
+            .with_user_key(owner)
+            .with_peer_cache_disabled()
+            .with_network_config(network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                ..network::NetworkConfig::default()
+            })
+            .build()
+            .await
+            .expect("alice");
+
+        alice.owner_trust.install_device_store(devices);
+
+        dm_inbox::record_authenticated_machine_binding(
+            &alice.authenticated_machine_bindings,
+            bob.agent_id(),
+            bob_machine_id,
+            now_secs,
+        )
+        .await;
+        alice.identity_discovery_cache.write().await.insert(
+            bob.agent_id(),
+            DiscoveredAgent {
+                agent_id: bob.agent_id(),
+                machine_id: bob_machine_id,
+                user_id: Some(owner_user_id),
+                addresses: Vec::new(),
+                announced_at: now_secs,
+                last_seen: now_secs,
+                machine_public_key: bob
+                    .identity
+                    .machine_keypair()
+                    .public_key()
+                    .as_bytes()
+                    .to_vec(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: bob_cert.not_after(),
+                agent_certificate: Some(bob_cert),
+                cert_digest: None,
+                agent_public_key: bob
+                    .identity
+                    .agent_keypair()
+                    .public_key()
+                    .as_bytes()
+                    .to_vec(),
+                self_name: None,
+            },
+        );
+        assert!(
+            !alice.contact_store.read().await.is_trusted(&bob.agent_id()),
+            "bob must not be a contact"
+        );
+
+        dm_inbox::record_authenticated_machine_binding(
+            &alice.authenticated_machine_bindings,
+            unenrolled_agent_kp.agent_id(),
+            unenrolled_machine_kp.machine_id(),
+            now_secs,
+        )
+        .await;
+        alice.identity_discovery_cache.write().await.insert(
+            unenrolled_agent_kp.agent_id(),
+            DiscoveredAgent {
+                agent_id: unenrolled_agent_kp.agent_id(),
+                machine_id: unenrolled_machine_kp.machine_id(),
+                user_id: Some(owner_user_id),
+                addresses: Vec::new(),
+                announced_at: now_secs,
+                last_seen: now_secs,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: unenrolled_cert.not_after(),
+                agent_certificate: Some(unenrolled_cert),
+                cert_digest: None,
+                agent_public_key: unenrolled_agent_kp.public_key().as_bytes().to_vec(),
+                self_name: None,
+            },
+        );
+
+        let foreign_agent_kp = identity::AgentKeypair::generate().expect("foreign agent");
+        let foreign_machine_kp = identity::MachineKeypair::generate().expect("foreign machine");
+        let foreign_cert = identity::AgentCertificate::issue(&foreign_owner, &foreign_agent_kp)
+            .expect("foreign cert");
+        dm_inbox::record_authenticated_machine_binding(
+            &alice.authenticated_machine_bindings,
+            foreign_agent_kp.agent_id(),
+            foreign_machine_kp.machine_id(),
+            now_secs,
+        )
+        .await;
+        alice.identity_discovery_cache.write().await.insert(
+            foreign_agent_kp.agent_id(),
+            DiscoveredAgent {
+                agent_id: foreign_agent_kp.agent_id(),
+                machine_id: foreign_machine_kp.machine_id(),
+                user_id: Some(foreign_owner.user_id()),
+                addresses: Vec::new(),
+                announced_at: now_secs,
+                last_seen: now_secs,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: foreign_cert.not_after(),
+                agent_certificate: Some(foreign_cert),
+                cert_digest: None,
+                agent_public_key: foreign_agent_kp.public_key().as_bytes().to_vec(),
+                self_name: None,
+            },
+        );
+
+        let alice_net = alice.network().expect("alice network");
+        let bob_net = bob.network().expect("bob network");
+        let alice_addr = {
+            let raw = alice_net.bound_addr().await.expect("alice bound addr");
+            if raw.ip().is_unspecified() {
+                std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    raw.port(),
+                )
+            } else {
+                raw
+            }
+        };
+
+        alice.start_network_event_listener();
+        tokio::task::yield_now().await;
+
+        bob_net
+            .connect_addr(alice_addr)
+            .await
+            .expect("bob must connect to alice");
+
+        let pubsub = alice
+            .gossip_runtime
+            .as_ref()
+            .expect("gossip runtime")
+            .pubsub();
+        let bob_topic_id = dm::dm_inbox_topic(&bob.agent_id());
+        let bob_topic_name = dm_inbox::DmInboxService::inbox_topic_name(&bob.agent_id());
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if pubsub.plumtree_topic_ids().await.contains(&bob_topic_id)
+                && pubsub.is_topic_subscribed(&bob_topic_name).await
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                assert!(
+                    pubsub.plumtree_topic_ids().await.contains(&bob_topic_id),
+                    "PeerConnected must warm dm_inbox_topic(bob) for verified same-owner non-contact"
+                );
+                assert!(
+                    pubsub.is_topic_subscribed(&bob_topic_name).await,
+                    "PeerConnected must subscribe bob inbox topic name"
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        alice
+            .maybe_warm_reverse_ack_topics(
+                &unenrolled_agent_kp.agent_id(),
+                Some(&unenrolled_machine_kp.machine_id()),
+            )
+            .await;
+        assert!(
+            !pubsub
+                .plumtree_topic_ids()
+                .await
+                .contains(&dm::dm_inbox_topic(&unenrolled_agent_kp.agent_id())),
+            "unenrolled peer must not be warmed"
+        );
+
+        alice
+            .maybe_warm_reverse_ack_topics(
+                &foreign_agent_kp.agent_id(),
+                Some(&foreign_machine_kp.machine_id()),
+            )
+            .await;
+        assert!(
+            !pubsub
+                .plumtree_topic_ids()
+                .await
+                .contains(&dm::dm_inbox_topic(&foreign_agent_kp.agent_id())),
+            "foreign-owner peer must not be warmed"
+        );
+
+        bob.shutdown().await;
+        alice.shutdown().await;
+    }
     /// #398: a stale announcement (signed announced_at older than the TTL)
     /// must not refresh discovery caches — echoes of dead peers' announcements
     /// otherwise keep them alive past the reaper forever.
@@ -60913,5 +64458,102 @@ mod announce_blob_consent_tests {
 
         h.observer.abort();
         h.agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn self_announce_does_not_spawn_a_blob_self_fetch() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let user_kp = identity::UserKeypair::generate().expect("user keypair");
+        let agent_kp = identity::AgentKeypair::generate().expect("agent keypair");
+        let now = Agent::unix_timestamp_secs();
+        let cert_v1 =
+            identity::AgentCertificate::issue_with_expiry(&user_kp, &agent_kp, Some(now + 3_600))
+                .expect("initial cert");
+        storage::save_user_keypair_to(&user_kp, dir.path().join("user.key"))
+            .await
+            .expect("save user key");
+        storage::save_agent_keypair_to(&agent_kp, dir.path().join("agent.key"))
+            .await
+            .expect("save agent key");
+        storage::save_agent_certificate_to(&cert_v1, dir.path().join("agent.cert"))
+            .await
+            .expect("save initial cert");
+
+        let config = network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().expect("loopback addr literal")),
+            bootstrap_nodes: Vec::new(),
+            network_id: Some(format!("blob-self-fetch-{}", rand::random::<u32>())),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..network::NetworkConfig::default()
+        };
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_agent_cert_path(dir.path().join("agent.cert"))
+            .with_user_key_path(dir.path().join("user.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .with_network_config(config)
+            .build()
+            .await
+            .expect("loopback agent builds");
+
+        let user_id = Some(user_kp.user_id());
+        let expected_not_after = cert_v1.not_after();
+        let digest_v1 = announce_v3::cert_digest(&user_id, &Some(cert_v1));
+        let own = agent.agent_id();
+
+        agent
+            .start_capability_advert_service()
+            .await
+            .expect("start capability advert service");
+
+        // `publish_identity_announcement` writes only to `identity_discovery_cache`;
+        // `announced_machine_bindings` is populated only when `start_identity_listener`
+        // processes the looped-back V3 announcement past its blob-resolution branch.
+        let pre = agent.announced_machine_bindings.read().await.peek(&own);
+        assert!(
+            pre.is_none(),
+            "announced_machine_bindings must be empty for own agent before announce"
+        );
+
+        agent
+            .announce_identity(true, true)
+            .await
+            .expect("consented announce");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let binding = loop {
+            let observed = agent.announced_machine_bindings.read().await.peek(&own);
+            if let Some(binding) = observed.filter(|b| b.cert_digest == Some(digest_v1)) {
+                break binding;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "identity listener did not process own V3 announcement within 5s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let stats = agent.announce_blob_cache.snapshot();
+        assert_eq!(
+            stats.diagnostics.fetches_spawned, 0,
+            "self-announcement must not spawn a blob self-fetch"
+        );
+        assert_eq!(
+            binding.cert_not_after, expected_not_after,
+            "own V3 announcement must resolve local certificate expiry without a blob fetch"
+        );
+
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let stats_after = agent.announce_blob_cache.snapshot();
+        assert_eq!(
+            stats_after.diagnostics.fetches_spawned, 0,
+            "self-announcement must still have zero spawned blob fetches after 1.5s"
+        );
+
+        agent.shutdown().await;
     }
 }

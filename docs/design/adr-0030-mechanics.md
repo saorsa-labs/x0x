@@ -23,9 +23,13 @@ Key implementation facts (verified on the branch, 2026-08-13):
   binding check → durable-history lookup → dispatch → **history commit
   awaited** → ACK. Commit failure withholds the ACK
   (`src/dm_inbox.rs:1157-1608`).
-- Durable v2 is **at-least-once across restart** (documented on the
-  branch in `dm-over-gossip.md`): the replay cache is memory-only; a
-  restart can re-dispatch an already-committed envelope.
+- Owner decision 2026-12-17 (#2733): durable v2 **never re-emits a
+  committed DM live after restart** (`dm-over-gossip.md`). When the
+  memory-only replay cache is cold, `DurableLogicalRequestLookup::Exact`
+  repopulates `cache.complete_durable` and re-ACKs `Accepted` without
+  re-dispatching; consumers recover via `/history`, `/direct/events?backfill=N`,
+  `/ws/direct?backfill=N`, or the rider inbox, and DM frames carry optional
+  `request_id` and `msg_id` for deduplication.
 
 ---
 
@@ -39,7 +43,7 @@ Required before any slice merges; the full matrix before the 0.38 tag:
 - new(explicit non-strict)→0.37 peer: delivered, `Ok` = level 2.
 - 0.37→new: unchanged v1 delivery both message classes (DM + group).
 - Restart + same `logical_id`/`request_id`: exactly one durable history
-  row (`Duplicate` re-ACK), possible re-dispatch documented.
+  row (`Exact` re-ACK), no live re-emit.
 - Reused `logical_id` with different bytes: 409 `idempotency_conflict`.
 - Consent bootstrap: stranger refused; Known + remove/re-add installs;
   outbox survives sender restart; obligation cleared only by

@@ -2115,8 +2115,8 @@ async fn d20_g1_peer_connected_and_agent_online_wakes_and_rate_limit() {
     );
     let step6_delta = after_nudge[0].next_retry_at_ms - wake_t;
     assert!(
-        (240_000..=360_000).contains(&step6_delta),
-        "expected step-6 backoff ~300s, got {step6_delta}"
+        step6_delta > 0 && step6_delta <= DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS,
+        "expected first post-wake failure bounded to <={DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS}ms, got {step6_delta}"
     );
 
     clock_mono.store(wake_t + 500, Ordering::SeqCst);
@@ -2132,7 +2132,8 @@ async fn d20_g1_peer_connected_and_agent_online_wakes_and_rate_limit() {
         "second wake within 2s must not cause a second pass"
     );
 
-    clock_mono.store(wake_t + DIRECT_SEND_NUDGE_MIN_MS, Ordering::SeqCst);
+    let step7_t = wake_t + DIRECT_SEND_NUDGE_MIN_MS;
+    clock_mono.store(step7_t, Ordering::SeqCst);
     wake_tx
         .send(DirectSendWake::AgentOnline(peer))
         .await
@@ -2140,7 +2141,13 @@ async fn d20_g1_peer_connected_and_agent_online_wakes_and_rate_limit() {
     tokio::task::yield_now().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(transport.calls(), 7, "AgentOnline wakes after 2s window");
-    assert_eq!(outbox.snapshot().await[0].retry_count, 7);
+    let after_second_wake = outbox.snapshot().await;
+    assert_eq!(after_second_wake[0].retry_count, 7);
+    let step7_delta = after_second_wake[0].next_retry_at_ms - step7_t;
+    assert!(
+        (720_000..=1_080_000).contains(&step7_delta),
+        "expected step-7 backoff ~900s on second consecutive wake failure, got {step7_delta}"
+    );
 
     clock_mono.store(wake_t + 2 * DIRECT_SEND_NUDGE_MIN_MS, Ordering::SeqCst);
     wake_tx
@@ -4107,5 +4114,600 @@ async fn d20_expiry_emits_warn_with_fields_and_no_payload() {
     assert!(
         !logs.contains("secret-payload-never-log"),
         "must not log payload bytes: {logs}"
+    );
+}
+
+#[tokio::test]
+async fn transient_sender_network_errors_are_retryable_and_deliver_on_recovery() {
+    for (label, err, expected_code) in [
+        (
+            "no-conn",
+            DmError::NoConnectivity("sender offline".to_string()),
+            "no_connectivity",
+        ),
+        (
+            "pub-fail",
+            DmError::PublishFailed("transient transport failure".to_string()),
+            "publish_failed",
+        ),
+    ] {
+        assert!(is_retryable(&err), "{label} must be retryable");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outbox = outbox_in(&dir);
+        let peer = agent(2);
+        let rid = request_id_for(label, peer);
+        outbox
+            .enqueue(obligation(label, peer, NOW + 60_000), no_record())
+            .await;
+
+        let transport = ScriptedTransport::with(vec![Err(err), Ok(())]);
+        outbox.step(at(NOW, 0), &unknown, &transport).await;
+        let held = outbox.snapshot().await;
+        assert_eq!(held.len(), 1, "{label}: obligation must stay held");
+        assert_eq!(held[0].last_error.as_deref(), Some(expected_code));
+        assert_eq!(status(&outbox, peer, &rid).await.status, "queued");
+
+        let due = held[0].next_retry_at_ms;
+        outbox.step(at(NOW + due, due), &unknown, &transport).await;
+        assert!(outbox.snapshot().await.is_empty());
+        assert_eq!(status(&outbox, peer, &rid).await.status, "delivered");
+    }
+}
+
+#[test]
+fn non_retryable_errors_stay_terminal() {
+    let terminal = [
+        DmError::RecipientRejected {
+            reason: "reject_blocked".to_string(),
+        },
+        DmError::RecipientPairingDenied {
+            denial: crate::key_move::PairingDenial::BindingRevoked,
+        },
+        DmError::RecipientMachineRevoked {
+            machine: peer_machine(),
+        },
+        DmError::IdempotencyConflict("different bytes".to_string()),
+        DmError::RecipientUpgradeRequired {
+            capability: "durable_ack",
+        },
+        DmError::RecipientCapabilityUnavailable {
+            capability: "durable_ack",
+        },
+        DmError::PayloadTooLarge { len: 100, max: 50 },
+        DmError::EnvelopeConstruction("bad key".to_string()),
+    ];
+    for err in &terminal {
+        assert!(!is_retryable(err), "{err:?} must remain non-retryable");
+    }
+}
+
+fn test_discovered_agent(agent_id: AgentId, machine_id: MachineId) -> crate::DiscoveredAgent {
+    let now = now_unix_ms() / 1_000;
+    crate::DiscoveredAgent {
+        agent_id,
+        machine_id,
+        user_id: None,
+        addresses: Vec::new(),
+        announced_at: now,
+        last_seen: now,
+        machine_public_key: Vec::new(),
+        nat_type: None,
+        can_receive_direct: None,
+        is_relay: None,
+        is_coordinator: None,
+        reachable_via: Vec::new(),
+        relay_candidates: Vec::new(),
+        self_name: None,
+        cert_digest: None,
+        cert_not_after: None,
+        agent_certificate: None,
+        agent_public_key: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn peer_connected_wake_falls_back_to_discovery_cache_when_bindings_cold() {
+    let (state, _dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+        .await
+        .expect("test state");
+    let machine_a = MachineId([0x11; 32]);
+    let machine_b = MachineId([0x22; 32]);
+
+    let a_cold_match = AgentId([0x01; 32]);
+    let a_cold_other = AgentId([0x02; 32]);
+    let a_cold_zero = AgentId([0x03; 32]);
+    let a_auth_override = AgentId([0x04; 32]);
+    let a_auth_match = AgentId([0x05; 32]);
+
+    {
+        let discovery = state.agent.identity_discovery_cache();
+        let mut cache = discovery.write().await;
+        for (id, machine) in [
+            (a_cold_match, machine_a),
+            (a_cold_other, machine_b),
+            (a_cold_zero, MachineId([0; 32])),
+            // Discovery says machine_a, but authoritative binding says machine_b.
+            (a_auth_override, machine_a),
+        ] {
+            cache.insert(id, test_discovered_agent(id, machine));
+        }
+    }
+
+    let now_secs = now_unix_ms() / 1_000;
+    crate::dm_inbox::record_authenticated_machine_binding(
+        &state.agent.authenticated_machine_bindings(),
+        a_auth_override,
+        machine_b,
+        now_secs,
+    )
+    .await;
+    crate::dm_inbox::record_authenticated_machine_binding(
+        &state.agent.authenticated_machine_bindings(),
+        a_auth_match,
+        machine_a,
+        now_secs,
+    )
+    .await;
+
+    let transport = AgentDirectSendTransport(&state);
+    let held: HashSet<AgentId> = [
+        a_cold_match,
+        a_cold_other,
+        a_cold_zero,
+        a_auth_override,
+        a_auth_match,
+    ]
+    .into_iter()
+    .collect();
+
+    assert_eq!(
+        transport.agents_on_machine(machine_a, &held, 10).await,
+        vec![a_auth_match, a_cold_match],
+        "warm binding match precedes cold discovery fallback; warm binding overrides stale discovery; zero machine ignored"
+    );
+
+    assert_eq!(
+        transport.agents_on_machine(machine_a, &held, 1).await,
+        vec![a_auth_match],
+        "authenticated binding is kept ahead of lower-AgentId discovery fallback when truncated"
+    );
+
+    assert_eq!(
+        transport
+            .agents_on_machine(MachineId([0; 32]), &held, 10)
+            .await,
+        Vec::<AgentId>::new(),
+        "zero machine_id never matches discovery fallback"
+    );
+}
+
+#[tokio::test]
+async fn agents_on_machine_prioritizes_authenticated_bindings_over_discovery_above_limit() {
+    let (state, _dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+        .await
+        .expect("test state");
+    let machine_a = MachineId([0x33; 32]);
+    let now_secs = now_unix_ms() / 1_000;
+
+    // Lower AgentIds only in discovery cache; higher AgentIds in authenticated bindings.
+    let discovery_only: Vec<AgentId> = (1u8..=20).map(|b| AgentId([b; 32])).collect();
+    {
+        let discovery = state.agent.identity_discovery_cache();
+        let mut cache = discovery.write().await;
+        for &id in &discovery_only {
+            cache.insert(id, test_discovered_agent(id, machine_a));
+        }
+    }
+
+    let auth_first_25: Vec<AgentId> = (0x80u8..0x99).map(|b| AgentId([b; 32])).collect();
+    for &id in &auth_first_25 {
+        crate::dm_inbox::record_authenticated_machine_binding(
+            &state.agent.authenticated_machine_bindings(),
+            id,
+            machine_a,
+            now_secs,
+        )
+        .await;
+    }
+
+    let transport = AgentDirectSendTransport(&state);
+
+    // Case A: 20 discovery + 25 authenticated (45 > limit 32) -> all 25 auth first, then lowest 7 discovery.
+    let held_a: HashSet<AgentId> = discovery_only
+        .iter()
+        .chain(auth_first_25.iter())
+        .copied()
+        .collect();
+    let res_a = transport
+        .agents_on_machine(machine_a, &held_a, DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT)
+        .await;
+    let mut expected_a = auth_first_25.clone();
+    expected_a.extend_from_slice(&discovery_only[..DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT - 25]);
+    assert_eq!(res_a.len(), DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT);
+    assert_eq!(res_a, expected_a);
+
+    // Case B: add 15 more authenticated (40 auth + 20 discovery = 60 > 32) -> all 32 are authenticated.
+    let auth_extra_15: Vec<AgentId> = (0x99u8..0xa8).map(|b| AgentId([b; 32])).collect();
+    for &id in &auth_extra_15 {
+        crate::dm_inbox::record_authenticated_machine_binding(
+            &state.agent.authenticated_machine_bindings(),
+            id,
+            machine_a,
+            now_secs,
+        )
+        .await;
+    }
+    let mut all_auth = auth_first_25;
+    all_auth.extend_from_slice(&auth_extra_15);
+    let held_b: HashSet<AgentId> = discovery_only
+        .iter()
+        .chain(all_auth.iter())
+        .copied()
+        .collect();
+    let res_b = transport
+        .agents_on_machine(machine_a, &held_b, DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT)
+        .await;
+    assert_eq!(res_b.len(), DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT);
+    assert_eq!(res_b, all_auth[..DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT]);
+
+    // Case C: limit == 0 returns empty.
+    assert!(transport
+        .agents_on_machine(machine_a, &held_b, 0)
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn throttled_early_wakes_coalesce_and_fire_after_nudge_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let stranger = agent(9);
+    outbox
+        .enqueue(
+            obligation("coalesce-1", peer, NOW + 20_000_000),
+            no_record(),
+        )
+        .await;
+
+    let transport = ScriptedTransport::with(vec![Err(timeout()), Err(timeout()), Ok(())]);
+
+    let mono = 10_000u64;
+    outbox
+        .step(at(NOW + mono, mono), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 1);
+    let scheduled_due = outbox.snapshot().await[0].next_retry_at_ms;
+    assert!(scheduled_due > mono);
+
+    // First wake fires immediately at `wake_t`, fails fast, and schedules ~5s retry.
+    let wake_t = mono + 100;
+    assert!(
+        outbox
+            .nudge_recipient(&peer, at(NOW + wake_t, wake_t))
+            .await
+    );
+    outbox
+        .step(at(NOW + wake_t, wake_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 2);
+
+    // Multiple wakes inside the 2s throttle window coalesce to one pending nudge.
+    assert!(
+        !outbox
+            .nudge_recipient(&peer, at(NOW + wake_t + 300, wake_t + 300))
+            .await
+    );
+    assert!(
+        !outbox
+            .nudge_recipient(&peer, at(NOW + wake_t + 900, wake_t + 900))
+            .await
+    );
+    // Throttled wake for an agent with no held sends stores no pending nudge.
+    assert!(
+        !outbox
+            .nudge_recipient(&stranger, at(NOW + wake_t + 900, wake_t + 900))
+            .await
+    );
+    {
+        let pending = outbox.inner.pending_nudges();
+        assert_eq!(
+            pending.len(),
+            1,
+            "only one coalesced pending nudge for peer"
+        );
+        assert_eq!(
+            pending.get(&hex::encode(peer.as_bytes())).copied(),
+            Some(wake_t + DIRECT_SEND_NUDGE_MIN_MS)
+        );
+    }
+
+    // Before the 2s window expires, step() does not fire the coalesced nudge.
+    outbox
+        .step(
+            at(
+                NOW + wake_t + DIRECT_SEND_NUDGE_MIN_MS - 1,
+                wake_t + DIRECT_SEND_NUDGE_MIN_MS - 1,
+            ),
+            &unknown,
+            &transport,
+        )
+        .await;
+    assert_eq!(transport.calls(), 2);
+
+    // Once the 2s window expires, step() flushes the coalesced nudge without any further wake.
+    let flush_t = wake_t + DIRECT_SEND_NUDGE_MIN_MS;
+    outbox
+        .step(at(NOW + flush_t, flush_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 3);
+    assert!(outbox.snapshot().await.is_empty());
+    assert!(outbox.inner.pending_nudges().is_empty());
+}
+
+#[tokio::test]
+async fn first_post_wake_failure_bounds_retry_delay_and_resumes_schedule_if_followup_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    outbox
+        .enqueue(
+            obligation("wake-cap-1", peer, NOW + 20_000_000),
+            no_record(),
+        )
+        .await;
+
+    let transport = ScriptedTransport::with((0..8).map(|_| Err(timeout())).collect());
+    let mut mono = 0u64;
+    for _ in 0..5 {
+        outbox
+            .step(at(NOW + mono, mono), &unknown, &transport)
+            .await;
+        mono = outbox.snapshot().await[0].next_retry_at_ms;
+    }
+    assert_eq!(transport.calls(), 5);
+    assert_eq!(outbox.snapshot().await[0].retry_count, 5);
+
+    // Wake arrives before the scheduled step-5 retry; first post-wake failure
+    // keeps retry_count (advancing to 6) but bounds the gap to <= 15s.
+    let wake_t = mono.saturating_sub(50_000);
+    assert!(
+        outbox
+            .nudge_recipient(&peer, at(NOW + wake_t, wake_t))
+            .await
+    );
+    outbox
+        .step(at(NOW + wake_t, wake_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 6);
+    let after_wake = outbox.snapshot().await;
+    assert_eq!(after_wake[0].retry_count, 6);
+    let capped_delta = after_wake[0].next_retry_at_ms - wake_t;
+    assert!(
+        capped_delta > 0 && capped_delta <= DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS,
+        "expected capped follow-up <= {DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS}ms, got {capped_delta}"
+    );
+
+    // When that bounded scheduled follow-up also fails, full step-7 backoff resumes.
+    let followup_t = after_wake[0].next_retry_at_ms;
+    outbox
+        .step(at(NOW + followup_t, followup_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 7);
+    let after_followup = outbox.snapshot().await;
+    assert_eq!(after_followup[0].retry_count, 7);
+    let step7_delta = after_followup[0].next_retry_at_ms - followup_t;
+    assert!(
+        (720_000..=1_080_000).contains(&step7_delta),
+        "expected step-7 backoff ~900s after scheduled follow-up fails, got {step7_delta}"
+    );
+}
+
+#[tokio::test]
+async fn flapping_peer_rearms_wake_followup_cap_after_non_woken_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    outbox
+        .enqueue(
+            obligation("wake-flap-1", peer, NOW + 20_000_000),
+            no_record(),
+        )
+        .await;
+
+    let transport = ScriptedTransport::with((0..10).map(|_| Err(timeout())).collect());
+    let mut mono = 0u64;
+    for _ in 0..5 {
+        outbox
+            .step(at(NOW + mono, mono), &unknown, &transport)
+            .await;
+        mono = outbox.snapshot().await[0].next_retry_at_ms;
+    }
+    assert_eq!(transport.calls(), 5);
+    assert_eq!(outbox.snapshot().await[0].retry_count, 5);
+
+    // First wake: post-wake failure bounds the follow-up gap to <= 15s.
+    let wake1_t = mono.saturating_sub(50_000);
+    assert!(
+        outbox
+            .nudge_recipient(&peer, at(NOW + wake1_t, wake1_t))
+            .await
+    );
+    outbox
+        .step(at(NOW + wake1_t, wake1_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 6);
+    let after_wake1 = outbox.snapshot().await;
+    assert_eq!(after_wake1[0].retry_count, 6);
+    let capped_delta1 = after_wake1[0].next_retry_at_ms - wake1_t;
+    assert!(
+        capped_delta1 > 0 && capped_delta1 <= DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS,
+        "expected first capped follow-up <= {DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS}ms, got {capped_delta1}"
+    );
+
+    // Scheduled (non-woken) follow-up fails: full step-7 backoff resumes.
+    let followup1_t = after_wake1[0].next_retry_at_ms;
+    outbox
+        .step(at(NOW + followup1_t, followup1_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 7);
+    let after_followup1 = outbox.snapshot().await;
+    assert_eq!(after_followup1[0].retry_count, 7);
+    let step7_delta = after_followup1[0].next_retry_at_ms - followup1_t;
+    assert!(
+        (720_000..=1_080_000).contains(&step7_delta),
+        "expected step-7 backoff ~900s after scheduled follow-up fails, got {step7_delta}"
+    );
+
+    // Peer drops and returns: second wake's first post-wake failure is capped again.
+    let wake2_t = after_followup1[0].next_retry_at_ms.saturating_sub(50_000);
+    assert!(
+        outbox
+            .nudge_recipient(&peer, at(NOW + wake2_t, wake2_t))
+            .await
+    );
+    outbox
+        .step(at(NOW + wake2_t, wake2_t), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 8);
+    let after_wake2 = outbox.snapshot().await;
+    assert_eq!(after_wake2[0].retry_count, 8);
+    let capped_delta2 = after_wake2[0].next_retry_at_ms - wake2_t;
+    assert!(
+        capped_delta2 > 0 && capped_delta2 <= DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS,
+        "expected second-cycle post-wake follow-up <= {DIRECT_SEND_WAKE_FOLLOWUP_CAP_MS}ms, got {capped_delta2}"
+    );
+}
+
+struct CapabilityGatedTransport {
+    capability_store: Arc<crate::dm_capability::CapabilityStore>,
+    attempts: AtomicUsize,
+    delivered: AtomicUsize,
+}
+
+impl CapabilityGatedTransport {
+    fn new(capability_store: Arc<crate::dm_capability::CapabilityStore>) -> Self {
+        Self {
+            capability_store,
+            attempts: AtomicUsize::new(0),
+            delivered: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl DirectSendTransport for CapabilityGatedTransport {
+    fn recipient_blocked(&self, _recipient: AgentId) -> TransportFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
+    fn send(
+        &self,
+        recipient: AgentId,
+        payload: Vec<u8>,
+        _config: DmSendConfig,
+        _budget: Duration,
+    ) -> TransportFuture<'_, Result<(), DmError>> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        let result = self
+            .capability_store
+            .require_payload_capability(&recipient, &payload);
+        if result.is_ok() {
+            self.delivered.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async move { result })
+    }
+}
+
+#[tokio::test]
+async fn owner_rider_dm_empty_capability_cache_retries_until_advert_arrives() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("owner-rider-cap-retry", peer);
+    let payload = [crate::dm::OWNER_RIDER_DM_PREFIX, br#"{"v":1}"#].concat();
+    let mut entry = obligation("owner-rider-cap-retry", peer, NOW + 24 * 60 * 60 * 1000);
+    entry.payload = payload.clone();
+    assert_eq!(
+        outbox.enqueue(entry, no_record()).await,
+        EnqueueOutcome::Queued
+    );
+
+    let store = Arc::new(crate::dm_capability::CapabilityStore::new());
+    let transport = CapabilityGatedTransport::new(Arc::clone(&store));
+
+    // Attempt 1 with empty capability cache: must remain queued, not fail terminally.
+    outbox.step(at(NOW, 0), &unknown, &transport).await;
+    assert_eq!(transport.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(transport.delivered.load(Ordering::SeqCst), 0);
+    let snapshot = outbox.snapshot().await;
+    assert_eq!(snapshot.len(), 1, "obligation must stay queued");
+    assert_eq!(
+        snapshot[0].last_error.as_deref(),
+        Some("recipient_capability_pending")
+    );
+    assert_eq!(status(&outbox, peer, &rid).await.status, "queued");
+
+    // Attempt 2 while cache is still empty: still queued and retried.
+    let first_due = snapshot[0].next_retry_at_ms;
+    outbox
+        .step(at(NOW + first_due, first_due), &unknown, &transport)
+        .await;
+    assert_eq!(transport.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(transport.delivered.load(Ordering::SeqCst), 0);
+    let snapshot = outbox.snapshot().await;
+    assert_eq!(snapshot.len(), 1, "obligation must remain queued");
+    assert_eq!(status(&outbox, peer, &rid).await.status, "queued");
+
+    // Recipient's verified advert arrives with OWNER_RIDER_DM_V1 -> next retry sends once.
+    assert!(store.insert(
+        peer,
+        peer_machine(),
+        crate::dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]),
+        crate::dm_capability::now_unix_ms(),
+    ));
+    let second_due = snapshot[0].next_retry_at_ms;
+    outbox
+        .step(at(NOW + second_due, second_due), &unknown, &transport)
+        .await;
+    assert_eq!(transport.attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(transport.delivered.load(Ordering::SeqCst), 1);
+    assert!(outbox.snapshot().await.is_empty());
+    assert_eq!(status(&outbox, peer, &rid).await.status, "delivered");
+
+    // Control: a verified advert lacking OWNER_RIDER_DM_V1 remains terminal.
+    let old_peer = agent(3);
+    let old_rid = request_id_for("owner-rider-cap-upgrade", old_peer);
+    let mut legacy = crate::dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]);
+    legacy.application_registry = crate::dm::CapabilityRegistry {
+        version: 1,
+        bits: crate::dm::CapabilityRegistry::current().bits
+            & !crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1,
+    };
+    assert!(store.insert(
+        old_peer,
+        MachineId([0xa3; 32]),
+        legacy,
+        crate::dm_capability::now_unix_ms(),
+    ));
+    let mut old_entry = obligation(
+        "owner-rider-cap-upgrade",
+        old_peer,
+        NOW + 24 * 60 * 60 * 1000,
+    );
+    old_entry.payload = payload;
+    assert_eq!(
+        outbox.enqueue(old_entry, no_record()).await,
+        EnqueueOutcome::Queued
+    );
+    outbox
+        .step(at(NOW + second_due, second_due), &unknown, &transport)
+        .await;
+    assert_eq!(transport.delivered.load(Ordering::SeqCst), 1);
+    assert!(outbox.snapshot().await.is_empty());
+    let old_receipt = status(&outbox, old_peer, &old_rid).await;
+    assert_eq!(old_receipt.status, "failed");
+    assert_eq!(
+        old_receipt.error.as_deref(),
+        Some("recipient_upgrade_required")
     );
 }

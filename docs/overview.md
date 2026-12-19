@@ -15,7 +15,7 @@ Requires:
 Quick install:
 
 ```bash
-curl -sfL https://x0x.md | sh
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh
 ```
 
 Start the daemon:
@@ -30,7 +30,7 @@ Verify it is healthy:
 x0x health
 ```
 
-For full install details, see [install.md](https://x0x.md/docs/install.md).
+For full install details, see [install.md](install.md).
 
 ## What x0x gives you
 
@@ -59,7 +59,7 @@ This is a deliberate design choice. x0x avoids making user/group correctness dep
 
 What x0x does **not** promise is impossible availability: if the only holders of some data are unreachable, that data is temporarily unavailable until connectivity returns. But if your friends or group peers are still reachable, x0x aims to keep their shared data working inside that fragment.
 
-See [ADR 0006: No Global DHT Dependency for User and Group Data](https://x0x.md/docs/adr/0006-no-global-dht-for-user-and-group-data.md).
+See [ADR 0006: No Global DHT Dependency for User and Group Data](adr/0006-no-global-dht-for-user-and-group-data.md).
 
 ## When to use x0x
 
@@ -101,19 +101,19 @@ Current, working surface area includes:
 
 ## Documentation
 
-- [Install](https://x0x.md/docs/install.md) — installation and startup
-- [Verify](https://x0x.md/docs/verify.md) — post-install validation steps
-- [API Map](https://x0x.md/docs/api.md) — compact endpoint map for x0xd and x0x
-- [API Reference](https://x0x.md/docs/api-reference.md) — full REST and WebSocket reference with examples
-- [Capabilities Reference](https://x0x.md/docs/SKILLS.md) — library, daemon, and CLI capabilities in one place
-- [Patterns](https://x0x.md/docs/patterns.md) — practical API sequences and usage recipes
-- [Diagnostics](https://x0x.md/docs/diagnostics.md) — health, status, and doctor checks
-- [Troubleshooting](https://x0x.md/docs/troubleshooting.md) — common problems and fixes
-- [Compared](https://x0x.md/docs/compared.md) — x0x vs MCP, A2A, direct HTTP
-- [Uninstall](https://x0x.md/docs/uninstall.md) — clean removal
-- [Architecture Decisions](https://x0x.md/docs/adr/README.md) — ADRs for protocol and network design
-- [ADR 0006: No Global DHT Dependency for User and Group Data](https://x0x.md/docs/adr/0006-no-global-dht-for-user-and-group-data.md) — why x0x stays partition-tolerant for reachable peers and groups
-- [SKILL.md](https://x0x.md/skill.md) — agent skill definition shipped with installs
+- [Install](install.md) — installation and startup
+- [Verify](verify.md) — post-install validation steps
+- [API Map](api.md) — compact endpoint map for x0xd and x0x
+- [API Reference](api-reference.md) — full REST and WebSocket reference with examples
+- [Capabilities Reference](SKILLS.md) — library, daemon, and CLI capabilities in one place
+- [Patterns](patterns.md) — practical API sequences and usage recipes
+- [Diagnostics](diagnostics.md) — health, status, and doctor checks
+- [Troubleshooting](troubleshooting.md) — common problems and fixes
+- [Compared](compared.md) — x0x vs MCP, A2A, direct HTTP
+- [Uninstall](uninstall.md) — clean removal
+- [Architecture Decisions](adr/README.md) — ADRs for protocol and network design
+- [ADR 0006: No Global DHT Dependency for User and Group Data](adr/0006-no-global-dht-for-user-and-group-data.md) — why x0x stays partition-tolerant for reachable peers and groups
+- [SKILL.md](../SKILL.md) — agent skill definition shipped with installs
 
 ## Trust and security
 
