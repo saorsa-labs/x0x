@@ -595,6 +595,12 @@ const ROUTE_CLASSIFICATION: &[(&str, RouteClass)] = &[
     ("GET /files/transfers/:id", RouteClass::Covered(&[23])),
     ("POST /files/accept/:id", RouteClass::Covered(&[23])),
     ("POST /files/reject/:id", RouteClass::Covered(&[23])),
+    ("GET /files/requests", RouteClass::Covered(&[23])),
+    (
+        "POST /files/requests/:id/accept",
+        RouteClass::Covered(&[23]),
+    ),
+    ("DELETE /files/requests/:id", RouteClass::Covered(&[23])),
     // ── Group control plane ─────────────────────────────────────────────
     ("POST /groups", RouteClass::ControlPlane),
     ("GET /groups", RouteClass::ControlPlane),

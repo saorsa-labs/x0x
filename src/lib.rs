@@ -902,9 +902,13 @@ pub struct Agent {
     stranger_rate_limiter: std::sync::Arc<dm_requests::DualTokenBucketLimiter>,
     /// Pre-dispatch stranger rate limiter for raw-QUIC internal plumbing frames.
     stranger_plumbing_rate_limiter: std::sync::Arc<dm_requests::DualTokenBucketLimiter>,
+    /// Pre-dispatch stranger rate limiter for verified correlated file continuation frames.
+    stranger_file_continuation_rate_limiter: std::sync::Arc<dm_requests::DualTokenBucketLimiter>,
     /// Optional daemon-level strict decoder for server-owned internal plumbing frames.
     plumbing_validator:
         std::sync::Arc<std::sync::RwLock<Option<dm_inbox::InternalPlumbingValidator>>>,
+    /// Daemon-installed correlator for verified file continuation frames.
+    file_continuation: std::sync::Arc<std::sync::RwLock<Option<files::FileContinuationCorrelator>>>,
     /// Ensures network event reconciliation listener is spawned once.
     network_event_listener_started: std::sync::atomic::AtomicBool,
     active_reconnects: ReconnectTracker,
@@ -9689,6 +9693,7 @@ struct RawDirectPolicyGate<'a> {
     revocation_set: &'a tokio::sync::RwLock<revocation::RevocationSet>,
     dm_requests: Option<&'a std::sync::Arc<dm_requests::DmRequestsStore>>,
     plumbing_validator: Option<&'a dm_inbox::InternalPlumbingValidator>,
+    file_continuation: Option<&'a files::FileContinuationCorrelator>,
     evidence_busy: bool,
 }
 
@@ -9982,21 +9987,31 @@ fn is_raw_direct_ack_envelope(data: &[u8]) -> bool {
         .is_ok_and(|envelope| matches!(envelope.body, dm::DmBody::Ack(_)))
 }
 
+struct RawDirectStrangerRateLimiters<'a> {
+    dm: &'a dm_requests::DualTokenBucketLimiter,
+    plumbing: &'a dm_requests::DualTokenBucketLimiter,
+    file_continuation: &'a dm_requests::DualTokenBucketLimiter,
+}
+
 /// Apply the raw-QUIC stranger rate limit, routing decoded internal plumbing
-/// frames through `stranger_plumbing_rate_limiter` instead of exempting them.
+/// frames through `plumbing` and verified correlated file continuations
+/// through `file_continuation`.
 fn check_raw_direct_stranger_rate_limit(
     data: &[u8],
     sender: identity::AgentId,
+    verified: bool,
     plumbing_validator: Option<&dm_inbox::InternalPlumbingValidator>,
-    stranger_rate_limiter: &dm_requests::DualTokenBucketLimiter,
-    stranger_plumbing_rate_limiter: &dm_requests::DualTokenBucketLimiter,
+    file_continuation: Option<&files::FileContinuationCorrelator>,
+    limiters: &RawDirectStrangerRateLimiters<'_>,
 ) -> bool {
     let is_raw_plumbing = dm_inbox::is_internal_plumbing_payload(data)
         || plumbing_validator.is_some_and(|validator| validator(data));
     if is_raw_plumbing {
-        stranger_plumbing_rate_limiter.check_and_consume(sender)
+        limiters.plumbing.check_and_consume(sender)
+    } else if verified && file_continuation.is_some_and(|correlator| correlator(&sender, data)) {
+        limiters.file_continuation.check_and_consume(sender)
     } else {
-        stranger_rate_limiter.check_and_consume(sender)
+        limiters.dm.check_and_consume(sender)
     }
 }
 
@@ -10148,15 +10163,50 @@ async fn dispatch_raw_direct_after_gates_with_policy(
     let is_relayed_envelope = policy.is_some_and(|gate| {
         is_raw_relayed_dm_envelope(&data, gate.local_agent_id, dm::now_unix_ms())
     });
+    let mut is_stranger_file_offer = false;
     if let Some(gate) = policy {
+        if matches!(
+            trust_decision,
+            Some(trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch)
+        ) {
+            dm.record_incoming_trust_rejected(sender);
+            tracing::debug!(
+                target: "x0x::direct",
+                stage = "recv_rejected_explicit_deny",
+                sender = %network::hex_prefix(&sender.0, 4),
+                decision = ?trust_decision,
+                "raw direct message dropped before exemptions"
+            );
+            return route_outcome;
+        }
+        {
+            let revoked = gate.revocation_set.read().await;
+            if direct::inbound_peer_revoked(&revoked, &sender, &machine_id)
+                || revoked.is_binding_revoked(&sender, &machine_id)
+            {
+                drop(revoked);
+                dm.record_incoming_dropped_revoked();
+                tracing::debug!(
+                    target: "x0x::direct",
+                    stage = "recv_dropped_revoked",
+                    sender = %network::hex_prefix(&sender.0, 4),
+                    "raw direct message from revoked sender dropped before exemptions"
+                );
+                return route_outcome;
+            }
+        }
+        let non_accept = gate.evidence_busy || trust_decision != Some(trust::TrustDecision::Accept);
         let is_plumbing = dm_inbox::is_internal_plumbing_payload(&data)
             || gate
                 .plumbing_validator
                 .is_some_and(|validator| validator(&data))
-            || is_relayed_envelope;
-        if (gate.evidence_busy || trust_decision != Some(trust::TrustDecision::Accept))
-            && !is_plumbing
-        {
+            || is_relayed_envelope
+            || (non_accept
+                && verified
+                && gate
+                    .file_continuation
+                    .is_some_and(|correlator| correlator(&sender, &data)));
+        if non_accept && !is_plumbing {
             if gate.evidence_busy {
                 tracing::debug!(
                     target: "x0x::direct",
@@ -10166,8 +10216,8 @@ async fn dispatch_raw_direct_after_gates_with_policy(
                 );
                 return route_outcome;
             }
-            if verified {
-                let verified_owner = match gate
+            let verified_owner = if verified {
+                match gate
                     .owner_trust
                     .try_verified_sender_owner(
                         gate.discovery_cache,
@@ -10187,7 +10237,13 @@ async fn dispatch_raw_direct_after_gates_with_policy(
                         );
                         return route_outcome;
                     }
-                };
+                }
+            } else {
+                None
+            };
+            if verified && verified_owner.is_none() && files::is_strict_file_offer(&data) {
+                is_stranger_file_offer = true;
+            } else {
                 if let (Some(sender_user_id), Some(requests)) = (verified_owner, gate.dm_requests) {
                     if data.len() <= dm_requests::MAX_REQUEST_PAYLOAD_BYTES {
                         // Raw QUIC carries no wire request_id; assign a fresh id per
@@ -10263,16 +10319,16 @@ async fn dispatch_raw_direct_after_gates_with_policy(
                         }
                     }
                 }
+                dm.record_incoming_trust_rejected(sender);
+                tracing::debug!(
+                    target: "x0x::direct",
+                    stage = "recv_rejected_unverified_sender",
+                    sender = %network::hex_prefix(&sender.0, 4),
+                    verified,
+                    "raw direct message from non-trusted sender without verified owner cert refused"
+                );
+                return route_outcome;
             }
-            dm.record_incoming_trust_rejected(sender);
-            tracing::debug!(
-                target: "x0x::direct",
-                stage = "recv_rejected_unverified_sender",
-                sender = %network::hex_prefix(&sender.0, 4),
-                verified,
-                "raw direct message from non-trusted sender without verified owner cert refused"
-            );
-            return route_outcome;
         }
     }
 
@@ -10299,13 +10355,16 @@ async fn dispatch_raw_direct_after_gates_with_policy(
 
     let payload_bytes = data.len();
     let delivered = dm
-        .handle_incoming(
+        .handle_incoming_classified(
             machine_id,
             sender,
             data,
             verified,
             trust_decision,
             observed_origin,
+            None,
+            None,
+            is_stranger_file_offer,
         )
         .await;
 
@@ -13404,6 +13463,14 @@ impl Agent {
         std::sync::Arc::clone(&self.stranger_plumbing_rate_limiter)
     }
 
+    /// Shared pre-dispatch rate limiter for verified correlated file continuation frames.
+    #[must_use]
+    pub fn stranger_file_continuation_rate_limiter(
+        &self,
+    ) -> std::sync::Arc<dm_requests::DualTokenBucketLimiter> {
+        std::sync::Arc::clone(&self.stranger_file_continuation_rate_limiter)
+    }
+
     /// Install a daemon-level strict decoder for server-owned internal protocol
     /// plumbing frames shared by the gossip DM inbox and raw-QUIC listener.
     pub fn set_plumbing_validator(&self, validator: dm_inbox::InternalPlumbingValidator) {
@@ -13412,6 +13479,17 @@ impl Agent {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(validator);
+    }
+
+    /// Install the correlator that admits a verified file continuation frame
+    /// past the raw DM stranger gate when it matches a local transfer with
+    /// that sender.
+    pub fn set_file_continuation_correlator(&self, correlator: files::FileContinuationCorrelator) {
+        let mut guard = self
+            .file_continuation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(correlator);
     }
 
     /// Current daemon-level internal plumbing validator, if installed.
@@ -25440,7 +25518,10 @@ impl Agent {
         let stranger_rate_limiter = std::sync::Arc::clone(&self.stranger_rate_limiter);
         let stranger_plumbing_rate_limiter =
             std::sync::Arc::clone(&self.stranger_plumbing_rate_limiter);
+        let stranger_file_continuation_rate_limiter =
+            std::sync::Arc::clone(&self.stranger_file_continuation_rate_limiter);
         let plumbing_validator_slot = std::sync::Arc::clone(&self.plumbing_validator);
+        let file_continuation_slot = std::sync::Arc::clone(&self.file_continuation);
         let token = self.shutdown_token.clone();
         let observed_prefix_enabled = self.observed_prefix_enabled;
         let dm_inbox_service = std::sync::Arc::clone(&self.dm_inbox_service);
@@ -25858,6 +25939,10 @@ impl Agent {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
+                let file_continuation_snapshot = file_continuation_slot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let rate_exempt = matches!(
                     base_decision,
                     trust::TrustDecision::Accept | trust::TrustDecision::AcceptWithFlag
@@ -25874,13 +25959,19 @@ impl Agent {
                             &machine_id,
                         )
                         .await;
+                let stranger_limiters = RawDirectStrangerRateLimiters {
+                    dm: &stranger_rate_limiter,
+                    plumbing: &stranger_plumbing_rate_limiter,
+                    file_continuation: &stranger_file_continuation_rate_limiter,
+                };
                 if !rate_exempt
                     && !check_raw_direct_stranger_rate_limit(
                         &data,
                         sender,
+                        verified,
                         plumbing_validator_snapshot.as_ref(),
-                        &stranger_rate_limiter,
-                        &stranger_plumbing_rate_limiter,
+                        file_continuation_snapshot.as_ref(),
+                        &stranger_limiters,
                     )
                 {
                     dm.record_incoming_stranger_rate_limited();
@@ -25993,6 +26084,7 @@ impl Agent {
                     revocation_set: &revocation_set,
                     dm_requests: dm_requests_snapshot.as_ref(),
                     plumbing_validator: plumbing_validator_snapshot.as_ref(),
+                    file_continuation: file_continuation_snapshot.as_ref(),
                     evidence_busy,
                 };
                 dispatch_raw_direct_after_gates_with_policy(
@@ -31836,7 +31928,11 @@ impl AgentBuilder {
             stranger_plumbing_rate_limiter: std::sync::Arc::new(
                 dm_requests::DualTokenBucketLimiter::stranger_plumbing_default(),
             ),
+            stranger_file_continuation_rate_limiter: std::sync::Arc::new(
+                dm_requests::DualTokenBucketLimiter::stranger_file_continuation_default(),
+            ),
             plumbing_validator: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            file_continuation: std::sync::Arc::new(std::sync::RwLock::new(None)),
             network_event_listener_started: std::sync::atomic::AtomicBool::new(false),
             same_owner_warm_dedupe: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::dm_inbox::SameOwnerWarmDedupe::new(),
@@ -37671,6 +37767,7 @@ mod tests {
             revocation_set: &revocations,
             dm_requests: Some(&dm_requests),
             plumbing_validator: None,
+            file_continuation: None,
             evidence_busy: false,
         };
 
@@ -37853,6 +37950,7 @@ mod tests {
             revocation_set: &revocations,
             dm_requests: Some(&dm_requests),
             plumbing_validator: None,
+            file_continuation: None,
             evidence_busy: true,
         };
 
@@ -38074,6 +38172,7 @@ mod tests {
             revocation_set: &revocations,
             dm_requests: Some(&dm_requests),
             plumbing_validator: None,
+            file_continuation: None,
             evidence_busy: true,
         };
 
@@ -38372,6 +38471,7 @@ mod tests {
             revocation_set: &revocations,
             dm_requests: Some(&dm_requests),
             plumbing_validator: None,
+            file_continuation: None,
             evidence_busy: false,
         };
 
@@ -38502,6 +38602,608 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue2581_stranger_file_continuation_needs_matching_local_transfer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        let history_cfg = history::HistoryConfig::daemon_default();
+        let history_svc =
+            history::HistoryService::start(&history_cfg, dir.path()).expect("history");
+        let history_handle = history_svc.handle();
+        let dm_requests =
+            std::sync::Arc::new(dm_requests::DmRequestsStore::open_in_memory().expect("store"));
+        let local_owner = identity::UserKeypair::generate().expect("local owner");
+        let stranger = identity::AgentKeypair::generate().expect("stranger");
+        let other = identity::AgentKeypair::generate().expect("other");
+        let stranger_machine = identity::MachineId([0x5a; 32]);
+        let bindings = std::sync::Arc::new(tokio::sync::RwLock::new(
+            dm_inbox::AuthenticatedMachineBindingCache::default(),
+        ));
+        let owner_trust = owner_trust::OwnerTrust::new(Some(local_owner.user_id()), bindings);
+        let discovery_cache =
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::<
+                identity::AgentId,
+                DiscoveredAgent,
+            >::new()));
+        let revocations =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+
+        let stranger_hex = hex::encode(stranger.agent_id().as_bytes());
+        let other_hex = hex::encode(other.agent_id().as_bytes());
+        let transfer =
+            |id: &str,
+             direction: files::TransferDirection,
+             remote: &str,
+             status: files::TransferStatus| files::TransferState {
+                transfer_id: id.to_string(),
+                direction,
+                remote_agent_id: remote.to_string(),
+                filename: "f.bin".to_string(),
+                total_size: 1,
+                bytes_transferred: 0,
+                status,
+                sha256: "00".to_string(),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: None,
+                output_path: None,
+                chunk_size: files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+                accept_dispatched: false,
+                chunk_admit_held: false,
+            };
+        let mut table = std::collections::HashMap::new();
+        table.insert(
+            "out-pending".to_string(),
+            transfer(
+                "out-pending",
+                files::TransferDirection::Sending,
+                &stranger_hex,
+                files::TransferStatus::Pending,
+            ),
+        );
+        table.insert(
+            "out-complete".to_string(),
+            transfer(
+                "out-complete",
+                files::TransferDirection::Sending,
+                &stranger_hex,
+                files::TransferStatus::Complete,
+            ),
+        );
+        table.insert(
+            "other-peer".to_string(),
+            transfer(
+                "other-peer",
+                files::TransferDirection::Sending,
+                &other_hex,
+                files::TransferStatus::Pending,
+            ),
+        );
+        table.insert(
+            "in-progress".to_string(),
+            transfer(
+                "in-progress",
+                files::TransferDirection::Receiving,
+                &stranger_hex,
+                files::TransferStatus::InProgress,
+            ),
+        );
+        table.insert(
+            "in-pending-unaccepted".to_string(),
+            transfer(
+                "in-pending-unaccepted",
+                files::TransferDirection::Receiving,
+                &stranger_hex,
+                files::TransferStatus::Pending,
+            ),
+        );
+        let now_cell = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+        let index: files::FileCorrelationIndex = files::FileCorrelationIndex::default();
+        {
+            let now = *now_cell.lock().expect("now");
+            let mut guard = index.write().expect("index");
+            for (id, t) in &table {
+                let terminal = matches!(
+                    t.status,
+                    files::TransferStatus::Complete
+                        | files::TransferStatus::Failed
+                        | files::TransferStatus::Rejected
+                );
+                guard.insert(
+                    id.clone(),
+                    files::FileCorrelationEntry {
+                        remote_agent_id: t.remote_agent_id.clone(),
+                        direction: t.direction,
+                        status: t.status,
+                        accept_dispatched: t.accept_dispatched,
+                        terminal_since: terminal.then_some(now),
+                    },
+                );
+            }
+        }
+        let correlator_index = std::sync::Arc::clone(&index);
+        let correlator_now = std::sync::Arc::clone(&now_cell);
+        let correlator: files::FileContinuationCorrelator =
+            std::sync::Arc::new(move |sender, data| {
+                let now = *correlator_now.lock().expect("now");
+                files::correlate_file_continuation(&correlator_index, sender, data, now)
+            });
+        let gate = RawDirectPolicyGate {
+            local_agent_id: identity::AgentKeypair::generate()
+                .expect("local")
+                .agent_id(),
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+            plumbing_validator: None,
+            file_continuation: Some(&correlator),
+            evidence_busy: false,
+        };
+
+        let accept = |id: &str| {
+            serde_json::to_vec(&files::FileMessage::Accept {
+                transfer_id: id.to_string(),
+            })
+            .expect("encode accept")
+        };
+        let reject = |id: &str| {
+            serde_json::to_vec(&files::FileMessage::Reject {
+                transfer_id: id.to_string(),
+                reason: "declined".to_string(),
+            })
+            .expect("encode reject")
+        };
+        let chunk_ack = |id: &str| {
+            serde_json::to_vec(&files::FileMessage::ChunkAck {
+                transfer_id: id.to_string(),
+                sequence: 0,
+            })
+            .expect("encode chunk ack")
+        };
+        let chunk = |id: &str| {
+            serde_json::to_vec(&files::FileMessage::Chunk(files::FileChunk {
+                transfer_id: id.to_string(),
+                sequence: 0,
+                data: String::new(),
+            }))
+            .expect("encode chunk")
+        };
+        let complete = |id: &str| {
+            serde_json::to_vec(&files::FileMessage::Complete(files::FileComplete {
+                transfer_id: id.to_string(),
+                sha256: "00".to_string(),
+            }))
+            .expect("encode complete")
+        };
+        let control_ack = |id: &str| {
+            serde_json::to_vec(&files::FileMessage::ControlAck {
+                transfer_id: id.to_string(),
+                op: "accept".to_string(),
+            })
+            .expect("encode control ack")
+        };
+        let deliver_from =
+            |sender_id: identity::AgentId,
+             machine_id: identity::MachineId,
+             data: Vec<u8>,
+             verified: bool,
+             trust_decision: trust::TrustDecision| RawDirectDelivery {
+                sender: sender_id,
+                machine_id,
+                digest: direct::dm_payload_digest_hex(&data),
+                data,
+                verified,
+                trust_decision: Some(trust_decision),
+                observed_origin: None,
+            };
+        let deliver = |data: Vec<u8>, verified: bool| {
+            deliver_from(
+                stranger.agent_id(),
+                stranger_machine,
+                data,
+                verified,
+                trust::TrustDecision::Unknown,
+            )
+        };
+
+        for (label, payload) in [
+            ("accept", accept("out-pending")),
+            ("reject", reject("out-pending")),
+            ("chunk_ack", chunk_ack("out-pending")),
+            ("control_ack_sending", control_ack("out-complete")),
+            ("chunk", chunk("in-progress")),
+            ("complete", complete("in-progress")),
+            ("control_ack_receiving", control_ack("in-progress")),
+        ] {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                deliver(payload.clone(), true),
+                Some(&gate),
+            )
+            .await;
+            let delivered = generic
+                .try_recv()
+                .unwrap_or_else(|| panic!("{label} must be delivered"));
+            assert_eq!(delivered.payload, payload);
+            assert!(!delivered.stranger_file_offer);
+        }
+
+        for (label, delivery) in [
+            (
+                "unknown transfer id",
+                deliver(accept("no-such-transfer"), true),
+            ),
+            (
+                "transfer with another peer",
+                deliver(accept("other-peer"), true),
+            ),
+            ("accept for receiving", deliver(accept("in-progress"), true)),
+            ("reject for receiving", deliver(reject("in-progress"), true)),
+            (
+                "chunk_ack for receiving",
+                deliver(chunk_ack("in-progress"), true),
+            ),
+            ("chunk for sending", deliver(chunk("out-pending"), true)),
+            (
+                "complete for sending",
+                deliver(complete("out-pending"), true),
+            ),
+            (
+                "chunk for unaccepted pending receive",
+                deliver(chunk("in-pending-unaccepted"), true),
+            ),
+            (
+                "complete for unaccepted pending receive",
+                deliver(complete("in-pending-unaccepted"), true),
+            ),
+            (
+                "control_ack for other peer",
+                deliver(control_ack("other-peer"), true),
+            ),
+            (
+                "control_ack for unknown id",
+                deliver(control_ack("no-such-transfer"), true),
+            ),
+            (
+                "non-FileMessage json",
+                deliver(br#"{"type":"chat","text":"hi"}"#.to_vec(), true),
+            ),
+            ("non-json", deliver(b"not json".to_vec(), true)),
+            (
+                "unverified matching accept",
+                deliver(accept("out-pending"), false),
+            ),
+            (
+                "oversized matching chunk",
+                deliver(
+                    serde_json::to_vec(&files::FileMessage::Chunk(files::FileChunk {
+                        transfer_id: "in-progress".to_string(),
+                        sequence: 0,
+                        data: "A".repeat(files::MAX_FILE_MESSAGE_PAYLOAD_BYTES),
+                    }))
+                    .expect("encode oversized chunk"),
+                    true,
+                ),
+            ),
+        ] {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                delivery,
+                Some(&gate),
+            )
+            .await;
+            assert!(generic.try_recv().is_none(), "{label} must be refused");
+        }
+
+        {
+            let mut now_guard = now_cell.lock().expect("now");
+            *now_guard += files::FILE_CONTINUATION_GRACE;
+        }
+        let within_grace = control_ack("out-complete");
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            deliver(within_grace.clone(), true),
+            Some(&gate),
+        )
+        .await;
+        assert_eq!(
+            generic
+                .try_recv()
+                .expect("within grace window must pass")
+                .payload,
+            within_grace
+        );
+
+        {
+            let mut now_guard = now_cell.lock().expect("now");
+            *now_guard += std::time::Duration::from_secs(1);
+        }
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            deliver(control_ack("out-complete"), true),
+            Some(&gate),
+        )
+        .await;
+        assert!(
+            generic.try_recv().is_none(),
+            "past grace window must be refused"
+        );
+
+        let offer = serde_json::to_vec(&files::FileMessage::Offer(files::FileOffer {
+            transfer_id: uuid::Uuid::new_v4().to_string(),
+            filename: "f.bin".to_string(),
+            size: 1,
+            sha256: "00".to_string(),
+            chunk_size: files::DEFAULT_CHUNK_SIZE,
+            total_chunks: 1,
+        }))
+        .expect("encode offer");
+
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            deliver(offer.clone(), true),
+            Some(&gate),
+        )
+        .await;
+        let delivered_offer = generic
+            .try_recv()
+            .expect("verified stranger FileOffer must reach listener");
+        assert_eq!(delivered_offer.payload, offer);
+        assert!(delivered_offer.stranger_file_offer);
+
+        for (label, data, verified) in [
+            (
+                "malformed offer",
+                br#"{"type":"file-offer","filename":"x"}"#.to_vec(),
+                true,
+            ),
+            ("unverified offer", offer.clone(), false),
+        ] {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                deliver(data, verified),
+                Some(&gate),
+            )
+            .await;
+            assert!(generic.try_recv().is_none(), "{label} must be refused");
+        }
+
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            deliver_from(
+                stranger.agent_id(),
+                stranger_machine,
+                offer.clone(),
+                true,
+                trust::TrustDecision::Accept,
+            ),
+            Some(&gate),
+        )
+        .await;
+        let trusted_offer = generic
+            .try_recv()
+            .expect("trusted FileOffer must reach listener");
+        assert!(!trusted_offer.stranger_file_offer);
+
+        for (label, decision) in [
+            ("blocked", trust::TrustDecision::RejectBlocked),
+            (
+                "machine-mismatch",
+                trust::TrustDecision::RejectMachineMismatch,
+            ),
+        ] {
+            for payload in [accept("out-pending"), offer.clone()] {
+                dispatch_raw_direct_after_gates_with_policy(
+                    &dm,
+                    Some(&history_handle),
+                    &[],
+                    deliver_from(
+                        stranger.agent_id(),
+                        stranger_machine,
+                        payload,
+                        true,
+                        decision,
+                    ),
+                    Some(&gate),
+                )
+                .await;
+                assert!(
+                    generic.try_recv().is_none(),
+                    "{label} sender must be refused before exemptions"
+                );
+            }
+        }
+
+        let owner_cert_sender = identity::AgentKeypair::generate().expect("owner-cert sender");
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+        let foreign_cert =
+            identity::AgentCertificate::issue(&foreign_owner, &owner_cert_sender).expect("cert");
+        discovery_cache.write().await.insert(
+            owner_cert_sender.agent_id(),
+            DiscoveredAgent {
+                agent_id: owner_cert_sender.agent_id(),
+                machine_id: stranger_machine,
+                user_id: Some(foreign_owner.user_id()),
+                addresses: Vec::new(),
+                announced_at: dm::now_unix_ms() / 1000,
+                last_seen: dm::now_unix_ms() / 1000,
+                machine_public_key: Vec::new(),
+                agent_public_key: owner_cert_sender.public_key().0.to_vec(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: foreign_cert.not_after(),
+                cert_digest: None,
+                agent_certificate: Some(foreign_cert),
+                self_name: None,
+            },
+        );
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            deliver_from(
+                owner_cert_sender.agent_id(),
+                stranger_machine,
+                offer.clone(),
+                true,
+                trust::TrustDecision::Unknown,
+            ),
+            Some(&gate),
+        )
+        .await;
+        assert!(
+            generic.try_recv().is_none(),
+            "owner-cert sender offer must queue in dm_requests, not bypass to listener"
+        );
+        assert_eq!(
+            dm_requests.count(dm::now_unix_ms()).expect("count"),
+            1,
+            "owner-cert sender offer must be queued in dm_requests"
+        );
+
+        let agent_rev_sender = identity::AgentKeypair::generate().expect("agent rev");
+        let machine_rev_kp = identity::MachineKeypair::generate().expect("machine rev");
+        let binding_rev_agent = identity::AgentKeypair::generate().expect("binding rev agent");
+        let binding_owner = identity::UserKeypair::generate().expect("binding owner");
+        let binding_cert =
+            identity::AgentCertificate::issue(&binding_owner, &binding_rev_agent).expect("cert");
+        let binding_machine = identity::MachineId([0x6b; 32]);
+        {
+            let mut guard = index.write().expect("index");
+            for kp in [&agent_rev_sender, &binding_rev_agent] {
+                guard.insert(
+                    format!("send-{}", hex::encode(kp.agent_id().as_bytes())),
+                    files::FileCorrelationEntry {
+                        remote_agent_id: hex::encode(kp.agent_id().as_bytes()),
+                        direction: files::TransferDirection::Sending,
+                        status: files::TransferStatus::Pending,
+                        accept_dispatched: false,
+                        terminal_since: None,
+                    },
+                );
+            }
+            guard.insert(
+                "send-machine-rev".to_string(),
+                files::FileCorrelationEntry {
+                    remote_agent_id: stranger_hex.clone(),
+                    direction: files::TransferDirection::Sending,
+                    status: files::TransferStatus::Pending,
+                    accept_dispatched: false,
+                    terminal_since: None,
+                },
+            );
+        }
+        {
+            let mut set = revocations.write().await;
+            let now_secs = Agent::unix_timestamp_secs();
+            let agent_rec = revocation::RevocationRecord::sign(
+                revocation::RevokedSubject::Agent(agent_rev_sender.agent_id()),
+                agent_rev_sender.public_key(),
+                agent_rev_sender.secret_key(),
+                now_secs,
+                None,
+            )
+            .expect("sign agent rev");
+            set.verify_and_insert(agent_rec, None)
+                .expect("insert agent rev");
+
+            let machine_rec = revocation::RevocationRecord::sign(
+                revocation::RevokedSubject::Machine(machine_rev_kp.machine_id()),
+                machine_rev_kp.public_key(),
+                machine_rev_kp.secret_key(),
+                now_secs,
+                None,
+            )
+            .expect("sign machine rev");
+            set.verify_and_insert(machine_rec, None)
+                .expect("insert machine rev");
+
+            let binding_rec = revocation::RevocationRecord::sign(
+                revocation::RevokedSubject::AgentMachineBinding(revocation::AgentMachineBinding {
+                    agent: binding_rev_agent.agent_id(),
+                    machine: binding_machine,
+                    move_epoch: 1,
+                }),
+                binding_owner.public_key(),
+                binding_owner.secret_key(),
+                now_secs,
+                None,
+            )
+            .expect("sign binding rev");
+            set.verify_and_insert(binding_rec, Some(&binding_cert))
+                .expect("insert binding rev");
+        }
+        for (label, s_id, m_id, tx_id) in [
+            (
+                "agent-revoked",
+                agent_rev_sender.agent_id(),
+                stranger_machine,
+                format!(
+                    "send-{}",
+                    hex::encode(agent_rev_sender.agent_id().as_bytes())
+                ),
+            ),
+            (
+                "machine-revoked",
+                stranger.agent_id(),
+                machine_rev_kp.machine_id(),
+                "send-machine-rev".to_string(),
+            ),
+            (
+                "binding-revoked",
+                binding_rev_agent.agent_id(),
+                binding_machine,
+                format!(
+                    "send-{}",
+                    hex::encode(binding_rev_agent.agent_id().as_bytes())
+                ),
+            ),
+        ] {
+            for payload in [accept(&tx_id), offer.clone()] {
+                dispatch_raw_direct_after_gates_with_policy(
+                    &dm,
+                    Some(&history_handle),
+                    &[],
+                    deliver_from(s_id, m_id, payload, true, trust::TrustDecision::Unknown),
+                    Some(&gate),
+                )
+                .await;
+                assert!(
+                    generic.try_recv().is_none(),
+                    "{label} sender must be refused before exemptions"
+                );
+            }
+        }
+        assert_eq!(
+            dm_requests.count(dm::now_unix_ms()).expect("count"),
+            1,
+            "refused stranger file frames must not be queued"
+        );
+    }
+
+    #[tokio::test]
     async fn issue2547_raw_relayed_dm_envelope_requires_local_recipient_time_window_and_protocol_version(
     ) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -38564,6 +39266,7 @@ mod tests {
             revocation_set: &revocations,
             dm_requests: Some(&dm_requests),
             plumbing_validator: None,
+            file_continuation: None,
             evidence_busy: false,
         };
 
@@ -38956,6 +39659,13 @@ mod tests {
                 global_burst: 10.0,
                 max_senders: 32,
             });
+        let file_cont_limiter =
+            dm_requests::DualTokenBucketLimiter::stranger_file_continuation_default();
+        let limiters = RawDirectStrangerRateLimiters {
+            dm: &dm_limiter,
+            plumbing: &plumbing_limiter,
+            file_continuation: &file_cont_limiter,
+        };
         let plumbing_json =
             br#"{"message_type":"treekem_catchup_request","group_id":"g"}"#.to_vec();
         let sender_a = identity::AgentId([0xa1; 32]);
@@ -38965,43 +39675,671 @@ mod tests {
             assert!(check_raw_direct_stranger_rate_limit(
                 &plumbing_json,
                 sender_a,
+                true,
                 Some(&validator),
-                &dm_limiter,
-                &plumbing_limiter,
+                None,
+                &limiters,
             ));
         }
         assert!(!check_raw_direct_stranger_rate_limit(
             &plumbing_json,
             sender_a,
+            true,
             Some(&validator),
-            &dm_limiter,
-            &plumbing_limiter,
+            None,
+            &limiters,
         ));
         for _ in 0..4 {
             assert!(check_raw_direct_stranger_rate_limit(
                 &plumbing_json,
                 sender_b,
+                true,
                 Some(&validator),
-                &dm_limiter,
-                &plumbing_limiter,
+                None,
+                &limiters,
             ));
         }
         // Global plumbing burst (10) exhausted even for a third stranger.
         assert!(!check_raw_direct_stranger_rate_limit(
             &plumbing_json,
             identity::AgentId([0xa3; 32]),
+            true,
             Some(&validator),
-            &dm_limiter,
-            &plumbing_limiter,
+            None,
+            &limiters,
         ));
         // Ordinary DM bucket remains untouched by plumbing exhaustion.
         assert!(check_raw_direct_stranger_rate_limit(
             b"ordinary stranger dm",
             sender_a,
+            true,
             Some(&validator),
-            &dm_limiter,
-            &plumbing_limiter,
+            None,
+            &limiters,
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stranger_file_continuation_rate_limit_routing_and_bounds() {
+        let dm_limiter = dm_requests::DualTokenBucketLimiter::stranger_dm_default();
+        let plumbing_limiter = dm_requests::DualTokenBucketLimiter::stranger_plumbing_default();
+        let file_cont_limiter =
+            dm_requests::DualTokenBucketLimiter::stranger_file_continuation_default();
+        let limiters = RawDirectStrangerRateLimiters {
+            dm: &dm_limiter,
+            plumbing: &plumbing_limiter,
+            file_continuation: &file_cont_limiter,
+        };
+
+        let sender_a = identity::AgentId([0xb1; 32]);
+        let sender_b = identity::AgentId([0xb2; 32]);
+        let sender_c = identity::AgentId([0xb3; 32]);
+        let index = files::FileCorrelationIndex::default();
+        {
+            let mut guard = index.write().expect("correlation index");
+            for (id, sender) in [
+                ("xfer-a", sender_a),
+                ("xfer-b", sender_b),
+                ("xfer-c", sender_c),
+            ] {
+                guard.insert(
+                    id.to_string(),
+                    files::FileCorrelationEntry {
+                        remote_agent_id: hex::encode(sender.as_bytes()),
+                        direction: files::TransferDirection::Receiving,
+                        status: files::TransferStatus::InProgress,
+                        accept_dispatched: true,
+                        terminal_since: None,
+                    },
+                );
+            }
+        }
+        let correlator_index = std::sync::Arc::clone(&index);
+        let correlator: files::FileContinuationCorrelator =
+            std::sync::Arc::new(move |sender, data| {
+                files::correlate_file_continuation(
+                    &correlator_index,
+                    sender,
+                    data,
+                    std::time::Instant::now(),
+                )
+            });
+
+        let chunk_for = |id: &str| {
+            serde_json::to_vec(&files::FileMessage::Chunk(files::FileChunk {
+                transfer_id: id.to_string(),
+                sequence: 0,
+                data: "AAAA".to_string(),
+            }))
+            .expect("encode chunk")
+        };
+        let offer = serde_json::to_vec(&files::FileMessage::Offer(files::FileOffer {
+            transfer_id: "unsolicited-offer".to_string(),
+            filename: "a.bin".to_string(),
+            size: 16,
+            sha256: "00".to_string(),
+            chunk_size: files::DEFAULT_CHUNK_SIZE,
+            total_chunks: 1,
+        }))
+        .expect("encode offer");
+        let oversized_chunk = serde_json::to_vec(&files::FileMessage::Chunk(files::FileChunk {
+            transfer_id: "xfer-a".to_string(),
+            sequence: 0,
+            data: "A".repeat(files::MAX_FILE_MESSAGE_PAYLOAD_BYTES),
+        }))
+        .expect("encode oversized chunk");
+        let chunk_a = chunk_for("xfer-a");
+        let chunk_b = chunk_for("xfer-b");
+        let chunk_c = chunk_for("xfer-c");
+        let uncorrelated_chunk = chunk_for("unknown-xfer");
+
+        // Exhaust sender_a's stranger DM burst of 5.
+        for i in 0..(dm_requests::STRANGER_DM_PER_SENDER_BURST as usize) {
+            assert!(
+                check_raw_direct_stranger_rate_limit(
+                    b"ordinary stranger dm",
+                    sender_a,
+                    true,
+                    None,
+                    Some(&correlator),
+                    &limiters,
+                ),
+                "ordinary DM {i} within burst should pass"
+            );
+        }
+        assert!(!check_raw_direct_stranger_rate_limit(
+            b"ordinary stranger dm",
+            sender_a,
+            true,
+            None,
+            Some(&correlator),
+            &limiters,
+        ));
+        assert!(!check_raw_direct_stranger_rate_limit(
+            &offer,
+            sender_a,
+            true,
+            None,
+            Some(&correlator),
+            &limiters,
+        ));
+        assert!(!check_raw_direct_stranger_rate_limit(
+            &chunk_a,
+            sender_a,
+            false,
+            None,
+            Some(&correlator),
+            &limiters,
+        ));
+        assert!(!check_raw_direct_stranger_rate_limit(
+            &uncorrelated_chunk,
+            sender_a,
+            true,
+            None,
+            Some(&correlator),
+            &limiters,
+        ));
+        assert!(!check_raw_direct_stranger_rate_limit(
+            &oversized_chunk,
+            sender_a,
+            true,
+            None,
+            Some(&correlator),
+            &limiters,
+        ));
+
+        // Verified correlated continuations still pass on the dedicated bucket.
+        for i in 0..(dm_requests::STRANGER_FILE_CONTINUATION_PER_SENDER_BURST as usize) {
+            assert!(
+                check_raw_direct_stranger_rate_limit(
+                    &chunk_a,
+                    sender_a,
+                    true,
+                    None,
+                    Some(&correlator),
+                    &limiters,
+                ),
+                "correlated continuation {i} within per-sender burst should pass"
+            );
+        }
+        assert!(!check_raw_direct_stranger_rate_limit(
+            &chunk_a,
+            sender_a,
+            true,
+            None,
+            Some(&correlator),
+            &limiters,
+        ));
+
+        // sender_b drains the remaining 256 global tokens (512 total).
+        let remaining_global = (dm_requests::STRANGER_FILE_CONTINUATION_GLOBAL_BURST
+            - dm_requests::STRANGER_FILE_CONTINUATION_PER_SENDER_BURST)
+            as usize;
+        for i in 0..remaining_global {
+            assert!(
+                check_raw_direct_stranger_rate_limit(
+                    &chunk_b,
+                    sender_b,
+                    true,
+                    None,
+                    Some(&correlator),
+                    &limiters,
+                ),
+                "correlated continuation {i} within global burst should pass"
+            );
+        }
+        assert!(!check_raw_direct_stranger_rate_limit(
+            &chunk_c,
+            sender_c,
+            true,
+            None,
+            Some(&correlator),
+            &limiters,
+        ));
+
+        // sender_b's ordinary DM / offer bucket and plumbing bucket remain isolated.
+        for i in 0..(dm_requests::STRANGER_DM_PER_SENDER_BURST as usize) {
+            let payload = if i == 0 {
+                offer.as_slice()
+            } else {
+                b"ordinary stranger dm"
+            };
+            assert!(check_raw_direct_stranger_rate_limit(
+                payload,
+                sender_b,
+                true,
+                None,
+                Some(&correlator),
+                &limiters,
+            ));
+        }
+        assert!(!check_raw_direct_stranger_rate_limit(
+            &offer,
+            sender_b,
+            true,
+            None,
+            Some(&correlator),
+            &limiters,
+        ));
+        let validator: dm_inbox::InternalPlumbingValidator =
+            std::sync::Arc::new(|payload: &[u8]| payload == b"plumbing");
+        assert!(check_raw_direct_stranger_rate_limit(
+            b"plumbing",
+            sender_b,
+            true,
+            Some(&validator),
+            Some(&correlator),
+            &limiters,
+        ));
+
+        tokio::time::advance(std::time::Duration::from_millis(10)).await;
+        assert!(check_raw_direct_stranger_rate_limit(
+            &chunk_a,
+            sender_a,
+            true,
+            None,
+            Some(&correlator),
+            &limiters,
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polyglot_file_offer_never_bypasses_raw_rate_limit_or_stranger_gate() {
+        let validator: dm_inbox::InternalPlumbingValidator =
+            std::sync::Arc::new(crate::server::is_server_internal_plumbing_payload_for_test);
+
+        let polyglot_refusal = serde_json::to_vec(&serde_json::json!({
+            "type": "file-offer",
+            "transfer_id": "11111111-1111-4111-8111-111111111111",
+            "filename": "refusal.bin",
+            "size": 16,
+            "sha256": "00",
+            "chunk_size": files::DEFAULT_CHUNK_SIZE,
+            "total_chunks": 1,
+            "message_type": "treekem_catchup_refusal",
+            "group_id": "group-poly",
+            "requester_agent_id": "aa".repeat(32),
+            "reason": "machine_revoked",
+        }))
+        .expect("polyglot refusal");
+        let polyglot_server_catchup = serde_json::to_vec(&serde_json::json!({
+            "type": "file-offer",
+            "transfer_id": "22222222-2222-4222-8222-222222222222",
+            "filename": "catchup.bin",
+            "size": 16,
+            "sha256": "00",
+            "chunk_size": files::DEFAULT_CHUNK_SIZE,
+            "total_chunks": 1,
+            "message_type": "treekem_catchup_request",
+            "group_id": "group-poly",
+            "requester_agent_id": "aa".repeat(32),
+            "from_revision": 0,
+            "from_treekem_epoch": 0,
+            "current_state_hash": "00".repeat(32),
+            "missing_prev_state_hash": null,
+            "limit": 10,
+        }))
+        .expect("polyglot catchup");
+        let polyglot_server_metadata = serde_json::to_vec(&serde_json::json!({
+            "type": "file-offer",
+            "transfer_id": "33333333-3333-4333-8333-333333333333",
+            "filename": "metadata.bin",
+            "size": 16,
+            "sha256": "00",
+            "chunk_size": files::DEFAULT_CHUNK_SIZE,
+            "total_chunks": 1,
+            "event": "member_added",
+            "group_id": "group-poly",
+            "revision": 2,
+            "actor": "aa".repeat(32),
+            "agent_id": "bb".repeat(32),
+        }))
+        .expect("polyglot metadata");
+
+        let genuine_refusal = serde_json::to_vec(&direct::TreeKemCatchupRefusal::new(
+            "group-poly".to_string(),
+            "aa".repeat(32),
+            direct::TreeKemCatchupRefusalReason::MachineRevoked,
+        ))
+        .expect("genuine refusal");
+        let genuine_server_catchup = serde_json::to_vec(&serde_json::json!({
+            "message_type": "treekem_catchup_request",
+            "group_id": "group-poly",
+            "requester_agent_id": "aa".repeat(32),
+            "from_revision": 0,
+            "from_treekem_epoch": 0,
+            "current_state_hash": "00".repeat(32),
+            "missing_prev_state_hash": null,
+            "limit": 10,
+        }))
+        .expect("genuine catchup");
+        let genuine_server_metadata = serde_json::to_vec(&serde_json::json!({
+            "event": "member_added",
+            "group_id": "group-poly",
+            "revision": 2,
+            "actor": "aa".repeat(32),
+            "agent_id": "bb".repeat(32),
+        }))
+        .expect("genuine metadata");
+
+        for polyglot in [
+            &polyglot_refusal,
+            &polyglot_server_catchup,
+            &polyglot_server_metadata,
+        ] {
+            assert!(files::is_file_message_payload(polyglot));
+            assert!(!dm_inbox::is_internal_plumbing_payload(polyglot));
+            assert!(!validator(polyglot));
+        }
+        assert!(dm_inbox::is_internal_plumbing_payload(&genuine_refusal));
+        assert!(validator(&genuine_refusal));
+        assert!(!files::is_file_message_payload(&genuine_refusal));
+        assert!(validator(&genuine_server_catchup));
+        assert!(!files::is_file_message_payload(&genuine_server_catchup));
+        assert!(validator(&genuine_server_metadata));
+        assert!(!files::is_file_message_payload(&genuine_server_metadata));
+
+        let sender_a = identity::AgentKeypair::generate().expect("sender_a");
+        let sender_a_machine = identity::MachineId([0xc1; 32]);
+        let index = files::FileCorrelationIndex::default();
+        index.write().expect("correlation index").insert(
+            "xfer-poly".to_string(),
+            files::FileCorrelationEntry {
+                remote_agent_id: hex::encode(sender_a.agent_id().as_bytes()),
+                direction: files::TransferDirection::Receiving,
+                status: files::TransferStatus::InProgress,
+                accept_dispatched: true,
+                terminal_since: None,
+            },
+        );
+        let correlator_index = std::sync::Arc::clone(&index);
+        let correlator: files::FileContinuationCorrelator =
+            std::sync::Arc::new(move |sender, data| {
+                files::correlate_file_continuation(
+                    &correlator_index,
+                    sender,
+                    data,
+                    std::time::Instant::now(),
+                )
+            });
+        let correlated_chunk = serde_json::to_vec(&files::FileMessage::Chunk(files::FileChunk {
+            transfer_id: "xfer-poly".to_string(),
+            sequence: 0,
+            data: "AAAA".to_string(),
+        }))
+        .expect("correlated chunk");
+
+        let dm_limiter = dm_requests::DualTokenBucketLimiter::new(dm_requests::RateLimitConfig {
+            per_sender_per_sec: 0.0,
+            per_sender_burst: 2.0,
+            global_per_sec: 0.0,
+            global_burst: 10.0,
+            max_senders: 32,
+        });
+        let plumbing_limiter =
+            dm_requests::DualTokenBucketLimiter::new(dm_requests::RateLimitConfig {
+                per_sender_per_sec: 0.0,
+                per_sender_burst: 4.0,
+                global_per_sec: 0.0,
+                global_burst: 10.0,
+                max_senders: 32,
+            });
+        let file_cont_limiter =
+            dm_requests::DualTokenBucketLimiter::new(dm_requests::RateLimitConfig {
+                per_sender_per_sec: 0.0,
+                per_sender_burst: 3.0,
+                global_per_sec: 0.0,
+                global_burst: 10.0,
+                max_senders: 32,
+            });
+        let limiters = RawDirectStrangerRateLimiters {
+            dm: &dm_limiter,
+            plumbing: &plumbing_limiter,
+            file_continuation: &file_cont_limiter,
+        };
+
+        assert!(check_raw_direct_stranger_rate_limit(
+            &polyglot_refusal,
+            sender_a.agent_id(),
+            true,
+            Some(&validator),
+            Some(&correlator),
+            &limiters,
+        ));
+        assert!(check_raw_direct_stranger_rate_limit(
+            &polyglot_server_catchup,
+            sender_a.agent_id(),
+            true,
+            Some(&validator),
+            Some(&correlator),
+            &limiters,
+        ));
+        for exhausted in [
+            polyglot_refusal.as_slice(),
+            polyglot_server_catchup.as_slice(),
+            polyglot_server_metadata.as_slice(),
+            b"ordinary dm".as_slice(),
+        ] {
+            assert!(!check_raw_direct_stranger_rate_limit(
+                exhausted,
+                sender_a.agent_id(),
+                true,
+                Some(&validator),
+                Some(&correlator),
+                &limiters,
+            ));
+        }
+
+        for plumbing in [
+            &genuine_refusal,
+            &genuine_refusal,
+            &genuine_server_catchup,
+            &genuine_server_catchup,
+        ] {
+            assert!(check_raw_direct_stranger_rate_limit(
+                plumbing,
+                sender_a.agent_id(),
+                true,
+                Some(&validator),
+                Some(&correlator),
+                &limiters,
+            ));
+        }
+        assert!(!check_raw_direct_stranger_rate_limit(
+            &genuine_refusal,
+            sender_a.agent_id(),
+            true,
+            Some(&validator),
+            Some(&correlator),
+            &limiters,
+        ));
+
+        for _ in 0..3 {
+            assert!(check_raw_direct_stranger_rate_limit(
+                &correlated_chunk,
+                sender_a.agent_id(),
+                true,
+                Some(&validator),
+                Some(&correlator),
+                &limiters,
+            ));
+        }
+        assert!(!check_raw_direct_stranger_rate_limit(
+            &correlated_chunk,
+            sender_a.agent_id(),
+            true,
+            Some(&validator),
+            Some(&correlator),
+            &limiters,
+        ));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        let history_cfg = history::HistoryConfig::daemon_default();
+        let history_svc =
+            history::HistoryService::start(&history_cfg, dir.path()).expect("history");
+        let history_handle = history_svc.handle();
+        let dm_requests =
+            std::sync::Arc::new(dm_requests::DmRequestsStore::open_in_memory().expect("store"));
+        let local_owner = identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+        let local_agent = identity::AgentKeypair::generate().expect("local agent");
+        let certified_stranger = identity::AgentKeypair::generate().expect("certified stranger");
+        let certified_machine = identity::MachineId([0xc2; 32]);
+        let bindings = std::sync::Arc::new(tokio::sync::RwLock::new(
+            dm_inbox::AuthenticatedMachineBindingCache::default(),
+        ));
+        let owner_trust = owner_trust::OwnerTrust::new(Some(local_owner.user_id()), bindings);
+        let discovery_cache =
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::<
+                identity::AgentId,
+                DiscoveredAgent,
+            >::new()));
+        let foreign_cert =
+            identity::AgentCertificate::issue(&foreign_owner, &certified_stranger).expect("cert");
+        discovery_cache.write().await.insert(
+            certified_stranger.agent_id(),
+            DiscoveredAgent {
+                agent_id: certified_stranger.agent_id(),
+                machine_id: certified_machine,
+                user_id: Some(foreign_owner.user_id()),
+                addresses: Vec::new(),
+                announced_at: dm::now_unix_ms() / 1000,
+                last_seen: dm::now_unix_ms() / 1000,
+                machine_public_key: Vec::new(),
+                agent_public_key: certified_stranger.public_key().0.to_vec(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: foreign_cert.not_after(),
+                cert_digest: None,
+                agent_certificate: Some(foreign_cert),
+                self_name: None,
+            },
+        );
+        let revocations =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let gate = RawDirectPolicyGate {
+            local_agent_id: local_agent.agent_id(),
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+            plumbing_validator: Some(&validator),
+            file_continuation: Some(&correlator),
+            evidence_busy: false,
+        };
+        let busy_gate = RawDirectPolicyGate {
+            local_agent_id: local_agent.agent_id(),
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+            plumbing_validator: Some(&validator),
+            file_continuation: Some(&correlator),
+            evidence_busy: true,
+        };
+
+        let make_delivery = |sender: identity::AgentId,
+                             machine_id: identity::MachineId,
+                             data: Vec<u8>| RawDirectDelivery {
+            sender,
+            machine_id,
+            digest: direct::dm_payload_digest_hex(&data),
+            data,
+            verified: true,
+            trust_decision: Some(trust::TrustDecision::Unknown),
+            observed_origin: None,
+        };
+
+        for polyglot in [
+            &polyglot_refusal,
+            &polyglot_server_catchup,
+            &polyglot_server_metadata,
+        ] {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                make_delivery(sender_a.agent_id(), sender_a_machine, polyglot.clone()),
+                Some(&gate),
+            )
+            .await;
+            let delivered = generic
+                .try_recv()
+                .expect("ownerless polyglot offer delivered as stranger_file_offer");
+            assert_eq!(delivered.payload, *polyglot);
+            assert!(delivered.stranger_file_offer);
+        }
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 0);
+
+        for polyglot in [&polyglot_refusal, &polyglot_server_catchup] {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                make_delivery(
+                    certified_stranger.agent_id(),
+                    certified_machine,
+                    polyglot.clone(),
+                ),
+                Some(&gate),
+            )
+            .await;
+            assert!(generic.try_recv().is_none());
+        }
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 2);
+
+        for polyglot in [&polyglot_refusal, &polyglot_server_catchup] {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                make_delivery(sender_a.agent_id(), sender_a_machine, polyglot.clone()),
+                Some(&busy_gate),
+            )
+            .await;
+            assert!(generic.try_recv().is_none());
+        }
+
+        for plumbing in [&genuine_refusal, &genuine_server_catchup] {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                make_delivery(sender_a.agent_id(), sender_a_machine, plumbing.clone()),
+                Some(&gate),
+            )
+            .await;
+            let delivered = generic
+                .try_recv()
+                .expect("genuine plumbing delivered directly");
+            assert_eq!(delivered.payload, *plumbing);
+            assert!(!delivered.stranger_file_offer);
+        }
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 2);
+
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            make_delivery(
+                sender_a.agent_id(),
+                sender_a_machine,
+                correlated_chunk.clone(),
+            ),
+            Some(&gate),
+        )
+        .await;
+        let delivered = generic
+            .try_recv()
+            .expect("correlated chunk delivered directly");
+        assert_eq!(delivered.payload, correlated_chunk);
+        assert!(!delivered.stranger_file_offer);
     }
 
     #[tokio::test]
