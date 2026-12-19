@@ -70,7 +70,8 @@ pub(super) use exec::{exec_cancel, exec_diagnostics, exec_run, exec_sessions};
 #[cfg(test)]
 pub(super) use files::unverified_file_frame_drops;
 pub(super) use files::{
-    decode_file_message, file_accept_handler, file_reject_handler, file_send_handler,
+    decode_file_message, file_accept_handler, file_reject_handler, file_request_accept_handler,
+    file_request_decline_handler, file_requests_handler, file_send_handler,
     file_transfer_status_handler, file_transfers_handler, handle_file_message, FileChunkAckSlot,
 };
 pub(super) use grants::{grants_issue, grants_list, grants_received, grants_renew, grants_revoke};

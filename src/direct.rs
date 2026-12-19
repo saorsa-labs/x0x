@@ -482,6 +482,10 @@ pub struct DirectMessage {
     /// 64-lowercase-hex durable history key (`HistoryRecord.msg_id`) when
     /// known at dispatch time.
     msg_id: Option<String>,
+    /// Set by the raw-DM stranger gate when it admitted this frame solely as
+    /// a verified stranger `FileOffer` (non-Accept trust, no verified owner
+    /// cert). Local-only; never serialized on the wire.
+    pub stranger_file_offer: bool,
 }
 
 impl DirectMessage {
@@ -515,6 +519,7 @@ impl DirectMessage {
             observed_origin: None,
             request_id: None,
             msg_id: None,
+            stranger_file_offer: false,
         }
     }
 
@@ -2303,7 +2308,7 @@ impl DirectMessaging {
         trust_decision: Option<TrustDecision>,
         observed_origin: Option<ObservedOrigin>,
     ) -> u64 {
-        self.handle_incoming_with_ids(
+        self.handle_incoming_classified(
             machine_id,
             sender_agent_id,
             payload,
@@ -2312,14 +2317,16 @@ impl DirectMessaging {
             observed_origin,
             None,
             None,
+            false,
         )
         .await
     }
 
-    /// Process an incoming direct message with optional `request_id` (32 hex)
-    /// and durable history `msg_id` (64 hex) attached to the delivered event.
+    /// Process an incoming direct message with optional `request_id` (32 hex),
+    /// durable history `msg_id` (64 hex), and `stranger_file_offer`
+    /// classification attached to the delivered event.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn handle_incoming_with_ids(
+    pub(crate) async fn handle_incoming_classified(
         &self,
         machine_id: MachineId,
         sender_agent_id: AgentId,
@@ -2329,6 +2336,7 @@ impl DirectMessaging {
         observed_origin: Option<ObservedOrigin>,
         request_id: Option<String>,
         msg_id: Option<String>,
+        stranger_file_offer: bool,
     ) -> u64 {
         // N12: a sender the trust policy REJECTS (an explicitly blocked
         // contact, or a machine that fails the contact's pin) is delivered
@@ -2370,6 +2378,7 @@ impl DirectMessaging {
         )
         .with_ids(request_id, msg_id);
         msg.observed_origin = observed_origin;
+        msg.stranger_file_offer = stranger_file_offer;
 
         let subscribers = self.subscriber_snapshot();
         let mut delivered = 0_u64;

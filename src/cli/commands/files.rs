@@ -125,6 +125,31 @@ pub async fn reject_file(
     Ok(())
 }
 
+/// `x0x file-requests list` — GET /files/requests
+pub async fn file_requests_list(client: &DaemonClient) -> Result<()> {
+    client.run_get("/files/requests").await
+}
+
+/// `x0x file-requests accept` — POST /files/requests/:id/accept
+pub async fn file_requests_accept(client: &DaemonClient, transfer_id: &str) -> Result<()> {
+    client.ensure_running().await?;
+    let resp = client
+        .post_empty(&format!("/files/requests/{transfer_id}/accept"))
+        .await?;
+    print_value(client.format(), &resp);
+    Ok(())
+}
+
+/// `x0x file-requests decline` — DELETE /files/requests/:id
+pub async fn file_requests_decline(client: &DaemonClient, transfer_id: &str) -> Result<()> {
+    client.ensure_running().await?;
+    let resp = client
+        .delete(&format!("/files/requests/{transfer_id}"))
+        .await?;
+    print_value(client.format(), &resp);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

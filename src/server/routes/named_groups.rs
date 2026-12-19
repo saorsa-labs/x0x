@@ -15309,7 +15309,7 @@ pub(in crate::server) async fn w3h_rebind_delivery_report(state: &Arc<AppState>)
 /// stranger DM requests queue; user-facing content (`file-*`, reports, plain
 /// text, or arbitrary JSON carrying only a tag field) never matches.
 pub(in crate::server) fn is_server_internal_plumbing_payload(payload: &[u8]) -> bool {
-    if payload.first() != Some(&b'{') {
+    if payload.first() != Some(&b'{') || crate::files::is_file_message_payload(payload) {
         return false;
     }
     if serde_json::from_slice::<WelcomeBlobMessage>(payload).is_ok()
@@ -62517,10 +62517,12 @@ pub(in crate::server) mod tests {
             health_snapshot: Arc::new(crate::server::routes::status::HealthSnapshot::default()),
             broadcast_tx,
             calls: crate::server::routes::calls::new_registry(),
-            file_transfers: RwLock::new(HashMap::new()),
+            file_transfers: crate::server::state::FileTransferTable::new(),
+            file_requests: crate::server::state::FileRequestQueue::new(),
             receive_hashers: RwLock::new(HashMap::new()),
             pending_file_chunks: RwLock::new(HashMap::new()),
             file_chunk_acks: RwLock::new(HashMap::new()),
+            file_dup_accept_acks: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             transfers_dir: data_dir.join("transfers"),
             shutdown_tx,
             shutdown_notify,
@@ -78889,29 +78891,44 @@ pub(in crate::server) mod tests {
         Ok((state, dir))
     }
 
-    /// Observe actual V3 ingest and blob resolution, not just publish completion.
+    /// Observe V3 announcement and cert resolution; self-announces resolve locally
+    /// from own_cert_pair without blob self-fetch.
     async fn announce_owner_cert_to(observer: &Agent, subject: &Agent) -> Result<()> {
         let cert = subject.agent_certificate().context("owner identity cert")?;
         let digest = x0x::announce_v3::cert_digest(&cert.user_id().ok(), &Some(cert.clone()));
         let marker = format!("r1132-owner-{}", rand::random::<u64>());
+        let self_observe = observer.agent_id() == subject.agent_id();
         subject.set_self_name(Some(marker.clone()));
         subject.announce_identity(true, true).await?;
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let discovered = observer.discovered_agent(subject.agent_id()).await?;
-                if discovered.as_ref().is_some_and(|entry| {
+                let discovery_ready = discovered.as_ref().is_some_and(|entry| {
                     entry.self_name.as_deref() == Some(marker.as_str())
                         && entry.cert_digest == Some(digest)
                         && entry.agent_certificate.as_ref() == Some(cert)
-                }) && observer.announce_blob_cache.get(&digest).await.is_some()
-                {
+                });
+                let cert_resolved = if self_observe {
+                    observer
+                        .announced_machine_bindings()
+                        .read()
+                        .await
+                        .peek(&subject.agent_id())
+                        .is_some_and(|binding| {
+                            binding.cert_digest == Some(digest)
+                                && binding.cert_not_after == cert.not_after()
+                        })
+                } else {
+                    observer.announce_blob_cache.get(&digest).await.is_some()
+                };
+                if discovery_ready && cert_resolved {
                     return Ok::<_, anyhow::Error>(());
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .context("owner certificate must land through announcement and blob fetch")??;
+        .context("owner certificate must land through announcement and cert resolution")??;
         Ok(())
     }
 
