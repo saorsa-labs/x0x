@@ -2610,7 +2610,11 @@ enum DirectSub {
         /// --stop-fallback-on-raw-error is set). The daemon defaults this
         /// to TRUE when the field is omitted, so the flag takes an explicit
         /// `true|false` — `false` is the only way to restore the
-        /// pre-v0.37.0 gossip-first behavior.
+        /// pre-v0.37.0 gossip-first behavior. Ignored by durable sends (the
+        /// default), which go through the recipient's gossip inbox by
+        /// design; a successful durable send to another agent reports
+        /// `path: gossip_inbox`. It only affects sends with
+        /// --no-durable-ack.
         #[arg(long, value_name = "BOOL")]
         prefer_raw_quic_if_connected: Option<bool>,
         /// With --prefer-raw-quic-if-connected: how long (ms) to wait for
