@@ -4969,3 +4969,95 @@ async fn direct_outbox_nudge_all_on_resume_paces_large_outbox_by_pass_budget() {
     );
     assert!(outbox.snapshot().await.is_empty());
 }
+
+#[tokio::test]
+async fn resume_fix4_system_resume_retries_immediately_even_within_nudge_min_ms() {
+    use std::sync::atomic::AtomicU64;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = std::sync::Arc::new(outbox_in(&dir));
+    let peer = agent(23);
+    let rid = request_id_for("resume-fix4-immediate", peer);
+    assert_eq!(
+        outbox
+            .enqueue(
+                obligation("resume-fix4-immediate", peer, NOW + 7_200_000),
+                no_record()
+            )
+            .await,
+        EnqueueOutcome::Queued
+    );
+
+    let transport = std::sync::Arc::new(ScriptedTransport::with(vec![
+        Err(timeout()),
+        Err(timeout()),
+        Ok(()),
+    ]));
+    transport.offline.store(true, Ordering::SeqCst);
+
+    outbox.step(at(NOW, 0), &unknown, transport.as_ref()).await;
+    assert_eq!(transport.calls(), 1);
+
+    let mono_ms = std::sync::Arc::new(AtomicU64::new(1_000));
+    let (wake_tx, wake_rx) = tokio::sync::mpsc::channel(16);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let worker = {
+        let outbox = std::sync::Arc::clone(&outbox);
+        let transport = std::sync::Arc::clone(&transport);
+        let mono_ms = std::sync::Arc::clone(&mono_ms);
+        tokio::spawn(async move {
+            let clock = move || {
+                let m = mono_ms.load(Ordering::SeqCst);
+                at(NOW + m, m)
+            };
+            run_direct_send_worker(
+                &outbox,
+                &unknown,
+                transport.as_ref(),
+                &clock,
+                wake_rx,
+                async move {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await;
+        })
+    };
+
+    wake_tx
+        .send(DirectSendWake::Advert(peer))
+        .await
+        .expect("worker alive");
+    let advert_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while transport.calls() < 2 {
+        assert!(
+            tokio::time::Instant::now() < advert_deadline,
+            "advert wake did not trigger attempt 2"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    mono_ms.store(1_500, Ordering::SeqCst);
+    assert!(
+        !outbox.nudge_recipient(&peer, at(NOW + 1_500, 1_500)).await,
+        "normal advert nudge inside DIRECT_SEND_NUDGE_MIN_MS must remain paced"
+    );
+
+    wake_tx
+        .send(DirectSendWake::SystemResume)
+        .await
+        .expect("worker alive");
+    let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while status(&outbox, peer, &rid).await.status != "delivered" {
+        assert!(
+            tokio::time::Instant::now() < resume_deadline,
+            "SystemResume 500ms after advert nudge must retry immediately"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(transport.calls(), 3);
+    assert!(outbox.snapshot().await.is_empty());
+
+    let _ = stop_tx.send(());
+    let _ = worker.await;
+}

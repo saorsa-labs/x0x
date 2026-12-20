@@ -3539,7 +3539,9 @@ mod enrol_owner_tests {
         .await
         .unwrap_err();
         assert!(
-            err_agy_text.to_string().contains("no verified text-only spec"),
+            err_agy_text
+                .to_string()
+                .contains("no verified text-only spec"),
             "{err_agy_text:#}"
         );
 

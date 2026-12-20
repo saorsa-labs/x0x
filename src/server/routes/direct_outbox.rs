@@ -1129,6 +1129,8 @@ struct DirectSendOutboxInner {
     unwritten: std::sync::Mutex<UnwrittenOutcomes>,
     /// Recipient (64 hex) to the monotonic ms of its latest wake nudge.
     nudged: std::sync::Mutex<HashMap<String, u64>>,
+    /// Recipient (64 hex) to the monotonic ms of its latest `SystemResume` nudge.
+    resume_nudged: std::sync::Mutex<HashMap<String, u64>>,
     /// Coalesced throttled wake (64 hex recipient -> earliest monotonic ms when eligible).
     pending_nudges: std::sync::Mutex<HashMap<String, u64>>,
     unresponsive: std::sync::Mutex<HashMap<String, UnresponsiveState>>,
@@ -1160,6 +1162,12 @@ impl DirectSendOutboxInner {
 
     fn nudged(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
         self.nudged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn resume_nudged(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.resume_nudged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1633,6 +1641,7 @@ impl DirectSendOutbox {
                 in_flight: std::sync::Mutex::new(HashMap::new()),
                 unwritten: std::sync::Mutex::new(HashMap::new()),
                 nudged: std::sync::Mutex::new(HashMap::new()),
+                resume_nudged: std::sync::Mutex::new(HashMap::new()),
                 pending_nudges: std::sync::Mutex::new(HashMap::new()),
                 unresponsive: std::sync::Mutex::new(HashMap::new()),
                 offline_probe_after: std::sync::Mutex::new(HashMap::new()),
@@ -2002,14 +2011,56 @@ impl DirectSendOutbox {
         }
     }
 
+    async fn nudge_recipient_for_resume(&self, recipient: &AgentId, now: DirectSendNow) -> bool {
+        let recipient_hex = hex::encode(recipient.as_bytes());
+        let throttled = {
+            let mut resume_nudged = self.inner.resume_nudged();
+            let recent = |at: u64| at.saturating_add(DIRECT_SEND_NUDGE_MIN_MS) > now.mono_ms;
+            let is_recent = resume_nudged
+                .get(&recipient_hex)
+                .copied()
+                .is_some_and(recent);
+            if !is_recent {
+                resume_nudged.retain(|_, at| recent(*at));
+            }
+            is_recent
+        };
+        if throttled {
+            return false;
+        }
+        let mut matched = false;
+        if let Some(list) = self.inner.entries.write().await.get_mut(&recipient_hex) {
+            for obligation in list.iter_mut() {
+                obligation.next_retry_at_ms = obligation.next_retry_at_ms.min(now.mono_ms);
+                matched = true;
+            }
+        }
+        if matched {
+            if let Some(state) = self.inner.unresponsive().get_mut(&recipient_hex) {
+                state.gate_ms = state.gate_ms.min(now.mono_ms);
+            }
+            self.inner.woken().insert(recipient_hex.clone());
+            self.inner.pending_nudges().remove(&recipient_hex);
+            self.inner
+                .nudged()
+                .insert(recipient_hex.clone(), now.mono_ms);
+            self.inner
+                .resume_nudged()
+                .insert(recipient_hex, now.mono_ms);
+        }
+        matched
+    }
+
     /// Clear `offline_probe_after` gates and nudge every held recipient on
-    /// sleep/wake or interface/NAT change, respecting [`DIRECT_SEND_NUDGE_MIN_MS`].
+    /// sleep/wake or interface/NAT change. Duplicate `SystemResume` nudges
+    /// remain paced by [`DIRECT_SEND_NUDGE_MIN_MS`], while an earlier advert
+    /// or presence nudge never suppresses a resume retry.
     pub(in crate::server) async fn nudge_all_on_resume(&self, now: DirectSendNow) -> bool {
         self.inner.offline_probe_after().clear();
         let held = self.held_recipients().await;
         let mut any_nudged = false;
         for recipient in held {
-            if self.nudge_recipient(&recipient, now).await {
+            if self.nudge_recipient_for_resume(&recipient, now).await {
                 any_nudged = true;
             }
         }

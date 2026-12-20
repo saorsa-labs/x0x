@@ -687,9 +687,11 @@ impl NetworkResumeDetector {
             && jump_secs > self.config.resume_detect_jump_secs)
             .then_some(NetworkResumeReason::SleepWake { jump_secs });
 
-        let iface_changed = self.observe_polled_local_addrs(local_addrs);
-        let ext_changed = self.observe_polled_external_ips(external_ips);
+        let ready_local = self.observe_polled_local_addrs(local_addrs);
+        let ready_ext = self.observe_polled_external_ips(external_ips);
 
+        let iface_changed = ready_local.is_some();
+        let ext_changed = ready_ext.is_some();
         let ip_changed = iface_changed || ext_changed;
         let reason = match (sleep_reason, iface_changed, ext_changed) {
             (Some(r), _, _) => Some(r),
@@ -699,25 +701,49 @@ impl NetworkResumeDetector {
         };
 
         match reason {
-            Some(reason) => self.record_or_emit(reading, reason, ip_changed),
+            Some(reason) => {
+                if !matches!(reason, NetworkResumeReason::SleepWake { .. })
+                    && !self.non_sleep_cooldown_ready(reading.mono)
+                {
+                    return self.flush_pending(reading);
+                }
+                if let Some(local) = ready_local {
+                    self.last_local_addrs = local;
+                    self.candidate_local_addrs = None;
+                }
+                if let Some(ext) = ready_ext {
+                    self.confirmed_external_ips = ext;
+                    self.candidate_external_ips = None;
+                }
+                self.record_or_emit(reading, reason, ip_changed)
+            }
             None => self.flush_pending(reading),
         }
     }
 
-    fn observe_polled_local_addrs(&mut self, local_addrs: BTreeSet<IpAddr>) -> bool {
+    fn observe_polled_local_addrs(
+        &mut self,
+        local_addrs: BTreeSet<IpAddr>,
+    ) -> Option<BTreeSet<IpAddr>> {
         let canonical = canonical_local_addrs(local_addrs);
         if canonical.is_empty() {
-            self.candidate_local_addrs = None;
-            return false;
+            if self
+                .candidate_local_addrs
+                .as_ref()
+                .is_none_or(|(_, count)| *count < self.local_addr_stable_polls)
+            {
+                self.candidate_local_addrs = None;
+            }
+            return None;
         }
         if self.last_local_addrs.is_empty() {
             self.last_local_addrs = canonical;
             self.candidate_local_addrs = None;
-            return false;
+            return None;
         }
         if canonical == self.last_local_addrs {
             self.candidate_local_addrs = None;
-            return false;
+            return None;
         }
         let streak = match &mut self.candidate_local_addrs {
             Some((prev_candidate, count)) if *prev_candidate == canonical => {
@@ -729,34 +755,67 @@ impl NetworkResumeDetector {
                 1
             }
         };
-        if streak >= self.local_addr_stable_polls {
-            self.last_local_addrs = canonical;
-            self.candidate_local_addrs = None;
-            true
-        } else {
-            false
-        }
+        (streak >= self.local_addr_stable_polls).then_some(canonical)
     }
 
-    fn observe_polled_external_ips(&mut self, external_ips: BTreeSet<IpAddr>) -> bool {
+    fn observe_polled_external_ips(
+        &mut self,
+        external_ips: BTreeSet<IpAddr>,
+    ) -> Option<BTreeSet<IpAddr>> {
         let canonical = canonical_routable_external_ips(external_ips);
         if canonical.is_empty() {
-            self.candidate_external_ips = None;
-            return false;
+            if self
+                .candidate_external_ips
+                .as_ref()
+                .is_none_or(|(_, count)| *count < self.external_addr_stable_polls)
+            {
+                self.candidate_external_ips = None;
+            }
+            return None;
         }
         if self.confirmed_external_ips.is_empty() {
             self.confirmed_external_ips = canonical;
             self.candidate_external_ips = None;
-            return false;
+            return None;
         }
-        if !canonical.is_disjoint(&self.confirmed_external_ips) {
-            if canonical.is_superset(&self.confirmed_external_ips)
-                && canonical.len() <= MAX_CONFIRMED_EXTERNAL_IPS
-            {
-                self.confirmed_external_ips = canonical;
-            }
+        if canonical == self.confirmed_external_ips
+            || canonical.is_subset(&self.confirmed_external_ips)
+        {
             self.candidate_external_ips = None;
-            return false;
+            return None;
+        }
+        if canonical.is_superset(&self.confirmed_external_ips) {
+            let has_v4 = self.confirmed_external_ips.iter().any(IpAddr::is_ipv4);
+            let has_v6 = self.confirmed_external_ips.iter().any(IpAddr::is_ipv6);
+            let new_family_ips: Vec<IpAddr> = canonical
+                .difference(&self.confirmed_external_ips)
+                .copied()
+                .filter(|ip| (ip.is_ipv4() && !has_v4) || (ip.is_ipv6() && !has_v6))
+                .collect();
+            if new_family_ips.is_empty() {
+                self.candidate_external_ips = None;
+                return None;
+            }
+            let streak = match &mut self.candidate_external_ips {
+                Some((prev_candidate, count)) if *prev_candidate == canonical => {
+                    *count = count.saturating_add(1);
+                    *count
+                }
+                slot => {
+                    *slot = Some((canonical.clone(), 1));
+                    1
+                }
+            };
+            if streak >= self.external_addr_stable_polls {
+                for ip in new_family_ips {
+                    if self.confirmed_external_ips.len() >= MAX_CONFIRMED_EXTERNAL_IPS {
+                        break;
+                    }
+                    self.confirmed_external_ips.insert(ip);
+                }
+                self.candidate_external_ips = None;
+            }
+            return None;
         }
         let streak = match &mut self.candidate_external_ips {
             Some((prev_candidate, count)) if *prev_candidate == canonical => {
@@ -768,13 +827,7 @@ impl NetworkResumeDetector {
                 1
             }
         };
-        if streak >= self.external_addr_stable_polls {
-            self.confirmed_external_ips = canonical;
-            self.candidate_external_ips = None;
-            true
-        } else {
-            false
-        }
+        (streak >= self.external_addr_stable_polls).then_some(canonical)
     }
 
     /// Observe an external address reported by `NetworkEvent::ExternalAddressDiscovered`.
@@ -803,51 +856,126 @@ impl NetworkResumeDetector {
                 *count
             }
             slot => {
-                *slot = Some((candidate, 1));
+                *slot = Some((candidate.clone(), 1));
                 1
             }
         };
         if streak < self.external_addr_stable_polls {
             return self.flush_pending(reading);
         }
-        if self.confirmed_external_ips.len() < MAX_CONFIRMED_EXTERNAL_IPS {
-            self.confirmed_external_ips.insert(ip);
+        if !self.non_sleep_cooldown_ready(reading.mono) {
+            return self.flush_pending(reading);
         }
+        self.confirmed_external_ips = candidate;
         self.candidate_external_ips = None;
         self.record_or_emit(reading, NetworkResumeReason::ExternalAddrChange, true)
     }
 
     /// Flush a coalesced pending trigger if the debounce window has elapsed.
     pub fn flush_pending(&mut self, reading: ResumeClockReading) -> Option<NetworkResumeTrigger> {
-        let (_, _) = self.pending?;
-        if self.debounce_ready(reading.mono) {
-            let (reason, ip_changed) = self.pending.take()?;
-            self.last_trigger_mono = Some(reading.mono);
-            if !matches!(reason, NetworkResumeReason::SleepWake { .. }) {
-                self.last_non_sleep_sweep_mono = Some(reading.mono);
+        if self.pending.is_some() {
+            if self.debounce_ready(reading.mono) {
+                let (reason, ip_changed) = self.pending.take()?;
+                self.last_trigger_mono = Some(reading.mono);
+                if !matches!(reason, NetworkResumeReason::SleepWake { .. }) {
+                    self.last_non_sleep_sweep_mono = Some(reading.mono);
+                }
+                return Some(NetworkResumeTrigger {
+                    event: NetworkResumeEvent {
+                        reason,
+                        at_unix: reading.unix_secs,
+                    },
+                    ip_changed,
+                });
             }
+            return None;
+        }
+        let local_ready = self.has_cooldown_pending_local();
+        let ext_ready = self.has_cooldown_pending_external();
+        if (local_ready || ext_ready)
+            && self.non_sleep_cooldown_ready(reading.mono)
+            && self.debounce_ready(reading.mono)
+        {
+            if local_ready {
+                if let Some((cand, _)) = self.candidate_local_addrs.take() {
+                    self.last_local_addrs = cand;
+                }
+            }
+            if ext_ready {
+                if let Some((cand, _)) = self.candidate_external_ips.take() {
+                    self.confirmed_external_ips = cand;
+                }
+            }
+            self.last_trigger_mono = Some(reading.mono);
+            self.last_non_sleep_sweep_mono = Some(reading.mono);
+            let reason = if local_ready {
+                NetworkResumeReason::InterfaceChange
+            } else {
+                NetworkResumeReason::ExternalAddrChange
+            };
             return Some(NetworkResumeTrigger {
                 event: NetworkResumeEvent {
                     reason,
                     at_unix: reading.unix_secs,
                 },
-                ip_changed,
+                ip_changed: true,
             });
         }
         None
     }
 
-    /// Remaining duration until a pending debounced trigger becomes ready to flush.
+    /// Remaining duration until a pending debounced or cooldown-deferred trigger becomes ready to flush.
     #[must_use]
     pub fn next_pending_delay(&self, now_mono: Duration) -> Option<Duration> {
-        self.pending.as_ref()?;
-        match self.last_trigger_mono {
-            Some(last) => {
-                let target = last.saturating_add(self.config.debounce);
-                Some(target.saturating_sub(now_mono))
-            }
-            None => Some(Duration::ZERO),
+        if self.pending.is_some() {
+            return match self.last_trigger_mono {
+                Some(last) => {
+                    let target = last.saturating_add(self.config.debounce);
+                    Some(target.saturating_sub(now_mono))
+                }
+                None => Some(Duration::ZERO),
+            };
         }
+        if self.has_cooldown_pending_local() || self.has_cooldown_pending_external() {
+            let debounce_target = self.last_trigger_mono.map_or(Duration::ZERO, |last| {
+                last.saturating_add(self.config.debounce)
+            });
+            let cooldown_target = if self.config.resume_sweep_cooldown_secs == 0 {
+                Duration::ZERO
+            } else {
+                self.last_non_sleep_sweep_mono
+                    .map_or(Duration::ZERO, |last| {
+                        last.saturating_add(Duration::from_secs(
+                            self.config.resume_sweep_cooldown_secs,
+                        ))
+                    })
+            };
+            return Some(
+                debounce_target
+                    .max(cooldown_target)
+                    .saturating_sub(now_mono),
+            );
+        }
+        None
+    }
+
+    fn has_cooldown_pending_local(&self) -> bool {
+        self.candidate_local_addrs
+            .as_ref()
+            .is_some_and(|(cand, count)| {
+                *count >= self.local_addr_stable_polls && *cand != self.last_local_addrs
+            })
+    }
+
+    fn has_cooldown_pending_external(&self) -> bool {
+        self.candidate_external_ips
+            .as_ref()
+            .is_some_and(|(cand, count)| {
+                *count >= self.external_addr_stable_polls
+                    && *cand != self.confirmed_external_ips
+                    && !cand.is_subset(&self.confirmed_external_ips)
+                    && !cand.is_superset(&self.confirmed_external_ips)
+            })
     }
 
     fn debounce_ready(&self, now_mono: Duration) -> bool {
@@ -1779,5 +1907,335 @@ mod tests {
         })
         .await;
         assert_eq!(cancelled, ResumePeerVerdict::Inconclusive);
+    }
+
+    #[test]
+    fn resume_fix1_cooldown_suppressed_interface_change_fires_after_cooldown() {
+        let mut det = NetworkResumeDetector::new(
+            NetworkResumeConfig::default(),
+            reading(1000, 0),
+            addrs(&["192.168.1.10"]),
+            addrs(&["198.52.100.1"]),
+        );
+
+        assert!(det
+            .poll(
+                reading(1005, 5),
+                addrs(&["192.168.1.11"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_none());
+        let first = det
+            .poll(
+                reading(1010, 10),
+                addrs(&["192.168.1.11"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .expect("initial interface change fires at t=10");
+        assert_eq!(first.event.reason, NetworkResumeReason::InterfaceChange);
+
+        let mut fired_at = Vec::new();
+        let mut t = 20u64;
+        while t <= 200 {
+            if let Some(trig) = det.poll(
+                reading(1000 + t, t),
+                addrs(&["192.168.1.12"]),
+                addrs(&["198.52.100.1"]),
+            ) {
+                assert_eq!(trig.event.reason, NetworkResumeReason::InterfaceChange);
+                assert!(trig.ip_changed);
+                fired_at.push(t);
+            }
+            t += 5;
+        }
+        assert_eq!(
+            fired_at,
+            vec![70],
+            "cooldown-suppressed interface change must fire once cooldown ends at t=70"
+        );
+
+        let mut det_flush = NetworkResumeDetector::new(
+            NetworkResumeConfig::default(),
+            reading(1000, 0),
+            addrs(&["192.168.1.10"]),
+            addrs(&["198.52.100.1"]),
+        );
+        assert!(det_flush
+            .poll(
+                reading(1005, 5),
+                addrs(&["192.168.1.11"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_none());
+        assert!(det_flush
+            .poll(
+                reading(1010, 10),
+                addrs(&["192.168.1.11"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_some());
+        assert!(det_flush
+            .poll(
+                reading(1020, 20),
+                addrs(&["192.168.1.12"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_none());
+        assert!(det_flush
+            .poll(
+                reading(1025, 25),
+                addrs(&["192.168.1.12"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_none());
+        assert_eq!(
+            det_flush.next_pending_delay(Duration::from_secs(25)),
+            Some(Duration::from_secs(45))
+        );
+        assert!(det_flush.flush_pending(reading(1069, 69)).is_none());
+        let flushed = det_flush
+            .flush_pending(reading(1070, 70))
+            .expect("cooldown-deferred interface change flushes at t=70");
+        assert_eq!(flushed.event.reason, NetworkResumeReason::InterfaceChange);
+        assert!(flushed.ip_changed);
+
+        let mut det_revert = NetworkResumeDetector::new(
+            NetworkResumeConfig::default(),
+            reading(1000, 0),
+            addrs(&["192.168.1.10"]),
+            addrs(&["198.52.100.1"]),
+        );
+        assert!(det_revert
+            .poll(
+                reading(1005, 5),
+                addrs(&["192.168.1.11"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_none());
+        assert!(det_revert
+            .poll(
+                reading(1010, 10),
+                addrs(&["192.168.1.11"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_some());
+        assert!(det_revert
+            .poll(
+                reading(1020, 20),
+                addrs(&["192.168.1.12"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_none());
+        assert!(det_revert
+            .poll(
+                reading(1025, 25),
+                addrs(&["192.168.1.12"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_none());
+        assert!(det_revert
+            .poll(
+                reading(1030, 30),
+                addrs(&["192.168.1.11"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_none());
+        assert_eq!(det_revert.next_pending_delay(Duration::from_secs(30)), None);
+        assert!(det_revert.flush_pending(reading(1070, 70)).is_none());
+    }
+
+    #[test]
+    fn resume_fix2_note_external_addr_replaces_and_cooldown_does_not_swallow_polls() {
+        let mut det = NetworkResumeDetector::new(
+            NetworkResumeConfig::default(),
+            reading(1000, 0),
+            addrs(&["192.168.1.10"]),
+            addrs(&["198.52.100.1"]),
+        );
+
+        assert!(det
+            .note_external_addr(reading(1001, 1), sa("203.0.114.9", 5483))
+            .is_none());
+        assert!(det
+            .note_external_addr(reading(1002, 2), sa("203.0.114.9", 5483))
+            .is_none());
+        let first = det
+            .note_external_addr(reading(1003, 3), sa("203.0.114.9", 5483))
+            .expect("3rd observation of B replaces A and fires");
+        assert_eq!(first.event.reason, NetworkResumeReason::ExternalAddrChange);
+        assert_eq!(det.confirmed_external_ips, addrs(&["203.0.114.9"]));
+
+        assert!(det
+            .poll(
+                reading(1065, 65),
+                addrs(&["192.168.1.10"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_none());
+        assert!(det
+            .poll(
+                reading(1070, 70),
+                addrs(&["192.168.1.10"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_none());
+        let back_to_a = det
+            .poll(
+                reading(1075, 75),
+                addrs(&["192.168.1.10"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .expect("moving back to A must fire after baseline replacement");
+        assert_eq!(
+            back_to_a.event.reason,
+            NetworkResumeReason::ExternalAddrChange
+        );
+        assert!(back_to_a.ip_changed);
+
+        let mut det_cd = NetworkResumeDetector::new(
+            NetworkResumeConfig::default(),
+            reading(1000, 0),
+            addrs(&["192.168.1.10"]),
+            addrs(&["198.52.100.1"]),
+        );
+        assert!(det_cd
+            .poll(
+                reading(1005, 5),
+                addrs(&["192.168.1.11"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_none());
+        assert!(det_cd
+            .poll(
+                reading(1010, 10),
+                addrs(&["192.168.1.11"]),
+                addrs(&["198.52.100.1"]),
+            )
+            .is_some());
+
+        for t in [15u64, 16, 17] {
+            assert!(det_cd
+                .note_external_addr(reading(1000 + t, t), sa("203.0.114.9", 5483))
+                .is_none());
+        }
+        assert_eq!(
+            det_cd.confirmed_external_ips,
+            addrs(&["198.52.100.1"]),
+            "cooldown-suppressed event must not advance confirmed_external_ips"
+        );
+
+        let after_cd = det_cd
+            .poll(
+                reading(1070, 70),
+                addrs(&["192.168.1.11"]),
+                addrs(&["203.0.114.9"]),
+            )
+            .expect("later poll past cooldown must fire deferred external IP change");
+        assert_eq!(
+            after_cd.event.reason,
+            NetworkResumeReason::ExternalAddrChange
+        );
+        assert!(after_cd.ip_changed);
+        assert_eq!(det_cd.confirmed_external_ips, addrs(&["203.0.114.9"]));
+    }
+
+    #[test]
+    fn resume_fix3_partial_external_ip_change_fires_while_preserving_storm_guards() {
+        let mut dual = NetworkResumeDetector::new(
+            NetworkResumeConfig::default(),
+            reading(1000, 0),
+            addrs(&["192.168.1.10"]),
+            addrs(&["198.52.100.1", "2001:db8::1"]),
+        );
+
+        assert!(dual
+            .poll(
+                reading(1005, 5),
+                addrs(&["192.168.1.10"]),
+                addrs(&["198.52.100.1", "2001:db8::2"]),
+            )
+            .is_none());
+        assert!(dual
+            .poll(
+                reading(1010, 10),
+                addrs(&["192.168.1.10"]),
+                addrs(&["198.52.100.1", "2001:db8::2"]),
+            )
+            .is_none());
+        let trig_dual = dual
+            .poll(
+                reading(1015, 15),
+                addrs(&["192.168.1.10"]),
+                addrs(&["198.52.100.1", "2001:db8::2"]),
+            )
+            .expect("partial dual-stack external IP replacement fires on 3rd poll");
+        assert_eq!(
+            trig_dual.event.reason,
+            NetworkResumeReason::ExternalAddrChange
+        );
+        assert!(trig_dual.ip_changed);
+        assert!(dual
+            .poll(
+                reading(1020, 20),
+                addrs(&["192.168.1.10"]),
+                addrs(&["198.52.100.1", "2001:db8::2"]),
+            )
+            .is_none());
+
+        let mut same_family = NetworkResumeDetector::new(
+            NetworkResumeConfig::default(),
+            reading(1000, 0),
+            addrs(&["192.168.1.10"]),
+            addrs(&["198.52.100.1", "203.0.114.1"]),
+        );
+        assert!(same_family
+            .poll(
+                reading(1005, 5),
+                addrs(&["192.168.1.10"]),
+                addrs(&["198.52.100.1", "203.0.114.2"]),
+            )
+            .is_none());
+        assert!(same_family
+            .poll(
+                reading(1010, 10),
+                addrs(&["192.168.1.10"]),
+                addrs(&["198.52.100.1", "203.0.114.2"]),
+            )
+            .is_none());
+        let trig_same = same_family
+            .poll(
+                reading(1015, 15),
+                addrs(&["192.168.1.10"]),
+                addrs(&["198.52.100.1", "203.0.114.2"]),
+            )
+            .expect("partial same-family external IP replacement fires on 3rd poll");
+        assert_eq!(
+            trig_same.event.reason,
+            NetworkResumeReason::ExternalAddrChange
+        );
+
+        let mut flapping = NetworkResumeDetector::new(
+            NetworkResumeConfig {
+                resume_sweep_cooldown_secs: 0,
+                ..NetworkResumeConfig::default()
+            },
+            reading(1000, 0),
+            addrs(&["192.168.1.10"]),
+            addrs(&["198.52.100.1", "203.0.114.1"]),
+        );
+        for step in 0..12u64 {
+            let ext = if step % 2 == 0 {
+                addrs(&["198.52.100.1", "203.0.114.2"])
+            } else {
+                addrs(&["198.52.100.1", "203.0.114.3"])
+            };
+            let t = (step + 1) * 5;
+            assert!(
+                flapping
+                    .poll(reading(1000 + t, t), addrs(&["192.168.1.10"]), ext)
+                    .is_none(),
+                "alternating partial external IP poll {step} must not fire"
+            );
+        }
     }
 }
