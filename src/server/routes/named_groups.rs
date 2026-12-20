@@ -40515,6 +40515,19 @@ pub(in crate::server) async fn update_group_policy(
         }
     }
 
+    // #2464: changing a group to mls_encrypted after creation is not supported.
+    // Checked before any state mutation, seal, or publish.
+    if new_policy.confidentiality == x0x::groups::GroupConfidentiality::MlsEncrypted
+        && info.policy.confidentiality != x0x::groups::GroupConfidentiality::MlsEncrypted
+    {
+        return api_error_with_reason(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "changing a group to mls_encrypted after creation is not supported; \
+             create a new private_secure group and invite members instead",
+            "confidentiality_upgrade_unsupported",
+        );
+    }
+
     let mut next = info.clone();
     next.policy = new_policy.clone();
     next.policy_revision = next.policy_revision.saturating_add(1);
@@ -61588,6 +61601,7 @@ pub(in crate::server) mod tests {
     mod issue2207_join_result_lanes;
     mod issue2411_group_state_and_discover;
     mod issue2462_join_status_local_wait;
+    mod issue2464_policy_confidentiality_upgrade;
     mod issue2507_secure_send_single_row;
     mod issue2508_invite_public_meta;
     mod issue492_queue_admission;

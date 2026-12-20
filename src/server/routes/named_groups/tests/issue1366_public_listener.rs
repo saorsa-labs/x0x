@@ -159,9 +159,16 @@ async fn issue1366_policy_flip_starts_and_stops_the_public_listener() -> Result<
     .await;
     assert_eq!(
         status,
-        StatusCode::OK,
-        "the flip back to MlsEncrypted applies"
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "the flip back to MlsEncrypted is rejected 422"
     );
+    store_confidentiality(
+        &state,
+        group_id,
+        x0x::groups::GroupConfidentiality::MlsEncrypted,
+    )
+    .await;
+    reconcile_public_message_listener(&state, group_id).await;
     settle().await;
     assert!(
         !registered(&state, &stable).await,
