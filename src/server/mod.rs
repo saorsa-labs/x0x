@@ -38,6 +38,7 @@ pub(crate) mod reseat_scope;
 mod rider_auth;
 mod rider_inbox;
 mod routes;
+mod sender_standing;
 #[cfg(test)]
 pub(crate) fn is_server_internal_plumbing_payload_for_test(payload: &[u8]) -> bool {
     routes::named_groups::is_server_internal_plumbing_payload(payload)
