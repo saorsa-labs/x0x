@@ -1704,6 +1704,7 @@ async fn sibling_marker(sim: &mut Sim, receipt: &mut Receipt) -> Result<()> {
     .await?;
     let hold = OriginHold::install(sim, "B");
     let b = sim.peer("B")?.0;
+    let c = sim.peer("C")?.0;
     let others = keys(sim, &["A", "C", "J"])?;
     let c_and_j = keys(sim, &["C", "J"])?;
     {
@@ -1723,6 +1724,26 @@ async fn sibling_marker(sim: &mut Sim, receipt: &mut Receipt) -> Result<()> {
     let main = view(sim, "A", &group).await?;
     rename(sim, "B", &group, "w3h d5 B").await?;
     let fork = view(sim, "B", &group).await?;
+    let b_hex = sim.agent_hex("B")?;
+    // #2617: release B's fork to C before J so C already holds its marker
+    // (and therefore answers attester_quarantined) before J can ever record
+    // a marker and send its first S3 recovery request to C. J is not an
+    // admin, so C never asks J during recovery; C stays marked until the
+    // explicit force-clear below.
+    {
+        let others = others.clone();
+        hold.set(sim, "B's messages reach C only", move |f| {
+            (f.origin == b && f.dst != c) || (others.contains(&f.origin) && f.dst == b)
+        });
+    }
+    sim.until("C holds a marker naming B", SETUP, async |s: &Sim| {
+        view_now(s, "C", &group).await.is_ok_and(|v| {
+            v.marker
+                .as_ref()
+                .is_some_and(|m| m.committed_by.eq_ignore_ascii_case(&b_hex))
+        })
+    })
+    .await?;
     {
         let others = others.clone();
         let c_and_j = c_and_j.clone();
@@ -1731,7 +1752,6 @@ async fn sibling_marker(sim: &mut Sim, receipt: &mut Receipt) -> Result<()> {
                 || (others.contains(&f.origin) && f.dst == b)
         });
     }
-    let b_hex = sim.agent_hex("B")?;
     sim.until("C and J hold a marker naming B", SETUP, async |s: &Sim| {
         let mut both = true;
         for label in ["C", "J"] {
