@@ -56,7 +56,7 @@ enum ServiceCommand {
         #[arg(long)]
         foreground: bool,
     },
-    /// Configure daemon to start on boot (systemd/launchd).
+    /// Configure daemon to start on boot (systemd, launchd or a Windows scheduled task).
     Autostart {
         /// Named instance.
         #[arg(long)]

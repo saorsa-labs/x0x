@@ -72,7 +72,7 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
             ),
             (
                 "autostart",
-                "Configure daemon to start on boot (systemd/launchd)",
+                "Configure daemon to start on boot (systemd, launchd or a Windows scheduled task)",
                 CommandSurface::Launch,
             ),
             (
@@ -710,7 +710,7 @@ enum Commands {
         #[arg(long, num_args = 0..=1)]
         bundle: Option<Option<PathBuf>>,
     },
-    /// Configure daemon to start on boot (systemd/launchd).
+    /// Configure daemon to start on boot (systemd, launchd or a Windows scheduled task).
     Autostart {
         /// Remove autostart configuration.
         #[arg(long, conflicts_with = "repair")]
