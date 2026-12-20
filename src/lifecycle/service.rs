@@ -79,14 +79,122 @@ pub(crate) async fn reachable_base_url(name: Option<&str>) -> Result<Option<Stri
         .then(|| client.base_url().to_string()))
 }
 
+/// Windows standard-handle inheritance guard (#2666).
+///
+/// While the guard lives, this process's standard input, output and error
+/// handles are not inheritable, so a child started with CreateProcess
+/// (bInheritHandles = TRUE, the std::process::Command default) does not
+/// receive them. Dropping the guard puts back the flags they had before.
+#[cfg(windows)]
+mod windows_stdio_inheritance {
+    use anyhow::Context as _;
+    use std::os::windows::io::RawHandle;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Serialises the clear-spawn-restore sequence, because the inherit flags
+    /// belong to the whole process.
+    static STDIO_INHERIT_LOCK: Mutex<()> = Mutex::new(());
+
+    const STD_INPUT_HANDLE: u32 = -10_i32 as u32;
+    const STD_OUTPUT_HANDLE: u32 = -11_i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12_i32 as u32;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> RawHandle;
+        fn GetHandleInformation(handle: RawHandle, flags: *mut u32) -> i32;
+        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+
+    pub(super) struct StdioNotInherited {
+        /// Handles whose HANDLE_FLAG_INHERIT was set and is put back on drop.
+        restore: Vec<RawHandle>,
+        /// Held until the flags are put back.
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl StdioNotInherited {
+        /// Fails when a live standard handle cannot be made non-inheritable,
+        /// so the daemon is never started in a way that can hold the
+        /// caller's pipes open.
+        pub(super) fn new() -> anyhow::Result<Self> {
+            let lock = STDIO_INHERIT_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut restore = Vec::new();
+            for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                // SAFETY: GetStdHandle takes a constant selector and returns a
+                // borrowed handle (or null / INVALID_HANDLE_VALUE) that this
+                // code never closes.
+                let handle = unsafe { GetStdHandle(which) };
+                if handle.is_null() || handle as isize == -1 {
+                    continue;
+                }
+                let mut flags = 0_u32;
+                // SAFETY: handle is a live standard handle and flags is a
+                // valid out-pointer.
+                if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+                    let error = std::io::Error::last_os_error();
+                    // Put back what was already cleared before failing.
+                    drop(Self {
+                        restore,
+                        _lock: lock,
+                    });
+                    return Err(error)
+                        .context("could not read the inherit flag of a standard handle");
+                }
+                if flags & HANDLE_FLAG_INHERIT == 0 {
+                    continue;
+                }
+                // SAFETY: as above; only the inherit flag is changed.
+                if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+                    let error = std::io::Error::last_os_error();
+                    // Put back what was already cleared before failing.
+                    drop(Self {
+                        restore,
+                        _lock: lock,
+                    });
+                    return Err(error).context("could not make a standard handle non-inheritable");
+                }
+                restore.push(handle);
+            }
+            Ok(Self {
+                restore,
+                _lock: lock,
+            })
+        }
+    }
+
+    impl Drop for StdioNotInherited {
+        fn drop(&mut self) {
+            for &handle in &self.restore {
+                // SAFETY: handle was a live standard handle when the flag
+                // was cleared; standard handles stay open for the life of the
+                // process.
+                unsafe {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                }
+            }
+        }
+    }
+}
+
 /// Start `x0xd` for this instance in the background. Does not wait for it.
 pub(crate) fn spawn_background(
     name: Option<&str>,
     config: Option<&Path>,
 ) -> Result<std::process::Child> {
     let mut cmd = x0xd_command(&find_x0xd()?, name, config);
-    cmd.stdout(std::process::Stdio::null())
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // #2666: on Windows a child inherits every inheritable handle of this
+    // process, including the pipes that a caller (SSH, a CI step, a
+    // PowerShell capture) reads this CLI's output from. A daemon that keeps
+    // running then holds those pipes open, so the caller never sees
+    // end-of-file and the output never arrives. Keep this process's
+    // standard handles out of the daemon while it starts.
     // Clear any stale `INVOCATION_ID` inherited from a desktop launcher only
     // when `/proc/self/cgroup` positively proves we are outside any `.service`
     // unit, so a real systemd unit that invokes `x0x start` stays fail-closed.
@@ -98,6 +206,8 @@ pub(crate) fn spawn_background(
         cmd.env_remove("INVOCATION_ID");
     }
 
+    #[cfg(windows)]
+    let _no_inherit = windows_stdio_inheritance::StdioNotInherited::new()?;
     cmd.spawn().context("failed to spawn x0xd")
 }
 
