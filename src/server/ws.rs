@@ -449,6 +449,11 @@ enum WsInbound {
         /// stream. Additive — absent means live-only (legacy behaviour).
         #[serde(default)]
         backfill: Option<WsBackfill>,
+        /// #2473: which publishers these topic subscriptions accept, for
+        /// this session only. Absent means `trusted_only`; `anyone` opts
+        /// out. Applies to live frames and to history backfill.
+        #[serde(default)]
+        publishers: Option<super::publisher_policy::PublisherPolicy>,
     },
     #[serde(rename = "unsubscribe")]
     Unsubscribe { topics: Vec<String> },
@@ -2473,7 +2478,15 @@ async fn handle_ws_command_with_dedupe(
             feed_droppable(tx, WsOutbound::Pong, stats);
         }
 
-        WsInbound::Subscribe { topics, backfill } => {
+        WsInbound::Subscribe {
+            topics,
+            backfill,
+            publishers,
+        } => {
+            // #2473: per-session publisher policy. WS sessions share one
+            // gossip subscription per topic, so the filter runs in this
+            // session's own forwarder and backfill.
+            let publisher_policy = publishers.unwrap_or_default();
             // Shared fan-out: one gossip subscription per topic, broadcast to all WS sessions
             let mut handles = Vec::new();
             let already_subscribed = {
@@ -2593,6 +2606,17 @@ async fn handle_ws_command_with_dedupe(
                                     // Apply them here, before the frame leaves.
                                     if history_backfill_author_refused(
                                         state,
+                                        r.author_agent.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        continue;
+                                    }
+                                    // #2473: a trusted-only session does not
+                                    // replay rows from untrusted publishers.
+                                    if !super::publisher_policy::stored_publisher_allowed(
+                                        state,
+                                        publisher_policy,
                                         r.author_agent.as_deref(),
                                     )
                                     .await
@@ -2719,6 +2743,21 @@ async fn handle_ws_command_with_dedupe(
                     loop {
                         match rx.recv().await {
                             Ok(mut msg) => {
+                                // #2473: a trusted-only session drops live
+                                // topic messages from untrusted publishers.
+                                // Other frames on this channel (mentions)
+                                // keep their own gates.
+                                if let WsOutbound::Message { origin, .. } = &msg {
+                                    if !super::publisher_policy::stored_publisher_allowed(
+                                        &fwd_state,
+                                        publisher_policy,
+                                        origin.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        continue;
+                                    }
+                                }
                                 if let Some(set) = dedupe.as_mut() {
                                     if let WsOutbound::Message { payload, .. } = &msg {
                                         match BASE64.decode(payload) {
@@ -5270,10 +5309,13 @@ mod tests {
             })?;
 
         let stats = WsOutboundStats::default();
+        // #2473: the retained row is from a foreign author; opt out of the
+        // trusted-publisher default so this test still checks redaction.
         let subscribe = serde_json::json!({
             "type": "subscribe",
             "topics": [&topic],
             "backfill": { "limit": 8 },
+            "publishers": "anyone",
         })
         .to_string();
         let (session_tx, mut session_rx) = mpsc::channel::<WsOutbound>(16);
@@ -5991,8 +6033,10 @@ mod tests {
         let response = crate::server::routes::subscribe(
             State(Arc::clone(&state)),
             Json(
-                serde_json::from_value(serde_json::json!({ "topic": topic }))
-                    .expect("subscribe body"),
+                serde_json::from_value(
+                    serde_json::json!({ "topic": topic, "publishers": "anyone" }),
+                )
+                .expect("subscribe body"),
             ),
         )
         .await
@@ -6002,7 +6046,12 @@ mod tests {
         register_test_session(&state, "issue1114").await;
         let (ws_tx, mut ws_rx) = mpsc::channel::<WsOutbound>(16);
         let stats = WsOutboundStats::default();
-        let subscribe = serde_json::json!({ "type": "subscribe", "topics": [topic] }).to_string();
+        // #2473: the signed control comes from a stranger key; opt both
+        // agent-facing sinks out of the trusted-publisher default so this
+        // test still checks that unsigned V1 never reaches them.
+        let subscribe =
+            serde_json::json!({ "type": "subscribe", "topics": [topic], "publishers": "anyone" })
+                .to_string();
         handle_ws_command(&state, "issue1114", &subscribe, &ws_tx, &stats, false).await;
 
         let topic_id = saorsa_gossip_types::TopicId::from_entity(topic.as_bytes());
@@ -6393,10 +6442,13 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<WsOutbound>(16);
         let stats = WsOutboundStats::default();
         register_test_session(state, session_id).await;
+        // #2473: this helper checks the #1229 refusal rules, so it opts out
+        // of the trusted-publisher default with `publishers: "anyone"`.
         let subscribe = serde_json::json!({
             "type": "subscribe",
             "topics": [topic],
             "backfill": { "limit": 8 },
+            "publishers": "anyone",
         })
         .to_string();
         handle_ws_command(state, session_id, &subscribe, &tx, &stats, false).await;

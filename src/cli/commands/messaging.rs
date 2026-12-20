@@ -21,11 +21,24 @@ pub async fn publish(client: &DaemonClient, topic: &str, payload: &str) -> Resul
 }
 
 /// `x0x subscribe` — POST /subscribe + stream /events
-pub async fn subscribe(client: &DaemonClient, topic: &str) -> Result<()> {
+pub async fn subscribe(client: &DaemonClient, topic: &str, publishers: Option<&str>) -> Result<()> {
     client.ensure_running().await?;
 
-    // Create subscription.
-    let body = serde_json::json!({ "topic": topic });
+    // Create subscription. #2473: without `--publishers` the daemon default
+    // (`trusted_only`) applies.
+    let mut body = serde_json::json!({ "topic": topic });
+    if let Some(publishers) = publishers {
+        // Validated here without reaching into `crate::server` (crate
+        // direction); the daemon accepts the same spellings.
+        let policy = match publishers.trim().to_ascii_lowercase().as_str() {
+            "trusted-only" | "trusted_only" => "trusted_only",
+            "anyone" => "anyone",
+            _ => anyhow::bail!(
+                "invalid --publishers value '{publishers}': expected trusted-only or anyone"
+            ),
+        };
+        body["publishers"] = serde_json::Value::String(policy.to_string());
+    }
     let sub_resp = client.post("/subscribe", &body).await?;
     let sub_id = sub_resp
         .get("subscription_id")
@@ -372,7 +385,7 @@ mod tests {
         let mock_resp = serde_json::json!({"topics": ["test-topic"]});
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
-        let result = subscribe(&client, "test-topic").await;
+        let result = subscribe(&client, "test-topic", None).await;
         assert!(result.is_ok(), "subscribe should succeed: {:?}", result);
     }
 }

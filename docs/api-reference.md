@@ -2027,7 +2027,7 @@ disables) sets the minimum cooldown in seconds between non-sleep resume sweeps.
 | Method | Endpoint | CLI | Purpose |
 |---|---|---|---|
 | POST | `/publish` | `x0x publish <topic> <payload>` | Publish a base64 payload to a topic |
-| POST | `/subscribe` | `x0x subscribe <topic>` | Create a topic subscription |
+| POST | `/subscribe` | `x0x subscribe <topic> [--publishers <trusted-only\|anyone>]` | Create a topic subscription. Optional body field `publishers`: `trusted_only` (default) delivers only trusted publishers; `anyone` delivers every verified publisher that is not blocked or revoked (#2473). The response includes `"publishers"` |
 | DELETE | `/subscribe/:id` | `x0x unsubscribe <id>` | Remove a subscription |
 | GET | `/events` | `x0x events [--backfill <N>]` | SSE stream of subscribed gossip messages, live pending DM requests (`direct.request`), and live group join requests (`group.join_request`). Owner-only (riders rejected `403`) |
 
@@ -2039,6 +2039,30 @@ disables) sets the minimum cooldown in seconds between non-sleep resume sweeps.
   "payload": "aGVsbG8="
 }
 ```
+
+### Trusted publishers on topic subscriptions (#2473)
+
+Agent-facing topic subscriptions deliver messages from trusted publishers
+only by default: this daemon itself, `Trusted` contacts, agents of the same
+owner, and holders of an active DM share grant. Strangers, `Known` contacts,
+and unverified messages are dropped before they reach the SSE `/events`
+stream, the WebSocket session, the history rows a REST subscription records,
+WebSocket history backfill, or a webhook `topic:` source. Blocked and revoked
+senders stay refused as before.
+
+- `POST /subscribe {"topic": "updates", "publishers": "anyone"}` opts that
+  subscription out. `publishers` omitted means `trusted_only`.
+- `x0x subscribe <topic> --publishers anyone` (also accepts `trusted-only`
+  and `trusted_only`).
+- WebSocket `subscribe` accepts `"publishers": "anyone"` for that session
+  only, on live `message` frames and history backfill. Two sessions on the
+  same topic can use different policies.
+- `[[notify.webhook]]` accepts `topic_publishers = "anyone"` to opt that
+  webhook's `topic:` sources out. `dm`, `mention` and `group:` events are
+  not affected.
+- Internal subscriptions made through the SDK `Agent::subscribe` (release
+  and upgrade topics, group discovery and metadata, public group messages,
+  identity announcements, the DM bus) are not filtered.
 
 ### `/events` SSE message shape
 
@@ -5132,6 +5156,7 @@ Client → server:
 {"type":"ping"}
 {"type":"subscribe","topics":["topic-a","topic-b"]}
 {"type":"subscribe","topics":["topic-a"],"backfill":{"limit":50}}
+{"type":"subscribe","topics":["topic-a"],"publishers":"anyone"}
 {"type":"unsubscribe","topics":["topic-a"]}
 {"type":"publish","topic":"topic-a","payload":"aGVsbG8="}
 {"type":"send_direct","agent_id":"hex64...","payload":"aGVsbG8="}

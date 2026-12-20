@@ -1052,7 +1052,11 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "subscribe",
         description: "Subscribe to topic",
         category: "messaging",
-        request: RequestSpec::Fields(&[RequestField::body_as("topic", true, "TOPIC")]),
+        request: RequestSpec::Fields(&[
+            RequestField::body_as("topic", true, "TOPIC"),
+            // #2473: optional publisher policy (`trusted_only` default, `anyone`).
+            RequestField::body("publishers", false),
+        ]),
     },
     EndpointDef {
         method: Method::Delete,

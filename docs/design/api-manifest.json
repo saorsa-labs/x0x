@@ -1770,6 +1770,12 @@
             "in": "body",
             "name": "topic",
             "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "publishers",
+            "required": false
           }
         ],
         "kind": "fields"

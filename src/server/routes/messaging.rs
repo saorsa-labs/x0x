@@ -116,6 +116,11 @@ pub(in crate::server) struct PublishRequest {
 #[derive(Debug, Deserialize)]
 pub(in crate::server) struct SubscribeRequest {
     topic: String,
+    /// #2473: which publishers this subscription accepts. Absent means
+    /// `trusted_only`; `anyone` opts out and delivers every verified
+    /// publisher that is not blocked or revoked.
+    #[serde(default)]
+    publishers: Option<super::super::publisher_policy::PublisherPolicy>,
 }
 
 /// POST /publish
@@ -151,6 +156,7 @@ pub(in crate::server) async fn subscribe(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SubscribeRequest>,
 ) -> impl IntoResponse {
+    let policy = req.publishers.unwrap_or_default();
     match state.agent.subscribe(&req.topic).await {
         Ok(sub) => {
             let id = format!("{:016x}", rand::random::<u64>());
@@ -178,6 +184,9 @@ pub(in crate::server) async fn subscribe(
             let (release_tx, released) = tokio::sync::watch::channel(false);
             let mut recv_sub = sub;
             let shutdown = state.shutdown_started.clone();
+            // #2473: the trusted-publisher check reads contacts, revocation
+            // and owner trust from the daemon state.
+            let filter_state = Arc::clone(&state);
             let forwarder = tokio::spawn(async move {
                 // First local. Its drop sends the completion signal. DELETE
                 // also waits until the task is finished, which is after this
@@ -195,6 +204,22 @@ pub(in crate::server) async fn subscribe(
                         msg = recv_sub.recv() => msg,
                     };
                     let Some(msg) = msg else { break };
+                    // #2473: a trusted-only subscription neither records nor
+                    // broadcasts a message from an untrusted publisher.
+                    if !super::super::publisher_policy::live_publisher_allowed(
+                        &filter_state,
+                        policy,
+                        &msg,
+                    )
+                    .await
+                    {
+                        tracing::debug!(
+                            topic = %topic,
+                            sub_id = %sub_id,
+                            "dropping pubsub message from an untrusted publisher"
+                        );
+                        continue;
+                    }
                     if let Some(history) = history.as_ref() {
                         record_topic_message(history, &topic, &msg);
                     }
@@ -243,7 +268,11 @@ pub(in crate::server) async fn subscribe(
 
             (
                 StatusCode::OK,
-                Json(serde_json::json!({ "ok": true, "subscription_id": id })),
+                Json(serde_json::json!({
+                    "ok": true,
+                    "subscription_id": id,
+                    "publishers": policy.as_str(),
+                })),
             )
         }
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
@@ -492,6 +521,7 @@ mod tests {
             State(Arc::clone(&state)),
             Json(SubscribeRequest {
                 topic: TOPIC.to_string(),
+                publishers: None,
             }),
         )
         .await
@@ -537,6 +567,7 @@ mod tests {
             State(Arc::clone(&state)),
             Json(SubscribeRequest {
                 topic: TOPIC.to_string(),
+                publishers: None,
             }),
         )
         .await
@@ -577,6 +608,7 @@ mod tests {
             State(Arc::clone(&state)),
             Json(SubscribeRequest {
                 topic: DELETE_TOPIC.to_string(),
+                publishers: None,
             }),
         )
         .await
@@ -657,6 +689,7 @@ mod tests {
             State(Arc::clone(&state)),
             Json(SubscribeRequest {
                 topic: DELETE_CANCEL_TOPIC.to_string(),
+                publishers: None,
             }),
         )
         .await
