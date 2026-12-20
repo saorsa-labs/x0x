@@ -405,19 +405,16 @@ struct CommandOutcome {
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     success: bool,
     /// Exit code, or `None` when the process was killed by a signal.
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     code: Option<i32>,
-    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     stdout: String,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     stderr: String,
 }
 
 impl CommandOutcome {
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     fn from_success(success: bool, stderr: String) -> Self {
         Self {
             success,
@@ -659,7 +656,7 @@ fn unlink_stop_supervisor_with(
         // "/End" fails when the task is not running; the caller still stops
         // a daemon that is listening.
         let _ = host.run("schtasks", &["/End", "/TN", WINDOWS_AUTOSTART_TASK]);
-        Ok(Some(SupervisedJob::WindowsTask { restart }))
+        Ok(Some(SupervisedJob::WindowsTask))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -1458,35 +1455,63 @@ mod tests {
     #[test]
     fn unlink_stop_and_start_systemd_unit() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let host = FakeSupervisorHost::new(dir.path(), |_, _| CommandOutcome {
-            success: true,
-            stderr: String::new(),
-        });
+        let show = |active: &'static str, sub: &'static str, unit: &'static str| {
+            move |_: &str, args: &[&str]| {
+                let mut out = CommandOutcome::from_success(true, String::new());
+                if args.contains(&"show") {
+                    out.stdout = format!(
+                        "LoadState=loaded\nActiveState={active}\nSubState={sub}\nUnitFileState={unit}\n"
+                    );
+                }
+                out
+            }
+        };
+        let prop = "--property=LoadState,ActiveState,SubState,UnitFileState";
+
+        // Active unit: stopped and started again.
+        let host = FakeSupervisorHost::new(dir.path(), show("active", "running", "enabled"));
         let job = unlink_stop_supervisor_with(&host, true)?;
         assert_eq!(job, Some(SupervisedJob::Systemd { restart: true }));
         unlink_start_supervisor_with(&host, &SupervisedJob::Systemd { restart: true })?;
         assert_eq!(
             host.recorded_calls(),
             vec![
-                "systemctl --user is-active --quiet x0xd",
-                "systemctl --user stop x0xd",
-                "systemctl --user reset-failed x0xd",
-                "systemctl --user start x0xd",
+                format!("systemctl --user show x0xd {prop}"),
+                "systemctl --user stop x0xd".to_string(),
+                "systemctl --user reset-failed x0xd".to_string(),
+                "systemctl --user start x0xd".to_string(),
             ]
         );
 
-        let idle = FakeSupervisorHost::new(dir.path(), |_, _| CommandOutcome {
-            success: false,
-            stderr: String::new(),
-        });
-        assert_eq!(unlink_stop_supervisor_with(&idle, true)?, None);
+        // Crash-looping unit that hit its start limit: failed, started again.
+        let failed = FakeSupervisorHost::new(dir.path(), show("failed", "failed", "enabled"));
         assert_eq!(
-            idle.recorded_calls(),
-            vec![
-                "systemctl --user is-active --quiet x0xd",
-                "systemctl --user is-enabled --quiet x0xd",
-            ]
+            unlink_stop_supervisor_with(&failed, true)?,
+            Some(SupervisedJob::Systemd { restart: true })
         );
+        let looping =
+            FakeSupervisorHost::new(dir.path(), show("activating", "auto-restart", "enabled"));
+        assert_eq!(
+            unlink_stop_supervisor_with(&looping, true)?,
+            Some(SupervisedJob::Systemd { restart: true })
+        );
+
+        // Enabled unit the user stopped: stopped (no-op) and left stopped.
+        let stopped = FakeSupervisorHost::new(dir.path(), show("inactive", "dead", "enabled"));
+        assert_eq!(
+            unlink_stop_supervisor_with(&stopped, true)?,
+            Some(SupervisedJob::Systemd { restart: false })
+        );
+
+        // Disabled and inactive, or not installed: no job.
+        let disabled = FakeSupervisorHost::new(dir.path(), show("inactive", "dead", "disabled"));
+        assert_eq!(unlink_stop_supervisor_with(&disabled, true)?, None);
+
+        // A systemctl failure is an error, not "no job".
+        let broken = FakeSupervisorHost::new(dir.path(), |_, _| {
+            CommandOutcome::from_success(false, "Failed to connect to bus".to_string())
+        });
+        assert!(unlink_stop_supervisor_with(&broken, true).is_err());
         Ok(())
     }
 
