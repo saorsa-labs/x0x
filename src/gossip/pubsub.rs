@@ -3527,6 +3527,14 @@ impl PubSubManager {
         self.plumtree.wave2_stats()
     }
 
+    /// Active peer sessions with confirmed two-phase Wave 2
+    /// (`Control::Capabilities`) negotiation, from saorsa-gossip's
+    /// `confirmed_wave2_session_count()` (#2468).
+    #[must_use]
+    pub fn confirmed_wave2_session_count(&self) -> usize {
+        self.plumtree.confirmed_wave2_session_count()
+    }
+
     /// Attach a contact store for trust-based message filtering.
     ///
     /// When set, incoming messages from `Blocked` senders are silently
@@ -10962,6 +10970,19 @@ mod tests {
         assert!(
             eager_msgs_2 - eager_msgs_1 >= N,
             "each of the N messages must have been served on IWANT at least once"
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmed_wave2_session_count_is_zero_without_peers() {
+        // #2468: a fresh manager has no negotiated Wave 2 sessions, and the
+        // accessor mirrors saorsa-gossip's count.
+        let manager = PubSubManager::new(test_node().await, test_support::signing_context())
+            .expect("manager");
+        assert_eq!(manager.confirmed_wave2_session_count(), 0);
+        assert_eq!(
+            manager.confirmed_wave2_session_count(),
+            manager.plumtree.confirmed_wave2_session_count()
         );
     }
 

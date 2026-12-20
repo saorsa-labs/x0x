@@ -11460,6 +11460,15 @@ impl Agent {
             .map(|rt| rt.pubsub().wave2_stats())
     }
 
+    /// Active peer sessions with confirmed Wave 2 capability negotiation
+    /// (#2468). `None` without a gossip runtime.
+    #[must_use]
+    pub fn gossip_confirmed_wave2_session_count(&self) -> Option<usize> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().confirmed_wave2_session_count())
+    }
+
     /// #674 C2/C3 relay fan-out snapshot (`topics` / `forward_msgs` /
     /// `lazy_msgs` / `withheld_eager_peers` + per-topic lazy counts).
     ///

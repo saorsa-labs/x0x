@@ -281,8 +281,31 @@ counters since the daemon started:
 | `v3_egress_skipped_legacy` | Outbound v3 EAGER sends skipped because the peer lacks `CAP_CONTENT_BOUND_MSG_ID`. |
 | `duplicate_rate_limited` | Duplicate EAGER frames ignored by the per-sender duplicate limit. |
 
-saorsa-gossip 0.7.10 does not expose how many peers negotiated
-`CAP_UNSIGNED_CONTROL_V1`, so there is no negotiation count.
+saorsa-gossip 0.7.10 did not expose how many peers negotiated
+`CAP_UNSIGNED_CONTROL_V1`. #2468 adds a `wave2_negotiation` object beside
+`wave2`:
+
+| Field | Meaning |
+|---|---|
+| `confirmed_wave2_sessions` | saorsa-gossip `confirmed_wave2_session_count()`: active peer sessions whose two-phase Wave 2 (`Control::Capabilities`) negotiation is confirmed. `null` without a gossip runtime. |
+| `connected_peers` | Transport connected-peer count. `null` when the peer list is unavailable (for example when the network is not initialised). |
+| `confirmed_share` | `confirmed_wave2_sessions / connected_peers`, or `null` when there are no connected peers or either count is unavailable. The numerator counts gossip sessions and the denominator counts transport peers, so the two sets can differ and the share can exceed `1.0`. |
+| `per_peer_available` | Always `false`: saorsa-gossip 0.7.12 exposes no per-peer negotiation outcome. |
+
+The confirmed count covers sessions with any overlapping Wave 2 capability
+(the local Wave 2 set includes `CAP_UNSIGNED_CONTROL_V1`), not
+`CAP_UNSIGNED_CONTROL_V1` alone. A confirmed session is the best available
+proxy for "peer can receive unsigned control batches".
+
+#2468 also adds `caps_churn`, which gathers `x0x/caps/v1*` traffic:
+
+- `caps_churn.inbound`: the `caps` class of `inbound_by_topic`, per kind,
+  aggregated over all four caps topics (`{}` when that class has no entry).
+- `caps_churn.outbound`: `outbound_by_topic_named` rows for `x0x/caps/v1`,
+  `x0x/caps/v1/request/targeted-v2`, `x0x/caps/v1/response/targeted-v2` and
+  `x0x/caps/v2/digest`, keyed by topic name. A caps topic appears once it
+  has outbound traffic. Each row is listed once (under its first caps
+  name), and a row with an empty `names` list is matched by its `name`.
 
 IHAVE bytes per direction:
 
