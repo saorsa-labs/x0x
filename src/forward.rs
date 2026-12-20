@@ -1688,6 +1688,23 @@ pub struct ForwardConfig {
     pub require_attestation: bool,
 }
 
+/// Startup deprecation warning for the legacy `ForwardV1` path (#2476).
+///
+/// Returns `Some(message)` when `[forward] require_attestation = false`, the
+/// legacy opt-out that re-enables inbound `ForwardV1` streams and the outbound
+/// V1 fallback. Returns `None` for the default (`require_attestation = true`),
+/// where inbound `ForwardV1` is denied.
+#[must_use]
+pub fn legacy_forward_v1_deprecation_warning(require_attestation: bool) -> Option<&'static str> {
+    if require_attestation {
+        None
+    } else {
+        Some(
+            "deprecated: [forward] require_attestation = false enables the legacy ForwardV1 path (#2476); ForwardV1 is deprecated since 0.65, remove the override to require ForwardV2 attestation",
+        )
+    }
+}
+
 fn default_require_attestation() -> bool {
     true
 }
@@ -7355,5 +7372,30 @@ mod tests {
         alice_fwd.shutdown();
         alice.shutdown().await;
         bob.shutdown().await;
+    }
+
+    /// #2476 item 4: the legacy ForwardV1 opt-out is deprecated and warned
+    /// about; the default (require_attestation = true) stays silent.
+    #[test]
+    fn issue2476_legacy_forward_v1_opt_out_is_deprecated() {
+        assert!(ForwardConfig::default().require_attestation);
+        assert_eq!(legacy_forward_v1_deprecation_warning(true), None);
+        let warning = legacy_forward_v1_deprecation_warning(false)
+            .expect("legacy opt-out must produce a deprecation warning");
+        assert!(warning.contains("deprecated"), "{warning}");
+        assert!(warning.contains("ForwardV1"), "{warning}");
+        assert!(warning.contains("#2476"), "{warning}");
+
+        let streams = include_str!("streams.rs");
+        let start = streams
+            .find("ForwardV1 = 0x01")
+            .expect("ForwardV1 variant present");
+        let doc = &streams[start.saturating_sub(900)..start];
+        assert!(
+            doc.contains("Deprecated since 0.65 (#2476)"),
+            "StreamProtocol::ForwardV1 must be documented as deprecated since 0.65"
+        );
+        let acl_doc = include_str!("../docs/connect-acl.md");
+        assert!(acl_doc.contains("`ForwardV1` is **deprecated since 0.65** (#2476)"));
     }
 }

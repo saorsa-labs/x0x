@@ -705,3 +705,21 @@ fn owner_port_range_rejects_non_loopback_and_inverted() {
         assert!(matches!(err, ConnectAclError::Invalid { .. }), "{err}");
     }
 }
+
+/// #2476 item 2: same-owner connect and exec stay opt-in. The docs must say
+/// that owner setup writes no `principal = "owner"` ACL entry.
+#[test]
+fn issue2476_owner_acl_entry_documented_as_opt_in() {
+    let connect_doc = include_str!("../../../docs/connect-acl.md");
+    let exec_doc = include_str!("../../../docs/exec.md");
+    assert!(
+        connect_doc.contains("Same-owner connect is opt-in (#2476)")
+            && connect_doc.contains(r#"never writes a `principal = "owner"` entry"#),
+        "docs/connect-acl.md must document the owner connect entry as opt-in (#2476)"
+    );
+    assert!(
+        exec_doc.contains("Same-owner exec is opt-in (#2476)")
+            && exec_doc.contains(r#"Owner setup never writes a `principal = "owner"` entry"#),
+        "docs/exec.md must document the owner exec entry as opt-in (#2476)"
+    );
+}

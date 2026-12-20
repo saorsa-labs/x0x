@@ -96,6 +96,7 @@ argv = ["systemctl", "status", "x0xd"]
 It matches any **owner-trusted** requester: the agent presents a valid, unexpired `AgentCertificate` signed by this install's owner (`user.key`), its machine holds a current owner enrollment (`/sync/devices`, ADR-0041; an enrollment made on another owner device counts once it has synced, #1107), and neither the agent, the machine nor their binding is revoked. A `Blocked` contact is never owner-trusted, and an install with no owner key never matches an owner entry.
 
 - Owner trust **does not open exec by itself.** With no `principal = "owner"` entry an owner-trusted requester is denied (`agent_machine_not_in_acl`). The shipped defaults contain no owner entry.
+- **Same-owner exec is opt-in (#2476).** Owner setup never writes a `principal = "owner"` entry. To let your own machines run allowlisted commands, enable an exec ACL floor and add the owner entry, for example `x0x acl exec add '{"principal":"owner","commands":[{"argv":["uptime"]}]}'`.
 - Argv stays an exact allowlist; caps and `max_duration_secs` apply as for pair entries.
 - An owner entry must not also set `agent_id` or `machine_id`; an entry with neither a principal nor both ids, or with any other principal value, is a load-time error.
 - Owner entries can be added at runtime; see below.

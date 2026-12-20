@@ -429,6 +429,10 @@ pub enum StreamProtocol {
     /// The opener's identity is resolved from the discovery cache by machine
     /// and the ACL checks every announced agent (multi-agent fail-closed,
     /// #192). Kept for backward compatibility with pre-#204 peers.
+    ///
+    /// Deprecated since 0.65 (#2476): inbound `ForwardV1` is denied unless
+    /// `[forward] require_attestation = false` is set, and that legacy opt-out
+    /// logs a deprecation warning at startup. Use `ForwardV2`.
     ForwardV1 = 0x01,
     /// SOCKS5 dynamic listener (`src/socks/`, T5). Carries the CONNECT target.
     SocksV1 = 0x02,
