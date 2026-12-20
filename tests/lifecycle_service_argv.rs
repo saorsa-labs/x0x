@@ -249,3 +249,46 @@ fn x0xd_service_doctor_handles_stopped_default_instance_and_dump_request() {
         "expected dumped /health request on stdout, got: {dump_out}"
     );
 }
+
+/// #2668: on Windows "x0x autostart" registers a per-user logon scheduled
+/// task, so no autostart help text may name only systemd and launchd.
+#[test]
+fn issue2668_autostart_help_names_the_windows_scheduled_task() {
+    let (_dir, home) = scratch_home();
+    const STALE: &str = "(systemd/launchd)";
+    const EXPECTED: &str = "(systemd, launchd or a Windows scheduled task)";
+    for (bin, label, args) in [
+        (X0X, "x0x", &["--help"][..]),
+        (X0X, "x0x", &["help", "--all"][..]),
+        (X0X, "x0x", &["autostart", "--help"][..]),
+        (X0X, "x0x", &["help", "autostart"][..]),
+        (X0XD, "x0xd", &["service", "--help"][..]),
+        (X0XD, "x0xd", &["service", "autostart", "--help"][..]),
+    ] {
+        let output = run_in(&home, bin, args);
+        assert!(
+            output.status.success(),
+            "{label} {args:?}: {}",
+            stderr(&output)
+        );
+        // Collapse whitespace so a help renderer that wraps long lines
+        // (for example at a narrow terminal width) cannot split the
+        // description and fail, or hide the stale wording, across lines.
+        let text = stdout(&output)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !text.contains(STALE),
+            "{label} {args:?} still says {STALE}:\n{text}"
+        );
+        assert!(
+            text.contains("Configure daemon to start on boot"),
+            "{label} {args:?} has no autostart description:\n{text}"
+        );
+        assert!(
+            text.contains(EXPECTED),
+            "{label} {args:?} autostart description lacks {EXPECTED}:\n{text}"
+        );
+    }
+}

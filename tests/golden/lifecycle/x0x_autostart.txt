@@ -1,4 +1,4 @@
-Configure daemon to start on boot (systemd/launchd)
+Configure daemon to start on boot (systemd, launchd or a Windows scheduled task)
 
 Usage: x0x autostart [OPTIONS]
 
