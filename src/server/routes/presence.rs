@@ -43,7 +43,7 @@ pub(in crate::server) async fn presence(State(state): State<Arc<AppState>>) -> i
                 Json(serde_json::json!({ "ok": true, "agents": entries })),
             )
         }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        Err(e) => super::network_read_error(e),
     }
 }
 
@@ -68,7 +68,7 @@ pub(in crate::server) async fn presence_online(
                 Json(serde_json::json!({ "ok": true, "agents": entries })),
             )
         }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        Err(e) => super::network_read_error(e),
     }
 }
 
@@ -162,4 +162,87 @@ pub(in crate::server) async fn presence_status(
         StatusCode::OK,
         Json(serde_json::json!({ "ok": true, "online": online, "agent": entry })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use axum::{body::Body, http::Request, routing::get, Router};
+    use tower::ServiceExt;
+
+    async fn offline_state() -> (Arc<AppState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(
+            x0x::Agent::builder()
+                .with_identity_dir(dir.path())
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key_path(dir.path().join("agent.key"))
+                .with_contact_store_path(dir.path().join("contacts.json"))
+                .with_peer_cache_disabled()
+                .build()
+                .await
+                .unwrap(),
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            dir.path(),
+            agent,
+        )
+        .await
+        .unwrap();
+        (state, dir)
+    }
+
+    #[tokio::test]
+    async fn presence_returns_503_when_gossip_not_initialized() {
+        let (state, _dir) = offline_state().await;
+        assert!(state.agent.network().is_none());
+
+        let app = Router::new()
+            .route("/presence", get(presence))
+            .with_state(state);
+        let response = app
+            .oneshot(Request::get("/presence").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "ok": false, "error": "gossip runtime not initialized" })
+        );
+    }
+
+    #[tokio::test]
+    async fn presence_online_returns_503_when_gossip_not_initialized() {
+        let (state, _dir) = offline_state().await;
+        assert!(state.agent.network().is_none());
+
+        let app = Router::new()
+            .route("/presence/online", get(presence_online))
+            .with_state(state);
+        let response = app
+            .oneshot(
+                Request::get("/presence/online")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "ok": false, "error": "gossip runtime not initialized" })
+        );
+    }
 }

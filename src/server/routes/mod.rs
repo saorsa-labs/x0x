@@ -184,3 +184,89 @@ pub(super) use upgrade::{
     SelfPublishedReleaseManifests, StartupUpdateCheckRuntime,
 };
 pub(super) use upgrade::{BackgroundSubmit, UpgradeObservations};
+
+fn network_read_error(
+    err: crate::error::IdentityError,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    use axum::http::StatusCode;
+    use std::io::ErrorKind;
+
+    let not_ready_msg = match &err {
+        crate::error::IdentityError::Storage(io_err) if io_err.kind() == ErrorKind::Other => {
+            let msg = io_err.to_string();
+            if msg.starts_with("network not initialized") {
+                Some("network not initialized")
+            } else if msg.starts_with("gossip runtime not initialized") {
+                Some("gossip runtime not initialized")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    match not_ready_msg {
+        Some(msg) => super::api_error(StatusCode::SERVICE_UNAVAILABLE, msg),
+        None => super::api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")),
+    }
+}
+
+#[cfg(test)]
+mod network_read_error_tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::Json;
+
+    #[test]
+    fn maps_network_not_initialized_to_503() {
+        let err = crate::error::IdentityError::Storage(std::io::Error::other(
+            "network not initialized - configure agent with network first",
+        ));
+        let (status, Json(body)) = network_read_error(err);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            serde_json::json!({ "ok": false, "error": "network not initialized" })
+        );
+    }
+
+    #[test]
+    fn maps_gossip_not_initialized_to_503() {
+        let err = crate::error::IdentityError::Storage(std::io::Error::other(
+            "gossip runtime not initialized - configure agent with network first",
+        ));
+        let (status, Json(body)) = network_read_error(err);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            serde_json::json!({ "ok": false, "error": "gossip runtime not initialized" })
+        );
+    }
+
+    #[test]
+    fn keeps_500_for_unexpected_errors() {
+        let other_io =
+            crate::error::IdentityError::Storage(std::io::Error::other("unexpected disk failure"));
+        let (status, Json(body)) = network_read_error(other_io);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["ok"], false);
+        assert!(body["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("unexpected disk failure")));
+
+        let wrong_kind = crate::error::IdentityError::Storage(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "network not initialized",
+        ));
+        let (status, Json(body)) = network_read_error(wrong_kind);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["ok"], false);
+
+        let non_storage = crate::error::IdentityError::Serialization("corrupt payload".to_string());
+        let (status, Json(body)) = network_read_error(non_storage);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["ok"], false);
+        assert!(body["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("corrupt payload")));
+    }
+}

@@ -114,7 +114,7 @@ pub(in crate::server) async fn peers(State(state): State<Arc<AppState>>) -> impl
                 Json(serde_json::json!({ "ok": true, "peers": entries })),
             )
         }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        Err(e) => super::network_read_error(e),
     }
 }
 
@@ -2067,6 +2067,59 @@ mod group_topic_label_tests {
         assert_eq!(
             map.get(&topic_hex8(&expected_public)),
             Some(&expected_public)
+        );
+    }
+}
+
+#[cfg(test)]
+mod peers_route_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use axum::{body::Body, http::Request, routing::get, Router};
+    use tower::ServiceExt;
+
+    async fn offline_state() -> (Arc<AppState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(
+            x0x::Agent::builder()
+                .with_identity_dir(dir.path())
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key_path(dir.path().join("agent.key"))
+                .with_contact_store_path(dir.path().join("contacts.json"))
+                .with_peer_cache_disabled()
+                .build()
+                .await
+                .unwrap(),
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            dir.path(),
+            agent,
+        )
+        .await
+        .unwrap();
+        (state, dir)
+    }
+
+    #[tokio::test]
+    async fn peers_returns_503_when_network_not_initialized() {
+        let (state, _dir) = offline_state().await;
+        assert!(state.agent.network().is_none());
+
+        let app = Router::new().route("/peers", get(peers)).with_state(state);
+        let response = app
+            .oneshot(Request::get("/peers").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "ok": false, "error": "network not initialized" })
         );
     }
 }
