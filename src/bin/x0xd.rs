@@ -88,6 +88,12 @@ fn gui_idle_timeout_from(args: &[OsString], env: Option<OsString>) -> Result<Opt
     Ok(Some(minutes))
 }
 
+fn apply_show_parked_env(config: &mut DaemonConfig, env: Option<&std::ffi::OsStr>) {
+    if let Some(show_parked) = x0x::server::config::parse_show_parked_env(env) {
+        config.show_parked = show_parked;
+    }
+}
+
 /// First `--name value` or `--name=value` on `args`.
 ///
 /// An empty value is the same error as a missing value. `x0xd` and the CLI
@@ -340,13 +346,8 @@ async fn run_daemon() -> anyhow::Result<()> {
     // plane (David, 2026-09-29); one with no file keeps unset = prod.
     // `[gui_show]` reload follows this same path, including the default file
     // when startup loaded it without `--config`.
-    let config_dir_name = match &cli_instance_name {
-        Some(name) => format!("x0x-{}", name.as_str()),
-        None => "x0x".to_string(),
-    };
-    let default_config_path = dirs::config_dir()
-        .map(|d| d.join(&config_dir_name).join("config.toml"))
-        .unwrap_or_else(|| PathBuf::from("/etc/x0x/config.toml"));
+    let default_config_path =
+        x0x::server::config::default_config_path_for(cli_instance_name.as_ref());
     let loaded_config_path =
         x0x::gui::startup_config_path(config_path.as_deref().map(Path::new), &default_config_path);
     let config_file_loaded = loaded_config_path.is_some();
@@ -354,6 +355,7 @@ async fn run_daemon() -> anyhow::Result<()> {
         Some(path) => load_config(path).await?,
         None => (DaemonConfig::default(), Vec::new()),
     };
+    apply_show_parked_env(&mut config, std::env::var_os("X0X_SHOW_PARKED").as_deref());
 
     let (instance_name, effective_connect_acl_path) = resolve_instance_startup(
         cli_instance_name,
@@ -1666,5 +1668,22 @@ mod tests {
             format!("{:?}", exit_code_for_error(&other)),
             format!("{:?}", std::process::ExitCode::from(1))
         );
+    }
+
+    #[test]
+    fn show_parked_env_overrides_config_and_ignores_garbage() {
+        use std::ffi::OsStr;
+
+        let mut cfg = x0x::server::DaemonConfig::default();
+        assert!(!cfg.show_parked);
+
+        super::apply_show_parked_env(&mut cfg, Some(OsStr::new("1")));
+        assert!(cfg.show_parked);
+
+        super::apply_show_parked_env(&mut cfg, Some(OsStr::new("garbage")));
+        assert!(cfg.show_parked);
+
+        super::apply_show_parked_env(&mut cfg, Some(OsStr::new("0")));
+        assert!(!cfg.show_parked);
     }
 }

@@ -1927,6 +1927,7 @@ fn response_fields(method: Method, path: &str) -> &'static [&'static str] {
             "/users/:user_id/machines",
             &["machines", "user_id"],
         ),
+        (Method::Get, "/status", &["show_parked"]),
         (
             Method::Get,
             "/network/status",

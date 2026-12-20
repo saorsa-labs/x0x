@@ -399,6 +399,8 @@ pub(in crate::server) struct StatusData {
     upload_cap_fault: Option<x0x::network::upload_cap::UploadCapFault>,
     /// Effective GUI session idle timeout (`gui_idle_timeout_minutes`).
     gui_idle_timeout_secs: u64,
+    /// Whether parked features are revealed (`show_parked` config / `X0X_SHOW_PARKED`).
+    show_parked: bool,
     /// #1172: the installed global allocator and, for jemalloc, its
     /// effective options. Additive field.
     allocator: x0x::allocator::AllocatorInfo,
@@ -661,6 +663,7 @@ pub(in crate::server) async fn status(
             external_addrs,
             agent_id: hex::encode(state.agent.agent_id().as_bytes()),
             gui_idle_timeout_secs: state.sessions.idle_timeout().as_secs(),
+            show_parked: state.show_parked,
             peers,
             send_ready_peers,
             revocation_resync_required,
@@ -904,6 +907,7 @@ mod tests {
             upload_cap: x0x::network::upload_cap::UploadCapStatus::default(),
             upload_cap_fault: None,
             gui_idle_timeout_secs: 3600,
+            show_parked: false,
             allocator: x0x::allocator::allocator_info(),
         };
         let json =
@@ -927,6 +931,7 @@ mod tests {
             );
         }
         assert_eq!(json["gui_idle_timeout_secs"], 3600);
+        assert_eq!(json["show_parked"], false);
         assert!(
             json["allocator"]["name"].is_string(),
             "#1172: status names the allocator"
@@ -1829,6 +1834,62 @@ mod tests {
                     "{probe} leaked into the fallback: {bare_text}"
                 );
             }
+        }
+
+        async fn get_status(state: &Arc<AppState>) -> serde_json::Value {
+            let app = axum::Router::new()
+                .route("/status", get(super::super::status))
+                .with_state(Arc::clone(state));
+            let response = app
+                .oneshot(
+                    Request::get("/status")
+                        .body(Body::empty())
+                        .expect("empty body"),
+                )
+                .await
+                .expect("router answers");
+            assert_eq!(response.status(), 200);
+            let bytes = to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("response body");
+            serde_json::from_slice(&bytes).expect("valid JSON payload")
+        }
+
+        #[tokio::test]
+        async fn status_response_includes_show_parked_default_false() {
+            let (state, _dir) = test_state().await;
+            let payload = get_status(&state).await;
+            assert_eq!(payload["ok"], true);
+            assert_eq!(payload["show_parked"], false);
+            for legacy_key in [
+                "status",
+                "version",
+                "uptime_secs",
+                "api_address",
+                "external_addrs",
+                "agent_id",
+                "peers",
+                "send_ready_peers",
+                "revocation_resync_required",
+                "warnings",
+                "gui_idle_timeout_secs",
+            ] {
+                assert!(
+                    payload.get(legacy_key).is_some(),
+                    "legacy key {legacy_key} missing from /status: {payload}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn status_response_reflects_show_parked_true() {
+            let (mut state, _dir) = test_state().await;
+            Arc::get_mut(&mut state)
+                .expect("unique test state")
+                .show_parked = true;
+            let payload = get_status(&state).await;
+            assert_eq!(payload["ok"], true);
+            assert_eq!(payload["show_parked"], true);
         }
     }
 }

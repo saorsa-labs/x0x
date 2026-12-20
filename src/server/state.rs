@@ -361,6 +361,11 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub(super) skip_legacy_dm_bus: bool,
 
+    /// Reveal parked / post-launch features in CLI help, tree, and GUI (`show_parked`).
+    /// Default `false`. Overridden by `X0X_SHOW_PARKED`.
+    #[serde(default)]
+    pub show_parked: bool,
+
     /// Update configuration.
     #[serde(default)]
     pub(super) update: DaemonUpdateConfig,
@@ -1121,6 +1126,7 @@ impl Default for DaemonConfig {
             peer_relay: x0x::network::PeerRelayConfig::default(),
             observed_prefix_enabled: false,
             skip_legacy_dm_bus: false,
+            show_parked: false,
             update: DaemonUpdateConfig::default(),
             history: default_history_config(),
             gossip: x0x::gossip::GossipConfig::default(),
@@ -2190,6 +2196,8 @@ pub(super) struct AppState {
     pub(super) acl_admin: Arc<super::acl_admin::AclAdmin>,
     /// ADR 0083: local GUI show runtime (`[gui_show]`, rate limit, opener).
     pub(super) gui_show: x0x::gui::GuiShowRuntime,
+    /// Whether parked features should be revealed by default in GUI/status (`show_parked`).
+    pub(super) show_parked: bool,
     /// Connect-ACL allow/deny counters + policy summary for
     /// `/diagnostics/connect`. Counters reflect live forwards when connect is
     /// enabled (the forwarder calls `record_allowed`/`record_denied`) and read

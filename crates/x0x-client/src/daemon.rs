@@ -101,6 +101,37 @@ pub struct GrantIssueResponse {
     pub released_count: Option<usize>,
 }
 
+/// Typed subset of the `GET /status` JSON response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct StatusResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub uptime_secs: u64,
+    #[serde(default)]
+    pub api_address: String,
+    #[serde(default)]
+    pub external_addrs: Vec<String>,
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub peers: usize,
+    #[serde(default)]
+    pub send_ready_peers: usize,
+    #[serde(default)]
+    pub revocation_resync_required: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub gui_idle_timeout_secs: u64,
+    #[serde(default)]
+    pub show_parked: bool,
+}
+
 /// Output format for CLI responses.
 #[derive(Debug, Clone, Copy)]
 pub enum OutputFormat {
@@ -875,6 +906,12 @@ impl DaemonClient {
         let resp = self.delete(path).await?;
         print_value(self.format, &resp);
         Ok(())
+    }
+
+    /// Query `GET /status` and parse the typed status summary.
+    pub async fn status(&self) -> Result<StatusResponse> {
+        let value = self.get("/status").await?;
+        serde_json::from_value(value).context("failed to parse /status response")
     }
 
     /// Resolve local harness labels to their enrolled `sub_agent_id` via
@@ -3326,6 +3363,151 @@ mod tests {
                 "/events?backfill=25".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn status_response_parses_show_parked_and_defaults_false_for_legacy_daemons() {
+        let full: StatusResponse = serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "status": "connected",
+            "version": "0.64.0",
+            "uptime_secs": 42,
+            "api_address": "127.0.0.1:12700",
+            "external_addrs": ["127.0.0.1:5483"],
+            "agent_id": "aa".repeat(32),
+            "peers": 3,
+            "send_ready_peers": 2,
+            "revocation_resync_required": false,
+            "warnings": [],
+            "gui_idle_timeout_secs": 3600,
+            "show_parked": true,
+            "bandwidth": {"sent_bytes": {"total": 10}},
+            "upload_cap": {"enabled": false},
+            "allocator": {"name": "system"}
+        }))
+        .expect("full /status payload parses");
+        assert!(full.ok);
+        assert!(full.show_parked);
+        assert_eq!(full.gui_idle_timeout_secs, 3600);
+        assert_eq!(full.peers, 3);
+
+        let false_case: StatusResponse = serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "status": "connecting",
+            "show_parked": false
+        }))
+        .expect("show_parked=false parses");
+        assert!(!false_case.show_parked);
+
+        let legacy: StatusResponse = serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "status": "isolated",
+            "version": "0.63.0"
+        }))
+        .expect("legacy payload without show_parked parses");
+        assert!(legacy.ok);
+        assert!(!legacy.show_parked);
+    }
+
+    #[tokio::test]
+    async fn daemon_client_status_reads_loopback_and_handles_unreachable_daemon() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(listener: &tokio::net::TcpListener, show_parked: bool) -> String {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).await.expect("read") == 0 {
+                    break;
+                }
+                buf.push(byte[0]);
+            }
+            let req = String::from_utf8_lossy(&buf).to_string();
+            let body = serde_json::json!({
+                "ok": true,
+                "status": "connected",
+                "version": "0.64.0",
+                "uptime_secs": 10,
+                "api_address": "127.0.0.1:12700",
+                "external_addrs": [],
+                "agent_id": "bb".repeat(32),
+                "peers": 1,
+                "send_ready_peers": 1,
+                "revocation_resync_required": false,
+                "warnings": [],
+                "gui_idle_timeout_secs": 3600,
+                "show_parked": show_parked
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write");
+            stream.shutdown().await.expect("shutdown");
+            req
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = DaemonClient::new_in(
+            None,
+            Some(&addr.to_string()),
+            Some("test-status-token"),
+            dir.path(),
+            OutputFormat::Json,
+        )
+        .expect("client");
+
+        let server = tokio::spawn(async move {
+            let r1 = serve_once(&listener, true).await;
+            let r2 = serve_once(&listener, false).await;
+            (r1, r2)
+        });
+
+        let s1 = client.status().await.expect("first status call");
+        assert!(s1.ok);
+        assert!(s1.show_parked);
+        assert_eq!(s1.peers, 1);
+
+        let s2 = client.status().await.expect("second status call");
+        assert!(s2.ok);
+        assert!(!s2.show_parked);
+
+        let (r1, r2) = server.await.expect("server join");
+        for req in [r1, r2] {
+            assert!(req.starts_with("GET /status HTTP/1.1\r\n"), "req: {req}");
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer test-status-token\r\n"),
+                "missing bearer header in {req}"
+            );
+        }
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind closed");
+        let dead_addr = closed_listener.local_addr().expect("dead_addr");
+        drop(closed_listener);
+        let dead_client = DaemonClient::new_in(
+            None,
+            Some(&dead_addr.to_string()),
+            Some("test-status-token"),
+            dir.path(),
+            OutputFormat::Json,
+        )
+        .expect("dead client");
+        let err = dead_client
+            .status()
+            .await
+            .expect_err("closed port must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("request failed"), "unexpected error: {msg}");
     }
 
     #[tokio::test]

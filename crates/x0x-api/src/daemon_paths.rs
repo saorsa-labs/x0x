@@ -89,6 +89,54 @@ where
     resolve_daemon_data_dir_from_config(data_base, name, config_instance_name, config_data_dir)
 }
 
+/// Parse `X0X_SHOW_PARKED` (`1/true/yes/on` -> `Some(true)`, `0/false/no/off` -> `Some(false)`).
+///
+/// Unrecognized or non-UTF-8 values return `None` without erroring so callers fail closed.
+#[must_use]
+pub fn parse_show_parked_env(raw: Option<&std::ffi::OsStr>) -> Option<bool> {
+    let val = raw?.to_str()?.trim().to_ascii_lowercase();
+    match val.as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolve `show_parked` with precedence: `X0X_SHOW_PARKED` > `config.toml` > `false`.
+///
+/// `parse_toml_show_parked` receives the config file contents and returns the
+/// parsed top-level `show_parked` boolean if present and valid.
+#[must_use]
+pub fn resolve_show_parked_with<F>(
+    env: Option<&std::ffi::OsStr>,
+    config_path: Option<&Path>,
+    parse_toml_show_parked: F,
+) -> bool
+where
+    F: FnOnce(&str) -> Option<bool>,
+{
+    if let Some(flag) = parse_show_parked_env(env) {
+        return flag;
+    }
+    config_path
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| parse_toml_show_parked(&text))
+        .unwrap_or(false)
+}
+
+/// Read top-level `show_parked` from a TOML config string without failing on malformed TOML.
+#[must_use]
+pub fn parse_show_parked_from_toml_str(content: &str) -> Option<bool> {
+    let root = toml::from_str::<toml::Table>(content).ok()?;
+    root.get("show_parked").and_then(toml::Value::as_bool)
+}
+
+/// Resolve `show_parked` with precedence: `X0X_SHOW_PARKED` > `config.toml` > `false`.
+#[must_use]
+pub fn resolve_show_parked(env: Option<&std::ffi::OsStr>, config_path: Option<&Path>) -> bool {
+    resolve_show_parked_with(env, config_path, parse_show_parked_from_toml_str)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +218,87 @@ mod tests {
             resolve_daemon_data_dir_from_config(Some(data_base), None, Some("../bad"), None),
             PathBuf::from("/tmp/data/x0x")
         );
+    }
+
+    #[test]
+    fn parse_show_parked_env_handles_bools_and_garbage() {
+        use std::ffi::OsStr;
+
+        for truthy in ["1", "true", "TRUE", " yes ", "On"] {
+            assert_eq!(
+                parse_show_parked_env(Some(OsStr::new(truthy))),
+                Some(true),
+                "{truthy:?}"
+            );
+        }
+        for falsy in ["0", "false", "FALSE", " No ", "off"] {
+            assert_eq!(
+                parse_show_parked_env(Some(OsStr::new(falsy))),
+                Some(false),
+                "{falsy:?}"
+            );
+        }
+        for invalid in ["", "   ", "garbage", "2", "maybe"] {
+            assert_eq!(
+                parse_show_parked_env(Some(OsStr::new(invalid))),
+                None,
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(parse_show_parked_env(None), None);
+    }
+
+    #[test]
+    fn resolve_show_parked_with_respects_precedence_and_missing_files() {
+        use std::ffi::OsStr;
+
+        let dir =
+            std::env::temp_dir().join(format!("x0x-api-show-parked-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+
+        let missing = dir.join("missing.toml");
+        assert!(!resolve_show_parked_with(None, Some(&missing), |_| Some(
+            true
+        )));
+
+        let cfg_true = dir.join("true.toml");
+        std::fs::write(&cfg_true, "show_parked = true\n").expect("write true.toml");
+        let parse_stub = |text: &str| {
+            if text.contains("show_parked = true") {
+                Some(true)
+            } else if text.contains("show_parked = false") {
+                Some(false)
+            } else {
+                None
+            }
+        };
+
+        assert!(resolve_show_parked_with(None, Some(&cfg_true), parse_stub));
+        assert!(!resolve_show_parked_with(
+            Some(OsStr::new("0")),
+            Some(&cfg_true),
+            parse_stub
+        ));
+        assert!(resolve_show_parked_with(
+            Some(OsStr::new("garbage")),
+            Some(&cfg_true),
+            parse_stub
+        ));
+
+        let malformed = dir.join("bad.toml");
+        std::fs::write(&malformed, "show_parked = [bad").expect("write bad.toml");
+        assert!(!resolve_show_parked_with(
+            None,
+            Some(&malformed),
+            parse_stub
+        ));
+        assert!(resolve_show_parked_with(
+            Some(OsStr::new("1")),
+            Some(&malformed),
+            parse_stub
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

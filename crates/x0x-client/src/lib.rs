@@ -11,8 +11,8 @@ pub use daemon::{
     build_http_client, direct_send_timeout_for, is_loopback_url, print_value, read_api_token_in,
     DaemonClient, DirectSendExpiredEvent, DmGrantGrantee, DmGrantOptions, GrantIssueResponse,
     NewerOperation, OutputFormat, OwnerHarnessView, ResolvedHarness, SkippedOwnAgent,
-    SystemNetworkResumeEvent, DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT, DIRECT_SEND_TIMEOUT,
-    MAX_SHARE_GRANT_LIFETIME_SECS,
+    StatusResponse, SystemNetworkResumeEvent, DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT,
+    DIRECT_SEND_TIMEOUT, MAX_SHARE_GRANT_LIFETIME_SECS,
 };
 pub use x0x_api::harness::{RIDER_INBOX_DEFAULT_LIMIT, RIDER_INBOX_MAX_LIMIT};
 
