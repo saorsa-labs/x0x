@@ -583,6 +583,9 @@ async fn private_secure_join_secure_send_and_history_ingest_across_three_daemons
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // Snapshot C's history row count before A posts in the rotated epoch so an
+    // undecodable (Value::Null) row stored on C upon broadcast is caught too.
+    let c_rows_before_post_ban = history(&client, &c, &group).await.len();
     let post_ban_body = "post-ban owner post from A #2465";
     let post_ban_sent = secure_send(&client, &a, &a.token, &group, post_ban_body).await;
     let post_ban_epoch = post_ban_sent["secret_epoch"].as_u64().unwrap_or(0);
@@ -593,9 +596,6 @@ async fn private_secure_join_secure_send_and_history_ingest_across_three_daemons
     wait_for_history_row(&client, "B", &b, &group, post_ban_body, &a.agent_id).await;
 
     // Watch C for a full 60 s after B's row appears; it must gain no row.
-    // Compare against C's row count as well as the body, so an undecodable
-    // (Value::Null) row stored after the ban is caught too.
-    let c_rows_before_watch = history(&client, &c, &group).await.len();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let c_rows = history(&client, &c, &group).await;
@@ -605,7 +605,7 @@ async fn private_secure_join_secure_send_and_history_ingest_across_three_daemons
         );
         assert_eq!(
             c_rows.len(),
-            c_rows_before_watch,
+            c_rows_before_post_ban,
             "banned C gained history rows after the ban: {c_rows:?}"
         );
         if tokio::time::Instant::now() >= deadline {
