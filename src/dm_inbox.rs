@@ -5296,6 +5296,52 @@ impl InboxPipeline {
                 ) {
                     Ok(Some(record)) => {
                         if let Some(history) = self.history.as_ref() {
+                            // The replay cache is memory-only. A row under
+                            // this `(sender, request_id)` with these bytes is
+                            // a delivery already made before a restart or a
+                            // cache eviction: acknowledge it and dispatch
+                            // nothing (#2742, as #2733 does for v2). A failed
+                            // lookup, or a row binding other bytes, delivers
+                            // as before; v1 never withholds on history.
+                            match durable_history_logical_request(
+                                history,
+                                sender_agent_id,
+                                envelope.request_id,
+                                plaintext.payload.clone(),
+                            )
+                            .await
+                            {
+                                Ok(DurableLogicalRequestLookup::Exact) => {
+                                    tracing::debug!(
+                                        target: "dm.trace",
+                                        stage = "inbound_v1_exact_reacked",
+                                        request_id = %hex::encode(envelope.request_id),
+                                        sender = %hex::encode(sender_agent_id.as_bytes()),
+                                    );
+                                    let _ = self
+                                        .publish_ack(
+                                            sender_agent_id,
+                                            envelope.request_id,
+                                            DmAckOutcome::Accepted,
+                                            ack_legacy_bus,
+                                        )
+                                        .await;
+                                    return;
+                                }
+                                Ok(
+                                    DurableLogicalRequestLookup::Missing
+                                    | DurableLogicalRequestLookup::Conflict,
+                                ) => {}
+                                Err(error) => {
+                                    tracing::debug!(
+                                        target: "dm.trace",
+                                        stage = "inbound_v1_history_lookup_failed",
+                                        request_id = %hex::encode(envelope.request_id),
+                                        %error,
+                                        "v1 DM delivered without a durable-history duplicate check"
+                                    );
+                                }
+                            }
                             if !history.policy().suppresses_ordinary_dms() {
                                 msg_id_hex = Some(hex::encode(record.msg_id));
                             }
@@ -14799,6 +14845,208 @@ pub(crate) mod tests {
         handler.abort();
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(drain_live(&mut harness.receiver).is_empty());
+    }
+
+    // ── #2742: the v1 receive path consults durable history ───────────────
+
+    fn v1_payload_message(
+        harness: &InboxHarness,
+        sender: &AgentKeypair,
+        machine: MachineId,
+        request_byte: u8,
+        payload: &[u8],
+    ) -> PubSubMessage {
+        let mut envelope = craft_unsigned_payload_envelope_versioned(
+            harness,
+            sender,
+            machine,
+            request_byte,
+            DM_PROTOCOL_V1,
+            payload.to_vec(),
+        );
+        sign_envelope_with_agent(&mut envelope, sender);
+        wrap_in_pubsub(harness, sender, &envelope)
+    }
+
+    async fn deliver_v1(harness: &InboxHarness, message: PubSubMessage) {
+        harness
+            .pipeline
+            .handle_incoming(message, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+    }
+
+    /// A v1 retry after a receiver restart: the replay cache is cold and the
+    /// history row from the first delivery is the only record of it. The
+    /// retry, with the same bytes or re-signed, is acknowledged `Accepted`
+    /// and reaches no subscriber.
+    #[tokio::test]
+    async fn issue2742_v1_retry_after_restart_is_acked_without_redispatch() {
+        let sender = test_keypair();
+        let machine = MachineId([0xF6; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let first = v1_payload_message(&harness, &sender, machine, 0xF6, b"v1 once");
+        deliver_v1(&harness, first.clone()).await;
+        let mut all = drain_live(&mut harness.receiver);
+        assert_eq!(all.len(), 1, "first delivery reaches the subscriber");
+
+        let _service = restart_inbox(&mut harness, service, DmRecording::Inherit).await;
+        let history = harness.pipeline.history.clone().expect("history handle");
+        assert_eq!(committed_rows(&history, &sender, 0xF6).len(), 1);
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        deliver_v1(&harness, first).await;
+        all.extend(drain_live(&mut harness.receiver));
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+
+        // A re-signed retry carries new wire bytes under the same request id.
+        harness.pipeline.cache = Arc::new(crate::dm::RecentDeliveryCache::with_defaults());
+        let resigned = v1_payload_message(&harness, &sender, machine, 0xF6, b"v1 once");
+        deliver_v1(&harness, resigned).await;
+        all.extend(drain_live(&mut harness.receiver));
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+
+        let counts = classify_dispatches("v1 restart replay", &all);
+        assert_eq!(
+            counts.values().copied().collect::<Vec<_>>(),
+            [1],
+            "a v1 request already in history must not be dispatched again: {counts:?}"
+        );
+        assert_eq!(
+            committed_rows(&history, &sender, 0xF6).len(),
+            1,
+            "no second history row"
+        );
+        assert!(harness
+            .pipeline
+            .cache
+            .lookup(&crate::dm::DedupeKey::new(
+                *sender.agent_id().as_bytes(),
+                [0xF6; 16]
+            ))
+            .is_some_and(|cached| cached.protocol_version == DM_PROTOCOL_V1));
+    }
+
+    /// Replay-cache expiry or eviction without a restart is the same gap:
+    /// once the row is written, a retry that misses the cache is answered
+    /// from history.
+    #[tokio::test]
+    async fn issue2742_v1_retry_after_replay_cache_eviction_is_acked_without_redispatch() {
+        let sender = test_keypair();
+        let machine = MachineId([0xF7; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let history = harness.pipeline.history.clone().expect("history handle");
+        let message = v1_payload_message(&harness, &sender, machine, 0xF7, b"v1 evicted");
+        deliver_v1(&harness, message.clone()).await;
+        let mut all = drain_live(&mut harness.receiver);
+        assert_eq!(all.len(), 1);
+
+        // The v1 row is written by the background writer; wait for it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while committed_rows(&history, &sender, 0xF7).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "v1 history row was not written"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        harness.pipeline.cache = Arc::new(crate::dm::RecentDeliveryCache::with_defaults());
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        deliver_v1(&harness, message).await;
+        all.extend(drain_live(&mut harness.receiver));
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        let counts = classify_dispatches("v1 cache eviction replay", &all);
+        assert_eq!(
+            counts.values().copied().collect::<Vec<_>>(),
+            [1],
+            "{counts:?}"
+        );
+        assert_eq!(committed_rows(&history, &sender, 0xF7).len(), 1);
+    }
+
+    /// A request committed under the durable protocol and retried as v1
+    /// after a restart is the same logical request.
+    #[tokio::test]
+    async fn issue2742_v1_retry_of_a_durably_committed_request_is_not_redispatched() {
+        let sender = test_keypair();
+        let machine = MachineId([0xF8; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let durable = signed_durable_envelope(&harness, &sender, machine, 0xF8, b"v2 then v1");
+        assert_eq!(
+            deliver_durable(&harness, durable, b"v2 then v1", machine, &sender).await,
+            accepted_v2()
+        );
+        let mut all = drain_live(&mut harness.receiver);
+        assert_eq!(all.len(), 1);
+
+        let _service = restart_inbox(&mut harness, service, DmRecording::Inherit).await;
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        let retry = v1_payload_message(&harness, &sender, machine, 0xF8, b"v2 then v1");
+        deliver_v1(&harness, retry).await;
+        all.extend(drain_live(&mut harness.receiver));
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        let counts = classify_dispatches("v1 retry of v2 commit", &all);
+        assert_eq!(
+            counts.values().copied().collect::<Vec<_>>(),
+            [1],
+            "{counts:?}"
+        );
+        let history = harness.pipeline.history.clone().expect("history handle");
+        assert_eq!(committed_rows(&history, &sender, 0xF8).len(), 1);
+    }
+
+    /// A row under the same request id that binds other bytes is not this
+    /// message. v1 has no conflict refusal, so it is delivered, as before.
+    #[tokio::test]
+    async fn issue2742_v1_same_request_id_with_other_bytes_is_still_delivered() {
+        let sender = test_keypair();
+        let machine = MachineId([0xF9; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let service = attach_history_with(&mut harness, DmRecording::Inherit);
+        deliver_v1(
+            &harness,
+            v1_payload_message(&harness, &sender, machine, 0xF9, b"first bytes"),
+        )
+        .await;
+        assert_eq!(drain_live(&mut harness.receiver).len(), 1);
+
+        let _service = restart_inbox(&mut harness, service, DmRecording::Inherit).await;
+        deliver_v1(
+            &harness,
+            v1_payload_message(&harness, &sender, machine, 0xF9, b"other bytes"),
+        )
+        .await;
+        let frames = drain_live(&mut harness.receiver);
+        classify_dispatches("v1 other bytes", &frames);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, b"other bytes");
+    }
+
+    /// The boundary that remains: with no history row (here, the local
+    /// policy records no ordinary DMs) v1 has only the memory-only replay
+    /// cache, so a retry after a restart is dispatched again.
+    #[tokio::test]
+    async fn issue2742_v1_without_a_history_row_is_redispatched_after_restart() {
+        let sender = test_keypair();
+        let machine = MachineId([0xFA; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let service = attach_history_with(&mut harness, DmRecording::Ephemeral);
+        let message = v1_payload_message(&harness, &sender, machine, 0xFA, b"no row");
+        deliver_v1(&harness, message.clone()).await;
+        let mut all = drain_live(&mut harness.receiver);
+
+        let _service = restart_inbox(&mut harness, service, DmRecording::Ephemeral).await;
+        deliver_v1(&harness, message).await;
+        all.extend(drain_live(&mut harness.receiver));
+        let counts = classify_dispatches("v1 no history row (documented boundary)", &all);
+        assert_eq!(
+            counts.values().copied().collect::<Vec<_>>(),
+            [2],
+            "{counts:?}"
+        );
     }
 
     /// Validation "Receipts": a typed durable route keeps its own receipt
