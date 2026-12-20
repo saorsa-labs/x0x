@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.65.0] - 2026-12-20
+
 ### Breaking and behaviour changes
 
 - **`POST /direct/requests/:id/accept` and `x0x direct requests accept` no longer trust the sender by default:** `trust_sender` now defaults to `false` when omitted on both the REST endpoint and the CLI, so a bare accept delivers that queued request once while keeping the sender's existing trust level (typically `Unknown` or `Known`). Pass `{"trust_sender": true}` / `--trust-sender true` (or issue `x0x grant dm --user <uid>`) to opt into `Trusted` / ongoing direct delivery; `Blocked` senders continue to return `409 Conflict` unconditionally. When `trusted_sender` is `false`, `x0x direct requests accept` prints a next-step hint showing `--trust-sender true` and `x0x grant dm --user <uid>`.
