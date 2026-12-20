@@ -1691,6 +1691,16 @@ impl DirectMessaging {
         });
     }
 
+    /// Record a user DM attempt refused before [`Self::record_outgoing_started`]
+    /// runs, so the recipient still becomes a recent-DM reconnect candidate.
+    /// Send counters are left untouched.
+    pub(crate) fn record_outgoing_user_dm_attempt(&self, agent_id: AgentId) {
+        let now_ms = now_unix_ms_lossy();
+        self.with_peer_diagnostics(agent_id, |peer| {
+            peer.last_user_dm_ms = Some(now_ms);
+        });
+    }
+
     /// Record a successful logical outgoing DM.
     pub(crate) fn record_outgoing_succeeded(&self, agent_id: AgentId, path: DmPath) {
         self.record_outgoing_succeeded_with_transport(agent_id, path, false);

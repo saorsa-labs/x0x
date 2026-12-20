@@ -14933,6 +14933,12 @@ impl Agent {
                 let contacts = self.contact_store.read().await;
                 contacts.get(to).is_some()
             };
+            // #2455: the reconnector's recent-DM candidates come from
+            // last_user_dm_ms; without this a refused first DM to a
+            // non-contact never makes the recipient a dial candidate.
+            if is_user_dm {
+                self.direct_messaging.record_outgoing_user_dm_attempt(*to);
+            }
             tracing::info!(
                 target: "dm.trace",
                 stage = "strict_durable_ack_gate_refused",
@@ -47653,6 +47659,87 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(200), notified)
             .await
             .expect("failing durable send must notify online_reconnector_wake");
+    }
+
+    #[tokio::test]
+    async fn issue2455_strict_gate_refused_user_dm_marks_recent_outbound_dm_peer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_dir(dir.path().join("peers"))
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("agent");
+        let strict = dm::DmSendConfig {
+            require_durable_app_ack: true,
+            ..dm::DmSendConfig::default()
+        };
+        let sends_before = agent
+            .direct_messaging
+            .diagnostics_snapshot()
+            .stats
+            .outgoing_send_total;
+
+        let stranger = identity::AgentId([0x45; 32]);
+        let err = agent
+            .send_direct_with_config(&stranger, b"hello stranger".to_vec(), strict.clone())
+            .await
+            .expect_err("strict send to unknown peer must refuse");
+        assert!(matches!(err, dm::DmError::RecipientKeyUnavailable(_)));
+
+        let card_only = identity::AgentId([0x46; 32]);
+        agent.contacts().write().await.add(contacts::Contact {
+            agent_id: card_only,
+            trust_level: contacts::TrustLevel::Known,
+            label: None,
+            added_at: 0,
+            last_seen: None,
+            identity_type: contacts::IdentityType::Known,
+            dm_capabilities: None,
+            machines: Vec::new(),
+        });
+        let err = agent
+            .send_direct_with_config(&card_only, b"hello card".to_vec(), strict.clone())
+            .await
+            .expect_err("strict send to card-only peer must refuse");
+        assert!(matches!(err, dm::DmError::AckSemanticsUnavailable(_)));
+
+        let protocol_peer = identity::AgentId([0x47; 32]);
+        let err = agent
+            .send_direct_with_config(
+                &protocol_peer,
+                b"X0X-KV-DELTA-V1\nbody".to_vec(),
+                strict.clone(),
+            )
+            .await
+            .expect_err("strict protocol send to unknown peer must refuse");
+        assert!(matches!(err, dm::DmError::RecipientKeyUnavailable(_)));
+
+        let recent = agent.direct_messaging.recent_outbound_dm_agents(0);
+        assert!(
+            recent.contains_key(&stranger),
+            "404-refused user DM must mark the recipient as a recent-DM peer"
+        );
+        assert!(
+            recent.contains_key(&card_only),
+            "409-refused user DM must mark the recipient as a recent-DM peer"
+        );
+        assert!(
+            !recent.contains_key(&protocol_peer),
+            "refused protocol payload must not mark the recipient as a recent-DM peer"
+        );
+        assert_eq!(
+            agent
+                .direct_messaging
+                .diagnostics_snapshot()
+                .stats
+                .outgoing_send_total,
+            sends_before,
+            "gate refusals must not count as started sends"
+        );
     }
 
     /// A peer rejected by pinned-bootstrap policy must stay disconnected for
