@@ -10,12 +10,31 @@
 /// Release-pinned shell installer published on GitHub Releases.
 pub const INSTALL_SH_URL: &str =
     "https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh";
-/// Non-interactive Windows installer (binaries, checksum + signed-manifest
-/// verification, user PATH; never needs admin).
+/// Release-pinned Windows installer published on GitHub Releases (binaries,
+/// checksum + signed-manifest verification, user PATH; never needs admin).
 pub const INSTALL_PS1_URL: &str =
-    "https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.ps1";
+    "https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1";
+/// SHA-256 checksum for the release-pinned Windows installer.
+pub const INSTALL_PS1_SHA256_URL: &str =
+    "https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1.sha256";
 /// Full reference for anything beyond the first DM.
 pub const SKILL_URL: &str = "https://github.com/saorsa-labs/x0x/blob/main/SKILL.md";
+
+/// PowerShell 5.1+ command that downloads `install.ps1` and its `.sha256`
+/// from the release, verifies the hash with `Get-FileHash`, and only then
+/// runs the script (without starting the daemon).
+pub fn windows_install_command() -> String {
+    format!(
+        "$ErrorActionPreference='Stop'; \
+         [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; \
+         Invoke-WebRequest -UseBasicParsing {INSTALL_PS1_URL} -OutFile install.ps1; \
+         Invoke-WebRequest -UseBasicParsing {INSTALL_PS1_SHA256_URL} -OutFile install.ps1.sha256; \
+         $e=((Get-Content install.ps1.sha256 -Raw).Trim() -split '\\s+')[0]; \
+         $a=(Get-FileHash install.ps1 -Algorithm SHA256).Hash; \
+         if($e -notmatch '^[0-9a-fA-F]{{64}}$' -or $a -ine $e){{throw 'SHA-256 mismatch'}}; \
+         powershell -ExecutionPolicy Bypass -File install.ps1"
+    )
+}
 
 /// How the inviter's signed card reaches the new agent.
 ///
@@ -113,8 +132,9 @@ pub fn steps(agent_id: &str, card: &Card<'_>) -> Vec<Step> {
             ],
             note: Some(format!(
                 "Ask your human before installing software or starting a background daemon. \
-                 Windows (PowerShell): `irm {INSTALL_PS1_URL} | iex` installs the binaries \
-                 without starting the daemon; then run `x0xd` yourself."
+                 Windows (PowerShell): `{}` installs the binaries without starting the daemon; \
+                 then run `x0xd` yourself.",
+                windows_install_command()
             )),
         },
         Step {
@@ -188,7 +208,7 @@ pub fn recipe_json(agent_id: &str, card: &Card<'_>, card_file: Option<&str>) -> 
         "inviter_agent_id": agent_id,
         "card_file": card_file,
         "install_script": INSTALL_SH_URL,
-        "windows": format!("irm {INSTALL_PS1_URL} | iex"),
+        "windows": windows_install_command(),
         "steps": steps,
         "reference": SKILL_URL,
     })
@@ -226,6 +246,19 @@ mod tests {
         // must hand a Windows agent its one-liner, not a dead end.
         assert!(text.contains(INSTALL_PS1_URL), "Windows install missing");
         assert!(
+            text.contains(INSTALL_PS1_SHA256_URL),
+            "Windows SHA-256 URL missing"
+        );
+        assert!(
+            text.contains("Get-FileHash"),
+            "Windows Get-FileHash missing"
+        );
+        assert!(
+            !text.contains("raw.githubusercontent.com"),
+            "must not use raw.githubusercontent.com"
+        );
+        assert!(!text.contains("| iex"), "must not use pipe-to-iex");
+        assert!(
             !text.contains("x0x://agent/eyJ"),
             "card must not be inlined"
         );
@@ -254,6 +287,20 @@ mod tests {
         assert_eq!(v["inviter_agent_id"], ID);
         assert_eq!(v["card_file"], "/w/x0x-invite-card.txt");
         assert!(!v.to_string().contains("x0x://agent/eyJ"));
+        assert_eq!(
+            v["windows"].as_str(),
+            Some(windows_install_command().as_str())
+        );
+        assert!(v["windows"]
+            .as_str()
+            .unwrap()
+            .contains(INSTALL_PS1_SHA256_URL));
+        assert!(v["windows"].as_str().unwrap().contains("Get-FileHash"));
+        assert!(!v["windows"]
+            .as_str()
+            .unwrap()
+            .contains("raw.githubusercontent.com"));
+        assert!(!v["windows"].as_str().unwrap().contains("| iex"));
         let cmds: Vec<String> = v["steps"]
             .as_array()
             .into_iter()

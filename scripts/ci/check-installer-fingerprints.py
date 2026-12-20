@@ -30,17 +30,19 @@ INSTALLERS = [
     "scripts/install.sh",
     ".deployment/install.sh",
     "docs/GPG_SIGNING.md",
+    "docs/manifests/install-facts.json",
 ]
 # Files that must carry the pin: every installer that downloads a release
 # (install.sh is the GitHub Releases `install.sh` path, #2427; install.ps1 is Windows, #937;
 # .deployment/install.sh fetches the signed x0x-launcher asset, #2012) and the
-# doc that prints it.
+# doc that prints it, and install-facts.json (the single source of truth for SKILL.md).
 REQUIRED = {
     "scripts/install.py",
     "scripts/install.sh",
     "scripts/install.ps1",
     ".deployment/install.sh",
     "docs/GPG_SIGNING.md",
+    "docs/manifests/install-facts.json",
 }
 
 HEX40 = re.compile(r"\b[0-9A-Fa-f]{40}\b")

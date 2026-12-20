@@ -148,7 +148,7 @@ echo "STEP2 OK"
 )
 ```
 
-On a 404 or a checksum mismatch, stop and try no other URL (`LC_ALL=C` keeps the checksum tool's `OK` in English regardless of locale). If the installer's own checks fail it installs nothing; do not retry it. On Linux without `gpg` it skips the GPG check and prints a warning: keep it for the report (reference, "Installer checks").
+On a 404 or a checksum mismatch, stop and try no other URL (`LC_ALL=C` keeps the checksum tool's `OK` in English regardless of locale). If the installer's own checks fail it installs nothing; do not retry it. When `gpg` is present, the installer verifies the release against the pinned Saorsa Labs GPG key (`CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29`); on Linux without `gpg` it skips the GPG check and prints a warning: keep it for the report (reference, "Installer checks").
 
 If x0x was already installed in `$HOME/.local/bin` and step 0 said the daemon is not running, run `X0X="$HOME/.local/bin/x0x"; "$X0X" start` once, wait about 5 seconds (`sleep 5`), and run `X0X="$HOME/.local/bin/x0x"; "$X0X" health` again. Then `X0X="$HOME/.local/bin/x0x"; "$X0X" --version` and `X0X="$HOME/.local/bin/x0x"; "$X0X" health` must answer; report FAILED only if `health` still does not answer.
 
