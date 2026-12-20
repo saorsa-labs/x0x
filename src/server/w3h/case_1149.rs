@@ -387,7 +387,7 @@ async fn scenario(sim: &Sim, receipt: &mut Receipt, variant: Variant) -> Result<
     // ban check the counter stays at 0 and this wait ends at its bound.
     // That is a RED input, so it feeds `fixed` and the cause only: an
     // evidence stage that is not ok makes the receipt INFRA.
-    let refused_counted = sim
+    let refused_while_blocked = sim
         .until(
             &format!("{name}: A's ban check refuses J's MemberJoined"),
             secs(60),
@@ -395,11 +395,7 @@ async fn scenario(sim: &Sim, receipt: &mut Receipt, variant: Variant) -> Result<
         )
         .await
         .is_ok();
-    let refusals = banned_refusals(sim, &group)?;
-    receipt.note(format!(
-        "{name}: A's ban check refused J's MemberJoined={refused_counted} \
-         member_joined_rejected_banned={refusals}"
-    ));
+    let refusals_before_unblock = banned_refusals(sim, &group)?;
 
     // 6: lift the drop so A's answer and any Welcome can reach J.
     block.set(false);
@@ -407,6 +403,28 @@ async fn scenario(sim: &Sim, receipt: &mut Receipt, variant: Variant) -> Result<
         tokio::time::sleep(SETTLE).await;
     })
     .await?;
+    // #2616: while A->J is dropped, A cannot pull a lazily announced
+    // MemberJoined from J (its IWANT is an A->J frame). After the drop
+    // lifts, J's MemberJoined can still reach A and be refused during
+    // SETTLE, so re-check the refusal counter here instead of judging it
+    // only from the wait that ran while A->J was dropped. GREEN still
+    // requires the refusal to be counted (f2891aa97).
+    if banned_refusals(sim, &group)? == 0 {
+        let _ = sim
+            .until(
+                &format!("{name}: A's ban check refuses J's MemberJoined after the drop lifts"),
+                SETTLE,
+                async |s| banned_refusals(s, &group).unwrap_or(0) > 0,
+            )
+            .await;
+    }
+    let refusals = banned_refusals(sim, &group)?;
+    let refused_counted = refusals > 0;
+    receipt.note(format!(
+        "{name}: A's ban check refused J's MemberJoined={refused_counted} \
+         (while_blocked={refused_while_blocked} count_before_unblock={refusals_before_unblock} \
+         count_after_settle={refusals})"
+    ));
     let end_state = membership(sim, "J", &group).await?;
     let end_keyed = has_treekem(sim, &group).await?;
     let end_outcome = join_outcome(sim, &group).await?;
@@ -426,8 +444,10 @@ async fn scenario(sim: &Sim, receipt: &mut Receipt, variant: Variant) -> Result<
         // on A's ban-refusal counter and A's row for J.
         (None, None, false, "no group secret".to_string())
     };
-    let fixed = refused_counted && end_a_row.as_deref() == Some("banned") && !end_keyed && !j_reads;
-    if !fixed {
+    let a_kept_j_banned = end_a_row.as_deref() == Some("banned") && !end_keyed && !j_reads;
+    let fixed = refused_counted && a_kept_j_banned;
+    if !a_kept_j_banned {
+        // A re-admitted banned J, or J got keys or read the probe: RED.
         receipt.cause(
             CAUSE,
             Some(format!(
@@ -435,6 +455,19 @@ async fn scenario(sim: &Sim, receipt: &mut Receipt, variant: Variant) -> Result<
                  A ban refusals={refusals}"
             )),
             true,
+            at(sim),
+        );
+    } else if !refused_counted {
+        // A kept J banned, but no refusal was observed, so the row cannot
+        // prove that J's MemberJoined reached A's ban check. Still not
+        // GREEN (f2891aa97), but reported as INFRA rather than as a
+        // re-admit that did not happen (#2616).
+        receipt.infra(
+            format!(
+                "{name}: A kept J banned (row={end_a_row:?}, keyed={end_keyed}, reads={j_reads}) \
+                 but member_joined_rejected_banned stayed 0 after the drop lifted and settled; \
+                 J's MemberJoined refusal was not observed"
+            ),
             at(sim),
         );
     }
@@ -489,11 +522,18 @@ async fn run(variant: Variant) -> Receipt {
 fn expect_green(variant: Variant) -> Result<()> {
     super::block_on_paused(async move {
         let receipt = run(variant).await;
+        let verdict = receipt.verdict();
         ensure!(
-            receipt.verdict() == Some(Verdict::Green),
-            "{}: expected GREEN, got {:?} (RED: A re-admits banned J)",
+            verdict == Some(Verdict::Green),
+            "{}: expected GREEN, got {:?} ({})",
             variant.case(),
-            receipt.verdict()
+            verdict,
+            match verdict {
+                Some(Verdict::Red) => "RED: A re-admits banned J",
+                Some(Verdict::Infra) =>
+                    "INFRA: ban refusal not observed or precondition failed (see W3H-RECEIPT)",
+                _ => "see W3H-RECEIPT",
+            }
         );
         Ok(())
     })

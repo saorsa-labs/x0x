@@ -18749,6 +18749,24 @@ mod tests {
                 .expect("seed");
             holder.silence_bootstrap();
         }
+        // #2609: both holders put "shared" independently, and each put
+        // stamps its own millisecond updated_at. The served digest commits
+        // updated_at, so when the puts land in different milliseconds B's
+        // digest differs from the one in A's StateServedV2, B does not
+        // cancel its pending serve, and B serves too. Give B the exact
+        // entry A stored so both holders declare the same digest and the
+        // cancellation under test can happen.
+        let seeded = holder_a
+            .write()
+            .await
+            .get("shared")
+            .expect("seeded entry")
+            .clone();
+        holder_b
+            .write()
+            .await
+            .entries_mut_for_test()
+            .insert("shared".to_string(), seeded);
         holder_a.set_state_serve_holdoff_for_test(Some(Duration::from_millis(50)));
         holder_b.set_state_serve_holdoff_for_test(Some(Duration::from_millis(500)));
         holder_a.start().await.expect("start a");
@@ -18780,16 +18798,58 @@ mod tests {
                 .deliver_terminal_local(side_id, id_req, req_pk.clone(), req_wire.clone(), msg_id)
                 .await;
         }
+        // Poll (paused clock) until both holders have received the request
+        // and a holder has answered, instead of trusting one fixed sleep.
+        let mut received = (0, 0);
+        let both_received = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                received = (
+                    holder_a.state_sync_snapshot().requests_received,
+                    holder_b.state_sync_snapshot().requests_received,
+                );
+                if received.0 >= 1 && received.1 >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(
+            both_received,
+            "both holders must receive the request (a={}, b={})",
+            received.0, received.1
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let answered = holder_a.state_sync_snapshot().requests_answered
+                    + holder_b.state_sync_snapshot().requests_answered;
+                if answered >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        // Settle past B's 500 ms hold-off so a B that failed to cancel
+        // would have served by the time the counts are judged.
         tokio::time::sleep(Duration::from_secs(3)).await;
         let a1 = holder_a.state_sync_snapshot().requests_answered;
         let b1 = holder_b.state_sync_snapshot().requests_answered;
-        assert_eq!(a1, 1, "earlier holder must answer");
-        assert_eq!(b1, 0, "later holder must cancel on StateServedV2");
+        assert_eq!(a1, 1, "earlier holder must answer (a={a1}, b={b1})");
+        assert_eq!(
+            b1, 0,
+            "later holder must cancel on StateServedV2 (a={a1}, b={b1})"
+        );
 
         // Also check with default random 0-2 s hold-off after cooldown elapses.
         holder_a.set_state_serve_holdoff_for_test(None);
         holder_b.set_state_serve_holdoff_for_test(None);
         tokio::time::sleep(Duration::from_secs(STATE_RESPONSE_COOLDOWN_SECS + 1)).await;
+        // Snapshot before delivering: a fast holder can count the second
+        // request before the delivery calls return.
+        let recv_a = holder_a.state_sync_snapshot().requests_received;
+        let recv_b = holder_b.state_sync_snapshot().requests_received;
         for (idx, ps) in [&pubsub_a, &pubsub_b].into_iter().enumerate() {
             let mut msg_id = [0xBBu8; 32];
             msg_id[0] = idx as u8;
@@ -18797,12 +18857,45 @@ mod tests {
                 .deliver_terminal_local(side_id, id_req, req_pk.clone(), req_wire.clone(), msg_id)
                 .await;
         }
+        let mut received = (0, 0);
+        let both_received = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                received = (
+                    holder_a.state_sync_snapshot().requests_received,
+                    holder_b.state_sync_snapshot().requests_received,
+                );
+                if received.0 > recv_a && received.1 > recv_b {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(
+            both_received,
+            "both holders must receive the second request (a={}, b={}, before a={recv_a}, b={recv_b})",
+            received.0, received.1
+        );
+        let second_answers = || {
+            (holder_a.state_sync_snapshot().requests_answered - a1)
+                + (holder_b.state_sync_snapshot().requests_answered - b1)
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            while second_answers() < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        // Settle past the longest default hold-off (2 s) so a second serve
+        // from the other holder would be counted before judging.
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let second_answers = (holder_a.state_sync_snapshot().requests_answered - a1)
-            + (holder_b.state_sync_snapshot().requests_answered - b1);
+        let second = second_answers();
         assert_eq!(
-            second_answers, 1,
-            "two holders with random hold-off must produce 1 serve per request"
+            second, 1,
+            "two holders with random hold-off must produce 1 serve per request (got {second}; a={}, b={})",
+            holder_a.state_sync_snapshot().requests_answered,
+            holder_b.state_sync_snapshot().requests_answered
         );
 
         bridge_cancel.cancel();

@@ -64743,12 +64743,26 @@ mod announce_blob_consent_tests {
             "consented agent must serve its cert blob"
         );
 
-        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        // #2619: any extra digest_v1 serve that lands while consent is
+        // still on (a late-counted serve, a gossip redelivery after the 1 s
+        // coalescing window) must not be blamed on the withdrawal. Record
+        // the count just before withdrawing, withdraw at once, then let the
+        // 1.1 s coalescing window pass with consent already cleared. The
+        // responder checks consent on every request, so the count must not
+        // move during that window; a serve there is a consent leak and
+        // fails here instead of being absorbed into the baseline.
+        let served_while_consented = response_count(&counts, &digest_v1);
         agent
             .withdraw_user_identity_consent()
             .await
             .expect("withdraw consent");
         assert!(!agent.user_identity_consented());
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let served_before_withdrawal_check = response_count(&counts, &digest_v1);
+        assert_eq!(
+            served_before_withdrawal_check, served_while_consented,
+            "agent must not serve during the settle window after withdraw_user_identity_consent"
+        );
         let before = agent
             .announce_blob_cache
             .snapshot()
@@ -64765,7 +64779,7 @@ mod announce_blob_consent_tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
             response_count(&counts, &digest_v1),
-            1,
+            served_before_withdrawal_check,
             "agent must not serve after withdraw_user_identity_consent"
         );
 
@@ -64781,11 +64795,11 @@ mod announce_blob_consent_tests {
             )
             .await
             .expect("publish post-reconsent request");
-        wait_for_response_count(&counts, &digest_v1, 2).await;
+        wait_for_response_count(&counts, &digest_v1, served_before_withdrawal_check + 1).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
             response_count(&counts, &digest_v1),
-            2,
+            served_before_withdrawal_check + 1,
             "agent must serve again after re-consent"
         );
 
@@ -64817,7 +64831,7 @@ mod announce_blob_consent_tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
             response_count(&counts, &digest_v1),
-            2,
+            served_before_withdrawal_check + 1,
             "pre-renewal digest must get no reply after cert renewal"
         );
 
