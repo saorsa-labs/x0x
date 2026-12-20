@@ -17900,12 +17900,13 @@ fn signed_public_catchup_relay_author(
             actor,
             commit: Some(commit),
             ..
-        }
-        | NamedGroupMetadataEvent::JoinRequestRejected {
-            actor,
-            commit: Some(commit),
-            ..
         } => (actor, commit),
+        // JoinRequestRejected is deliberately excluded: join-request records
+        // are not covered by state_hash, and a pre-#1623 unbound rejection is
+        // accepted on actor == sender alone, so promoting a relayed rejection
+        // to its signer would let any active member redirect it to another
+        // pending request. Honest relays never serve rejections anyway
+        // (relayable_state_only_link excludes them).
         _ => return None,
     };
     if actor != &commit.committed_by {

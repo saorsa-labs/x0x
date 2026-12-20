@@ -512,3 +512,43 @@ async fn signed_public_catchup_revocation_and_relay_inner() {
         "member added after removal must be active after catch-up"
     );
 }
+
+/// A relayed JoinRequestRejected must never be promoted to its signer: the
+/// join-request records are outside state_hash, so a relaying member could
+/// otherwise redirect an unbound rejection to another pending request.
+#[test]
+fn signed_public_catchup_relay_author_never_promotes_join_request_rejected() {
+    let authority = crate::identity::AgentKeypair::generate().expect("authority");
+    let authority_hex = hex::encode(authority.agent_id().as_bytes());
+    let member_hex = "55".repeat(32);
+    let mut group = signed_public_group(&authority, &member_hex);
+
+    // Control: a relayed MemberAdded signed by the authority is promoted.
+    let added = seal_member_added(&mut group, &authority, &"66".repeat(32), 1);
+    assert_eq!(
+        super::super::signed_public_catchup_relay_author(&group, &added),
+        Some(authority.agent_id()),
+        "relayed authority-signed MemberAdded must apply as its signer"
+    );
+
+    // The rejection reuses that same authority-signed commit, so only the
+    // event kind decides whether it is promoted.
+    let commit = match &added {
+        NamedGroupMetadataEvent::MemberAdded { commit, .. } => commit.clone(),
+        other => panic!("expected MemberAdded, got {other:?}"),
+    };
+    assert!(commit.is_some(), "sealed MemberAdded carries a commit");
+    let rejected = NamedGroupMetadataEvent::JoinRequestRejected {
+        group_id: group.stable_group_id().to_string(),
+        request_id: "11".repeat(16),
+        actor: authority_hex,
+        requester_agent_id: "77".repeat(32),
+        commit,
+        request_binding: None,
+    };
+    assert_eq!(
+        super::super::signed_public_catchup_relay_author(&group, &rejected),
+        None,
+        "relayed JoinRequestRejected must keep the transport sender"
+    );
+}
