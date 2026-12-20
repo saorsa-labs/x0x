@@ -57951,10 +57951,22 @@ mod tests {
                 .await,
             leaf_protocol::LeafPushSendOutcome::Sent
         );
+        // #2608: send a real bincode KV delta frame; the printable
+        // prefix+newline+body line used before is plain text and now counts
+        // as a user DM.
+        let mut kv_delta = history::classify::KV_STORE_DELTA_DM_PREFIX.to_vec();
+        kv_delta.extend_from_slice(
+            &bincode::serialize(&kv::KvStoreDirectDelta {
+                store_id: "s".to_string(),
+                peer_id: saorsa_gossip_types::PeerId::new([1; 32]),
+                delta: kv::KvStoreDelta::new(1),
+            })
+            .expect("encode kv delta"),
+        );
         alice
             .send_direct_with_config(
                 &leaf.agent_id(),
-                b"X0X-KV-DELTA-V1\nbody".to_vec(),
+                kv_delta,
                 dm::DmSendConfig {
                     prefer_raw_quic_if_connected: true,
                     raw_quic_receive_ack_timeout: None,
