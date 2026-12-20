@@ -29,16 +29,21 @@ pub const SKILL_URL: &str = "https://github.com/saorsa-labs/x0x/blob/main/SKILL.
 /// PowerShell 5.1+ command that downloads `install.ps1` and its `.sha256`
 /// from the release, verifies the hash with `Get-FileHash`, and only then
 /// runs the script (without starting the daemon).
+///
+/// The whole sequence is wrapped in `& { ... }`, as in the README, so it is
+/// one statement: if it is pasted line by line into Windows PowerShell 5.1,
+/// a failed download or SHA-256 mismatch stops the block instead of letting
+/// a stale `install.ps1` in the current directory run.
 pub fn windows_install_command() -> String {
     format!(
-        "$ErrorActionPreference='Stop'; \
+        "& {{ $ErrorActionPreference='Stop'; \
          [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; \
          Invoke-WebRequest -UseBasicParsing {INSTALL_PS1_URL} -OutFile install.ps1; \
          Invoke-WebRequest -UseBasicParsing {INSTALL_PS1_SHA256_URL} -OutFile install.ps1.sha256; \
          $e=((Get-Content install.ps1.sha256 -Raw).Trim() -split '\\s+')[0]; \
          $a=(Get-FileHash install.ps1 -Algorithm SHA256).Hash; \
          if($e -notmatch '^[0-9a-fA-F]{{64}}$' -or $a -ine $e){{throw 'SHA-256 mismatch'}}; \
-         powershell -ExecutionPolicy Bypass -File install.ps1"
+         powershell -ExecutionPolicy Bypass -File install.ps1 }}"
     )
 }
 
@@ -519,6 +524,44 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
             assert_eq!(out.status.success(), expect_ran, "corrupt={corrupt}");
+        }
+    }
+
+    // Windows cold install: the PowerShell sequence must be one `& { ... }`
+    // statement (README parity). Joined with `;` only, a failed download or
+    // hash mismatch would not stop `install.ps1` when the lines are pasted
+    // one by one into Windows PowerShell 5.1.
+    #[test]
+    fn windows_install_command_is_one_script_block() {
+        let cmd = windows_install_command();
+        assert!(cmd.starts_with("& { "), "must open a script block: {cmd}");
+        assert!(cmd.ends_with(" }"), "must close the script block: {cmd}");
+        assert!(!cmd.contains('\n'), "must stay one line: {cmd}");
+        let inner = &cmd["& { ".len()..cmd.len() - " }".len()];
+        // The only braces inside are the hash regex quantifier and the
+        // hash check's own throw block.
+        let rest = inner
+            .replace("{throw 'SHA-256 mismatch'}", "")
+            .replace("{64}", "");
+        assert!(
+            !rest.contains('{') && !rest.contains('}'),
+            "unexpected brace inside the block: {inner}"
+        );
+        assert!(inner.starts_with("$ErrorActionPreference='Stop';"));
+        assert!(inner.contains(
+            "if($e -notmatch '^[0-9a-fA-F]{64}$' -or $a -ine $e){throw 'SHA-256 mismatch'};"
+        ));
+        assert!(inner
+            .trim_end()
+            .ends_with("powershell -ExecutionPolicy Bypass -File install.ps1"));
+        for v in [
+            recipe_json(ID, &Card::File(FILE), None)["windows"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            recipe_text(ID, &Card::File(FILE)),
+        ] {
+            assert!(v.contains(&cmd), "recipe must carry the wrapped command");
         }
     }
 
