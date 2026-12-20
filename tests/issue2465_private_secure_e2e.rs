@@ -450,15 +450,30 @@ async fn private_secure_join_secure_send_and_history_ingest_across_three_daemons
     let group = created["group_id"].as_str().expect("group_id").to_string();
     join_by_invite(&client, &a, &b, &group).await;
     join_by_invite(&client, &a, &c, &group).await;
-    for (name, daemon) in [("A", &a), ("B", &b), ("C", &c)] {
-        let listed = member_ids(&members(&client, daemon, &group).await);
-        for member in [&a, &b, &c] {
-            assert!(
-                listed.contains(&member.agent_id),
-                "{name} does not list {}: {listed:?}",
-                member.agent_id
-            );
+    // B learns of C's join asynchronously, so poll every roster until all
+    // three daemons list A, B and C instead of asserting once.
+    let roster_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut missing = Vec::new();
+        for (name, daemon) in [("A", &a), ("B", &b), ("C", &c)] {
+            let listed = member_ids(&members(&client, daemon, &group).await);
+            for member in [&a, &b, &c] {
+                if !listed.contains(&member.agent_id) {
+                    missing.push(format!(
+                        "{name} does not list {}: {listed:?}",
+                        member.agent_id
+                    ));
+                }
+            }
         }
+        if missing.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < roster_deadline,
+            "rosters did not converge within 60 s: {missing:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     // 2. Owner-token secure/send from A reaches B and C's history.
@@ -578,12 +593,20 @@ async fn private_secure_join_secure_send_and_history_ingest_across_three_daemons
     wait_for_history_row(&client, "B", &b, &group, post_ban_body, &a.agent_id).await;
 
     // Watch C for a full 60 s after B's row appears; it must gain no row.
+    // Compare against C's row count as well as the body, so an undecodable
+    // (Value::Null) row stored after the ban is caught too.
+    let c_rows_before_watch = history(&client, &c, &group).await.len();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let c_rows = history(&client, &c, &group).await;
         assert!(
             rows_with_body(&c_rows, post_ban_body).is_empty(),
             "banned C ingested the post-ban message: {c_rows:?}"
+        );
+        assert_eq!(
+            c_rows.len(),
+            c_rows_before_watch,
+            "banned C gained history rows after the ban: {c_rows:?}"
         );
         if tokio::time::Instant::now() >= deadline {
             break;
