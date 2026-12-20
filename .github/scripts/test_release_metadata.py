@@ -135,6 +135,8 @@ class ReleaseCardTests(unittest.TestCase):
                      Path('Cargo.toml'), Path('SKILL.md'),
                      Path('scripts/bump-version.sh'),
                      Path('docs/agent-install-prompt.md'),
+                     Path('docs/AGENT_CARD.md'),
+                     Path('docs/sdk-quickstart.md'),
                      Path('README.md')]:
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -227,6 +229,13 @@ class ReleaseCardTests(unittest.TestCase):
         self.assertIn('TAG=v9.8.7', prompt_text)
         readme_text = (self.root / 'README.md').read_text(encoding='utf-8')
         self.assertIn('blob/v9.8.7/docs/agent-install-prompt.md', readme_text)
+        self.assertIn('Swap `v9.8.7` for the newest tag', readme_text)
+        self.assertIn('--tag v9.8.7 --locked', readme_text)
+        self.assertIn('tag = "v9.8.7"', readme_text)
+        self.assertNotIn('v0.64.0', readme_text)
+        for doc in ('docs/AGENT_CARD.md', 'docs/sdk-quickstart.md'):
+            self.assertIn('v9.8.7', (self.root / doc).read_text(encoding='utf-8'))
+            self.assertNotIn('v0.64.0', (self.root / doc).read_text(encoding='utf-8'))
 
     def test_bump_accepts_reformatted_json_and_preserves_other_bytes(self):
         card = json.loads((ROOT / CARD).read_text())

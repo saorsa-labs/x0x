@@ -33,7 +33,7 @@ The person is an everyday AI user, not a developer. You run every command. Ask t
 
 ## Step 0: Check the computer (read-only)
 
-1. Platform: `uname -s; uname -m; grep -qi microsoft /proc/version 2>/dev/null && echo WSL || echo "not WSL"`. This always exits 0 and prints the OS, CPU architecture, and either `WSL` or `not WSL`. Continue on macOS (`Darwin`, main platform), Linux x86_64/aarch64 glibc (less tested) or WSL2 (`Linux` with `WSL`, untested). Native Windows (no `uname`): stop and say "This guided install covers Mac and Linux only, so I can't set x0x up on Windows." Anything else: stop and print the result.
+1. Platform: `uname -s; uname -m; grep -qi microsoft /proc/version 2>/dev/null && echo WSL || echo "not WSL"`. This always exits 0 and prints the OS, CPU architecture, and either `WSL` or `not WSL`. Continue on macOS (`Darwin`, main platform), Linux x86_64 (glibc or musl, e.g. Alpine) or aarch64 glibc (less tested) or WSL2 (`Linux` with `WSL`, untested). Native Windows (no `uname`): stop and say "This guided install covers Mac and Linux only, so I can't set x0x up on Windows." Anything else: stop and print the result.
 
 2. Existing install:
 

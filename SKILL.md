@@ -114,8 +114,14 @@ Three layers, all open source:
 **Option A: verified shell installer** — downloads the release, verifies SHA-256, sidecar checksum, signed ML-DSA-65 release manifest (`version` and `channel` verified against the resolved tag), and pinned GPG signature (`CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29`) when `gpg` is present (stops on any mismatch; warns if `gpg` is absent), then installs `x0xd` and `x0x` into `~/.local/bin` and starts the daemon unless `--no-start` or `--verify-only` is passed. Run only when your human has authorized the install; pass `--no-start` unless daemon startup is also authorized, then follow §1.2.
 
 ```bash
-curl -sfLO https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh
-# inspect install.sh before running
+curl -fsSLO https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh &&
+curl -fsSLO https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh.sha256 &&
+{ if command -v sha256sum >/dev/null 2>&1; then LC_ALL=C sha256sum -c install.sh.sha256; else LC_ALL=C shasum -a 256 -c install.sh.sha256; fi; }
+```
+
+Continue only if the check printed `install.sh: OK`; otherwise stop and download again. Inspect `install.sh`, then run it:
+
+```bash
 sh install.sh --no-start   # omit --no-start only when startup is authorized
 ```
 

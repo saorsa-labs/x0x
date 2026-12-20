@@ -129,6 +129,37 @@ if count != 1:
     raise SystemExit("Cannot safely update blob/vX.Y.Z link in README.md")
 replacements[readme_path] = readme_text
 
+# Release-tag pins in copy-paste install snippets. Each marker must match at
+# least one line, so a renamed snippet fails the bump instead of going stale.
+pin_specs = {
+    Path("README.md"): [
+        "Swap `v",
+        "cargo install --git https://github.com/saorsa-labs/x0x --tag v",
+        'x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v',
+    ],
+    Path("docs/AGENT_CARD.md"): [
+        "cargo add --git https://github.com/saorsa-labs/x0x --tag v",
+    ],
+    Path("docs/sdk-quickstart.md"): [
+        'x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v',
+    ],
+}
+pin_re = re.compile(r"(?<=v)[0-9]+\.[0-9]+\.[0-9]+(?![0-9A-Za-z.-])")
+for pin_path, markers in pin_specs.items():
+    pin_text = replacements.get(pin_path)
+    if pin_text is None:
+        pin_text = pin_path.read_bytes().decode("utf-8")
+    lines = pin_text.splitlines(keepends=True)
+    for marker in markers:
+        hits = 0
+        for i, line in enumerate(lines):
+            if marker in line:
+                lines[i], n = pin_re.subn(version, line)
+                hits += n
+        if hits < 1:
+            raise SystemExit(f"Cannot safely update release-tag pin {marker!r} in {pin_path}")
+    replacements[pin_path] = "".join(lines)
+
 for crate_manifest in sorted(Path("crates").glob("*/Cargo.toml")):
     crate_text = crate_manifest.read_bytes().decode("utf-8")
     patched = re.sub(pin_pattern, rf"\g<1>{version}\g<2>", crate_text)

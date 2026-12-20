@@ -31,6 +31,16 @@ BEGIN_MARKER = "<!-- BEGIN GENERATED: install -->"
 END_MARKER = "<!-- END GENERATED: install -->"
 LEGACY_DM_LIMIT = "16 MB max payload"
 
+#: Cross-platform SHA-256 check: `sha256sum` on Linux, `shasum` on macOS.
+#: The line deliberately does not end in `&&` or `\\`: a trailing `&& \\`
+#: would splice the following `# inspect` comment onto the `&&` line and run
+#: `sh install.sh` straight after the check, and copying only the download
+#: lines would leave a shell waiting for more input.
+CHECKSUM_CMD = (
+    "{ if command -v sha256sum >/dev/null 2>&1; then LC_ALL=C sha256sum -c install.sh.sha256;"
+    " else LC_ALL=C shasum -a 256 -c install.sh.sha256; fi; }"
+)
+
 
 def expected_dm_feature(max_payload_bytes: int) -> str:
     return f"{max_payload_bytes:,} byte max payload (/direct/send)"
@@ -126,8 +136,17 @@ def render_install_block(facts: dict[str, Any]) -> str:
         ),
         "",
         "```bash",
-        f"curl -sfLO {installer_url}",
-        "# inspect install.sh before running",
+        f"curl -fsSLO {installer_url} &&",
+        f"curl -fsSLO {installer_url}.sha256 &&",
+        CHECKSUM_CMD,
+        "```",
+        "",
+        (
+            "Continue only if the check printed `install.sh: OK`; otherwise stop and "
+            "download again. Inspect `install.sh`, then run it:"
+        ),
+        "",
+        "```bash",
         "sh install.sh --no-start   # omit --no-start only when startup is authorized",
         "```",
         "",
@@ -282,6 +301,23 @@ def check_sync(root: Path) -> list[str]:
 
     if "| sh" in skill_text:
         errors.append(f"{SKILL_REL}: must not instruct pipe-to-shell ('| sh')")
+    for block in re.findall(r"```(?:bash|sh)\n(.*?)```", skill_text, flags=re.DOTALL):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        verified = False
+        for ln in lines:
+            if "sha256sum -c" in ln or "shasum -a 256 -c" in ln:
+                verified = True
+                # Chained on the same line (`... -c install.sh.sha256 && sh install.sh`)
+                # is fail-closed too.
+                if "&&" in ln.split("-c install.sh.sha256", 1)[-1] and "sh install.sh" in ln:
+                    verified = False
+            elif verified and re.match(r"^(sh|bash)\s+(\./)?install\.sh\b", ln):
+                errors.append(
+                    f"{SKILL_REL}: `sh install.sh` shares a fenced block with the checksum "
+                    "check but is not `&&`-chained to it; a failed check would still run it"
+                )
+                break
+
     if re.search(r"\b(?:less|more)\b[^\n]*\binstall\.sh\b", skill_text):
         errors.append(f"{SKILL_REL}: must not use interactive pager on install.sh")
     if "cargo add x0x" in skill_text:

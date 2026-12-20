@@ -40,7 +40,7 @@ Used only for testing. `X0X_INSTALL_TEST_BASE_URL` points the step 2 download at
 
 `install.sh.sha256` holds one line, `<sha256>  install.sh`. The script runs `LC_ALL=C sha256sum -c` (or `LC_ALL=C shasum -a 256 -c`) so `OK` is not translated by the locale, and stops unless it prints exactly `install.sh: OK`. The checksum comes from the same release as the installer, so it shows the download arrived intact, not that it is genuine. The installer checks authenticity itself before it installs anything: the release's checksums, its signed release manifest, the Apple Developer ID signature on macOS, and the GPG signature against the pinned Saorsa Labs release key (`CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29`) when `gpg` is present. On Linux without `gpg` it prints a warning box and skips GPG. That warning is real: show it to the person in the report, in plain words.
 
-The release-attached `install.sh` contains its own tag, so it installs `X0X_RELEASE` and no other version. `--autostart` makes it run `x0x autostart` after the daemon starts. On a box with **no systemd**, `--autostart` fails (exit 1), so the script leaves it out; the installer still installs both binaries and starts the daemon in the background.
+The release-attached `install.sh` contains its own tag, so it installs `X0X_RELEASE` and no other version. `--autostart` makes it run `x0x autostart` after the daemon starts. On a box with **no systemd**, the guided script leaves `--autostart` out. If `--autostart` is passed anyway, `install.sh` warns that it could not configure autostart and exits 0; it still installs both binaries and starts the daemon in the background.
 
 ## Autostart
 
@@ -54,10 +54,11 @@ The release-attached `install.sh` contains its own tag, so it installs `X0X_RELE
 | Result of `uname` | Platform | Notes |
 |---|---|---|
 | `Darwin`, `arm64` or `x86_64` | macOS | Main platform. Autostart uses launchd. |
-| `Linux`, `x86_64` or `aarch64` (glibc) | Linux | Less tested than macOS. Autostart uses a systemd user unit. |
+| `Linux`, `x86_64` (glibc or musl) or `aarch64` (glibc) | Linux | Less tested than macOS. Autostart uses a systemd user unit. |
 | `Linux` + `WSL` | Linux under WSL2 | Untested. Autostart needs systemd inside WSL. |
 | no `uname` (PowerShell) | Windows | Not covered by this guided install. Stop and say this guided install covers Mac and Linux only and you can't set x0x up on Windows. |
-| musl/Alpine, 32-bit, other | Not supported | Stop and print the result. |
+| `Linux`, `x86_64`, musl (e.g. Alpine) | Linux | Supported: `install.sh` picks the static `linux-x64-musl` build. Less tested than macOS. |
+| musl on aarch64, 32-bit, other | Not supported | Stop and print the result. There is no aarch64 musl build. |
 
 ## Setup details
 
