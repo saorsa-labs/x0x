@@ -4246,6 +4246,25 @@ impl NetworkNode {
         Some(node.quic()?.status().await)
     }
 
+    /// Return the canonical set of globally routable external IP addresses
+    /// currently observed across live connections without rebuilding full
+    /// [`ant_quic::NodeStatus`].
+    pub async fn observed_external_ips(&self) -> std::collections::BTreeSet<std::net::IpAddr> {
+        let Some(node) = self.node.read().await.as_ref().cloned() else {
+            return std::collections::BTreeSet::new();
+        };
+        let Some(quic) = node.quic() else {
+            return std::collections::BTreeSet::new();
+        };
+        quic.inner_endpoint()
+            .all_external_addrs()
+            .into_iter()
+            .chain(quic.external_addr())
+            .map(|addr| normalize_v4_mapped_addr(addr).ip())
+            .filter(|ip| crate::is_globally_routable(*ip))
+            .collect()
+    }
+
     /// Enable or disable MASQUE relay serving at runtime without restarting the node.
     ///
     /// Returns `true` when applied to a live QUIC node, `false` if the transport is unavailable.
@@ -7842,6 +7861,26 @@ impl NetworkNode {
                 .await
                 .iter()
                 .map(|conn| conn.peer_id)
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Return connected peer IDs alongside whether each active link uses a
+    /// transport-level relay (`TraversalMethod::Relay`).
+    pub(crate) async fn connected_peers_with_relay(&self) -> Vec<(AntPeerId, bool)> {
+        let node = self.node.read().await.as_ref().cloned();
+        match node {
+            Some(node) => node
+                .connected_peers()
+                .await
+                .into_iter()
+                .map(|conn| {
+                    (
+                        conn.peer_id,
+                        matches!(conn.traversal_method, ant_quic::TraversalMethod::Relay),
+                    )
+                })
                 .collect(),
             None => Vec::new(),
         }

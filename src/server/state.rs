@@ -642,6 +642,21 @@ pub struct DaemonNetworkConfig {
     /// forcing `Full` gossip participation.
     #[serde(default)]
     pub force_advertise_public: bool,
+
+    /// Wall-clock vs monotonic-clock jump threshold (seconds) to detect
+    /// host sleep/wake (`[network] resume_detect_jump_secs`, default `15`, `0` disables).
+    #[serde(default = "default_resume_detect_jump_secs")]
+    pub resume_detect_jump_secs: u64,
+
+    /// Poll interval (seconds) for sleep/wake and local interface address
+    /// changes (`[network] interface_poll_secs`, default `5`, `0` disables).
+    #[serde(default = "default_interface_poll_secs")]
+    pub interface_poll_secs: u64,
+
+    /// Minimum cooldown (seconds) between non-sleep resume sweeps
+    /// (`[network] resume_sweep_cooldown_secs`, default `60`, `0` disables).
+    #[serde(default = "default_resume_sweep_cooldown_secs")]
+    pub resume_sweep_cooldown_secs: u64,
 }
 
 impl DaemonNetworkConfig {
@@ -714,6 +729,9 @@ impl Default for DaemonNetworkConfig {
             keep_alive_policy: None,
             auto_promote_public: true,
             force_advertise_public: false,
+            resume_detect_jump_secs: DEFAULT_RESUME_DETECT_JUMP_SECS,
+            interface_poll_secs: DEFAULT_INTERFACE_POLL_SECS,
+            resume_sweep_cooldown_secs: DEFAULT_RESUME_SWEEP_COOLDOWN_SECS,
         }
     }
 }
@@ -783,6 +801,27 @@ fn default_bootstrap_peers() -> Vec<SocketAddr> {
         .iter()
         .filter_map(|s| s.parse().ok())
         .collect()
+}
+
+/// Default sleep/wake clock-jump threshold in seconds (`[network] resume_detect_jump_secs`).
+pub const DEFAULT_RESUME_DETECT_JUMP_SECS: u64 =
+    x0x::connect::resume::DEFAULT_RESUME_DETECT_JUMP_SECS;
+/// Default interface/sleep-wake poll interval in seconds (`[network] interface_poll_secs`).
+pub const DEFAULT_INTERFACE_POLL_SECS: u64 = x0x::connect::resume::DEFAULT_INTERFACE_POLL_SECS;
+/// Default cooldown in seconds between non-sleep resume sweeps (`[network] resume_sweep_cooldown_secs`).
+pub const DEFAULT_RESUME_SWEEP_COOLDOWN_SECS: u64 =
+    x0x::connect::resume::DEFAULT_RESUME_SWEEP_COOLDOWN_SECS;
+
+fn default_resume_detect_jump_secs() -> u64 {
+    DEFAULT_RESUME_DETECT_JUMP_SECS
+}
+
+fn default_interface_poll_secs() -> u64 {
+    DEFAULT_INTERFACE_POLL_SECS
+}
+
+fn default_resume_sweep_cooldown_secs() -> u64 {
+    DEFAULT_RESUME_SWEEP_COOLDOWN_SECS
 }
 
 fn default_auto_promote_public() -> bool {
@@ -3292,5 +3331,39 @@ abort_on_stall = true
             err.contains("site_observed_ip"),
             "error should name site_observed_ip: {err}"
         );
+    }
+
+    #[test]
+    fn network_resume_detect_and_interface_poll_defaults_and_overrides() {
+        let default_cfg = DaemonNetworkConfig::default();
+        assert_eq!(default_cfg.resume_detect_jump_secs, 15);
+        assert_eq!(default_cfg.interface_poll_secs, 5);
+        assert_eq!(default_cfg.resume_sweep_cooldown_secs, 60);
+
+        let empty: DaemonConfig = toml::from_str("").expect("empty config parses");
+        assert_eq!(empty.network.resume_detect_jump_secs, 15);
+        assert_eq!(empty.network.interface_poll_secs, 5);
+        assert_eq!(empty.network.resume_sweep_cooldown_secs, 60);
+
+        let (overridden, ignored) = super::super::config::parse_with_ignored_keys(
+            "[network]\nresume_detect_jump_secs = 30\ninterface_poll_secs = 2\nresume_sweep_cooldown_secs = 120\n",
+        )
+        .expect("override parses");
+        assert!(ignored.is_empty(), "expected no ignored keys: {ignored:?}");
+        assert_eq!(overridden.network.resume_detect_jump_secs, 30);
+        assert_eq!(overridden.network.interface_poll_secs, 2);
+        assert_eq!(overridden.network.resume_sweep_cooldown_secs, 120);
+
+        let (disabled, ignored_zero) = super::super::config::parse_with_ignored_keys(
+            "[network]\nresume_detect_jump_secs = 0\ninterface_poll_secs = 0\nresume_sweep_cooldown_secs = 0\n",
+        )
+        .expect("zero disables parses");
+        assert!(
+            ignored_zero.is_empty(),
+            "expected no ignored keys: {ignored_zero:?}"
+        );
+        assert_eq!(disabled.network.resume_detect_jump_secs, 0);
+        assert_eq!(disabled.network.interface_poll_secs, 0);
+        assert_eq!(disabled.network.resume_sweep_cooldown_secs, 0);
     }
 }

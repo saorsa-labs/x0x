@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -442,6 +442,7 @@ pub struct OnlineReconnector {
     in_flight: HashMap<MachineId, InFlightDial>,
     done_tx: mpsc::UnboundedSender<CompletedDial>,
     done_rx: mpsc::UnboundedReceiver<CompletedDial>,
+    immediate_next_step: bool,
 }
 
 impl OnlineReconnector {
@@ -466,7 +467,27 @@ impl OnlineReconnector {
             in_flight: HashMap::new(),
             done_tx,
             done_rx,
+            immediate_next_step: false,
         }
+    }
+
+    /// Clear peer backoff, direct-path failure flags, and success cooldowns so
+    /// eligible peers are redialed immediately on the next step.
+    pub fn reset_backoff(&mut self) {
+        let now = self.clock.now().mono;
+        self.cooldowns.clear();
+        for entry in self.tracked.values_mut() {
+            entry.failures = 0;
+            entry.direct_failed = false;
+            entry.next_attempt_at = now;
+        }
+        self.immediate_next_step = true;
+    }
+
+    /// Signal a running reconnector to clear backoff/cooldowns and step immediately.
+    pub fn reset_backoff_and_wake(reset_flag: &AtomicBool, wake: &Notify) {
+        reset_flag.store(true, Ordering::Release);
+        wake.notify_one();
     }
 
     #[must_use]
@@ -694,6 +715,7 @@ impl OnlineReconnector {
                 ))
         });
 
+        let immediate_new = std::mem::take(&mut self.immediate_next_step);
         for candidate in new_candidates {
             if self.tracked.len() >= max_tracked {
                 break;
@@ -703,12 +725,16 @@ impl OnlineReconnector {
                 .remove(&candidate.machine_id)
                 .filter(|c| reading.mono < c.expires_at)
                 .map_or((0, false), |c| (c.failures, c.direct_failed));
-            let delay = backoff_delay(
-                self.config.base_backoff,
-                self.config.max_backoff,
-                failures,
-                (self.jitter)(),
-            );
+            let delay = if immediate_new {
+                Duration::ZERO
+            } else {
+                backoff_delay(
+                    self.config.base_backoff,
+                    self.config.max_backoff,
+                    failures,
+                    (self.jitter)(),
+                )
+            };
             let has_recent_dm = candidate
                 .last_outbound_dm_ms
                 .is_some_and(|ts| reading.unix_ms.saturating_sub(ts) <= recent_dm_window_ms);
@@ -815,7 +841,18 @@ impl OnlineReconnector {
         spawned
     }
 
-    pub async fn run(mut self, wake: Arc<Notify>, shutdown: CancellationToken) {
+    pub async fn run(self, wake: Arc<Notify>, shutdown: CancellationToken) {
+        self.run_with_reset(wake, Arc::new(AtomicBool::new(false)), shutdown)
+            .await;
+    }
+
+    /// Run the background reconnector loop with an external resume-reset flag.
+    pub async fn run_with_reset(
+        mut self,
+        wake: Arc<Notify>,
+        reset_flag: Arc<AtomicBool>,
+        shutdown: CancellationToken,
+    ) {
         let mut interval = tokio::time::interval(self.config.scan_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
@@ -830,11 +867,21 @@ impl OnlineReconnector {
                 Some(completed) = self.done_rx.recv() => {
                     self.apply_completion(completed);
                     self.drain_completions();
+                    if reset_flag.swap(false, Ordering::AcqRel) {
+                        self.reset_backoff();
+                    }
                     let _ = self.step(&shutdown).await;
                     last_step_at = Some(tokio::time::Instant::now());
                     deferred_deadline = None;
                 }
                 () = wake.notified() => {
+                    if reset_flag.swap(false, Ordering::AcqRel) {
+                        self.reset_backoff();
+                        let _ = self.step(&shutdown).await;
+                        last_step_at = Some(tokio::time::Instant::now());
+                        deferred_deadline = None;
+                        continue;
+                    }
                     let now = tokio::time::Instant::now();
                     let min_interval = self.config.wake_min_interval;
                     let allowed_at = last_step_at
@@ -854,10 +901,16 @@ impl OnlineReconnector {
                     }
                 } => {
                     deferred_deadline = None;
+                    if reset_flag.swap(false, Ordering::AcqRel) {
+                        self.reset_backoff();
+                    }
                     let _ = self.step(&shutdown).await;
                     last_step_at = Some(tokio::time::Instant::now());
                 }
                 _ = interval.tick() => {
+                    if reset_flag.swap(false, Ordering::AcqRel) {
+                        self.reset_backoff();
+                    }
                     let _ = self.step(&shutdown).await;
                     last_step_at = Some(tokio::time::Instant::now());
                     deferred_deadline = None;
@@ -2003,5 +2056,151 @@ mod tests {
         assert_eq!(snap.path_used.attempted.direct, 0);
         assert_eq!(snap.path_used.attempted.coordinated, 2);
         assert_eq!(snap.path_used.established.relay, 2);
+    }
+
+    #[tokio::test]
+    async fn reconnector_resets_backoff_and_wakes_on_system_resume() {
+        let now = 1_800_000_000u64;
+        let clock = FakeClock::new(now);
+
+        let mut backed_off = candidate(70, now);
+        backed_off.is_contact = true;
+        let backed_off_machine = backed_off.machine_id;
+
+        let mut cooled_down = candidate(71, now);
+        cooled_down.is_contact = true;
+        let cooled_down_machine = cooled_down.machine_id;
+
+        let mut revoked = candidate(72, now);
+        revoked.is_revoked = true;
+        let revoked_machine = revoked.machine_id;
+
+        let mut admin_closed = candidate(73, now);
+        admin_closed.last_disconnect_reason = Some(DisconnectReason::Admin);
+        let admin_machine = admin_closed.machine_id;
+
+        let source = FakePeerSource::with_snapshot(ReconnectScanSnapshot {
+            candidates: vec![
+                backed_off.clone(),
+                cooled_down.clone(),
+                revoked.clone(),
+                admin_closed.clone(),
+            ],
+            announce_freshness_secs: 1200,
+            leaf_mode: false,
+        });
+
+        let outcomes = Arc::new(Mutex::new(HashMap::from([
+            (backed_off_machine, DialOutcome::Failed),
+            (
+                cooled_down_machine,
+                DialOutcome::Connected(EstablishedPath::Direct),
+            ),
+        ])));
+        let outcomes_ref = Arc::clone(&outcomes);
+        struct ScriptedResumeDialer {
+            calls: Mutex<Vec<(MachineId, DialPath)>>,
+            outcomes: Arc<Mutex<HashMap<MachineId, DialOutcome>>>,
+        }
+        #[async_trait::async_trait]
+        impl ReconnectDialer for ScriptedResumeDialer {
+            async fn dial(
+                &self,
+                candidate: &ReconnectCandidate,
+                path: DialPath,
+                _shutdown: &CancellationToken,
+            ) -> DialOutcome {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((candidate.machine_id, path));
+                self.outcomes
+                    .lock()
+                    .unwrap()
+                    .get(&candidate.machine_id)
+                    .copied()
+                    .unwrap_or(DialOutcome::Failed)
+            }
+        }
+        let dialer = Arc::new(ScriptedResumeDialer {
+            calls: Mutex::new(Vec::new()),
+            outcomes: outcomes_ref,
+        });
+        let diag = Arc::new(ReconnectDiagnostics::new());
+        let cfg = ReconnectorConfig {
+            scan_interval: Duration::from_secs(300),
+            base_backoff: Duration::from_secs(60),
+            max_backoff: Duration::from_secs(600),
+            success_cooldown: Duration::from_secs(600),
+            wake_min_interval: Duration::from_secs(60),
+            ..ReconnectorConfig::default()
+        };
+        let mut engine = OnlineReconnector::new(
+            cfg,
+            Arc::clone(&clock) as Arc<dyn ReconnectClock>,
+            Arc::clone(&source) as Arc<dyn ReconnectPeerSource>,
+            Arc::clone(&dialer) as Arc<dyn ReconnectDialer>,
+            Arc::clone(&diag),
+        )
+        .with_jitter(Arc::new(|| 1.0));
+        let shutdown = CancellationToken::new();
+
+        // Track candidates, advance past base_backoff (60s), and run initial dials.
+        assert_eq!(engine.step(&shutdown).await, 0);
+        clock.advance(Duration::from_secs(60));
+        assert_eq!(engine.step(&shutdown).await, 2);
+        engine.wait_for_completions().await;
+
+        // `backed_off` failed (backoff >= 120s); `cooled_down` succeeded (cooldown 600s).
+        dialer.calls.lock().unwrap().clear();
+        {
+            let mut map = outcomes.lock().unwrap();
+            map.insert(
+                backed_off_machine,
+                DialOutcome::Connected(EstablishedPath::Direct),
+            );
+            map.insert(
+                cooled_down_machine,
+                DialOutcome::Connected(EstablishedPath::Direct),
+            );
+        }
+        // Without resume, stepping 5s later dials nothing.
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(engine.step(&shutdown).await, 0);
+
+        // Spawn loop and trigger `reset_backoff_and_wake`; both eligible peers dial
+        // immediately despite backoff/cooldown/wake_min_interval, while revoked & admin stay skipped.
+        let wake = Arc::new(Notify::new());
+        let reset_flag = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn(engine.run_with_reset(
+            Arc::clone(&wake),
+            Arc::clone(&reset_flag),
+            shutdown.clone(),
+        ));
+        tokio::task::yield_now().await;
+        OnlineReconnector::reset_backoff_and_wake(&reset_flag, &wake);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let calls = dialer.calls.lock().unwrap().clone();
+            if calls.iter().any(|(id, _)| *id == backed_off_machine)
+                && calls.iter().any(|(id, _)| *id == cooled_down_machine)
+            {
+                assert!(
+                    !calls
+                        .iter()
+                        .any(|(id, _)| *id == revoked_machine || *id == admin_machine),
+                    "forbidden peers must remain excluded on resume: {calls:?}"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for resume dials; saw {calls:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shutdown.cancel();
+        let _ = handle.await;
     }
 }

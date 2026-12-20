@@ -56,6 +56,7 @@ use store::{OutcomeRow, RescheduleRow, SqliteOutboxStore};
 
 pub(in crate::server) const DIRECT_SEND_OUTBOX_FILE: &str = "direct_send_outbox.db";
 pub(in crate::server) const DIRECT_SEND_OUTBOX_LEGACY_FILE: &str = "direct_send_outbox.json";
+pub(in crate::server) const DIRECT_SEND_EXPIRED_EVENT: &str = "direct_send.expired";
 
 /// Sidecar format version.
 const DIRECT_SEND_OUTBOX_VERSION: u32 = 1;
@@ -1101,6 +1102,14 @@ struct UnresponsiveState {
     wake_followup_spent: bool,
 }
 
+struct ExpiredOutboxNotice {
+    logical_id: String,
+    request_id: String,
+    agent_id: String,
+    retry_count: u32,
+    last_error: Option<String>,
+}
+
 struct DirectSendOutboxInner {
     entries: RwLock<OutboxMap<DirectSendObligation>>,
     store: SqliteOutboxStore,
@@ -1120,6 +1129,8 @@ struct DirectSendOutboxInner {
     unwritten: std::sync::Mutex<UnwrittenOutcomes>,
     /// Recipient (64 hex) to the monotonic ms of its latest wake nudge.
     nudged: std::sync::Mutex<HashMap<String, u64>>,
+    /// Recipient (64 hex) to the monotonic ms of its latest `SystemResume` nudge.
+    resume_nudged: std::sync::Mutex<HashMap<String, u64>>,
     /// Coalesced throttled wake (64 hex recipient -> earliest monotonic ms when eligible).
     pending_nudges: std::sync::Mutex<HashMap<String, u64>>,
     unresponsive: std::sync::Mutex<HashMap<String, UnresponsiveState>>,
@@ -1127,6 +1138,8 @@ struct DirectSendOutboxInner {
     woken: std::sync::Mutex<HashSet<String>>,
     /// #2454: where committed outcomes are mirrored. Unset: no mirror.
     history: std::sync::OnceLock<crate::history::HistoryHandle>,
+    /// #2359: broadcast channel for `direct_send.expired` SSE/WS events.
+    events: std::sync::OnceLock<tokio::sync::broadcast::Sender<crate::server::sse::SseEvent>>,
 }
 
 /// The durable send outbox: the SQLite store, the locks and the
@@ -1149,6 +1162,12 @@ impl DirectSendOutboxInner {
 
     fn nudged(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
         self.nudged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn resume_nudged(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.resume_nudged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1622,11 +1641,13 @@ impl DirectSendOutbox {
                 in_flight: std::sync::Mutex::new(HashMap::new()),
                 unwritten: std::sync::Mutex::new(HashMap::new()),
                 nudged: std::sync::Mutex::new(HashMap::new()),
+                resume_nudged: std::sync::Mutex::new(HashMap::new()),
                 pending_nudges: std::sync::Mutex::new(HashMap::new()),
                 unresponsive: std::sync::Mutex::new(HashMap::new()),
                 offline_probe_after: std::sync::Mutex::new(HashMap::new()),
                 woken: std::sync::Mutex::new(HashSet::new()),
                 history: std::sync::OnceLock::new(),
+                events: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -1635,6 +1656,15 @@ impl DirectSendOutbox {
     /// first call takes effect.
     pub(in crate::server) fn mirror_outcomes_to(&self, history: crate::history::HistoryHandle) {
         let _ = self.inner.history.set(history);
+    }
+
+    /// #2359: broadcast `direct_send.expired` events to `events` from now on.
+    /// Only the first call takes effect.
+    pub(in crate::server) fn emit_events_to(
+        &self,
+        events: tokio::sync::broadcast::Sender<crate::server::sse::SseEvent>,
+    ) {
+        let _ = self.inner.events.set(events);
     }
 
     #[cfg(test)]
@@ -1979,6 +2009,62 @@ impl DirectSendOutbox {
             self.inner.woken().insert(recipient_hex.clone());
             self.inner.nudged().insert(recipient_hex, now.mono_ms);
         }
+    }
+
+    async fn nudge_recipient_for_resume(&self, recipient: &AgentId, now: DirectSendNow) -> bool {
+        let recipient_hex = hex::encode(recipient.as_bytes());
+        let throttled = {
+            let mut resume_nudged = self.inner.resume_nudged();
+            let recent = |at: u64| at.saturating_add(DIRECT_SEND_NUDGE_MIN_MS) > now.mono_ms;
+            let is_recent = resume_nudged
+                .get(&recipient_hex)
+                .copied()
+                .is_some_and(recent);
+            if !is_recent {
+                resume_nudged.retain(|_, at| recent(*at));
+            }
+            is_recent
+        };
+        if throttled {
+            return false;
+        }
+        let mut matched = false;
+        if let Some(list) = self.inner.entries.write().await.get_mut(&recipient_hex) {
+            for obligation in list.iter_mut() {
+                obligation.next_retry_at_ms = obligation.next_retry_at_ms.min(now.mono_ms);
+                matched = true;
+            }
+        }
+        if matched {
+            if let Some(state) = self.inner.unresponsive().get_mut(&recipient_hex) {
+                state.gate_ms = state.gate_ms.min(now.mono_ms);
+            }
+            self.inner.woken().insert(recipient_hex.clone());
+            self.inner.pending_nudges().remove(&recipient_hex);
+            self.inner
+                .nudged()
+                .insert(recipient_hex.clone(), now.mono_ms);
+            self.inner
+                .resume_nudged()
+                .insert(recipient_hex, now.mono_ms);
+        }
+        matched
+    }
+
+    /// Clear `offline_probe_after` gates and nudge every held recipient on
+    /// sleep/wake or interface/NAT change. Duplicate `SystemResume` nudges
+    /// remain paced by [`DIRECT_SEND_NUDGE_MIN_MS`], while an earlier advert
+    /// or presence nudge never suppresses a resume retry.
+    pub(in crate::server) async fn nudge_all_on_resume(&self, now: DirectSendNow) -> bool {
+        self.inner.offline_probe_after().clear();
+        let held = self.held_recipients().await;
+        let mut any_nudged = false;
+        for recipient in held {
+            if self.nudge_recipient_for_resume(&recipient, now).await {
+                any_nudged = true;
+            }
+        }
+        any_nudged
     }
 
     #[cfg(test)]
@@ -2435,22 +2521,17 @@ impl DirectSendOutbox {
                     .iter()
                     .map(|(_, outcome)| outcome.clone())
                     .collect();
-                let expired_for_log: Vec<(String, String, String, u32, Option<String>)> =
-                    active_ending
-                        .iter()
-                        .filter(|(_, (_, outcome, _))| {
-                            matches!(outcome, DirectSendTerminal::Expired)
-                        })
-                        .map(|(o, _)| {
-                            (
-                                o.logical_id.clone(),
-                                o.request_id.clone(),
-                                o.recipient.chars().take(8).collect::<String>(),
-                                o.retry_count,
-                                o.last_error.clone(),
-                            )
-                        })
-                        .collect();
+                let expired_for_log: Vec<ExpiredOutboxNotice> = active_ending
+                    .iter()
+                    .filter(|(_, (_, outcome, _))| matches!(outcome, DirectSendTerminal::Expired))
+                    .map(|(o, _)| ExpiredOutboxNotice {
+                        logical_id: o.logical_id.clone(),
+                        request_id: o.request_id.clone(),
+                        agent_id: o.recipient.clone(),
+                        retry_count: o.retry_count,
+                        last_error: o.last_error.clone(),
+                    })
+                    .collect();
                 let mut resolved: Vec<DirectSendObligation> = finished;
                 resolved.extend(active_ending.into_iter().map(|(o, _)| o));
 
@@ -2627,22 +2708,30 @@ impl DirectSendOutbox {
                                 }
                             }
                             inner.prune_unresponsive().await;
-                            for (
-                                logical_id,
-                                request_id,
-                                recipient_prefix,
-                                retry_count,
-                                last_error,
-                            ) in expired_for_log
-                            {
+                            for expired in expired_for_log {
+                                let recipient_prefix: String =
+                                    expired.agent_id.chars().take(8).collect();
                                 tracing::warn!(
-                                    logical_id = %logical_id,
-                                    request_id = %request_id,
+                                    logical_id = %expired.logical_id,
+                                    request_id = %expired.request_id,
                                     recipient = %recipient_prefix,
-                                    retry_count,
-                                    last_error = %last_error.as_deref().unwrap_or("none"),
+                                    retry_count = expired.retry_count,
+                                    last_error = %expired.last_error.as_deref().unwrap_or("none"),
                                     "queued direct send expired past deliver_until_ms (retry_count counts failed attempts and offline-gated skips)"
                                 );
+                                if let Some(tx) = inner.events.get() {
+                                    let _ = tx.send(crate::server::sse::SseEvent {
+                                        event_type: DIRECT_SEND_EXPIRED_EVENT.to_string(),
+                                        data: serde_json::json!({
+                                            "logical_id": expired.logical_id,
+                                            "request_id": expired.request_id,
+                                            "agent_id": expired.agent_id,
+                                            "retry_count": expired.retry_count,
+                                            "last_error": expired.last_error,
+                                            "expired_at_ms": now.wall_ms,
+                                        }),
+                                    });
+                                }
                             }
                         }
                         Err(e) => {
@@ -2671,6 +2760,8 @@ pub(in crate::server) enum DirectSendWake {
     Advert(AgentId),
     PeerConnected(MachineId),
     AgentOnline(AgentId),
+    /// Host sleep/wake or interface/NAT change: clear offline gates and nudge held recipients.
+    SystemResume,
 }
 
 /// #1109: the worker loop. One interval drives the passes: it is kept
@@ -2728,6 +2819,12 @@ pub(in crate::server) async fn run_direct_send_worker(
                         }
                     }
                     if any_nudged {
+                        outbox.step(now, ledger, transport).await;
+                    }
+                }
+                Some(DirectSendWake::SystemResume) => {
+                    let now = clock();
+                    if outbox.nudge_all_on_resume(now).await {
                         outbox.step(now, ledger, transport).await;
                     }
                 }

@@ -33,6 +33,14 @@ pub const RIDER_INBOX_MAX_LIMIT: usize = 100;
 /// Default rows requested by CLI/MCP/SDK rider inbox reads when `--limit` is omitted.
 pub const RIDER_INBOX_DEFAULT_LIMIT: usize = 50;
 
+/// Bare harness executable names that currently support text-only foreign wake (#2382).
+pub const FOREIGN_WAKE_SUPPORTED_BINS: [&str; 1] = ["claude"];
+
+/// Returns whether `bin` currently supports text-only cross-user foreign wake (#2382).
+pub fn foreign_wake_supported_for_bin(bin: &str) -> bool {
+    FOREIGN_WAKE_SUPPORTED_BINS.contains(&bin)
+}
+
 /// Per-harness security profile governing cross-user headless wakes.
 ///
 /// Policy decision Q1-A (decided 16 Dec 2026): cross-owner wakes
@@ -419,6 +427,17 @@ mod tests {
         assert!(!validate_harness_bin("sh"));
         assert!(!validate_harness_bin("claude.exe"));
         assert!(!validate_harness_bin(""));
+    }
+
+    #[test]
+    fn foreign_wake_supported_for_bin_matches_allowlist() {
+        assert!(foreign_wake_supported_for_bin("claude"));
+        for unsupported in ["agy", "gemini", "grok", "codex", "cursor", "", "sh"] {
+            assert!(
+                !foreign_wake_supported_for_bin(unsupported),
+                "{unsupported} should not report foreign wake support"
+            );
+        }
     }
 
     #[test]
