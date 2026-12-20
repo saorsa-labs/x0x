@@ -14,18 +14,22 @@ use axum::Router;
 use tokio::sync::{mpsc, Notify};
 use tower::ServiceExt as _;
 
-use crate::groups::{GroupPublicMessage, GroupPublicMessageKind};
+use crate::groups::{
+    public_topic_for, GroupPublicMessage, GroupPublicMessageKind, RiderDelegation, RiderProvenance,
+};
 use crate::history::{Direction, HistoryRecord, Provenance, Scope};
-use crate::identity::{AgentId, MachineId};
-use crate::profile::CertMode;
+use crate::identity::{AgentCertificate, AgentId, AgentKeypair, MachineId, UserKeypair};
+use crate::profile::{CertMode, IssuedCertRecord};
 use crate::server::config::analyze;
 use crate::server::rider_auth::unix_now_secs;
 use crate::server::webhook::{
-    build_dm_queued_item, compute_backoff_ms, dm_dedupe_key, group_dedupe_key, hmac_sha256,
-    is_echo_author_with_roster, is_ip_ssrf_blocked, mention_dedupe_key, sign_payload,
-    test_ssrf_resolver, BatchDisposition, DeliveryOutcome, Lane, NotifyConfig, QueuedWebhookItem,
-    ValidatedWebhook, WebhookBodyMode, WebhookConfig, WebhookConfigError, WebhookDedupeStore,
-    WebhookPayloadItem, WebhookPostBody, WebhookScheduler, WebhookService, MAX_RETRYABLE_ATTEMPTS,
+    build_dm_queued_item, classify_echo_author_detail_with_roster,
+    classify_echo_author_with_roster, compute_backoff_ms, dm_dedupe_key, group_dedupe_key,
+    hmac_sha256, is_echo_author_with_roster, is_ip_ssrf_blocked, mention_dedupe_key, sign_payload,
+    test_ssrf_resolver, BatchDisposition, DeliveryOutcome, EchoClassification, Lane, NotifyConfig,
+    QueuedWebhookItem, ValidatedWebhook, WebhookBodyMode, WebhookConfig, WebhookConfigError,
+    WebhookDedupeStore, WebhookPayloadItem, WebhookPostBody, WebhookScheduler, WebhookService,
+    MAX_RETRYABLE_ATTEMPTS,
 };
 use crate::server::ws::{emit_mention_event, MentionFrame};
 use crate::server::{serve_with_options, DaemonConfig, ServeOptions};
@@ -63,6 +67,8 @@ fn sample_item(key: &str, lane: Lane, kind: &str, text: Option<&str>) -> QueuedW
             msg_id: None,
             request_id: None,
             flags: Vec::new(),
+            rider_agent_id: None,
+            local_rider: false,
         },
     }
 }
@@ -118,16 +124,33 @@ max_text_chars = 1000
         "ab".repeat(32)
     );
 
+    assert!(!WebhookConfig::default().include_local_riders);
+
     let (cfg, findings) = analyze(&toml_src).expect("toml parses");
     assert!(findings.is_clean(), "unexpected findings: {findings:?}");
     assert_eq!(cfg.notify.webhook.len(), 1);
     let wh = &cfg.notify.webhook[0];
     assert_eq!(wh.name, "feynman");
     assert_eq!(wh.body_mode, WebhookBodyMode::Metadata);
+    assert!(!wh.include_local_riders);
     let validated = ValidatedWebhook::validate(wh).expect("valid config");
     assert_eq!(validated.url_host, "api2.cursor.sh");
     assert!(!format!("{validated:?}").contains("tok-123"));
     assert!(!format!("{validated:?}").contains("sec-456"));
+
+    let toml_with_riders = r#"
+[[notify.webhook]]
+name = "feynman-riders"
+url = "https://api2.cursor.sh/automations/webhook/abc"
+events = ["group:g1"]
+include_local_riders = true
+"#;
+    let (cfg_riders, findings_riders) = analyze(toml_with_riders).expect("toml with flag parses");
+    assert!(
+        findings_riders.is_clean(),
+        "unexpected findings: {findings_riders:?}"
+    );
+    assert!(cfg_riders.notify.webhook[0].include_local_riders);
 
     let mut http_cfg = wh.clone();
     http_cfg.url = "http://api2.cursor.sh/hook".to_string();
@@ -363,6 +386,89 @@ fn echo_filtering_drops_self_and_riders_but_keeps_acp_and_external() {
     ));
     assert!(!is_echo_author_with_roster(&local, &certs, &acp, None));
     assert!(!is_echo_author_with_roster(&local, &certs, &external, None));
+
+    assert_eq!(
+        classify_echo_author_with_roster(&local, &certs, &local, None),
+        EchoClassification::OwnerSelf
+    );
+    assert!(EchoClassification::OwnerSelf.is_suppressed(false));
+    assert!(EchoClassification::OwnerSelf.is_suppressed(true));
+
+    assert_eq!(
+        classify_echo_author_with_roster(&local, &certs, &local, Some(&rider)),
+        EchoClassification::OwnerRider
+    );
+    assert!(EchoClassification::OwnerRider.is_suppressed(false));
+    assert!(!EchoClassification::OwnerRider.is_suppressed(true));
+
+    assert_eq!(
+        classify_echo_author_with_roster(&local, &certs, &local, Some(&local)),
+        EchoClassification::OwnerSelf
+    );
+    assert_eq!(
+        classify_echo_author_with_roster(&local, &certs, &local, Some(&acp)),
+        EchoClassification::OwnerSelf
+    );
+    assert_eq!(
+        classify_echo_author_with_roster(&local, &certs, &local, Some(&external)),
+        EchoClassification::OwnerSelf
+    );
+    assert_eq!(
+        classify_echo_author_with_roster(&local, &certs, &external, Some(&rider)),
+        EchoClassification::OwnerRider
+    );
+    assert_eq!(
+        classify_echo_author_with_roster(&local, &certs, &rider, None),
+        EchoClassification::OwnerRider
+    );
+    assert_eq!(
+        classify_echo_author_with_roster(&local, &certs, &acp, None),
+        EchoClassification::External
+    );
+    assert!(!EchoClassification::External.is_suppressed(false));
+    assert!(!EchoClassification::External.is_suppressed(true));
+    assert_eq!(
+        classify_echo_author_with_roster(&local, &certs, &external, None),
+        EchoClassification::External
+    );
+
+    assert_eq!(
+        classify_echo_author_detail_with_roster(&local, &certs, &local, None),
+        (EchoClassification::OwnerSelf, None)
+    );
+    assert_eq!(
+        classify_echo_author_detail_with_roster(&local, &certs, &local, Some(&rider)),
+        (EchoClassification::OwnerRider, Some(rider.clone()))
+    );
+    assert_eq!(
+        classify_echo_author_detail_with_roster(
+            &local,
+            &certs,
+            &local,
+            Some(&rider.to_ascii_uppercase())
+        ),
+        (EchoClassification::OwnerRider, Some(rider.clone()))
+    );
+    assert_eq!(
+        classify_echo_author_detail_with_roster(&local, &certs, &external, Some(&rider)),
+        (EchoClassification::OwnerRider, Some(rider.clone()))
+    );
+    assert_eq!(
+        classify_echo_author_detail_with_roster(&local, &certs, &rider, None),
+        (EchoClassification::OwnerRider, Some(rider))
+    );
+    assert_eq!(
+        classify_echo_author_detail_with_roster(&local, &certs, &local, Some(&acp)),
+        (EchoClassification::OwnerSelf, None)
+    );
+    assert_eq!(
+        classify_echo_author_detail_with_roster(&local, &certs, &acp, None),
+        (EchoClassification::External, None)
+    );
+    assert_eq!(
+        classify_echo_author_detail_with_roster(&local, &certs, &external, None),
+        (EchoClassification::External, None)
+    );
 }
 
 #[test]
@@ -439,6 +545,8 @@ fn metadata_mode_omits_text_field_in_serialized_post_body() {
             msg_id: None,
             request_id: None,
             flags: vec!["unknown_sender".to_string()],
+            rider_agent_id: None,
+            local_rider: false,
         }],
     };
     let val = serde_json::to_value(&body).expect("serialize");
@@ -446,6 +554,47 @@ fn metadata_mode_omits_text_field_in_serialized_post_body() {
     assert!(!item.contains_key("text"));
     assert!(!item.contains_key("group_id"));
     assert!(!item.contains_key("topic"));
+    assert!(!item.contains_key("rider_agent_id"));
+    assert!(!item.contains_key("local_rider"));
+}
+
+#[test]
+fn webhook_payload_item_serializes_local_rider_fields_only_when_set() {
+    let rider_hex = "dd".repeat(32);
+    let rider_item = WebhookPayloadItem {
+        kind: "group".to_string(),
+        from: "aa".repeat(32),
+        from_name: Some("owner".to_string()),
+        group_id: Some("grp".to_string()),
+        topic: Some("x0x.groups.public.grp".to_string()),
+        ts: 1_732_698_000_000,
+        text: Some("hi".to_string()),
+        msg_id: Some("m1".to_string()),
+        request_id: None,
+        flags: Vec::new(),
+        rider_agent_id: Some(rider_hex.clone()),
+        local_rider: true,
+    };
+    let rider_val = serde_json::to_value(&rider_item).expect("serialize rider item");
+    let rider_obj = rider_val.as_object().expect("rider object");
+    assert_eq!(
+        rider_obj.get("rider_agent_id").and_then(|v| v.as_str()),
+        Some(rider_hex.as_str())
+    );
+    assert_eq!(
+        rider_obj.get("local_rider").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    let owner_or_ext_item = WebhookPayloadItem {
+        rider_agent_id: None,
+        local_rider: false,
+        ..rider_item
+    };
+    let plain_val = serde_json::to_value(&owner_or_ext_item).expect("serialize plain item");
+    let plain_obj = plain_val.as_object().expect("plain object");
+    assert!(!plain_obj.contains_key("rider_agent_id"));
+    assert!(!plain_obj.contains_key("local_rider"));
 }
 
 #[derive(Clone)]
@@ -579,6 +728,7 @@ async fn webhook_dm_mention_restart_dedupe_end_to_end() {
         max_per_day: 100,
         body_mode: WebhookBodyMode::Full,
         max_text_chars: 2000,
+        include_local_riders: false,
         allow_insecure_loopback_for_test: true,
     };
 
@@ -1559,4 +1709,270 @@ fn dm_webhook_item_includes_ids_when_present_and_keeps_dedupe_key() {
     let v_with = serde_json::to_value(&with_ids.item).expect("serialize");
     assert_eq!(v_with["request_id"], req_id);
     assert_eq!(v_with["msg_id"], msg_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webhook_include_local_riders_per_webhook_and_owner_self_suppression() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let identity_dir = tmp.path().join("identity");
+    std::fs::create_dir_all(&identity_dir).expect("create identity dir");
+    let user_kp = UserKeypair::generate().expect("generate owner key");
+    crate::storage::save_user_keypair_to(&user_kp, &identity_dir.join("user.key"))
+        .await
+        .expect("save user key");
+
+    let (recv_addr, mut posts, recv_task) = start_capture_receiver().await;
+    let group_id = "jarvis-harnesses-test".to_string();
+
+    let riders_on = WebhookConfig {
+        name: "riders-on".to_string(),
+        url: format!("http://{recv_addr}/hook/secret-path-id"),
+        allowed_hosts: vec!["127.0.0.1".to_string()],
+        events: vec![format!("group:{group_id}"), "mention".to_string()],
+        fast_window_ms: 40,
+        batch_window_ms: 40,
+        max_per_hour: 20,
+        max_per_day: 100,
+        include_local_riders: true,
+        allow_insecure_loopback_for_test: true,
+        ..WebhookConfig::default()
+    };
+    let riders_off = WebhookConfig {
+        name: "riders-off".to_string(),
+        url: format!("http://{recv_addr}/hook/secret-path-id"),
+        allowed_hosts: vec!["127.0.0.1".to_string()],
+        events: vec![format!("group:{group_id}")],
+        fast_window_ms: 40,
+        batch_window_ms: 40,
+        max_per_hour: 20,
+        max_per_day: 100,
+        include_local_riders: false,
+        allow_insecure_loopback_for_test: true,
+        ..WebhookConfig::default()
+    };
+
+    let plane = format!("x0x.test.webhook.riders.{}", std::process::id());
+    let cfg = hermetic_daemon_config(tmp.path(), &plane, vec![riders_on, riders_off]);
+    let handle = serve_with_options(cfg, test_serve_options())
+        .await
+        .expect("serve daemon");
+    let state = handle.test_state.upgrade().expect("live state");
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let rider_kp = AgentKeypair::generate().expect("generate rider key");
+    let rider_hex = hex::encode(rider_kp.agent_id().as_bytes());
+    let rider_cert = AgentCertificate::issue(&user_kp, &rider_kp).expect("issue rider cert");
+    let record = IssuedCertRecord::from_cert_with_mode(
+        &user_kp.user_id(),
+        &rider_cert,
+        CertMode::Rider,
+        Some("antigravity".to_string()),
+    )
+    .expect("issuance record");
+    let journal_path = state
+        .agent
+        .cert_journal_path()
+        .expect("cert journal path configured");
+    IssuedCertRecord::append(journal_path, &record)
+        .await
+        .expect("append rider issuance");
+
+    let acp_kp = AgentKeypair::generate().expect("generate acp key");
+    let acp_hex = hex::encode(acp_kp.agent_id().as_bytes());
+    let acp_cert = AgentCertificate::issue(&user_kp, &acp_kp).expect("issue acp cert");
+    let acp_record = IssuedCertRecord::from_cert_with_mode(
+        &user_kp.user_id(),
+        &acp_cert,
+        CertMode::Acp,
+        Some("acp-peer".to_string()),
+    )
+    .expect("acp issuance record");
+    IssuedCertRecord::append(journal_path, &acp_record)
+        .await
+        .expect("append acp issuance");
+
+    assert!(
+        state
+            .agent
+            .owner_issued_certificates()
+            .await
+            .iter()
+            .any(|c| c.mode == CertMode::Rider && c.agent_id == rider_hex),
+        "owner-issued rider must appear in roster"
+    );
+
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let now_ms = unix_now_secs() * 1_000;
+    let svc = state
+        .webhook_service
+        .as_ref()
+        .expect("webhook service active");
+
+    let make_pm =
+        |author: String, body: &str, sig_byte: &str, rider_provenance: Option<RiderProvenance>| {
+            GroupPublicMessage {
+                group_id: group_id.clone(),
+                state_hash_at_send: "00".repeat(32),
+                revision_at_send: 1,
+                author_agent_id: author,
+                author_public_key: String::new(),
+                author_user_id: None,
+                body: body.to_string(),
+                timestamp: now_ms,
+                signature: sig_byte.repeat(32),
+                kind: GroupPublicMessageKind::Chat,
+                thread_root: None,
+                thread_parent: None,
+                mentions: Vec::new(),
+                rider_provenance,
+                delegation_digest: None,
+            }
+        };
+
+    // 1. Owner-agent self-post must be suppressed in BOTH webhooks.
+    let owner_pm = make_pm(local_hex.clone(), "owner self post", "aa", None);
+    svc.try_send_public_message(&group_id, &owner_pm);
+
+    // 2. Local rider post (signed by daemon key with verified rider_provenance)
+    // must be delivered ONLY to `riders-on`, and NOT to `riders-off`.
+    let rider_pm = make_pm(
+        local_hex.clone(),
+        "local rider post",
+        "bb",
+        Some(RiderProvenance {
+            sub_agent_id: rider_hex.clone(),
+            rider_token_id: 1,
+            rider_token_hash: "00".repeat(32),
+            scope: group_id.clone(),
+            delegation: RiderDelegation {
+                cert_b64: String::new(),
+                payload_b64: String::new(),
+                signature: String::new(),
+            },
+        }),
+    );
+    svc.try_send_public_message(&group_id, &rider_pm);
+
+    // 3. A rider post that also mentions the local owner agent stays suppressed on
+    // the mention lane so it cannot duplicate or loop back as a mention.
+    emit_mention_event(
+        &state,
+        MentionFrame {
+            topic: public_topic_for(&group_id),
+            group_id: group_id.clone(),
+            msg_id: "rider-mention-owner".to_string(),
+            author_agent_id: local_hex.clone(),
+            reason: "mention".to_string(),
+            mentions: vec![hex::encode(state.agent.agent_id().as_bytes())],
+            timestamp: now_ms,
+            body: Some("local rider post".to_string()),
+        },
+    )
+    .await;
+
+    let first = tokio::time::timeout(Duration::from_secs(3), posts.recv())
+        .await
+        .expect("rider post webhook timeout")
+        .expect("rider post webhook");
+    let first_val: serde_json::Value = serde_json::from_slice(&first.body).expect("json value");
+    let first_obj = first_val["items"][0].as_object().expect("item object");
+    assert_eq!(
+        first_obj.get("from").and_then(|v| v.as_str()),
+        Some(local_hex.as_str())
+    );
+    assert_eq!(
+        first_obj.get("rider_agent_id").and_then(|v| v.as_str()),
+        Some(rider_hex.as_str())
+    );
+    assert_eq!(
+        first_obj.get("local_rider").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let first_body: WebhookPostBody = serde_json::from_slice(&first.body).expect("json");
+    assert_eq!(first_body.webhook, "riders-on");
+    assert_eq!(first_body.items.len(), 1);
+    assert_eq!(first_body.items[0].kind, "group");
+    assert_eq!(first_body.items[0].from, local_hex);
+    assert_eq!(
+        first_body.items[0].rider_agent_id.as_deref(),
+        Some(rider_hex.as_str())
+    );
+    assert!(first_body.items[0].local_rider);
+    assert_eq!(
+        first_body.items[0].group_id.as_deref(),
+        Some(group_id.as_str())
+    );
+    assert_eq!(
+        first_body.items[0].text.as_deref(),
+        Some("local rider post")
+    );
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), posts.recv())
+            .await
+            .is_err(),
+        "owner self-post, mention echo, and riders-off delivery must all stay suppressed"
+    );
+
+    // 4. Positive control: external peer post is delivered to BOTH webhooks without rider fields.
+    let ext_hex = "cc".repeat(32);
+    let ext_pm = make_pm(ext_hex.clone(), "external peer post", "cc", None);
+    svc.try_send_public_message(&group_id, &ext_pm);
+
+    let mut seen_on = false;
+    let mut seen_off = false;
+    for _ in 0..2 {
+        let post = tokio::time::timeout(Duration::from_secs(3), posts.recv())
+            .await
+            .expect("external post timeout")
+            .expect("external post");
+        let val: serde_json::Value = serde_json::from_slice(&post.body).expect("json value");
+        let item_obj = val["items"][0].as_object().expect("item object");
+        assert!(!item_obj.contains_key("rider_agent_id"));
+        assert!(!item_obj.contains_key("local_rider"));
+        let body: WebhookPostBody = serde_json::from_slice(&post.body).expect("json");
+        assert_eq!(body.items.len(), 1);
+        assert_eq!(body.items[0].kind, "group");
+        assert_eq!(body.items[0].from, ext_hex);
+        assert_eq!(body.items[0].text.as_deref(), Some("external peer post"));
+        match body.webhook.as_str() {
+            "riders-on" => seen_on = true,
+            "riders-off" => seen_off = true,
+            other => panic!("unexpected webhook {other}"),
+        }
+    }
+    assert!(seen_on && seen_off);
+
+    // 5. Positive control: owner-issued ACP peer post is delivered to BOTH webhooks without rider fields.
+    let acp_pm = make_pm(acp_hex.clone(), "acp peer post", "dd", None);
+    svc.try_send_public_message(&group_id, &acp_pm);
+
+    let mut seen_acp_on = false;
+    let mut seen_acp_off = false;
+    for _ in 0..2 {
+        let post = tokio::time::timeout(Duration::from_secs(3), posts.recv())
+            .await
+            .expect("acp post timeout")
+            .expect("acp post");
+        let val: serde_json::Value = serde_json::from_slice(&post.body).expect("json value");
+        let item_obj = val["items"][0].as_object().expect("item object");
+        assert!(!item_obj.contains_key("rider_agent_id"));
+        assert!(!item_obj.contains_key("local_rider"));
+        let body: WebhookPostBody = serde_json::from_slice(&post.body).expect("json");
+        assert_eq!(body.items.len(), 1);
+        assert_eq!(body.items[0].kind, "group");
+        assert_eq!(body.items[0].from, acp_hex);
+        assert_eq!(body.items[0].text.as_deref(), Some("acp peer post"));
+        match body.webhook.as_str() {
+            "riders-on" => seen_acp_on = true,
+            "riders-off" => seen_acp_off = true,
+            other => panic!("unexpected webhook {other}"),
+        }
+    }
+    assert!(seen_acp_on && seen_acp_off);
+
+    drop(state);
+    handle.shutdown_and_wait().await.expect("shutdown");
+    recv_task.abort();
 }

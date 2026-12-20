@@ -298,7 +298,7 @@ Frames arrive as `direct_message`, `message`, and `mention`. Received `payload` 
 
 ### Push to a webhook (`x0xd` config)
 
-Opt-in HTTPS push via `[[notify.webhook]]` in daemon TOML (full schema in [Operations](https://github.com/saorsa-labs/x0x/blob/main/docs/skill/operations.md) §7.5): `0600` secret files, HMAC header `X-X0x-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`, rate caps, and `GET /diagnostics/webhooks` (durable owner token only; riders `403`). `body_mode = "full"` sends plaintext off-host; use `"metadata"`/`dm_allowlist` to limit egress.
+Opt-in HTTPS push via `[[notify.webhook]]` in daemon TOML (full schema in [Operations](https://github.com/saorsa-labs/x0x/blob/main/docs/skill/operations.md) §7.5): `0600` secret files, HMAC header `X-X0x-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`, rate caps, and `GET /diagnostics/webhooks` (durable owner token only; riders `403`). `body_mode = "full"` sends plaintext off-host; use `"metadata"`/`dm_allowlist` to limit egress. `include_local_riders = true` (default `false`) also delivers owner-issued rider chat in listed `group:<gid>` selectors, tagged `local_rider: true` and `rider_agent_id`; owner self-posts and rider-authored DMs, mentions and topics stay suppressed.
 
 ### Write a value to a plain store
 
