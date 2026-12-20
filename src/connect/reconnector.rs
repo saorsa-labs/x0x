@@ -331,12 +331,26 @@ pub fn is_symmetric_nat(nat_type: Option<&str>) -> bool {
     nat_type.is_some_and(|nat| nat.eq_ignore_ascii_case("Symmetric"))
 }
 
+/// Whether the peer advertises no NAT type, or "Unknown", without
+/// observer-verified direct reachability. Such a peer may sit behind any NAT,
+/// so a direct-only dial cannot be relied on to reach it.
+#[must_use]
+pub fn is_unverified_unknown_nat(nat_type: Option<&str>, can_receive_direct: Option<bool>) -> bool {
+    can_receive_direct != Some(true)
+        && nat_type.is_none_or(|nat| nat.eq_ignore_ascii_case("Unknown"))
+}
+
 /// Whether a peer's advertised NAT/reachability profile requires coordinated
 /// traversal (multi-coordinator hole-punch + MASQUE relay) even before a
 /// direct transport disconnect has been observed.
+///
+/// An Unknown or missing NAT type counts unless `can_receive_direct` is
+/// `Some(true)`; see [`is_unverified_unknown_nat`].
 #[must_use]
 pub fn candidate_needs_coordinated_bootstrap(candidate: &ReconnectCandidate) -> bool {
-    is_symmetric_nat(candidate.nat_type.as_deref()) || candidate.can_receive_direct == Some(false)
+    is_symmetric_nat(candidate.nat_type.as_deref())
+        || candidate.can_receive_direct == Some(false)
+        || is_unverified_unknown_nat(candidate.nat_type.as_deref(), candidate.can_receive_direct)
 }
 
 #[must_use]
@@ -379,8 +393,7 @@ pub fn candidate_is_eligible(
 #[must_use]
 pub fn select_dial_path(candidate: &ReconnectCandidate, direct_failed: bool) -> DialPath {
     if direct_failed
-        || is_symmetric_nat(candidate.nat_type.as_deref())
-        || candidate.can_receive_direct == Some(false)
+        || candidate_needs_coordinated_bootstrap(candidate)
         || candidate.addresses.is_empty()
     {
         DialPath::Coordinated
@@ -2202,5 +2215,103 @@ mod tests {
         }
         shutdown.cancel();
         let _ = handle.await;
+    }
+
+    #[test]
+    fn issue2455_never_connected_unknown_or_missing_nat_eligible_and_dialled_coordinated() {
+        let now = 1_700_000_000u64;
+        let now_ms = now * 1000;
+        let window_ms = 600_000;
+
+        for nat in [
+            Some("Unknown".to_string()),
+            Some("unknown".to_string()),
+            None,
+        ] {
+            let mut contact = candidate(70, now);
+            contact.nat_type = nat.clone();
+            contact.can_receive_direct = None;
+            contact.last_disconnect_reason = None;
+            assert!(
+                candidate_needs_coordinated_bootstrap(&contact),
+                "NAT {nat:?} without verified direct reachability needs coordination"
+            );
+            assert!(
+                candidate_is_eligible(&contact, now, now_ms, 1200, window_ms),
+                "never-connected contact with NAT {nat:?} must be eligible"
+            );
+            assert_eq!(
+                select_dial_path(&contact, false),
+                DialPath::Coordinated,
+                "{nat:?}"
+            );
+
+            let mut recent_dm = candidate(71, now);
+            recent_dm.is_contact = false;
+            recent_dm.last_outbound_dm_ms = Some(now_ms - 30_000);
+            recent_dm.nat_type = nat.clone();
+            recent_dm.can_receive_direct = None;
+            recent_dm.last_disconnect_reason = None;
+            assert!(
+                candidate_is_eligible(&recent_dm, now, now_ms, 1200, window_ms),
+                "never-connected recent-DM peer with NAT {nat:?} must be eligible"
+            );
+            assert_eq!(
+                select_dial_path(&recent_dm, false),
+                DialPath::Coordinated,
+                "{nat:?}"
+            );
+
+            let mut stranger = recent_dm.clone();
+            stranger.last_outbound_dm_ms = None;
+            assert!(
+                !candidate_is_eligible(&stranger, now, now_ms, 1200, window_ms),
+                "stranger with NAT {nat:?} must stay ineligible"
+            );
+        }
+    }
+
+    #[test]
+    fn issue2455_verified_direct_peer_keeps_direct_path() {
+        let now = 1_700_000_000u64;
+        let now_ms = now * 1000;
+
+        let mut full_cone = candidate(72, now);
+        full_cone.nat_type = Some("FullCone".to_string());
+        full_cone.can_receive_direct = Some(true);
+        assert_eq!(select_dial_path(&full_cone, false), DialPath::Direct);
+        full_cone.last_disconnect_reason = None;
+        assert!(!candidate_needs_coordinated_bootstrap(&full_cone));
+        assert!(!candidate_is_eligible(
+            &full_cone, now, now_ms, 1200, 600_000
+        ));
+
+        for nat in [Some("Unknown".to_string()), None] {
+            let mut verified = candidate(73, now);
+            verified.nat_type = nat.clone();
+            verified.can_receive_direct = Some(true);
+            assert_eq!(
+                select_dial_path(&verified, false),
+                DialPath::Direct,
+                "verified-direct peer with NAT {nat:?} keeps the direct path"
+            );
+            verified.last_disconnect_reason = None;
+            assert!(
+                !candidate_needs_coordinated_bootstrap(&verified),
+                "verified-direct peer with NAT {nat:?} needs no coordinated bootstrap"
+            );
+            assert!(
+                !candidate_is_eligible(&verified, now, now_ms, 1200, 600_000),
+                "never-connected verified-direct peer with NAT {nat:?} stays ineligible"
+            );
+        }
+
+        let mut unknown_unreachable = candidate(74, now);
+        unknown_unreachable.nat_type = Some("Unknown".to_string());
+        unknown_unreachable.can_receive_direct = Some(false);
+        assert_eq!(
+            select_dial_path(&unknown_unreachable, false),
+            DialPath::Coordinated
+        );
     }
 }
