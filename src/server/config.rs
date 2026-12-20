@@ -352,12 +352,7 @@ pub fn named_instance_plane_warning(instance: &str, network_id: Option<&str>) ->
 
 pub use x0x_api::daemon_paths::parse_show_parked_env;
 
-/// Read top-level `show_parked` from a TOML config string without failing on malformed TOML.
-#[must_use]
-pub fn parse_show_parked_from_toml_str(content: &str) -> Option<bool> {
-    let root = toml::from_str::<toml::Table>(content).ok()?;
-    root.get("show_parked").and_then(toml::Value::as_bool)
-}
+pub use x0x_api::daemon_paths::parse_show_parked_from_toml_str;
 
 /// Default `config.toml` path for an unnamed or named instance.
 #[must_use]
@@ -374,11 +369,7 @@ pub fn resolve_show_parked(
     env: Option<&std::ffi::OsStr>,
     config_path: Option<&std::path::Path>,
 ) -> bool {
-    x0x_api::daemon_paths::resolve_show_parked_with(
-        env,
-        config_path,
-        parse_show_parked_from_toml_str,
-    )
+    x0x_api::daemon_paths::resolve_show_parked(env, config_path)
 }
 
 #[cfg(test)]

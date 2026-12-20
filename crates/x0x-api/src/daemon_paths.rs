@@ -124,6 +124,19 @@ where
         .unwrap_or(false)
 }
 
+/// Read top-level `show_parked` from a TOML config string without failing on malformed TOML.
+#[must_use]
+pub fn parse_show_parked_from_toml_str(content: &str) -> Option<bool> {
+    let root = toml::from_str::<toml::Table>(content).ok()?;
+    root.get("show_parked").and_then(toml::Value::as_bool)
+}
+
+/// Resolve `show_parked` with precedence: `X0X_SHOW_PARKED` > `config.toml` > `false`.
+#[must_use]
+pub fn resolve_show_parked(env: Option<&std::ffi::OsStr>, config_path: Option<&Path>) -> bool {
+    resolve_show_parked_with(env, config_path, parse_show_parked_from_toml_str)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

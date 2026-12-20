@@ -434,7 +434,7 @@ fn resolve_cli_show_parked(instance_name: Option<&str>) -> bool {
     }
     let cfg =
         x0x_api::daemon_paths::daemon_config_path_in(dirs::config_dir().as_deref(), instance_name);
-    x0x::server::config::resolve_show_parked(
+    x0x_api::daemon_paths::resolve_show_parked(
         std::env::var_os("X0X_SHOW_PARKED").as_deref(),
         Some(&cfg),
     )
