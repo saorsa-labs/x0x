@@ -29037,6 +29037,7 @@ fn schedule_transport_loss_reconnect(
 /// Watch raw `ant_quic::P2pEvent::PeerDisconnected` events and start the
 /// bounded redial on transport losses when `PeerLifecycleEvent::Closed` was
 /// missed.
+#[allow(clippy::too_many_arguments)]
 async fn watch_p2p_peer_disconnected(
     mut events: tokio::sync::broadcast::Receiver<ant_quic::P2pEvent>,
     network: std::sync::Arc<network::NetworkNode>,
