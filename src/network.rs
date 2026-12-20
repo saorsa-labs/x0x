@@ -14796,6 +14796,7 @@ mod tests {
                                 listen_token.clone(),
                                 peer_id,
                                 Arc::clone(&listener_tracker),
+                                Arc::new(crate::connect::ReconnectDiagnostics::new()),
                             );
                         }
                         Ok(_) => {}
@@ -14989,6 +14990,7 @@ mod tests {
             token.clone(),
             peer,
             tracker,
+            Arc::new(crate::connect::ReconnectDiagnostics::new()),
         );
         if claim_during_wait {
             let mut reached_cache = false;
@@ -15076,6 +15078,62 @@ mod tests {
             phase2, 0,
             "a claim during the empty-cache wait must not call the fallback dial"
         );
+    }
+
+    /// A bounded-redial dial to an address with no listener counts an
+    /// attempt and no success (#2612).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn bounded_redial_failed_dial_counts_attempt_without_success() {
+        let plane = "bounded-redial-failed";
+        let fabric = sim::SimFabric::new(261_201);
+        sim::register(plane, &fabric);
+        let config = NetworkConfig {
+            bind_addr: Some(SocketAddr::from(([198, 18, 0, 34], 5483))),
+            network_id: Some(plane.to_string()),
+            bootstrap_nodes: Vec::new(),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..NetworkConfig::default()
+        };
+        let node = Arc::new(NetworkNode::new(config, None, None).await.unwrap());
+        let peer = [34; 32];
+        clear_reconnect_observations(peer);
+        let cache = Arc::new(tokio::sync::RwLock::new(HashMap::<
+            crate::identity::MachineId,
+            crate::DiscoveredMachine,
+        >::new()));
+        cache.write().await.insert(
+            crate::identity::MachineId(peer),
+            discovered_for_reconnect(peer, SocketAddr::from(([198, 18, 0, 52], 5483))),
+        );
+        let token = tokio_util::sync::CancellationToken::new();
+        let tracker = Arc::new(std::sync::Mutex::new(HashMap::<
+            [u8; 32],
+            tokio::task::JoinHandle<()>,
+        >::new()));
+        let diagnostics = Arc::new(crate::connect::ReconnectDiagnostics::new());
+        crate::schedule_reconnect(
+            Arc::clone(&node),
+            Arc::clone(&cache),
+            token.clone(),
+            peer,
+            tracker,
+            Arc::clone(&diagnostics),
+        );
+        // The second attempt starts only after the first dial returned.
+        let mut counts = diagnostics.snapshot().bounded_redial;
+        for _ in 0..600 {
+            if counts.attempts >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            counts = diagnostics.snapshot().bounded_redial;
+        }
+        token.cancel();
+        node.try_shutdown().await.unwrap();
+        assert!(counts.attempts >= 2, "{counts:?}");
+        assert_eq!(counts.successes, 0, "{counts:?}");
+        assert_eq!(counts.superseded, 0, "{counts:?}");
     }
 
     #[test]
