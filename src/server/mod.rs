@@ -1668,6 +1668,11 @@ async fn serve_with_options_inner(
         pending_file_chunks: RwLock::new(HashMap::new()),
         file_chunk_acks: RwLock::new(HashMap::new()),
         file_dup_accept_acks: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        file_ack_permits: Arc::new(tokio::sync::Semaphore::new(routes::FILE_ACK_MAX_IN_FLIGHT)),
+        file_control_ack_permits: Arc::new(tokio::sync::Semaphore::new(
+            routes::FILE_CONTROL_ACK_MAX_IN_FLIGHT,
+        )),
+        pending_file_chunk_acks: std::sync::Mutex::new(routes::PendingChunkAckQueue::default()),
         transfers_dir: config.data_dir.join("transfers"),
         shutdown_tx,
         shutdown_notify,

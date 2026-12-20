@@ -160,9 +160,37 @@ pub fn direct_send_timeout_for(ack_timeout_ms: Option<u64>) -> Duration {
     }
 }
 
+fn is_single_path_segment(rest: &str) -> bool {
+    !rest.is_empty() && !rest.contains('/')
+}
+
 fn post_timeout(path: &str) -> Duration {
     let endpoint = path.split_once('?').map_or(path, |(endpoint, _)| endpoint);
-    if endpoint == "/direct/send" {
+    if endpoint == "/direct/send"
+        || endpoint == "/files/send"
+        || endpoint
+            .strip_prefix("/files/accept/")
+            .is_some_and(is_single_path_segment)
+        || endpoint
+            .strip_prefix("/files/reject/")
+            .is_some_and(is_single_path_segment)
+        || endpoint
+            .strip_prefix("/files/requests/")
+            .and_then(|rest| rest.strip_suffix("/accept"))
+            .is_some_and(is_single_path_segment)
+    {
+        DIRECT_SEND_TIMEOUT
+    } else {
+        DEFAULT_REQUEST_TIMEOUT
+    }
+}
+
+fn delete_timeout(path: &str) -> Duration {
+    let endpoint = path.split_once('?').map_or(path, |(endpoint, _)| endpoint);
+    if endpoint
+        .strip_prefix("/files/requests/")
+        .is_some_and(is_single_path_segment)
+    {
         DIRECT_SEND_TIMEOUT
     } else {
         DEFAULT_REQUEST_TIMEOUT
@@ -504,9 +532,7 @@ impl DaemonClient {
             return self.emit_dump("DELETE", path, Some(serde_json::Value::Object(body)));
         }
         let resp = self
-            .client
-            .delete(format!("{}{}", self.base_url, path))
-            .headers(self.auth_headers())
+            .delete_request(path)
             .query(query)
             .send()
             .await
@@ -597,7 +623,7 @@ impl DaemonClient {
         } else {
             self.client
                 .post(format!("{}{}", self.base_url, path))
-                .timeout(DEFAULT_REQUEST_TIMEOUT)
+                .timeout(post_timeout(path))
         };
         Ok(request.headers(self.auth_headers()))
     }
@@ -658,9 +684,7 @@ impl DaemonClient {
             return self.emit_dump("DELETE", path, Some(value));
         }
         let resp = self
-            .client
-            .delete(format!("{}{}", self.base_url, path))
-            .headers(self.auth_headers())
+            .delete_request(path)
             .json(body)
             .send()
             .await
@@ -674,13 +698,18 @@ impl DaemonClient {
             return self.emit_dump("DELETE", path, None);
         }
         let resp = self
-            .client
-            .delete(format!("{}{}", self.base_url, path))
-            .headers(self.auth_headers())
+            .delete_request(path)
             .send()
             .await
             .context("request failed")?;
         self.handle_response(resp).await
+    }
+
+    fn delete_request(&self, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .delete(format!("{}{}", self.base_url, path))
+            .headers(self.auth_headers())
+            .timeout(delete_timeout(path))
     }
 
     /// Get a streaming response (for SSE).
@@ -1975,6 +2004,76 @@ mod tests {
             body["logical_id"],
             "auto:11111111-1111-4111-8111-111111111111"
         );
+    }
+
+    #[test]
+    fn file_control_posts_use_direct_send_timeout() {
+        let client = DaemonClient {
+            client: reqwest::Client::builder()
+                .timeout(DEFAULT_REQUEST_TIMEOUT)
+                .build()
+                .expect("client"),
+            base_url: "http://127.0.0.1:1".into(),
+            format: OutputFormat::Json,
+            api_token: None,
+            dump: false,
+            instance_dir: None,
+        };
+        for (path, expected) in [
+            ("/files/send", DIRECT_SEND_TIMEOUT),
+            ("/files/send?q=1", DIRECT_SEND_TIMEOUT),
+            ("/files/accept/tx-1", DIRECT_SEND_TIMEOUT),
+            ("/files/accept/tx-1?q=1", DIRECT_SEND_TIMEOUT),
+            ("/files/reject/tx-1", DIRECT_SEND_TIMEOUT),
+            ("/files/reject/tx-1?q=1", DIRECT_SEND_TIMEOUT),
+            ("/files/requests/tx-1/accept", DIRECT_SEND_TIMEOUT),
+            ("/files/requests/tx-1/accept?q=1", DIRECT_SEND_TIMEOUT),
+            ("/files/send/", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/accept/", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/accept/a/b", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/reject/", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/requests//accept", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/requests/a/b/accept", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/requests/tx-1", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/transfers", DEFAULT_REQUEST_TIMEOUT),
+        ] {
+            let post_req = client
+                .post_request(path, &serde_json::json!({}))
+                .build()
+                .expect("post request");
+            assert_eq!(post_req.method(), reqwest::Method::POST);
+            assert_eq!(post_req.timeout().copied(), Some(expected), "post {path}");
+
+            let empty_req = client
+                .post_empty_request(path)
+                .expect("post_empty builder")
+                .build()
+                .expect("empty request");
+            assert_eq!(empty_req.method(), reqwest::Method::POST);
+            assert_eq!(
+                empty_req.timeout().copied(),
+                Some(expected),
+                "post_empty {path}"
+            );
+        }
+
+        // Stranger decline is DELETE /files/requests/:id.
+        for (path, expected) in [
+            ("/files/requests/tx-1", DIRECT_SEND_TIMEOUT),
+            ("/files/requests/tx-1?q=1", DIRECT_SEND_TIMEOUT),
+            ("/files/requests/", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/requests/a/b", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/requests/tx-1/accept", DEFAULT_REQUEST_TIMEOUT),
+            ("/files/transfers/tx-1", DEFAULT_REQUEST_TIMEOUT),
+        ] {
+            let delete_req = client.delete_request(path).build().expect("delete request");
+            assert_eq!(delete_req.method(), reqwest::Method::DELETE);
+            assert_eq!(
+                delete_req.timeout().copied(),
+                Some(expected),
+                "delete {path}"
+            );
+        }
     }
 
     /// An operation older daemons lack, for the ADR 0116 §5 tests below.

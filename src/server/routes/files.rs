@@ -75,6 +75,84 @@ const FILE_CHUNK_WINDOW: u64 = 8;
 /// QUIC return path is the slow leg.
 const FILE_CHUNK_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Maximum number of concurrent detached outbound file chunk ACK sends.
+pub(in crate::server) const FILE_ACK_MAX_IN_FLIGHT: usize = 16;
+
+/// Maximum number of concurrent detached outbound file control ACK sends,
+/// isolated from chunk ACK permits so heavy chunk traffic cannot starve
+/// offer/accept/reject confirmations.
+pub(in crate::server) const FILE_CONTROL_ACK_MAX_IN_FLIGHT: usize = 16;
+
+#[derive(Debug, Clone, Copy)]
+struct PendingChunkAck {
+    sender: AgentId,
+    sequence: u64,
+}
+
+#[derive(Default)]
+pub(in crate::server) struct PendingChunkAckQueue {
+    order: std::collections::VecDeque<String>,
+    entries: std::collections::HashMap<String, PendingChunkAck>,
+}
+
+impl PendingChunkAckQueue {
+    fn record(&mut self, transfer_id: String, sender: AgentId, sequence: u64) {
+        if let Some(entry) = self.entries.get_mut(&transfer_id) {
+            if sequence >= entry.sequence {
+                entry.sequence = sequence;
+                entry.sender = sender;
+            }
+            return;
+        }
+        self.entries
+            .insert(transfer_id.clone(), PendingChunkAck { sender, sequence });
+        self.order.push_back(transfer_id);
+    }
+
+    fn pop_front(&mut self) -> Option<(String, PendingChunkAck)> {
+        while let Some(transfer_id) = self.order.pop_front() {
+            if let Some(ack) = self.entries.remove(&transfer_id) {
+                return Some((transfer_id, ack));
+            }
+        }
+        None
+    }
+
+    fn remove(&mut self, transfer_id: &str) -> Option<PendingChunkAck> {
+        let removed = self.entries.remove(transfer_id);
+        if removed.is_some() {
+            self.order.retain(|id| id != transfer_id);
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn get_sequence(&self, transfer_id: &str) -> Option<u64> {
+        self.entries.get(transfer_id).map(|entry| entry.sequence)
+    }
+}
+
+fn lock_pending_chunk_acks(state: &AppState) -> std::sync::MutexGuard<'_, PendingChunkAckQueue> {
+    state
+        .pending_file_chunk_acks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Maximum per-frame send attempts for file chunks and the final Complete frame.
+const FILE_CHUNK_SEND_MAX_ATTEMPTS: usize = 5;
+
+/// Base exponential backoff between chunk/complete send retries (1s, 2s, 4s, 8s).
+const FILE_CHUNK_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Overall per-frame retry wall-clock budget before failing the transfer.
+const FILE_CHUNK_RETRY_BUDGET: Duration = Duration::from_secs(120);
+
 /// Which frame may complete this waiter. A chunk ack and a control ack
 /// share `file_chunk_acks`, so the handler must match the kind before it
 /// records a sequence.
@@ -96,10 +174,12 @@ pub(crate) struct FileChunkAckSlot {
     /// Notified every time `last_acked` changes.
     notify: tokio::sync::Notify,
     /// Peer allowed to complete this waiter. `None` keeps the chunk-ack
-    /// slot open to the transfer's existing sender check. A control-ack
-    /// slot stores the agent the control frame was sent to.
+    /// slot open to callers that construct [`Self::new`] directly. Outgoing
+    /// file transfers and control-ack slots bind the addressed peer.
     expected_sender: Option<AgentId>,
     kind: AckSlotKind,
+    /// Exclusive upper bound on valid chunk sequences for outgoing transfers.
+    max_chunks: Option<u64>,
     /// Control callers joined on this slot. The map entry is removed only
     /// when the last caller releases the same `Arc`.
     waiters: AtomicUsize,
@@ -112,7 +192,17 @@ impl FileChunkAckSlot {
             notify: tokio::sync::Notify::new(),
             expected_sender: None,
             kind: AckSlotKind::Chunk,
+            max_chunks: None,
             waiters: AtomicUsize::new(0),
+        }
+    }
+
+    fn for_chunk_transfer(recipient: AgentId, total_chunks: u64) -> Self {
+        Self {
+            expected_sender: Some(recipient),
+            kind: AckSlotKind::Chunk,
+            max_chunks: Some(total_chunks),
+            ..Self::new()
         }
     }
 
@@ -135,7 +225,14 @@ impl FileChunkAckSlot {
         self.kind == kind && self.accepts_sender(sender)
     }
 
+    fn accepts_chunk_sequence(&self, sequence: u64) -> bool {
+        sequence != u64::MAX && self.max_chunks.is_none_or(|total| sequence < total)
+    }
+
     pub(in crate::server) fn record_ack(&self, sequence: u64) {
+        if sequence == u64::MAX {
+            return;
+        }
         // last_acked = max(last_acked, sequence), treating u64::MAX as -infinity.
         let mut current = self.last_acked.load(Ordering::SeqCst);
         loop {
@@ -210,7 +307,7 @@ pub(in crate::server) async fn wait_for_chunk_window(
 const CONTROL_OP_OFFER: &str = "offer";
 const CONTROL_OP_ACCEPT: &str = "accept";
 const CONTROL_OP_REJECT: &str = "reject";
-const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(8);
+const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(20);
 
 static UNVERIFIED_FILE_FRAME_DROPS: AtomicU64 = AtomicU64::new(0);
 
@@ -252,10 +349,36 @@ struct FileRouteTestHook {
     sent_messages: Option<SentFileMessages>,
     /// When set, delivery waits until this notify fires. Shutdown drops that wait.
     egress_gate: Option<Arc<tokio::sync::Notify>>,
+    gate_only_chunk_acks: bool,
     egress_entered: Arc<std::sync::atomic::AtomicBool>,
     pause_chunk_for: Option<String>,
     chunk_entered: Arc<std::sync::atomic::AtomicBool>,
     chunk_release: Arc<std::sync::atomic::AtomicBool>,
+    fail_first_egress_sends: Option<Arc<AtomicUsize>>,
+    egress_sent: Option<Arc<std::sync::Mutex<Vec<x0x::files::FileMessage>>>>,
+    chunk_retry_base_backoff: Option<Duration>,
+    chunk_retry_budget: Option<Duration>,
+}
+
+#[cfg(test)]
+impl Default for FileRouteTestHook {
+    fn default() -> Self {
+        Self {
+            stub_egress: false,
+            fail_egress: false,
+            sent_messages: None,
+            egress_gate: None,
+            gate_only_chunk_acks: false,
+            egress_entered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pause_chunk_for: None,
+            chunk_entered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            chunk_release: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_first_egress_sends: None,
+            egress_sent: None,
+            chunk_retry_base_backoff: None,
+            chunk_retry_budget: None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -294,40 +417,137 @@ fn install_file_route_hook(hook: FileRouteTestHook) -> FileRouteHookGuard {
     FileRouteHookGuard { previous }
 }
 
+#[cfg(test)]
+async fn maybe_intercept_egress(
+    agent_id: &AgentId,
+    msg: &x0x::files::FileMessage,
+) -> Option<std::result::Result<x0x::dm::DmReceipt, String>> {
+    let hook = file_route_test_hook()?;
+    if let Some(log) = &hook.sent_messages {
+        log.lock()
+            .expect("sent_messages")
+            .push((*agent_id, msg.clone()));
+    }
+    hook.egress_entered.store(true, Ordering::SeqCst);
+    if let Some(log) = hook.egress_sent {
+        log.lock().expect("egress sent log").push(msg.clone());
+    }
+    if let Some(gate) = hook.egress_gate {
+        if !hook.gate_only_chunk_acks || matches!(msg, x0x::files::FileMessage::ChunkAck { .. }) {
+            gate.notified().await;
+        }
+    }
+    if hook.fail_egress {
+        return Some(Err("simulated egress failure".to_string()));
+    }
+    if let Some(remaining) = hook.fail_first_egress_sends {
+        let mut current = remaining.load(Ordering::SeqCst);
+        while let Some(next) = current.checked_sub(1) {
+            match remaining.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Some(Err("injected egress failure".to_string())),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+    if hook.stub_egress {
+        return Some(Ok(x0x::dm::DmReceipt {
+            request_id: [0; 16],
+            accepted_at: std::time::Instant::now(),
+            retries_used: 0,
+            path: x0x::dm::DmPath::Loopback,
+        }));
+    }
+    None
+}
+
+#[cfg(test)]
+fn chunk_retry_base_backoff() -> Duration {
+    file_route_test_hook()
+        .and_then(|hook| hook.chunk_retry_base_backoff)
+        .unwrap_or(FILE_CHUNK_RETRY_BASE_BACKOFF)
+}
+
+#[cfg(not(test))]
+fn chunk_retry_base_backoff() -> Duration {
+    FILE_CHUNK_RETRY_BASE_BACKOFF
+}
+
+#[cfg(test)]
+fn chunk_retry_budget() -> Duration {
+    file_route_test_hook()
+        .and_then(|hook| hook.chunk_retry_budget)
+        .unwrap_or(FILE_CHUNK_RETRY_BUDGET)
+}
+
+#[cfg(not(test))]
+fn chunk_retry_budget() -> Duration {
+    FILE_CHUNK_RETRY_BUDGET
+}
+
+enum FileSendError {
+    Transient(String),
+    Permanent(String),
+}
+
+impl FileSendError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Transient(msg) | Self::Permanent(msg) => msg,
+        }
+    }
+
+    fn from_dm_error(err: x0x::dm::DmError) -> Self {
+        let permanent = is_permanent_dm_error(&err);
+        let msg = err.to_string();
+        if permanent {
+            Self::Permanent(msg)
+        } else {
+            Self::Transient(msg)
+        }
+    }
+}
+
+fn is_permanent_dm_error(err: &x0x::dm::DmError) -> bool {
+    matches!(
+        err,
+        x0x::dm::DmError::PayloadTooLarge { .. }
+            | x0x::dm::DmError::RecipientRejected { .. }
+            | x0x::dm::DmError::RecipientPairingDenied { .. }
+            | x0x::dm::DmError::RecipientMachineRevoked { .. }
+            | x0x::dm::DmError::RecipientUpgradeRequired { .. }
+            | x0x::dm::DmError::AckSemanticsUnavailable { .. }
+            | x0x::dm::DmError::IdempotencyConflict { .. }
+    )
+}
+
+async fn deliver_file_message_with_config(
+    state: &Arc<AppState>,
+    agent_id: &AgentId,
+    msg: &x0x::files::FileMessage,
+    config: x0x::dm::DmSendConfig,
+) -> std::result::Result<x0x::dm::DmReceipt, FileSendError> {
+    #[cfg(test)]
+    if let Some(res) = maybe_intercept_egress(agent_id, msg).await {
+        return res.map_err(FileSendError::Transient);
+    }
+    let payload = serde_json::to_vec(msg)
+        .map_err(|e| FileSendError::Permanent(format!("serialization failed: {e}")))?;
+    state
+        .agent
+        .send_direct_with_config(agent_id, payload, config)
+        .await
+        .map_err(FileSendError::from_dm_error)
+}
+
 async fn deliver_file_message(
     state: &Arc<AppState>,
     agent_id: &AgentId,
     msg: &x0x::files::FileMessage,
 ) -> std::result::Result<x0x::dm::DmReceipt, String> {
-    #[cfg(test)]
-    if let Some(hook) = file_route_test_hook() {
-        if let Some(log) = &hook.sent_messages {
-            log.lock()
-                .expect("sent_messages")
-                .push((*agent_id, msg.clone()));
-        }
-        hook.egress_entered.store(true, Ordering::SeqCst);
-        if let Some(gate) = hook.egress_gate {
-            gate.notified().await;
-        }
-        if hook.fail_egress {
-            return Err("simulated egress failure".to_string());
-        }
-        if hook.stub_egress {
-            return Ok(x0x::dm::DmReceipt {
-                request_id: [0; 16],
-                accepted_at: std::time::Instant::now(),
-                retries_used: 0,
-                path: x0x::dm::DmPath::Loopback,
-            });
-        }
-    }
-    let payload = serde_json::to_vec(msg).map_err(|e| format!("serialization failed: {e}"))?;
-    state
-        .agent
-        .send_direct_with_config(agent_id, payload, file_transfer_control_send_config())
+    deliver_file_message_with_config(state, agent_id, msg, file_transfer_control_send_config())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(FileSendError::into_message)
 }
 
 async fn wait_for_control_ack(slot: &FileChunkAckSlot) -> std::result::Result<(), String> {
@@ -390,36 +610,37 @@ fn shutdown_error() -> String {
     "shutting down".to_string()
 }
 
-async fn send_file_message(
+async fn send_file_message_classified(
     state: &Arc<AppState>,
     agent_id: &AgentId,
     msg: &x0x::files::FileMessage,
-) -> std::result::Result<x0x::dm::DmReceipt, String> {
+) -> std::result::Result<x0x::dm::DmReceipt, FileSendError> {
+    let config = file_transfer_control_send_config();
     let Some(op) = control_op(msg) else {
-        return deliver_file_message(state, agent_id, msg).await;
+        return deliver_file_message_with_config(state, agent_id, msg, config).await;
     };
     let Some(transfer_id) = control_transfer_id(msg) else {
-        return deliver_file_message(state, agent_id, msg).await;
+        return deliver_file_message_with_config(state, agent_id, msg, config).await;
     };
     // Wait only when a current verified advert sets bit 3. A v0.47.0 peer
     // does not advertise it. No verified advert uses that same path: the
     // transport receipt is success and the sender does not wait.
     if !peer_advertises_file_control_ack(state, agent_id) {
-        return deliver_file_message(state, agent_id, msg).await;
+        return deliver_file_message_with_config(state, agent_id, msg, config).await;
     }
     let key = control_ack_key(op, transfer_id);
     let slot = register_control_waiter(state, agent_id, &key).await;
     if state.shutdown_started.is_cancelled() {
         release_control_waiter(state, &key, &slot).await;
-        return Err(shutdown_error());
+        return Err(FileSendError::Permanent(shutdown_error()));
     }
     let sent = tokio::select! {
         biased;
         _ = state.shutdown_started.cancelled() => {
             release_control_waiter(state, &key, &slot).await;
-            return Err(shutdown_error());
+            return Err(FileSendError::Permanent(shutdown_error()));
         }
-        sent = deliver_file_message(state, agent_id, msg) => sent,
+        sent = deliver_file_message_with_config(state, agent_id, msg, config) => sent,
     };
     if let Err(error) = sent {
         release_control_waiter(state, &key, &slot).await;
@@ -429,13 +650,23 @@ async fn send_file_message(
         biased;
         _ = state.shutdown_started.cancelled() => {
             release_control_waiter(state, &key, &slot).await;
-            return Err(shutdown_error());
+            return Err(FileSendError::Permanent(shutdown_error()));
         }
         waited = wait_for_control_ack(&slot) => waited,
     };
     release_control_waiter(state, &key, &slot).await;
-    waited?;
+    waited.map_err(FileSendError::Transient)?;
     sent
+}
+
+async fn send_file_message(
+    state: &Arc<AppState>,
+    agent_id: &AgentId,
+    msg: &x0x::files::FileMessage,
+) -> std::result::Result<x0x::dm::DmReceipt, String> {
+    send_file_message_classified(state, agent_id, msg)
+        .await
+        .map_err(FileSendError::into_message)
 }
 
 fn file_control_ack_support(state: &AppState, peer: &AgentId) -> Option<bool> {
@@ -470,17 +701,132 @@ async fn send_file_control_ack(state: &Arc<AppState>, peer: &AgentId, transfer_i
     }
 }
 
+/// Spawn an outbound `FileMessage::ControlAck` on a detached task bounded by
+/// `state.file_control_ack_permits` so the file listener never blocks on reverse
+/// delivery and chunk ACK traffic cannot starve control ACKs.
+fn dispatch_file_control_ack(
+    state: &Arc<AppState>,
+    peer: &AgentId,
+    transfer_id: &str,
+    op: &'static str,
+) {
+    if peer_lacks_file_control_ack(state, peer) {
+        return;
+    }
+    let Ok(permit) = Arc::clone(&state.file_control_ack_permits).try_acquire_owned() else {
+        tracing::warn!(
+            transfer_id,
+            op,
+            max_in_flight = FILE_CONTROL_ACK_MAX_IN_FLIGHT,
+            "dropping file control ack: outbound control ack concurrency limit reached"
+        );
+        return;
+    };
+    let task_state = Arc::clone(state);
+    let peer = *peer;
+    let transfer_id = transfer_id.to_string();
+    state.spawn_detached(async move {
+        let _permit = permit;
+        tokio::select! {
+            biased;
+            _ = task_state.shutdown_started.cancelled() => {}
+            _ = send_file_control_ack(&task_state, &peer, &transfer_id, op) => {}
+        }
+    });
+}
+
 async fn send_file_chunk_message(
     state: &Arc<AppState>,
     agent_id: &AgentId,
     msg: &x0x::files::FileMessage,
-) -> std::result::Result<x0x::dm::DmReceipt, String> {
-    let payload = serde_json::to_vec(msg).map_err(|e| format!("serialization failed: {e}"))?;
-    state
-        .agent
-        .send_direct_with_config(agent_id, payload, file_transfer_send_config())
-        .await
-        .map_err(|e| e.to_string())
+) -> std::result::Result<x0x::dm::DmReceipt, FileSendError> {
+    deliver_file_message_with_config(state, agent_id, msg, file_transfer_send_config()).await
+}
+
+async fn send_file_stream_frame_with_retry<F, Fut>(
+    state: &Arc<AppState>,
+    transfer_id: &str,
+    frame_label: &str,
+    mut send_once: F,
+) -> std::result::Result<x0x::dm::DmReceipt, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<x0x::dm::DmReceipt, FileSendError>>,
+{
+    let max_attempts = FILE_CHUNK_SEND_MAX_ATTEMPTS;
+    let base_backoff = chunk_retry_base_backoff();
+    let budget = chunk_retry_budget();
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut last_err: Option<String> = None;
+
+    for attempt in 1..=max_attempts {
+        if state.shutdown_started.is_cancelled() {
+            return Err(shutdown_error());
+        }
+        let res = tokio::select! {
+            biased;
+            _ = state.shutdown_started.cancelled() => return Err(shutdown_error()),
+            _ = tokio::time::sleep_until(deadline) => {
+                let detail = last_err.as_deref().unwrap_or("send timed out");
+                return Err(format!(
+                    "retry budget ({:.1}s) exhausted on {frame_label}: {detail}",
+                    budget.as_secs_f64()
+                ));
+            }
+            res = send_once() => res,
+        };
+        match res {
+            Ok(receipt) => return Ok(receipt),
+            Err(FileSendError::Permanent(err)) => {
+                tracing::warn!(
+                    transfer_id,
+                    frame = frame_label,
+                    attempt,
+                    error = %err,
+                    "file transfer frame send hit permanent error; not retrying"
+                );
+                return Err(err);
+            }
+            Err(FileSendError::Transient(err)) => {
+                last_err = Some(err.clone());
+                if attempt >= max_attempts {
+                    return Err(err);
+                }
+                let backoff = base_backoff.saturating_mul(1u32 << (attempt - 1));
+                let now = tokio::time::Instant::now();
+                if now >= deadline || deadline.saturating_duration_since(now) <= backoff {
+                    tracing::warn!(
+                        transfer_id,
+                        frame = frame_label,
+                        attempt,
+                        max_attempts,
+                        error = %err,
+                        "file transfer frame send failed and retry budget is exhausted"
+                    );
+                    return Err(format!(
+                        "retry budget ({:.1}s) exhausted after attempt {attempt}/{max_attempts}: {err}",
+                        budget.as_secs_f64()
+                    ));
+                }
+                tracing::warn!(
+                    transfer_id,
+                    frame = frame_label,
+                    attempt,
+                    max_attempts,
+                    backoff_ms = backoff.as_millis() as u64,
+                    error = %err,
+                    "file transfer frame send failed; retrying after backoff"
+                );
+                tokio::select! {
+                    biased;
+                    _ = state.shutdown_started.cancelled() => return Err(shutdown_error()),
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| "send failed".to_string()))
 }
 
 /// POST /files/send — initiate a file transfer to an agent.
@@ -1019,14 +1365,21 @@ pub(in crate::server) async fn handle_file_message(
             // same map under `ctrl:<op>:<id>`. A chunk ack must not complete
             // it, even when the sender is the addressed peer.
             if let Some(slot) = state.file_chunk_acks.read().await.get(&transfer_id) {
-                if slot.accepts_ack(AckSlotKind::Chunk, sender) {
-                    slot.record_ack(sequence);
-                } else {
+                if !slot.accepts_ack(AckSlotKind::Chunk, sender) {
                     tracing::warn!(
                         transfer_id,
                         sender = %hex::encode(sender.as_bytes()),
-                        "ignored file chunk ack for a control waiter"
+                        "ignored file chunk ack for unexpected sender or control waiter"
                     );
+                } else if !slot.accepts_chunk_sequence(sequence) {
+                    tracing::warn!(
+                        transfer_id,
+                        sequence,
+                        sender = %hex::encode(sender.as_bytes()),
+                        "ignored out-of-range file chunk ack"
+                    );
+                } else {
+                    slot.record_ack(sequence);
                 }
             }
         }
@@ -1160,7 +1513,7 @@ async fn handle_file_offer(
         };
         match state.file_requests.enqueue(req, std::time::Instant::now()) {
             super::super::state::FileRequestEnqueueOutcome::Inserted => {
-                send_file_control_ack(state, sender, &transfer_id, CONTROL_OP_OFFER).await;
+                dispatch_file_control_ack(state, sender, &transfer_id, CONTROL_OP_OFFER);
                 let _ = state.broadcast_tx.send(SseEvent {
                     event_type: "file:request".to_string(),
                     data: serde_json::json!({
@@ -1239,7 +1592,7 @@ async fn handle_file_offer(
         sender_hex
     );
 
-    send_file_control_ack(state, sender, &offer.transfer_id, CONTROL_OP_OFFER).await;
+    dispatch_file_control_ack(state, sender, &offer.transfer_id, CONTROL_OP_OFFER);
 
     // Emit SSE event so apps can be notified
     let _ = state.broadcast_tx.send(SseEvent {
@@ -1419,7 +1772,7 @@ async fn handle_file_accept(state: &Arc<AppState>, sender: &AgentId, transfer_id
         return;
     };
 
-    send_file_control_ack(state, sender, transfer_id, CONTROL_OP_ACCEPT).await;
+    dispatch_file_control_ack(state, sender, transfer_id, CONTROL_OP_ACCEPT);
 
     // Spawn async task to stream chunks.
     //
@@ -1463,7 +1816,16 @@ async fn stream_file_chunks(
 
     // Register an ack slot before we start streaming so any acks that race
     // ahead of our first chunk are not dropped.
-    let ack_slot = Arc::new(FileChunkAckSlot::new());
+    let total_chunks = state
+        .file_transfers
+        .read()
+        .await
+        .get(transfer_id)
+        .map_or(0, |t| t.total_chunks);
+    let ack_slot = Arc::new(FileChunkAckSlot::for_chunk_transfer(
+        *agent_id,
+        total_chunks,
+    ));
     state
         .file_chunk_acks
         .write()
@@ -1526,7 +1888,12 @@ async fn stream_file_chunks(
             data: chunk_data,
         });
 
-        if let Err(e) = send_file_chunk_message(state, agent_id, &chunk_msg).await {
+        let frame_label = format!("chunk {sequence}");
+        if let Err(e) = send_file_stream_frame_with_retry(state, transfer_id, &frame_label, || {
+            send_file_chunk_message(state, agent_id, &chunk_msg)
+        })
+        .await
+        {
             tracing::error!("Send chunk {sequence} failed: {e}");
             mark_failed(
                 state,
@@ -1570,7 +1937,11 @@ async fn stream_file_chunks(
         sha256: sha256.to_string(),
     });
 
-    if let Err(e) = send_file_message(state, agent_id, &complete_msg).await {
+    if let Err(e) = send_file_stream_frame_with_retry(state, transfer_id, "complete", || {
+        send_file_message_classified(state, agent_id, &complete_msg)
+    })
+    .await
+    {
         tracing::error!("Send complete message failed: {e}");
         mark_failed(state, transfer_id, format!("Send complete failed: {e}")).await;
         state.file_chunk_acks.write().await.remove(transfer_id);
@@ -1673,7 +2044,7 @@ async fn handle_file_reject(
         }
     };
     if applied {
-        send_file_control_ack(state, sender, transfer_id, CONTROL_OP_REJECT).await;
+        dispatch_file_control_ack(state, sender, transfer_id, CONTROL_OP_REJECT);
     }
 }
 
@@ -1690,9 +2061,10 @@ async fn cleanup_failed_transfer(state: &Arc<AppState>, transfer_id: &str) {
         }
     }
 
-    // Remove hasher + any buffered out-of-order chunks
+    // Remove hasher + any buffered out-of-order chunks or pending acks
     state.receive_hashers.write().await.remove(transfer_id);
     state.pending_file_chunks.write().await.remove(transfer_id);
+    lock_pending_chunk_acks(state).remove(transfer_id);
 }
 
 /// Timeout recovery and chunk admission share this predicate. A chunk that
@@ -1711,6 +2083,14 @@ fn revert_unconfirmed_empty_receive(transfer: &mut x0x::files::TransferState) {
 struct ChunkAdmission {
     expected_sequence: u64,
     max_raw_bytes: usize,
+}
+
+enum ChunkAdmissionDecision {
+    Admit(ChunkAdmission),
+    /// The chunk was already applied. Re-ack it so a sender that lost the
+    /// first ack and retried can advance its window.
+    ReAck,
+    Drop,
 }
 
 fn validate_chunk_bounds(
@@ -1789,7 +2169,14 @@ fn check_chunk_admission_read(
     transfer_id: &str,
     chunk_sequence: u64,
     chunk_data_len: usize,
-) -> Option<ChunkAdmission> {
+) -> ChunkAdmissionDecision {
+    if transfer.direction == x0x::files::TransferDirection::Receiving
+        && transfer.remote_agent_id == sender_hex
+        && transfer.status == x0x::files::TransferStatus::Complete
+        && chunk_sequence < transfer.total_chunks
+    {
+        return ChunkAdmissionDecision::ReAck;
+    }
     let expected_sequence = if transfer.accept_dispatched
         && transfer.status == x0x::files::TransferStatus::Pending
         && transfer.direction == x0x::files::TransferDirection::Receiving
@@ -1808,7 +2195,7 @@ fn check_chunk_admission_read(
                     "Chunk from wrong agent for {transfer_id}: expected {} got {sender_hex}",
                     transfer.remote_agent_id
                 );
-                return None;
+                return ChunkAdmissionDecision::Drop;
             }
             Err(_) => {
                 tracing::warn!(
@@ -1816,17 +2203,29 @@ fn check_chunk_admission_read(
                     transfer.direction,
                     transfer.status
                 );
-                return None;
+                return ChunkAdmissionDecision::Drop;
             }
         }
     };
-    validate_chunk_bounds(
+    if transfer.chunk_size > 0 && transfer.total_size > 0 && chunk_sequence < expected_sequence {
+        tracing::debug!(
+            transfer_id,
+            sequence = chunk_sequence,
+            expected_sequence,
+            "re-acking duplicate/stale file chunk"
+        );
+        return ChunkAdmissionDecision::ReAck;
+    }
+    match validate_chunk_bounds(
         transfer,
         transfer_id,
         expected_sequence,
         chunk_sequence,
         chunk_data_len,
-    )
+    ) {
+        Some(admission) => ChunkAdmissionDecision::Admit(admission),
+        None => ChunkAdmissionDecision::Drop,
+    }
 }
 
 /// Promote a lost-ack receive and decide whether this chunk is admissible
@@ -1837,34 +2236,40 @@ async fn begin_chunk_admission(
     transfer_id: &str,
     chunk_sequence: u64,
     chunk_data_len: usize,
-) -> Option<ChunkAdmission> {
+) -> ChunkAdmissionDecision {
     {
         let transfers = state.file_transfers.read().await;
         let Some(transfer) = transfers.get(transfer_id) else {
             tracing::warn!("Ignoring chunk for unknown transfer {transfer_id}");
-            return None;
+            return ChunkAdmissionDecision::Drop;
         };
-        check_chunk_admission_read(
+        match check_chunk_admission_read(
             transfer,
             sender_hex,
             transfer_id,
             chunk_sequence,
             chunk_data_len,
-        )?;
+        ) {
+            ChunkAdmissionDecision::Admit(_) => {}
+            other => return other,
+        }
     }
 
     let mut transfers = state.file_transfers.write().await;
     let Some(transfer) = transfers.get_mut(transfer_id) else {
         tracing::warn!("Ignoring chunk for unknown transfer {transfer_id}");
-        return None;
+        return ChunkAdmissionDecision::Drop;
     };
-    let admission = check_chunk_admission_read(
+    let admission = match check_chunk_admission_read(
         transfer,
         sender_hex,
         transfer_id,
         chunk_sequence,
         chunk_data_len,
-    )?;
+    ) {
+        ChunkAdmissionDecision::Admit(admission) => admission,
+        other => return other,
+    };
     if transfer.accept_dispatched
         && transfer.status == x0x::files::TransferStatus::Pending
         && transfer.direction == x0x::files::TransferDirection::Receiving
@@ -1873,7 +2278,7 @@ async fn begin_chunk_admission(
         transfer.status = x0x::files::TransferStatus::InProgress;
     }
     transfer.chunk_admit_held = true;
-    Some(admission)
+    ChunkAdmissionDecision::Admit(admission)
 }
 
 async fn end_chunk_admission(state: &Arc<AppState>, transfer_id: &str) {
@@ -1899,7 +2304,7 @@ async fn pause_after_chunk_admission(transfer_id: &str) {
 
 async fn handle_file_chunk(state: &Arc<AppState>, sender: &AgentId, chunk: x0x::files::FileChunk) {
     let sender_hex = hex::encode(sender.as_bytes());
-    let Some(admission) = begin_chunk_admission(
+    let admission = match begin_chunk_admission(
         state,
         &sender_hex,
         &chunk.transfer_id,
@@ -1907,8 +2312,13 @@ async fn handle_file_chunk(state: &Arc<AppState>, sender: &AgentId, chunk: x0x::
         chunk.data.len(),
     )
     .await
-    else {
-        return;
+    {
+        ChunkAdmissionDecision::Admit(admission) => admission,
+        ChunkAdmissionDecision::ReAck => {
+            dispatch_chunk_ack(state, sender, &chunk.transfer_id, chunk.sequence);
+            return;
+        }
+        ChunkAdmissionDecision::Drop => return,
     };
     #[cfg(test)]
     pause_after_chunk_admission(&chunk.transfer_id).await;
@@ -1994,7 +2404,7 @@ async fn handle_file_chunk(state: &Arc<AppState>, sender: &AgentId, chunk: x0x::
         // The chunk is stored, so admission no longer blocks timeout recovery.
         end_chunk_admission(state, &chunk.transfer_id).await;
         if buffered {
-            send_chunk_ack(state, sender, &chunk.transfer_id, chunk.sequence).await;
+            dispatch_chunk_ack(state, sender, &chunk.transfer_id, chunk.sequence);
         }
         return;
     }
@@ -2018,7 +2428,63 @@ async fn handle_file_chunk(state: &Arc<AppState>, sender: &AgentId, chunk: x0x::
     // can advance. Ack carries this chunk's sequence; if `apply_ready_file_chunks`
     // drained additional buffered chunks above this one, those were already
     // acked when they arrived (out-of-order buffer path above).
-    send_chunk_ack(state, sender, &chunk.transfer_id, chunk_seq).await;
+    dispatch_chunk_ack(state, sender, &chunk.transfer_id, chunk_seq);
+}
+
+/// Spawn an outbound `FileMessage::ChunkAck` on a detached task bounded by
+/// `state.file_ack_permits` so the file listener never blocks on reverse delivery.
+/// When all permits are in use, coalesce the highest sequence per transfer and
+/// drain it when an in-flight ack task finishes so the final chunk ack is never dropped.
+fn dispatch_chunk_ack(state: &Arc<AppState>, sender: &AgentId, transfer_id: &str, sequence: u64) {
+    let (permit, seq_to_send) = {
+        let mut pending = lock_pending_chunk_acks(state);
+        match Arc::clone(&state.file_ack_permits).try_acquire_owned() {
+            Ok(permit) => {
+                let seq = pending
+                    .remove(transfer_id)
+                    .map_or(sequence, |prev| prev.sequence.max(sequence));
+                (permit, seq)
+            }
+            Err(_) => {
+                pending.record(transfer_id.to_string(), *sender, sequence);
+                tracing::debug!(
+                    transfer_id,
+                    sequence,
+                    max_in_flight = FILE_ACK_MAX_IN_FLIGHT,
+                    "coalesced file chunk ack while outbound ack permits are saturated"
+                );
+                return;
+            }
+        }
+    };
+
+    let task_state = Arc::clone(state);
+    let sender = *sender;
+    let transfer_id = transfer_id.to_string();
+    state.spawn_detached(async move {
+        let mut permit = Some(permit);
+        let mut current = Some((sender, transfer_id, seq_to_send));
+        while let Some((peer, tid, seq)) = current {
+            tokio::select! {
+                biased;
+                _ = task_state.shutdown_started.cancelled() => break,
+                _ = send_chunk_ack(&task_state, &peer, &tid, seq) => {}
+            }
+            if task_state.shutdown_started.is_cancelled() {
+                break;
+            }
+            let mut pending = lock_pending_chunk_acks(&task_state);
+            if let Some((next_tid, next_ack)) = pending.pop_front() {
+                current = Some((next_ack.sender, next_tid, next_ack.sequence));
+            } else {
+                // Release the permit under the pending lock so a concurrent
+                // dispatch_chunk_ack cannot observe permit exhaustion after
+                // this worker already saw an empty queue.
+                drop(permit.take());
+                current = None;
+            }
+        }
+    });
 }
 
 /// Send a `FileMessage::ChunkAck` back to the sender. Failures to send the
@@ -2498,6 +2964,37 @@ mod tests {
         Arc::new(std::sync::atomic::AtomicBool::new(false))
     }
 
+    /// Control acks go out on detached tasks; wait for the offer ack so it
+    /// cannot land under a hook a later step installs.
+    async fn wait_for_offer_ack(sent: &SentFileMessages, transfer_id: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if sent.lock().unwrap().iter().any(|(_, msg)| {
+                matches!(
+                    msg,
+                    x0x::files::FileMessage::ControlAck { transfer_id: id, op }
+                        if id == transfer_id && op == CONTROL_OP_OFFER
+                )
+            }) {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for the offer ack for {transfer_id}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_for_sent_len(sent: &SentFileMessages, expected_len: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while sent.lock().unwrap().len() < expected_len {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for {expected_len} sent file messages");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     async fn wait_for_flag(flag: &std::sync::atomic::AtomicBool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while !flag.load(Ordering::SeqCst) {
@@ -2733,6 +3230,7 @@ mod tests {
             pause_chunk_for: Some(transfer_id.clone()),
             chunk_entered,
             chunk_release: Arc::clone(&chunk_release),
+            ..FileRouteTestHook::default()
         });
         let state_for_chunk = Arc::clone(&state);
         let chunk_id = transfer_id.clone();
@@ -2799,6 +3297,7 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         let state_for_send = Arc::clone(&state);
         let send_id = transfer_id.clone();
@@ -2854,6 +3353,7 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         let state_for_send = Arc::clone(&state);
         let send_id = transfer_id.clone();
@@ -2910,6 +3410,7 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         let response = tokio::time::timeout(
             Duration::from_secs(2),
@@ -2963,6 +3464,7 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         let state_for_send = Arc::clone(&state);
         let send = tokio::spawn(async move {
@@ -3037,6 +3539,7 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
 
         send_file_control_ack(&state, &unknown, "id", CONTROL_OP_OFFER).await;
@@ -3098,9 +3601,10 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         let response = tokio::time::timeout(
-            Duration::from_secs(12),
+            CONTROL_ACK_TIMEOUT + Duration::from_secs(4),
             file_reject_handler(State(Arc::clone(&state)), Path(transfer_id.clone()), None),
         )
         .await
@@ -3265,6 +3769,7 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         let mut sse_rx = state.broadcast_tx.subscribe();
 
@@ -3289,6 +3794,7 @@ mod tests {
             true,
         )
         .await;
+        wait_for_offer_ack(&sent, &req_id).await;
 
         let ev = sse_rx.try_recv().expect("SSE event emitted");
         assert_eq!(ev.event_type, "file:request");
@@ -3410,6 +3916,7 @@ mod tests {
                 pause_chunk_for: None,
                 chunk_entered: hook_flag(),
                 chunk_release: hook_flag(),
+                ..FileRouteTestHook::default()
             });
             let state_accept = Arc::clone(&state);
             let accept_id = req_id.clone();
@@ -3485,6 +3992,7 @@ mod tests {
             true,
         )
         .await;
+        wait_for_offer_ack(&sent, &decline_id).await;
         let _ = sse_rx.try_recv();
         let (dec_status, dec_body) = json_body(
             file_request_decline_handler(State(Arc::clone(&state)), Path(decline_id.clone())).await,
@@ -3518,6 +4026,7 @@ mod tests {
             true,
         )
         .await;
+        wait_for_offer_ack(&sent, &fail_decline_id).await;
         let _ = sse_rx.try_recv();
         {
             let _fail_hook = install_file_route_hook(FileRouteTestHook {
@@ -3529,6 +4038,7 @@ mod tests {
                 pause_chunk_for: None,
                 chunk_entered: hook_flag(),
                 chunk_release: hook_flag(),
+                ..FileRouteTestHook::default()
             });
             let (status, body) = json_body(
                 file_request_decline_handler(
@@ -3563,6 +4073,7 @@ mod tests {
             true,
         )
         .await;
+        wait_for_offer_ack(&sent, &blocked_id).await;
         state
             .contacts
             .write()
@@ -3598,6 +4109,7 @@ mod tests {
             true,
         )
         .await;
+        wait_for_offer_ack(&sent, &blocked_dec_id).await;
         state
             .contacts
             .write()
@@ -3633,6 +4145,8 @@ mod tests {
             )
             .await;
         }
+        wait_for_offer_ack(&sent, &rev_acc_id).await;
+        wait_for_offer_ack(&sent, &rev_dec_id).await;
         {
             let rev_arc = state.agent.revocation_set();
             let mut rev_set = rev_arc.write().await;
@@ -3773,6 +4287,7 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
 
         let transfer_id = uuid::Uuid::new_v4().to_string();
@@ -3864,6 +4379,7 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
 
         let make_sending = |id: &str,
@@ -3963,6 +4479,7 @@ mod tests {
         assert!(sent.lock().unwrap().is_empty());
 
         handle_file_reject(&state, &peer, &pending_id, "first-reason").await;
+        wait_for_sent_len(&sent, 1).await;
         let first_completed_at = {
             let transfers = state.file_transfers.read().await;
             let p = transfers.get(&pending_id).expect("pending->rejected");
@@ -4040,6 +4557,7 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
 
         // Holding a read guard proves duplicate accepts avoid write locks and do not block.
@@ -4105,6 +4623,7 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         tokio::time::timeout(
             Duration::from_millis(500),
@@ -4125,6 +4644,7 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         handle_file_accept(&state, &peer, &in_progress_id).await;
         let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -4158,6 +4678,7 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
 
         let transfer_id = uuid::Uuid::new_v4().to_string();
@@ -4354,6 +4875,7 @@ mod tests {
             pause_chunk_for: None,
             chunk_entered: hook_flag(),
             chunk_release: hook_flag(),
+            ..FileRouteTestHook::default()
         });
         let mut sse_rx = state.broadcast_tx.subscribe();
 
@@ -4438,6 +4960,7 @@ mod tests {
         assert_eq!(stranger_ev.event_type, "file:request");
         assert_eq!(stranger_ev.data["transfer_id"], stranger_id);
 
+        wait_for_offer_ack(&sent, &stranger_id).await;
         sent.lock().unwrap().clear();
         let trusted_id = uuid::Uuid::new_v4().to_string();
         handle_file_message(
@@ -4453,6 +4976,7 @@ mod tests {
         let trusted_ev = sse_rx.try_recv().expect("file:offer SSE event");
         assert_eq!(trusted_ev.event_type, "file:offer");
         assert_eq!(trusted_ev.data["transfer_id"], trusted_id);
+        wait_for_sent_len(&sent, 1).await;
         assert_eq!(sent.lock().unwrap().len(), 1);
 
         sent.lock().unwrap().clear();
@@ -4525,5 +5049,1122 @@ mod tests {
             assert_eq!(entry.total_size, 77);
             assert_eq!(entry.sha256, "22");
         }
+    }
+
+    fn test_receiving_transfer(
+        transfer_id: &str,
+        sender: &AgentId,
+        filename: &str,
+        total_size: u64,
+        sha256: String,
+    ) -> x0x::files::TransferState {
+        let chunk_size = x0x::files::DEFAULT_CHUNK_SIZE;
+        x0x::files::TransferState {
+            transfer_id: transfer_id.to_string(),
+            direction: x0x::files::TransferDirection::Receiving,
+            remote_agent_id: hex::encode(sender.as_bytes()),
+            filename: filename.to_string(),
+            total_size,
+            bytes_transferred: 0,
+            status: x0x::files::TransferStatus::InProgress,
+            sha256,
+            error: None,
+            started_at: 0,
+            started_at_unix_ms: 0,
+            completed_at_unix_ms: None,
+            source_path: None,
+            output_path: None,
+            chunk_size,
+            total_chunks: x0x::files::total_chunks_for_size(total_size, chunk_size),
+            accept_dispatched: true,
+            chunk_admit_held: false,
+        }
+    }
+
+    async fn wait_for_egress_count(
+        log: &Arc<std::sync::Mutex<Vec<x0x::files::FileMessage>>>,
+        expected_len: usize,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if log.lock().expect("egress log").len() >= expected_len {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for {expected_len} egress frames (got {})",
+                    log.lock().expect("egress log").len()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_retry_succeeds_after_n_failures() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, dir) = route_state().await;
+        let peer = x0x::identity::AgentId([21; 32]);
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let payload = b"hello retry world";
+        let sha256 = hex::encode(Sha256::digest(payload));
+        let source_path = dir.path().join("retry-ok.bin");
+        tokio::fs::write(&source_path, payload)
+            .await
+            .expect("write source");
+        let source_path_str = source_path.to_string_lossy().into_owned();
+
+        state.file_transfers.write().await.insert(
+            transfer_id.clone(),
+            x0x::files::TransferState {
+                transfer_id: transfer_id.clone(),
+                direction: x0x::files::TransferDirection::Sending,
+                remote_agent_id: hex::encode(peer.as_bytes()),
+                filename: "retry-ok.bin".to_string(),
+                total_size: payload.len() as u64,
+                bytes_transferred: 0,
+                status: x0x::files::TransferStatus::InProgress,
+                sha256: sha256.clone(),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: Some(source_path_str.clone()),
+                output_path: None,
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+                accept_dispatched: false,
+                chunk_admit_held: false,
+            },
+        );
+
+        let fail_counter = Arc::new(AtomicUsize::new(3));
+        let sent_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            fail_first_egress_sends: Some(Arc::clone(&fail_counter)),
+            egress_sent: Some(Arc::clone(&sent_log)),
+            chunk_retry_base_backoff: Some(Duration::from_millis(5)),
+            chunk_retry_budget: Some(Duration::from_secs(5)),
+            ..FileRouteTestHook::default()
+        });
+
+        let task_state = Arc::clone(&state);
+        let task_tid = transfer_id.clone();
+        let task_sha = sha256.clone();
+        let stream_task = tokio::spawn(async move {
+            stream_file_chunks(&task_state, &task_tid, &source_path_str, &task_sha, &peer).await;
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let transferred = state
+                .file_transfers
+                .read()
+                .await
+                .get(&transfer_id)
+                .map(|t| t.bytes_transferred)
+                .unwrap_or(0);
+            if transferred == payload.len() as u64 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("chunk send did not succeed after retries");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(fail_counter.load(Ordering::SeqCst), 0);
+
+        // Also exercise retries on the trailing Complete frame.
+        fail_counter.store(2, Ordering::SeqCst);
+        handle_file_message(
+            &state,
+            &peer,
+            None,
+            x0x::files::FileMessage::ChunkAck {
+                transfer_id: transfer_id.clone(),
+                sequence: 0,
+            },
+            Some(x0x::trust::TrustDecision::Accept),
+            false,
+        )
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(2), stream_task)
+            .await
+            .expect("stream task must finish")
+            .expect("stream task join");
+
+        let transfer = state
+            .file_transfers
+            .read()
+            .await
+            .get(&transfer_id)
+            .cloned()
+            .expect("transfer state");
+        assert_eq!(transfer.status, x0x::files::TransferStatus::Complete);
+        assert!(transfer.error.is_none(), "{:?}", transfer.error);
+
+        let sent = sent_log.lock().expect("egress log");
+        let chunk_attempts = sent
+            .iter()
+            .filter(|m| matches!(m, x0x::files::FileMessage::Chunk(_)))
+            .count();
+        let complete_attempts = sent
+            .iter()
+            .filter(|m| matches!(m, x0x::files::FileMessage::Complete(_)))
+            .count();
+        assert_eq!(chunk_attempts, 4, "3 failures + 1 success");
+        assert_eq!(complete_attempts, 3, "2 failures + 1 success");
+    }
+
+    #[tokio::test]
+    async fn chunk_fails_after_retry_budget_exhausted() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, dir) = route_state().await;
+        let peer = x0x::identity::AgentId([22; 32]);
+        let payload = b"retry-exhaustion";
+        let sha256 = hex::encode(Sha256::digest(payload));
+        let source_path = dir.path().join("retry-fail.bin");
+        tokio::fs::write(&source_path, payload)
+            .await
+            .expect("write source");
+        let source_path_str = source_path.to_string_lossy().into_owned();
+
+        // Case 1: max attempts (5) exhausted while still within budget.
+        let tid_attempts = uuid::Uuid::new_v4().to_string();
+        state.file_transfers.write().await.insert(
+            tid_attempts.clone(),
+            x0x::files::TransferState {
+                transfer_id: tid_attempts.clone(),
+                direction: x0x::files::TransferDirection::Sending,
+                remote_agent_id: hex::encode(peer.as_bytes()),
+                filename: "retry-fail.bin".to_string(),
+                total_size: payload.len() as u64,
+                bytes_transferred: 0,
+                status: x0x::files::TransferStatus::InProgress,
+                sha256: sha256.clone(),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: Some(source_path_str.clone()),
+                output_path: None,
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+                accept_dispatched: false,
+                chunk_admit_held: false,
+            },
+        );
+        let sent_attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook_attempts = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            fail_first_egress_sends: Some(Arc::new(AtomicUsize::new(10))),
+            egress_sent: Some(Arc::clone(&sent_attempts)),
+            chunk_retry_base_backoff: Some(Duration::from_millis(5)),
+            chunk_retry_budget: Some(Duration::from_secs(5)),
+            ..FileRouteTestHook::default()
+        });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            stream_file_chunks(&state, &tid_attempts, &source_path_str, &sha256, &peer),
+        )
+        .await
+        .expect("max attempts exhaustion must finish quickly");
+        let failed_attempts = state
+            .file_transfers
+            .read()
+            .await
+            .get(&tid_attempts)
+            .cloned()
+            .expect("transfer");
+        assert_eq!(failed_attempts.status, x0x::files::TransferStatus::Failed);
+        assert!(
+            failed_attempts
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Send failed at chunk 0"),
+            "{:?}",
+            failed_attempts.error
+        );
+        assert_eq!(sent_attempts.lock().expect("log").len(), 5);
+        drop(_hook_attempts);
+
+        // Case 2: overall per-chunk wall-clock budget exhausted before 5 attempts.
+        let tid_budget = uuid::Uuid::new_v4().to_string();
+        state.file_transfers.write().await.insert(
+            tid_budget.clone(),
+            x0x::files::TransferState {
+                transfer_id: tid_budget.clone(),
+                direction: x0x::files::TransferDirection::Sending,
+                remote_agent_id: hex::encode(peer.as_bytes()),
+                filename: "retry-budget.bin".to_string(),
+                total_size: payload.len() as u64,
+                bytes_transferred: 0,
+                status: x0x::files::TransferStatus::InProgress,
+                sha256: sha256.clone(),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: Some(source_path_str.clone()),
+                output_path: None,
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+                accept_dispatched: false,
+                chunk_admit_held: false,
+            },
+        );
+        let sent_budget = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook_budget = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            fail_first_egress_sends: Some(Arc::new(AtomicUsize::new(10))),
+            egress_sent: Some(Arc::clone(&sent_budget)),
+            chunk_retry_base_backoff: Some(Duration::from_millis(80)),
+            chunk_retry_budget: Some(Duration::from_millis(120)),
+            ..FileRouteTestHook::default()
+        });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            stream_file_chunks(&state, &tid_budget, &source_path_str, &sha256, &peer),
+        )
+        .await
+        .expect("budget exhaustion must stop within budget");
+        let failed_budget = state
+            .file_transfers
+            .read()
+            .await
+            .get(&tid_budget)
+            .cloned()
+            .expect("transfer");
+        assert_eq!(failed_budget.status, x0x::files::TransferStatus::Failed);
+        assert!(
+            failed_budget
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("budget"),
+            "{:?}",
+            failed_budget.error
+        );
+        let budget_attempts = sent_budget.lock().expect("log").len();
+        assert!(
+            (1..5).contains(&budget_attempts),
+            "expected fewer than 5 attempts before budget expiry, got {budget_attempts}"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_chunk_is_reacked() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, _dir) = route_state().await;
+        tokio::fs::create_dir_all(&state.transfers_dir)
+            .await
+            .expect("transfers dir");
+        let sender = x0x::identity::AgentId([23; 32]);
+        let wrong_sender = x0x::identity::AgentId([24; 32]);
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+
+        let chunk0 = vec![b'a'; x0x::files::DEFAULT_CHUNK_SIZE];
+        let chunk1 = b"tail".to_vec();
+        let mut hasher = Sha256::new();
+        hasher.update(&chunk0);
+        hasher.update(&chunk1);
+        let sha256 = hex::encode(hasher.finalize());
+        let total_size = (chunk0.len() + chunk1.len()) as u64;
+
+        state.file_transfers.write().await.insert(
+            transfer_id.clone(),
+            test_receiving_transfer(&transfer_id, &sender, "dup.bin", total_size, sha256),
+        );
+
+        let sent_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            egress_sent: Some(Arc::clone(&sent_log)),
+            ..FileRouteTestHook::default()
+        });
+
+        let msg0 = x0x::files::FileChunk {
+            transfer_id: transfer_id.clone(),
+            sequence: 0,
+            data: BASE64.encode(&chunk0),
+        };
+        let msg1 = x0x::files::FileChunk {
+            transfer_id: transfer_id.clone(),
+            sequence: 1,
+            data: BASE64.encode(&chunk1),
+        };
+
+        handle_file_chunk(&state, &sender, msg0.clone()).await;
+        wait_for_egress_count(&sent_log, 1).await;
+
+        // Re-deliver chunk 0 (lost ack scenario) while transfer is still InProgress.
+        handle_file_chunk(&state, &sender, msg0.clone()).await;
+        wait_for_egress_count(&sent_log, 2).await;
+        assert_eq!(
+            state
+                .file_transfers
+                .read()
+                .await
+                .get(&transfer_id)
+                .map(|t| t.bytes_transferred),
+            Some(chunk0.len() as u64),
+            "duplicate chunk must not double-count bytes"
+        );
+
+        // Complete the transfer with chunk 1, then re-deliver chunk 1 as a duplicate.
+        handle_file_chunk(&state, &sender, msg1.clone()).await;
+        wait_for_egress_count(&sent_log, 3).await;
+        assert_eq!(
+            state
+                .file_transfers
+                .read()
+                .await
+                .get(&transfer_id)
+                .map(|t| t.status),
+            Some(x0x::files::TransferStatus::Complete)
+        );
+
+        handle_file_chunk(&state, &sender, msg1).await;
+        wait_for_egress_count(&sent_log, 4).await;
+
+        // Wrong sender duplicate must never emit an ack.
+        handle_file_chunk(&state, &wrong_sender, msg0).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let acks: Vec<u64> = sent_log
+            .lock()
+            .expect("egress log")
+            .iter()
+            .filter_map(|m| match m {
+                x0x::files::FileMessage::ChunkAck {
+                    transfer_id: tid,
+                    sequence,
+                } if tid == &transfer_id => Some(*sequence),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acks, vec![0, 0, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn listener_not_blocked_by_slow_ack() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, _dir) = route_state().await;
+        tokio::fs::create_dir_all(&state.transfers_dir)
+            .await
+            .expect("transfers dir");
+        let sender = x0x::identity::AgentId([25; 32]);
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+
+        let chunk0 = vec![b'x'; x0x::files::DEFAULT_CHUNK_SIZE];
+        let chunk1 = b"end".to_vec();
+        let mut hasher = Sha256::new();
+        hasher.update(&chunk0);
+        hasher.update(&chunk1);
+        let sha256 = hex::encode(hasher.finalize());
+        let total_size = (chunk0.len() + chunk1.len()) as u64;
+
+        state.file_transfers.write().await.insert(
+            transfer_id.clone(),
+            test_receiving_transfer(&transfer_id, &sender, "nonblock.bin", total_size, sha256),
+        );
+
+        let gate = empty_hook_notify();
+        let entered = hook_flag();
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            egress_gate: Some(Arc::clone(&gate)),
+            egress_entered: Arc::clone(&entered),
+            ..FileRouteTestHook::default()
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_file_message(
+                &state,
+                &sender,
+                None,
+                x0x::files::FileMessage::Chunk(x0x::files::FileChunk {
+                    transfer_id: transfer_id.clone(),
+                    sequence: 0,
+                    data: BASE64.encode(&chunk0),
+                }),
+                Some(x0x::trust::TrustDecision::Accept),
+                false,
+            ),
+        )
+        .await
+        .expect("chunk 0 must return immediately without waiting on slow ack");
+
+        wait_for_flag(&entered).await;
+        assert_eq!(
+            state.file_ack_permits.available_permits(),
+            FILE_ACK_MAX_IN_FLIGHT - 1,
+            "detached ack holds one permit while blocked on egress_gate"
+        );
+
+        // Subsequent chunk and another transfer's offer proceed while chunk 0's ack is stuck.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_file_message(
+                &state,
+                &sender,
+                None,
+                x0x::files::FileMessage::Chunk(x0x::files::FileChunk {
+                    transfer_id: transfer_id.clone(),
+                    sequence: 1,
+                    data: BASE64.encode(&chunk1),
+                }),
+                Some(x0x::trust::TrustDecision::Accept),
+                false,
+            ),
+        )
+        .await
+        .expect("chunk 1 must not be blocked by chunk 0's slow ack");
+
+        let offer_id = uuid::Uuid::new_v4().to_string();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_file_message(
+                &state,
+                &sender,
+                None,
+                x0x::files::FileMessage::Offer(x0x::files::FileOffer {
+                    transfer_id: offer_id.clone(),
+                    filename: "second.bin".to_string(),
+                    size: 10,
+                    sha256: "abc".to_string(),
+                    chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                    total_chunks: 1,
+                }),
+                Some(x0x::trust::TrustDecision::Accept),
+                false,
+            ),
+        )
+        .await
+        .expect("offer must not be blocked by slow chunk acks");
+
+        assert_eq!(
+            state
+                .file_transfers
+                .read()
+                .await
+                .get(&transfer_id)
+                .map(|t| t.status),
+            Some(x0x::files::TransferStatus::Complete)
+        );
+        assert!(state.file_transfers.read().await.contains_key(&offer_id));
+        assert_eq!(
+            state.file_ack_permits.available_permits(),
+            FILE_ACK_MAX_IN_FLIGHT - 2
+        );
+        assert_eq!(
+            state.file_control_ack_permits.available_permits(),
+            FILE_CONTROL_ACK_MAX_IN_FLIGHT - 1
+        );
+
+        // Release all gated ack tasks and verify both semaphore pools return.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state.file_ack_permits.available_permits() < FILE_ACK_MAX_IN_FLIGHT
+            || state.file_control_ack_permits.available_permits() < FILE_CONTROL_ACK_MAX_IN_FLIGHT
+        {
+            gate.notify_waiters();
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "permits did not drain: chunk_available={}, control_available={}",
+                    state.file_ack_permits.available_permits(),
+                    state.file_control_ack_permits.available_permits()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn pending_chunk_ack_queue_coalesces_highest_and_removes() {
+        let sender = x0x::identity::AgentId([31; 32]);
+        let mut queue = PendingChunkAckQueue::default();
+
+        queue.record("tx-a".to_string(), sender, 2);
+        queue.record("tx-a".to_string(), sender, 5);
+        queue.record("tx-a".to_string(), sender, 3);
+        assert_eq!(queue.get_sequence("tx-a"), Some(5));
+
+        queue.record("tx-b".to_string(), sender, 1);
+        assert_eq!(
+            queue.pop_front().map(|(id, ack)| (id, ack.sequence)),
+            Some(("tx-a".to_string(), 5))
+        );
+        assert_eq!(
+            queue.pop_front().map(|(id, ack)| (id, ack.sequence)),
+            Some(("tx-b".to_string(), 1))
+        );
+        assert!(queue.is_empty());
+
+        queue.record("tx-c".to_string(), sender, 4);
+        queue.record("tx-d".to_string(), sender, 7);
+        assert!(queue.remove("tx-c").is_some());
+        assert_eq!(
+            queue.pop_front().map(|(id, ack)| (id, ack.sequence)),
+            Some(("tx-d".to_string(), 7))
+        );
+        assert!(queue.pop_front().is_none());
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn chunk_ack_permit_exhaustion_delivers_final_ack_and_completes_transfer() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (sender_state, sender_dir) = route_state().await;
+        let (receiver_state, _receiver_dir) = route_state().await;
+        tokio::fs::create_dir_all(&receiver_state.transfers_dir)
+            .await
+            .expect("receiver transfers dir");
+
+        let sender_id = sender_state.agent.agent_id();
+        let receiver_id = receiver_state.agent.agent_id();
+
+        let gate = empty_hook_notify();
+        let sent_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            egress_gate: Some(Arc::clone(&gate)),
+            gate_only_chunk_acks: true,
+            egress_sent: Some(Arc::clone(&sent_log)),
+            ..FileRouteTestHook::default()
+        });
+
+        // Saturate every chunk-ack permit with blocked outbound acks on a filler transfer.
+        let filler_tid = uuid::Uuid::new_v4().to_string();
+        let mut filler_state = test_receiving_transfer(
+            &filler_tid,
+            &sender_id,
+            "filler.bin",
+            FILE_ACK_MAX_IN_FLIGHT as u64 + 1,
+            "unused".to_string(),
+        );
+        filler_state.chunk_size = 1;
+        filler_state.total_chunks = FILE_ACK_MAX_IN_FLIGHT as u64 + 1;
+        receiver_state
+            .file_transfers
+            .write()
+            .await
+            .insert(filler_tid.clone(), filler_state);
+
+        for seq in 0..FILE_ACK_MAX_IN_FLIGHT as u64 {
+            handle_file_chunk(
+                &receiver_state,
+                &sender_id,
+                x0x::files::FileChunk {
+                    transfer_id: filler_tid.clone(),
+                    sequence: seq,
+                    data: BASE64.encode([b'f']),
+                },
+            )
+            .await;
+        }
+        wait_for_egress_count(&sent_log, FILE_ACK_MAX_IN_FLIGHT).await;
+        assert_eq!(receiver_state.file_ack_permits.available_permits(), 0);
+
+        // Prepare a 3-chunk target transfer on both sender and receiver.
+        let target_tid = uuid::Uuid::new_v4().to_string();
+        let chunk0 = vec![b'a'; x0x::files::DEFAULT_CHUNK_SIZE];
+        let chunk1 = vec![b'b'; x0x::files::DEFAULT_CHUNK_SIZE];
+        let chunk2 = b"final".to_vec();
+        let mut full_payload = Vec::with_capacity(chunk0.len() + chunk1.len() + chunk2.len());
+        full_payload.extend_from_slice(&chunk0);
+        full_payload.extend_from_slice(&chunk1);
+        full_payload.extend_from_slice(&chunk2);
+        let sha256 = hex::encode(Sha256::digest(&full_payload));
+        let total_size = full_payload.len() as u64;
+
+        let source_path = sender_dir.path().join("exhausted.bin");
+        tokio::fs::write(&source_path, &full_payload)
+            .await
+            .expect("write source");
+        let source_path_str = source_path.to_string_lossy().into_owned();
+
+        sender_state.file_transfers.write().await.insert(
+            target_tid.clone(),
+            x0x::files::TransferState {
+                transfer_id: target_tid.clone(),
+                direction: x0x::files::TransferDirection::Sending,
+                remote_agent_id: hex::encode(receiver_id.as_bytes()),
+                filename: "exhausted.bin".to_string(),
+                total_size,
+                bytes_transferred: 0,
+                status: x0x::files::TransferStatus::InProgress,
+                sha256: sha256.clone(),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: Some(source_path_str.clone()),
+                output_path: None,
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 3,
+                accept_dispatched: false,
+                chunk_admit_held: false,
+            },
+        );
+        receiver_state.file_transfers.write().await.insert(
+            target_tid.clone(),
+            test_receiving_transfer(&target_tid, &sender_id, "exhausted.bin", total_size, sha256),
+        );
+
+        let task_sender = Arc::clone(&sender_state);
+        let task_tid = target_tid.clone();
+        let task_sha = sender_state
+            .file_transfers
+            .read()
+            .await
+            .get(&target_tid)
+            .expect("sender transfer")
+            .sha256
+            .clone();
+        let stream_task = tokio::spawn(async move {
+            stream_file_chunks(
+                &task_sender,
+                &task_tid,
+                &source_path_str,
+                &task_sha,
+                &receiver_id,
+            )
+            .await;
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let transferred = sender_state
+                .file_transfers
+                .read()
+                .await
+                .get(&target_tid)
+                .map(|t| t.bytes_transferred)
+                .unwrap_or(0);
+            if transferred == total_size {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("sender did not finish streaming chunks");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Deliver all 3 chunks to the receiver while chunk-ack permits are 0.
+        for (seq, bytes) in [chunk0, chunk1, chunk2].into_iter().enumerate() {
+            handle_file_chunk(
+                &receiver_state,
+                &sender_id,
+                x0x::files::FileChunk {
+                    transfer_id: target_tid.clone(),
+                    sequence: seq as u64,
+                    data: BASE64.encode(&bytes),
+                },
+            )
+            .await;
+        }
+        assert_eq!(
+            receiver_state
+                .file_transfers
+                .read()
+                .await
+                .get(&target_tid)
+                .map(|t| t.status),
+            Some(x0x::files::TransferStatus::Complete)
+        );
+        assert_eq!(receiver_state.file_ack_permits.available_permits(), 0);
+        assert_eq!(
+            lock_pending_chunk_acks(&receiver_state).get_sequence(&target_tid),
+            Some(2),
+            "pending chunk acks must coalesce to the final chunk sequence"
+        );
+
+        // Control acks must still dispatch while chunk-ack permits are exhausted.
+        let offer_tid = uuid::Uuid::new_v4().to_string();
+        handle_file_message(
+            &receiver_state,
+            &sender_id,
+            None,
+            x0x::files::FileMessage::Offer(x0x::files::FileOffer {
+                transfer_id: offer_tid.clone(),
+                filename: "control.bin".to_string(),
+                size: 4,
+                sha256: "abc".to_string(),
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+            }),
+            Some(x0x::trust::TrustDecision::Accept),
+            false,
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let has_control_ack = sent_log.lock().expect("egress log").iter().any(|m| {
+                matches!(
+                    m,
+                    x0x::files::FileMessage::ControlAck { transfer_id, op }
+                        if transfer_id == &offer_tid && op == CONTROL_OP_OFFER
+                )
+            });
+            if has_control_ack {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("control ack was starved while chunk-ack permits were exhausted");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Clear the gate so drained acks send cleanly, then wake the blocked tasks.
+        if let Some(hook) = FILE_ROUTE_TEST_HOOK
+            .lock()
+            .expect("file route test hook")
+            .as_mut()
+        {
+            hook.egress_gate = None;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while receiver_state.file_ack_permits.available_permits() < FILE_ACK_MAX_IN_FLIGHT {
+            gate.notify_waiters();
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "chunk ack permits did not drain: available={}",
+                    receiver_state.file_ack_permits.available_permits()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(lock_pending_chunk_acks(&receiver_state).is_empty());
+
+        let target_acks: Vec<u64> = sent_log
+            .lock()
+            .expect("egress log")
+            .iter()
+            .filter_map(|m| match m {
+                x0x::files::FileMessage::ChunkAck {
+                    transfer_id,
+                    sequence,
+                } if transfer_id == &target_tid => Some(*sequence),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            target_acks,
+            vec![2],
+            "coalesced pending ack must deliver the final chunk sequence"
+        );
+
+        handle_file_message(
+            &sender_state,
+            &receiver_id,
+            None,
+            x0x::files::FileMessage::ChunkAck {
+                transfer_id: target_tid.clone(),
+                sequence: 2,
+            },
+            Some(x0x::trust::TrustDecision::Accept),
+            false,
+        )
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(2), stream_task)
+            .await
+            .expect("sender stream task must complete once final ack arrives")
+            .expect("stream task join");
+
+        let sender_transfer = sender_state
+            .file_transfers
+            .read()
+            .await
+            .get(&target_tid)
+            .cloned()
+            .expect("sender transfer");
+        assert_eq!(sender_transfer.status, x0x::files::TransferStatus::Complete);
+        assert!(
+            sender_transfer.error.is_none(),
+            "{:?}",
+            sender_transfer.error
+        );
+        assert!(sent_log.lock().expect("egress log").iter().any(|m| {
+            matches!(
+                m,
+                x0x::files::FileMessage::Complete(c) if c.transfer_id == target_tid
+            )
+        }));
+    }
+
+    #[tokio::test]
+    async fn permanent_frame_send_error_is_not_retried() {
+        assert!(is_permanent_dm_error(&x0x::dm::DmError::PayloadTooLarge {
+            len: 200,
+            max: 100,
+        }));
+        assert!(is_permanent_dm_error(
+            &x0x::dm::DmError::RecipientRejected {
+                reason: "blocked".to_string(),
+            }
+        ));
+        assert!(!is_permanent_dm_error(&x0x::dm::DmError::Timeout {
+            retries: 1,
+            elapsed: Duration::from_secs(1),
+            reason: x0x::dm::TimeoutReason::AckTimeout,
+            stages: None,
+        }));
+        assert!(!is_permanent_dm_error(
+            &x0x::dm::DmError::RecipientUndiscovered("pending".to_string())
+        ));
+        assert!(!is_permanent_dm_error(
+            &x0x::dm::DmError::PeerDisconnected {
+                reason: "closed".to_string(),
+            }
+        ));
+
+        let (state, _dir) = route_state().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let result = send_file_stream_frame_with_retry(&state, "tx-perm", "chunk 0", || {
+            let attempts = Arc::clone(&attempts);
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(FileSendError::Permanent("payload too large".to_string()))
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap_err(), "payload too large");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn out_of_order_chunk_ack_does_not_regress_sender_window() {
+        let (state, _dir) = route_state().await;
+        let receiver = x0x::identity::AgentId([41; 32]);
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let slot = Arc::new(FileChunkAckSlot::new());
+        state
+            .file_chunk_acks
+            .write()
+            .await
+            .insert(transfer_id.clone(), Arc::clone(&slot));
+
+        let n = 4u64;
+        for seq in [n + 1, n] {
+            handle_file_message(
+                &state,
+                &receiver,
+                None,
+                x0x::files::FileMessage::ChunkAck {
+                    transfer_id: transfer_id.clone(),
+                    sequence: seq,
+                },
+                Some(x0x::trust::TrustDecision::Accept),
+                false,
+            )
+            .await;
+        }
+
+        assert_eq!(slot.last_acked.load(Ordering::SeqCst), n + 1);
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            wait_for_chunk_window(&slot, n + 1 + FILE_CHUNK_WINDOW),
+        )
+        .await
+        .expect("sender window must not regress after late lower ChunkAck")
+        .expect("window wait succeeds immediately");
+    }
+
+    #[tokio::test]
+    async fn complete_transfer_refuses_reack_at_or_above_total_chunks() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, _dir) = route_state().await;
+        let sender = x0x::identity::AgentId([42; 32]);
+        let sender_hex = hex::encode(sender.as_bytes());
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let total_size = x0x::files::DEFAULT_CHUNK_SIZE as u64 + 4;
+        let mut transfer = test_receiving_transfer(
+            &transfer_id,
+            &sender,
+            "done.bin",
+            total_size,
+            "abc".to_string(),
+        );
+        transfer.status = x0x::files::TransferStatus::Complete;
+        transfer.bytes_transferred = total_size;
+        assert_eq!(transfer.total_chunks, 2);
+
+        assert!(matches!(
+            check_chunk_admission_read(&transfer, &sender_hex, &transfer_id, 1, 8),
+            ChunkAdmissionDecision::ReAck
+        ));
+        assert!(matches!(
+            check_chunk_admission_read(&transfer, &sender_hex, &transfer_id, 2, 8),
+            ChunkAdmissionDecision::Drop
+        ));
+        assert!(matches!(
+            check_chunk_admission_read(&transfer, &sender_hex, &transfer_id, 3, 8),
+            ChunkAdmissionDecision::Drop
+        ));
+
+        state
+            .file_transfers
+            .write()
+            .await
+            .insert(transfer_id.clone(), transfer);
+        let sent_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            egress_sent: Some(Arc::clone(&sent_log)),
+            ..FileRouteTestHook::default()
+        });
+
+        for seq in [1u64, 2u64, 3u64] {
+            handle_file_chunk(
+                &state,
+                &sender,
+                x0x::files::FileChunk {
+                    transfer_id: transfer_id.clone(),
+                    sequence: seq,
+                    data: BASE64.encode(b"late"),
+                },
+            )
+            .await;
+            if seq == 1 {
+                wait_for_egress_count(&sent_log, 1).await;
+                let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while state.file_ack_permits.available_permits() < FILE_ACK_MAX_IN_FLIGHT {
+                    assert!(
+                        tokio::time::Instant::now() < drain_deadline,
+                        "chunk ack permit did not drain after seq=1 re-ack"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        assert_eq!(
+            state.file_ack_permits.available_permits(),
+            FILE_ACK_MAX_IN_FLIGHT,
+            "seq >= total_chunks must not spawn a chunk ack task"
+        );
+        assert!(
+            lock_pending_chunk_acks(&state).is_empty(),
+            "seq >= total_chunks must not enqueue a pending chunk ack"
+        );
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let acks: Vec<u64> = sent_log
+            .lock()
+            .expect("egress log")
+            .iter()
+            .filter_map(|m| match m {
+                x0x::files::FileMessage::ChunkAck {
+                    transfer_id: tid,
+                    sequence,
+                } if tid == &transfer_id => Some(*sequence),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            acks,
+            vec![1],
+            "complete transfer must re-ack seq < total_chunks and refuse seq >= total_chunks"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunk_ack_max_sentinel_does_not_reset_window() {
+        let fresh = FileChunkAckSlot::new();
+        fresh.record_ack(u64::MAX);
+        assert_eq!(fresh.last_acked.load(Ordering::SeqCst), u64::MAX);
+
+        let (state, _dir) = route_state().await;
+        let receiver = x0x::identity::AgentId([43; 32]);
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let slot = Arc::new(FileChunkAckSlot::for_chunk_transfer(receiver, 8));
+        state
+            .file_chunk_acks
+            .write()
+            .await
+            .insert(transfer_id.clone(), Arc::clone(&slot));
+
+        for seq in [5u64, u64::MAX] {
+            handle_file_message(
+                &state,
+                &receiver,
+                None,
+                x0x::files::FileMessage::ChunkAck {
+                    transfer_id: transfer_id.clone(),
+                    sequence: seq,
+                },
+                Some(x0x::trust::TrustDecision::Accept),
+                false,
+            )
+            .await;
+        }
+
+        assert_eq!(slot.last_acked.load(Ordering::SeqCst), 5);
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            wait_for_chunk_window(&slot, 5 + FILE_CHUNK_WINDOW),
+        )
+        .await
+        .expect("u64::MAX ChunkAck must not reset sender window")
+        .expect("window wait succeeds immediately");
+    }
+
+    #[tokio::test]
+    async fn chunk_ack_rejects_mismatched_sender_and_out_of_range_sequence() {
+        let (state, _dir) = route_state().await;
+        let recipient = x0x::identity::AgentId([44; 32]);
+        let attacker = x0x::identity::AgentId([45; 32]);
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let slot = Arc::new(FileChunkAckSlot::for_chunk_transfer(recipient, 3));
+        state
+            .file_chunk_acks
+            .write()
+            .await
+            .insert(transfer_id.clone(), Arc::clone(&slot));
+
+        for (sender, seq) in [
+            (attacker, 0u64),
+            (recipient, 3u64),
+            (recipient, 4u64),
+            (recipient, u64::MAX),
+        ] {
+            handle_file_message(
+                &state,
+                &sender,
+                None,
+                x0x::files::FileMessage::ChunkAck {
+                    transfer_id: transfer_id.clone(),
+                    sequence: seq,
+                },
+                Some(x0x::trust::TrustDecision::Accept),
+                false,
+            )
+            .await;
+            assert_eq!(
+                slot.last_acked.load(Ordering::SeqCst),
+                u64::MAX,
+                "invalid ChunkAck (seq={seq}) must not advance last_acked"
+            );
+        }
+
+        handle_file_message(
+            &state,
+            &recipient,
+            None,
+            x0x::files::FileMessage::ChunkAck {
+                transfer_id,
+                sequence: 2,
+            },
+            Some(x0x::trust::TrustDecision::Accept),
+            false,
+        )
+        .await;
+        assert_eq!(slot.last_acked.load(Ordering::SeqCst), 2);
     }
 }

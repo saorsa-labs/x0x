@@ -73,6 +73,7 @@ pub(super) use files::{
     decode_file_message, file_accept_handler, file_reject_handler, file_request_accept_handler,
     file_request_decline_handler, file_requests_handler, file_send_handler,
     file_transfer_status_handler, file_transfers_handler, handle_file_message, FileChunkAckSlot,
+    PendingChunkAckQueue, FILE_ACK_MAX_IN_FLIGHT, FILE_CONTROL_ACK_MAX_IN_FLIGHT,
 };
 pub(super) use grants::{grants_issue, grants_list, grants_received, grants_renew, grants_revoke};
 pub(super) use groups::{
