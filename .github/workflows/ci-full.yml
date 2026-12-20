@@ -1500,6 +1500,20 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/windows-cli-stack-check.ps1 -X0x target/release/x0x.exe
 
+      # #2665: Windows exes must not import VCRUNTIME140.dll (the Visual C++
+      # redistributable), or they exit with 0xC0000135 on a clean Windows
+      # install. .cargo/config.toml links the CRT statically for MSVC
+      # targets; check the import tables of the debug and release builds.
+      - name: Windows exes need no VC++ redistributable (#2665)
+        if: always() && steps.acceptance_build.outcome == 'success'
+        shell: bash
+        run: |
+          exes=(target/debug/x0x.exe target/debug/x0xd.exe)
+          if [ "${{ steps.release_cli_build.outcome }}" = success ]; then
+            exes+=(target/release/x0x.exe)
+          fi
+          python3 scripts/ci/check-windows-pe-imports.py --print "${exes[@]}"
+
       - name: Windows flush-owner acceptance (#1764)
         if: always() && steps.acceptance_build.outcome == 'success'
         shell: pwsh

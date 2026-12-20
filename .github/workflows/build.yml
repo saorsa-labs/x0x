@@ -195,6 +195,16 @@ jobs:
           python3 .github/scripts/build_artifact_provenance.py verify \
             --artifact-dir "${RUNNER_TEMP}/x0x-${{ env.BUILD_PLATFORM }}"
 
+      # #2665: see release.yml. Fail when a Windows exe imports the VC++
+      # redistributable runtime (VCRUNTIME140.dll and similar).
+      - name: Check Windows exes need no VC++ redistributable
+        if: env.BUILD_PLATFORM == 'windows-x64'
+        shell: bash
+        run: |
+          python3 scripts/ci/check-windows-pe-imports.py --print \
+            "${RUNNER_TEMP}/x0x-${{ env.BUILD_PLATFORM }}/x0x.exe" \
+            "${RUNNER_TEMP}/x0x-${{ env.BUILD_PLATFORM }}/x0xd.exe"
+
       # Exercise the release gate on every executor that builds.
       - name: Package signing control archive
         shell: bash

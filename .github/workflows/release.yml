@@ -441,6 +441,19 @@ jobs:
           python3 .github/scripts/build_artifact_provenance.py verify \
             --artifact-dir "${RUNNER_TEMP}/release-${{ matrix.platform }}-custody"
 
+      # #2665: the Windows exes must not depend on the Visual C++
+      # redistributable (VCRUNTIME140.dll), which a fresh Windows install
+      # does not always have. .cargo/config.toml links the CRT statically;
+      # check the packaged binaries' import tables (as dumpbin /dependents
+      # would) so a regression fails the release.
+      - name: Check Windows exes need no VC++ redistributable
+        if: matrix.platform == 'windows-x64'
+        shell: bash
+        run: |
+          custody="${RUNNER_TEMP}/release-${{ matrix.platform }}-custody"
+          python3 scripts/ci/check-windows-pe-imports.py --print \
+            "$custody/x0x.exe" "$custody/x0xd.exe"
+
       # ---- Package artifacts ----
       - name: Package (tar.gz)
         if: matrix.archive == 'tar.gz'
