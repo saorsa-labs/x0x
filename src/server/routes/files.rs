@@ -424,13 +424,15 @@ async fn maybe_intercept_egress(
 ) -> Option<std::result::Result<x0x::dm::DmReceipt, String>> {
     let hook = file_route_test_hook()?;
     if let Some(log) = &hook.sent_messages {
-        log.lock()
-            .expect("sent_messages")
-            .push((*agent_id, msg.clone()));
+        if let Ok(mut guard) = log.lock() {
+            guard.push((*agent_id, msg.clone()));
+        }
     }
     hook.egress_entered.store(true, Ordering::SeqCst);
     if let Some(log) = hook.egress_sent {
-        log.lock().expect("egress sent log").push(msg.clone());
+        if let Ok(mut guard) = log.lock() {
+            guard.push(msg.clone());
+        }
     }
     if let Some(gate) = hook.egress_gate {
         if !hook.gate_only_chunk_acks || matches!(msg, x0x::files::FileMessage::ChunkAck { .. }) {
