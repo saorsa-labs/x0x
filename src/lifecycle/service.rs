@@ -60,6 +60,12 @@ fn x0xd_command(
     cmd
 }
 
+fn early_exit_startup_error(status: std::process::ExitStatus) -> String {
+    format!(
+        "x0xd exited during startup ({status}); run `x0x start --foreground` or check the daemon log for details"
+    )
+}
+
 /// The base URL of this instance's daemon, when one answers `/health` there.
 pub(crate) async fn reachable_base_url(name: Option<&str>) -> Result<Option<String>> {
     let Some(base_url) = discovered_base_url(name)? else {
@@ -124,15 +130,30 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
         }
     }
 
-    let _child = spawn_background(name, config)?;
+    let mut child = spawn_background(name, config)?;
 
-    // Poll health for up to 5 seconds.
+    // Poll health for up to 5 seconds, failing fast if x0xd exits early (#2414).
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Some(base_url) = reachable_base_url(name).await? {
             println!("Daemon started at {base_url}");
             return Ok(());
         }
+        if let Some(status) = child.try_wait().context("failed to poll x0xd status")? {
+            if let Some(base_url) = reachable_base_url(name).await? {
+                println!("Daemon started at {base_url}");
+                return Ok(());
+            }
+            anyhow::bail!(early_exit_startup_error(status));
+        }
+    }
+
+    if let Some(status) = child.try_wait().context("failed to poll x0xd status")? {
+        if let Some(base_url) = reachable_base_url(name).await? {
+            println!("Daemon started at {base_url}");
+            return Ok(());
+        }
+        anyhow::bail!(early_exit_startup_error(status));
     }
 
     let fallback_url =
@@ -7012,6 +7033,19 @@ mod tests {
         let names: Vec<Option<&str>> = found.iter().map(|inst| inst.name.as_deref()).collect();
         assert_eq!(names, vec![None, Some("alice"), Some("bob")]);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue2414_early_exit_startup_error_names_status_and_foreground_hint() {
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 1")
+            .status()
+            .expect("run sh");
+        let msg = early_exit_startup_error(status);
+        assert!(msg.contains("x0xd exited during startup"), "got: {msg}");
+        assert!(msg.contains("x0x start --foreground"), "got: {msg}");
     }
 }
 

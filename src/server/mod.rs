@@ -738,6 +738,81 @@ pub(in crate::server) async fn run_group_card_republish_and_remint_tick(state: &
 /// The returned future is small: the startup future is built on the heap
 /// (#2083), so a caller that awaits this on a small stack, such as a
 /// test thread, does not hold its state in its own frame.
+/// Bind the HTTP API listener, falling back to an OS-assigned loopback port
+/// when the implicit default (`127.0.0.1:12700`) is already held by another
+/// process or user (#2414).
+///
+/// Explicit or non-default addresses never silently drift; when held they
+/// return a clear error naming the occupied port.
+async fn bind_api_listener(
+    addr: SocketAddr,
+    fallback_default_api_port: bool,
+) -> anyhow::Result<tokio::net::TcpListener> {
+    match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => Ok(listener),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            if fallback_default_api_port && addr == default_api_address() {
+                let fallback = SocketAddr::new(addr.ip(), 0);
+                let listener = tokio::net::TcpListener::bind(fallback)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "default API address {addr} is in use and fallback bind on {fallback} failed"
+                        )
+                    })?;
+                let actual = listener.local_addr()?;
+                tracing::warn!(
+                    target: "x0x::startup",
+                    requested = %addr,
+                    bound = %actual,
+                    "default API port {} is held by another process or user; bound free port {} instead (written to api.port)",
+                    addr.port(),
+                    actual.port()
+                );
+                Ok(listener)
+            } else {
+                Err(anyhow::Error::new(err).context(format!(
+                    "failed to bind API address {addr}: port {} is held by another process or user",
+                    addr.port()
+                )))
+            }
+        }
+        Err(err) => {
+            Err(anyhow::Error::new(err).context(format!("failed to bind API address {addr}")))
+        }
+    }
+}
+
+/// Detect `AddrInUse` across both typed `io::Error` source chains and
+/// stringified transport errors (such as `NetworkError::NodeCreation`).
+fn is_addr_in_use_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::AddrInUse {
+                return true;
+            }
+        }
+        let msg = e.to_string().to_ascii_lowercase();
+        if msg.contains("address already in use")
+            || msg.contains("addrinuse")
+            || msg.contains("only one usage of each socket address")
+            // The transport stringifies the OS error, whose text follows the
+            // process locale; the "(os error N)" suffix does not. Match the
+            // EADDRINUSE / WSAEADDRINUSE codes so a non-English locale still
+            // falls back (#2414).
+            || msg.contains("(os error 98)") // Linux EADDRINUSE
+            || msg.contains("(os error 48)") // macOS/BSD EADDRINUSE
+            || msg.contains("(os error 10048)")
+        // Windows WSAEADDRINUSE
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
 pub async fn serve_with_options(
     config: DaemonConfig,
     options: ServeOptions,
@@ -760,6 +835,8 @@ async fn serve_with_options_inner(
         self_update_enabled,
         daemon_config_path,
         gui_show_write_path,
+        fallback_default_api_port,
+        fallback_default_bind_port,
         #[cfg(test)]
         flush_exit,
     } = options;
@@ -965,62 +1042,71 @@ async fn serve_with_options_inner(
         history_config.db_path = Some(config.data_dir.join("history.db"));
     }
 
-    let mut builder = Agent::builder()
-        .with_network_config(network_config)
-        .with_gossip_config(gossip_config)
-        .with_skip_legacy_dm_bus(config.skip_legacy_dm_bus)
-        .with_peer_cache_dir(cache_dir)
-        .with_contact_store_path(&contacts_path)
-        .with_history(history_config)
-        .with_heartbeat_interval(config.heartbeat_interval_secs)
-        .with_legacy_announce(config.legacy_announce)
-        .with_identity_ttl(config.identity_ttl_secs)
-        .with_move_ceremony(config.key_move.ceremony_enabled);
-
-    if let Some(secs) = config.presence_beacon_interval_secs {
-        builder = builder.with_presence_beacon_interval(secs);
-    }
-    if let Some(secs) = config.presence_event_poll_interval_secs {
-        builder = builder.with_presence_event_poll_interval(secs);
-    }
-    if let Some(secs) = config.presence_offline_timeout_secs {
-        builder = builder.with_presence_offline_timeout(secs);
-    }
     if cli_disable_peer_cache {
         tracing::info!("Peer cache disabled by --disable-peer-cache");
-        builder = builder.with_peer_cache_disabled();
     }
-
-    if let Some(ref id_dir) = identity_dir {
-        builder = builder
-            .with_machine_key(id_dir.join("machine.key"))
-            .with_agent_key_path(id_dir.join("agent.key"))
-            .with_agent_cert_path(id_dir.join("agent.cert"))
-            .with_identity_dir(id_dir);
-    } else if let Some(home) = crate::storage::x0x_home_dir() {
-        // #1860: a default install (no configured `identity_dir`, no named
-        // instance) leaves `identity_dir` unset, yet its identity lives in
-        // the default home (`~/.x0x`, or `$X0X_HOME`). A device with no user
-        // key reads an owner-issued `agent.cert` only from an explicit
-        // certificate path, so name the default one here. Only the
-        // certificate path is scoped: keys, the user key and revocations
-        // keep their existing default-home resolution. Library agents that
-        // never go through x0xd still leave the path unset and do not pick
-        // up a host-wide file.
-        builder = builder.with_agent_cert_path(home.join("agent.cert"));
-    }
-
     if let Some(ref user_key_path) = config.user_key_path {
-        builder = builder.with_user_key_path(user_key_path);
         tracing::info!("User key path: {}", user_key_path.display());
-    } else if let Some(ref id_dir) = identity_dir {
-        // Storage boundary: with an explicit identity directory and no
-        // configured user key, scope the (opt-in) user key lookup to that
-        // directory so the builder never falls back to reading `~/.x0x/user.key`.
-        // `with_user_key_path` loads only if the file exists and never
-        // auto-generates, so this stays opt-in.
-        builder = builder.with_user_key_path(id_dir.join("user.key"));
     }
+    let make_agent_builder = |quic_bind_addr: SocketAddr| {
+        let mut net_cfg = network_config.clone();
+        net_cfg.bind_addr = Some(quic_bind_addr);
+        let mut builder = Agent::builder()
+            .with_network_config(net_cfg)
+            .with_gossip_config(gossip_config.clone())
+            .with_skip_legacy_dm_bus(config.skip_legacy_dm_bus)
+            .with_peer_cache_dir(cache_dir.clone())
+            .with_contact_store_path(&contacts_path)
+            .with_history(history_config.clone())
+            .with_heartbeat_interval(config.heartbeat_interval_secs)
+            .with_legacy_announce(config.legacy_announce)
+            .with_identity_ttl(config.identity_ttl_secs)
+            .with_move_ceremony(config.key_move.ceremony_enabled);
+
+        if let Some(secs) = config.presence_beacon_interval_secs {
+            builder = builder.with_presence_beacon_interval(secs);
+        }
+        if let Some(secs) = config.presence_event_poll_interval_secs {
+            builder = builder.with_presence_event_poll_interval(secs);
+        }
+        if let Some(secs) = config.presence_offline_timeout_secs {
+            builder = builder.with_presence_offline_timeout(secs);
+        }
+        if cli_disable_peer_cache {
+            builder = builder.with_peer_cache_disabled();
+        }
+
+        if let Some(ref id_dir) = identity_dir {
+            builder = builder
+                .with_machine_key(id_dir.join("machine.key"))
+                .with_agent_key_path(id_dir.join("agent.key"))
+                .with_agent_cert_path(id_dir.join("agent.cert"))
+                .with_identity_dir(id_dir);
+        } else if let Some(home) = crate::storage::x0x_home_dir() {
+            // #1860: a default install (no configured `identity_dir`, no named
+            // instance) leaves `identity_dir` unset, yet its identity lives in
+            // the default home (`~/.x0x`, or `$X0X_HOME`). A device with no user
+            // key reads an owner-issued `agent.cert` only from an explicit
+            // certificate path, so name the default one here. Only the
+            // certificate path is scoped: keys, the user key and revocations
+            // keep their existing default-home resolution. Library agents that
+            // never go through x0xd still leave the path unset and do not pick
+            // up a host-wide file.
+            builder = builder.with_agent_cert_path(home.join("agent.cert"));
+        }
+
+        if let Some(ref user_key_path) = config.user_key_path {
+            builder = builder.with_user_key_path(user_key_path);
+        } else if let Some(ref id_dir) = identity_dir {
+            // Storage boundary: with an explicit identity directory and no
+            // configured user key, scope the (opt-in) user key lookup to that
+            // directory so the builder never falls back to reading `~/.x0x/user.key`.
+            // `with_user_key_path` loads only if the file exists and never
+            // auto-generates, so this stays opt-in.
+            builder = builder.with_user_key_path(id_dir.join("user.key"));
+        }
+        builder
+    };
 
     // Fix A (Issue #110 Phase 2): perform every agent-independent fallible
     // startup step BEFORE building the agent. `Agent::builder().build()` spawns
@@ -1078,9 +1164,7 @@ async fn serve_with_options_inner(
 
     let api_token = auth::load_or_generate_api_token(&config.data_dir).await?;
 
-    let listener = tokio::net::TcpListener::bind(config.api_address)
-        .await
-        .context("failed to bind API address")?;
+    let listener = bind_api_listener(config.api_address, fallback_default_api_port).await?;
     let actual_api_addr = listener.local_addr()?;
 
     if !actual_api_addr.ip().is_loopback() {
@@ -1121,9 +1205,34 @@ async fn serve_with_options_inner(
     // any fallible step must run typed Agent shutdown on the error path so a
     // failure does not leak the agent/network/tasks or hide socket-release
     // failure from the startup error.
-    let agent = boxed_future(|| builder.build())
-        .await
-        .context("failed to create agent")?;
+    let agent = match boxed_future(|| make_agent_builder(bind_address).build()).await {
+        Ok(agent) => agent,
+        Err(err) if is_addr_in_use_error(&err) => {
+            if fallback_default_bind_port && bind_address == default_bind_address() {
+                let fallback = SocketAddr::new(bind_address.ip(), 0);
+                tracing::warn!(
+                    target: "x0x::startup",
+                    requested = %bind_address,
+                    fallback = %fallback,
+                    "default QUIC port {} is held by another process or user; falling back to an OS-assigned port",
+                    bind_address.port()
+                );
+                boxed_future(|| make_agent_builder(fallback).build())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "default QUIC bind address {bind_address} is in use and fallback bind on {fallback} failed"
+                        )
+                    })?
+            } else {
+                return Err(anyhow::Error::new(err).context(format!(
+                    "failed to bind QUIC address {bind_address}: port {} is held by another process or user",
+                    bind_address.port()
+                )));
+            }
+        }
+        Err(err) => return Err(anyhow::Error::new(err).context("failed to create agent")),
+    };
 
     tracing::info!("Agent ID: {}", agent.agent_id());
     tracing::info!("Machine ID: {}", agent.machine_id());
@@ -10191,5 +10300,229 @@ mod network_resume_and_expiry_sse_tests {
             .await
             .expect("shutdown within 30 s")
             .expect("clean shutdown");
+    }
+}
+
+#[cfg(test)]
+mod issue2414_tests {
+    use super::*;
+
+    /// Serialize tests that occupy the host-wide default ports (`12700`/`5483`)
+    /// so parallel test threads never steal or release each other's blockers.
+    static DEFAULT_PORT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn hold_tcp_port_or_confirm_in_use(addr: SocketAddr) -> Option<tokio::net::TcpListener> {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => Some(listener),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => None,
+            Err(err) => panic!("unexpected error holding TCP {addr}: {err}"),
+        }
+    }
+
+    fn hold_udp_port_or_confirm_in_use(addr: SocketAddr) -> Option<std::net::UdpSocket> {
+        match std::net::UdpSocket::bind(addr) {
+            Ok(sock) => Some(sock),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => None,
+            Err(err) => panic!("unexpected error holding UDP {addr}: {err}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn issue2414_bind_api_listener_falls_back_only_for_implicit_default() {
+        let _guard = DEFAULT_PORT_TEST_LOCK.lock().await;
+        let custom_blocker = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind custom blocker");
+        let custom_addr = custom_blocker.local_addr().expect("custom local_addr");
+        let err = bind_api_listener(custom_addr, true)
+            .await
+            .expect_err("non-default occupied port must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("held by another process or user"),
+            "expected clear occupied-port error, got: {msg}"
+        );
+        drop(custom_blocker);
+
+        let _default_blocker = hold_tcp_port_or_confirm_in_use(default_api_address()).await;
+
+        let err = bind_api_listener(default_api_address(), false)
+            .await
+            .expect_err("explicitly pinned default port must fail when occupied");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("held by another process or user"),
+            "expected clear occupied-port error, got: {msg}"
+        );
+
+        let listener = bind_api_listener(default_api_address(), true)
+            .await
+            .expect("implicit default port must fall back to a free loopback port");
+        let actual = listener.local_addr().expect("fallback local_addr");
+        assert!(actual.ip().is_loopback(), "fallback must stay on loopback");
+        assert_ne!(
+            actual.port(),
+            default_api_address().port(),
+            "fallback must pick a different free port"
+        );
+    }
+
+    #[test]
+    fn issue2414_is_addr_in_use_error_recognizes_io_and_stringified_errors() {
+        let io_in_use = std::io::Error::new(std::io::ErrorKind::AddrInUse, "busy");
+        assert!(is_addr_in_use_error(&io_in_use));
+
+        let linux = crate::error::NetworkError::NodeCreation(
+            "Failed to create ant-quic node: Address already in use (os error 98)".to_string(),
+        );
+        assert!(is_addr_in_use_error(&linux));
+
+        let macos = crate::error::NetworkError::NodeCreation(
+            "Failed to create ant-quic node: Address already in use (os error 48)".to_string(),
+        );
+        assert!(is_addr_in_use_error(&macos));
+
+        let windows = crate::error::NetworkError::NodeCreation(
+            "Failed to create ant-quic node: Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)".to_string(),
+        );
+        assert!(is_addr_in_use_error(&windows));
+
+        // Wrapped outer error (e.g. AgentError -> NetworkError::NodeCreation) must also match.
+        let wrapped = std::io::Error::other(linux);
+        assert!(is_addr_in_use_error(&wrapped));
+
+        // Localized strerror text: only the OS error code identifies the conflict.
+        for localized in [
+            "Failed to create ant-quic node: Die Adresse wird bereits verwendet (os error 98)",
+            "Failed to create ant-quic node: Adresse deja utilisee (os error 48)",
+        ] {
+            let err = crate::error::NetworkError::NodeCreation(localized.to_string());
+            assert!(
+                is_addr_in_use_error(&err),
+                "missed localized conflict: {localized}"
+            );
+        }
+
+        let other = crate::error::NetworkError::NodeCreation("permission denied".to_string());
+        assert!(!is_addr_in_use_error(&other));
+        let other_code =
+            crate::error::NetworkError::NodeCreation("permission denied (os error 13)".to_string());
+        assert!(!is_addr_in_use_error(&other_code));
+    }
+
+    #[tokio::test]
+    async fn issue2414_default_daemon_starts_on_free_ports_when_defaults_are_held() {
+        let _guard = DEFAULT_PORT_TEST_LOCK.lock().await;
+        let _api_blocker = hold_tcp_port_or_confirm_in_use(default_api_address()).await;
+        let _quic_blocker = hold_udp_port_or_confirm_in_use(default_bind_address());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id_dir = dir.path().join("id");
+        let data_dir = dir.path().join("data");
+
+        let config = DaemonConfig {
+            bind_address: default_bind_address(),
+            api_address: default_api_address(),
+            data_dir: data_dir.clone(),
+            identity_dir: Some(id_dir),
+            bootstrap_peers: Some(Vec::new()),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            network_id: Some("issue-2414-test".to_string()),
+            ..DaemonConfig::default()
+        };
+
+        let err = match serve_with_options(
+            config.clone(),
+            ServeOptions {
+                skip_update_check: true,
+                cli_disable_peer_cache: true,
+                fallback_default_api_port: false,
+                fallback_default_bind_port: false,
+                ..ServeOptions::default()
+            },
+        )
+        .await
+        {
+            Ok(handle) => {
+                let _ = handle.shutdown_and_wait().await;
+                panic!("without fallback, occupied default ports must fail");
+            }
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:#}").contains("held by another process or user"),
+            "unexpected error: {err:#}"
+        );
+
+        // Only the default QUIC port held (API fallback on, QUIC fallback off):
+        // startup must fail closed on the QUIC bind, proving the QUIC conflict is
+        // detected independently of the API port.
+        drop(_api_blocker);
+        let err = match serve_with_options(
+            config.clone(),
+            ServeOptions {
+                skip_update_check: true,
+                cli_disable_peer_cache: true,
+                fallback_default_api_port: true,
+                fallback_default_bind_port: false,
+                ..ServeOptions::default()
+            },
+        )
+        .await
+        {
+            Ok(handle) => {
+                let _ = handle.shutdown_and_wait().await;
+                panic!("without QUIC fallback, an occupied default QUIC port must fail");
+            }
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failed to bind QUIC address")
+                && msg.contains("held by another process or user"),
+            "expected QUIC occupied-port error, got: {msg}"
+        );
+
+        let _api_blocker = hold_tcp_port_or_confirm_in_use(default_api_address()).await;
+        let handle = serve_with_options(
+            config,
+            ServeOptions {
+                skip_update_check: true,
+                cli_disable_peer_cache: true,
+                fallback_default_api_port: true,
+                fallback_default_bind_port: true,
+                ..ServeOptions::default()
+            },
+        )
+        .await
+        .expect("default daemon must start on free ports when defaults are held");
+
+        let quic = {
+            let state = handle.test_state.upgrade().expect("live daemon state");
+            state
+                .agent
+                .bound_addr()
+                .await
+                .expect("daemon has a bound QUIC address")
+        };
+        assert_ne!(
+            quic.port(),
+            default_bind_address().port(),
+            "QUIC must have moved off the held default port, got {quic}"
+        );
+
+        let bound_api = handle.local_addr();
+        assert!(bound_api.ip().is_loopback());
+        assert_ne!(bound_api.port(), default_api_address().port());
+
+        let port_file_contents = std::fs::read_to_string(data_dir.join("api.port"))
+            .expect("api.port written on fallback startup");
+        assert_eq!(port_file_contents.trim(), bound_api.to_string());
+
+        handle
+            .shutdown_and_wait()
+            .await
+            .expect("clean shutdown after fallback startup");
     }
 }
