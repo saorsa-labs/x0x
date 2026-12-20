@@ -1797,6 +1797,31 @@ fn parse_peer_id(hex_str: &str) -> Result<ant_quic::PeerId, (StatusCode, Json<se
     Ok(ant_quic::PeerId(arr))
 }
 
+/// #2659: body for a successful `POST /peers/:peer_id/probe`.
+///
+/// ant-quic answers `Ok(Duration::ZERO)` without probing when recent inbound
+/// or ACK activity already proves liveness. That zero is a sentinel, so report
+/// `rtt_ms`/`rtt_us` as `null` with `source: "recent_activity"` rather than 0.
+fn probe_success_body(rtt: std::time::Duration, timeout_ms: u64) -> serde_json::Value {
+    if rtt.is_zero() {
+        serde_json::json!({
+            "ok": true,
+            "rtt_ms": null,
+            "rtt_us": null,
+            "source": "recent_activity",
+            "timeout_ms": timeout_ms,
+        })
+    } else {
+        serde_json::json!({
+            "ok": true,
+            "rtt_ms": rtt.as_millis() as u64,
+            "rtt_us": rtt.as_micros() as u64,
+            "source": "probe",
+            "timeout_ms": timeout_ms,
+        })
+    }
+}
+
 /// Query for `POST /peers/:peer_id/probe` — optional timeout (default 2s).
 #[derive(Debug, serde::Deserialize, Default)]
 pub(in crate::server) struct ProbeQuery {
@@ -1827,16 +1852,9 @@ pub(in crate::server) async fn probe_peer_handler(
     let timeout = std::time::Duration::from_millis(timeout_ms);
 
     match network.probe_peer(peer_id, timeout).await {
-        Some(Ok(rtt)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "rtt_ms": rtt.as_millis() as u64,
-                "rtt_us": rtt.as_micros() as u64,
-                "timeout_ms": timeout_ms,
-            })),
-        )
-            .into_response(),
+        Some(Ok(rtt)) => {
+            (StatusCode::OK, Json(probe_success_body(rtt, timeout_ms))).into_response()
+        }
         Some(Err(e)) => api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("probe failed: {e}"),
@@ -2121,5 +2139,28 @@ mod peers_route_tests {
             body,
             serde_json::json!({ "ok": false, "error": "network not initialized" })
         );
+    }
+}
+
+#[cfg(test)]
+mod probe_rtt_tests {
+    /// #2659: recent-activity success must not report rtt 0.
+    #[test]
+    fn issue2659_probe_handler_recent_activity_reports_null_rtt() {
+        let v = super::probe_success_body(std::time::Duration::ZERO, 2000);
+        assert_eq!(v["ok"], serde_json::json!(true));
+        assert!(v["rtt_ms"].is_null());
+        assert!(v["rtt_us"].is_null());
+        assert_eq!(v["source"], serde_json::json!("recent_activity"));
+        assert_eq!(v["timeout_ms"], serde_json::json!(2000));
+    }
+
+    /// #2659: measured RTT is reported unchanged.
+    #[test]
+    fn issue2659_probe_handler_measured_reports_rtt() {
+        let v = super::probe_success_body(std::time::Duration::from_micros(1500), 2000);
+        assert_eq!(v["rtt_ms"], serde_json::json!(1));
+        assert_eq!(v["rtt_us"], serde_json::json!(1500));
+        assert_eq!(v["source"], serde_json::json!("probe"));
     }
 }

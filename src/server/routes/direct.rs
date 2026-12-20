@@ -939,6 +939,28 @@ fn require_ack_without_direct_connection(
     }
 }
 
+/// #2659: `require_ack` for a successful post-send probe.
+///
+/// ant-quic answers `Ok(Duration::ZERO)` without sending a probe when recent
+/// inbound or ACK activity already proves the peer is live. That zero is a
+/// sentinel, not a measurement, so report `rtt_ms: null` with
+/// `source: "recent_activity"` instead of a misleading `rtt_ms: 0`.
+fn require_ack_probe_success(rtt: std::time::Duration) -> serde_json::Value {
+    if rtt.is_zero() {
+        serde_json::json!({
+            "ok": true,
+            "rtt_ms": null,
+            "source": "recent_activity",
+        })
+    } else {
+        serde_json::json!({
+            "ok": true,
+            "rtt_ms": rtt.as_millis() as u64,
+            "source": "probe",
+        })
+    }
+}
+
 /// POST /direct/send — send a direct message to a connected agent.
 pub(in crate::server) async fn direct_send(
     State(state): State<Arc<AppState>>,
@@ -1197,10 +1219,7 @@ pub(in crate::server) async fn direct_send(
                     if let Some(rec) = discovered {
                         let peer_id = ant_quic::PeerId(rec.machine_id.0);
                         match network.probe_peer(peer_id, ack_timeout).await {
-                            Some(Ok(rtt)) => Some(serde_json::json!({
-                                "ok": true,
-                                "rtt_ms": rtt.as_millis() as u64,
-                            })),
+                            Some(Ok(rtt)) => Some(require_ack_probe_success(rtt)),
                             Some(Err(e)) if probe_error_means_no_direct_connection(&e) => {
                                 // #2658: gossip-only peers have no direct QUIC
                                 // connection, so the probe can never succeed.
@@ -7569,5 +7588,23 @@ mod tests {
         assert_eq!(v["error"], serde_json::json!("no_direct_connection"));
         assert_eq!(v["path"], serde_json::json!("gossip_inbox"));
         assert!(v.get("rtt_ms").is_none());
+    }
+    /// #2659: a probe answered from recent activity (Duration::ZERO) must not
+    /// be reported as a 0 ms round trip.
+    #[test]
+    fn issue2659_recent_activity_probe_reports_null_rtt() {
+        let v = super::require_ack_probe_success(std::time::Duration::ZERO);
+        assert_eq!(v["ok"], serde_json::json!(true));
+        assert!(v["rtt_ms"].is_null());
+        assert_eq!(v["source"], serde_json::json!("recent_activity"));
+    }
+
+    /// #2659: a measured probe RTT is still reported as a number.
+    #[test]
+    fn issue2659_measured_probe_reports_rtt() {
+        let v = super::require_ack_probe_success(std::time::Duration::from_millis(37));
+        assert_eq!(v["ok"], serde_json::json!(true));
+        assert_eq!(v["rtt_ms"], serde_json::json!(37));
+        assert_eq!(v["source"], serde_json::json!("probe"));
     }
 }
