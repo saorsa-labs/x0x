@@ -1060,7 +1060,12 @@ mod tests {
     /// wait in the capped /files/requests queue.
     #[test]
     fn issue2476_file_offer_trust_docs_describe_files_requests_queue() {
-        let module_doc = include_str!("mod.rs");
+        let module_src = include_str!("mod.rs");
+        // Only the module documentation, not this test module (whose comments
+        // and assertions also mention /files/requests).
+        let module_doc = module_src
+            .split_once("#[cfg(test)]")
+            .map_or(module_src, |(doc, _)| doc);
         let primer = include_str!("../../docs/primers/trust.md");
         for (name, text) in [
             ("src/files/mod.rs", module_doc),
@@ -1069,6 +1074,12 @@ mod tests {
             assert!(
                 text.contains("/files/requests"),
                 "{name} must name the /files/requests stranger queue (#2476)"
+            );
+            assert!(
+                text.contains("/direct/requests")
+                    && text.contains("verified owner certificate")
+                    && text.contains("without one"),
+                "{name} must describe the owner-certificate split between /direct/requests and /files/requests (#2476)"
             );
             assert!(
                 !text.contains(concat!("are queued in `/direct/requests`", " or refused")),
