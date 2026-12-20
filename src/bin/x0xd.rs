@@ -351,10 +351,14 @@ async fn run_daemon() -> anyhow::Result<()> {
     let loaded_config_path =
         x0x::gui::startup_config_path(config_path.as_deref().map(Path::new), &default_config_path);
     let config_file_loaded = loaded_config_path.is_some();
-    let (mut config, mut config_findings) = match loaded_config_path.as_ref() {
-        Some(path) => load_config(path).await?,
-        None => (DaemonConfig::default(), Vec::new()),
-    };
+    let (mut config, mut config_findings, explicit_api_address, explicit_bind_address) =
+        match loaded_config_path.as_ref() {
+            Some(path) => {
+                let (cfg, findings, explicit) = load_config_with_explicit_ports(path).await?;
+                (cfg, findings, explicit.api_address, explicit.bind_address)
+            }
+            None => (DaemonConfig::default(), Vec::new(), false, false),
+        };
     apply_show_parked_env(&mut config, std::env::var_os("X0X_SHOW_PARKED").as_deref());
 
     let (instance_name, effective_connect_acl_path) = resolve_instance_startup(
@@ -527,6 +531,7 @@ async fn run_daemon() -> anyhow::Result<()> {
     #[cfg(unix)]
     x0x::server::record_startup_diagnostic("sigterm stream registered");
     let self_update_enabled = config.update_enabled();
+    let is_default_instance = instance_name.is_none();
     let options = ServeOptions {
         skip_update_check,
         cli_no_port_mapping,
@@ -540,6 +545,10 @@ async fn run_daemon() -> anyhow::Result<()> {
         // Stop does not write this file. Reload reads the config startup
         // loaded, or this default path when startup loaded no file.
         gui_show_write_path: Some(loaded_config_path.unwrap_or(default_config_path)),
+        fallback_default_api_port: is_default_instance
+            && !explicit_api_address
+            && api_port_override.is_none(),
+        fallback_default_bind_port: is_default_instance && !explicit_bind_address,
     };
     let handle = x0x::server::serve_with_options(config, options).await?;
 
@@ -806,10 +815,33 @@ async fn run_doctor(config: &DaemonConfig) -> Result<()> {
 /// The path is raw OS bytes end to end: an explicit `--config` value that is
 /// not UTF-8 names the file it names, never a silent fallback to the system
 /// config (#1375). Only the file *contents* must be UTF-8 TOML.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ExplicitPortKeys {
+    api_address: bool,
+    bind_address: bool,
+}
+
+fn explicit_port_keys(content: &str) -> ExplicitPortKeys {
+    let root = toml::from_str::<toml::Table>(content).unwrap_or_default();
+    ExplicitPortKeys {
+        api_address: root.contains_key("api_address"),
+        bind_address: root.contains_key("bind_address"),
+    }
+}
+
+#[cfg(test)]
 async fn load_config(path: &Path) -> Result<(DaemonConfig, Vec<String>)> {
+    let (config, warnings, _) = load_config_with_explicit_ports(path).await?;
+    Ok((config, warnings))
+}
+
+async fn load_config_with_explicit_ports(
+    path: &Path,
+) -> Result<(DaemonConfig, Vec<String>, ExplicitPortKeys)> {
     let content = tokio::fs::read_to_string(path)
         .await
         .with_context(|| format!("failed to read config file: {}", path.display()))?;
+    let explicit = explicit_port_keys(&content);
     // Issue #385 / N7: name every key the schema drops (any depth) instead
     // of letting it vanish into a default. Only plane-isolation keys are
     // fatal: an ignored `network_id` joins the prod plane. Every other
@@ -848,7 +880,7 @@ async fn load_config(path: &Path) -> Result<(DaemonConfig, Vec<String>)> {
         .socks
         .validate()
         .map_err(|e| anyhow::anyhow!("invalid [socks] configuration: {e}"))?;
-    Ok((config, findings.warning_lines()))
+    Ok((config, findings.warning_lines(), explicit))
 }
 
 /// Whether the stdout log layer emits ANSI colour codes.
@@ -1685,5 +1717,40 @@ mod tests {
 
         super::apply_show_parked_env(&mut cfg, Some(OsStr::new("0")));
         assert!(!cfg.show_parked);
+    }
+
+    #[test]
+    fn issue2414_explicit_port_keys_detects_top_level_pins_only() {
+        assert_eq!(
+            super::explicit_port_keys(""),
+            super::ExplicitPortKeys {
+                api_address: false,
+                bind_address: false,
+            }
+        );
+        assert_eq!(
+            super::explicit_port_keys(r#"api_address = "127.0.0.1:12700""#),
+            super::ExplicitPortKeys {
+                api_address: true,
+                bind_address: false,
+            }
+        );
+        assert_eq!(
+            super::explicit_port_keys(r#"bind_address = "[::]:5483""#),
+            super::ExplicitPortKeys {
+                api_address: false,
+                bind_address: true,
+            }
+        );
+        assert_eq!(
+            super::explicit_port_keys(
+                r#"[gossip]
+api_address = "127.0.0.1:12700""#
+            ),
+            super::ExplicitPortKeys {
+                api_address: false,
+                bind_address: false,
+            }
+        );
     }
 }

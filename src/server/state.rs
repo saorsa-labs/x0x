@@ -133,6 +133,21 @@ pub struct ServeOptions {
     /// The daemon passes the loaded config, or the default config path
     /// when startup loaded no file. Stop does not create or modify it.
     pub gui_show_write_path: Option<std::path::PathBuf>,
+    /// Fall back to an OS-assigned loopback port when the default API address
+    /// (`127.0.0.1:12700`) is already held by another process or user (#2414).
+    ///
+    /// Disabled by default so explicit/library callers fail closed; `x0xd`
+    /// enables it only when neither `--api-port` nor `api_address` in
+    /// `config.toml` pinned a specific port.
+    pub fallback_default_api_port: bool,
+    /// Fall back to an OS-assigned QUIC port when the default bind address
+    /// (`[::]:5483` / `0.0.0.0:5483`) is already held by another process or
+    /// user (#2414).
+    ///
+    /// Disabled by default so explicit/library callers fail closed; `x0xd`
+    /// enables it only when `bind_address` in `config.toml` did not pin a
+    /// specific port.
+    pub fallback_default_bind_port: bool,
     /// Test-only override for the acknowledged shutdown-flush failure exit
     /// callback so regression tests observe an exit code instead of
     /// terminating the test harness process.
