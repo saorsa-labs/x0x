@@ -1999,6 +1999,156 @@ fn job_data_dir(
     })
 }
 
+/// How the Linux `autostart` follows up after `systemctl --user enable x0xd`
+/// (#2660).
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxAutostartFollowup {
+    /// Nothing answers `/health`: start the unit.
+    StartUnit,
+    /// The daemon already runs under a supervisor that restarts it.
+    AlreadyManaged,
+    /// A plain background daemon (for example from `x0x start`) is running:
+    /// stop it, wait for it to exit, then start the unit.
+    TakeOverPlainDaemon,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn linux_autostart_followup(
+    daemon_reachable: bool,
+    supervised: Option<bool>,
+) -> LinuxAutostartFollowup {
+    match (daemon_reachable, supervised) {
+        (false, _) => LinuxAutostartFollowup::StartUnit,
+        (true, Some(true)) => LinuxAutostartFollowup::AlreadyManaged,
+        (true, _) => LinuxAutostartFollowup::TakeOverPlainDaemon,
+    }
+}
+
+/// Whether the Linux autostart fallback wait (no local client to stop the
+/// plain daemon through) may stop waiting and start the unit: nothing
+/// answers /health any more and the instance lock is proven Free. An
+/// Unknown lock (no local instance directory, or the lock could not be
+/// checked) is not proof that the old daemon released it, so it keeps
+/// waiting, and the wait fails on timeout rather than starting the unit
+/// (#2660).
+#[cfg(any(test, target_os = "linux"))]
+fn linux_autostart_fallback_done(
+    health_ok: bool,
+    lock: crate::cli::commands::lifecycle::LinuxLockState,
+) -> bool {
+    !health_ok && matches!(lock, crate::cli::commands::lifecycle::LinuxLockState::Free)
+}
+
+/// The instance data directory (`<data dir>/x0x[-<name>]`) that holds this
+/// instance's `instance.lock`, found the same way `DaemonClient` finds it.
+#[cfg(target_os = "linux")]
+fn linux_instance_dir(name: Option<&str>) -> Option<std::path::PathBuf> {
+    let dir_name = match name {
+        Some(n) => format!("x0x-{n}"),
+        None => "x0x".to_string(),
+    };
+    dirs::data_dir().map(|data_dir| data_dir.join(dir_name))
+}
+
+/// Wait (bounded) until this instance's daemon answers `/health`.
+#[cfg(target_os = "linux")]
+async fn linux_wait_until_reachable(name: Option<&str>) -> Result<()> {
+    const START_TIMEOUT: Duration = Duration::from_secs(45);
+    let started = std::time::Instant::now();
+    loop {
+        if matches!(reachable_base_url(name).await, Ok(Some(_))) {
+            return Ok(());
+        }
+        if started.elapsed() >= START_TIMEOUT {
+            anyhow::bail!(
+                "x0xd.service was started but the daemon did not answer within {} seconds; check it with `systemctl --user status x0xd`",
+                START_TIMEOUT.as_secs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_start_unit_and_wait(name: Option<&str>) -> Result<()> {
+    let status = system_command("systemctl")
+        .args(["--user", "start", "x0xd"])
+        .status()
+        .context("systemctl --user start x0xd failed")?;
+    if !status.success() {
+        anyhow::bail!(
+            "autostart is enabled, but `systemctl --user start x0xd` failed; start it with `systemctl --user start x0xd`"
+        );
+    }
+    linux_wait_until_reachable(name).await?;
+    println!("Started x0xd.service (systemd user service)");
+    Ok(())
+}
+
+/// After the unit is enabled: start it when no daemon runs, leave a
+/// supervised daemon alone, or take a plain background daemon over by
+/// stopping it, waiting for it to exit and release its instance lock, and
+/// starting the unit (#2660).
+#[cfg(target_os = "linux")]
+async fn linux_autostart_start_or_take_over(name: Option<&str>) -> Result<()> {
+    use crate::cli::commands::lifecycle::{
+        linux_instance_lock_state, linux_stop_snapshot, wait_until_linux_daemon_gone,
+    };
+
+    let live = reachable_base_url(name).await?;
+    let instance_dir = linux_instance_dir(name);
+    let supervised = if live.is_some() {
+        instance_dir.as_deref().and_then(respawns_after_exit)
+    } else {
+        None
+    };
+    match linux_autostart_followup(live.is_some(), supervised) {
+        LinuxAutostartFollowup::AlreadyManaged => {
+            println!("The daemon is already running under its service manager");
+            Ok(())
+        }
+        LinuxAutostartFollowup::StartUnit => linux_start_unit_and_wait(name).await,
+        LinuxAutostartFollowup::TakeOverPlainDaemon => {
+            println!("Stopping the running daemon so systemd can take it over");
+            match DaemonClient::new(name, None, OutputFormat::Text) {
+                Ok(client) => {
+                    let snapshot = linux_stop_snapshot(&client).await;
+                    crate::cli::commands::lifecycle::request_shutdown(&client).await?;
+                    wait_until_linux_daemon_gone(&client, &snapshot)
+                        .await
+                        .context("not starting x0xd.service")?;
+                }
+                Err(_) => {
+                    // No port file to build a local client from: ask the
+                    // daemon at the address that answered, then wait until
+                    // nothing answers and this instance's lock is free.
+                    if let Some(base_url) = live.as_deref() {
+                        let client = DaemonClient::new(name, Some(base_url), OutputFormat::Text)?;
+                        crate::cli::commands::lifecycle::request_shutdown(&client).await?;
+                    }
+                    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+                    loop {
+                        let lock = linux_instance_lock_state(instance_dir.as_deref());
+                        let health_ok = matches!(reachable_base_url(name).await, Ok(Some(_)));
+                        if linux_autostart_fallback_done(health_ok, lock) {
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            anyhow::bail!(
+                                "the running daemon did not exit within 45 seconds; not starting \
+                                 x0xd.service"
+                            );
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+            linux_start_unit_and_wait(name).await
+        }
+    }
+}
+
 /// `x0x autostart` — configure daemon to start on boot. With `launcher`
 /// (macOS, opt-in while the launcher is dormant) the launchd job runs the
 /// stable launcher installed next to x0xd, with its trial authority (#1379).
@@ -2049,7 +2199,9 @@ pub async fn autostart(name: Option<&str>, launcher: bool, cli: Option<&Path>) -
         }
 
         println!("Autostart enabled (systemd user service)");
-        println!("  systemctl --user start x0xd");
+        // #2660: start the unit, or move a plain background daemon under it,
+        // instead of only printing a hint.
+        linux_autostart_start_or_take_over(name).await?;
         println!("  systemctl --user status x0xd");
         println!("  systemctl --user stop x0xd");
     }
@@ -3615,6 +3767,82 @@ fn find_x0xd() -> Result<std::path::PathBuf> {
     }
 
     anyhow::bail!("x0xd not found. Install it or ensure it's in the same directory as x0x.")
+}
+
+#[cfg(test)]
+mod linux_autostart_followup_tests {
+    use super::*;
+
+    #[test]
+    fn no_daemon_starts_the_unit() {
+        assert_eq!(
+            linux_autostart_followup(false, None),
+            LinuxAutostartFollowup::StartUnit
+        );
+        assert_eq!(
+            linux_autostart_followup(false, Some(true)),
+            LinuxAutostartFollowup::StartUnit
+        );
+    }
+
+    #[test]
+    fn plain_daemon_is_taken_over() {
+        assert_eq!(
+            linux_autostart_followup(true, Some(false)),
+            LinuxAutostartFollowup::TakeOverPlainDaemon
+        );
+    }
+
+    #[test]
+    fn supervised_daemon_is_left_running() {
+        assert_eq!(
+            linux_autostart_followup(true, Some(true)),
+            LinuxAutostartFollowup::AlreadyManaged
+        );
+    }
+
+    #[test]
+    fn reachable_but_supervision_unknown_is_taken_over() {
+        assert_eq!(
+            linux_autostart_followup(true, None),
+            LinuxAutostartFollowup::TakeOverPlainDaemon
+        );
+    }
+
+    #[test]
+    fn fallback_wait_treats_only_a_proven_free_lock_as_free() {
+        use crate::cli::commands::lifecycle::LinuxLockState;
+        assert!(linux_autostart_fallback_done(false, LinuxLockState::Free));
+        assert!(!linux_autostart_fallback_done(true, LinuxLockState::Free));
+        // #2660 review: an uncheckable lock is not free.
+        assert!(!linux_autostart_fallback_done(
+            false,
+            LinuxLockState::Unknown
+        ));
+        assert!(!linux_autostart_fallback_done(
+            false,
+            LinuxLockState::Held { holder: Some(41) }
+        ));
+        assert!(!linux_autostart_fallback_done(
+            false,
+            LinuxLockState::Held { holder: None }
+        ));
+    }
+
+    #[test]
+    fn linux_autostart_no_longer_only_prints_the_start_hint() {
+        let source = include_str!("service.rs");
+        let linux_branch = source
+            .split("let unit_path = unit_dir.join(\"x0xd.service\");")
+            .nth(1)
+            .and_then(|rest| rest.split("#[cfg(target_os = \"macos\")]").next())
+            .unwrap_or_default();
+        assert!(
+            linux_branch.contains("linux_autostart_start_or_take_over(name).await?"),
+            "Linux autostart starts or takes over the daemon"
+        );
+        assert!(!linux_branch.contains("println!(\"  systemctl --user start x0xd\")"));
+    }
 }
 
 #[cfg(test)]
