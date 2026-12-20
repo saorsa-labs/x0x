@@ -2438,6 +2438,18 @@ ACK's return transport, not the payload's route or whether a human read it.
 It is omitted for v1/non-durable ACKs, publish-only responses, and unknown
 ingress; absence is not evidence that a particular transport was used.
 
+A durable send (`require_durable_app_ack`, the default) to another agent is
+published to that agent's gossip inbox by design, even when a live direct
+connection to the recipient exists, so a successful durable send reports
+`path: "gossip_inbox"`. That value says nothing about whether a direct
+connection exists. A send to the local agent reports `path: "loopback"`.
+`prefer_raw_quic_if_connected` does not change this; it selects the raw-QUIC
+fast path only for non-durable sends (`require_durable_app_ack: false`). When
+a live direct connection exists, the recipient can still return the durable
+ACK over it, which is reported as `observed_ack_ingress: "direct_typed"`;
+`"subscription"` means the ACK came back through the gossip inbox
+subscription (#2653).
+
 ### Direct send error codes
 
 `/direct/send` failures answer with
