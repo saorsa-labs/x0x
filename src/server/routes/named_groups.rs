@@ -28048,9 +28048,62 @@ where
     }
 }
 
+/// #2410: the verified author of a TreeKEM application ciphertext that
+/// `treekem_group_decrypt_for_actor` has already decrypted (decryption checks
+/// the sender leaf's signature over the envelope).
+///
+/// `sender_keys` is the sender leaf's stable public key pair, read from the
+/// same group instance and epoch that verified the ciphertext while its lock
+/// was still held, so a later leaf reuse cannot rename the sender. The author
+/// is the local agent when the keys are our own leaf's, otherwise the single
+/// roster member whose committed KeyPackage (hash-checked, as for removals)
+/// carries the same key pair. Returns `None` when no member or more than one
+/// matches.
+async fn treekem_history_author(
+    state: &AppState,
+    group_id_hex: &str,
+    sender_keys: Option<(Vec<u8>, Vec<u8>)>,
+    own_keys: Option<(Vec<u8>, Vec<u8>)>,
+) -> Option<String> {
+    let sender_keys = sender_keys?;
+    if own_keys.as_ref() == Some(&sender_keys) {
+        return Some(hex::encode(state.agent.agent_id().as_bytes()));
+    }
+    let roster: Vec<(String, String)> = {
+        let groups = state.named_groups.read().await;
+        let (_, info) = crate::server::resolve_group_entry_locked(&groups, group_id_hex)?;
+        info.members_v2
+            .values()
+            .filter_map(|member| {
+                current_member_treekem_key_package(member)
+                    .map(|kp_b64| (member.agent_id.clone(), kp_b64))
+            })
+            .collect()
+    };
+    let mut found: Option<String> = None;
+    for (agent_id, kp_b64) in roster {
+        let Ok(bytes) = BASE64.decode(&kp_b64) else {
+            continue;
+        };
+        let Ok(kp) = postcard::from_bytes::<saorsa_mls::KeyPackage>(&bytes) else {
+            continue;
+        };
+        if kp.verifying_key == sender_keys.0 && kp.agreement_key == sender_keys.1 {
+            match &found {
+                Some(prev) if prev != &agent_id => return None,
+                _ => found = Some(agent_id),
+            }
+        }
+    }
+    found
+}
+
 /// Record MLS-group plaintext obtained via a local secure-surface call
-/// (ADR-0023 §3/§4): `provenance = LocalAppDecrypt`, author
-/// unattributed for owner sends. Rider sends carry the signed
+/// (ADR-0023 §3/§4): `provenance = LocalAppDecrypt`. `owner_author` is the
+/// verified agent behind an owner row (#2410): the local agent for rows this
+/// daemon encrypted, or the TreeKEM sender whose leaf signed a decrypted
+/// ciphertext; `None` when no verified sender is known (GSS shared-key
+/// decrypts). Rider sends carry the signed
 /// [`MlsRiderAttribution`] (author = the certified sub-agent, signed
 /// artifact + signature + context stored for offline re-verification).
 /// `msg_id` is the v2 group+epoch helper so identical plaintext in two
@@ -28062,6 +28115,7 @@ fn record_mls_history(
     direction: x0x::history::Direction,
     epoch: u64,
     attribution: Option<&MlsRiderAttribution>,
+    owner_author: Option<&str>,
 ) -> Option<[u8; 32]> {
     let history = state.agent.history()?;
     if plaintext.is_empty() {
@@ -28075,7 +28129,14 @@ fn record_mls_history(
     let now = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
     let (author_agent, signed_artifact, signature, sig_context, msg_id, author_pubkey) =
         match attribution {
-            None => (None, None, None, None, None, None),
+            None => (
+                owner_author.map(str::to_string),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
             Some(att) => {
                 // With a signed rider attribution the row is NON-opaque (see
                 // `HistoryRecord::validate`) and the msg_id is the canonical
@@ -44512,6 +44573,7 @@ async fn treekem_group_encrypt_for_actor(
         Ok(attribution) => attribution,
         Err(resp) => return resp,
     };
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
     let recorded_msg_id = record_mls_history(
         state,
         stable_group_id.unwrap_or(group_id_hex),
@@ -44519,6 +44581,7 @@ async fn treekem_group_encrypt_for_actor(
         x0x::history::Direction::Outbound,
         epoch,
         attribution.as_ref(),
+        Some(&local_hex),
     );
     secure_group_effect_response_after_terminality_recheck(
         state,
@@ -44639,7 +44702,13 @@ async fn treekem_group_decrypt_for_actor(
         }
     }
     let epoch = guard.epoch();
+    let sender_keys = x0x::mls::TreeKemMlsGroup::ciphertext_sender_leaf(&ciphertext)
+        .and_then(|leaf| guard.leaf_public_keys(leaf));
+    let own_keys = guard
+        .own_leaf()
+        .and_then(|leaf| guard.leaf_public_keys(leaf));
     drop(guard);
+    let author = treekem_history_author(state, group_id_hex, sender_keys, own_keys).await;
     record_mls_history(
         state,
         stable_group_id.unwrap_or(group_id_hex),
@@ -44647,6 +44716,7 @@ async fn treekem_group_decrypt_for_actor(
         x0x::history::Direction::Inbound,
         epoch,
         None,
+        author.as_deref(),
     );
     secure_group_effect_response_after_terminality_recheck(
         state,
@@ -44955,6 +45025,7 @@ pub(in crate::server) async fn secure_group_encrypt(
     {
         return resp;
     }
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
     let recorded_msg_id = record_mls_history(
         state.as_ref(),
         &group_id_clone,
@@ -44962,6 +45033,7 @@ pub(in crate::server) async fn secure_group_encrypt(
         x0x::history::Direction::Outbound,
         epoch,
         attribution.as_ref(),
+        Some(&local_hex),
     );
     secure_group_effect_response_after_terminality_recheck(
         state.as_ref(),
@@ -45650,6 +45722,8 @@ pub(in crate::server) async fn secure_group_decrypt(
                 &plaintext,
                 x0x::history::Direction::Inbound,
                 req.secret_epoch,
+                None,
+                // GSS shared-key ciphertext carries no sender proof (#2410).
                 None,
             );
             secure_group_effect_response_after_terminality_recheck(
@@ -74956,6 +75030,226 @@ pub(in crate::server) mod tests {
         );
         // Owner sends (no provenance) are unaffected: Ok(None).
         assert!(sign_mls_rider_attribution_with(None, "g", 7, b"ct", &kp, failing).is_ok());
+    }
+
+    async fn issue2410_rows(
+        state: &Arc<AppState>,
+        stable_group_id: &str,
+    ) -> Result<Vec<(Option<String>, x0x::history::Direction, Vec<u8>)>> {
+        let history = state
+            .agent
+            .history()
+            .ok_or_else(|| anyhow::anyhow!("history store missing"))?;
+        for _ in 0..40 {
+            let rows = history
+                .store()
+                .query(&x0x::history::HistoryQuery {
+                    scope: Some(x0x::history::Scope::Group(stable_group_id.to_string())),
+                    ..Default::default()
+                })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if !rows.is_empty() {
+                return Ok(rows
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.record.author_agent.clone(),
+                            r.record.direction,
+                            r.record.payload.clone(),
+                        )
+                    })
+                    .collect());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Ok(Vec::new())
+    }
+
+    fn issue2410_owner() -> axum::Extension<crate::server::rider_auth::ActorContext> {
+        axum::Extension(crate::server::rider_auth::ActorContext::Owner { durable: true })
+    }
+
+    /// #2410: the owner's own secure/encrypt row names the local agent.
+    #[tokio::test]
+    async fn issue2410_owner_secure_encrypt_records_local_author() -> Result<()> {
+        let (state, _dir) = secure_endpoint_test_state().await?;
+        let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let group_id = "cd".repeat(16);
+        let stable = "issue2410-gss-encrypt";
+        install_secure_endpoint_group(&state, &group_id, stable, x0x::mls::SecureGroupPlane::Gss)
+            .await;
+        let (status, body) = secure_group_encrypt(
+            State(Arc::clone(&state)),
+            Path(group_id.clone()),
+            issue2410_owner(),
+            Json(SecureEncryptRequest {
+                payload_b64: BASE64.encode(b"issue2410 gss owner plaintext"),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "encrypt: {body:?}");
+        let rows = issue2410_rows(&state, stable).await?;
+        assert_eq!(rows.len(), 1, "one row: {rows:?}");
+        assert_eq!(rows[0].0.as_deref(), Some(local_hex.as_str()), "{rows:?}");
+        assert_eq!(rows[0].1, x0x::history::Direction::Outbound);
+        Ok(())
+    }
+
+    /// #2410: the owner's own secure/send row names the local agent.
+    #[tokio::test]
+    async fn issue2410_owner_secure_send_records_local_author() -> Result<()> {
+        let (state, _dir) = secure_endpoint_test_state().await?;
+        let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let group_id = "ce".repeat(16);
+        let stable = "issue2410-treekem-send";
+        install_treekem_endpoint_group(&state, &group_id, stable).await?;
+        let (status, body) = secure_group_send(
+            State(Arc::clone(&state)),
+            Path(group_id.clone()),
+            issue2410_owner(),
+            Json(SecureSendRequest {
+                body: "issue2410 send body".to_string(),
+                mentions: Vec::new(),
+            }),
+        )
+        .await;
+        let rows = issue2410_rows(&state, stable).await?;
+        assert_eq!(
+            rows.len(),
+            1,
+            "one row (send status {status}): {rows:?} {body:?}"
+        );
+        assert_eq!(rows[0].0.as_deref(), Some(local_hex.as_str()), "{rows:?}");
+        assert_eq!(rows[0].1, x0x::history::Direction::Outbound);
+        Ok(())
+    }
+
+    /// #2410: an inbound TreeKEM decrypt records the verified sender, both
+    /// for another member (via its roster KeyPackage) and for our own leaf.
+    #[tokio::test]
+    async fn issue2410_treekem_decrypt_records_verified_sender() -> Result<()> {
+        let (state, _dir) = secure_endpoint_test_state().await?;
+        let local_id = state.agent.agent_id();
+        let local_hex = hex::encode(local_id.as_bytes());
+        let group_id = "cf".repeat(16);
+        let stable = "issue2410-treekem-decrypt";
+        install_treekem_endpoint_group(&state, &group_id, stable).await?;
+
+        let peer_id = x0x::identity::AgentKeypair::generate()?.agent_id();
+        let peer_hex = hex::encode(peer_id.as_bytes());
+        let prepared = x0x::mls::TreeKemMlsGroup::prepare_member(peer_id, &[4; 32])?;
+        let peer_kp_b64 = BASE64.encode(prepared.key_package_bytes());
+        let peer = {
+            let map = state.treekem_groups.read().await;
+            let mut creator = map.get(&group_id).expect("treekem group").lock().await;
+            let added = creator.add_member(peer_id, prepared.key_package_bytes())?;
+            drop(creator);
+            let mut peer = x0x::mls::TreeKemMlsGroup::join_from_welcome(prepared, &added.welcome)?;
+            let ct_peer = peer.encrypt_message(b"issue2410 from peer")?;
+            let ct_own = {
+                let mut creator = map.get(&group_id).expect("treekem group").lock().await;
+                creator.encrypt_message(b"issue2410 from self")?
+            };
+            (ct_peer, ct_own)
+        };
+        let (ct_peer, ct_own) = peer;
+        {
+            let mut groups = state.named_groups.write().await;
+            let info = groups.get_mut(&group_id).expect("group info");
+            info.add_member(
+                peer_hex.clone(),
+                x0x::groups::GroupRole::Member,
+                Some(local_hex.clone()),
+                None,
+            );
+            info.set_member_treekem_key_package(&peer_hex, peer_kp_b64);
+        }
+
+        for (ct, want, plain) in [
+            (&ct_peer, peer_hex.as_str(), &b"issue2410 from peer"[..]),
+            (&ct_own, local_hex.as_str(), &b"issue2410 from self"[..]),
+        ] {
+            let (status, body) = secure_group_decrypt(
+                State(Arc::clone(&state)),
+                Path(group_id.clone()),
+                issue2410_owner(),
+                Json(SecureDecryptRequest {
+                    ciphertext_b64: BASE64.encode(ct),
+                    nonce_b64: String::new(),
+                    secret_epoch: 0,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "decrypt: {body:?}");
+            let mut rows = Vec::new();
+            for _ in 0..40 {
+                rows = issue2410_rows(&state, stable).await?;
+                if rows.iter().any(|r| r.2 == plain) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let row = rows
+                .iter()
+                .find(|r| r.2 == plain)
+                .unwrap_or_else(|| panic!("row missing: {rows:?}"));
+            assert_eq!(row.0.as_deref(), Some(want), "{rows:?}");
+            assert_eq!(row.1, x0x::history::Direction::Inbound);
+        }
+        Ok(())
+    }
+
+    /// #2410: a GSS shared-key decrypt cannot authenticate a sender, so the
+    /// inbound row stays unattributed. The ciphertext is built directly from
+    /// the group secret so no outbound row shares its msg_id.
+    #[tokio::test]
+    async fn issue2410_gss_decrypt_stays_unattributed() -> Result<()> {
+        use chacha20poly1305::aead::{Aead, KeyInit};
+        let (state, _dir) = secure_endpoint_test_state().await?;
+        let group_id = "d0".repeat(16);
+        let stable = "issue2410-gss-decrypt";
+        install_secure_endpoint_group(&state, &group_id, stable, x0x::mls::SecureGroupPlane::Gss)
+            .await;
+        let key = x0x::groups::GroupInfo::derive_message_key(&[9; 32], 7, stable);
+        let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let nonce_bytes = [5u8; 12];
+        let aad = format!("x0x.group.secure|{stable}|7");
+        let plaintext = b"issue2410 gss inbound";
+        let ciphertext = cipher
+            .encrypt(
+                chacha20poly1305::Nonce::from_slice(&nonce_bytes),
+                chacha20poly1305::aead::Payload {
+                    msg: plaintext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (status, body) = secure_group_decrypt(
+            State(Arc::clone(&state)),
+            Path(group_id.clone()),
+            issue2410_owner(),
+            Json(SecureDecryptRequest {
+                ciphertext_b64: BASE64.encode(&ciphertext),
+                nonce_b64: BASE64.encode(nonce_bytes),
+                secret_epoch: 7,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "decrypt: {body:?}");
+        let mut rows = Vec::new();
+        for _ in 0..40 {
+            rows = issue2410_rows(&state, stable).await?;
+            if !rows.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(rows.len(), 1, "one inbound row: {rows:?}");
+        assert_eq!(rows[0].2, plaintext.to_vec());
+        assert_eq!(rows[0].1, x0x::history::Direction::Inbound);
+        assert_eq!(rows[0].0, None, "GSS inbound row must stay unattributed");
+        Ok(())
     }
 
     async fn install_treekem_endpoint_group(

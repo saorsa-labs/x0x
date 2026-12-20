@@ -497,6 +497,34 @@ impl TreeKemMlsGroup {
             .map(|ct| ct.epoch)
     }
 
+    /// The sender leaf an encoded application ciphertext names, or `None`
+    /// when the bytes do not decode (#2410). The leaf is bound by the
+    /// sender's signature, which `decrypt_message` verifies, so call
+    /// this only for a ciphertext that decrypted successfully.
+    #[must_use]
+    pub(crate) fn ciphertext_sender_leaf(ciphertext: &[u8]) -> Option<u32> {
+        decode::<ApplicationCiphertext>(ciphertext, "ciphertext")
+            .ok()
+            .map(|ct| ct.sender_leaf)
+    }
+
+    /// The stable public key pair (signature verifying key, KEM agreement
+    /// key) of the member at `leaf`, or `None` for a blanked or out-of-range
+    /// leaf. TreeKEM matches leaves on this pair (#2410).
+    #[must_use]
+    pub(crate) fn leaf_public_keys(&self, leaf: u32) -> Option<(Vec<u8>, Vec<u8>)> {
+        Some((
+            self.inner.leaf_verifying_key(leaf)?,
+            self.inner.leaf_agreement_key(leaf)?,
+        ))
+    }
+
+    /// This instance's own leaf index, if it still holds one.
+    #[must_use]
+    pub(crate) fn own_leaf(&self) -> Option<u32> {
+        self.inner.own_leaf()
+    }
+
     /// The group's current epoch.
     #[must_use]
     pub fn epoch(&self) -> u64 {
