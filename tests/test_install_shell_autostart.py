@@ -851,6 +851,128 @@ class InstallShellRcFileTests(unittest.TestCase):
             self.assertEqual(shell_rc_file("Linux", "/bin/bash", home), f"{home}/.bashrc")
 
 
+def run_path_advice(os_name: str, shell: str, home: Path) -> str:
+    """Run install.sh's path_advice() (with shell_rc_file() and the #2699
+    helper) on its own, with OS, SHELL, HOME and BIN set and ~/.local/bin
+    absent from PATH, so the advice text is tested without a fake install.
+    Stdout is a pipe, so there is never a terminal prompt."""
+    text = INSTALL_SH.read_text(encoding="utf-8")
+    start = text.index("shell_rc_file() {")
+    end = text.index("\n}\n", text.index("path_advice() {")) + 3
+    script = f'{text[start:end]}\nOS="$1"\npath_advice\n'
+    result = subprocess.run(
+        ["sh", "-c", script, "sh", os_name],
+        env={
+            "HOME": str(home),
+            "SHELL": shell,
+            "PATH": os.environ["PATH"],
+            "BIN": str(home / ".local" / "bin"),
+        },
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    return result.stdout
+
+
+UBUNTU_PROFILE = (
+    '# ~/.profile: executed by the command interpreter for login shells.\n'
+    'if [ -d "$HOME/.local/bin" ] ; then\n'
+    '    PATH="$HOME/.local/bin:$PATH"\n'
+    "fi\n"
+)
+UBUNTU_BASHRC = "case $- in\n    *i*) ;;\n    *) return;;\nesac\n"
+
+
+class InstallPathAdviceLinuxBashTests(unittest.TestCase):
+    """#2699: on Linux bash, when the login startup file already adds
+    ~/.local/bin, the installer must not advise appending the PATH line to
+    ~/.bashrc, which non-interactive shells never read to the end."""
+
+    EXPORT = '    export PATH="$HOME/.local/bin:$PATH"'
+
+    def test_linux_bash_profile_with_local_bin_does_not_advise_bashrc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            (home / ".profile").write_text(UBUNTU_PROFILE, encoding="utf-8")
+            (home / ".bashrc").write_text(UBUNTU_BASHRC, encoding="utf-8")
+            out = run_path_advice("Linux", "/bin/bash", home)
+            self.assertIn(self.EXPORT, out)
+            self.assertIn("A new login shell will find x0x", out)
+            self.assertIn("This shell still needs the export above.", out)
+            self.assertNotIn(".bashrc", out)
+            self.assertNotIn("To keep it, add that line", out)
+            self.assertEqual(
+                (home / ".bashrc").read_text(encoding="utf-8"), UBUNTU_BASHRC
+            )
+
+    def test_linux_bash_without_profile_local_bin_still_names_bashrc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            (home / ".profile").write_text("export A=1\n", encoding="utf-8")
+            out = run_path_advice("Linux", "/bin/bash", home)
+            self.assertIn(f"To keep it, add that line to {home}/.bashrc.", out)
+            self.assertNotIn("new login shell", out)
+
+    def test_linux_bash_with_no_profile_still_names_bashrc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            out = run_path_advice("Linux", "/bin/bash", home)
+            self.assertIn(f"To keep it, add that line to {home}/.bashrc.", out)
+
+    def test_linux_bash_profile_shadowed_by_bash_profile_without_local_bin(self) -> None:
+        # bash login shells read ~/.bash_profile instead of ~/.profile, so a
+        # ~/.profile entry does not help when ~/.bash_profile lacks it.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            (home / ".profile").write_text(UBUNTU_PROFILE, encoding="utf-8")
+            (home / ".bash_profile").write_text("export A=1\n", encoding="utf-8")
+            out = run_path_advice("Linux", "/bin/bash", home)
+            self.assertIn(f"To keep it, add that line to {home}/.bashrc.", out)
+            self.assertNotIn("new login shell", out)
+
+    def test_linux_zsh_path_advice_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            (home / ".profile").write_text(UBUNTU_PROFILE, encoding="utf-8")
+            out = run_path_advice("Linux", "/usr/bin/zsh", home)
+            self.assertIn(f"To keep it, add that line to {home}/.zshrc.", out)
+            self.assertNotIn("new login shell", out)
+
+    def test_macos_bash_path_advice_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            (home / ".profile").write_text(UBUNTU_PROFILE, encoding="utf-8")
+            out = run_path_advice("Darwin", "/bin/bash", home)
+            self.assertIn(f"{home}/.profile already mentions ~/.local/bin", out)
+            self.assertNotIn("new login shell", out)
+
+    def test_bin_already_on_path_prints_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            (home / ".profile").write_text(UBUNTU_PROFILE, encoding="utf-8")
+            text = INSTALL_SH.read_text(encoding="utf-8")
+            start = text.index("shell_rc_file() {")
+            end = text.index("\n}\n", text.index("path_advice() {")) + 3
+            script = f'{text[start:end]}\nOS=Linux\npath_advice\n'
+            bin_dir = home / ".local" / "bin"
+            result = subprocess.run(
+                ["sh", "-c", script],
+                env={
+                    "HOME": str(home),
+                    "SHELL": "/bin/bash",
+                    "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                    "BIN": str(bin_dir),
+                },
+                text=True,
+                capture_output=True,
+                timeout=10,
+                check=True,
+            )
+            self.assertEqual(result.stdout, "")
+
+
 MACOS_PLATFORM = "macos-arm64"
 MACOS_TARGET_TRIPLE = "aarch64-apple-darwin"
 TRUSTED_APPLE_TEAM_ID = "2CXD4KLQZG"

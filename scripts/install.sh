@@ -905,6 +905,26 @@ shell_rc_file() {
     esac
 }
 
+# True when this is Linux bash and the login startup file bash reads first
+# (the first of ~/.bash_profile, ~/.bash_login and ~/.profile that exists)
+# already adds ~/.local/bin. Ubuntu's default ~/.profile does, and its
+# default ~/.bashrc returns early for non-interactive shells, so a line
+# appended to ~/.bashrc never runs for agent shells such as bash -lc (#2699).
+linux_bash_login_profile_has_local_bin() {
+    [ "$OS" = "Linux" ] || return 1
+    [ "${SHELL##*/}" = "bash" ] || return 1
+    for f in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+        if [ -f "$f" ]; then
+            if grep -F '.local/bin' "$f" >/dev/null 2>&1; then
+                return 0
+            else
+                return 1
+            fi
+        fi
+    done
+    return 1
+}
+
 # PATH advice goes last so it is not scrolled away. When stdout is a
 # terminal and /dev/tty can be read (curl | sh leaves stdin on the pipe),
 # offer to append the line to the shell's startup file; the default is no.
@@ -921,6 +941,13 @@ path_advice() {
     echo ""
     if [ -z "$RC_FILE" ]; then
         echo "Add that line to your shell's startup file to keep it."
+        return 0
+    fi
+    if linux_bash_login_profile_has_local_bin; then
+        # #2699: a new login shell already finds x0x; do not advise appending
+        # to ~/.bashrc, and never offer to write it.
+        echo "A new login shell will find x0x, because your login startup file already adds \$HOME/.local/bin."
+        echo "This shell still needs the export above."
         return 0
     fi
     if [ -f "$RC_FILE" ] && grep -F '.local/bin' "$RC_FILE" >/dev/null 2>&1; then
