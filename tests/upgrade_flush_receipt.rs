@@ -92,13 +92,28 @@ macro_rules! flush_receipt_regression_tests {
                 .unwrap();
                 writer.write_all(b"before upgrade").unwrap();
                 let binding = Binding::new(uuid::Uuid::new_v4().to_string(), 1, &"plan").unwrap();
-                let result =
-                    acknowledge_with_limit(&root, binding, || Ok(()), Duration::from_millis(500));
+                // #2606: the journal write/fsync and the hook's log barrier
+                // run before the hook sets called, and on a loaded runner
+                // they can outlast a 500 ms budget. The hook then returns
+                // early and called stays false although the receipt was
+                // correctly refused. Use the shared 5 s test budget of the
+                // sibling overrun fixtures (#1972). The Deadline case still
+                // sleeps until deadline + 20 ms, so it still overruns after
+                // the hook.
+                let result = acknowledge_with_limit(
+                    &root,
+                    binding,
+                    || Ok(()),
+                    crate::upgrade::shutdown_flush::TEST_OVERRUN_LIMIT,
+                );
                 owner.join_workers();
-                assert!(result.is_err(), "fault must refuse the receipt");
+                assert!(
+                    result.is_err(),
+                    "fault must refuse the receipt, got {result:?}"
+                );
                 assert!(
                     called.load(Ordering::SeqCst),
-                    "hook must complete its log barrier"
+                    "hook must complete its log barrier; flush result: {result:?}"
                 );
                 assert!(root.join("upgrade-flush-rollback.json").is_file());
                 writer.write_all(b"after rollback").unwrap();
