@@ -5348,7 +5348,14 @@ impl InboxPipeline {
     ///
     /// Ordering is normative and implemented in exactly this order:
     /// per-logical-request lock → replay-cache binding check →
-    /// durable-history lookup → dispatch → `record_committed` awaited → ACK.
+    /// durable-history lookup → `record_committed` awaited → dispatch → ACK.
+    ///
+    /// The commit precedes dispatch so a retry can never find a dispatched
+    /// request without its row (#2742): a receiver that stops before the
+    /// commit has dispatched nothing, and one that stops after it answers the
+    /// retry from the row. A stop between the commit and the dispatch leaves
+    /// the row with no live frame; `/history` and backfill are the recovery
+    /// path, as for any consumer that was not connected.
     ///
     /// Every failure below withholds the ACK. A withheld ACK costs the sender
     /// a timeout; a premature ACK costs it a lost message it was told had
@@ -5786,32 +5793,16 @@ impl InboxPipeline {
         let request_id_hex = hex::encode(request_id);
         let msg_id_hex = hex::encode(record.msg_id);
 
-        // 4. Dispatch.
-        self.dm
-            .handle_incoming_classified(
-                sender_machine_id,
-                sender_agent_id,
-                application_payload.clone(),
-                origin_authenticated,
-                Some(decision),
-                // Gossip-inbox deliveries carry no point-to-point transport
-                // observation (issue #120).
-                None,
-                Some(request_id_hex),
-                Some(msg_id_hex),
-                false,
-            )
-            .await;
-
-        // 5. Commit awaited. This is the step the v2 receipt is actually
-        //    about: the ACK below may not exist unless this returned.
-        match history.record_committed(record).await {
-            Ok(outcome) if exact_durable_history_outcome(outcome) => {}
+        // 4. Commit awaited, before any dispatch. The ACK below may not
+        //    exist unless this returned, and neither may the live frame: a
+        //    failed commit leaves nothing for a retry to duplicate.
+        let committed = match history.record_committed(record).await {
+            Ok(outcome) if exact_durable_history_outcome(outcome) => outcome,
             Ok(outcome) => {
                 tracing::warn!(
                     target: "dm.trace",
                     stage = "inbound_durable_commit_inexact",
-                    request_id = %hex::encode(request_id),
+                    request_id = %request_id_hex,
                     ?outcome,
                     "v2 ACK withheld: history commit did not yield exactly one durable row"
                 );
@@ -5821,12 +5812,43 @@ impl InboxPipeline {
                 tracing::warn!(
                     target: "dm.trace",
                     stage = "inbound_durable_commit_failed",
-                    request_id = %hex::encode(request_id),
+                    request_id = %request_id_hex,
                     %error,
                     "v2 ACK withheld: durable history commit failed"
                 );
                 return DurableAckDecision::Withheld("commit_failed");
             }
+        };
+
+        // 5. Dispatch, only for the row this call inserted. `Duplicate` means
+        //    these envelope bytes were already committed by an earlier
+        //    delivery whose row predates the logical-request columns, so the
+        //    step-3 lookup could not see it; it is acknowledged from that row
+        //    like any other committed request (#2733).
+        if committed == crate::history::InsertOutcome::Inserted {
+            self.dm
+                .handle_incoming_classified(
+                    sender_machine_id,
+                    sender_agent_id,
+                    application_payload,
+                    origin_authenticated,
+                    Some(decision),
+                    // Gossip-inbox deliveries carry no point-to-point transport
+                    // observation (issue #120).
+                    None,
+                    Some(request_id_hex),
+                    Some(msg_id_hex),
+                    false,
+                )
+                .await;
+        } else {
+            tracing::debug!(
+                target: "dm.trace",
+                stage = "inbound_durable_commit_duplicate_not_dispatched",
+                request_id = %request_id_hex,
+                msg_id = %msg_id_hex,
+                sender = %hex::encode(sender_agent_id.as_bytes()),
+            );
         }
 
         // Publish the completion into the replay cache before acknowledging,
@@ -14417,6 +14439,366 @@ pub(crate) mod tests {
         assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
         let history = harness.pipeline.history.clone().expect("history handle");
         assert_eq!(committed_rows(&history, &sender, 0xE8).len(), 1);
+    }
+
+    // ── #2742: receiver crash boundaries on the durable (v2) path ─────────
+
+    fn drain_live(
+        receiver: &mut crate::direct::DirectMessageReceiver,
+    ) -> Vec<crate::direct::DirectMessage> {
+        let mut frames = Vec::new();
+        while let Some(frame) = receiver.try_recv() {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// Live dispatches counted per `(request_id, msg_id)`; a count above one
+    /// is a duplicate dispatch of one logical request.
+    fn classify_dispatches(
+        label: &str,
+        frames: &[crate::direct::DirectMessage],
+    ) -> std::collections::BTreeMap<(String, String), usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for frame in frames {
+            let key = (
+                frame.request_id().unwrap_or("-").to_string(),
+                frame.msg_id().unwrap_or("-").to_string(),
+            );
+            *counts.entry(key).or_insert(0_usize) += 1;
+        }
+        for ((request_id, msg_id), count) in &counts {
+            let class = if *count == 1 { "single" } else { "DUPLICATE" };
+            println!(
+                "issue2742 classify [{label}] request_id={request_id} msg_id={msg_id} dispatches={count} class={class}"
+            );
+        }
+        if counts.is_empty() {
+            println!("issue2742 classify [{label}] no live dispatch");
+        }
+        counts
+    }
+
+    fn accepted_v2() -> DurableAckDecision {
+        DurableAckDecision::Acked {
+            protocol_version: DM_PROTOCOL_DURABLE_ACK,
+            accepted: true,
+        }
+    }
+
+    /// The receiver stops between dispatch and commit and the commit is lost:
+    /// the retry after the restart finds no row. Across both attempts the
+    /// request must reach subscribers exactly once, and never before its row.
+    #[tokio::test]
+    async fn issue2742_durable_stop_with_lost_commit_dispatches_exactly_once_across_restart() {
+        let sender = test_keypair();
+        let machine = MachineId([0xF1; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let envelope = signed_durable_envelope(&harness, &sender, machine, 0xF1, b"crash window");
+        let mut acks = watch_acks_to(&harness, &sender).await;
+
+        // The writer is gone, as it is for a process killed before the row
+        // reaches SQLite: this attempt can never commit.
+        service.shutdown().await;
+        assert_eq!(
+            deliver_durable(
+                &harness,
+                envelope.clone(),
+                b"crash window",
+                machine,
+                &sender
+            )
+            .await,
+            DurableAckDecision::Withheld("commit_failed")
+        );
+        let before_restart = drain_live(&mut harness.receiver);
+        assert_no_ack(&mut acks).await;
+
+        harness.pipeline.history = None;
+        harness.pipeline.cache = Arc::new(crate::dm::RecentDeliveryCache::with_defaults());
+        let _service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let history = harness.pipeline.history.clone().expect("history handle");
+        assert!(committed_rows(&history, &sender, 0xF1).is_empty());
+
+        assert_eq!(
+            deliver_durable(&harness, envelope, b"crash window", machine, &sender).await,
+            accepted_v2(),
+            "the retry commits and is acknowledged"
+        );
+        let after_restart = drain_live(&mut harness.receiver);
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        let rows = committed_rows(&history, &sender, 0xF1);
+        assert_eq!(rows.len(), 1);
+
+        let mut all = before_restart.clone();
+        all.extend(after_restart);
+        let counts = classify_dispatches("v2 lost commit", &all);
+        let key = (hex::encode([0xF1; 16]), hex::encode(rows[0].record.msg_id));
+        assert_eq!(
+            counts.get(&key).copied(),
+            Some(1),
+            "one logical request must be dispatched exactly once across the restart: {counts:?}"
+        );
+        assert_eq!(counts.len(), 1, "no other dispatch: {counts:?}");
+        assert!(
+            before_restart.is_empty(),
+            "nothing may be dispatched for a request whose commit failed"
+        );
+    }
+
+    /// Drive one durable delivery until its history row is committed and stop
+    /// there, before the delivery is polled again: the receiver "dies" between
+    /// the commit and whatever follows it. Returns the envelope when the stop
+    /// was reached, or `None` when the delivery finished first.
+    async fn stop_durable_delivery_once_committed(
+        harness: &InboxHarness,
+        live: &mut crate::direct::DirectMessageReceiver,
+        sender: &AgentKeypair,
+        machine: MachineId,
+        request_byte: u8,
+    ) -> Option<DmEnvelope> {
+        let history = harness.pipeline.history.clone().expect("history handle");
+        let envelope =
+            signed_durable_envelope(harness, sender, machine, request_byte, b"mid commit");
+        let mut in_flight = Box::pin(deliver_durable(
+            harness,
+            envelope.clone(),
+            b"mid commit",
+            machine,
+            sender,
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while committed_rows(&history, sender, request_byte).is_empty() {
+            let uncommitted = drain_live(live);
+            classify_dispatches("v2 stop at commit, row not yet committed", &uncommitted);
+            assert!(
+                uncommitted.is_empty(),
+                "a request must not be dispatched before its history row is committed"
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the durable commit never landed"
+            );
+            if futures::poll!(in_flight.as_mut()).is_ready() {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let at_stop = drain_live(live);
+        classify_dispatches("v2 stop at commit, at the stop", &at_stop);
+        assert!(
+            at_stop.is_empty(),
+            "a request must not be dispatched before the durable path resumes from its commit"
+        );
+        drop(in_flight);
+        Some(envelope)
+    }
+
+    /// The receiver stops after the commit landed and before the durable
+    /// path resumed from it. Nothing was dispatched by then. The retry after
+    /// the restart is acknowledged from the row with no live frame, and the
+    /// message is readable from history.
+    #[tokio::test]
+    async fn issue2742_durable_stop_between_commit_and_dispatch_keeps_row_and_emits_nothing() {
+        let sender = test_keypair();
+        let machine = MachineId([0xF2; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let mut live = harness.pipeline.dm.subscribe();
+
+        // The writer thread can, rarely, commit before the delivery first
+        // waits on it; that delivery completes normally and the next one is
+        // probed instead.
+        let mut stopped = None;
+        for request_byte in [0xF2_u8, 0xE2, 0xD2] {
+            let reached = stop_durable_delivery_once_committed(
+                &harness,
+                &mut live,
+                &sender,
+                machine,
+                request_byte,
+            )
+            .await;
+            if let Some(envelope) = reached {
+                stopped = Some((request_byte, envelope));
+                break;
+            }
+            drain_live(&mut live);
+        }
+        let (request_byte, envelope) =
+            stopped.expect("no durable delivery was observed waiting on its commit");
+
+        let _service = restart_inbox(&mut harness, service, DmRecording::Inherit).await;
+        let history = harness.pipeline.history.clone().expect("history handle");
+        let rows = committed_rows(&history, &sender, request_byte);
+        assert_eq!(rows.len(), 1, "the commit survived the stop");
+        assert_eq!(rows[0].record.payload, b"mid commit");
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        assert_eq!(
+            deliver_durable(&harness, envelope, b"mid commit", machine, &sender).await,
+            accepted_v2()
+        );
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        let after_restart = drain_live(&mut live);
+        classify_dispatches("v2 stop at commit, retry after restart", &after_restart);
+        assert!(
+            after_restart.is_empty(),
+            "a committed request is not re-emitted live (#2733)"
+        );
+        assert_eq!(committed_rows(&history, &sender, request_byte).len(), 1);
+    }
+
+    /// A row holding these envelope bytes without the logical-request
+    /// columns is invisible to the logical-request lookup. The commit
+    /// reports it as a duplicate, and the request is acknowledged from that
+    /// row without a second live frame.
+    #[tokio::test]
+    async fn issue2742_durable_commit_duplicate_is_acked_without_dispatch() {
+        let sender = test_keypair();
+        let machine = MachineId([0xF3; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let history = harness.pipeline.history.clone().expect("history handle");
+        let envelope = signed_durable_envelope(&harness, &sender, machine, 0xF3, b"legacy row");
+        let mut legacy = inbound_dm_history_record(
+            &envelope,
+            b"legacy row",
+            machine,
+            sender.public_key().as_bytes(),
+            false,
+        )
+        .expect("record")
+        .expect("durable class");
+        legacy.ingress_sender_agent = None;
+        legacy.logical_request_id = None;
+        assert_eq!(
+            history.record_committed(legacy).await.expect("legacy row"),
+            crate::history::InsertOutcome::Inserted
+        );
+        assert!(committed_rows(&history, &sender, 0xF3).is_empty());
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        assert_eq!(
+            deliver_durable(&harness, envelope, b"legacy row", machine, &sender).await,
+            accepted_v2()
+        );
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        let frames = drain_live(&mut harness.receiver);
+        classify_dispatches("v2 duplicate msg_id", &frames);
+        assert!(
+            frames.is_empty(),
+            "an already-committed envelope must not be dispatched again"
+        );
+    }
+
+    /// Evidence-busy withholds before the commit: no row, no live frame, no
+    /// ACK and no replay-cache entry. The retry is delivered exactly once.
+    #[tokio::test]
+    async fn issue2742_durable_evidence_busy_leaves_no_state_and_retry_dispatches_once() {
+        let sender = test_keypair();
+        let machine = MachineId([0xF4; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let history = harness.pipeline.history.clone().expect("history handle");
+        let envelope = signed_durable_envelope(&harness, &sender, machine, 0xF4, b"busy then ok");
+        let mut acks = watch_acks_to(&harness, &sender).await;
+
+        let busy = harness
+            .pipeline
+            .handle_payload_durable_with_busy(
+                envelope.clone(),
+                b"busy then ok".to_vec(),
+                TrustDecision::Accept,
+                true,
+                machine,
+                true,
+                sender.public_key().as_bytes().to_vec(),
+                false,
+            )
+            .await;
+        assert_eq!(busy, DurableAckDecision::Withheld("evidence_busy"));
+        assert!(drain_live(&mut harness.receiver).is_empty());
+        assert!(committed_rows(&history, &sender, 0xF4).is_empty());
+        assert!(harness
+            .pipeline
+            .cache
+            .lookup(&envelope.dedupe_key())
+            .is_none());
+        assert_no_ack(&mut acks).await;
+
+        assert_eq!(
+            deliver_durable(&harness, envelope, b"busy then ok", machine, &sender).await,
+            accepted_v2()
+        );
+        let frames = drain_live(&mut harness.receiver);
+        let counts = classify_dispatches("v2 evidence busy then retry", &frames);
+        assert_eq!(counts.values().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(committed_rows(&history, &sender, 0xF4).len(), 1);
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+    }
+
+    /// A durable typed route that cannot take the payload withholds and
+    /// leaves no replay-cache entry, so the retry reaches the handler, and
+    /// the handler sees the request exactly once.
+    #[tokio::test]
+    async fn issue2742_durable_typed_route_unavailable_withholds_and_retry_reaches_handler_once() {
+        let sender = test_keypair();
+        let machine = MachineId([0xF5; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history_with(&mut harness, DmRecording::Inherit);
+        let mut payload = b"X0X-KV-DELTA-V1\n".to_vec();
+        payload.extend_from_slice(b"{\"k\":2742}");
+        let envelope = signed_durable_envelope(&harness, &sender, machine, 0xF5, &payload);
+
+        let (closed_tx, closed_rx) = mpsc::channel::<DmTypedPayload>(1);
+        drop(closed_rx);
+        harness.pipeline.typed_payload_routes = vec![DmTypedPayloadRoute {
+            durable_completion: true,
+            prefix: b"X0X-KV-DELTA-V1\n".to_vec(),
+            sender: closed_tx,
+            validator: None,
+        }];
+        assert_eq!(
+            deliver_durable(&harness, envelope.clone(), &payload, machine, &sender).await,
+            DurableAckDecision::Withheld("typed_route_unavailable")
+        );
+        assert!(harness
+            .pipeline
+            .cache
+            .lookup(&envelope.dedupe_key())
+            .is_none());
+
+        let (tx, mut rx) = mpsc::channel::<DmTypedPayload>(8);
+        harness.pipeline.typed_payload_routes = vec![DmTypedPayloadRoute {
+            durable_completion: true,
+            prefix: b"X0X-KV-DELTA-V1\n".to_vec(),
+            sender: tx,
+            validator: None,
+        }];
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler_seen = Arc::clone(&seen);
+        let handler = tokio::spawn(async move {
+            while let Some(typed) = rx.recv().await {
+                handler_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(done) = typed.completion {
+                    let _ = done.send(Ok(DmTypedPayloadCompletion::Inserted));
+                }
+            }
+        });
+        assert_eq!(
+            deliver_durable(&harness, envelope.clone(), &payload, machine, &sender).await,
+            accepted_v2()
+        );
+        assert_eq!(
+            deliver_durable(&harness, envelope, &payload, machine, &sender).await,
+            accepted_v2(),
+            "a further retry is answered from the replay cache"
+        );
+        handler.abort();
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(drain_live(&mut harness.receiver).is_empty());
     }
 
     /// Validation "Receipts": a typed durable route keeps its own receipt
