@@ -1512,11 +1512,8 @@ pub(crate) const CLAUDE_DESKTOP_RESTART_NOTICE: &str = "Claude Desktop is runnin
 
 pub(crate) const CLAUDE_DESKTOP_INTEGRATE_HINT: &str = "Claude Desktop is running, and Claude integration was not fully installed in this plan-only run. Installing it needs the owner: ask them to run `x0x setup` in their own terminal, or run `x0x setup --integrate claude --yes` only if the owner asked for the Claude integration; then quit and reopen Claude Desktop once to load it.";
 
-/// Only the app bundle path identifies Claude Desktop: the Claude Code CLI uses
-/// the same executable names.
 fn process_line_is_claude_desktop(line: &str) -> bool {
     let line = line.trim();
-    // Case-sensitive: the Claude Code CLI ships in a lowercase `claude.app`.
     line.contains("/Claude.app/") || line.ends_with("/Claude.app")
 }
 
@@ -1524,9 +1521,6 @@ pub(crate) fn process_list_has_claude_desktop(list: &str) -> bool {
     list.lines().any(process_line_is_claude_desktop)
 }
 
-/// Only macOS is supported: Linux `ps -axo comm=` truncates to 15 chars without
-/// paths, and Windows `tasklist` prints bare image names, which cannot tell
-/// Claude Desktop from the Claude Code CLI (both `claude.exe`).
 fn list_running_processes() -> Option<String> {
     #[cfg(not(all(not(test), target_os = "macos")))]
     {
