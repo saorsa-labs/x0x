@@ -1514,11 +1514,12 @@ pub(crate) const CLAUDE_DESKTOP_RESTART_NOTICE: &str = "Claude Desktop is runnin
 
 /// Hint emitted on `--yes` / non-interactive plan-only runs when Claude
 /// integration was skipped for no consent while Claude Desktop is running.
-pub(crate) const CLAUDE_DESKTOP_INTEGRATE_HINT: &str = "Claude Desktop is running, and Claude integration was not installed in this plan-only run. Run interactive `x0x setup` or `x0x setup --integrate claude`, then quit and reopen Claude Desktop once to load it.";
+pub(crate) const CLAUDE_DESKTOP_INTEGRATE_HINT: &str = "Claude Desktop is running, and Claude integration was not fully installed in this plan-only run. Run interactive `x0x setup` or `x0x setup --integrate claude`, then quit and reopen Claude Desktop once to load it.";
 
-/// True when a process-list line (one executable path or name per line, as
-/// printed by macOS `ps -axo comm=` or Windows `tasklist`) belongs to the
-/// Claude Desktop app. The Claude Code CLI (`claude`) never matches.
+/// True when a process-list line (one executable path per line, as printed by
+/// macOS `ps -axo comm=`) belongs to the Claude Desktop app. A bare `claude` or
+/// `claude.exe` never matches: the Claude Code CLI uses the same names, so only
+/// a path identifies Claude Desktop.
 fn process_line_is_claude_desktop(line: &str) -> bool {
     let line = line.trim().trim_matches('"');
     if line.is_empty() {
@@ -1526,19 +1527,15 @@ fn process_line_is_claude_desktop(line: &str) -> bool {
     }
     let lower = line.to_ascii_lowercase();
     if lower.contains(".app/") || lower.ends_with(".app") {
-        // macOS bundle: match only the Claude app bundle, not helpers of others.
-        return lower.contains("/claude.app/") || lower.ends_with("/claude.app");
+        // Case-sensitive: the Claude Code CLI ships in a lowercase `claude.app`.
+        return line.contains("/Claude.app/") || line.ends_with("/Claude.app");
     }
     let base = lower
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(lower.as_str())
         .trim_end_matches(".exe");
-    base == "claude"
-        && (lower.contains("anthropicclaude")
-            || lower.contains("claude-desktop")
-            || lower.ends_with("claude.exe")
-            || lower.contains("/claude/claude"))
+    base == "claude" && (lower.contains("anthropicclaude") || lower.contains("claude-desktop"))
 }
 
 /// Pure check over process-list output.
@@ -1546,50 +1543,26 @@ pub(crate) fn process_list_has_claude_desktop(list: &str) -> bool {
     list.lines().any(process_line_is_claude_desktop)
 }
 
-/// Lists running processes on macOS and Windows, one executable per line.
-/// Other platforms (such as Linux, where `ps -axo comm=` truncates to 15 chars
-/// without paths) and subprocess errors return `None`.
+/// Lists running processes on macOS, one executable path per line. Subprocess
+/// errors and other platforms return `None`: Linux `ps -axo comm=` truncates to
+/// 15 chars without paths, and Windows `tasklist` prints bare image names, which
+/// cannot tell Claude Desktop from the Claude Code CLI (both `claude.exe`).
 fn list_running_processes() -> Option<String> {
-    #[cfg(not(all(not(test), any(target_os = "macos", windows))))]
+    #[cfg(not(all(not(test), target_os = "macos")))]
     {
         None
     }
-    #[cfg(all(not(test), any(target_os = "macos", windows)))]
+    #[cfg(all(not(test), target_os = "macos"))]
     {
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut c = Command::new("tasklist");
-            c.args(["/NH", "/FO", "CSV"]);
-            c
-        };
-        #[cfg(target_os = "macos")]
-        let mut cmd = {
-            let mut c = Command::new("ps");
-            c.args(["-axo", "comm="]);
-            c
-        };
-        let out = cmd
+        let out = Command::new("ps")
+            .args(["-axo", "comm="])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
             .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        #[cfg(windows)]
-        {
-            Some(
-                text.lines()
-                    .map(|l| l.split(',').next().unwrap_or("").trim_matches('"'))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-        }
-        #[cfg(target_os = "macos")]
-        {
-            Some(text.into_owned())
-        }
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 }
 
@@ -1600,8 +1573,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Whether the Claude Desktop app is running right now (macOS and Windows only;
-/// returns `false` on other platforms).
+/// Whether the Claude Desktop app is running right now (macOS only; returns
+/// `false` on other platforms).
 pub(crate) fn claude_desktop_running() -> bool {
     #[cfg(test)]
     if let Some(v) = CLAUDE_DESKTOP_TEST_OVERRIDE.with(|c| c.get()) {
@@ -2918,13 +2891,17 @@ mod tests {
     fn claude_desktop_detection_matches_desktop_app_only() {
         let mac = "/Applications/Claude.app/Contents/MacOS/Claude\n/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper\n/usr/local/bin/claude\n";
         assert!(process_list_has_claude_desktop(mac));
-        assert!(process_list_has_claude_desktop("\"claude.exe\""));
         assert!(process_list_has_claude_desktop(
             "C:\\Users\\alice\\AppData\\Local\\AnthropicClaude\\claude.exe"
         ));
         for other in [
             "/usr/local/bin/claude",
             "claude",
+            "claude.exe",
+            "\"claude.exe\"",
+            "C:\\Users\\alice\\.local\\bin\\claude.exe",
+            "/Users/alice/claude/claude",
+            "/Users/alice/Library/Application Support/Claude/claude-code/2.1.0/claude.app/Contents/MacOS/claude",
             "/Applications/Codex.app/Contents/MacOS/Codex",
             "/usr/bin/claude-helper",
             "",
