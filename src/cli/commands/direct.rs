@@ -244,9 +244,9 @@ pub async fn connections(client: &DaemonClient) -> Result<()> {
 
 fn is_receipt_pending_approval(resp: &serde_json::Value) -> bool {
     resp.get("reason").and_then(|v| v.as_str())
-        == Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+        == Some(x0x_api::dm_hints::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
         || resp.get("error").and_then(|v| v.as_str())
-            == Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+            == Some(x0x_api::dm_hints::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
 }
 
 pub(crate) fn format_receipt_for_text(
