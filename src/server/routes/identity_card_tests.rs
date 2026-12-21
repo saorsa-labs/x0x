@@ -6,7 +6,7 @@
 use super::*;
 use axum::body::to_bytes;
 use axum::http::Request;
-use axum::routing::get;
+use axum::routing::{get, post};
 use tower::ServiceExt;
 
 async fn card_test_state() -> (Arc<AppState>, tempfile::TempDir, String, String) {
@@ -66,8 +66,30 @@ async fn card_test_state() -> (Arc<AppState>, tempfile::TempDir, String, String)
 fn card_router(state: Arc<AppState>) -> axum::Router {
     axum::Router::new()
         .route("/agent/card", get(get_agent_card))
+        .route("/agent/card/import", post(import_agent_card))
+        .route("/onboard", get(crate::server::routes::onboard::get_onboard))
         .route("/.well-known/agent-card.json", get(get_a2a_agent_card))
         .with_state(state)
+}
+
+async fn post_json(
+    app: &axum::Router,
+    uri: &str,
+    payload: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::to_vec(&payload).expect("serialize json"),
+        ))
+        .expect("request");
+    let resp = app.clone().oneshot(req).await.expect("response");
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1 << 20).await.expect("body");
+    let json = serde_json::from_slice(&bytes).expect("json");
+    (status, json)
 }
 
 async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
@@ -193,4 +215,174 @@ async fn shared_card_no_addresses_omits_dial_addresses() {
         decoded.verify_signature().expect("sig verifies");
         assert!(decoded.addresses.is_empty());
     }
+}
+
+#[tokio::test]
+async fn onboard_card_link_omits_kv_stores_even_when_plain_stores_exist() {
+    let (state, _dir, plain_topic, _group_topic) = card_test_state().await;
+    let app = card_router(Arc::clone(&state));
+
+    let (optin_status, optin_body) = get_json(&app, "/agent/card?include_stores=true").await;
+    assert_eq!(optin_status, StatusCode::OK);
+    assert_eq!(
+        optin_body["card"]["stores"]
+            .as_array()
+            .expect("stores array")
+            .len(),
+        1,
+        "precondition: daemon holds plain KV store {plain_topic}"
+    );
+
+    for uri in ["/onboard", "/onboard?card=inline"] {
+        let (status, body) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        let link = body["card_link"].as_str().expect("card_link string");
+        let decoded = x0x::groups::card::AgentCard::from_link(link).expect("decode card_link");
+        decoded
+            .verify_signature()
+            .expect("onboard card signature verifies without stripping");
+        assert!(
+            decoded.stores.is_empty(),
+            "{uri} card_link must omit all store topics even when plain KV stores exist, got: {:?}",
+            decoded.stores
+        );
+    }
+}
+
+#[tokio::test]
+async fn import_agent_card_rejects_unsigned_and_bad_signatures_and_accepts_wrapped_signed() {
+    let (state, _dir, _plain, _group) = card_test_state().await;
+    let app = card_router(Arc::clone(&state));
+
+    let peer_kp = x0x::identity::AgentKeypair::generate().expect("peer keypair");
+    let peer_id = peer_kp.agent_id();
+    let machine_hex = hex::encode([0x44u8; 32]);
+
+    let unsigned =
+        x0x::groups::card::AgentCard::new("Unsigned".to_string(), &peer_id, &machine_hex);
+    let (status, body) = post_json(
+        &app,
+        "/agent/card/import",
+        serde_json::json!({ "card": unsigned.to_link(), "trust_level": "known" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["ok"], false);
+    assert_eq!(
+        body["error"],
+        "agent card is unsigned; only signed cards can be imported"
+    );
+    assert!(
+        state.contacts.read().await.get(&peer_id).is_none(),
+        "unsigned card must not create a contact"
+    );
+
+    let mut pubkey_only = unsigned.clone();
+    pubkey_only.agent_public_key = Some(hex::encode(peer_kp.public_key().as_bytes()));
+    let (status, body) = post_json(
+        &app,
+        "/agent/card/import",
+        serde_json::json!({ "card": pubkey_only.to_link(), "trust_level": "known" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        "agent card is unsigned; only signed cards can be imported"
+    );
+
+    let mut signed =
+        x0x::groups::card::AgentCard::new("SignedPeer".to_string(), &peer_id, &machine_hex);
+    signed.sign(&peer_kp).expect("sign");
+
+    let mut tampered = signed.clone();
+    tampered.display_name = "TamperedPeer".to_string();
+    let (status, body) = post_json(
+        &app,
+        "/agent/card/import",
+        serde_json::json!({ "card": tampered.to_link(), "trust_level": "known" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("agent card signature invalid:")),
+        "{body}"
+    );
+    assert!(state.contacts.read().await.get(&peer_id).is_none());
+
+    let raw_link = signed.to_link();
+    let b64_body = raw_link.strip_prefix("x0x://agent/").expect("prefix");
+    let wrapped_link = format!(
+        "x0x://agent/{}",
+        b64_body
+            .as_bytes()
+            .chunks(72)
+            .map(|c| std::str::from_utf8(c).expect("ascii"))
+            .collect::<Vec<_>>()
+            .join("\r\n ")
+    );
+    let (status, body) = post_json(
+        &app,
+        "/agent/card/import",
+        serde_json::json!({ "card": wrapped_link, "trust_level": "trusted" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["display_name"], "SignedPeer");
+    assert_eq!(
+        state.contacts.read().await.trust_level(&peer_id),
+        x0x::contacts::TrustLevel::Trusted
+    );
+}
+
+#[tokio::test]
+async fn card_signing_failure_returns_500_without_unsigned_card() {
+    let (state, _dir, _plain, _group) = card_test_state().await;
+    let app = card_router(Arc::clone(&state));
+
+    {
+        let _fail = arm_fail_card_sign_for_testing(state.agent.agent_id());
+
+        for uri in [
+            "/agent/card",
+            "/agent/card?include_stores=true",
+            "/onboard",
+            "/onboard?card=inline",
+        ] {
+            let (status, body) = get_json(&app, uri).await;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{uri} must fail closed on sign error: {body}"
+            );
+            assert_eq!(body["ok"], false, "{uri}: {body}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("failed to sign agent card")),
+                "{uri}: {body}"
+            );
+            assert!(body.get("link").is_none(), "{uri}: {body}");
+            assert!(body.get("card").is_none(), "{uri}: {body}");
+            assert!(body.get("card_link").is_none(), "{uri}: {body}");
+        }
+
+        let (lookup_status, lookup_body) = get_json(&app, "/onboard?card=lookup").await;
+        assert_eq!(lookup_status, StatusCode::OK, "{lookup_body}");
+        assert!(lookup_body["card_link"].is_null());
+    }
+
+    let (status, recovered) = get_json(&app, "/agent/card?include_stores=true").await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    let decoded = x0x::groups::card::AgentCard::from_link(
+        recovered["link"].as_str().expect("recovered link"),
+    )
+    .expect("decode recovered");
+    decoded
+        .verify_signature()
+        .expect("signature covers attached stores");
+    assert_eq!(decoded.stores.len(), 1);
 }

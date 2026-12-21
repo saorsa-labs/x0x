@@ -733,6 +733,201 @@ fn onboard_cli_writes_invite_card_to_data_dir_by_default() {
     let _ = server.join();
 }
 
+#[test]
+fn onboard_cli_web_emits_fragment_link_env_fallback_json_and_validates_urls() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let kp = x0x::identity::AgentKeypair::generate().expect("kp");
+    let agent_id = hex::encode(kp.agent_id().as_bytes());
+    let mut card =
+        x0x::groups::card::AgentCard::new("Inviter".to_string(), &kp.agent_id(), &"cc".repeat(32));
+    card.addresses.push("198.51.100.2:5483".to_string());
+    card.sign(&kp).expect("sign");
+    let card_link = card.to_link();
+    let recipe =
+        x0x::onboard::recipe_text(&agent_id, &x0x::onboard::Card::File("x0x-invite-card.txt"));
+
+    let card_link_clone = card_link.clone();
+    let agent_id_clone = agent_id.clone();
+    let recipe_clone = recipe.clone();
+    let seen_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_clone = std::sync::Arc::clone(&seen_paths);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = std::sync::Arc::clone(&stop);
+
+    let server = std::thread::spawn(move || {
+        while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let req = String::from_utf8_lossy(&head);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            let body = if path == "/health" {
+                serde_json::json!({ "ok": true }).to_string()
+            } else {
+                seen_clone.lock().unwrap().push(path);
+                serde_json::json!({
+                    "ok": true,
+                    "inviter_agent_id": agent_id_clone,
+                    "card_delivery": "file",
+                    "card_link": card_link_clone,
+                    "recipe": recipe_clone,
+                    "steps": [],
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    });
+
+    let cwd = tempfile::tempdir().expect("cwd tempdir");
+    let home = tempfile::tempdir().expect("home tempdir");
+    let api_addr = format!("127.0.0.1:{port}");
+
+    let run_onboard = |args: &[&str], web_env: Option<&str>| {
+        let mut cmd = Command::new(bin_path());
+        cmd.current_dir(cwd.path())
+            .arg("--api")
+            .arg(&api_addr)
+            .arg("onboard")
+            .args(args)
+            .env("HOME", home.path())
+            .env("X0X_HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("X0X_API_TOKEN", "dummy-not-a-secret")
+            .stdin(std::process::Stdio::null());
+        match web_env {
+            Some(v) => {
+                cmd.env("X0X_ONBOARD_WEB_URL", v);
+            }
+            None => {
+                cmd.env_remove("X0X_ONBOARD_WEB_URL");
+            }
+        }
+        cmd.output().expect("run x0x onboard")
+    };
+
+    let default_out = run_onboard(&["--web"], None);
+    assert!(
+        default_out.status.success(),
+        "x0x onboard --web failed: {}",
+        String::from_utf8_lossy(&default_out.stderr)
+    );
+    let stdout = String::from_utf8(default_out.stdout).expect("utf8 stdout");
+    let first_line = stdout.lines().next().expect("web link line");
+    let link = first_line
+        .strip_prefix("Web link: ")
+        .expect("Web link prefix");
+    let (base, frag) = link.split_once('#').expect("web link must have #fragment");
+    assert_eq!(base, x0x::cli::commands::onboard::DEFAULT_WEB_ONBOARD_URL);
+    let decoded =
+        x0x::cli::commands::onboard::decode_web_onboard_fragment(frag).expect("decode fragment");
+    assert_eq!(decoded.agent_id, agent_id);
+    assert_eq!(decoded.card, card_link);
+    assert!(stdout.contains(&format!("Inviter agent ID: {agent_id}")));
+    assert!(stdout.contains("--trust known"));
+    assert!(!stdout.contains("--trust trusted"));
+    assert!(stdout.contains(&format!("x0x direct send {agent_id}")));
+
+    let env_out = run_onboard(&["--web"], Some("http://localhost:4321/join"));
+    assert!(
+        env_out.status.success(),
+        "env fallback failed: {}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&env_out.stdout)
+        .starts_with("Web link: http://localhost:4321/join#"));
+
+    let flag_out = run_onboard(
+        &["--web", "--web-url", "http://127.0.0.1:8088/onboard"],
+        Some("http://localhost:4321/join"),
+    );
+    assert!(
+        flag_out.status.success(),
+        "flag override failed: {}",
+        String::from_utf8_lossy(&flag_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&flag_out.stdout)
+        .starts_with("Web link: http://127.0.0.1:8088/onboard#"));
+
+    let json_out = run_onboard(
+        &[
+            "--web",
+            "--json",
+            "--web-url",
+            "https://custom.example/join",
+        ],
+        None,
+    );
+    assert!(
+        json_out.status.success(),
+        "--web --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid onboard --web --json");
+    let json_web_link = parsed["web_link"].as_str().expect("web_link in JSON");
+    let (json_base, json_frag) = json_web_link.split_once('#').expect("#fragment in JSON");
+    assert_eq!(json_base, "https://custom.example/join");
+    let json_decoded = x0x::cli::commands::onboard::decode_web_onboard_fragment(json_frag)
+        .expect("decode JSON web_link fragment");
+    assert_eq!(json_decoded.agent_id, agent_id);
+    assert_eq!(json_decoded.card, card_link);
+    assert_eq!(parsed["inviter_agent_id"].as_str(), Some(agent_id.as_str()));
+    assert!(parsed["recipe"]
+        .as_str()
+        .is_some_and(|r| r.contains("--trust known")));
+    assert!(parsed["recipe"]
+        .as_str()
+        .is_some_and(|r| !r.contains("--trust trusted")));
+
+    for bad in [
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "file:///etc/passwd",
+        "http://evil.example/onboard",
+        "https://custom.example/join#existing",
+    ] {
+        let bad_out = run_onboard(&["--web", "--web-url", bad], None);
+        assert!(!bad_out.status.success(), "bad --web-url {bad:?} must fail");
+    }
+
+    for path in seen_paths.lock().unwrap().iter() {
+        assert_eq!(path, "/onboard?card=file&card_file=x0x-invite-card.txt");
+        assert!(!path.contains('#'));
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    let _ = server.join();
+}
+
 fn run_cli_with_scratch_env(
     scratch: &std::path::Path,
     args: &[&str],

@@ -235,9 +235,9 @@ const FACTS: &[DocFact] = &[
     // checked by the step itself, not by this always-required set)
     DocFact {
         step: "import-inviter-card",
-        fact: "the card-import trust flag (`--trust trusted`)",
+        fact: "the card-import trust flag (`--trust known`)",
         source: DocSource::Onboard,
-        needle: "--trust trusted",
+        needle: "--trust known",
     },
     // send-dm
     DocFact {
@@ -851,10 +851,10 @@ async fn step_import_inviter_card(ctx: &DocContext) -> StepResult {
         );
     }
     let onboard = &ctx.onboard_text;
-    // File form: `x0x agent import "$(cat '<file>')" --trust trusted`. The
+    // File form: `x0x agent import "$(cat '<file>')" --trust known`. The
     // quoted `$(cat '<file>')` expands to the card file's contents as one
     // argument, so the handed-over contents substitute for it directly.
-    // Inline form: `x0x agent import '<link>' --trust trusted`, same argv.
+    // Inline form: `x0x agent import '<link>' --trust known`, same argv.
     let file_form = onboard.contains(IMPORT_FILE_FORM);
     let inline_form = onboard.contains(IMPORT_INLINE_FORM);
     if file_form || inline_form {
@@ -864,18 +864,18 @@ async fn step_import_inviter_card(ctx: &DocContext) -> StepResult {
             IMPORT_INLINE_FORM
         };
         // The subcommand words come from the located form; the card
-        // contents and the (separately located) `--trust trusted` flag are
+        // contents and the (separately located) `--trust known` flag are
         // the operands.
         let mut argv: Vec<&str> = needle_argv(form).into_iter().collect();
         argv.push(card);
-        argv.extend(["--trust", "trusted"]);
+        argv.extend(["--trust", "known"]);
         let out = run_cli(ctx, &argv, CLI_CALL_TIMEOUT).await;
         return if out.exit_ok {
             pass(
                 STEP,
                 format!(
                     "recipe form `{form}...` located; ran `x0x agent import <inviter card, {} \
-                     bytes> --trust trusted` (the handed-over card contents substituted for the \
+                     bytes> --trust known` (the handed-over card contents substituted for the \
                      quoted argument); exit 0",
                     card.len()
                 ),
@@ -884,14 +884,14 @@ async fn step_import_inviter_card(ctx: &DocContext) -> StepResult {
             fail(
                 STEP,
                 format!(
-                    "`x0x agent import <inviter card> --trust trusted` failed; output: {}",
+                    "`x0x agent import <inviter card> --trust known` failed; output: {}",
                     excerpt(&out.output)
                 ),
             )
         };
     }
     // Lookup form: `x0x agents find <id>` then
-    // `x0x contacts add <id> --trust trusted --label inviter`.
+    // `x0x contacts add <id> --trust known --label inviter`.
     if onboard.contains(IMPORT_LOOKUP_FORM) {
         let Some(inviter) = inviter_agent_id(onboard) else {
             return fail(
@@ -950,20 +950,20 @@ async fn step_import_inviter_card(ctx: &DocContext) -> StepResult {
         }
         let mut contacts_argv: Vec<&str> = needle_argv(IMPORT_LOOKUP_FORM).into_iter().collect();
         contacts_argv.push(inviter.as_str());
-        contacts_argv.extend(["--trust", "trusted", "--label", "inviter"]);
+        contacts_argv.extend(["--trust", "known", "--label", "inviter"]);
         let out = run_cli(ctx, &contacts_argv, CLI_CALL_TIMEOUT).await;
         return if out.exit_ok {
             pass(
                 STEP,
                 "lookup form: `x0x agents find <inviter>` and `x0x contacts add <inviter> \
-                 --trust trusted --label inviter` both exited 0"
+                 --trust known --label inviter` both exited 0"
                     .to_string(),
             )
         } else {
             fail(
                 STEP,
                 format!(
-                    "lookup form: `x0x contacts add <inviter> --trust trusted --label inviter` \
+                    "lookup form: `x0x contacts add <inviter> --trust known --label inviter` \
                      failed; output: {}",
                     excerpt(&out.output)
                 ),

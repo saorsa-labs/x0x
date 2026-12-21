@@ -67993,10 +67993,14 @@ pub(in crate::server) mod tests {
     // streams identity gate that requires unflagged `Accept` (Trusted →
     // Accept, Known → AcceptWithFlag).
 
-    fn make_unsigned_card_link(display_name: &str, agent_id: &crate::identity::AgentId) -> String {
+    fn make_signed_card_link(display_name: &str, kp: &crate::identity::AgentKeypair) -> String {
         let machine_id = hex::encode([0x11u8; 32]);
-        let card =
-            x0x::groups::card::AgentCard::new(display_name.to_string(), agent_id, &machine_id);
+        let mut card = x0x::groups::card::AgentCard::new(
+            display_name.to_string(),
+            &kp.agent_id(),
+            &machine_id,
+        );
+        card.sign(kp).expect("sign card");
         card.to_link()
     }
 
@@ -68014,7 +68018,7 @@ pub(in crate::server) mod tests {
             .set_trust(&target_id, x0x::contacts::TrustLevel::Trusted);
 
         // Import card with trust_level "known" — must NOT downgrade.
-        let card_link = make_unsigned_card_link("Alice", &target_id);
+        let card_link = make_signed_card_link("Alice", &target_kp);
         let req: ImportCardRequest = serde_json::from_value(serde_json::json!({
             "card": card_link,
             "trust_level": "known"
@@ -68053,7 +68057,7 @@ pub(in crate::server) mod tests {
         let target_id = target_kp.agent_id();
 
         // Import card for a brand-new contact with trust_level "known".
-        let card_link = make_unsigned_card_link("Bob", &target_id);
+        let card_link = make_signed_card_link("Bob", &target_kp);
         let req: ImportCardRequest = serde_json::from_value(serde_json::json!({
             "card": card_link,
             "trust_level": "known"
@@ -68124,7 +68128,7 @@ pub(in crate::server) mod tests {
             .set_trust(&target_id, x0x::contacts::TrustLevel::Blocked);
 
         // Import card with trust_level "known" — must NOT un-block.
-        let card_link = make_unsigned_card_link("Mallory", &target_id);
+        let card_link = make_signed_card_link("Mallory", &target_kp);
         let req: ImportCardRequest = serde_json::from_value(serde_json::json!({
             "card": card_link,
             "trust_level": "known"
