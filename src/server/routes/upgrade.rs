@@ -1626,12 +1626,14 @@ fn verify_gossip_release(payload: &[u8]) -> Option<VerifiedRelease> {
 
 fn verify_gossip_release_with_key(payload: &[u8], trusted_key: &[u8]) -> Option<VerifiedRelease> {
     let (json, signature) = decode_signed_manifest(payload).ok()?;
-    let manifest: ReleaseManifest = serde_json::from_slice(json).ok()?;
-    if !is_newer(&manifest.version, x0x::VERSION) {
-        return None;
-    }
+    // Any peer can publish on the topic: authenticate the raw bytes before
+    // the JSON parser sees them.
     if let Err(error) = verify_bytes_signature_with_key(json, signature, trusted_key) {
         tracing::warn!(%error, "Release manifest signature verification failed");
+        return None;
+    }
+    let manifest: ReleaseManifest = serde_json::from_slice(json).ok()?;
+    if !is_newer(&manifest.version, x0x::VERSION) {
         return None;
     }
     if let Err(error) = x0x::upgrade::monitor::validate_manifest_timestamp(&manifest) {
@@ -3405,6 +3407,8 @@ mod tests {
             ("timestamp", serde_json::json!(0)),
             ("timestamp", serde_json::json!(now + 3600)),
             ("timestamp", serde_json::json!(now - 31 * 86400)),
+            ("schema_version", serde_json::json!(0)),
+            ("schema_version", serde_json::json!(SCHEMA_VERSION + 1)),
         ] {
             let mut value_case = good.clone();
             value_case[field] = value;
@@ -5249,6 +5253,71 @@ mod tests {
         assert!(
             verify_gossip_release_with_key(&payload, &pk.to_bytes()).is_some(),
             "control: the same manifest verifies under its own key"
+        );
+    }
+
+    /// The signature check runs on the raw bytes before the JSON parser, so
+    /// an unsigned payload that is not JSON is refused by the signature check.
+    #[test]
+    fn gossip_release_signature_is_checked_before_json_parsing() {
+        use x0x::upgrade::manifest::encode_signed_manifest;
+        use x0x::upgrade::signature::sign_with_context;
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let verify = |payload: &[u8], key: &[u8]| {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .finish();
+            let accepted = tracing::subscriber::with_default(subscriber, || {
+                verify_gossip_release_with_key(payload, key).is_some()
+            });
+            let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            (
+                accepted,
+                logged.contains("Release manifest signature verification failed"),
+            )
+        };
+
+        let (pk, sk) = saorsa_pqc::api::sig::ml_dsa_65()
+            .generate_keypair()
+            .unwrap();
+        let key = pk.to_bytes();
+        let not_json = b"{not json";
+        let other_signature = sign_with_context(&sk.to_bytes(), b"other bytes").unwrap();
+        assert_eq!(
+            verify(&encode_signed_manifest(not_json, &other_signature), &key),
+            (false, true),
+            "unauthenticated bytes stop at the signature check"
+        );
+        let old = serde_json::to_vec(&manifest_with_version("0.0.1")).unwrap();
+        assert_eq!(
+            verify(&encode_signed_manifest(&old, &other_signature), &key),
+            (false, true),
+            "the version filter does not run on unauthenticated bytes"
+        );
+        let signature = sign_with_context(&sk.to_bytes(), not_json).unwrap();
+        assert_eq!(
+            verify(&encode_signed_manifest(not_json, &signature), &key),
+            (false, false),
+            "signed bytes that are not a manifest are still refused"
+        );
+        let signature = sign_with_context(&sk.to_bytes(), &old).unwrap();
+        assert_eq!(
+            verify(&encode_signed_manifest(&old, &signature), &key),
+            (false, false),
+            "a signed manifest that is not newer is still ignored"
         );
     }
 
