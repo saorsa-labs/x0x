@@ -272,7 +272,28 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         prompt: StaticPromptInput::Argv { flag: "-p" },
         reply: StaticReplySource::Stdout,
         session_marker_env: &[],
-        foreign_text_only: None,
+        // Cross-owner text-only (#2382), verified against omp 19.6.1 with a local
+        // mock model endpoint: `--no-tools` alone offered the model no tools
+        // (default: read, bash, edit, eval, glob, grep, task, wait, todo,
+        // web_search, write), also with HOME/cwd extensions and a config
+        // tools.enabled list. `--no-tools` still sent a planted
+        // `~/.omp/agent/AGENTS.md` to the model, so `--no-context-files`,
+        // `--no-skills` and `--no-rules` are added (omp.help:61,65,66).
+        // Credentials are read from `HOME/.omp`; HOME is in the base env.
+        foreign_text_only: Some(ForeignTextOnlySpec {
+            tools_off_flags: &[
+                "--mode=text",
+                "--no-session",
+                "--no-title",
+                "--no-lsp",
+                "--no-tools",
+                "--no-skills",
+                "--no-rules",
+                "--no-context-files",
+            ],
+            auth_env_vars: &[],
+            config_dir_env: None,
+        }),
     },
     // Lockdown: codex.help:10 (exec), codex-exec.help:53-56 (--sandbox read-only),
     // codex-exec.help:81 (--skip-git-repo-check), codex-exec.help:84 (--ephemeral),

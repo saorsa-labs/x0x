@@ -939,7 +939,6 @@ async fn adapter_wire_register_rejects_text_only_without_spec() {
         ("agy", None),
         ("codex", None),
         ("pi", None),
-        ("omp", None),
         ("droid", None),
         ("cursor", None),
         ("amp", Some("amp")),

@@ -20,7 +20,7 @@ In the table, `P` is the wake prompt and `S` is a private scratch directory that
 | `grok` | `grok` | `grok --permission-mode dontAsk --disable-web-search --no-subagents --disallowed-tools run_terminal_command,search_replace,web_search,web_fetch,Agent --deny Bash --deny Edit --deny Write --deny WebFetch --deny WebSearch --deny MCPTool --max-turns 8 -p P`, plus `.grok/config.toml` in the workdir | argv (`-p`) | stdout | none (refused) | 1.0.3 |
 | `agy` | `agy` | `agy --disable-slash-commands -p P` | argv (`-p`) | stdout | none (refused) | 1.5.32 |
 | `pi` | `pi` | `pi --mode text --no-session --no-approve --offline --tools read,grep,find,ls -p P` | argv (`-p`) | stdout | none (refused) | 0.80.3 |
-| `omp` | `omp` | `omp --mode=text --no-session --no-title --no-lsp --no-tools --tools=read,grep,glob -p P` | argv (`-p`) | stdout | none (refused) | 19.6.1 |
+| `omp` | `omp` | `omp --mode=text --no-session --no-title --no-lsp --no-tools --tools=read,grep,glob -p P` | argv (`-p`) | stdout | **text-only** | 19.6.1 |
 | `codex` | `codex` | `codex exec --sandbox read-only --skip-git-repo-check --ephemeral --color never --output-last-message S/reply.txt -` | stdin | file (`--output-last-message`) | none (refused) | 0.159.2 |
 | `droid` | `droid` | `droid exec --output-format text --disabled-tools execute-cli -f S/prompt.txt` | file (`-f`) | stdout | none (refused) | 0.53.0 |
 | `amp` | `amp` | `amp -x`, with the prompt piped on stdin | stdin | stdout | none (refused) | **unverified**. See the [amp execute-mode docs](https://ampcode.com/docs/markdown/cli/execute-mode). |
@@ -33,7 +33,7 @@ Notes:
 - In amp's execute mode, amp runs tools without asking for approval. x0x has not tested amp. Its row comes from amp's published docs only.
 - `legacy` exists only so that existing `cursor` entries keep working. It is never chosen for a new CLI.
 - agy, amp and legacy same-owner wakes have no verified tool, shell or edit lockdown. For agy, "verified" means its flags were checked, not that tools are off. Follow-up: [#2744](https://github.com/saorsa-labs/x0x/issues/2744).
-- gemini, grok, agy, codex, droid and amp have no mode that turns all tools off. pi and omp do document such flags. They will get a cross-owner mode only after those flags pass the tests in [Adding a verified spec](#adding-a-verified-spec).
+- gemini, grok, agy, codex, droid and amp have no mode that turns all tools off. pi documents such flags and will get a cross-owner mode only after they pass the tests in [Adding a verified spec](#adding-a-verified-spec). omp passed those checks on 19.6.1 and has a cross-owner text-only mode (#2382).
 
 ## Choosing an adapter at enrol
 
@@ -62,7 +62,7 @@ x0x harness enrol amp --adapter amp --accept-unverified
 
 Enrol prints a warning that amp runs tools without asking for approval.
 
-**Cross-owner defaults at enrol.** An adapter with a tested text-only mode is enrolled with cross-owner wake on, in text-only mode. In 0.65 that means claude only. Every other adapter is enrolled with cross-owner wake off. If you pass `--foreign-wake-profile text-only` for an adapter that has no text-only mode, enrol fails.
+**Cross-owner defaults at enrol.** An adapter with a tested text-only mode is enrolled with cross-owner wake on, in text-only mode. That means claude and omp. Every other adapter is enrolled with cross-owner wake off. If you pass `--foreign-wake-profile text-only` for an adapter that has no text-only mode, enrol fails.
 
 **Seeing the result.** `x0x harness status` and `x0x harness list` show each harness's adapter, whether that adapter is verified or unverified, and its cross-owner mode. Unverified adapters are flagged.
 
@@ -236,11 +236,11 @@ The scratch directory and the temp cwd are also removed if the wake times out or
 
 In 0.65, a cross-owner wake is **text-only**. There is no full-tools mode.
 
-**Which adapters.** An adapter can wake cross-owner only if it has a verified text-only spec. That is a tested set of flags that turn every tool and every settings source off. In 0.65 only claude has one, so claude is open to cross-owner wake by default. Any adapter that gains a tested text-only mode later is also open by default.
+**Which adapters.** An adapter can wake cross-owner only if it has a verified text-only spec. That is a tested set of flags that turn every tool and every settings source off. claude and omp have one, so they are open to cross-owner wake by default. Any adapter that gains a tested text-only mode later is also open by default.
 
 These adapters always refuse cross-owner wakes with `refused_unsupported_cli`:
 
-- every adapter with no spec: gemini, grok, agy, pi, omp, codex, droid and amp
+- every adapter with no spec: gemini, grok, agy, pi, codex, droid and amp
 - `legacy`
 - all custom adapters
 - unknown adapters
@@ -253,6 +253,14 @@ claude --safe-mode --setting-sources "" --tools "" --strict-mcp-config --disable
 ```
 
 The child runs in an empty temp cwd with the cleared environment described in [Isolation](#isolation).
+
+**For omp, x0x runs:**
+
+```
+omp --mode=text --no-session --no-title --no-lsp --no-tools --no-skills --no-rules --no-context-files -p P
+```
+
+`--no-tools` offers the model no tools, and `--no-skills`, `--no-rules` and `--no-context-files` keep the owner's skills, rules and context files (such as `~/.omp/agent/AGENTS.md`) out of the prompt. The child runs in an empty temp cwd with the cleared environment; omp reads its stored login from `HOME/.omp`.
 
 **Who may wake.** The sender must pass the existing authorisation checks:
 
@@ -320,7 +328,7 @@ If the spec's CLI has no flag that turns settings off, set the config-dir variab
 
 **Enrol refuses amp.** Add `--adapter amp --accept-unverified`.
 
-**Enrol rejects `--foreign-wake-profile text-only`.** The adapter has no verified text-only mode. In 0.65 only claude does.
+**Enrol rejects `--foreign-wake-profile text-only`.** The adapter has no verified text-only mode. Only claude and omp do.
 
 **Enrol rejects a custom adapter's label.** The label names the harness workdir, so it must be a safe single directory name. Choose a simpler label.
 
@@ -345,7 +353,7 @@ Fix the file and wake again. There is nothing to restart.
 **A cross-owner wake was refused.** Look at the audit outcome:
 
 - `refused_profile_off`: cross-owner wake is off. To allow it on an adapter with a spec, run `x0x harness foreign-wake <label> text-only`.
-- `refused_unsupported_cli`: the adapter has no text-only mode. Custom, legacy and spec-less adapters always refuse. Use a claude harness for cross-owner traffic.
+- `refused_unsupported_cli`: the adapter has no text-only mode. Custom, legacy and spec-less adapters always refuse. Use a claude or omp harness for cross-owner traffic.
 - `refused_invalid_prompt`: the prompt is too large, contains NUL, or starts with `-` or `@`.
 
 If none of these apply, the sender may not be authorised. They may not be a Trusted contact or hold a grant, the message may be older than 15 minutes, or the budget may be used up.

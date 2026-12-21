@@ -3260,12 +3260,15 @@ mod enrol_owner_tests {
             (true, ForeignWakeProfile::TextOnly)
         );
         assert_eq!(
+            resolve_enrol_foreign_wake("omp", false, false, None).unwrap(),
+            (true, ForeignWakeProfile::TextOnly)
+        );
+        assert_eq!(
             resolve_enrol_foreign_wake("claude", false, true, None).unwrap(),
             (false, ForeignWakeProfile::Off)
         );
         for name in [
-            "gemini", "grok", "agy", "pi", "omp", "codex", "droid", "amp", "legacy", "cursor",
-            "mycli",
+            "gemini", "grok", "agy", "pi", "codex", "droid", "amp", "legacy", "cursor", "mycli",
         ] {
             assert_eq!(
                 resolve_enrol_foreign_wake(name, false, false, None).unwrap(),
