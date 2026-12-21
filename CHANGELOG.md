@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **Agent card imports fail closed on unsigned cards (0.66, friend-invite Phase 2):** `POST /agent/card/import` now rejects a card with no signature with 400 `agent card is unsigned; only signed cards can be imported`, and still rejects any card whose signature fails. `GET /agent/card` and `GET /onboard` return 500 instead of handing out an unsigned card if signing fails. `AgentCard::from_link` (and the CLI card-link decoder) strip all ASCII whitespace, so a card link wrapped by email imports. A regression test checks that the `GET /onboard` card link carries no store topics by default.
+
+### Changed
+
+- **Onboarding recipe Step 4 note (0.66):** the "DM me back" note no longer mentions the stale 409 `recipient_ack_semantics_unavailable` retry advice. It says a plain `x0x direct send` queues durably for up to 24 h, and that a 403 `recipient_rejected` DM can be approved from `x0x direct requests list` / `x0x direct requests accept <id>`, or allowed with `x0x grant dm --agent <agent_id>` or `x0x trust set <agent_id> trusted`. The import steps keep `--trust trusted`.
+- **Outbox receipts keep the recipient's rejection reason (0.66):** when a queued outbox send is refused with 403 `recipient_rejected`, the terminal receipt now also carries the recipient's `reason` (for example `queued_pending_approval`) and the matching `hint`, so a held message is not mistaken for a lost one. The status stays `failed`. The outbox database adds a nullable `reason` column to `terminal_outcomes` on open; older daemons ignore it.
+
 ### Added
 
 - **Legacy DM bus delivery-lane counters on `GET /diagnostics/dm` (#2467, measure only — from the 0.64 measurement plan):** adds a top-level `legacy_bus_delivery` object recording, per logical DM addressed to this node, which lanes carried a payload copy (the per-recipient gossip inbox or the legacy bus `x0x/dm/v1/bus`) and which lane completed it. `bus_only_settled` counts DMs completed on the bus with no inbox copy seen within 30 s, split into `bus_only_sender_inbox_observed` and `bus_only_sender_no_inbox_observed` (a proxy for pre-inbox or legacy senders), with up to 256 per-sender rows in `per_peer`. The sender-side #1964 fallback publish counters are repeated as `sender_fallback_publish_no_ack` and `sender_fallback_publish_primary_failed`. Tracking is bounded. Diagnostics only: no delivery, ACK, wire or config change, and `skip_legacy_dm_bus` is unchanged.

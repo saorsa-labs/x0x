@@ -223,11 +223,12 @@ pub fn steps(agent_id: &str, card: &Card<'_>) -> Vec<Step> {
                  reply may take a moment to arrive, so run it again if it is not listed yet. \
                  For live replies instead, `x0x direct events` streams them until Ctrl+C, \
                  which blocks a tool call until it times out. \
-                 If the DM returns 403 recipient_rejected, send me your agent_id (`x0x agent`) \
-                 so I can mark you trusted (`x0x trust set <your_agent_id> trusted`), or approve \
-                 your request if you have an owner certificate. A 409 \
-                 recipient_ack_semantics_unavailable means my capabilities have not reached you \
-                 yet: retry in a minute, or add --no-durable-ack."
+                 A plain `x0x direct send` queues durably for up to 24 h while my capabilities \
+                 or keys are not yet known, and delivers automatically once they arrive. \
+                 If the DM is refused with 403 recipient_rejected, I can approve it from \
+                 `x0x direct requests list` / `x0x direct requests accept <id>` when it was \
+                 held, or send me your agent_id (`x0x agent`) so I can allow you with \
+                 `x0x grant dm --agent <your_agent_id>` (or `x0x trust set <your_agent_id> trusted`)."
                     .to_string(),
             ),
         },
@@ -686,6 +687,34 @@ mod tests {
         assert!(
             note.contains("`x0x direct events`"),
             "live-stream option missing"
+        );
+        assert!(
+            dm.commands
+                .iter()
+                .all(|c| !c.contains("--logical-id") && !c.contains("--deliver-until-ms")),
+            "plain direct send must stay free of manual queue flags: {:?}",
+            dm.commands
+        );
+        assert!(
+            !note.contains("recipient_ack_semantics_unavailable"),
+            "stale 409 note must be removed: {note}"
+        );
+        assert!(
+            note.contains("queues durably for up to 24 h"),
+            "24 h durable queue guidance missing: {note}"
+        );
+        assert!(
+            note.contains("403 recipient_rejected"),
+            "403 recipient_rejected guidance missing: {note}"
+        );
+        assert!(
+            note.contains("x0x direct requests list")
+                && note.contains("x0x direct requests accept <id>"),
+            "held-request approval commands missing: {note}"
+        );
+        assert!(
+            note.contains("x0x grant dm --agent") && note.contains("x0x trust set"),
+            "grant dm / trust set commands missing: {note}"
         );
     }
 
