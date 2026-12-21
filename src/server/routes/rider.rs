@@ -1507,8 +1507,9 @@ async fn compute_same_owner(state: &AppState, author_agent: Option<&str>) -> boo
 }
 
 /// Resolve local-only label vs remote self-reported display name for an inbox row.
-/// Self-reported names (grant `owner_name`, card-derived names, V3 announce `self_name`)
-/// are kept separate from local labels and never marked verified.
+/// Self-reported names (grant `owner_name`, card-derived names, V3 announce `self_name`,
+/// and any contact label not proven to be set by the local user) are kept separate from
+/// local labels and never marked verified.
 async fn resolve_sender_labels(
     state: &AppState,
     author_agent: Option<&str>,
@@ -1516,18 +1517,24 @@ async fn resolve_sender_labels(
 ) -> (Option<String>, Option<String>) {
     let author_id = author_agent.and_then(|hex_str| parse_agent_id_hex(hex_str).ok());
 
-    let mut local_label = if let Some(id) = author_id {
-        state
-            .contacts
-            .read()
-            .await
-            .get(&id)
-            .and_then(|c| c.label.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+    let non_empty = |label: &str| {
+        let label = label.trim();
+        (!label.is_empty()).then(|| label.to_string())
+    };
+    let (mut local_label, unproven_label) = if let Some(id) = author_id {
+        let contacts = state.contacts.read().await;
+        match contacts.local_label(&id) {
+            Some(label) => (non_empty(label), None),
+            None => (
+                None,
+                contacts
+                    .get(&id)
+                    .and_then(|c| c.label.as_deref())
+                    .and_then(non_empty),
+            ),
+        }
     } else {
-        None
+        (None, None)
     };
 
     let mut self_reported_name: Option<String> = None;
@@ -1538,11 +1545,7 @@ async fn resolve_sender_labels(
                 local_label = owners
                     .iter()
                     .find(|(_, b)| {
-                        b.user_id == *owner
-                            && matches!(
-                                b.source,
-                                x0x::names::BindSource::Manual | x0x::names::BindSource::FirstUse
-                            )
+                        b.user_id == *owner && b.source == x0x::names::BindSource::Manual
                     })
                     .map(|(label, _)| label.clone());
             }
@@ -1593,7 +1596,7 @@ async fn resolve_sender_labels(
         }
     }
 
-    (local_label, self_reported_name)
+    (local_label, self_reported_name.or(unproven_label))
 }
 
 async fn serialize_inbox_row(
@@ -5003,7 +5006,51 @@ mod tests {
             },
         };
 
-        // Stranger grant suggestion carries self-reported owner_name; must NEVER become sender_local_label.
+        let acked = HashSet::new();
+        let mut card = x0x::groups::card::AgentCard::new(
+            "Peer Chosen".to_string(),
+            &sender_daemon.agent_id(),
+            &"44".repeat(32),
+        );
+        card.sign(&sender_daemon).unwrap();
+        let import_card = || {
+            let state = Arc::clone(&state);
+            let request =
+                serde_json::from_value(serde_json::json!({ "card": card.to_link() })).unwrap();
+            async move {
+                let response = crate::server::routes::identity::import_agent_card(
+                    State(state),
+                    None,
+                    Json(request),
+                )
+                .await
+                .into_response();
+                let (status, body) = read_json_response(response).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+        };
+        import_card().await;
+        assert_eq!(
+            state
+                .contacts
+                .read()
+                .await
+                .get(&sender_daemon.agent_id())
+                .unwrap()
+                .label
+                .as_deref(),
+            Some("Peer Chosen")
+        );
+        let item_after_import = serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
+        assert!(
+            item_after_import.get("sender_local_label").is_none(),
+            "card display_name must not populate sender_local_label: {item_after_import}"
+        );
+        assert_eq!(
+            item_after_import["sender_self_reported_name"],
+            "Peer Chosen"
+        );
+
         let defaults = x0x::names::GrantNameDefaults {
             owner: foreign_owner_id,
             owner_name: Some("Alice SelfReported".to_string()),
@@ -5016,7 +5063,6 @@ mod tests {
             .await
             .unwrap();
 
-        let acked = HashSet::new();
         let item_without_local_label =
             serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
         assert_eq!(item_without_local_label["same_owner"], false);
@@ -5041,17 +5087,25 @@ mod tests {
             "Alice SelfReported"
         );
 
-        // Once the local user sets a contact label, both fields stay clearly separated.
-        state.contacts.write().await.add(x0x::contacts::Contact {
-            agent_id: sender_daemon.agent_id(),
-            trust_level: x0x::contacts::TrustLevel::Trusted,
-            label: Some("Alice Mac".to_string()),
-            added_at: now,
-            last_seen: Some(now),
-            identity_type: x0x::contacts::IdentityType::Anonymous,
-            machines: Vec::new(),
-            dm_capabilities: None,
-        });
+        let (status, _) = read_json_response(
+            crate::server::routes::contacts::add_contact(
+                State(Arc::clone(&state)),
+                None,
+                Json(
+                    serde_json::from_value(serde_json::json!({
+                        "agent_id": sender_daemon_hex,
+                        "trust_level": "trusted",
+                        "label": "Alice Mac",
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .into_response(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        import_card().await;
         let item_with_local_label =
             serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
         assert_eq!(item_with_local_label["sender_local_label"], "Alice Mac");

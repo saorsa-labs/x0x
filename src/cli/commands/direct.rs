@@ -242,12 +242,6 @@ pub async fn connections(client: &DaemonClient) -> Result<()> {
     client.run_get("/direct/connections").await
 }
 
-/// `x0x direct receipt` — GET /direct/receipts/{logical_id}?agent_id=...
-///
-/// #1109: reports what this daemon knows about a durable send made under
-/// `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or
-/// `unknown`. A logical id uses only `[a-z0-9-_.:]`, so it needs no escaping
-/// in the path.
 fn is_receipt_pending_approval(resp: &serde_json::Value) -> bool {
     resp.get("reason").and_then(|v| v.as_str())
         == Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
@@ -271,6 +265,12 @@ pub(crate) fn format_receipt_for_text(
     out
 }
 
+/// `x0x direct receipt` — GET /direct/receipts/{logical_id}?agent_id=...
+///
+/// #1109: reports what this daemon knows about a durable send made under
+/// `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or
+/// `unknown`. A logical id uses only `[a-z0-9-_.:]`, so it needs no escaping
+/// in the path.
 pub async fn receipt(client: &DaemonClient, logical_id: &str, agent_id: &str) -> Result<()> {
     let path = format!("/direct/receipts/{logical_id}");
     let resp = client.get_query(&path, &[("agent_id", agent_id)]).await?;

@@ -476,12 +476,10 @@ fn pending_approval_persists_and_later_delivered_wins() {
     assert_eq!(advance(&store, DmDeliveryState::PendingApproval), 1);
     assert_eq!(state(&store, &row), Some(DmDeliveryState::PendingApproval));
 
-    // Non-delivery outcomes must not clobber PendingApproval.
     assert_eq!(advance(&store, DmDeliveryState::Failed), 0);
     assert_eq!(advance(&store, DmDeliveryState::Expired), 0);
     assert_eq!(state(&store, &row), Some(DmDeliveryState::PendingApproval));
 
-    // Reopening from disk preserves PendingApproval and lets a late ACK win.
     drop(store);
     assert_eq!(raw_state(&db, &row).as_deref(), Some("pending_approval"));
     let reopened = Store::open(&db).unwrap();

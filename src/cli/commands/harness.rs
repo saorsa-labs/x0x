@@ -5095,6 +5095,35 @@ fn verified_sender_owner_uid(item: &serde_json::Value) -> Option<&str> {
     None
 }
 
+fn foreign_reply_hint(
+    label: &str,
+    scope: Option<&str>,
+    daemon_id: Option<&str>,
+    sender_sub: Option<&str>,
+) -> String {
+    let room = scope.and_then(|s| s.strip_prefix("group:"));
+    match (room, daemon_id, sender_sub) {
+        (Some(group_id), _, Some(sub_id)) => format!(
+            "Reply via: x0x harness send --as {label} --group {group_id} {sub_id} \"<msg>\""
+        ),
+        (Some(group_id), _, None) => format!(
+            "No reply command for a message in room {group_id}: it names no sender harness id."
+        ),
+        (None, Some(daemon_id), Some(sub_id)) => {
+            format!("Reply via: x0x harness dm --as {label} {daemon_id} {sub_id} \"<msg>\"")
+        }
+        (None, Some(daemon_id), None) => format!(
+            "No reply command for the message from daemon {daemon_id}: it names no sender harness id."
+        ),
+        (None, None, Some(sub_id)) => format!(
+            "No reply command for the message from harness {sub_id}: its daemon id is missing."
+        ),
+        (None, None, None) => {
+            "No reply command for a message with no sender daemon or harness id.".to_string()
+        }
+    }
+}
+
 fn sanitize_inline_display(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
@@ -5155,7 +5184,7 @@ pub fn format_inbox_output_for_event(
         lines.push(format!("[x0x-harness] Unread messages for {label}:"));
     }
 
-    let mut foreign_reply_targets: Vec<(&str, &str)> = Vec::new();
+    let mut foreign_reply_hints: Vec<String> = Vec::new();
 
     for it in &visible {
         let same_owner = it["same_owner"].as_bool() == Some(true);
@@ -5197,12 +5226,9 @@ pub fn format_inbox_output_for_event(
                     .as_str()
                     .filter(|s| !s.is_empty())
             });
-        let target_pair = (
-            daemon_id.unwrap_or("<daemon_id>"),
-            sender_sub.unwrap_or("<sub_id>"),
-        );
-        if !foreign_reply_targets.contains(&target_pair) {
-            foreign_reply_targets.push(target_pair);
+        let reply_hint = foreign_reply_hint(label, it["scope"].as_str(), daemon_id, sender_sub);
+        if !foreign_reply_hints.contains(&reply_hint) {
+            foreign_reply_hints.push(reply_hint);
         }
 
         let local_label = sender_sub
@@ -5244,11 +5270,7 @@ pub fn format_inbox_output_for_event(
     }
 
     if has_foreign {
-        for (daemon_id, sub_id) in foreign_reply_targets {
-            lines.push(format!(
-                "Reply via: x0x harness dm --as {label} {daemon_id} {sub_id} \"<msg>\""
-            ));
-        }
+        lines.append(&mut foreign_reply_hints);
         if has_same_owner {
             lines.push(format!(
                 "Reply to same-owner peers via `x0x harness send --as {label} <peer> <msg>`."
@@ -6279,6 +6301,8 @@ mod tests {
             "id": 12,
             "is_self": false,
             "same_owner": false,
+            "scope": "group:room-1",
+            "author_agent": "aa".repeat(32),
             "body_b64": BASE64.encode("hello from group"),
             "rider_provenance": {"sub_agent_id": unverified_sub},
             "sender_self_reported_name": "Mallory"
@@ -6295,10 +6319,46 @@ mod tests {
         );
         assert!(
             out.contains(&format!(
-                "Reply via: x0x harness dm --as claude <daemon_id> {unverified_sub} \"<msg>\""
+                "Reply via: x0x harness send --as claude --group room-1 {unverified_sub} \"<msg>\""
             )),
             "{out}"
         );
+        assert!(!out.contains("x0x harness dm"), "{out}");
+    }
+
+    #[test]
+    fn format_inbox_output_omits_reply_command_when_target_is_incomplete() {
+        let peers = HashMap::new();
+        let daemon = "aa".repeat(32);
+        let sub = "33".repeat(32);
+        let row = |scope: String, author: Option<&str>, sub: Option<&str>| {
+            serde_json::json!({
+                "id": 13,
+                "is_self": false,
+                "same_owner": false,
+                "scope": scope,
+                "author_agent": author,
+                "body_b64": BASE64.encode("hi"),
+                "rider_provenance": sub.map(|s| serde_json::json!({"sub_agent_id": s})),
+            })
+        };
+        let items = vec![
+            row(format!("dm:{daemon}"), Some(&daemon), None),
+            row(format!("dm:{daemon}"), None, Some(&sub)),
+            row("group:room-1".to_string(), Some(&daemon), None),
+        ];
+
+        let out = format_inbox_output("claude", &items, &peers, "plain").unwrap();
+        for expected in [
+            format!("message from daemon {daemon}: it names no sender harness id."),
+            format!("message from harness {sub}: its daemon id is missing."),
+            "message in room room-1: it names no sender harness id.".to_string(),
+        ] {
+            assert!(out.contains(&expected), "missing {expected:?} in: {out}");
+        }
+        for forbidden in ["<daemon_id>", "<sub_id>", "Reply via"] {
+            assert!(!out.contains(forbidden), "{forbidden} in: {out}");
+        }
     }
 
     #[test]

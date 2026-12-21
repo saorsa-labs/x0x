@@ -4994,9 +4994,6 @@ async function sendDm(){
   }
   if(!resp||resp._http_ok===false||resp.ok===false){
     const err=dmSendError(resp);
-    // #1109: a durable send that ran out of its ACK budget answers an HTTP
-    // error with outcome "ack_unknown": the recipient may hold the message,
-    // so show it as unconfirmed, not failed (history records ack_unknown too).
     if(resp&&resp.reason==='queued_pending_approval'){
       const c=(S.get('contacts')||[]).find(x=>x.agent_id===target);
       const lbl=c&&c.label?String(c.label).trim():'';
@@ -5004,6 +5001,9 @@ async function sendDm(){
       toast(dmDeliveryStateLabel('pending_approval',lbl),'info');
       return;
     }
+    // #1109: a durable send that ran out of its ACK budget answers an HTTP
+    // error with outcome "ack_unknown": the recipient may hold the message,
+    // so show it as unconfirmed, not failed (history records ack_unknown too).
     if(resp&&normalizeDmDeliveryState(resp.outcome)==='ack_unknown'){
       updateDmMsgState(target,msg,'ack_unknown',{logical_id:resp.logical_id,request_id:resp.request_id,state_error:err});
       toast('Delivery unconfirmed: '+err,'warning');
