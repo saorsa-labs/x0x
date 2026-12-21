@@ -1306,7 +1306,7 @@ pub fn enforce_pairing(
 /// The full ADR-0043 derived state one daemon holds: participant logs for
 /// agents it has a role in, mesh-verified activation bundles, and the
 /// placement-record cache every gate reads.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct MoveState {
     /// Per-agent participant logs (`moves.bin`).
     logs: HashMap<AgentId, Vec<ChainedRecord>>,
