@@ -24,6 +24,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate as x0x;
+use x0x::connect::acl::warnings::{connect_acl_warnings, DaemonPorts};
 use x0x::connect::{ConnectAclEntrySpec, ConnectPolicy};
 use x0x::exec::{AclReloadStatus, ExecAclEntrySpec, ExecPolicy, LoadMode};
 
@@ -311,6 +312,7 @@ pub(super) struct AclSink {
     pub(super) agent: Arc<x0x::Agent>,
     pub(super) exec_service: Arc<x0x::exec::ExecService>,
     pub(super) connect_diagnostics: Arc<x0x::connect::ConnectDiagnostics>,
+    pub(super) daemon_ports: DaemonPorts,
 }
 
 /// Result of one plane's reload.
@@ -435,6 +437,8 @@ impl AclAdmin {
             sink.agent.set_connect_policy(Arc::clone(&state.effective));
             sink.connect_diagnostics
                 .set_acl_summary(state.effective.summary());
+            sink.connect_diagnostics
+                .set_acl_warnings(connect_acl_warnings(&state.effective, sink.daemon_ports));
             sink.connect_diagnostics
                 .set_acl_reload_status(state.status.clone());
         }
