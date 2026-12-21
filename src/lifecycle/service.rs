@@ -2130,6 +2130,222 @@ fn job_data_dir(
     })
 }
 
+/// How the Linux `autostart` follows up after `systemctl --user enable x0xd`
+/// (#2660).
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxAutostartFollowup {
+    /// Nothing answers `/health`: start the unit.
+    StartUnit,
+    /// The daemon already runs under a supervisor that restarts it.
+    AlreadyManaged,
+    /// A plain background daemon (for example from `x0x start`) is running:
+    /// stop it, wait for it to exit, then start the unit.
+    TakeOverPlainDaemon,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn linux_autostart_followup(
+    daemon_reachable: bool,
+    supervised: Option<bool>,
+) -> LinuxAutostartFollowup {
+    match (daemon_reachable, supervised) {
+        (false, _) => LinuxAutostartFollowup::StartUnit,
+        (true, Some(true)) => LinuxAutostartFollowup::AlreadyManaged,
+        (true, _) => LinuxAutostartFollowup::TakeOverPlainDaemon,
+    }
+}
+
+/// Whether the Linux autostart fallback wait (no local client to stop the
+/// plain daemon through) may stop waiting and start the unit: nothing
+/// answers /health any more and the instance lock is proven Free. An
+/// Unknown lock (no local instance directory, or the lock could not be
+/// checked) is not proof that the old daemon released it, so it keeps
+/// waiting, and the wait fails on timeout rather than starting the unit
+/// (#2660).
+#[cfg(any(test, target_os = "linux"))]
+fn linux_autostart_fallback_done(
+    health_ok: bool,
+    lock: crate::cli::commands::lifecycle::LinuxLockState,
+) -> bool {
+    !health_ok && matches!(lock, crate::cli::commands::lifecycle::LinuxLockState::Free)
+}
+
+/// The instance data directory (`<data dir>/x0x[-<name>]`) that holds this
+/// instance's `instance.lock`, found the same way `DaemonClient` finds it.
+#[cfg(target_os = "linux")]
+fn linux_instance_dir(name: Option<&str>) -> Option<std::path::PathBuf> {
+    let dir_name = match name {
+        Some(n) => format!("x0x-{n}"),
+        None => "x0x".to_string(),
+    };
+    dirs::data_dir().map(|data_dir| data_dir.join(dir_name))
+}
+
+/// Wait (bounded) until this instance's daemon answers `/health`.
+#[cfg(target_os = "linux")]
+async fn linux_wait_until_reachable(name: Option<&str>) -> Result<()> {
+    const START_TIMEOUT: Duration = Duration::from_secs(45);
+    let started = std::time::Instant::now();
+    loop {
+        if matches!(reachable_base_url(name).await, Ok(Some(_))) {
+            return Ok(());
+        }
+        if started.elapsed() >= START_TIMEOUT {
+            anyhow::bail!(
+                "x0xd.service was started but the daemon did not answer within {} seconds; check it with `systemctl --user status x0xd`",
+                START_TIMEOUT.as_secs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_start_unit_and_wait(name: Option<&str>) -> Result<()> {
+    let status = system_command("systemctl")
+        .args(["--user", "start", "x0xd"])
+        .status()
+        .context("systemctl --user start x0xd failed")?;
+    if !status.success() {
+        anyhow::bail!(
+            "autostart is enabled, but `systemctl --user start x0xd` failed; start it with `systemctl --user start x0xd`"
+        );
+    }
+    linux_wait_until_reachable(name).await?;
+    println!("Started x0xd.service (systemd user service)");
+    Ok(())
+}
+
+/// After the unit is enabled: start it when no daemon runs, leave a
+/// supervised daemon alone, or take a plain background daemon over by
+/// stopping it, waiting for it to exit and release its instance lock, and
+/// starting the unit (#2660).
+#[cfg(target_os = "linux")]
+async fn linux_autostart_start_or_take_over(name: Option<&str>) -> Result<()> {
+    use crate::cli::commands::lifecycle::{
+        linux_instance_lock_state, linux_stop_snapshot, wait_until_linux_daemon_gone,
+    };
+
+    let live = reachable_base_url(name).await?;
+    let instance_dir = linux_instance_dir(name);
+    let supervised = if live.is_some() {
+        instance_dir.as_deref().and_then(respawns_after_exit)
+    } else {
+        None
+    };
+    match linux_autostart_followup(live.is_some(), supervised) {
+        LinuxAutostartFollowup::AlreadyManaged => {
+            println!("The daemon is already running under its service manager");
+            Ok(())
+        }
+        LinuxAutostartFollowup::StartUnit => linux_start_unit_and_wait(name).await,
+        LinuxAutostartFollowup::TakeOverPlainDaemon => {
+            println!("Stopping the running daemon so systemd can take it over");
+            match DaemonClient::new(name, None, OutputFormat::Text) {
+                Ok(client) => {
+                    let snapshot = linux_stop_snapshot(&client).await;
+                    crate::cli::commands::lifecycle::request_shutdown(&client).await?;
+                    wait_until_linux_daemon_gone(&client, &snapshot)
+                        .await
+                        .context("not starting x0xd.service")?;
+                }
+                Err(_) => {
+                    // No port file to build a local client from: ask the
+                    // daemon at the address that answered, then wait until
+                    // nothing answers and this instance's lock is free.
+                    if let Some(base_url) = live.as_deref() {
+                        let client = DaemonClient::new(name, Some(base_url), OutputFormat::Text)?;
+                        crate::cli::commands::lifecycle::request_shutdown(&client).await?;
+                    }
+                    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+                    loop {
+                        let lock = linux_instance_lock_state(instance_dir.as_deref());
+                        let health_ok = matches!(reachable_base_url(name).await, Ok(Some(_)));
+                        if linux_autostart_fallback_done(health_ok, lock) {
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            anyhow::bail!(
+                                "the running daemon did not exit within 45 seconds; not starting \
+                                 x0xd.service"
+                            );
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+            linux_start_unit_and_wait(name).await
+        }
+    }
+}
+
+/// `Some(true)` when `loginctl show-user <user> -p Linger` says `Linger=yes`,
+/// `Some(false)` for `Linger=no`, and `None` when the answer is missing or
+/// not understood (#2695).
+#[cfg(any(test, target_os = "linux"))]
+fn parse_loginctl_linger(stdout: &str) -> Option<bool> {
+    stdout.lines().find_map(|line| match line.trim() {
+        "Linger=yes" => Some(true),
+        "Linger=no" => Some(false),
+        _ => None,
+    })
+}
+
+/// The one-line warning printed by Linux `x0x autostart` when systemd linger
+/// is off for `user`: the user service stops at logout. It only tells the
+/// user how to turn linger on; x0x never runs `loginctl enable-linger`
+/// itself, because that is a system-level change (#2695).
+#[cfg(any(test, target_os = "linux"))]
+fn linger_logout_warning(user: &str, linger: Option<bool>) -> Option<String> {
+    if linger != Some(false) || user.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Note: systemd linger is off for {user}, so the x0x user service stops when you log out. \
+         To keep it running after logout, run: loginctl enable-linger {user}"
+    ))
+}
+
+/// The current login name (`id -un`, else `USER`, else `LOGNAME`).
+#[cfg(target_os = "linux")]
+fn current_login_name() -> Option<String> {
+    let from_id = system_command("id")
+        .arg("-un")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+    from_id
+        .into_iter()
+        .chain(
+            ["USER", "LOGNAME"]
+                .into_iter()
+                .filter_map(|key| std::env::var(key).ok()),
+        )
+        .map(|name| name.trim().to_string())
+        .find(|name| !name.is_empty())
+}
+
+/// After Linux `autostart` enables the user unit, warn when linger is off.
+/// Best effort: a missing or failing `loginctl` prints nothing and never
+/// fails autostart (#2695).
+#[cfg(target_os = "linux")]
+fn warn_if_linux_linger_off() {
+    let Some(user) = current_login_name() else {
+        return;
+    };
+    let linger = system_command("loginctl")
+        .args(["show-user", user.as_str(), "-p", "Linger"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| parse_loginctl_linger(&String::from_utf8_lossy(&out.stdout)));
+    if let Some(message) = linger_logout_warning(&user, linger) {
+        println!("{message}");
+    }
+}
+
 /// `x0x autostart` — configure daemon to start on boot. With `launcher`
 /// (macOS, opt-in while the launcher is dormant) the launchd job runs the
 /// stable launcher installed next to x0xd, with its trial authority (#1379).
@@ -2180,7 +2396,11 @@ pub async fn autostart(name: Option<&str>, launcher: bool, cli: Option<&Path>) -
         }
 
         println!("Autostart enabled (systemd user service)");
-        println!("  systemctl --user start x0xd");
+        // #2660: start the unit, or move a plain background daemon under it,
+        // instead of only printing a hint.
+        linux_autostart_start_or_take_over(name).await?;
+        // #2695: a user unit stops at logout unless linger is on; warn only.
+        warn_if_linux_linger_off();
         println!("  systemctl --user status x0xd");
         println!("  systemctl --user stop x0xd");
     }
@@ -3746,6 +3966,149 @@ fn find_x0xd() -> Result<std::path::PathBuf> {
     }
 
     anyhow::bail!("x0xd not found. Install it or ensure it's in the same directory as x0x.")
+}
+
+#[cfg(test)]
+mod linux_linger_warning_tests {
+    use super::*;
+
+    #[test]
+    fn parses_linger_yes_no_and_unknown() {
+        assert_eq!(parse_loginctl_linger("Linger=yes\n"), Some(true));
+        assert_eq!(parse_loginctl_linger("Linger=no\n"), Some(false));
+        assert_eq!(parse_loginctl_linger("  Linger=no  "), Some(false));
+        assert_eq!(parse_loginctl_linger("Linger=maybe\n"), None);
+        assert_eq!(parse_loginctl_linger(""), None);
+        assert_eq!(
+            parse_loginctl_linger("Failed to get user: No such process"),
+            None
+        );
+    }
+
+    #[test]
+    fn linger_no_warns_and_names_enable_linger() {
+        let msg = linger_logout_warning("alice", parse_loginctl_linger("Linger=no\n"))
+            .expect("linger off warns");
+        assert!(msg.contains("stops when you log out"), "{msg}");
+        assert!(msg.contains("loginctl enable-linger alice"), "{msg}");
+        assert!(!msg.contains('\n'), "one line: {msg}");
+    }
+
+    #[test]
+    fn linger_yes_or_unreadable_is_silent() {
+        assert!(linger_logout_warning("alice", parse_loginctl_linger("Linger=yes\n")).is_none());
+        assert!(linger_logout_warning("alice", parse_loginctl_linger("")).is_none());
+        assert!(linger_logout_warning("alice", None).is_none());
+        assert!(linger_logout_warning("", Some(false)).is_none());
+    }
+
+    #[test]
+    fn linux_autostart_warns_about_linger_but_never_enables_it() {
+        let source = include_str!("service.rs");
+        let linux_branch = source
+            .split("let unit_path = unit_dir.join(\"x0xd.service\");")
+            .nth(1)
+            .and_then(|rest| rest.split("#[cfg(target_os = \"macos\")]").next())
+            .unwrap_or_default();
+        assert!(linux_branch.contains("warn_if_linux_linger_off();"));
+        let helper = source
+            .split("fn warn_if_linux_linger_off() {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap_or_default();
+        assert!(helper.contains("\"loginctl\""));
+        assert!(helper.contains("\"show-user\""));
+        assert!(
+            !helper.contains("enable-linger"),
+            "autostart must not turn linger on itself"
+        );
+        // enable-linger appears only inside the warning text.
+        let executed = source
+            .lines()
+            .filter(|line| line.contains("enable-linger"))
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| !line.contains("run: loginctl enable-linger"))
+            .filter(|line| !line.contains("contains("))
+            .filter(|line| !line.contains("assert"))
+            .count();
+        assert_eq!(executed, 0, "enable-linger must never be executed");
+    }
+}
+
+#[cfg(test)]
+mod linux_autostart_followup_tests {
+    use super::*;
+
+    #[test]
+    fn no_daemon_starts_the_unit() {
+        assert_eq!(
+            linux_autostart_followup(false, None),
+            LinuxAutostartFollowup::StartUnit
+        );
+        assert_eq!(
+            linux_autostart_followup(false, Some(true)),
+            LinuxAutostartFollowup::StartUnit
+        );
+    }
+
+    #[test]
+    fn plain_daemon_is_taken_over() {
+        assert_eq!(
+            linux_autostart_followup(true, Some(false)),
+            LinuxAutostartFollowup::TakeOverPlainDaemon
+        );
+    }
+
+    #[test]
+    fn supervised_daemon_is_left_running() {
+        assert_eq!(
+            linux_autostart_followup(true, Some(true)),
+            LinuxAutostartFollowup::AlreadyManaged
+        );
+    }
+
+    #[test]
+    fn reachable_but_supervision_unknown_is_taken_over() {
+        assert_eq!(
+            linux_autostart_followup(true, None),
+            LinuxAutostartFollowup::TakeOverPlainDaemon
+        );
+    }
+
+    #[test]
+    fn fallback_wait_treats_only_a_proven_free_lock_as_free() {
+        use crate::cli::commands::lifecycle::LinuxLockState;
+        assert!(linux_autostart_fallback_done(false, LinuxLockState::Free));
+        assert!(!linux_autostart_fallback_done(true, LinuxLockState::Free));
+        // #2660 review: an uncheckable lock is not free.
+        assert!(!linux_autostart_fallback_done(
+            false,
+            LinuxLockState::Unknown
+        ));
+        assert!(!linux_autostart_fallback_done(
+            false,
+            LinuxLockState::Held { holder: Some(41) }
+        ));
+        assert!(!linux_autostart_fallback_done(
+            false,
+            LinuxLockState::Held { holder: None }
+        ));
+    }
+
+    #[test]
+    fn linux_autostart_no_longer_only_prints_the_start_hint() {
+        let source = include_str!("service.rs");
+        let linux_branch = source
+            .split("let unit_path = unit_dir.join(\"x0xd.service\");")
+            .nth(1)
+            .and_then(|rest| rest.split("#[cfg(target_os = \"macos\")]").next())
+            .unwrap_or_default();
+        assert!(
+            linux_branch.contains("linux_autostart_start_or_take_over(name).await?"),
+            "Linux autostart starts or takes over the daemon"
+        );
+        assert!(!linux_branch.contains("println!(\"  systemctl --user start x0xd\")"));
+    }
 }
 
 #[cfg(test)]
