@@ -227,6 +227,7 @@ class InstallPs1VerifyTests(unittest.TestCase):
         missing: frozenset[str] = frozenset(),
         pinned_tag: str | None = None,
         version_arg: str | None = None,
+        extra_args: tuple[str, ...] = ("-NoStart",),
     ) -> tuple[int, str, Path, Path]:
         """Build the fake Windows release, serve it over local HTTP, patch
         only the script's download base URLs, run it under pwsh, and return
@@ -243,7 +244,10 @@ class InstallPs1VerifyTests(unittest.TestCase):
         releases/latest API is served (and patched) instead, exercising the
         script's own tag resolution. `served_manifest_override` replaces the
         manifest bytes after they were signed (the tamper case); `missing`
-        names release files the fake origin does not carry."""
+        names release files the fake origin does not carry.
+        `extra_args` is appended to the command line; it defaults to
+        -NoStart because install.ps1 starts the daemon by default (#2431),
+        and these manifest cases only check verification and install."""
         bindir = tmp / "bindir"
         release_dir = tmp / "web" / RELEASE_PATH
         release_dir.mkdir(parents=True, exist_ok=True)
@@ -339,6 +343,7 @@ class InstallPs1VerifyTests(unittest.TestCase):
             elif use_version_param:
                 argv += ["-Version", TAG]
             argv += ["-InstallDir", str(bindir)]
+            argv += list(extra_args)
             result = subprocess.run(
                 argv,
                 cwd=str(tmp),
@@ -748,6 +753,155 @@ class InstallPs1VerifyTests(unittest.TestCase):
             self.assertIn(f"Release: {TAG}", output)
             self.assertIn("Installed:", output)
             self.assertTrue((bindir / "x0x.exe").exists())
+
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+
+
+class InstallPs1StartDefaultStaticTests(unittest.TestCase):
+    """#2431: install.ps1 starts the daemon by default, like install.sh.
+
+    Static checks, so they run on every platform even without pwsh.
+    """
+
+    def test_install_ps1_starts_by_default_with_nostart_opt_out(self) -> None:
+        text = INSTALL_PS1.read_text(encoding="utf-8")
+        self.assertIn("[switch]$NoStart", text)
+        self.assertIn("[switch]$Start", text, "-Start stays accepted for compatibility")
+        self.assertIn("$ShouldStart = -not $NoStart", text)
+        self.assertIn("if ($ShouldStart) {", text)
+        self.assertNotIn("if ($Start) {", text)
+        self.assertNotIn("-Start did not start another", text)
+
+    def test_install_ps1_rejects_stray_arguments_and_conflicting_switches(self) -> None:
+        text = INSTALL_PS1.read_text(encoding="utf-8")
+        self.assertIn("if ($ExtraArgs -and $ExtraArgs.Count -gt 0) {", text)
+        self.assertIn("[CmdletBinding(PositionalBinding = $false)]", text)
+        self.assertIn("ValueFromRemainingArguments = $true", text)
+        self.assertIn("if ($Start -and $NoStart) {", text)
+
+    def test_windows_installer_smoke_passes_nostart(self) -> None:
+        workflow = (ROOT_DIR / ".github" / "workflows" / "integration.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -NoStart",
+            workflow,
+            "installer-smoke must not start a daemon on the Windows runner",
+        )
+
+
+@unittest.skipUnless(find_pwsh() is not None, "pwsh is required to exercise scripts/install.ps1")
+class InstallPs1StartDefaultPwshTests(unittest.TestCase):
+    # Reuse the fixture helpers without inheriting (and re-running) the
+    # manifest verification cases.
+    setUpClass = InstallPs1VerifyTests.__dict__["setUpClass"]
+    run_installer = InstallPs1VerifyTests.run_installer
+    release_x0x_exe = InstallPs1VerifyTests.release_x0x_exe
+    installed_probe_exe = InstallPs1VerifyTests.installed_probe_exe
+    sign = InstallPs1VerifyTests.sign
+    keygen = InstallPs1VerifyTests.keygen
+    flat = staticmethod(InstallPs1VerifyTests.flat)
+    """#2431: start-default behaviour of the real install.ps1 under pwsh."""
+
+    @staticmethod
+    def recording_x0xd() -> str:
+        """An x0xd.exe stand-in that records that the installer launched it.
+
+        It exits at once, so the installer's health wait fails fast instead
+        of polling; the tests only check whether a launch was attempted."""
+        return '#!/bin/sh\nprintf \'%s\\n\' started >> "$X0XD_STARTS"\nexit 0\n'
+
+    def run_case(
+        self, tmp: Path, extra_args: tuple[str, ...]
+    ) -> tuple[int, str, Path]:
+        starts = tmp / "x0xd-starts.log"
+        original = globals()["X0XD_EXE"]
+        globals()["X0XD_EXE"] = self.recording_x0xd()
+        os.environ["X0XD_STARTS"] = str(starts)
+        # The start path resolves the data dir from %APPDATA% (Windows).
+        os.environ["APPDATA"] = str(tmp / "appdata")
+        try:
+            rc, output, _bindir, _calls = self.run_installer(
+                tmp, good_manifest, extra_args=extra_args
+            )
+        finally:
+            globals()["X0XD_EXE"] = original
+            os.environ.pop("X0XD_STARTS", None)
+            os.environ.pop("APPDATA", None)
+        return rc, output, starts
+
+    def assert_start_attempted(self, output: str, starts: Path) -> None:
+        self.assertIn("Installed:", output)
+        # On a host that already runs an x0xd (a developer machine), the
+        # start path stops at its already-running check instead of launching.
+        entered = (
+            "Starting:" in output
+            or starts.exists()
+            or "x0xd is already running" in output
+        )
+        self.assertTrue(
+            entered,
+            f"the installer did not enter the daemon start path:\n{output}",
+        )
+
+    def assert_not_started(self, rc: int, output: str, starts: Path) -> None:
+        self.assertEqual(rc, 0, output)
+        self.assertIn("Installed:", output)
+        self.assertNotIn("Starting:", output)
+        self.assertFalse(starts.exists(), "x0xd was launched despite -NoStart")
+        self.assertIn("Start:  x0xd", output)
+
+    def test_default_starts_daemon_after_install(self) -> None:
+        with scratch_directory() as tmp:
+            _rc, output, starts = self.run_case(tmp, ())
+            self.assert_start_attempted(output, starts)
+
+    def test_nostart_installs_without_starting(self) -> None:
+        # On the old script -NoStart was an ignored positional argument, so
+        # also pin that -NoStart is a declared switch.
+        self.assertIn("[switch]$NoStart", install_script().read_text(encoding="utf-8"))
+        with scratch_directory() as tmp:
+            rc, output, starts = self.run_case(tmp, ("-NoStart",))
+            self.assert_not_started(rc, output, starts)
+
+    def test_start_switch_still_starts_daemon(self) -> None:
+        with scratch_directory() as tmp:
+            _rc, output, starts = self.run_case(tmp, ("-Start",))
+            self.assert_start_attempted(output, starts)
+
+    def test_start_and_nostart_together_exit_2_before_download(self) -> None:
+        with scratch_directory() as tmp:
+            rc, output, starts = self.run_case(tmp, ("-Start", "-NoStart"))
+            self.assertEqual(rc, 2, output)
+            self.assertIn("-Start and -NoStart cannot be combined", output)
+            self.assertNotIn("Installed:", output)
+            self.assertFalse(starts.exists())
+
+    def assert_stray_rejected(
+        self, tmp: Path, extra_args: tuple[str, ...], *, pass_version: bool = True
+    ) -> None:
+        starts = tmp / "x0xd-starts.log"
+        rc, output, bindir, _calls = self.run_installer(
+            tmp,
+            good_manifest,
+            extra_args=extra_args,
+            use_version_param=pass_version,
+        )
+        self.assertEqual(rc, 2, output)
+        self.assertIn("unexpected argument: unexpected", output)
+        self.assertNotIn("Installed:", output)
+        self.assertFalse((bindir / "x0x.exe").exists(), output)
+        self.assertFalse(starts.exists())
+
+    def test_stray_positional_argument_exits_2_before_download(self) -> None:
+        with scratch_directory() as tmp:
+            self.assert_stray_rejected(tmp, ("-NoStart", "unexpected"))
+
+    def test_bare_stray_positional_argument_exits_2_before_download(self) -> None:
+        # Without PositionalBinding = $false a lone word binds to -Version.
+        with scratch_directory() as tmp:
+            self.assert_stray_rejected(tmp, ("unexpected",), pass_version=False)
 
 
 if __name__ == "__main__":
