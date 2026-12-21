@@ -5390,6 +5390,13 @@ feature-gated behind the `voice` cargo feature.
 | POST | `/calls/:id/reject` | `x0x call reject <call_id>` | Decline a ringing incoming call |
 | POST | `/calls/:id/hangup` | `x0x call hangup <call_id>` | End or cancel a call |
 
+One peer may have at most 2 incoming calls ringing at once. The daemon drops
+more invites from that peer and counts them in `stats.invites_dropped_peer_limit`.
+A refused invite raises a local `call.state` event (`reason: refused`) at most
+once per minute for each peer. The daemon tracks at most 64 such peers at a time;
+refusals from further peers raise no event. `stats.invites_refused` counts every
+refusal, and `stats.refused_events_suppressed` counts those with no event.
+
 The media plane (what the accepted call carries):
 
 - **Signaling** rides direct messages: payloads prefixed `x0x-voice-sig-v1\n`
