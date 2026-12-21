@@ -8,6 +8,10 @@ All notable changes to this project will be documented in this file.
 
 - **Encrypted Spaces: document the web app vs CLI/MCP two-channel split (#2466):** `README.md` and `SKILL.md` now say that an encrypted Space (`private_secure`, `public_request_secure`) has two chat channels that do not see each other: the web app (`x0x gui`) encrypts with `POST /groups/:id/secure/encrypt` and publishes on the Space chat topic, while `x0x group send`, `x0x harness send` and `x0x mcp` use `POST /groups/:id/secure/send` and `GET /history`. Teams should pick one channel per encrypted Space. This matches the note already in `docs/api-reference.md` and `docs/primers/groups.md`. Docs only; moving the web app onto the secure channel is a separate decision.
 
+### Changed
+
+- **Windows installer starts the daemon by default (#2431):** `scripts/install.ps1` now starts `x0xd` after installing, like `install.sh`, unless `-NoStart` is passed. `-Start` is still accepted for compatibility. Passing both `-Start` and `-NoStart`, or any unexpected positional argument, stops the installer with exit 2 before it downloads anything. The warning printed when an `x0xd` is already running no longer names `-Start`. The Windows installer-smoke job passes `-NoStart` so it still never starts a daemon.
+
 ## [0.65.0] - 2026-12-20
 
 ### Breaking and behaviour changes

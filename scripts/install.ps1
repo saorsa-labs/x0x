@@ -4,8 +4,11 @@
 #   Invoke-WebRequest -UseBasicParsing -Uri https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1 -OutFile install.ps1
 #   Invoke-WebRequest -UseBasicParsing -Uri https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1.sha256 -OutFile install.ps1.sha256
 #   # Verify SHA-256 against install.ps1.sha256 with Get-FileHash before running:
-#   powershell -ExecutionPolicy Bypass -File install.ps1 -Start
-#   powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.65.0 -Start
+#   powershell -ExecutionPolicy Bypass -File install.ps1
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.65.0
+#
+# The daemon starts after install, as with install.sh. Pass -NoStart to install
+# without starting it (-Start is accepted for compatibility and is the default).
 #
 # Versions before v0.46.5 predate the --verify-release-manifest probe in the
 # release binaries and no longer install.
@@ -21,20 +24,45 @@
 #   3. Stops any running x0xd, installs x0xd.exe + x0x.exe to
 #      %LOCALAPPDATA%\x0x\bin (or -InstallDir)
 #   4. Adds that directory to the user PATH (idempotent)
-#   5. Optionally starts x0xd (-Start)
+#   5. Starts x0xd (skipped with -NoStart)
 #
 # Signature verification needs gpg.exe (Gpg4win, or the copy bundled with Git
 # for Windows). As in install.sh, the SHA-256 checksum and the signed ML-DSA
 # manifest are always verified; if gpg is absent the installer prints a loud
 # warning and continues without the independent GPG signature.
 
+# Parameters bind by name only, so a stray word never becomes -Version; it
+# lands in $ExtraArgs and is rejected below (#2431).
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$Version = "latest",
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "x0x\bin"),
+    # Starts the daemon after install (the default); kept for compatibility.
     [switch]$Start,
+    # Install only; do not start the daemon (like install.sh --no-start).
+    [switch]$NoStart,
     # Accepted for compatibility; the installer never prompts.
-    [switch]$Yes
+    [switch]$Yes,
+    # Collects any stray positional argument (and unknown -Parameters).
+    [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
+    [string[]]$ExtraArgs
 )
+
+# Strict flags, like install.sh: unexpected positional arguments, or -Start
+# together with -NoStart, stop the installer before it downloads, installs
+# or starts anything. (Unknown named parameters are rejected by PowerShell
+# itself only when no stray word is present; otherwise the word and the
+# unknown -Parameter both land in $ExtraArgs and exit 2.)
+if ($ExtraArgs -and $ExtraArgs.Count -gt 0) {
+    [Console]::Error.WriteLine("Error: unexpected argument: $($ExtraArgs -join ' ')")
+    [Console]::Error.WriteLine("Usage: install.ps1 [-Version <vX.Y.Z>] [-InstallDir <dir>] [-NoStart]")
+    exit 2
+}
+if ($Start -and $NoStart) {
+    [Console]::Error.WriteLine("Error: -Start and -NoStart cannot be combined")
+    exit 2
+}
+$ShouldStart = -not $NoStart
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -455,9 +483,9 @@ if (-not (($env:Path -split ";") | Where-Object { $_.TrimEnd("\") -ieq $normaliz
     $env:Path = "$env:Path;$normalized"
 }
 
-# ── Start daemon (optional) ─────────────────────────────────────────────────
+# ── Start daemon (unless -NoStart) ──────────────────────────────────────────
 
-if ($Start) {
+if ($ShouldStart) {
     # x0xd's default data dir on Windows is %APPDATA%\x0x (dirs::data_dir()).
     $dataDir = Join-Path $env:APPDATA "x0x"
     New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
@@ -469,7 +497,7 @@ if ($Start) {
     $running = @(Get-Process -Name x0xd -ErrorAction SilentlyContinue)
     if ($running.Count -gt 0) {
         $pids = ($running | ForEach-Object { $_.Id }) -join ", "
-        Write-Warning ("x0xd is already running (PID $pids), so -Start did not start another. " +
+        Write-Warning ("x0xd is already running (PID $pids), so the installer did not start another. " +
             "To run the version just installed: x0x stop, then x0xd.")
     } else {
         # No x0xd is running, so any api.port left behind is stale.
@@ -523,7 +551,7 @@ if ($Start) {
 # ── Next steps ──────────────────────────────────────────────────────────────
 
 Write-Host ""
-if (-not $Start) {
+if (-not $ShouldStart) {
     Write-Host "Start:  x0xd                      Run the daemon (creates machine and agent keys on first run; owner key is separate)"
 }
 Write-Host "Try:    x0x health                Check the daemon"

@@ -127,8 +127,9 @@ export PATH="$HOME/.local/bin:$PATH"
     # Install x0xd.exe + x0x.exe to %LOCALAPPDATA%\x0x\bin and add to user PATH
     powershell -ExecutionPolicy Bypass -File install.ps1
 }
-# Or install and start x0xd immediately (replace the last line inside the block above with):
-# powershell -ExecutionPolicy Bypass -File install.ps1 -Start
+# install.ps1 starts x0xd after installing, like install.sh. To install without starting it,
+# replace the last line inside the block above with:
+# powershell -ExecutionPolicy Bypass -File install.ps1 -NoStart
 ```
 
 ### From source (Cargo)
