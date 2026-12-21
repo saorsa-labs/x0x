@@ -4945,7 +4945,7 @@ function dmStateAllows(prev,next,fromHistory){
   if(prev==='sending')return true;
   if(prev==='failed')return !!fromHistory;
   if(prev==='expired')return next==='delivered';
-  if(prev==='ack_unknown')return next==='delivered'||next==='expired'||next==='failed';
+  if(prev==='ack_unknown')return next==='delivered'||next==='expired'||(!!fromHistory&&next==='failed');
   if(prev==='queued')return next==='ack_unknown'||next==='delivered'||next==='expired'||(!!fromHistory&&next==='failed');
   return false;
 }

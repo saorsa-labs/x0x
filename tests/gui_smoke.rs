@@ -2382,6 +2382,28 @@ fn gui_dm_delivery_state_tracks_send_hydration_and_polling() {
   historyRows=[{msg_id:'m-race',direction:'Outbound',author_agent:ME,sent_at_ms:raceMsg.timestamp,payload:errPayload,delivery_state:'delivered'}];
   await ctx.hydrateDm(ALICE);
 
+  // In-flight send error must not clobber a message that hydrateDm already moved to ack_unknown,
+  // and pollAll must continue polling /history so a late ACK settles it to delivered.
+  let resolveAckErrSend,ackErrPayload;
+  const ackErrPromise=new Promise(r=>{resolveAckErrSend=r;});
+  nextSendHandler=body=>{ackErrPayload=body.payload;return ackErrPromise;};
+  dmIn.value='race ack_unknown error';
+  const raceAckSend=ctx.sendDm();
+  const raceAckMsg=dmHistory[ALICE].find(x=>x.text==='race ack_unknown error');
+  historyRows=[{msg_id:'m-race-ack',direction:'Outbound',author_agent:ME,sent_at_ms:raceAckMsg.timestamp,payload:ackErrPayload,delivery_state:'ack_unknown'}];
+  await ctx.hydrateDm(ALICE);
+  assert.equal(raceAckMsg.msg_id,'m-race-ack','hydrate adopted msg_id for in-flight ack_unknown row');
+  assert.equal(raceAckMsg.state,'ack_unknown','hydrate moved in-flight row to ack_unknown');
+  resolveAckErrSend({_http_ok:false,ok:false,error:'proxy reset'});
+  await raceAckSend;
+  assert.equal(raceAckMsg.state,'ack_unknown','late send error must not clobber ack_unknown to failed');
+  historyCalls=0;
+  historyRows=[{msg_id:'m-race-ack',direction:'Outbound',author_agent:ME,sent_at_ms:raceAckMsg.timestamp,payload:ackErrPayload,delivery_state:'delivered'}];
+  await ctx.pollAll();
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(historyCalls,1,'pollAll keeps polling /history while ack_unknown is unsettled');
+  assert.equal(raceAckMsg.state,'delivered','ack_unknown recovers to delivered after late send error');
+
   // Recent unmatched failed send heals via pollAll when daemon actually persisted it.
   let healPayload;
   nextSendHandler=async body=>{healPayload=body.payload;return {_http_ok:false,ok:false,error:'gateway timeout'};};
@@ -2427,6 +2449,8 @@ fn gui_dm_delivery_state_tracks_send_hydration_and_polling() {
   // Raw 'pending' stored on a bubble is treated as queued by the transition rules.
   assert.equal(vm.runInContext("dmStateAllows('pending','delivered',true)",ctx),true,'raw pending behaves as queued');
   assert.equal(vm.runInContext("dmStateAllows('pending','queued',true)",ctx),false,'pending and queued are the same state');
+  assert.equal(vm.runInContext("dmStateAllows('ack_unknown','failed',false)",ctx),false,'client send error cannot clobber ack_unknown to failed');
+  assert.equal(vm.runInContext("dmStateAllows('ack_unknown','failed',true)",ctx),true,'history authority can move ack_unknown to failed');
 
   console.log('PASS gui_dm_delivery_state_tracks_send_hydration_and_polling');
 })();
