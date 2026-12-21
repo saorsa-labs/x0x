@@ -7975,6 +7975,52 @@ where
         reply_channel.is_dm(),
     );
     let child_path = build_child_path_with(&resolved_bin, path_env, fallback_dirs);
+    if let Some(spec) = foreign_spec {
+        if let Some(pin) = spec.version_pin {
+            if let Err(err) = crate::harness_adapter::verify_foreign_cli_version(
+                &resolved_bin,
+                pin,
+                child_path.as_deref(),
+                spec,
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                let reason = format!("bin={:?} adapter={:?} {err}", entry.bin, adapter);
+                emit_foreign_wake_audit_with_meta(
+                    registry,
+                    ForeignWakeAuditMeta {
+                        harness_label: &entry.label,
+                        bin: &entry.bin,
+                        adapter,
+                        sender_agent_id: sender.full_id(),
+                        profile: entry.foreign_wake_profile,
+                        tools_off_flags: spec.tools_off_flags,
+                        channel,
+                        auth_source: &auth_source,
+                    },
+                    "refused_version_mismatch",
+                    now_unix,
+                )
+                .await;
+                report_wake_failure_with_channel(
+                    registry,
+                    &entry.label,
+                    sender,
+                    reply_channel,
+                    WakeFailureKind::ForeignWakeUnsupported,
+                    None,
+                    "",
+                    Some(&reason),
+                    now_unix,
+                    send_failure_notice,
+                )
+                .await;
+                let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
+                return false;
+            }
+        }
+    }
     let raw_cwd = match (
         foreign_spec,
         foreign_temp_dir.as_ref(),
@@ -14229,13 +14275,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin_dir = tempfile::tempdir().unwrap();
         let sentinel = dir.path().join("never-created");
-        let fake_grok = bin_dir.path().join("grok");
+        let fake_agy = bin_dir.path().join("agy");
         std::fs::write(
-            &fake_grok,
+            &fake_agy,
             format!("#!/bin/sh\ntouch '{}'\necho bad\n", sentinel.display()),
         )
         .unwrap();
-        std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let fake_custom = bin_dir.path().join("fakecli");
         std::fs::write(
@@ -14245,7 +14291,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake_custom, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        for unsupported in ["grok", "agy", "gemini", "codex", "cursor", "fakecli"] {
+        for unsupported in ["gemini", "agy", "codex", "droid", "cursor", "fakecli"] {
             assert!(
                 foreign_text_only_spec(unsupported).is_none(),
                 "{unsupported} must fail closed"
@@ -14263,7 +14309,7 @@ mod tests {
         };
 
         for (label, bin, bin_path) in [
-            ("grok", "grok", fake_grok.display().to_string()),
+            ("agy", "agy", fake_agy.display().to_string()),
             ("fake", "fakecli", fake_custom.display().to_string()),
         ] {
             let capture = AuditEventCapture::default();
@@ -15242,10 +15288,10 @@ mod tests {
                     HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await,
                 ));
                 let entry = LocalHarnessEntry {
-                    label: "grok".to_string(),
+                    label: "agy".to_string(),
                     sub_agent_id: "aa".repeat(32),
                     group_id: "g1".to_string(),
-                    bin: "grok".to_string(),
+                    bin: "agy".to_string(),
                     adapter: None,
                     bin_path: None,
                     cwd: None,
@@ -16923,6 +16969,9 @@ mod tests {
             let mut gemini_entry = test_entry("gemini", &"cc".repeat(32), "g1", false);
             gemini_entry.bin = "gemini".to_string();
             reg.upsert(gemini_entry).await.unwrap();
+            let mut codex_entry = test_entry("codex", &"dd".repeat(32), "g1", false);
+            codex_entry.bin = "codex".to_string();
+            reg.upsert(codex_entry).await.unwrap();
         }
 
         let (forbidden_status, _) = owner_harnesses_list(
@@ -16946,7 +16995,185 @@ mod tests {
                 .expect("entry present")
         };
         assert_eq!(find("claude")["foreign_wake_supported"], true);
-        assert_eq!(find("agy")["foreign_wake_supported"], false);
         assert_eq!(find("gemini")["foreign_wake_supported"], false);
+        assert_eq!(find("agy")["foreign_wake_supported"], false);
+        assert_eq!(find("codex")["foreign_wake_supported"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_non_claude_wake_enforces_version_pin_and_isolated_config() {
+        use std::os::unix::fs::PermissionsExt;
+        use tracing_subscriber::prelude::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        let configured_cwd = tempfile::tempdir().unwrap();
+        let argv_file = dir.path().join("argv.txt");
+        let meta_file = dir.path().join("meta.txt");
+        let sentinel = dir.path().join("mismatch-must-not-spawn");
+
+        let fake_pi_ok = bin_dir.path().join("pi");
+        let ok_script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then printf '0.80.3\\n'; exit 0; fi\n\
+             : > '{argv}'\n\
+             for a in \"$@\"; do printf '%s\\n' \"$a\" >> '{argv}'; done\n\
+             printf 'HOME=%s\\nXDG=%s\\nCFG=%s\\nPWD=%s\\nSETTINGS=%s\\nHAS_X0X=%s\\n' \\\n\
+               \"${{HOME:-}}\" \"${{XDG_CONFIG_HOME:-}}\" \"${{PI_CODING_AGENT_DIR:-}}\" \"$PWD\" \\\n\
+               \"$([ -f \"${{PI_CODING_AGENT_DIR:-}}/settings.json\" ] && echo 1 || echo 0)\" \\\n\
+               \"$([ -n \"${{X0X_API_TOKEN:-}}\" ] && echo 1 || echo 0)\" > '{meta}'\n\
+             printf 'pi-ok-reply\\n'\n",
+            argv = argv_file.display(),
+            meta = meta_file.display(),
+        );
+        std::fs::write(&fake_pi_ok, ok_script).unwrap();
+        std::fs::set_permissions(&fake_pi_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bad_bin_dir = tempfile::tempdir().unwrap();
+        let fake_pi_bad = bad_bin_dir.path().join("pi");
+        let bad_script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then printf '0.81.0\\n'; exit 0; fi\n\
+             touch '{sentinel}'\n\
+             printf 'must-not-run\\n'\n",
+            sentinel = sentinel.display(),
+        );
+        std::fs::write(&fake_pi_bad, bad_script).unwrap();
+        std::fs::set_permissions(&fake_pi_bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sender_hex = "ab".repeat(32);
+        let foreign_sender = WakeSender {
+            label: "remote".to_string(),
+            reply_target: sender_hex.clone(),
+            same_owner: false,
+            daemon_agent_id: "cd".repeat(32),
+            sub_agent_id: Some(sender_hex.clone()),
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (sent_ok, replies) = rt.block_on(async {
+            let reg = Arc::new(Mutex::new(
+                HarnessRegistry::load(dir.path().join("pi-ok.json")).await,
+            ));
+            let entry = LocalHarnessEntry {
+                label: "pi".to_string(),
+                sub_agent_id: "22".repeat(32),
+                group_id: "g1".to_string(),
+                bin: "pi".to_string(),
+                adapter: None,
+                bin_path: Some(fake_pi_ok.display().to_string()),
+                cwd: Some(configured_cwd.path().display().to_string()),
+                auto_wake: true,
+                allow_foreign_wake: true,
+                foreign_wake_profile: ForeignWakeProfile::TextOnly,
+                wake_delay_secs: 0,
+                max_wakes_per_hour: 6,
+                max_wakes_per_day: 40,
+                max_foreign_wakes_per_sender_hour: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+                max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
+                foreign_sender_overrides: Vec::new(),
+            };
+            reg.lock().await.upsert(entry.clone()).await.unwrap();
+            let replies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let replies_clone = Arc::clone(&replies);
+            let (_tx, mut rx) = tokio::sync::watch::channel(false);
+            let sent = execute_headless_wake_with(
+                &reg,
+                &entry,
+                &foreign_sender,
+                1,
+                1,
+                "hello pi",
+                Some(bin_dir.path().as_os_str()),
+                &[],
+                5_000,
+                &mut rx,
+                |_| async { None },
+                |_| async {},
+                |_, _, body| async move {
+                    replies_clone.lock().await.push(body);
+                    true
+                },
+            )
+            .await;
+            let replies_out = replies.lock().await.clone();
+            (sent, replies_out)
+        });
+        assert!(sent_ok);
+        assert_eq!(replies, vec!["pi-ok-reply"]);
+        let argv = std::fs::read_to_string(&argv_file).unwrap();
+        assert!(argv.contains("--no-tools"));
+        assert!(argv.contains("--no-session"));
+        let meta = std::fs::read_to_string(&meta_file).unwrap();
+        let meta_map: HashMap<&str, &str> =
+            meta.lines().filter_map(|l| l.split_once('=')).collect();
+        let pwd = meta_map["PWD"];
+        assert!(meta_map["HOME"].starts_with(pwd));
+        assert!(meta_map["XDG"].starts_with(pwd));
+        assert!(meta_map["CFG"].starts_with(pwd));
+        assert_eq!(meta_map["SETTINGS"], "1");
+        assert_eq!(meta_map["HAS_X0X"], "0");
+
+        let capture = AuditEventCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let (sent_bad, last_err) = tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let reg = Arc::new(Mutex::new(
+                    HarnessRegistry::load(dir.path().join("pi-bad.json")).await,
+                ));
+                let entry = LocalHarnessEntry {
+                    label: "pi-bad".to_string(),
+                    sub_agent_id: "33".repeat(32),
+                    group_id: "g1".to_string(),
+                    bin: "pi".to_string(),
+                    adapter: None,
+                    bin_path: Some(fake_pi_bad.display().to_string()),
+                    cwd: Some(configured_cwd.path().display().to_string()),
+                    auto_wake: true,
+                    allow_foreign_wake: true,
+                    foreign_wake_profile: ForeignWakeProfile::TextOnly,
+                    wake_delay_secs: 0,
+                    max_wakes_per_hour: 6,
+                    max_wakes_per_day: 40,
+                    max_foreign_wakes_per_sender_hour: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+                    max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
+                    foreign_sender_overrides: Vec::new(),
+                };
+                reg.lock().await.upsert(entry.clone()).await.unwrap();
+                let (_tx, mut rx) = tokio::sync::watch::channel(false);
+                let sent = execute_headless_wake_with(
+                    &reg,
+                    &entry,
+                    &foreign_sender,
+                    2,
+                    1,
+                    "hello pi",
+                    Some(bad_bin_dir.path().as_os_str()),
+                    &[],
+                    5_000,
+                    &mut rx,
+                    |_| async { None },
+                    |_| async {},
+                    |_, _, _| async { panic!("version mismatch must not reply") },
+                )
+                .await;
+                let last_err = reg.lock().await.list_views()[0].last_wake_error.clone();
+                (sent, last_err)
+            })
+        });
+        assert!(!sent_bad);
+        assert!(!sentinel.exists(), "version mismatch must not spawn child");
+        assert!(last_err
+            .as_deref()
+            .is_some_and(|e| e.contains("foreign_wake_unsupported")));
+        assert!(capture.events.lock().unwrap().iter().any(|e| {
+            e.get("outcome").map(String::as_str) == Some("refused_version_mismatch")
+                && e.get("bin").map(String::as_str) == Some("pi")
+        }));
     }
 }

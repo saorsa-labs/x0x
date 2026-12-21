@@ -337,7 +337,8 @@ pub fn resolve_enrol_foreign_wake(
             .is_some_and(|p| p.has_foreign_text_only);
         if !has_spec {
             bail!(
-                "adapter {canonical:?} has no verified text-only spec for cross-owner wake; only adapters with a verified text-only spec (claude) support --foreign-wake-profile text-only"
+                "adapter {canonical:?} has no verified text-only spec for cross-owner wake; only adapters with a verified text-only spec ({}) support --foreign-wake-profile text-only",
+                x0x_api::harness::FOREIGN_TEXT_ONLY_ADAPTERS.join(", ")
             );
         }
     }
@@ -3255,17 +3256,20 @@ mod enrol_owner_tests {
 
     #[test]
     fn resolve_enrol_foreign_wake_defaults_and_validation() {
-        assert_eq!(
-            resolve_enrol_foreign_wake("claude", false, false, None).unwrap(),
-            (true, ForeignWakeProfile::TextOnly)
-        );
-        assert_eq!(
-            resolve_enrol_foreign_wake("claude", false, true, None).unwrap(),
-            (false, ForeignWakeProfile::Off)
-        );
+        for name in ["claude", "grok", "pi", "omp"] {
+            assert_eq!(
+                resolve_enrol_foreign_wake(name, false, false, None).unwrap(),
+                (true, ForeignWakeProfile::TextOnly),
+                "{name} must default cross-owner wake text_only"
+            );
+            assert_eq!(
+                resolve_enrol_foreign_wake(name, false, true, None).unwrap(),
+                (false, ForeignWakeProfile::Off),
+                "{name} must honour --no-foreign-wake"
+            );
+        }
         for name in [
-            "gemini", "grok", "agy", "pi", "omp", "codex", "droid", "amp", "legacy", "cursor",
-            "mycli",
+            "gemini", "agy", "codex", "droid", "amp", "legacy", "cursor", "mycli",
         ] {
             assert_eq!(
                 resolve_enrol_foreign_wake(name, false, false, None).unwrap(),
@@ -3474,10 +3478,10 @@ mod enrol_owner_tests {
         let legacy_entry = serde_json::json!({
             "ok": true,
             "harnesses": [{
-                "label": "gemini",
+                "label": "codex",
                 "sub_agent_id": DAEMON_AGENT_ID,
                 "group_id": "g1",
-                "bin": "gemini",
+                "bin": "codex",
                 "auto_wake": true,
                 "allow_foreign_wake": true,
                 "foreign_wake_profile": "off"
@@ -3491,13 +3495,13 @@ mod enrol_owner_tests {
         let client_legacy =
             DaemonClient::new(None, Some(&mock_legacy.url), OutputFormat::Json).unwrap();
         let (_, warns_legacy) =
-            foreign_wake_with_warning(&client_legacy, "gemini", ForeignWakeProfile::TextOnly)
+            foreign_wake_with_warning(&client_legacy, "codex", ForeignWakeProfile::TextOnly)
                 .await
                 .unwrap();
         assert!(
             warns_legacy
                 .iter()
-                .any(|w| w.contains("gemini") && w.contains("fail closed")),
+                .any(|w| w.contains("codex") && w.contains("fail closed")),
             "{warns_legacy:?}"
         );
 

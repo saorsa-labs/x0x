@@ -1166,8 +1166,27 @@ async fn upgrade_preserves_existing_harnesses_json_and_rest_defaults_claude_only
         4
     );
 
-    // Non-claude bins default OFF.
-    for bin in ["gemini", "agy", "grok", "codex", "cursor"] {
+    // Verified cross-owner specs default ON; unsupported bins default OFF.
+    for bin in ["grok", "pi", "omp"] {
+        let (st, Json(b)) = owner_harnesses_register(
+            State(Arc::clone(&rig.state)),
+            axum::extract::Extension(durable_actor.clone()),
+            Json(
+                serde_json::from_value(serde_json::json!({
+                    "label": bin,
+                    "sub_agent_id": rig.other_sub_hex,
+                    "group_id": GROUP,
+                    "bin": bin
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(b["harness"]["allow_foreign_wake"], true, "{bin}");
+        assert_eq!(b["harness"]["foreign_wake_profile"], "text_only", "{bin}");
+    }
+    for bin in ["gemini", "agy", "codex", "droid", "cursor"] {
         let (st, Json(b)) = owner_harnesses_register(
             State(Arc::clone(&rig.state)),
             axum::extract::Extension(durable_actor.clone()),

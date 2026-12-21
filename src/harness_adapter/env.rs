@@ -1,10 +1,42 @@
 //! Environment plan construction and never-pass scrub lists for harness wakes.
 
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Component, Path};
 
 use super::builtin::{all_builtin_auth_env_vars, all_builtin_session_markers, ForeignTextOnlySpec};
 use super::plan::PlanError;
+
+/// Validates that `rel` is a non-empty relative path containing only normal components.
+pub(crate) fn validate_safe_rel_path(rel: &str) -> Result<&Path, PlanError> {
+    if rel.is_empty() || rel.contains('\0') {
+        return Err(PlanError::InvalidConfigPath(format!(
+            "config path {rel:?} must be non-empty and contain no NUL bytes"
+        )));
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return Err(PlanError::InvalidConfigPath(format!(
+            "config path {rel:?} must be relative"
+        )));
+    }
+    let mut saw_component = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => saw_component = true,
+            _ => {
+                return Err(PlanError::InvalidConfigPath(format!(
+                    "config path {rel:?} must contain only normal components"
+                )));
+            }
+        }
+    }
+    if !saw_component {
+        return Err(PlanError::InvalidConfigPath(format!(
+            "config path {rel:?} must contain at least one path component"
+        )));
+    }
+    Ok(path)
+}
 
 /// Environment variable set on every x0x-managed harness wake.
 pub(crate) const X0X_HARNESS_WAKE_ENV: &str = "X0X_HARNESS_WAKE";
@@ -197,25 +229,78 @@ pub(crate) fn cross_owner_env(
             vars.push((k, value));
         }
     };
+    let set_var = |vars: &mut Vec<(OsString, OsString)>, key: &str, value: OsString| {
+        let k = OsString::from(key);
+        if let Some((_, existing_val)) = vars.iter_mut().find(|(existing, _)| existing == &k) {
+            *existing_val = value;
+        } else {
+            vars.push((k, value));
+        }
+    };
 
     if let Some(path) = child_path {
         push_unique(&mut vars, "PATH", path.to_os_string());
     }
     push_unique(&mut vars, X0X_HARNESS_WAKE_ENV, OsString::from("1"));
 
-    #[cfg(unix)]
-    let base_vars = UNIX_BASE_ENV_VARS;
-    #[cfg(windows)]
-    let base_vars = WINDOWS_BASE_ENV_VARS;
-    #[cfg(not(any(unix, windows)))]
-    let base_vars = UNIX_BASE_ENV_VARS;
-
-    for &key in base_vars {
-        if is_never_pass_env(key) {
-            return Err(PlanError::DeniedEnv(key.to_string()));
+    if spec.isolate_home {
+        #[cfg(unix)]
+        {
+            push_unique(&mut vars, "HOME", temp_cwd.join(".home").into_os_string());
+            if !is_never_pass_env("USER") {
+                if let Some(val) = lookup_env("USER") {
+                    push_unique(&mut vars, "USER", val);
+                }
+            }
+            push_unique(
+                &mut vars,
+                "XDG_CONFIG_HOME",
+                temp_cwd.join(".xdg").into_os_string(),
+            );
         }
-        if let Some(val) = lookup_env(key) {
-            push_unique(&mut vars, key, val);
+        #[cfg(windows)]
+        {
+            push_unique(
+                &mut vars,
+                "USERPROFILE",
+                temp_cwd.join(".home").into_os_string(),
+            );
+            let xdg = temp_cwd.join(".xdg").into_os_string();
+            push_unique(&mut vars, "APPDATA", xdg.clone());
+            push_unique(&mut vars, "LOCALAPPDATA", xdg);
+            for &key in &["SYSTEMROOT", "TEMP", "TMP"] {
+                if is_never_pass_env(key) {
+                    return Err(PlanError::DeniedEnv(key.to_string()));
+                }
+                if let Some(val) = lookup_env(key) {
+                    push_unique(&mut vars, key, val);
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            push_unique(&mut vars, "HOME", temp_cwd.join(".home").into_os_string());
+            push_unique(
+                &mut vars,
+                "XDG_CONFIG_HOME",
+                temp_cwd.join(".xdg").into_os_string(),
+            );
+        }
+    } else {
+        #[cfg(unix)]
+        let base_vars = UNIX_BASE_ENV_VARS;
+        #[cfg(windows)]
+        let base_vars = WINDOWS_BASE_ENV_VARS;
+        #[cfg(not(any(unix, windows)))]
+        let base_vars = UNIX_BASE_ENV_VARS;
+
+        for &key in base_vars {
+            if is_never_pass_env(key) {
+                return Err(PlanError::DeniedEnv(key.to_string()));
+            }
+            if let Some(val) = lookup_env(key) {
+                push_unique(&mut vars, key, val);
+            }
         }
     }
 
@@ -228,17 +313,26 @@ pub(crate) fn cross_owner_env(
         }
     }
 
+    let cfg_root = temp_cwd.join(".cfg");
     if let Some(cfg_var) = spec.config_dir_env {
         if is_never_pass_env(cfg_var) || cfg_var.eq_ignore_ascii_case(X0X_HARNESS_WAKE_ENV) {
             return Err(PlanError::DeniedEnv(cfg_var.to_string()));
         }
-        let cfg_path = temp_cwd.join(".cfg").into_os_string();
-        let cfg_key = OsString::from(cfg_var);
-        if let Some((_, existing_val)) = vars.iter_mut().find(|(k, _)| k == &cfg_key) {
-            *existing_val = cfg_path;
-        } else {
-            vars.push((cfg_key, cfg_path));
+        set_var(&mut vars, cfg_var, cfg_root.clone().into_os_string());
+    }
+
+    for entry in spec.config_file_env {
+        if is_never_pass_env(entry.env_var)
+            || entry.env_var.eq_ignore_ascii_case(X0X_HARNESS_WAKE_ENV)
+        {
+            return Err(PlanError::DeniedEnv(entry.env_var.to_string()));
         }
+        let rel = validate_safe_rel_path(entry.rel_path)?;
+        set_var(
+            &mut vars,
+            entry.env_var,
+            cfg_root.join(rel).into_os_string(),
+        );
     }
 
     Ok(EnvPlan::Cleared { set: vars })

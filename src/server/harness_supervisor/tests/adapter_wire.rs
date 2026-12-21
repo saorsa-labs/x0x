@@ -934,12 +934,33 @@ async fn adapter_wire_register_rejects_text_only_without_spec() {
     let durable = ActorContext::Owner { durable: true };
 
     for (bin, adapter) in [
-        ("gemini", None),
+        ("gemini", None::<&str>),
         ("grok", None),
-        ("agy", None),
-        ("codex", None),
         ("pi", None),
         ("omp", None),
+    ] {
+        let req: RegisterHarnessRequest = serde_json::from_value(serde_json::json!({
+            "label": format!("ok-{bin}"),
+            "sub_agent_id": "99".repeat(32),
+            "group_id": "g1",
+            "bin": bin,
+            "adapter": adapter,
+            "allow_foreign_wake": true,
+            "foreign_wake_profile": "text_only",
+        }))
+        .unwrap();
+        let (status, Json(body)) = owner_harnesses_register(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable.clone()),
+            Json(req),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "bin={bin} body={body}");
+    }
+
+    for (bin, adapter) in [
+        ("agy", None),
+        ("codex", None),
         ("droid", None),
         ("cursor", None),
         ("amp", Some("amp")),

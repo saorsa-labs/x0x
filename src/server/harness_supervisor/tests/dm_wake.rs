@@ -1341,7 +1341,7 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
     use std::os::unix::fs::PermissionsExt;
     use tracing_subscriber::prelude::*;
 
-    for bin in ["grok", "agy", "gemini", "pi", "custom"] {
+    for bin in ["gemini", "agy", "codex", "droid", "cursor", "custom"] {
         let mut e = test_entry(bin, &"44".repeat(32), DM_TEST_GROUP, true);
         e.bin = bin.to_string();
         assert_eq!(
@@ -1354,11 +1354,18 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
         );
     }
     let claude_ok = test_entry("claude", &"44".repeat(32), DM_TEST_GROUP, true);
-    assert!(crate::harness_adapter::cross_owner_gate(
-        &crate::harness_adapter::AdapterEntry::from(&claude_ok),
-        &test_auth_witness(),
-    )
-    .is_ok());
+    for bin in ["claude", "grok", "pi", "omp"] {
+        let mut e = test_entry(bin, &"44".repeat(32), DM_TEST_GROUP, true);
+        e.bin = bin.to_string();
+        assert!(
+            crate::harness_adapter::cross_owner_gate(
+                &crate::harness_adapter::AdapterEntry::from(&e),
+                &test_auth_witness(),
+            )
+            .is_ok(),
+            "{bin} must pass cross_owner_gate"
+        );
+    }
     let claude_off = test_entry("claude", &"44".repeat(32), DM_TEST_GROUP, false);
     assert_eq!(
         crate::harness_adapter::cross_owner_gate(
@@ -1371,17 +1378,17 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
     let dir = tempfile::tempdir().unwrap();
     let bin_dir = tempfile::tempdir().unwrap();
     let sentinel = dir.path().join("must-not-spawn");
-    let fake_grok = bin_dir.path().join("grok");
+    let fake_agy = bin_dir.path().join("agy");
     std::fs::write(
-        &fake_grok,
+        &fake_agy,
         format!("#!/bin/sh\ntouch '{}'\necho bad\n", sentinel.display()),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut grok_entry = test_entry("grok", &"44".repeat(32), DM_TEST_GROUP, true);
-    grok_entry.bin = "grok".to_string();
-    grok_entry.bin_path = Some(fake_grok.display().to_string());
+    let mut agy_entry = test_entry("agy", &"44".repeat(32), DM_TEST_GROUP, true);
+    agy_entry.bin = "agy".to_string();
+    agy_entry.bin_path = Some(fake_agy.display().to_string());
     let foreign_sender = WakeSender {
         label: "remote".to_string(),
         reply_target: "33".repeat(32),
@@ -1409,7 +1416,7 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
             tracing::callsite::rebuild_interest_cache();
             execute_headless_wake_checked_for_channel(
                 &reg,
-                &grok_entry,
+                &agy_entry,
                 &foreign_sender,
                 &ForeignWakeAuthSource::Trusted,
                 Some(test_auth_witness()),
@@ -1419,7 +1426,7 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
                 },
                 88,
                 1,
-                "hello grok",
+                "hello agy",
                 Some(bin_dir.path().as_os_str()),
                 &[],
                 &[],
@@ -1500,7 +1507,7 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
             &fake_x0x,
             Some("alice"),
             WakeFailureNotice {
-                harness_label: "grok".to_string(),
+                harness_label: "agy".to_string(),
                 sender_label: "remote".to_string(),
                 group_text: "MUST NEVER POST TO GROUP".to_string(),
                 owner_dm: Some((
@@ -1525,8 +1532,8 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
     assert!(capture.events.lock().unwrap().iter().any(|e| {
         e.get("outcome").map(String::as_str) == Some("refused_unsupported_cli")
             && e.get("channel").map(String::as_str) == Some("dm")
-            && e.get("bin").map(String::as_str) == Some("grok")
-            && e.get("adapter").map(String::as_str) == Some("grok")
+            && e.get("bin").map(String::as_str) == Some("agy")
+            && e.get("adapter").map(String::as_str) == Some("agy")
             && e.get("profile").map(String::as_str) == Some("text_only")
     }));
 }
