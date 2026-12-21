@@ -1123,73 +1123,106 @@ let wsHasConnectedOnce=false;
 let wsNeedsCatchUp=false;
 let pendingMachineCheck=false;
 const PUSH_REFRESH_MAX_WAIT_MS=1000;
+const PUSH_REFRESH_RETRY_MS=2000;
+// Least time between refreshes that peer or presence churn alone can cause.
+const CHURN_REFRESH_GAP_MS=5000;
+// A request that never settles must not hold its key for ever.
+const PUSH_REFRESH_STUCK_MS=30000;
 const pushRefreshTimers={};
+const pushRefreshInFlight={};
+const pushRefreshLastAt={};
+function setPushRefreshTimer(key,fn,dueAt,deadline,peerEvents,isRetry){
+  pushRefreshTimers[key]={
+    timer:setTimeout(()=>runPushRefresh(key),Math.max(0,dueAt-Date.now())),
+    deadline,fn,peerEvents,isRetry
+  };
+}
 function runPushRefresh(key){
   const entry=pushRefreshTimers[key];
   if(!entry)return;
-  if(entry.timer!=null)clearTimeout(entry.timer);
+  clearTimeout(entry.timer);
   delete pushRefreshTimers[key];
   if(sessionExpired||!SESSION_TOKEN)return;
-  try{
-    const res=entry.fn();
-    if(res&&typeof res.catch==='function')res.catch(()=>{});
-  }catch(e){}
+  pushRefreshLastAt[key]=Date.now();
+  startPushRefresh(key,entry.fn,entry.isRetry,entry.peerEvents);
 }
-function schedulePushRefresh(key,fn,delayMs,maxWaitMs){
-  if(sessionExpired||!SESSION_TOKEN)return;
-  const delay=delayMs==null?150:delayMs;
-  const maxWait=Math.max(delay,maxWaitMs==null?PUSH_REFRESH_MAX_WAIT_MS:maxWaitMs);
-  const now=Date.now();
-  const prev=pushRefreshTimers[key];
-  const firstAt=prev?prev.firstAt:now;
-  const remaining=maxWait-(now-firstAt);
-  if(prev&&prev.timer!=null)clearTimeout(prev.timer);
-  if(remaining<=0){
-    pushRefreshTimers[key]={timer:null,firstAt,fn};
-    runPushRefresh(key);
-    return;
+// One request per key at a time, so an older response cannot land last. A
+// refresh asked for meanwhile runs once afterwards. A refresh fails when it
+// throws or resolves to false; it is retried once, not until it succeeds.
+function startPushRefresh(key,fn,isRetry,peerEvents){
+  const running=pushRefreshInFlight[key];
+  if(running&&Date.now()-running.startedAt<PUSH_REFRESH_STUCK_MS){
+    running.rerun={fn,peerEvents};
+    return running.done;
   }
-  const wait=Math.min(delay,remaining);
-  pushRefreshTimers[key]={
-    timer:setTimeout(()=>runPushRefresh(key),wait),
-    firstAt,
-    fn
-  };
+  const slot={startedAt:Date.now(),rerun:null,done:null};
+  pushRefreshInFlight[key]=slot;
+  let res;
+  try{res=Promise.resolve(fn())}catch(e){res=Promise.resolve(false)}
+  slot.done=res.then(v=>v!==false,()=>false).then(ok=>{
+    if(pushRefreshInFlight[key]!==slot)return;
+    delete pushRefreshInFlight[key];
+    if(sessionExpired||!SESSION_TOKEN)return;
+    if(slot.rerun){
+      startPushRefresh(key,slot.rerun.fn,false,slot.rerun.peerEvents);
+    }else if(!ok&&!isRetry&&!pushRefreshTimers[key]){
+      const dueAt=Date.now()+PUSH_REFRESH_RETRY_MS;
+      setPushRefreshTimer(key,fn,dueAt,dueAt,peerEvents,true);
+    }
+  });
+  return slot.done;
 }
-function scheduleContactsRefresh(delayMs,checkMachines){
+function schedulePushRefresh(key,fn,delayMs,minGapMs,peerEvents){
+  if(sessionExpired||!SESSION_TOKEN)return;
+  const now=Date.now();
+  const earliest=minGapMs&&pushRefreshLastAt[key]?pushRefreshLastAt[key]+minGapMs:now;
+  const prev=pushRefreshTimers[key];
+  const deadline=Math.min(prev?prev.deadline:Infinity,Math.max(now+PUSH_REFRESH_MAX_WAIT_MS,earliest));
+  const dueAt=Math.min(Math.max(now+(delayMs==null?150:delayMs),earliest),deadline);
+  if(prev)clearTimeout(prev.timer);
+  setPushRefreshTimer(key,fn,dueAt,deadline,!!peerEvents||!!(prev&&prev.peerEvents),false);
+  if(dueAt<=now)runPushRefresh(key);
+}
+function refreshContactsAndMachines(){
+  const shouldCheck=pendingMachineCheck;
+  pendingMachineCheck=false;
+  return Promise.resolve(pollContacts()).then(ok=>{
+    if(ok===false){pendingMachineCheck=pendingMachineCheck||shouldCheck;return false}
+    if(shouldCheck&&SESSION_TOKEN&&!sessionExpired)return checkNewMachines();
+  });
+}
+function scheduleContactsRefresh(delayMs,checkMachines,minGapMs){
   if(sessionExpired||!SESSION_TOKEN)return;
   if(checkMachines)pendingMachineCheck=true;
-  schedulePushRefresh('contacts',()=>{
-    const shouldCheck=pendingMachineCheck;
-    pendingMachineCheck=false;
-    return Promise.resolve(pollContacts()).then(()=>{
-      if(shouldCheck&&SESSION_TOKEN&&!sessionExpired)return checkNewMachines();
-    });
-  },delayMs);
+  schedulePushRefresh('contacts',refreshContactsAndMachines,delayMs,minGapMs);
 }
-function clearPushRefreshTimers(){
+// A /ws close keeps refreshes that /peers/events asked for: that stream is
+// separate and may still be up.
+function clearPushRefreshTimers(includePeerEvents){
   pendingMachineCheck=false;
   Object.keys(pushRefreshTimers).forEach(k=>{
-    const entry=pushRefreshTimers[k];
-    if(entry&&entry.timer!=null)clearTimeout(entry.timer);
+    if(pushRefreshTimers[k].peerEvents&&!includePeerEvents)return;
+    clearTimeout(pushRefreshTimers[k].timer);
     delete pushRefreshTimers[k];
   });
+  [pushRefreshInFlight,pushRefreshLastAt].forEach(o=>Object.keys(o).forEach(k=>{delete o[k]}));
 }
 function catchUpAfterWsReconnect(){
   if(sessionExpired||!SESSION_TOKEN)return Promise.resolve();
   pollAll();
   if(S.get('view')!=='home'){
     refreshUpgradeBanner();
-    pollDiscovered();
+    startPushRefresh('discovered',()=>pollDiscovered());
   }
-  const contactsChain=Promise.resolve(pollContacts()).then(()=>{
-    if(SESSION_TOKEN&&!sessionExpired)return checkNewMachines();
-  }).catch(()=>{});
-  pollGroups();
+  pendingMachineCheck=true;
+  const contactsChain=startPushRefresh('contacts',refreshContactsAndMachines);
+  startPushRefresh('groups',()=>pollGroups());
   if(S.get('view')==='discover')nagFetchDiscover();
   if(S.get('view')==='presence')pollPresence();
   if(S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'&&S.get('spaceId')){
-    signedPublicPoll(S.get('spaceId'),false);
+    const sid=S.get('spaceId');
+    if(!signedPublicTopic)subscribeSignedPublic(sid,signedPublicMountGuard(sid)).catch(()=>{});
+    signedPublicPoll(sid,false);
   }
   return contactsChain;
 }
@@ -1288,7 +1321,7 @@ function handleWsMsg(m){
     if(isSignedPubTopic&&!decoded){
       if(S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'){
         const targetSid=signedPublicSpaceId||S.get('spaceId');
-        if(targetSid)scheduleSignedPublicBackfill(targetSid);
+        if(targetSid)scheduleSignedPublicBackfill(targetSid,true);
       }
       return;
     }
@@ -1318,7 +1351,9 @@ function handleWsPushEvent(m){
   const view=S.get('view');
   if(t.startsWith('direct_send.')){
     if(view==='dm'&&S.get('dmTarget')){
-      const tgt=d.recipient||d.agent_id||d.target_agent_id||d.recipient_agent_id;
+      // `agent_id` is the recipient on direct_send.expired only. On any other
+      // type it may be the sender, so it must not suppress the refresh.
+      const tgt=d.recipient||d.recipient_agent_id||d.target_agent_id||(t==='direct_send.expired'?d.agent_id:'');
       if(!tgt||tgt===S.get('dmTarget')){
         schedulePushRefresh('dm',()=>{const cur=S.get('dmTarget');if(S.get('view')==='dm'&&cur)return hydrateDm(cur);},100);
       }
@@ -1373,14 +1408,14 @@ function handleWsPushEvent(m){
   }
   if(t.startsWith('presence.')){
     const checkMachines=t==='presence.machine_discovered'||t==='presence.agent_discovered'||t==='presence.online';
-    scheduleContactsRefresh(250,checkMachines);
+    scheduleContactsRefresh(250,checkMachines,CHURN_REFRESH_GAP_MS);
     if(view==='home'){
-      schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
+      schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200,CHURN_REFRESH_GAP_MS);
     }else{
-      schedulePushRefresh('discovered',()=>{if(S.get('view')!=='home')return pollDiscovered();},250);
+      schedulePushRefresh('discovered',()=>{if(S.get('view')!=='home')return pollDiscovered();},250,CHURN_REFRESH_GAP_MS);
     }
-    if(view==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},250);
-    if(view==='presence')schedulePushRefresh('presence',()=>{if(S.get('view')==='presence')return pollPresence();},200);
+    if(view==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},250,CHURN_REFRESH_GAP_MS);
+    if(view==='presence')schedulePushRefresh('presence',()=>{if(S.get('view')==='presence')return pollPresence();},200,CHURN_REFRESH_GAP_MS);
     return;
   }
   if(t.startsWith('owner.')){
@@ -2868,7 +2903,8 @@ function renderHome(){
 }
 
 function mountHome(){
-  pollDash();
+  syncPeerEventsStream();
+  startPushRefresh('dash',()=>pollDash());
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -3049,7 +3085,9 @@ async function pollDiscovered(){
       <td>${x.last_seen?fmtTime(x.last_seen):'—'}</td>
     </tr>`).join('')||'<tr><td colspan="5" style="color:var(--tx3)">No agents discovered</td></tr>';
     if(S.get('view')==='people')renderPeopleList();
+    return;
   }
+  return false;
 }
 
 async function pollDash(){
@@ -3066,7 +3104,8 @@ async function pollDash(){
   await refreshAgentIdentity();
   await refreshUpgradeBanner();
 
-  await pollDiscovered();
+  const discovered=await pollDiscovered();
+  if(!h||!h.ok||discovered===false)return false;
 }
 
 async function applyUpgrade(){
@@ -3290,8 +3329,8 @@ function renderSpace(){
 async function mountSpace(){
   const sid=S.get('spaceId');
   const app=S.get('spaceApp');
-  const gen=++spaceMountGen;
-  const stale=()=>gen!==spaceMountGen||S.get('view')!=='space'||S.get('spaceId')!==sid;
+  ++spaceMountGen;
+  const stale=signedPublicMountGuard(sid);
   currentSwarmTopics.forEach(t=>wsUnsub(t));
   currentSwarmTopics=[];
   const g=await api('/groups/'+sid);
@@ -3334,15 +3373,8 @@ async function mountSpace(){
   signedPublicSeen.clear();
   signedPublicIdByKey.clear();
   if(currentSpaceConfidentiality==='signed_public'){
-    const st=await api('/groups/'+encSeg(sid)+'/state');
+    await subscribeSignedPublic(sid,stale);
     if(stale())return;
-    if(st&&st.ok&&st.group_id){
-      signedPublicTopic='x0x.groups.public.'+st.group_id;
-      signedPublicSpaceId=sid;
-      signedPublicGroupId=st.group_id;
-      wsSub(signedPublicTopic);
-      wsSub(SIGNED_PUBLIC_GLOBAL_TOPIC);
-    }
     currentChannelTopic='';
     signedPublicPoll(sid,true);
   }else{
@@ -3528,14 +3560,44 @@ function isCanonicalMsgId(id){
   return typeof id==='string'&&/^[0-9a-f]{64}$/.test(id);
 }
 
-function scheduleSignedPublicBackfill(sid){
-  if(!sid||signedPublicBackfillTimer)return;
+function signedPublicMountGuard(sid){
+  const gen=spaceMountGen;
+  return ()=>gen!==spaceMountGen||S.get('view')!=='space'||S.get('spaceId')!==sid;
+}
+
+async function subscribeSignedPublic(sid,stale){
+  const st=await api('/groups/'+encSeg(sid)+'/state');
+  if(stale()||signedPublicTopic||!st||!st.ok||!st.group_id)return;
+  signedPublicTopic='x0x.groups.public.'+st.group_id;
+  signedPublicSpaceId=sid;
+  signedPublicGroupId=st.group_id;
+  wsSub(signedPublicTopic);
+  wsSub(SIGNED_PUBLIC_GLOBAL_TOPIC);
+}
+
+// The first call sets the time; later calls never push it back. An opaque
+// frame may belong to any group, so opaque frames alone cause at most one
+// backfill per SIGNED_PUBLIC_OPAQUE_GAP_MS.
+const SIGNED_PUBLIC_OPAQUE_GAP_MS=30000;
+let signedPublicBackfillDueAt=0;
+let signedPublicBackfillLastAt=0;
+function scheduleSignedPublicBackfill(sid,opaque){
+  if(!sid)return;
+  const now=Date.now();
+  const earliest=opaque&&signedPublicBackfillLastAt?signedPublicBackfillLastAt+SIGNED_PUBLIC_OPAQUE_GAP_MS:0;
+  const dueAt=Math.max(now+250,earliest);
+  if(signedPublicBackfillTimer){
+    if(dueAt>=signedPublicBackfillDueAt)return;
+    clearTimeout(signedPublicBackfillTimer);
+  }
+  signedPublicBackfillDueAt=dueAt;
   signedPublicBackfillTimer=setTimeout(()=>{
     signedPublicBackfillTimer=null;
     if(S.get('view')==='space'&&S.get('spaceId')===sid&&currentSpaceConfidentiality==='signed_public'){
+      signedPublicBackfillLastAt=Date.now();
       signedPublicPoll(sid,true);
     }
-  },250);
+  },dueAt-now);
 }
 
 function upgradeSignedPublicMsgId(sid,chatKey,dedupKey,canonicalMsg){
@@ -4014,7 +4076,7 @@ function boardSymphonyBadges(meta){
 async function pollBoard(){
   if(!spaceBoardId)return;
   const seq=++boardPollSeq;
-  const r=await api('/task-lists/'+spaceBoardId+'/tasks');if(!r||!r.tasks)return;
+  const r=await api('/task-lists/'+spaceBoardId+'/tasks');if(!r||!r.tasks)return false;
   if(r.board_migration_pending&&!r.tasks.length){const e=document.getElementById('kb-todo');if(e)e.innerHTML='<div style="color:var(--tx3);font-size:11px;padding:8px">Board migration pending — a member with write access will move this board to the encrypted list.</div>';return;}
   const sidecars=await boardFetchSymphonySidecars(spaceBoardId,r.tasks);
   if(seq!==boardPollSeq)return;
@@ -4207,7 +4269,7 @@ async function handleFileDrop(file){
 }
 
 async function pollTransfers(){
-  const r=await api('/files/transfers');if(!r||!r.transfers)return;
+  const r=await api('/files/transfers');if(!r||!r.transfers)return false;
   const tb=document.getElementById('file-transfers');
   if(tb)tb.innerHTML=r.transfers.map(x=>`<tr>
     <td>${esc(x.filename||'—')}</td><td>${x.direction||'—'}</td>
@@ -5285,10 +5347,11 @@ function rerenderPreservingScroll(el,renderFn){
   renderFn(el);
   el.scrollTop=atBottom?el.scrollHeight:Math.max(0,prevTop+((el.scrollHeight||0)-prevHeight));
 }
-async function historyRecords(scope){const r=await api('/history?scope='+encodeURIComponent(scope)+'&limit=100');return r&&Array.isArray(r.records)?r.records.slice().reverse():[]}
+async function historyPage(scope){const r=await api('/history?scope='+encodeURIComponent(scope)+'&limit=100');return r&&Array.isArray(r.records)?r.records.slice().reverse():null}
+async function historyRecords(scope){return (await historyPage(scope))||[]}
 async function hydrateDm(target){
   const me=S.get('agentId')||'';if(!target||!me)return;
-  const rows=await historyRecords('dm:'+target);
+  const page=await historyPage('dm:'+target),rows=page||[],result=page?undefined:false;
   if(!dmHistory[target])dmHistory[target]=LS.get('dm_'+target,[]);
   const arr=dmHistory[target];let ch=false,domChanged=false;
   for(const row of rows){
@@ -5322,13 +5385,14 @@ async function hydrateDm(target){
       x.state='failed';x.state_error='Send interrupted before confirmation';ch=true;domChanged=true;
     }
   }
-  if(!ch)return;
+  if(!ch)return result;
   arr.sort((a,b)=>(a.timestamp||0)-(b.timestamp||0));
   if(arr.length>200)arr.splice(0,arr.length-200);
   LS.set('dm_'+target,arr);
-  if(!domChanged)return;
+  if(!domChanged)return result;
   const el=S.get('view')==='dm'&&S.get('dmTarget')===target&&document.getElementById('dm-msgs');
   if(el)rerenderPreservingScroll(el,c=>arr.forEach(m=>appendChatMsg(c,m)));
+  return result;
 }
 // History scopes use the stable group id; the GUI's space id is the MLS group id.
 const stableGroupIds={};
@@ -5693,38 +5757,23 @@ function renderNetwork(){
   <div class="card" id="n-cache" style="font-size:12px">—</div>`;
 }
 
-async function mountNetwork(){syncPeerEventsStream();pollNetworkView()}
+async function mountNetwork(){syncPeerEventsStream();startPushRefresh('network',()=>pollNetworkView())}
 
 let peerEventsSse=null;
 let peerEventsLogEnabled=false;
 let peerEventsReconnectTimer=null;
-let peerEventsRefreshTimer=null;
-let peerEventsRefreshFirstAt=0;
+// A hidden tab holds no stream: browsers allow about six HTTP/1.1
+// connections per origin. Reopening it on reveal refreshes the view.
 function shouldKeepPeerEventsStream(){
-  return !sessionExpired&&!!SESSION_TOKEN&&(S.get('view')==='network'||peerEventsLogEnabled);
+  if(sessionExpired||!SESSION_TOKEN)return false;
+  return peerEventsLogEnabled||(guiTabVisible()&&(S.get('view')==='network'||S.get('view')==='home'));
 }
-function runPeerEventsNetworkRefresh(){
-  if(peerEventsRefreshTimer!=null){clearTimeout(peerEventsRefreshTimer);peerEventsRefreshTimer=null}
-  peerEventsRefreshFirstAt=0;
-  if(sessionExpired||!SESSION_TOKEN||S.get('view')!=='network')return;
-  try{
-    const res=pollNetworkView();
-    if(res&&typeof res.catch==='function')res.catch(()=>{});
-  }catch(e){}
-}
-function schedulePeerEventsNetworkRefresh(){
-  if(sessionExpired||!SESSION_TOKEN||S.get('view')!=='network')return;
-  const now=Date.now();
-  if(!peerEventsRefreshFirstAt)peerEventsRefreshFirstAt=now;
-  const remaining=PUSH_REFRESH_MAX_WAIT_MS-(now-peerEventsRefreshFirstAt);
-  if(peerEventsRefreshTimer!=null){clearTimeout(peerEventsRefreshTimer);peerEventsRefreshTimer=null}
-  if(remaining<=0){runPeerEventsNetworkRefresh();return}
-  peerEventsRefreshTimer=setTimeout(runPeerEventsNetworkRefresh,Math.min(300,remaining));
+function schedulePeerEventsRefresh(){
+  if(S.get('view')==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},300,CHURN_REFRESH_GAP_MS,true);
+  if(S.get('view')==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},300,CHURN_REFRESH_GAP_MS,true);
 }
 function closePeerEventsStream(){
   if(peerEventsReconnectTimer!=null){clearTimeout(peerEventsReconnectTimer);peerEventsReconnectTimer=null}
-  if(peerEventsRefreshTimer!=null){clearTimeout(peerEventsRefreshTimer);peerEventsRefreshTimer=null}
-  peerEventsRefreshFirstAt=0;
   if(peerEventsSse){try{peerEventsSse.close()}catch(e){}peerEventsSse=null}
 }
 function openPeerEventsStream(){
@@ -5743,8 +5792,10 @@ function openPeerEventsStream(){
         out.prepend(line);
         while(out.children.length>20)out.removeChild(out.lastChild);
       }
-      if(S.get('view')==='network')schedulePeerEventsNetworkRefresh();
+      schedulePeerEventsRefresh();
     });
+    // The stream has no replay, so events before it opened are lost.
+    es.onopen=()=>{if(peerEventsSse===es)schedulePeerEventsRefresh()};
     // #893: never let EventSource auto-retry — it reuses the original URL,
     // whose session token a refresh has revoked. Close and reopen with the
     // current SESSION_TOKEN instead while the stream is still needed.
@@ -6000,6 +6051,7 @@ async function pollNetworkView(){
     refreshDiagGroups(),
     refreshDiagExec(),
   ]);
+  if(!s||!s.ok||!p||!p.peers)return false;
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -8389,6 +8441,7 @@ async function onGossipMessage(topic,origin,data){
   const chan=S.get('channel')||'general';
 
   if(signedPublicTopic&&topic===SIGNED_PUBLIC_GLOBAL_TOPIC){
+    if(S.get('view')!=='space')return;
     const targetSid=signedPublicSpaceId||sid;
     const gid=data.group_id||'';
     if(targetSid&&gid&&(gid===signedPublicGroupId||gid===targetSid||signedPublicTopic==='x0x.groups.public.'+gid)){
@@ -8497,12 +8550,15 @@ async function pollContacts(){
     S.set('contacts',c.contacts);
     renderSidebar();
     if(S.get('view')==='people')renderPeopleList();
+    return;
   }
+  return false;
 }
 
 async function pollGroups(){
   const g=await api('/groups');
-  if(g&&g.groups){S.set('groups',g.groups);renderSidebar()}
+  if(!g||!g.groups)return false;
+  S.set('groups',g.groups);renderSidebar();
 }
 
 // Track new machines for alerts
@@ -8563,8 +8619,8 @@ async function checkNewMachines(){
 }
 
 async function pollAll(){
-  if(S.get('view')==='home')pollDash();
-  if(S.get('view')==='network')pollNetworkView();
+  if(S.get('view')==='home')startPushRefresh('dash',()=>pollDash());
+  if(S.get('view')==='network')startPushRefresh('network',()=>pollNetworkView());
   if(S.get('view')==='dm'&&S.get('dmTarget')){
     const t=S.get('dmTarget'),h=dmHistory[t]||[],now=Date.now();
     if(h.some(m=>m&&m.own&&(m.state==='queued'||m.state==='sending'||m.state==='ack_unknown'||(m.state==='failed'&&!m.msg_id&&now-(m.timestamp||0)<60000))))hydrateDm(t).catch(()=>{});
@@ -8612,6 +8668,7 @@ document.addEventListener('visibilitychange',async()=>{
   if(document.visibilityState==='visible')noteUserActivity();
   if(document.visibilityState==='visible'&&sessionIssuedAt>0&&Date.now()-sessionIssuedAt>=SESSION_REFRESH_MS)await refreshSession();
   advertiseGuiVisibility();
+  syncPeerEventsStream();
 });
 // A sleeping machine fires no visibilitychange and delays the interval.
 window.onfocus=window.onpageshow=()=>{noteUserActivity();maybeRefreshSession()};

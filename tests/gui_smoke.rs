@@ -2458,6 +2458,53 @@ fn gui_dm_delivery_state_tracks_send_hydration_and_polling() {
     );
 }
 
+/// Event types the daemon sends on `broadcast_tx`, read from the non-test part
+/// of `src/server/**/*.rs`.
+fn daemon_broadcast_event_types() -> std::collections::BTreeSet<String> {
+    const MARKERS: [&str; 3] = [
+        "_EVENT: &str = \"",
+        "const EVENT: &'static str = \"",
+        "event_type: \"",
+    ];
+    let mut names = std::collections::BTreeSet::new();
+    let mut dirs = vec![std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/server"
+    ))];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read daemon source directory") {
+            let path = entry.expect("daemon source entry").path();
+            let file = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if file.contains("test") || file == "w3h" {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if !file.ends_with(".rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("read daemon source file");
+            let production = source
+                .find("mod tests {")
+                .map_or(source.as_str(), |end| &source[..end]);
+            for marker in MARKERS {
+                for (at, _) in production.match_indices(marker) {
+                    let rest = &production[at + marker.len()..];
+                    if let Some(end) = rest.find('"') {
+                        names.insert(rest[..end].to_string());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
 /// Regression and behavior test for push-driven GUI refreshes replacing the
 /// five removed `setInterval` polling loops.
 #[test]
@@ -2488,9 +2535,24 @@ fn gui_push_events_replace_setinterval_polling() {
         "nagDiscover.pollTimer must be removed"
     );
 
-    run_gui_node_behavior(
-        "gui_push_events_replace_setinterval_polling",
-        r#"
+    let daemon_events = daemon_broadcast_event_types();
+    for expected in [
+        "direct_send.expired",
+        "file:offer",
+        "group.join_request",
+        "kv:changed",
+        "status",
+        "system.health_verdict",
+        "task:changed",
+    ] {
+        assert!(
+            daemon_events.contains(expected),
+            "daemon event scan missed {expected}: {daemon_events:?}"
+        );
+    }
+    let daemon_events = serde_json::to_string(&daemon_events).expect("event names serialize");
+    let script = format!("const DAEMON_EVENTS={daemon_events};\n")
+        + r#"
 (async () => {
   const vm=require('node:vm');
   const assert=require('node:assert/strict');
@@ -2566,6 +2628,8 @@ fn gui_push_events_replace_setinterval_polling() {
     this.closed=false;
     this.listeners=new Map();
     this.onerror=null;
+    this.onopen=null;
+    this.triggerOpen=()=>{if(this.onopen)this.onopen({});};
     this.addEventListener=(name,fn)=>{
       if(!this.listeners.has(name))this.listeners.set(name,[]);
       this.listeners.get(name).push(fn);
@@ -2647,7 +2711,7 @@ fn gui_push_events_replace_setinterval_polling() {
     calls.pollNetworkView=0;calls.refreshUpgradeBanner=0;calls.pollContacts=0;
     calls.pollDiscovered=0;calls.pollGroups=0;calls.checkNewMachines=0;calls.nagFetchDiscover=0;
     calls.pollPresence=0;calls.signedPublicPoll=[];calls.addChatMsg=[];calls.toasts=[];
-    vm.runInContext('clearPushRefreshTimers();',ctx);
+    vm.runInContext('clearPushRefreshTimers(true);signedPublicBackfillTimer=null;signedPublicBackfillLastAt=0;',ctx);
     timers.clear();
   };
 
@@ -3225,7 +3289,7 @@ fn gui_push_events_replace_setinterval_polling() {
   assert.equal(eventSources.length,1,'toggle ON reuses existing network stream');
   eventSources[0].emit('peer-lifecycle',{data:'connected p2'});
   assert.equal(peerLogEl.children.length,1,'toggle ON appends peer-lifecycle line');
-  vm.runInContext("navigate('home');",ctx);
+  vm.runInContext("navigate('people');",ctx);
   assert.equal(eventSources[0].closed,false,'toggle ON keeps stream alive off-network');
   ctx.togglePeerEvents(false);
   assert.equal(eventSources[0].closed,true,'toggle OFF off-network closes stream');
@@ -3233,7 +3297,7 @@ fn gui_push_events_replace_setinterval_polling() {
   // Navigating to network and away with toggle OFF closes stream.
   vm.runInContext("navigate('network');",ctx);
   assert.equal(eventSources.length,2,'re-entering network reopens stream');
-  vm.runInContext("navigate('home');",ctx);
+  vm.runInContext("navigate('people');",ctx);
   assert.equal(eventSources[1].closed,true,'leaving network with toggle OFF closes stream');
 
   // #893 manual reopen with refreshed SESSION_TOKEN on error.
@@ -3324,8 +3388,157 @@ fn gui_push_events_replace_setinterval_polling() {
   assert.equal(calls.pollGroups,0,'flattened group.public_message skips pollGroups');
   assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'flattened group.public_message schedules backfill');
 
+  // 23. /peers/events has no replay: every open and reopen refreshes the view.
+  ctx.renderView=()=>{};ctx.updateSidebarActive=()=>{};ctx.hideDetail=()=>{};ctx.syncHash=()=>{};
+  for(const [view,counter] of [['network','pollNetworkView'],['home','pollDash']]){
+    reset();
+    eventSources.length=0;
+    vm.runInContext("closePeerEventsStream();peerEventsLogEnabled=false;navigate('"+view+"');",ctx);
+    assert.equal(eventSources.length,1,view+' opens /peers/events');
+    eventSources[0].triggerOpen();
+    assert.equal(calls[counter],0,view+' open refresh is debounced');
+    flushTimers();await flushMicrotasks();
+    assert.equal(calls[counter],1,view+' refreshes when the stream opens');
+    eventSources[0].triggerError();
+    flushTimers();await flushMicrotasks();
+    assert.equal(eventSources.length,2,view+' reopens the stream');
+    assert.equal(calls[counter],1,view+' does not refresh before the stream is back');
+    eventSources[0].triggerOpen();
+    assert.equal(timers.size,0,view+' ignores a stale stream');
+    eventSources[1].triggerOpen();
+    flushTimers();await flushMicrotasks();
+    assert.equal(calls[counter],2,view+' refreshes after the stream reopens');
+    eventSources[1].emit('peer-lifecycle',{data:'closed p1'});
+    flushTimers();await flushMicrotasks();
+    assert.equal(calls[counter],3,view+' refreshes on peer-lifecycle');
+  }
+
+  // A hidden tab releases its connection; reveal reopens it.
+  ctx.document.visibilityState='hidden';
+  ctx.syncPeerEventsStream();
+  assert.equal(eventSources[1].closed,true,'hidden tab closes the stream');
+  ctx.document.visibilityState='visible';
+  ctx.syncPeerEventsStream();
+  assert.equal(eventSources.length,3,'revealed tab reopens the stream');
+
+  // A peer event and a /ws event for the network view share one refresh.
+  reset();
+  vm.runInContext("navigate('network');",ctx);
+  eventSources[2].emit('peer-lifecycle',{data:'p'});
+  ctx.handleWsMsg({type:'status',data:{}});
+  flushTimers();await flushMicrotasks();
+  assert.equal(calls.pollNetworkView,1,'peer event and status share one network refresh');
+  vm.runInContext("navigate('people');",ctx);
+  ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
+
+  // 24. direct_send.*: agent_id names the recipient on `expired` only.
+  for(const [msg,want,why] of [
+    [{type:'direct_send.expired',data:{agent_id:BOB}},[],'expired for another recipient is ignored'],
+    [{type:'direct_send.expired',data:{agent_id:ALICE}},[ALICE],'expired for the open DM refreshes'],
+    [{type:'direct_send.delivered',data:{agent_id:ME}},[ALICE],'a sender agent_id must not suppress the refresh'],
+  ]){
+    reset();
+    S.set('view','dm');S.set('dmTarget',ALICE);
+    ctx.handleWsMsg(msg);
+    flushTimers();
+    assert.deepEqual(calls.hydrateDm,want,why);
+  }
+
+  // 25. Overlapping refreshes: one in flight, one trailing rerun.
+  reset();
+  S.set('view','people');
+  const pendingGroups=[];
+  ctx.pollGroups=()=>{calls.pollGroups++;return new Promise(r=>pendingGroups.push(r));};
+  ctx.handleWsMsg({type:'group.member_changed',data:{}});
+  flushTimers();
+  for(let i=0;i<3;i++){ctx.handleWsMsg({type:'group.member_changed',data:{}});flushTimers();}
+  await flushMicrotasks();
+  assert.equal(calls.pollGroups,1,'no second request while one is in flight');
+  pendingGroups[0]();
+  await flushMicrotasks();
+  assert.equal(calls.pollGroups,2,'exactly one trailing rerun');
+  pendingGroups[1]();
+  await flushMicrotasks();
+  assert.equal(calls.pollGroups,2,'the rerun does not repeat');
+  assert.equal(timers.size,0);
+
+  // 26. A failed refresh is retried once, whether it resolves false or rejects.
+  for(const fail of [async()=>false,async()=>{throw new Error('down');}]){
+    reset();
+    ctx.pollGroups=()=>{calls.pollGroups++;return fail();};
+    ctx.handleWsMsg({type:'group.member_changed',data:{}});
+    for(let i=0;i<5;i++){flushTimers();await flushMicrotasks();}
+    assert.equal(calls.pollGroups,2,'one refresh and one retry');
+    assert.equal(timers.size,0,'no further retry');
+  }
+  ctx.pollGroups=async()=>{calls.pollGroups++;};
+
+  // 27. Presence churn refreshes at once, then at most every 5 s; other events stay prompt.
+  reset();
+  S.set('view','home');
+  const churnStart=now;
+  for(let t=0;t<=20000;t+=300){
+    advanceTo(churnStart+t);
+    ctx.handleWsMsg({type:'presence.offline',data:{}});
+    await flushMicrotasks();
+  }
+  assert(calls.pollDash>=4&&calls.pollDash<=5,'20 s of churn gives 4-5 dash refreshes, got '+calls.pollDash);
+  assert(calls.pollContacts>=4&&calls.pollContacts<=5,'20 s of churn gives 4-5 contacts refreshes, got '+calls.pollContacts);
+  const beforeStatus=calls.pollDash;
+  ctx.handleWsMsg({type:'status',data:{}});
+  ctx.handleWsMsg({type:'presence.offline',data:{}});
+  advanceTo(now+1000);
+  await flushMicrotasks();
+  assert.equal(calls.pollDash,beforeStatus+1,'presence churn does not delay a status refresh');
+
+  // 28. Opaque signed-public frames: prompt once, then at most one backfill per 30 s.
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';",ctx);
+  const opaque={type:'message',topic:'x0x.groups.public.v1',origin:ALICE,payload:binaryPayload};
+  const opaqueStart=now;
+  for(let t=0;t<=60000;t+=200){advanceTo(opaqueStart+t);ctx.handleWsMsg(opaque);}
+  assert.equal(calls.signedPublicPoll.length,2,'60 s of opaque traffic gives 2 backfills');
+  ctx.handleWsMsg({type:'group.public_message',data:{group_id:'g1'}});
+  advanceTo(now+250);
+  assert.equal(calls.signedPublicPoll.length,3,'an identified frame is not held behind the opaque gap');
+
+  // 29. Catch-up subscribes when the state fetch failed at mount, unless the user left.
+  const origApiSub=ctx.api;
+  const unsubscribed="wsSubs.clear();signedPublicTopic='';signedPublicSpaceId='';signedPublicGroupId='';currentSpaceConfidentiality='signed_public';";
+  ctx.api=async()=>({ok:true,group_id:'stable-g1'});
+  reset();
+  vm.runInContext(unsubscribed,ctx);
+  await ctx.catchUpAfterWsReconnect();await flushMicrotasks();
+  assert.deepEqual([...vm.runInContext('[...wsSubs]',ctx)],['x0x.groups.public.stable-g1','x0x.groups.public.v1'],'catch-up restores both subscriptions');
+  reset();
+  vm.runInContext(unsubscribed,ctx);
+  let resolveState=null;
+  ctx.api=()=>new Promise(r=>{resolveState=r;});
+  ctx.catchUpAfterWsReconnect();
+  S.set('view','people');
+  resolveState({ok:true,group_id:'stable-g1'});
+  await flushMicrotasks();
+  assert.equal(vm.runInContext('wsSubs.size',ctx),0,'no subscription after the user left the space');
+  ctx.api=origApiSub;
+
+  // 30. Every event type the daemon broadcasts schedules a refresh in some view.
+  const NOT_REFRESHES=new Set(['message','gui.show','live','resync']);
+  const VIEWS=[['home',''],['network',''],['people',''],['dm',''],['discover',''],['presence',''],['space','board'],['space','files']];
+  const unhandled=DAEMON_EVENTS.filter(type=>{
+    if(NOT_REFRESHES.has(type)||type.startsWith('call.'))return false;
+    return !VIEWS.some(([view,app])=>{
+      reset();
+      S.set('view',view);S.set('spaceApp',app);S.set('dmTarget',ALICE);
+      ctx.handleWsMsg({type,data:{agent_id:ALICE,group_id:'g1'}});
+      return timers.size>0;
+    });
+  });
+  assert.deepEqual(unhandled,[],'daemon event types with no GUI refresh');
+  reset();
+
   console.log('PASS gui_push_events_replace_setinterval_polling');
 })();
-"#,
-    );
+"#;
+    run_gui_node_behavior("gui_push_events_replace_setinterval_polling", &script);
 }
