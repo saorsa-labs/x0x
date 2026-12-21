@@ -906,6 +906,7 @@ function endSession(message,revoke){
   el.textContent=message;
   document.getElementById('toasts').appendChild(el);
   if(typeof closeActiveWs==='function')closeActiveWs();
+  if(typeof closePeerEventsStream==='function')closePeerEventsStream();
   if(typeof showSessionOverlay==='function')showSessionOverlay(message);
 }
 function maybeRefreshSession(){
@@ -1119,6 +1120,8 @@ function closeActiveWs(){
   S.set('connected',false);
 }
 let wsHasConnectedOnce=false;
+let wsNeedsCatchUp=false;
+let pendingMachineCheck=false;
 const PUSH_REFRESH_MAX_WAIT_MS=1000;
 const pushRefreshTimers={};
 function runPushRefresh(key){
@@ -1153,7 +1156,19 @@ function schedulePushRefresh(key,fn,delayMs,maxWaitMs){
     fn
   };
 }
+function scheduleContactsRefresh(delayMs,checkMachines){
+  if(sessionExpired||!SESSION_TOKEN)return;
+  if(checkMachines)pendingMachineCheck=true;
+  schedulePushRefresh('contacts',()=>{
+    const shouldCheck=pendingMachineCheck;
+    pendingMachineCheck=false;
+    return Promise.resolve(pollContacts()).then(()=>{
+      if(shouldCheck&&SESSION_TOKEN&&!sessionExpired)return checkNewMachines();
+    });
+  },delayMs);
+}
 function clearPushRefreshTimers(){
+  pendingMachineCheck=false;
   Object.keys(pushRefreshTimers).forEach(k=>{
     const entry=pushRefreshTimers[k];
     if(entry&&entry.timer!=null)clearTimeout(entry.timer);
@@ -1161,30 +1176,38 @@ function clearPushRefreshTimers(){
   });
 }
 function catchUpAfterWsReconnect(){
-  if(sessionExpired||!SESSION_TOKEN)return;
+  if(sessionExpired||!SESSION_TOKEN)return Promise.resolve();
   pollAll();
-  pollContacts().then(()=>{if(SESSION_TOKEN&&!sessionExpired)checkNewMachines()}).catch(()=>{});
+  if(S.get('view')!=='home'){
+    refreshUpgradeBanner();
+    pollDiscovered();
+  }
+  const contactsChain=Promise.resolve(pollContacts()).then(()=>{
+    if(SESSION_TOKEN&&!sessionExpired)return checkNewMachines();
+  }).catch(()=>{});
   pollGroups();
   if(S.get('view')==='discover')nagFetchDiscover();
   if(S.get('view')==='presence')pollPresence();
   if(S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'&&S.get('spaceId')){
     signedPublicPoll(S.get('spaceId'),false);
   }
+  return contactsChain;
 }
 function wsConnect(){
   if(ws&&ws.readyState<2)return;
-  try{ws=new WebSocket(wsUrl())}catch(e){setTimeout(wsConnect,3000);return}
+  try{ws=new WebSocket(wsUrl())}catch(e){wsNeedsCatchUp=true;if(!sessionExpired)setTimeout(wsConnect,3000);return}
   const sock=ws;
   ws.onopen=async()=>{
     if(ws!==sock)return;
-    const isReconnect=wsHasConnectedOnce;
+    const shouldCatchUp=wsHasConnectedOnce||wsNeedsCatchUp;
     wsHasConnectedOnce=true;
+    wsNeedsCatchUp=false;
     await refreshAgentIdentity();
     if(ws!==sock)return;
     S.set('connected',true);
     advertiseGuiVisibility();
     wsSubs.forEach(t=>wsSend({type:'subscribe',topics:[t]}));
-    if(isReconnect&&SESSION_TOKEN&&!sessionExpired){
+    if(shouldCatchUp&&SESSION_TOKEN&&!sessionExpired){
       catchUpAfterWsReconnect();
     }
   };
@@ -1194,6 +1217,7 @@ function wsConnect(){
     if(ws!==sock)return;
     S.set('connected',false);
     if(e&&e.code===1008){endSession('Session ended — reopen with `x0x gui`');return}
+    wsNeedsCatchUp=true;
     if(!sessionExpired)setTimeout(wsConnect,3000);
   };
   ws.onerror=()=>{};
@@ -1249,7 +1273,7 @@ function handleWsMsg(m){
     toast(m.reason==='delegation'
       ?'Delegation grant in '+where+' from '+who
       :'Mentioned by '+who+' in '+where,'info');
-    if(typeof scheduleSignedPublicBackfill==='function'&&S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'){
+    if(S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'){
       const sid=signedPublicSpaceId||S.get('spaceId');
       if(sid&&(m.topic===signedPublicTopic||m.group_id===sid||(m.group_id&&signedPublicTopic==='x0x.groups.public.'+m.group_id))){
         scheduleSignedPublicBackfill(sid);
@@ -1262,7 +1286,7 @@ function handleWsMsg(m){
     if(m.origin===S.get('agentId')&&!isSignedPubTopic)return;
     const decoded=b64d(m.payload);
     if(isSignedPubTopic&&!decoded){
-      if(m.topic===signedPublicTopic&&S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'){
+      if(S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'){
         const targetSid=signedPublicSpaceId||S.get('spaceId');
         if(targetSid)scheduleSignedPublicBackfill(targetSid);
       }
@@ -1285,12 +1309,12 @@ function handleWsMsg(m){
     }
     console.warn('ws error:',m.message||m);
   }
-  if(typeof handleWsPushEvent==='function')handleWsPushEvent(m);
+  handleWsPushEvent(m);
 }
 function handleWsPushEvent(m){
   if(!m||typeof m.type!=='string')return;
   const t=m.type;
-  const d=(m.data&&typeof m.data==='object')?m.data:{};
+  const d=(m.data&&typeof m.data==='object')?m.data:m;
   const view=S.get('view');
   if(t.startsWith('direct_send.')){
     if(view==='dm'&&S.get('dmTarget')){
@@ -1302,13 +1326,14 @@ function handleWsPushEvent(m){
     return;
   }
   if(t==='direct.request'||t.startsWith('direct.request.')){
-    schedulePushRefresh('contacts',pollContacts,250);
+    scheduleContactsRefresh(250,false);
+    if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
     if(view==='dm'&&S.get('dmTarget')){
       schedulePushRefresh('dm',()=>{const cur=S.get('dmTarget');if(S.get('view')==='dm'&&cur)return hydrateDm(cur);},150);
     }
     return;
   }
-  if(t==='task:changed'||t==='kv:changed'||t==='kv:evicted'){
+  if(t.startsWith('task:')||t.startsWith('kv:')){
     if(view==='space'&&S.get('spaceApp')==='board'){
       schedulePushRefresh('board',()=>{if(S.get('view')==='space'&&S.get('spaceApp')==='board')return pollBoard();},150);
     }
@@ -1326,15 +1351,8 @@ function handleWsPushEvent(m){
     }
     return;
   }
-  if(t.startsWith('group.')){
-    schedulePushRefresh('groups',pollGroups,200);
-    if(view==='discover'){
-      schedulePushRefresh('discover',()=>{if(S.get('view')==='discover')return nagFetchDiscover();},250);
-    }
-    if(view==='space'&&S.get('spaceApp')==='board'&&(t==='group.keys_ready'||t==='group.epoch_changed'||t==='group.updated')){
-      schedulePushRefresh('board',()=>{if(S.get('view')==='space'&&S.get('spaceApp')==='board')return pollBoard();},200);
-    }
-    if(t==='group.public_message'&&view==='space'&&currentSpaceConfidentiality==='signed_public'){
+  if(t==='group.public_message'){
+    if(view==='space'&&currentSpaceConfidentiality==='signed_public'){
       const sid=signedPublicSpaceId||S.get('spaceId');
       if(sid&&(!d.group_id||d.group_id===sid||signedPublicTopic==='x0x.groups.public.'+d.group_id)){
         scheduleSignedPublicBackfill(sid);
@@ -1342,52 +1360,63 @@ function handleWsPushEvent(m){
     }
     return;
   }
-  if(t.startsWith('presence.')){
-    schedulePushRefresh('contacts',pollContacts,250);
-    if(t==='presence.machine_discovered'||t==='presence.agent_discovered'||t==='presence.online'){
-      schedulePushRefresh('machines',checkNewMachines,t==='presence.machine_discovered'?250:500);
+  if(t.startsWith('group.')){
+    schedulePushRefresh('groups',pollGroups,200);
+    if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
+    if(view==='discover'){
+      schedulePushRefresh('discover',()=>{if(S.get('view')==='discover')return nagFetchDiscover();},250);
     }
-    if(view==='home')schedulePushRefresh('dash',pollDash,200);
-    if(view==='network')schedulePushRefresh('network',pollNetworkView,250);
+    if(view==='space'&&S.get('spaceApp')==='board'&&(t==='group.keys_ready'||t==='group.epoch_changed'||t==='group.updated')){
+      schedulePushRefresh('board',()=>{if(S.get('view')==='space'&&S.get('spaceApp')==='board')return pollBoard();},200);
+    }
+    return;
+  }
+  if(t.startsWith('presence.')){
+    const checkMachines=t==='presence.machine_discovered'||t==='presence.agent_discovered'||t==='presence.online';
+    scheduleContactsRefresh(250,checkMachines);
+    if(view==='home'){
+      schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
+    }else{
+      schedulePushRefresh('discovered',()=>{if(S.get('view')!=='home')return pollDiscovered();},250);
+    }
+    if(view==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},250);
     if(view==='presence')schedulePushRefresh('presence',()=>{if(S.get('view')==='presence')return pollPresence();},200);
     return;
   }
   if(t.startsWith('owner.')){
-    schedulePushRefresh('contacts',pollContacts,250);
-    schedulePushRefresh('groups',pollGroups,250);
     const changed=Array.isArray(d.changed)?d.changed:(Array.isArray(d.registers)?d.registers:null);
-    if(!changed||changed.includes('devices')||changed.includes('agents')){
-      schedulePushRefresh('machines',checkNewMachines,300);
-    }
-    if(view==='home')schedulePushRefresh('dash',pollDash,200);
-    if(view==='network')schedulePushRefresh('network',pollNetworkView,250);
+    const checkMachines=!changed||changed.includes('devices')||changed.includes('agents');
+    scheduleContactsRefresh(250,checkMachines);
+    schedulePushRefresh('groups',pollGroups,250);
+    if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
+    if(view==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},250);
     return;
   }
   if(t.startsWith('grant.')){
-    schedulePushRefresh('contacts',pollContacts,250);
+    scheduleContactsRefresh(250,false);
+    if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
     if(view==='dm'&&S.get('dmTarget')){
       schedulePushRefresh('dm',()=>{const cur=S.get('dmTarget');if(S.get('view')==='dm'&&cur)return hydrateDm(cur);},150);
     }
     return;
   }
   if(t.startsWith('identity.')){
-    schedulePushRefresh('contacts',pollContacts,200);
-    schedulePushRefresh('machines',checkNewMachines,300);
-    if(view==='home')schedulePushRefresh('dash',pollDash,150);
+    scheduleContactsRefresh(200,true);
+    if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},150);
     return;
   }
   if(t.startsWith('system.')||t==='status'||t.startsWith('rider:')){
     if(t==='system.upgrade_state'){
-      if(view==='home')schedulePushRefresh('dash',pollDash,150);
-      else schedulePushRefresh('upgrade',refreshUpgradeBanner,150);
+      if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},150);
+      else schedulePushRefresh('upgrade',()=>{if(S.get('view')!=='home')return refreshUpgradeBanner();},150);
     }else if(view==='home'){
-      schedulePushRefresh('dash',pollDash,150);
+      schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},150);
     }
-    if((t==='system.network_resume'||t==='system.health_verdict')&&view==='network'){
-      schedulePushRefresh('network',pollNetworkView,150);
+    if((t==='system.network_resume'||t==='system.health_verdict'||t==='status'||t.startsWith('rider:'))&&view==='network'){
+      schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},150);
     }
     if(t==='system.revocation_status'||t==='status'){
-      schedulePushRefresh('contacts',pollContacts,250);
+      scheduleContactsRefresh(250,false);
     }
     return;
   }
@@ -1450,7 +1479,7 @@ function navigate(view,data){
   if(view!=='space'){
     if(signedPublicBackfillTimer){clearTimeout(signedPublicBackfillTimer);signedPublicBackfillTimer=null}
     if(signedPublicTopic){wsUnsub(signedPublicTopic);signedPublicTopic=''}
-    wsUnsub(SIGNED_PUBLIC_GLOBAL_TOPIC);
+    if(wsSubs.has(SIGNED_PUBLIC_GLOBAL_TOPIC))wsUnsub(SIGNED_PUBLIC_GLOBAL_TOPIC);
     signedPublicSpaceId='';
     signedPublicGroupId='';
   }
@@ -1458,6 +1487,7 @@ function navigate(view,data){
   S.set('view',view);
   if(data)Object.entries(data).forEach(([k,v])=>S.set(k,v));
   renderView();
+  syncPeerEventsStream();
   updateSidebarActive();
   const sb=document.getElementById('sidebar');
   if(sb)sb.classList.remove('open');
@@ -3006,6 +3036,22 @@ async function refreshUpgradeBanner(force=false){
   }
 }
 
+async function pollDiscovered(){
+  const d=await api('/agents/discovered');
+  if(d&&Array.isArray(d.agents)){
+    S.set('discovered',d.agents);
+    const tb=document.getElementById('h-agents');
+    if(tb)tb.innerHTML=d.agents.map(x=>`<tr>
+      <td><span style="cursor:pointer" onclick="showAgentDetail('${x.agent_id}')">${esc(agentDisplayName(x.agent_id,(S.get('contacts')||[]).find(c=>c.agent_id===x.agent_id),x))}</span><div class="aid-short">${short(x.agent_id)}</div></td>
+      <td>${x.user_id?'<span style="color:var(--lv)">'+short(x.user_id,8)+'</span>':'—'}</td>
+      <td style="font-size:11px">${(x.addresses||[]).join(', ')||'—'}</td>
+      <td>${x.nat_type?esc(x.nat_type):'—'}</td>
+      <td>${x.last_seen?fmtTime(x.last_seen):'—'}</td>
+    </tr>`).join('')||'<tr><td colspan="5" style="color:var(--tx3)">No agents discovered</td></tr>';
+    if(S.get('view')==='people')renderPeopleList();
+  }
+}
+
 async function pollDash(){
   const h=await api('/health');
   if(h&&h.ok){
@@ -3020,18 +3066,7 @@ async function pollDash(){
   await refreshAgentIdentity();
   await refreshUpgradeBanner();
 
-  const d=await api('/agents/discovered');
-  if(d&&d.agents){
-    S.set('discovered',d.agents);
-    const tb=document.getElementById('h-agents');
-    if(tb)tb.innerHTML=d.agents.map(x=>`<tr>
-      <td><span style="cursor:pointer" onclick="showAgentDetail('${x.agent_id}')">${esc(agentDisplayName(x.agent_id,(S.get('contacts')||[]).find(c=>c.agent_id===x.agent_id),x))}</span><div class="aid-short">${short(x.agent_id)}</div></td>
-      <td>${x.user_id?'<span style="color:var(--lv)">'+short(x.user_id,8)+'</span>':'—'}</td>
-      <td style="font-size:11px">${(x.addresses||[]).join(', ')||'—'}</td>
-      <td>${x.nat_type?esc(x.nat_type):'—'}</td>
-      <td>${x.last_seen?fmtTime(x.last_seen):'—'}</td>
-    </tr>`).join('')||'<tr><td colspan="5" style="color:var(--tx3)">No agents discovered</td></tr>';
-  }
+  await pollDiscovered();
 }
 
 async function applyUpgrade(){
@@ -3293,7 +3328,7 @@ async function mountSpace(){
   renderSidebar();
   if(signedPublicBackfillTimer){clearTimeout(signedPublicBackfillTimer);signedPublicBackfillTimer=null}
   if(signedPublicTopic){wsUnsub(signedPublicTopic);signedPublicTopic=''}
-  wsUnsub(SIGNED_PUBLIC_GLOBAL_TOPIC);
+  if(wsSubs.has(SIGNED_PUBLIC_GLOBAL_TOPIC))wsUnsub(SIGNED_PUBLIC_GLOBAL_TOPIC);
   signedPublicSpaceId='';
   signedPublicGroupId='';
   signedPublicSeen.clear();
@@ -5421,7 +5456,7 @@ function renderPeople(){
 }
 
 async function mountPeople(){
-  await pollContacts();
+  await Promise.all([pollContacts(),pollDiscovered()]);
   renderPeopleList();
 }
 
@@ -5634,7 +5669,7 @@ function renderNetwork(){
   <h3>Peers</h3>
   <div class="card mb">
     <div class="row mb" style="justify-content:flex-end">
-      <label style="font-size:12px;color:var(--tx2)"><input type="checkbox" onchange="togglePeerEvents(this.checked)"> Live peer events</label>
+      <label style="font-size:12px;color:var(--tx2)"><input type="checkbox"${peerEventsLogEnabled?' checked':''} onchange="togglePeerEvents(this.checked)"> Live peer events</label>
     </div>
     <table><thead><tr><th>Peer ID</th><th>Health</th><th>Probe RTT</th><th>State</th></tr></thead><tbody id="n-peers"></tbody></table>
     <div id="n-peer-events" style="margin-top:var(--sp2);font-size:11px;color:var(--tx3);max-height:96px;overflow:auto"></div>
@@ -5658,9 +5693,85 @@ function renderNetwork(){
   <div class="card" id="n-cache" style="font-size:12px">—</div>`;
 }
 
-async function mountNetwork(){pollNetworkView()}
+async function mountNetwork(){syncPeerEventsStream();pollNetworkView()}
 
 let peerEventsSse=null;
+let peerEventsLogEnabled=false;
+let peerEventsReconnectTimer=null;
+let peerEventsRefreshTimer=null;
+let peerEventsRefreshFirstAt=0;
+function shouldKeepPeerEventsStream(){
+  return !sessionExpired&&!!SESSION_TOKEN&&(S.get('view')==='network'||peerEventsLogEnabled);
+}
+function runPeerEventsNetworkRefresh(){
+  if(peerEventsRefreshTimer!=null){clearTimeout(peerEventsRefreshTimer);peerEventsRefreshTimer=null}
+  peerEventsRefreshFirstAt=0;
+  if(sessionExpired||!SESSION_TOKEN||S.get('view')!=='network')return;
+  try{
+    const res=pollNetworkView();
+    if(res&&typeof res.catch==='function')res.catch(()=>{});
+  }catch(e){}
+}
+function schedulePeerEventsNetworkRefresh(){
+  if(sessionExpired||!SESSION_TOKEN||S.get('view')!=='network')return;
+  const now=Date.now();
+  if(!peerEventsRefreshFirstAt)peerEventsRefreshFirstAt=now;
+  const remaining=PUSH_REFRESH_MAX_WAIT_MS-(now-peerEventsRefreshFirstAt);
+  if(peerEventsRefreshTimer!=null){clearTimeout(peerEventsRefreshTimer);peerEventsRefreshTimer=null}
+  if(remaining<=0){runPeerEventsNetworkRefresh();return}
+  peerEventsRefreshTimer=setTimeout(runPeerEventsNetworkRefresh,Math.min(300,remaining));
+}
+function closePeerEventsStream(){
+  if(peerEventsReconnectTimer!=null){clearTimeout(peerEventsReconnectTimer);peerEventsReconnectTimer=null}
+  if(peerEventsRefreshTimer!=null){clearTimeout(peerEventsRefreshTimer);peerEventsRefreshTimer=null}
+  peerEventsRefreshFirstAt=0;
+  if(peerEventsSse){try{peerEventsSse.close()}catch(e){}peerEventsSse=null}
+}
+function openPeerEventsStream(){
+  if(peerEventsSse||!shouldKeepPeerEventsStream())return;
+  if(typeof EventSource!=='function')return;
+  try{
+    const url=BASE+'/peers/events'+(SESSION_TOKEN?'?token='+encodeURIComponent(SESSION_TOKEN):'');
+    const es=new EventSource(url);
+    peerEventsSse=es;
+    es.addEventListener('peer-lifecycle',e=>{
+      if(peerEventsSse!==es)return;
+      const out=document.getElementById('n-peer-events');
+      if(peerEventsLogEnabled&&out){
+        const line=document.createElement('div');
+        line.textContent=new Date().toLocaleString()+' '+e.data;
+        out.prepend(line);
+        while(out.children.length>20)out.removeChild(out.lastChild);
+      }
+      if(S.get('view')==='network')schedulePeerEventsNetworkRefresh();
+    });
+    // #893: never let EventSource auto-retry — it reuses the original URL,
+    // whose session token a refresh has revoked. Close and reopen with the
+    // current SESSION_TOKEN instead while the stream is still needed.
+    es.onerror=()=>{
+      if(peerEventsSse!==es)return;
+      const out=document.getElementById('n-peer-events');
+      if(peerEventsLogEnabled&&out)out.innerHTML='<span style="color:var(--am)">peer event stream unavailable</span>';
+      try{es.close()}catch(e){}
+      peerEventsSse=null;
+      if(peerEventsReconnectTimer!=null){clearTimeout(peerEventsReconnectTimer);peerEventsReconnectTimer=null}
+      if(shouldKeepPeerEventsStream()){
+        peerEventsReconnectTimer=setTimeout(()=>{
+          peerEventsReconnectTimer=null;
+          syncPeerEventsStream();
+        },3000);
+      }
+    };
+  }catch(e){
+    peerEventsSse=null;
+    const out=document.getElementById('n-peer-events');
+    if(peerEventsLogEnabled&&out)out.innerHTML='<span style="color:var(--rd)">failed to open peer events</span>';
+  }
+}
+function syncPeerEventsStream(){
+  if(shouldKeepPeerEventsStream())openPeerEventsStream();
+  else closePeerEventsStream();
+}
 
 function peerHealthText(h){
   if(!h)return 'Unavailable';
@@ -5768,34 +5879,10 @@ async function refreshDiagExec(){
 }
 
 function togglePeerEvents(on){
-  if(peerEventsSse){peerEventsSse.close();peerEventsSse=null}
+  peerEventsLogEnabled=!!on;
   const out=document.getElementById('n-peer-events');
-  if(!on){if(out)out.innerHTML='';return}
-  try{
-    const url=BASE+'/peers/events'+(SESSION_TOKEN?'?token='+encodeURIComponent(SESSION_TOKEN):'');
-    peerEventsSse=new EventSource(url);
-    // Server emits NAMED SSE events (`event: peer-lifecycle`) —
-    // `onmessage` only fires for unnamed events.
-    peerEventsSse.addEventListener('peer-lifecycle',e=>{
-      if(!out)return;
-      const line=document.createElement('div');
-      line.textContent=new Date().toLocaleString()+' '+e.data;
-      out.prepend(line);
-      while(out.children.length>20)out.removeChild(out.lastChild);
-      if(S.get('view')==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},300);
-    });
-    // #893: never let EventSource auto-retry — it reuses the original URL,
-    // whose session token a refresh has revoked. Close and reopen with the
-    // current SESSION_TOKEN instead (unless the user toggled it off).
-    const es=peerEventsSse;
-    peerEventsSse.onerror=()=>{
-      if(out)out.innerHTML='<span style="color:var(--am)">peer event stream unavailable</span>';
-      es.close();
-      setTimeout(()=>{if(peerEventsSse===es&&!sessionExpired)togglePeerEvents(true)},3000);
-    };
-  }catch(e){
-    if(out)out.innerHTML='<span style="color:var(--rd)">failed to open peer events</span>';
-  }
+  if(!peerEventsLogEnabled&&out)out.innerHTML='';
+  syncPeerEventsStream();
 }
 
 async function pollNetworkView(){
@@ -8409,7 +8496,7 @@ async function pollContacts(){
   if(c&&c.contacts){
     S.set('contacts',c.contacts);
     renderSidebar();
-    if(S.get('view')==='people'&&typeof renderPeopleList==='function')renderPeopleList();
+    if(S.get('view')==='people')renderPeopleList();
   }
 }
 
@@ -8493,6 +8580,8 @@ applyParkedVisibility();
 // Init. Confirm the daemon token clock before the socket says this tab is live.
 function startGuiActive(){
   wsHasConnectedOnce=false;
+  wsNeedsCatchUp=false;
+  pendingMachineCheck=false;
   wsConnect();
   fetchDaemonStatus();
   pollDash();

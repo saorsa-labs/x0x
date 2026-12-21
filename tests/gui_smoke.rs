@@ -2537,7 +2537,10 @@ fn gui_push_events_replace_setinterval_polling() {
   const makeEl=()=>({
     innerHTML:'',value:'',checked:false,textContent:'',className:'',style:{},
     scrollTop:0,scrollHeight:0,clientHeight:0,children:[],
+    get lastChild(){return this.children[this.children.length-1]||null;},
     appendChild(c){this.children.push(c);return c;},
+    prepend(c){this.children.unshift(c);return c;},
+    removeChild(c){const i=this.children.indexOf(c);if(i>=0)this.children.splice(i,1);return c;},
     focus(){},addEventListener(){},removeEventListener(){},querySelector:()=>null,querySelectorAll:()=>[],
     setAttribute(){},getAttribute:()=>null,classList:{add(){},remove(){},toggle(){},contains:()=>false},
   });
@@ -2545,7 +2548,9 @@ fn gui_push_events_replace_setinterval_polling() {
   const getEl=id=>{if(!els.has(id))els.set(id,makeEl());return els.get(id);};
 
   const sockets=[];
+  let throwNextWs=false;
   function FakeWebSocket(url){
+    if(throwNextWs){throwNextWs=false;throw new Error('connect refused');}
     this.url=url;
     this.readyState=1;
     this.sent=[];
@@ -2554,6 +2559,28 @@ fn gui_push_events_replace_setinterval_polling() {
     this.close=()=>{this.closed=true;this.readyState=3;};
     sockets.push(this);
   }
+
+  const eventSources=[];
+  function FakeEventSource(url){
+    this.url=url;
+    this.closed=false;
+    this.listeners=new Map();
+    this.onerror=null;
+    this.addEventListener=(name,fn)=>{
+      if(!this.listeners.has(name))this.listeners.set(name,[]);
+      this.listeners.get(name).push(fn);
+    };
+    this.emit=(name,ev)=>{
+      for(const fn of (this.listeners.get(name)||[]))fn(ev);
+    };
+    this.triggerError=()=>{if(this.onerror)this.onerror({});};
+    this.close=()=>{this.closed=true;};
+    eventSources.push(this);
+  }
+
+  const flushMicrotasks=async(ticks=8)=>{
+    for(let i=0;i<ticks;i++)await Promise.resolve();
+  };
 
   const registeredIntervals=[];
   const ctx=vm.createContext({
@@ -2580,6 +2607,7 @@ fn gui_push_events_replace_setinterval_polling() {
     matchMedia:()=>({matches:false,addEventListener(){}}),addEventListener(){},
     confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},
     WebSocket:FakeWebSocket,
+    EventSource:FakeEventSource,
     btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
   });
   ctx.window=ctx;ctx.globalThis=ctx;
@@ -2593,9 +2621,10 @@ fn gui_push_events_replace_setinterval_polling() {
   vm.runInContext("SESSION_TOKEN='test-token';sessionExpired=false;",ctx);
 
   const origSignedPublicPoll=ctx.signedPublicPoll;
+  const origPollDiscovered=ctx.pollDiscovered;
   const calls={
     hydrateDm:[],pollBoard:0,pollTransfers:0,pollDash:0,pollNetworkView:0,
-    refreshUpgradeBanner:0,pollContacts:0,pollGroups:0,checkNewMachines:0,
+    refreshUpgradeBanner:0,pollContacts:0,pollDiscovered:0,pollGroups:0,checkNewMachines:0,
     nagFetchDiscover:0,pollPresence:0,signedPublicPoll:[],addChatMsg:[],toasts:[],
   };
   ctx.hydrateDm=async t=>{calls.hydrateDm.push(t);};
@@ -2605,6 +2634,7 @@ fn gui_push_events_replace_setinterval_polling() {
   ctx.pollNetworkView=async()=>{calls.pollNetworkView++;};
   ctx.refreshUpgradeBanner=async()=>{calls.refreshUpgradeBanner++;};
   ctx.pollContacts=async()=>{calls.pollContacts++;};
+  ctx.pollDiscovered=async()=>{calls.pollDiscovered++;};
   ctx.pollGroups=async()=>{calls.pollGroups++;};
   ctx.checkNewMachines=async()=>{calls.checkNewMachines++;};
   ctx.nagFetchDiscover=async()=>{calls.nagFetchDiscover++;};
@@ -2615,8 +2645,9 @@ fn gui_push_events_replace_setinterval_polling() {
   const reset=()=>{
     calls.hydrateDm=[];calls.pollBoard=0;calls.pollTransfers=0;calls.pollDash=0;
     calls.pollNetworkView=0;calls.refreshUpgradeBanner=0;calls.pollContacts=0;
-    calls.pollGroups=0;calls.checkNewMachines=0;calls.nagFetchDiscover=0;
+    calls.pollDiscovered=0;calls.pollGroups=0;calls.checkNewMachines=0;calls.nagFetchDiscover=0;
     calls.pollPresence=0;calls.signedPublicPoll=[];calls.addChatMsg=[];calls.toasts=[];
+    vm.runInContext('clearPushRefreshTimers();',ctx);
     timers.clear();
   };
 
@@ -2692,12 +2723,15 @@ fn gui_push_events_replace_setinterval_polling() {
   S.set('view','people');
   ctx.handleWsMsg({type:'presence.machine_discovered',data:{}});
   flushTimers();
+  await flushMicrotasks();
   assert.equal(calls.pollContacts,1,'presence.machine_discovered refreshes contacts');
   assert.equal(calls.checkNewMachines,1,'presence.machine_discovered checks new machines');
+  assert.equal(calls.pollDiscovered,1,'presence.machine_discovered refreshes discovered off-home');
   reset();
   S.set('view','home');
   ctx.handleWsMsg({type:'presence.online',data:{}});
   flushTimers();
+  await flushMicrotasks();
   assert.equal(calls.pollContacts,1,'presence.online refreshes contacts');
   assert.equal(calls.checkNewMachines,1,'presence.online checks new machines');
   assert.equal(calls.pollDash,1,'presence.online refreshes home dashboard');
@@ -2707,6 +2741,7 @@ fn gui_push_events_replace_setinterval_polling() {
   S.set('view','home');
   ctx.handleWsMsg({type:'owner.synced',data:{changed:['devices']}});
   flushTimers();
+  await flushMicrotasks();
   assert.equal(calls.pollContacts,1,'owner.synced refreshes contacts');
   assert.equal(calls.pollGroups,1,'owner.synced refreshes groups');
   assert.equal(calls.checkNewMachines,1,'owner.synced(devices) checks new machines');
@@ -2715,6 +2750,7 @@ fn gui_push_events_replace_setinterval_polling() {
   S.set('view','home');
   ctx.handleWsMsg({type:'owner.synced',data:{changed:['names']}});
   flushTimers();
+  await flushMicrotasks();
   assert.equal(calls.checkNewMachines,0,'owner.synced(names) skips checkNewMachines');
 
   // 7. group.member_changed refreshes groups; group.discovered refreshes discover view only.
@@ -2766,7 +2802,7 @@ fn gui_push_events_replace_setinterval_polling() {
   let catchUpCalls=0;
   const origCatchUp=ctx.catchUpAfterWsReconnect;
   ctx.catchUpAfterWsReconnect=()=>{catchUpCalls++;};
-  vm.runInContext('wsHasConnectedOnce=false;',ctx);
+  vm.runInContext('wsHasConnectedOnce=false;wsNeedsCatchUp=false;',ctx);
   ctx.wsConnect();
   assert.equal(sockets.length,1);
   await sockets[0].onopen();
@@ -2782,18 +2818,25 @@ fn gui_push_events_replace_setinterval_polling() {
   reset();
   ctx.catchUpAfterWsReconnect=origCatchUp;
   S.set('view','discover');
-  ctx.catchUpAfterWsReconnect();
-  await Promise.resolve();
+  await ctx.catchUpAfterWsReconnect();
   assert.equal(calls.pollContacts,1,'reconnect catch-up refreshes contacts');
   assert.equal(calls.pollGroups,1,'reconnect catch-up refreshes groups');
   assert.equal(calls.checkNewMachines,1,'reconnect catch-up runs checkNewMachines after pollContacts');
   assert.equal(calls.nagFetchDiscover,1,'reconnect catch-up refreshes discover view when active');
+  assert.equal(calls.refreshUpgradeBanner,1,'reconnect catch-up refreshes upgrade banner off-home');
+  assert.equal(calls.pollDiscovered,1,'reconnect catch-up refreshes discovered agents off-home');
+
+  reset();
+  S.set('view','home');
+  await ctx.catchUpAfterWsReconnect();
+  assert.equal(calls.pollDash,1,'reconnect catch-up on home calls pollDash');
+  assert.equal(calls.refreshUpgradeBanner,0,'reconnect catch-up on home relies on pollDash for upgrade banner');
+  assert.equal(calls.pollDiscovered,0,'reconnect catch-up on home relies on pollDash for discovered agents');
 
   reset();
   S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
   vm.runInContext("currentSpaceConfidentiality='signed_public';",ctx);
-  ctx.catchUpAfterWsReconnect();
-  await Promise.resolve();
+  await ctx.catchUpAfterWsReconnect();
   assert.deepEqual(calls.signedPublicPoll,[['g1',false]],'reconnect catch-up refreshes signed-public chat');
 
   // 10. closeActiveWs cancels pending push-refresh timers.
@@ -2827,7 +2870,7 @@ fn gui_push_events_replace_setinterval_polling() {
   assert.equal(calls.pollTransfers,1,'event past max-wait fires immediately without waiting for timer');
   timers.clear();
 
-  // 12. B2: signed-public global fallback topic x0x.groups.public.v1 and navigate unsubscribe.
+  // 12. B2/B3: signed-public global fallback topic x0x.groups.public.v1 (real GroupPublicMessage JSON shape) and guarded navigate unsubscribe.
   reset();
   S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
   vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';signedPublicSeen.clear();signedPublicIdByKey.clear();",ctx);
@@ -2835,34 +2878,49 @@ fn gui_push_events_replace_setinterval_polling() {
     type:'message',
     topic:'x0x.groups.public.v1',
     origin:ALICE,
-    payload:b64({group_id:'g1',author_agent_id:ALICE,body:'via global',timestamp:1050,signature:'sig-glob-1111'}),
+    payload:b64({group_id:'g1',author_agent_id:ALICE,author_name:'Alice',kind:'chat',body:'via global',timestamp:1050,epoch:1,signature:'sig-glob-1111'}),
   });
   flushTimers();
-  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'matching x0x.groups.public.v1 frame schedules backfill');
+  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'matching x0x.groups.public.v1 GroupPublicMessage frame schedules backfill');
   reset();
   ctx.handleWsMsg({
     type:'message',
     topic:'x0x.groups.public.v1',
     origin:ALICE,
-    payload:b64({group_id:'other-group',author_agent_id:ALICE,body:'wrong group',timestamp:1051,signature:'sig-glob-2222'}),
+    payload:b64({group_id:'other-group',author_agent_id:ALICE,author_name:'Alice',kind:'chat',body:'wrong group',timestamp:1051,epoch:1,signature:'sig-glob-2222'}),
   });
   flushTimers();
   assert.deepEqual(calls.signedPublicPoll,[],'non-matching x0x.groups.public.v1 frame must not backfill');
 
-  // Verify navigate('home') unsubscribes both per-group and global signed-public topics.
+  // Undecodable global-topic frames (e.g. binary X0XPM4) fail open with debounced backfill.
+  reset();
+  const binaryPayload=Buffer.from('X0XPM4\x00\x01\xff','binary').toString('base64');
+  ctx.handleWsMsg({type:'message',topic:'x0x.groups.public.v1',origin:ALICE,payload:binaryPayload});
+  ctx.handleWsMsg({type:'message',topic:'x0x.groups.public.v1',origin:ALICE,payload:binaryPayload});
+  assert.equal(timers.size,1,'burst undecodable global-topic frames coalesce into one backfill timer');
+  flushTimers();
+  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'undecodable global-topic frame schedules debounced backfill');
+
+  // Verify navigate('home') unsubscribes both per-group and global signed-public topics when subscribed.
   const navSock=new FakeWebSocket('ws://127.0.0.1:12700/ws/direct');
   vm.runInContext("ws=null;wsSubs.clear();wsSubs.add('x0x.groups.public.g1');wsSubs.add('x0x.groups.public.v1');",ctx);
   ctx.ws=navSock;
   const origRenderView=ctx.renderView,origUpdateSidebarActive=ctx.updateSidebarActive,origHideDetail=ctx.hideDetail,origSyncHash=ctx.syncHash;
   ctx.renderView=()=>{};ctx.updateSidebarActive=()=>{};ctx.hideDetail=()=>{};ctx.syncHash=()=>{};
   vm.runInContext("ws=globalThis.ws;navigate('home');",ctx);
-  ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
   const remainingSubs=vm.runInContext('[...wsSubs]',ctx);
   assert(!remainingSubs.includes('x0x.groups.public.g1'),'navigate away must drop per-group topic');
   assert(!remainingSubs.includes('x0x.groups.public.v1'),'navigate away must drop global fallback topic');
   const unsubTopics=navSock.sent.map(s=>JSON.parse(s)).filter(f=>f.type==='unsubscribe').flatMap(f=>f.topics);
   assert(unsubTopics.includes('x0x.groups.public.g1'),'must send unsubscribe for per-group topic');
   assert(unsubTopics.includes('x0x.groups.public.v1'),'must send unsubscribe for global fallback topic');
+
+  // Guarded wsUnsub: navigating away without global topic in wsSubs sends zero unsubscribe frames.
+  navSock.sent.length=0;
+  vm.runInContext("wsSubs.clear();signedPublicTopic='';navigate('home');",ctx);
+  const extraUnsubs=navSock.sent.map(s=>JSON.parse(s)).filter(f=>f.type==='unsubscribe');
+  assert.equal(extraUnsubs.length,0,'must not send unsubscribe when SIGNED_PUBLIC_GLOBAL_TOPIC is not subscribed');
+  ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
 
   // 13. Non-blocking #3: dispatch assertions for direct.request*, grant.*, identity.*, status, rider:*, resync, group.public_message.
   reset();
@@ -2892,6 +2950,7 @@ fn gui_push_events_replace_setinterval_polling() {
   S.set('view','home');
   ctx.handleWsMsg({type:'identity.revoked',data:{}});
   flushTimers();
+  await flushMicrotasks();
   assert.equal(calls.pollContacts,1,'identity.revoked refreshes contacts');
   assert.equal(calls.checkNewMachines,1,'identity.revoked checks new machines');
   assert.equal(calls.pollDash,1,'identity.revoked refreshes home dashboard');
@@ -2899,6 +2958,7 @@ fn gui_push_events_replace_setinterval_polling() {
   reset();
   ctx.handleWsMsg({type:'status',data:{}});
   flushTimers();
+  await flushMicrotasks();
   assert.equal(calls.pollContacts,1,'status refreshes contacts');
   assert.equal(calls.pollDash,1,'status refreshes home dashboard');
 
@@ -2912,7 +2972,7 @@ fn gui_push_events_replace_setinterval_polling() {
     S.set('view','home');
     ctx.handleWsMsg(resyncFrame);
     flushTimers();
-    await Promise.resolve();
+    await flushMicrotasks();
     assert.equal(calls.pollDash,1,'resync triggers pollDash on home: '+JSON.stringify(resyncFrame));
     assert.equal(calls.pollContacts,1,'resync triggers pollContacts: '+JSON.stringify(resyncFrame));
     assert.equal(calls.pollGroups,1,'resync triggers pollGroups: '+JSON.stringify(resyncFrame));
@@ -2920,13 +2980,13 @@ fn gui_push_events_replace_setinterval_polling() {
     S.set('view','space');S.set('spaceApp','board');
     ctx.handleWsMsg(resyncFrame);
     flushTimers();
-    await Promise.resolve();
+    await flushMicrotasks();
     assert.equal(calls.pollBoard,1,'resync triggers pollBoard on space/board: '+JSON.stringify(resyncFrame));
     reset();
     S.set('view','space');S.set('spaceApp','files');
     ctx.handleWsMsg(resyncFrame);
     flushTimers();
-    await Promise.resolve();
+    await flushMicrotasks();
     assert.equal(calls.pollTransfers,1,'resync triggers pollTransfers on space/files: '+JSON.stringify(resyncFrame));
   }
 
@@ -2935,11 +2995,12 @@ fn gui_push_events_replace_setinterval_polling() {
   vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';",ctx);
   ctx.handleWsMsg({type:'group.public_message',data:{group_id:'g1'}});
   flushTimers();
-  assert.equal(calls.pollGroups,1,'group.public_message refreshes groups');
+  assert.equal(calls.pollGroups,0,'group.public_message must not refetch /groups');
   assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'group.public_message for open group schedules backfill');
   reset();
   ctx.handleWsMsg({type:'group.public_message',data:{group_id:'other'}});
   flushTimers();
+  assert.equal(calls.pollGroups,0,'group.public_message for other group must not refetch /groups');
   assert.deepEqual(calls.signedPublicPoll,[],'group.public_message for other group skips backfill');
 
   // 14. Non-blocking #4: GUI-sent signed-public message + own loopback frame renders exactly once.
@@ -2989,6 +3050,7 @@ fn gui_push_events_replace_setinterval_polling() {
   const upgradedId=vm.runInContext("[...signedPublicIdByKey.values()][0]",ctx);
   assert.equal(upgradedId,canonB,'REST poll upgrades loopback message to canonical msg_id');
 
+  ctx.signedPublicPoll=async(sid,force)=>{calls.signedPublicPoll.push([sid,force]);};
   ctx.api=origApi;ctx.resolveSpaceMentions=origResolveMentions;ctx.clearQuote=origClearQuote;ctx.isMentioned=origIsMentioned;ctx.updateLoadOlderBar=origUpdateLoadOlder;
 
   // 15. Non-blocking #2: renderPeopleList skips no-op writes and preserves scrollTop + expanded blocked section.
@@ -3015,6 +3077,252 @@ fn gui_push_events_replace_setinterval_polling() {
   assert.equal(mainEl.scrollTop,240,'renderPeopleList preserves #main.scrollTop');
   ctx.renderPeopleList();
   assert.equal(peopleWrites,1,'identical contacts renderPeopleList is a no-op');
+
+  // 16. Carbon 1: checkNewMachines waits for async pollContacts() to update S.get('contacts').
+  const runChainedMachineCheckTest=async(ev,label)=>{
+    reset();
+    S.set('view','people');
+    S.set('contacts',[]);
+    let resolveContacts=null;
+    const seenSnapshots=[];
+    const expectedContact={agent_id:ALICE,label:'Alice',trust_level:'trusted',machines:[{machine_id:'m1'}]};
+    ctx.pollContacts=()=>{
+      calls.pollContacts++;
+      return new Promise(r=>{resolveContacts=r;});
+    };
+    ctx.checkNewMachines=async()=>{
+      calls.checkNewMachines++;
+      seenSnapshots.push((S.get('contacts')||[]).map(c=>c.agent_id+':'+((c.machines||[]).length)));
+    };
+    ctx.handleWsMsg(ev);
+    flushTimers();
+    await flushMicrotasks();
+    assert.equal(calls.pollContacts,1,label+' starts pollContacts');
+    assert.equal(calls.checkNewMachines,0,label+' must NOT call checkNewMachines before pollContacts resolves');
+    S.set('contacts',[expectedContact]);
+    resolveContacts();
+    await flushMicrotasks();
+    assert.equal(calls.checkNewMachines,1,label+' runs checkNewMachines after pollContacts resolves');
+    assert.deepEqual(seenSnapshots,[[ALICE+':1']],label+' sees updated contacts inside checkNewMachines');
+  };
+  await runChainedMachineCheckTest({type:'presence.machine_discovered',data:{}},'presence.machine_discovered');
+  await runChainedMachineCheckTest({type:'owner.synced',data:{generation:1,registers:['devices']}},'owner.synced(devices)');
+  await runChainedMachineCheckTest({type:'identity.revoked',data:{}},'identity.revoked');
+
+  // Coalescing presence.machine_discovered + presence.offline preserves pendingMachineCheck.
+  reset();
+  let resolveCoalesced=null;
+  const coalescedSnapshots=[];
+  S.set('contacts',[]);
+  ctx.pollContacts=()=>{calls.pollContacts++;return new Promise(r=>{resolveCoalesced=r;});};
+  ctx.checkNewMachines=async()=>{calls.checkNewMachines++;coalescedSnapshots.push((S.get('contacts')||[]).length);};
+  ctx.handleWsMsg({type:'presence.machine_discovered',data:{}});
+  ctx.handleWsMsg({type:'presence.offline',data:{}});
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.checkNewMachines,0,'coalesced presence events wait for pollContacts');
+  S.set('contacts',[{agent_id:ALICE,label:'Alice',trust_level:'trusted',machines:[{machine_id:'m2'}]}]);
+  resolveCoalesced();
+  await flushMicrotasks();
+  assert.equal(calls.checkNewMachines,1,'presence.offline after machine_discovered must not drop machine check');
+  assert.deepEqual(coalescedSnapshots,[1],'coalesced machine check sees updated contact count');
+  ctx.pollContacts=async()=>{calls.pollContacts++;};
+  ctx.checkNewMachines=async()=>{calls.checkNewMachines++;};
+
+  // 17. Carbon 2: presence.online / presence.offline refresh S.get('discovered') and re-render People view.
+  reset();
+  const origApiDisc=ctx.api;
+  ctx.pollDiscovered=origPollDiscovered;
+  ctx.pollContacts=async()=>{calls.pollContacts++;};
+  let discoveredPayload=[];
+  ctx.api=async path=>{
+    if(path==='/agents/discovered')return {agents:discoveredPayload};
+    return {ok:false};
+  };
+  const USER_ONE='u1'.repeat(16);
+  S.set('view','people');
+  S.set('contacts',[{agent_id:ALICE,label:'',trust_level:'trusted',machines:[]}]);
+  S.set('discovered',[]);
+  peopleEl._lastPeopleHtml='';
+  ctx.renderPeopleList();
+  assert(!peopleHtmlVal.includes('AliceOnline'),'initial People render has no discovered self_name');
+
+  discoveredPayload=[{agent_id:ALICE,user_id:USER_ONE,self_name:'AliceOnline'}];
+  ctx.handleWsMsg({type:'presence.online',data:{agent_id:ALICE}});
+  flushTimers();
+  await flushMicrotasks();
+  assert(peopleHtmlVal.includes('AliceOnline'),'presence.online updates rendered People self_name');
+  assert(peopleHtmlVal.includes('data-user-id="'+USER_ONE+'"'),'presence.online groups People row by discovered user_id');
+
+  discoveredPayload=[];
+  ctx.handleWsMsg({type:'presence.offline',data:{agent_id:ALICE}});
+  flushTimers();
+  await flushMicrotasks();
+  assert(!peopleHtmlVal.includes('AliceOnline'),'presence.offline clears stale discovered self_name in People');
+  assert(!peopleHtmlVal.includes('data-user-id="'+USER_ONE+'"'),'presence.offline removes stale user grouping');
+  ctx.pollDiscovered=async()=>{calls.pollDiscovered++;};
+  ctx.api=origApiDisc;
+
+  // 18. Carbon 3: initial /ws connect failure (close before onopen, or throw) triggers catch-up on first open.
+  ctx.catchUpAfterWsReconnect=()=>{catchUpCalls++;};
+  catchUpCalls=0;
+  sockets.length=0;
+  timers.clear();
+  vm.runInContext('ws=null;wsHasConnectedOnce=false;wsNeedsCatchUp=false;sessionExpired=false;',ctx);
+  ctx.wsConnect();
+  assert.equal(sockets.length,1);
+  sockets[0].readyState=3;
+  sockets[0].onclose({code:1006});
+  flushTimers();
+  assert.equal(sockets.length,2,'retry opens second socket after initial close');
+  await sockets[1].onopen();
+  assert.equal(catchUpCalls,1,'first open after pre-open close must run catchUpAfterWsReconnect');
+
+  catchUpCalls=0;
+  sockets.length=0;
+  timers.clear();
+  vm.runInContext('ws=null;wsHasConnectedOnce=false;wsNeedsCatchUp=false;sessionExpired=false;',ctx);
+  throwNextWs=true;
+  ctx.wsConnect();
+  assert.equal(sockets.length,0,'throwing constructor fails before creating socket');
+  flushTimers();
+  assert.equal(sockets.length,1,'retry opens socket after constructor throw');
+  await sockets[0].onopen();
+  assert.equal(catchUpCalls,1,'first open after constructor throw must run catchUpAfterWsReconnect');
+  ctx.catchUpAfterWsReconnect=origCatchUp;
+
+  // 19. Carbon 4a + Opus B2: network view refreshes on status, rider:*, and peer-events SSE regardless of toggle.
+  reset();
+  S.set('view','network');
+  ctx.handleWsMsg({type:'status',data:{}});
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.pollNetworkView,1,'status refreshes network view');
+  reset();
+  S.set('view','network');
+  ctx.handleWsMsg({type:'rider:updated',data:{}});
+  flushTimers();
+  assert.equal(calls.pollNetworkView,1,'rider:* refreshes network view');
+
+  reset();
+  eventSources.length=0;
+  vm.runInContext("closePeerEventsStream();peerEventsLogEnabled=false;SESSION_TOKEN='tok-sse-1';sessionExpired=false;",ctx);
+  ctx.renderView=()=>{};ctx.updateSidebarActive=()=>{};ctx.hideDetail=()=>{};ctx.syncHash=()=>{};
+  vm.runInContext("navigate('network');",ctx);
+  assert.equal(eventSources.length,1,'entering network opens /peers/events SSE even with toggle OFF');
+  assert(eventSources[0].url.includes('/peers/events?token=tok-sse-1'),'SSE URL uses current token');
+  const peerLogEl=getEl('n-peer-events');
+  peerLogEl.children=[];
+  eventSources[0].emit('peer-lifecycle',{data:'connected p1'});
+  assert.equal(peerLogEl.children.length,0,'toggle OFF must not log peer lifecycle lines');
+  // Opus nit #7: closeActiveWs must NOT cancel peer-events-driven network refresh.
+  ctx.closeActiveWs();
+  flushTimers();
+  assert.equal(calls.pollNetworkView,1,'peer-lifecycle refreshes network view even after closeActiveWs');
+
+  // Toggle ON logs events and keeps stream alive off-network; toggle OFF off-network closes it.
+  ctx.togglePeerEvents(true);
+  assert.equal(eventSources.length,1,'toggle ON reuses existing network stream');
+  eventSources[0].emit('peer-lifecycle',{data:'connected p2'});
+  assert.equal(peerLogEl.children.length,1,'toggle ON appends peer-lifecycle line');
+  vm.runInContext("navigate('home');",ctx);
+  assert.equal(eventSources[0].closed,false,'toggle ON keeps stream alive off-network');
+  ctx.togglePeerEvents(false);
+  assert.equal(eventSources[0].closed,true,'toggle OFF off-network closes stream');
+
+  // Navigating to network and away with toggle OFF closes stream.
+  vm.runInContext("navigate('network');",ctx);
+  assert.equal(eventSources.length,2,'re-entering network reopens stream');
+  vm.runInContext("navigate('home');",ctx);
+  assert.equal(eventSources[1].closed,true,'leaving network with toggle OFF closes stream');
+
+  // #893 manual reopen with refreshed SESSION_TOKEN on error.
+  vm.runInContext("navigate('network');",ctx);
+  assert.equal(eventSources.length,3);
+  vm.runInContext("SESSION_TOKEN='tok-sse-2';",ctx);
+  eventSources[2].triggerError();
+  assert.equal(eventSources[2].closed,true,'onerror closes old EventSource');
+  flushTimers();
+  assert.equal(eventSources.length,4,'onerror manually reopens EventSource');
+  assert(eventSources[3].url.includes('token=tok-sse-2'),'reopened EventSource uses rotated token');
+
+  // endSession closes SSE stream and prevents reopening.
+  vm.runInContext("endSession('done',false);",ctx);
+  assert.equal(eventSources[3].closed,true,'endSession closes active peer-events stream');
+  vm.runInContext("SESSION_TOKEN='tok-sse-3';",ctx);
+  flushTimers();
+  assert.equal(eventSources.length,4,'ended session must not reopen peer-events stream');
+  vm.runInContext("sessionExpired=false;SESSION_TOKEN='test-token';",ctx);
+  ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
+
+  // 20. Carbon 4b: Home dashboard refreshes on group.*, direct.request*, grant.*.
+  for(const homeEv of [
+    {type:'group.member_changed',data:{group_id:'g1'}},
+    {type:'direct.request',data:{}},
+    {type:'direct.request.approved',data:{}},
+    {type:'grant.created',data:{}},
+  ]){
+    reset();
+    S.set('view','home');
+    ctx.handleWsMsg(homeEv);
+    flushTimers();
+    await flushMicrotasks();
+    assert.equal(calls.pollDash,1,'home dashboard refreshes on '+homeEv.type);
+  }
+
+  // 21. Carbon 4d: board events match task:* and kv:* prefixes.
+  reset();
+  S.set('view','home');S.set('spaceApp','board');
+  ctx.handleWsMsg({type:'task:created',data:{}});
+  ctx.handleWsMsg({type:'kv:deleted',data:{}});
+  flushTimers();
+  assert.equal(calls.pollBoard,0,'task:*/kv:* ignored outside space/board');
+  S.set('view','space');S.set('spaceApp','board');
+  for(const boardType of ['task:created','kv:deleted','kv:evicted']){
+    reset();
+    ctx.handleWsMsg({type:boardType,data:{}});
+    flushTimers();
+    assert.equal(calls.pollBoard,1,boardType+' refreshes board on space/board');
+  }
+
+  // 22. Nits: view re-check on timer fire + flattened event payloads.
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'status',data:{}});
+  S.set('view','people');
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.pollDash,0,'dash timer must re-check active view before firing');
+
+  reset();
+  S.set('view','network');
+  ctx.handleWsMsg({type:'status',data:{}});
+  S.set('view','people');
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.pollNetworkView,0,'network timer must re-check active view before firing');
+
+  // Flattened (non-nested data) event payloads.
+  reset();
+  S.set('view','dm');S.set('dmTarget',ALICE);
+  ctx.handleWsMsg({type:'direct_send.delivered',recipient:ALICE});
+  flushTimers();
+  assert.deepEqual(calls.hydrateDm,[ALICE],'flattened direct_send.delivered matches recipient');
+
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'owner.synced',generation:2,registers:['devices']});
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.checkNewMachines,1,'flattened owner.synced(devices) triggers checkNewMachines');
+
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';",ctx);
+  ctx.handleWsMsg({type:'group.public_message',group_id:'g1'});
+  flushTimers();
+  assert.equal(calls.pollGroups,0,'flattened group.public_message skips pollGroups');
+  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'flattened group.public_message schedules backfill');
 
   console.log('PASS gui_push_events_replace_setinterval_polling');
 })();
