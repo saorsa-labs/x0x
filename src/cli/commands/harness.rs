@@ -4243,6 +4243,8 @@ fn format_local_timestamp(unix_secs: u64) -> String {
     };
     // SAFETY: zero-initializing `libc::tm` before passing it to re-entrant `localtime_r`.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `t` and `tm` are live, properly aligned locals for the whole call, and
+    // `localtime_r` writes only to `tm`.
     let ptr = unsafe { libc::localtime_r(&t, &mut tm) };
     if ptr.is_null() {
         return format_utc_timestamp(unix_secs);
@@ -4280,14 +4282,18 @@ pub fn format_wake_log_line(entry: &x0x_api::harness_wakes::HarnessWakeLogEntry)
         Some(reason) => format!("[{}: {reason}]", entry.outcome.as_str()),
         None => format!("[{}]", entry.outcome.as_str()),
     };
-    match entry
+    let mut line = format!("{ts}  {actor} woke {harness}  {outcome}");
+    if let Some(preview) = entry
         .preview
         .as_deref()
         .and_then(|p| x0x_api::harness_wakes::sanitize_wake_preview(p, &[]))
     {
-        Some(preview) => format!("{ts}  {actor} woke {harness}  {outcome}  '{preview}'"),
-        None => format!("{ts}  {actor} woke {harness}  {outcome}"),
+        line.push_str(&format!("  '{preview}'"));
     }
+    if let Some(suppressed) = entry.suppressed.filter(|n| *n > 0) {
+        line.push_str(&format!("  (+{suppressed} not logged)"));
+    }
+    line
 }
 
 /// Read `<data_dir>/harness-wakes.jsonl` non-destructively and render text or JSON to `out`.
@@ -7697,6 +7703,7 @@ mod tests {
                 outcome: WakeLogOutcome::Dispatched,
                 reason: None,
                 preview: Some("Can you check\nthe PR? sk-secret123456".to_string()),
+                suppressed: None,
             },
         )
         .unwrap();
@@ -7714,6 +7721,7 @@ mod tests {
                 outcome: WakeLogOutcome::Refused,
                 reason: Some("refused_untrusted_sender".to_string()),
                 preview: None,
+                suppressed: Some(7),
             },
         )
         .unwrap();
@@ -7739,7 +7747,9 @@ mod tests {
         );
         assert!(!lines[0].contains("sk-secret"));
         assert!(
-            lines[1].contains("bbbbbbbbbbbb woke claude  [refused: refused_untrusted_sender]"),
+            lines[1].contains(
+                "bbbbbbbbbbbb woke claude  [refused: refused_untrusted_sender]  (+7 not logged)"
+            ),
             "{}",
             lines[1]
         );

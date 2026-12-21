@@ -59,7 +59,7 @@ Every foreign wake attempt or refusal — plus `stale_dm` drops — emits an `x0
 
 Because a successful headless wake acknowledges the message in `rider_inbox` (so `x0x harness inbox --peek` afterwards is empty), `x0xd` also provides two local visibility aids:
 
-- **Non-destructive wake log (`<data_dir>/harness-wakes.jsonl`):** One `0600` JSON line per headless wake (`dispatched`, `failed`, or `refused`, with reason and a secret-redacted ~80-char preview), capped to the most recent 1,000 entries. Inspect it at any time — even while `x0xd` is stopped — without consuming entries:
+- **Non-destructive wake log (`<data_dir>/harness-wakes.jsonl`):** One JSON line per headless wake (`dispatched`, `failed`, or `refused`, with reason and a secret-redacted ~80-char preview). The file has mode `0600` on Unix. It keeps the most recent 1,000 wakes and, separately, the most recent 250 attempts that never started a harness, so refused peers cannot push real wakes out. Repeated attempts refused before a wake starts are logged at most once per 5 minutes for each harness, sender, and reason (and 20 per minute in total); the next logged entry carries a `suppressed` count. Inspect it at any time — even while `x0xd` is stopped — without consuming entries:
   ```bash
   x0x harness wakes
   x0x harness wakes --limit 20 --json
@@ -69,7 +69,9 @@ Because a successful headless wake acknowledges the message in `rider_inbox` (so
   - **New pending DM requests:** `<sender> wants to connect: '<preview>'`. Review them with `x0x direct requests list`.
   - **Completed file transfers:** `<sender> sent you <filename> (<size>)` when an inbound file is saved, and `<peer> received <filename>` when an outbound transfer completes, at most once per transfer.
 
-  When `claude` is enrolled and `~/.claude/settings.json` has an `x0x` message hook, the first `claude` wake notification also says `Restart Claude Code once so its x0x message hook loads.` It is shown once, recorded in `<data_dir>/wake-notify-restart-reminder-shown`.
+  Names come from your contact labels and accepted owner names. A name the peer chose itself is shown only for a `known` or `trusted` contact (or your own agent) with a verified owner certificate; other senders appear as a short agent id.
+
+  When `claude` is enrolled and `~/.claude/settings.json` has an `x0x` message hook, the first `claude` wake notification also says `Restart Claude Code once so its x0x message hook loads.` It is shown once, recorded in `<data_dir>/wake-notify-restart-reminder-shown` (mode `0600` on Unix).
 
   Disable all of these with `X0X_WAKE_NOTIFICATIONS=0` or `[notify] wake_notifications = false` in `config.toml` (no-op on Linux, Windows, `CI`, or headless sessions).
 

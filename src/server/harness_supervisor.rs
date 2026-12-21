@@ -56,6 +56,8 @@ const FOREIGN_WAKE_AUDIT_MAX_KEYS: usize = 1024;
 /// Global cap on refusal and rate-limit `x0x::harness::audit` lines emitted per minute across all keys.
 const FOREIGN_WAKE_AUDIT_GLOBAL_CAP_PER_MIN: usize = 60;
 const FOREIGN_WAKE_AUDIT_GLOBAL_WINDOW_SECS: u64 = 60;
+/// Global cap on wake log entries written per minute for attempts refused before a wake budget slot was taken.
+const WAKE_LOG_UNSTARTED_GLOBAL_CAP_PER_MIN: usize = 20;
 const CATCHUP_MAX_AGE_MS: i64 = 15 * 60 * 1_000;
 /// Maximum age in milliseconds (measured from original `sent_at_ms`) for a DM
 /// row to trigger a headless harness wake.
@@ -1693,6 +1695,10 @@ impl WakeDisplayContext {
 }
 
 fn fallback_sender_display_name(sender: &WakeSender) -> Option<String> {
+    // A foreign daemon chooses its own sub-agent id, so a label matched on that id is not proof.
+    if !sender.same_owner {
+        return None;
+    }
     let label = sender.label.trim();
     if label.is_empty() || label.eq_ignore_ascii_case("unknown") {
         return None;
@@ -1730,6 +1736,7 @@ pub(super) struct HarnessRegistry {
     last_failure_notices: HashMap<(String, WakeFailureKind), u64>,
     last_retry_notices: HashMap<String, u64>,
     foreign_wake_audit_limiter: ForeignWakeAuditLimiter,
+    wake_log_limiter: ForeignWakeAuditLimiter,
 }
 
 impl HarnessRegistry {
@@ -1782,6 +1789,12 @@ impl HarnessRegistry {
             last_failure_notices: HashMap::new(),
             last_retry_notices: HashMap::new(),
             foreign_wake_audit_limiter: ForeignWakeAuditLimiter::default(),
+            wake_log_limiter: ForeignWakeAuditLimiter::new(
+                FOREIGN_WAKE_AUDIT_WINDOW_SECS,
+                FOREIGN_WAKE_AUDIT_MAX_KEYS,
+                WAKE_LOG_UNSTARTED_GLOBAL_CAP_PER_MIN,
+                FOREIGN_WAKE_AUDIT_GLOBAL_WINDOW_SECS,
+            ),
         };
         if needs_persist {
             if let Err(e) = registry.persist().await {
@@ -1997,6 +2010,7 @@ impl HarnessRegistry {
         self.last_failure_notices.retain(|(l, _), _| l != label);
         self.last_retry_notices.remove(label);
         self.foreign_wake_audit_limiter.remove_harness(label);
+        self.wake_log_limiter.remove_harness(label);
         self.foreign_sender_agent_wake_timestamps.remove(label);
         self.foreign_sender_user_wake_timestamps.remove(label);
         let before = self.in_flight.len();
@@ -2071,6 +2085,26 @@ impl HarnessRegistry {
     ) -> Option<u64> {
         self.foreign_wake_audit_limiter
             .check(harness_label, sender_agent_id, outcome, now_unix)
+    }
+
+    /// Returns `None` when the entry must be dropped, else the number dropped before it.
+    ///
+    /// Foreign senders are keyed by daemon: one daemon can speak for any number
+    /// of sub-agent ids.
+    fn check_unstarted_wake_log(
+        &mut self,
+        harness_label: &str,
+        sender: &WakeSender,
+        reason: &str,
+        now_unix: u64,
+    ) -> Option<u64> {
+        let sender_key = if sender.same_owner {
+            sender.full_id()
+        } else {
+            &sender.daemon_agent_id
+        };
+        self.wake_log_limiter
+            .check(harness_label, sender_key, reason, now_unix)
     }
 
     #[cfg(test)]
@@ -4164,6 +4198,8 @@ async fn notify_wake_on_spawn(
     );
 }
 
+/// Record a wake that already took a wake budget slot; the budget bounds how
+/// often this runs, so it is not rate-limited here.
 #[allow(clippy::too_many_arguments)]
 async fn record_wake_log(
     registry: &Arc<Mutex<HarnessRegistry>>,
@@ -4174,6 +4210,34 @@ async fn record_wake_log(
     outcome: x0x_api::harness_wakes::WakeLogOutcome,
     reason: Option<&str>,
     raw_body: &str,
+    now_unix: u64,
+) {
+    write_wake_log(
+        registry,
+        harness_label,
+        sender,
+        display,
+        reply_channel,
+        outcome,
+        reason,
+        raw_body,
+        0,
+        now_unix,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_wake_log(
+    registry: &Arc<Mutex<HarnessRegistry>>,
+    harness_label: &str,
+    sender: &WakeSender,
+    display: &WakeDisplayContext,
+    reply_channel: &ReplyChannel,
+    outcome: x0x_api::harness_wakes::WakeLogOutcome,
+    reason: Option<&str>,
+    raw_body: &str,
+    suppressed: u64,
     now_unix: u64,
 ) {
     let (data_dir, write_lock) = {
@@ -4200,6 +4264,7 @@ async fn record_wake_log(
         outcome,
         reason: reason.map(str::to_string),
         preview: x0x_api::harness_wakes::sanitize_wake_preview(raw_body, &display.known_secrets),
+        suppressed: (suppressed > 0).then_some(suppressed),
     };
     let write_task = tokio::task::spawn_blocking(move || {
         let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -4214,8 +4279,11 @@ async fn record_wake_log(
     let _ = tokio::time::timeout(WAKE_LOG_APPEND_WAIT_BUDGET, write_task).await;
 }
 
+/// Record an attempt that was refused or dropped before it took a wake budget
+/// slot. Peers can trigger these without limit, so entries are rate-limited
+/// before any display names are resolved.
 #[allow(clippy::too_many_arguments)]
-async fn record_supervisor_wake_log(
+async fn record_unstarted_wake_log(
     executor: &dyn WakeActionExecutor,
     registry: &Arc<Mutex<HarnessRegistry>>,
     harness_label: &str,
@@ -4223,30 +4291,63 @@ async fn record_supervisor_wake_log(
     row_msg_id: Option<&str>,
     reply_channel: &ReplyChannel,
     outcome: x0x_api::harness_wakes::WakeLogOutcome,
-    reason: Option<&str>,
+    reason: &str,
     raw_body: &str,
     now_unix: u64,
 ) {
+    let admitted =
+        registry
+            .lock()
+            .await
+            .check_unstarted_wake_log(harness_label, sender, reason, now_unix);
+    let Some(suppressed) = admitted else {
+        return;
+    };
     let mut display = executor
         .resolve_wake_display_context(registry, sender)
         .await;
     if let Some(id) = row_msg_id.filter(|s| !s.is_empty()) {
         display.row_msg_id = Some(id.to_string());
     }
-    record_wake_log(
+    write_wake_log(
         registry,
         harness_label,
         sender,
         &display,
         reply_channel,
         outcome,
-        reason,
+        Some(reason),
         raw_body,
+        suppressed,
         now_unix,
     )
     .await;
 }
 
+async fn verified_peer_user_in_state(
+    state: &AppState,
+    agent_id: &x0x::identity::AgentId,
+) -> Option<x0x::identity::UserId> {
+    verified_sender_user_from_cache(
+        state.agent.identity_discovery_cache().as_ref(),
+        state.agent.revocation_set().as_ref(),
+        agent_id,
+    )
+    .await
+    .and_then(|hex_uid| parse_user_id_hex_opt(&hex_uid))
+}
+
+/// Whether the local owner accepted this peer as a contact (Known or Trusted).
+/// Strangers can choose any name, so theirs are not shown.
+async fn is_accepted_contact(state: &AppState, agent_id: &x0x::identity::AgentId) -> bool {
+    matches!(
+        state.contacts.read().await.trust_level(agent_id),
+        x0x::contacts::TrustLevel::Known | x0x::contacts::TrustLevel::Trusted
+    )
+}
+
+/// The local contact label, else the name the peer announced if its owner
+/// certificate verifies and it is an accepted contact or one of our own agents.
 async fn resolve_agent_display_name_in_state(state: &AppState, agent_hex: &str) -> Option<String> {
     let id = crate::server::parse_agent_id_hex(agent_hex).ok()?;
     if let Some(contact_label) = state
@@ -4259,13 +4360,17 @@ async fn resolve_agent_display_name_in_state(state: &AppState, agent_hex: &str) 
     {
         return Some(contact_label);
     }
+    let verified_user = verified_peer_user_in_state(state, &id).await?;
+    if state.agent.user_id() != Some(verified_user) && !is_accepted_contact(state, &id).await {
+        return None;
+    }
     state
         .agent
-        .discovered_agent(id)
+        .identity_discovery_cache()
+        .read()
         .await
-        .ok()
-        .flatten()
-        .and_then(|d| d.self_name)
+        .get(&id)
+        .and_then(|d| d.self_name.clone())
         .filter(|s| !s.trim().is_empty())
 }
 
@@ -4336,52 +4441,9 @@ async fn resolve_wake_display_context_in_state(
     let sender_human_name = if sender.same_owner {
         local_human_name
     } else if let Ok(daemon_id) = crate::server::parse_agent_id_hex(&sender.daemon_agent_id) {
-        let verified_uid = verified_sender_user_from_cache(
-            state.agent.identity_discovery_cache().as_ref(),
-            state.agent.revocation_set().as_ref(),
-            &daemon_id,
-        )
-        .await
-        .and_then(|hex_uid| {
-            let bytes = hex::decode(hex_uid).ok()?;
-            let arr: [u8; 32] = bytes.try_into().ok()?;
-            Some(x0x::identity::UserId(arr))
-        });
-        let uid = match verified_uid {
-            Some(u) => Some(u),
-            None => state
-                .agent
-                .discovered_agent(daemon_id)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|d| d.user_id),
-        };
-        if let Some(uid) = uid {
-            let from_suggestion = state
-                .names
-                .pending()
-                .await
-                .ok()
-                .and_then(|(suggestions, _)| {
-                    suggestions
-                        .values()
-                        .find(|s| s.user_id == uid)
-                        .and_then(|s| s.owner_name.clone())
-                        .filter(|s| !s.trim().is_empty())
-                });
-            match from_suggestion {
-                Some(name) => Some(name),
-                None => state
-                    .names
-                    .label_for(&uid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|s| !s.trim().is_empty()),
-            }
-        } else {
-            None
+        match verified_peer_user_in_state(state, &daemon_id).await {
+            Some(uid) => resolve_user_human_name_in_state(state, &uid, &daemon_id).await,
+            None => None,
         }
     } else {
         None
@@ -4407,9 +4469,12 @@ fn parse_user_id_hex_opt(raw: &str) -> Option<x0x::identity::UserId> {
     Some(x0x::identity::UserId(arr))
 }
 
+/// Human name for a verified `uid`: the label the local owner accepted, else a
+/// pending suggestion if `peer` is an accepted contact.
 async fn resolve_user_human_name_in_state(
     state: &AppState,
     uid: &x0x::identity::UserId,
+    peer: &x0x::identity::AgentId,
 ) -> Option<String> {
     if state.agent.user_id().as_ref() == Some(uid) {
         if let Some(local_human) = state
@@ -4423,34 +4488,32 @@ async fn resolve_user_human_name_in_state(
             return Some(local_human);
         }
     }
-    let from_suggestion = state
+    let accepted_label = state
         .names
-        .pending()
+        .label_for(uid)
         .await
         .ok()
-        .and_then(|(suggestions, _)| {
-            suggestions
-                .values()
-                .find(|s| &s.user_id == uid)
-                .and_then(|s| s.owner_name.clone())
-                .filter(|s| !s.trim().is_empty())
-        });
-    match from_suggestion {
-        Some(name) => Some(name),
-        None => state
-            .names
-            .label_for(uid)
-            .await
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty()),
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    if accepted_label.is_some() {
+        return accepted_label;
     }
+    if !is_accepted_contact(state, peer).await {
+        return None;
+    }
+    let (suggestions, _) = state.names.pending().await.ok()?;
+    suggestions
+        .values()
+        .find(|s| &s.user_id == uid)
+        .and_then(|s| s.owner_name.clone())
+        .filter(|s| !s.trim().is_empty())
 }
 
+/// `verified_user_hex` must come from a verified owner certificate.
 async fn resolve_peer_actor_names_in_state(
     state: &AppState,
     agent_hex: &str,
-    explicit_user_hex: Option<&str>,
+    verified_user_hex: Option<&str>,
 ) -> (Option<String>, Option<String>) {
     let local_daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
     let display_name = if agent_hex.eq_ignore_ascii_case(&local_daemon_hex) {
@@ -4465,30 +4528,18 @@ async fn resolve_peer_actor_names_in_state(
         resolve_agent_display_name_in_state(state, agent_hex).await
     };
 
-    let mut uid = explicit_user_hex.and_then(parse_user_id_hex_opt);
-    if uid.is_none() {
-        if let Ok(peer_id) = crate::server::parse_agent_id_hex(agent_hex) {
-            uid = verified_sender_user_from_cache(
-                state.agent.identity_discovery_cache().as_ref(),
-                state.agent.revocation_set().as_ref(),
-                &peer_id,
-            )
-            .await
-            .and_then(|h| parse_user_id_hex_opt(&h));
-            if uid.is_none() {
-                uid = state
-                    .agent
-                    .discovered_agent(peer_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|d| d.user_id);
+    let human_name = match crate::server::parse_agent_id_hex(agent_hex) {
+        Ok(peer_id) => {
+            let uid = match verified_user_hex.and_then(parse_user_id_hex_opt) {
+                Some(uid) => Some(uid),
+                None => verified_peer_user_in_state(state, &peer_id).await,
+            };
+            match uid {
+                Some(uid) => resolve_user_human_name_in_state(state, &uid, &peer_id).await,
+                None => None,
             }
         }
-    }
-    let human_name = match uid {
-        Some(ref u) => resolve_user_human_name_in_state(state, u).await,
-        None => None,
+        Err(_) => None,
     };
 
     (display_name, human_name)
@@ -5410,7 +5461,7 @@ impl HarnessQueueManager {
         let exec = Arc::clone(&self.executor);
         let detail = format!("wake queue full (capacity {})", self.capacity);
         tokio::spawn(async move {
-            record_supervisor_wake_log(
+            record_unstarted_wake_log(
                 exec.as_ref(),
                 &reg,
                 &dropped.entry.label,
@@ -5418,7 +5469,7 @@ impl HarnessQueueManager {
                 Some(&dropped.row_msg_id),
                 &dropped.reply_channel,
                 x0x_api::harness_wakes::WakeLogOutcome::Failed,
-                Some("queue_full"),
+                x0x_api::harness_wakes::WAKE_LOG_REASON_QUEUE_FULL,
                 &dropped.body,
                 unix_now_secs(),
             )
@@ -5595,7 +5646,7 @@ async fn run_harness_worker(
                             deny_now,
                         )
                         .await;
-                        record_supervisor_wake_log(
+                        record_unstarted_wake_log(
                             executor.as_ref(),
                             &registry,
                             &current_entry.label,
@@ -5603,7 +5654,7 @@ async fn run_harness_worker(
                             Some(&job.row_msg_id),
                             &job.reply_channel,
                             x0x_api::harness_wakes::WakeLogOutcome::Refused,
-                            Some(reason),
+                            reason,
                             &job.body,
                             deny_now,
                         )
@@ -5667,7 +5718,7 @@ async fn run_harness_worker(
                         )
                         .await;
                     }
-                    record_supervisor_wake_log(
+                    record_unstarted_wake_log(
                         executor.as_ref(),
                         &registry,
                         &active_entry.label,
@@ -5675,7 +5726,7 @@ async fn run_harness_worker(
                         Some(&job.row_msg_id),
                         &job.reply_channel,
                         x0x_api::harness_wakes::WakeLogOutcome::Refused,
-                        Some(reason),
+                        reason,
                         &job.body,
                         now_unix,
                     )
@@ -5705,7 +5756,7 @@ async fn run_harness_worker(
                 }
                 WakeAcquireOutcome::Active => {
                     if tokio::time::Instant::now() >= busy_deadline {
-                        record_supervisor_wake_log(
+                        record_unstarted_wake_log(
                             executor.as_ref(),
                             &registry,
                             &active_entry.label,
@@ -5713,7 +5764,7 @@ async fn run_harness_worker(
                             Some(&job.row_msg_id),
                             &job.reply_channel,
                             x0x_api::harness_wakes::WakeLogOutcome::Failed,
-                            Some("busy_retry_deadline"),
+                            x0x_api::harness_wakes::WAKE_LOG_REASON_BUSY_RETRY_DEADLINE,
                             &job.body,
                             now_unix,
                         )
@@ -6662,7 +6713,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                             now_unix,
                         )
                         .await;
-                        record_supervisor_wake_log(
+                        record_unstarted_wake_log(
                             ctx.executor.as_ref(),
                             &ctx.registry,
                             &target_entry.label,
@@ -6670,7 +6721,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                             Some(&stale_msg_id),
                             &candidate.reply_channel,
                             x0x_api::harness_wakes::WakeLogOutcome::Refused,
-                            Some("stale_dm"),
+                            "stale_dm",
                             &candidate.body,
                             now_unix,
                         )
@@ -6794,7 +6845,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                                         now_unix,
                                     )
                                     .await;
-                                    record_supervisor_wake_log(
+                                    record_unstarted_wake_log(
                                         ctx.executor.as_ref(),
                                         &ctx.registry,
                                         &target_entry.label,
@@ -6802,7 +6853,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                                         Some(&stale_msg_id),
                                         &candidate.reply_channel,
                                         x0x_api::harness_wakes::WakeLogOutcome::Refused,
-                                        Some("stale_dm"),
+                                        "stale_dm",
                                         &candidate.body,
                                         now_unix,
                                     )
@@ -7051,7 +7102,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     now_unix,
                 )
                 .await;
-                record_supervisor_wake_log(
+                record_unstarted_wake_log(
                     ctx.executor.as_ref(),
                     &ctx.registry,
                     &entry.label,
@@ -7059,7 +7110,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     Some(&item.row_msg_id),
                     &item.candidate.reply_channel,
                     x0x_api::harness_wakes::WakeLogOutcome::Refused,
-                    Some(reason),
+                    reason,
                     &item.candidate.body,
                     now_unix,
                 )
@@ -7096,7 +7147,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                         now_unix,
                     )
                     .await;
-                    record_supervisor_wake_log(
+                    record_unstarted_wake_log(
                         ctx.executor.as_ref(),
                         &ctx.registry,
                         &entry.label,
@@ -7104,7 +7155,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                         Some(&item.row_msg_id),
                         &item.candidate.reply_channel,
                         x0x_api::harness_wakes::WakeLogOutcome::Refused,
-                        Some(reason),
+                        reason,
                         &item.candidate.body,
                         now_unix,
                     )
@@ -7128,7 +7179,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                         now_unix,
                     )
                     .await;
-                    record_supervisor_wake_log(
+                    record_unstarted_wake_log(
                         ctx.executor.as_ref(),
                         &ctx.registry,
                         &entry.label,
@@ -7136,7 +7187,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                         Some(&item.row_msg_id),
                         &item.candidate.reply_channel,
                         x0x_api::harness_wakes::WakeLogOutcome::Refused,
-                        Some("refused_evidence_busy"),
+                        "refused_evidence_busy",
                         &item.candidate.body,
                         now_unix,
                     )
@@ -7193,7 +7244,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     now_unix,
                 )
                 .await;
-                record_supervisor_wake_log(
+                record_unstarted_wake_log(
                     ctx.executor.as_ref(),
                     &ctx.registry,
                     &entry.label,
@@ -7201,7 +7252,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     Some(&item.row_msg_id),
                     &item.candidate.reply_channel,
                     x0x_api::harness_wakes::WakeLogOutcome::Refused,
-                    Some(reason),
+                    reason,
                     &item.candidate.body,
                     now_unix,
                 )
@@ -11341,10 +11392,21 @@ mod tests {
         revoked_foreign_senders: Arc<std::sync::Mutex<HashSet<String>>>,
         /// Optional verified user_id hex per foreign daemon_agent_id.
         foreign_sender_users: Arc<std::sync::Mutex<HashMap<String, String>>>,
+        display_resolutions: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[async_trait::async_trait]
     impl WakeActionExecutor for RecordedExecutor {
+        async fn resolve_wake_display_context(
+            &self,
+            _registry: &Arc<Mutex<HarnessRegistry>>,
+            sender: &WakeSender,
+        ) -> WakeDisplayContext {
+            self.display_resolutions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            WakeDisplayContext::fallback_from_sender(sender, None, &[])
+        }
+
         async fn execute_wake(
             &self,
             registry: &Arc<Mutex<HarnessRegistry>>,
@@ -11892,6 +11954,335 @@ mod tests {
         assert_eq!(wakes.len(), 1);
         assert_eq!(wakes[0].body, "msg-64");
         assert_eq!(registry.lock().await.persisted_cursor(), Some(last_id));
+    }
+
+    fn wake_log_entry(
+        seq: u64,
+        outcome: x0x_api::harness_wakes::WakeLogOutcome,
+    ) -> x0x_api::harness_wakes::HarnessWakeLogEntry {
+        x0x_api::harness_wakes::HarnessWakeLogEntry {
+            timestamp_unix: seq,
+            harness: "claude".to_string(),
+            sender_agent_id: "33".repeat(32),
+            sender_short_id: "333333333333".to_string(),
+            sender_display_name: None,
+            sender_human_name: None,
+            msg_id: Some(format!("wake-{seq}")),
+            channel: Some("dm".to_string()),
+            outcome,
+            reason: None,
+            preview: None,
+            suppressed: None,
+        }
+    }
+
+    /// Log appends may outlive `WAKE_LOG_APPEND_WAIT_BUDGET`, so poll for them.
+    async fn wait_for_unstarted_log_entries(
+        data_dir: &Path,
+        expected: usize,
+    ) -> Vec<x0x_api::harness_wakes::HarnessWakeLogEntry> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let entries = x0x_api::harness_wakes::read_wake_log_entries(data_dir, None)
+                .unwrap()
+                .unwrap_or_default();
+            let refused = entries
+                .iter()
+                .filter(|e| e.outcome == x0x_api::harness_wakes::WakeLogOutcome::Refused)
+                .count();
+            if refused >= expected {
+                return entries;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {expected} refused entries, got {refused}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn refusal_flood_through_supervisor_logs_once_and_keeps_dispatched_wakes() {
+        use x0x_api::harness_wakes::{WakeLogOutcome, MAX_HARNESS_WAKE_LOG_ENTRIES};
+
+        let dir = tempfile::tempdir().unwrap();
+        let history = Arc::new(x0x::history::Store::open(&dir.path().join("history.db")).unwrap());
+        let inbox = Arc::new(
+            crate::server::rider_inbox::RiderInboxStore::open(&dir.path().join("rider_inbox.db"))
+                .unwrap(),
+        );
+        let foreign_hex = "22".repeat(32);
+        let target_sub = "44".repeat(32);
+        let mut entry = test_entry("claude", &target_sub, "g-flood", true);
+        entry.wake_delay_secs = 0;
+
+        let mut full_log = String::new();
+        for seq in 0..u64::try_from(MAX_HARNESS_WAKE_LOG_ENTRIES).unwrap() {
+            let line = wake_log_entry(seq, WakeLogOutcome::Dispatched);
+            full_log.push_str(&serde_json::to_string(&line).unwrap());
+            full_log.push('\n');
+        }
+        std::fs::write(x0x_api::harness_wakes::wake_log_path(dir.path()), full_log).unwrap();
+
+        let mut reg = HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await;
+        reg.upsert(entry).await.unwrap();
+        reg.advance_cursor(0, unix_now_secs()).await.unwrap();
+        let registry = Arc::new(Mutex::new(reg));
+
+        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+        let mut last_id = 0;
+        for i in 0..40 {
+            last_id = insert_encrypted_mention_row(
+                &history,
+                "g-flood",
+                &format!("flood-{i}"),
+                &foreign_hex,
+                None,
+                &target_sub,
+                &format!("flood {i}"),
+                now_ms + i,
+                now_ms + i,
+                Direction::Inbound,
+            );
+        }
+
+        let executor = Arc::new(RecordedExecutor::default());
+        let (wake_tx, _) = tokio::sync::broadcast::channel(32);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+            history_store: Arc::clone(&history),
+            rider_inbox: Arc::clone(&inbox),
+            local_agent_hex: "11".repeat(32),
+            registry: Arc::clone(&registry),
+            wake_tx: wake_tx.clone(),
+            shutdown_rx,
+            executor: executor.clone(),
+            queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+            busy_retry_deadline: Duration::from_secs(5),
+            busy_retry_poll: Duration::from_millis(50),
+        }));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while registry.lock().await.persisted_cursor() != Some(last_id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for the supervisor to pass the flood"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+
+        let entries = wait_for_unstarted_log_entries(dir.path(), 1).await;
+        let refused: Vec<_> = entries
+            .iter()
+            .filter(|e| e.outcome == WakeLogOutcome::Refused)
+            .collect();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(
+            refused[0].reason.as_deref(),
+            Some("refused_untrusted_sender")
+        );
+        assert_eq!(
+            entries.len() - refused.len(),
+            MAX_HARNESS_WAKE_LOG_ENTRIES,
+            "a refusal flood must not evict dispatched wakes"
+        );
+        assert_eq!(
+            executor
+                .display_resolutions
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "suppressed refusals must not resolve display names"
+        );
+        assert!(executor.wakes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unstarted_wake_log_limits_per_daemon_and_globally_and_carries_suppressed() {
+        use x0x_api::harness_wakes::WakeLogOutcome;
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(Mutex::new(
+            HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await,
+        ));
+        let executor = RecordedExecutor::default();
+        let refuse = |daemon: String, sub: String, now_unix: u64| {
+            let (registry, executor) = (&registry, &executor);
+            async move {
+                let sender = WakeSender {
+                    label: sub[..12].to_string(),
+                    reply_target: sub.clone(),
+                    same_owner: false,
+                    daemon_agent_id: daemon,
+                    sub_agent_id: Some(sub),
+                };
+                record_unstarted_wake_log(
+                    executor,
+                    registry,
+                    "claude",
+                    &sender,
+                    None,
+                    &ReplyChannel::Group,
+                    WakeLogOutcome::Refused,
+                    "stale_dm",
+                    "hi",
+                    now_unix,
+                )
+                .await;
+            }
+        };
+
+        // Changing the sub-agent id must not get one daemon past its limit.
+        let start = 10_000;
+        for i in 0..50_u64 {
+            refuse("22".repeat(32), format!("{i:064x}"), start + i).await;
+        }
+        let entries = wait_for_unstarted_log_entries(dir.path(), 1).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].suppressed, None);
+
+        let next_window = start + FOREIGN_WAKE_AUDIT_WINDOW_SECS;
+        refuse("22".repeat(32), "aa".repeat(32), next_window).await;
+        let entries = wait_for_unstarted_log_entries(dir.path(), 2).await;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].suppressed, Some(49));
+
+        // Many distinct daemons share the global cap.
+        let later = next_window + FOREIGN_WAKE_AUDIT_WINDOW_SECS;
+        for i in 0..100_u64 {
+            refuse(format!("{:064x}", i + 1_000), "bb".repeat(32), later).await;
+        }
+        let expected = 2 + WAKE_LOG_UNSTARTED_GLOBAL_CAP_PER_MIN;
+        let entries = wait_for_unstarted_log_entries(dir.path(), expected).await;
+        assert_eq!(entries.len(), expected);
+        assert_eq!(
+            executor
+                .display_resolutions
+                .load(std::sync::atomic::Ordering::SeqCst),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_names_need_accepted_contact_and_verified_certificate() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let peer_kp = x0x::identity::AgentKeypair::generate().unwrap();
+        let user_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let cert = x0x::identity::AgentCertificate::issue(&user_kp, &peer_kp).unwrap();
+        let peer_id = peer_kp.agent_id();
+        let peer_hex = hex::encode(peer_id.as_bytes());
+        let uid = user_kp.user_id();
+        let discovered = x0x::DiscoveredAgent {
+            self_name: Some("Winston".to_string()),
+            cert_digest: None,
+            agent_id: peer_id,
+            machine_id: x0x::identity::MachineId([9u8; 32]),
+            user_id: Some(uid),
+            addresses: Vec::new(),
+            announced_at: unix_now_secs(),
+            last_seen: unix_now_secs(),
+            machine_public_key: Vec::new(),
+            nat_type: None,
+            can_receive_direct: None,
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: Vec::new(),
+            relay_candidates: Vec::new(),
+            cert_not_after: None,
+            agent_certificate: None,
+            agent_public_key: peer_kp.public_key().as_bytes().to_vec(),
+        };
+        let cache = state.agent.identity_discovery_cache();
+        cache.write().await.insert(peer_id, discovered.clone());
+        state
+            .names
+            .apply_grant_names(
+                &x0x::names::GrantNameDefaults {
+                    owner: uid,
+                    owner_name: Some("Ben".to_string()),
+                    machines: Vec::new(),
+                    verified_hosts: std::collections::BTreeSet::new(),
+                },
+                false,
+                1_000,
+            )
+            .await
+            .unwrap();
+
+        let sender = WakeSender {
+            label: "claude".to_string(),
+            reply_target: peer_hex.clone(),
+            same_owner: false,
+            daemon_agent_id: peer_hex.clone(),
+            sub_agent_id: None,
+        };
+        let names = || async {
+            let wake = resolve_wake_display_context_in_state(
+                &state,
+                &state.harness_registry,
+                &sender,
+                None,
+                &[],
+            )
+            .await;
+            let peer = resolve_peer_actor_names_in_state(&state, &peer_hex, None).await;
+            assert_eq!(
+                (wake.sender_display_name, wake.sender_human_name),
+                peer.clone(),
+                "wake and notification names must agree"
+            );
+            peer
+        };
+        let named = |display: Option<&str>, human: Option<&str>| {
+            (display.map(str::to_string), human.map(str::to_string))
+        };
+
+        assert_eq!(names().await, named(None, None), "stranger, no certificate");
+
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&peer_id, x0x::contacts::TrustLevel::Known);
+        assert_eq!(names().await, named(None, None), "contact, no certificate");
+
+        cache.write().await.insert(
+            peer_id,
+            x0x::DiscoveredAgent {
+                agent_certificate: Some(cert),
+                ..discovered
+            },
+        );
+        assert_eq!(names().await, named(Some("Winston"), Some("Ben")));
+
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&peer_id, x0x::contacts::TrustLevel::Unknown);
+        assert_eq!(names().await, named(None, None), "stranger, certificate");
+
+        state
+            .names
+            .bind_owner("benjamin", uid, x0x::names::BindSource::Manual, 2_000)
+            .await
+            .unwrap();
+        assert_eq!(names().await, named(None, Some("benjamin")));
+
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&peer_id, x0x::contacts::TrustLevel::Known);
+        assert_eq!(
+            names().await,
+            named(Some("Winston"), Some("benjamin")),
+            "the accepted label wins over the pending suggestion"
+        );
     }
 
     #[tokio::test]

@@ -11,8 +11,17 @@ use serde::{Deserialize, Serialize};
 /// File name of the local non-destructive harness wake log inside `<data_dir>`.
 pub const HARNESS_WAKES_FILE: &str = "harness-wakes.jsonl";
 
-/// Default maximum number of JSONL entries retained in [`HARNESS_WAKES_FILE`].
+/// Maximum number of started wakes retained in [`HARNESS_WAKES_FILE`].
+///
+/// Attempts that never started a harness have their own quota of a quarter of
+/// this, so refused peers cannot push real wakes out of the log.
 pub const MAX_HARNESS_WAKE_LOG_ENTRIES: usize = 1_000;
+
+/// [`HarnessWakeLogEntry::reason`] when the per-harness wake queue was full.
+pub const WAKE_LOG_REASON_QUEUE_FULL: &str = "queue_full";
+
+/// [`HarnessWakeLogEntry::reason`] when the harness stayed busy until the retry deadline.
+pub const WAKE_LOG_REASON_BUSY_RETRY_DEADLINE: &str = "busy_retry_deadline";
 
 /// Default `--limit` value for `x0x harness wakes`.
 pub const DEFAULT_HARNESS_WAKES_CLI_LIMIT: usize = 50;
@@ -26,7 +35,7 @@ pub const WAKE_DISPLAY_NAME_MAX_CHARS: usize = 40;
 /// Maximum Unicode scalar characters in a sanitized file transfer filename.
 pub const WAKE_FILENAME_MAX_CHARS: usize = 64;
 
-/// Marker file under `<data_dir>` persisted (mode `0600`) after showing the
+/// Marker file under `<data_dir>` persisted (mode `0600` on Unix) after showing the
 /// one-time Claude Code hook restart reminder.
 pub const WAKE_RESTART_REMINDER_MARKER_FILE: &str = "wake-notify-restart-reminder-shown";
 
@@ -83,6 +92,19 @@ pub struct HarnessWakeLogEntry {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    /// Attempts the rate limiter left out of the log since the previous entry it admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed: Option<u64>,
+}
+
+impl HarnessWakeLogEntry {
+    fn is_unstarted_attempt(&self) -> bool {
+        self.outcome == WakeLogOutcome::Refused
+            || matches!(
+                self.reason.as_deref(),
+                Some(WAKE_LOG_REASON_QUEUE_FULL | WAKE_LOG_REASON_BUSY_RETRY_DEADLINE)
+            )
+    }
 }
 
 /// Return `<data_dir>/harness-wakes.jsonl`.
@@ -373,58 +395,60 @@ pub fn redact_secrets_in_text(text: &str, known_secrets: &[String]) -> String {
 fn is_bidi_or_format_control(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
+fn skip_ansi_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while chars.next_if(|c| matches!(c, '\x30'..='\x3F')).is_some() {}
+    while chars.next_if(|c| matches!(c, '\x20'..='\x2F')).is_some() {}
+    let _ = chars.next_if(|c| matches!(c, '\x40'..='\x7E'));
+}
+
+fn skip_ansi_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '\x07' | '\u{9C}') || (ch == '\x1B' && chars.next_if_eq(&'\\').is_some()) {
+            return;
+        }
+    }
+}
+
+fn skip_ansi_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    if chars.next_if_eq(&'[').is_some() {
+        skip_ansi_csi(chars);
+    } else if chars
+        .next_if(|c| matches!(c, ']' | 'P' | 'X' | '^' | '_'))
+        .is_some()
+    {
+        skip_ansi_string(chars);
+    } else {
+        while chars.next_if(|c| matches!(c, '\x20'..='\x2F')).is_some() {}
+        let _ = chars.next_if(|c| matches!(c, '\x30'..='\x7E'));
+    }
+}
+
 /// Strip ANSI escape sequences, newlines, ASCII/Unicode control characters, and
-/// bidi overrides, collapsing runs of whitespace to a single space.
+/// bidi or invisible format characters, collapsing runs of whitespace to a
+/// single space.
 #[must_use]
 pub fn strip_control_and_collapse_whitespace(input: &str) -> String {
-    let bytes = input.as_bytes();
     let mut cleaned = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1B {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-                i += 2;
-                while i < bytes.len() && (0x30..=0x3F).contains(&bytes[i]) {
-                    i += 1;
-                }
-                while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
-                    i += 1;
-                }
-                if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
-                    i += 1;
-                }
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i + 1] == b']' {
-                i += 2;
-                while i < bytes.len() {
-                    if bytes[i] == 0x07 {
-                        i += 1;
-                        break;
-                    }
-                    if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        let ch = input[i..].chars().next().unwrap_or('\0');
-        i += ch.len_utf8();
-        if matches!(ch, '\n' | '\r' | '\t') || ch.is_whitespace() {
-            cleaned.push(' ');
-        } else if ch.is_control() || is_bidi_or_format_control(ch) {
-            continue;
-        } else {
-            cleaned.push(ch);
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1B' => skip_ansi_escape(&mut chars),
+            '\u{9B}' => skip_ansi_csi(&mut chars),
+            '\u{90}' | '\u{98}' | '\u{9D}'..='\u{9F}' => skip_ansi_string(&mut chars),
+            _ if ch.is_whitespace() => cleaned.push(' '),
+            _ if ch.is_control() || is_bidi_or_format_control(ch) => {}
+            _ => cleaned.push(ch),
         }
     }
 
@@ -463,6 +487,17 @@ fn truncate_chars_with_ellipsis(s: &str, max_chars: usize) -> String {
     format!("{}...", prefix.trim_end())
 }
 
+/// Strip first, then redact: a secret split by an escape sequence or an
+/// invisible character only matches the redaction patterns once rejoined.
+fn strip_then_redact(raw: &str, known_secrets: &[String]) -> String {
+    let stripped = strip_control_and_collapse_whitespace(raw);
+    let known: Vec<String> = known_secrets
+        .iter()
+        .map(|secret| strip_control_and_collapse_whitespace(secret))
+        .collect();
+    redact_secrets_in_text(&stripped, &known)
+}
+
 /// Produce a safe, single-line, secret-redacted wake preview capped to `max_chars`
 /// (returning `None` if the input is binary/corrupt or empty after sanitization).
 #[must_use]
@@ -474,12 +509,11 @@ pub fn sanitize_wake_preview_with_limit(
     if max_chars == 0 || raw.contains('\0') || raw.contains('\u{FFFD}') {
         return None;
     }
-    let redacted = redact_secrets_in_text(raw, known_secrets);
-    let collapsed = strip_control_and_collapse_whitespace(&redacted);
-    if collapsed.is_empty() {
+    let safe = strip_then_redact(raw, known_secrets);
+    if safe.is_empty() {
         return None;
     }
-    Some(truncate_chars_with_ellipsis(&collapsed, max_chars))
+    Some(truncate_chars_with_ellipsis(&safe, max_chars))
 }
 
 /// Produce a safe, single-line, secret-redacted wake preview capped to
@@ -495,12 +529,11 @@ pub fn sanitize_display_name(raw: &str, max_chars: usize) -> Option<String> {
     if max_chars == 0 || raw.contains('\0') || raw.contains('\u{FFFD}') {
         return None;
     }
-    let redacted = redact_secrets_in_text(raw, &[]);
-    let collapsed = strip_control_and_collapse_whitespace(&redacted);
-    if collapsed.is_empty() || collapsed == "[redacted]" {
+    let safe = strip_then_redact(raw, &[]);
+    if safe.is_empty() || safe == "[redacted]" {
         return None;
     }
-    Some(truncate_chars_with_ellipsis(&collapsed, max_chars))
+    Some(truncate_chars_with_ellipsis(&safe, max_chars))
 }
 
 /// Short prefix (up to 12 chars) for an agent ID, sanitized for display.
@@ -612,16 +645,17 @@ pub fn sanitize_transfer_filename(raw_filename: &str) -> String {
         .chars()
         .filter(|&c| c != '\0' && c != '\u{FFFD}')
         .collect();
-    let leaf = cleaned_chars
+    let stripped = strip_control_and_collapse_whitespace(&cleaned_chars);
+    let leaf = stripped
         .rsplit(['/', '\\'])
-        .find(|seg| !seg.trim().is_empty())
+        .map(str::trim)
+        .find(|seg| !seg.is_empty())
         .unwrap_or("");
-    let redacted = redact_secrets_in_text(leaf, &[]);
-    let collapsed = strip_control_and_collapse_whitespace(&redacted);
-    if collapsed.is_empty() || collapsed == "." || collapsed == ".." {
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
         return "file".to_string();
     }
-    truncate_chars_with_ellipsis(&collapsed, WAKE_FILENAME_MAX_CHARS)
+    let redacted = redact_secrets_in_text(leaf, &[]);
+    truncate_chars_with_ellipsis(&redacted, WAKE_FILENAME_MAX_CHARS)
 }
 
 /// Format a byte count for human-readable file transfer notifications.
@@ -781,7 +815,7 @@ pub fn claude_settings_has_x0x_hook(home_dir: &Path) -> bool {
 }
 
 /// Atomically check and persist `<data_dir>/wake-notify-restart-reminder-shown`
-/// (mode `0600`) for the first `"claude"` wake notification when `"claude"` is
+/// (mode `0600` on Unix) for the first `"claude"` wake notification when `"claude"` is
 /// enrolled and `<home_dir>/.claude/settings.json` contains an `x0x` hook.
 ///
 /// Returns `true` at most once per `<data_dir>`; subsequent calls always return `false`.
@@ -869,11 +903,13 @@ fn sanitize_entry(entry: &HarnessWakeLogEntry) -> HarnessWakeLogEntry {
             .preview
             .as_deref()
             .and_then(|s| sanitize_wake_preview(s, &[])),
+        suppressed: entry.suppressed.filter(|n| *n > 0),
     }
 }
 
-/// Append one wake log entry to `<data_dir>/harness-wakes.jsonl` (mode `0600`),
-/// trimming older entries so at most `max_entries` remain.
+/// Append one wake log entry to `<data_dir>/harness-wakes.jsonl` (mode `0600`
+/// on Unix), keeping the newest `max_entries` started wakes and, separately,
+/// the newest `max_entries / 4` (at least one) attempts that never started.
 pub fn append_wake_log_entry_capped(
     data_dir: &Path,
     entry: &HarnessWakeLogEntry,
@@ -888,7 +924,7 @@ pub fn append_wake_log_entry_capped(
     let json_line = serde_json::to_string(&clean)
         .map_err(|e| io::Error::other(format!("serialize wake log entry: {e}")))?;
 
-    let mut valid_lines: Vec<String> = Vec::new();
+    let mut lines: Vec<(bool, String)> = Vec::new();
     let mut had_corrupt_or_blank = false;
     match std::fs::read_to_string(&path) {
         Ok(existing) => {
@@ -898,10 +934,9 @@ pub fn append_wake_log_entry_capped(
                     had_corrupt_or_blank = true;
                     continue;
                 }
-                if serde_json::from_str::<HarnessWakeLogEntry>(trimmed).is_ok() {
-                    valid_lines.push(trimmed.to_string());
-                } else {
-                    had_corrupt_or_blank = true;
+                match serde_json::from_str::<HarnessWakeLogEntry>(trimmed) {
+                    Ok(old) => lines.push((old.is_unstarted_attempt(), trimmed.to_string())),
+                    Err(_) => had_corrupt_or_blank = true,
                 }
             }
         }
@@ -909,7 +944,15 @@ pub fn append_wake_log_entry_capped(
         Err(e) => return Err(e),
     }
 
-    if !had_corrupt_or_blank && valid_lines.len() < max_entries {
+    let new_is_unstarted = clean.is_unstarted_attempt();
+    let old_unstarted = lines.iter().filter(|(unstarted, _)| *unstarted).count();
+    let old_started = lines.len() - old_unstarted;
+    let mut excess_unstarted =
+        (old_unstarted + usize::from(new_is_unstarted)).saturating_sub((max_entries / 4).max(1));
+    let mut excess_started =
+        (old_started + usize::from(!new_is_unstarted)).saturating_sub(max_entries);
+
+    if !had_corrupt_or_blank && excess_unstarted == 0 && excess_started == 0 {
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
         #[cfg(unix)]
@@ -927,10 +970,17 @@ pub fn append_wake_log_entry_capped(
         return Ok(());
     }
 
-    let keep_old = max_entries.saturating_sub(1);
-    let skip = valid_lines.len().saturating_sub(keep_old);
-    let mut retained: Vec<String> = valid_lines.into_iter().skip(skip).collect();
-    retained.push(json_line);
+    lines.push((new_is_unstarted, json_line));
+    lines.retain(|(unstarted, _)| {
+        let excess = if *unstarted {
+            &mut excess_unstarted
+        } else {
+            &mut excess_started
+        };
+        let evict = *excess > 0;
+        *excess = excess.saturating_sub(1);
+        !evict
+    });
 
     let pid = std::process::id();
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -946,7 +996,7 @@ pub fn append_wake_log_entry_capped(
         let mut tmp_file = opts.open(&tmp_path)?;
         let _ = set_file_mode_0600(&tmp_path);
         let mut payload = String::new();
-        for line in &retained {
+        for (_, line) in &lines {
             payload.push_str(line);
             payload.push('\n');
         }
@@ -966,8 +1016,8 @@ pub fn append_wake_log_entry_capped(
     Ok(())
 }
 
-/// Append one wake log entry to `<data_dir>/harness-wakes.jsonl` (mode `0600`),
-/// retaining up to [`MAX_HARNESS_WAKE_LOG_ENTRIES`] (1,000) entries.
+/// Append one wake log entry to `<data_dir>/harness-wakes.jsonl`, using
+/// [`MAX_HARNESS_WAKE_LOG_ENTRIES`] as the cap for [`append_wake_log_entry_capped`].
 pub fn append_wake_log_entry(data_dir: &Path, entry: &HarnessWakeLogEntry) -> io::Result<()> {
     append_wake_log_entry_capped(data_dir, entry, MAX_HARNESS_WAKE_LOG_ENTRIES)
 }
@@ -1046,6 +1096,7 @@ mod tests {
             outcome: WakeLogOutcome::Dispatched,
             reason: None,
             preview: preview.map(str::to_string),
+            suppressed: None,
         }
     }
 
@@ -1074,6 +1125,45 @@ mod tests {
         assert_eq!(sanitize_wake_preview("   \n\t\x07  ", &[]), None);
         assert_eq!(sanitize_wake_preview("bad\0nul", &[]), None);
         assert_eq!(sanitize_wake_preview("bad\u{FFFD}utf8", &[]), None);
+    }
+
+    #[test]
+    fn secrets_split_by_escapes_or_invisible_characters_are_redacted() {
+        let known = vec!["my-secret-rider-token-1234".to_string()];
+        for splitter in [
+            "\x1b[31m",
+            "\x1b]0;title\x07",
+            "\x1b(B",
+            "\x1bPdata\x1b\\",
+            "\u{9b}31m",
+            "\x07",
+            "\u{200B}",
+            "\u{200C}",
+            "\u{200D}",
+            "\u{2060}",
+            "\u{061C}",
+            "\u{00AD}",
+            "\u{202E}",
+        ] {
+            let raw = format!(
+                "hi sk-{splitter}ant-api03-abc{splitter}def123 my-secret-{splitter}rider-token-1234"
+            );
+            assert_eq!(
+                sanitize_wake_preview(&raw, &known).as_deref(),
+                Some("hi [redacted] [redacted]"),
+                "splitter {splitter:?}"
+            );
+            assert_eq!(
+                sanitize_transfer_filename(&format!("sk-{splitter}ant-api03-abcdef123 a.pdf")),
+                "[redacted] a.pdf",
+                "splitter {splitter:?}"
+            );
+            assert_eq!(
+                sanitize_display_name(&format!("sk-ant{splitter}-api03-abcdef123"), 40),
+                None,
+                "splitter {splitter:?}"
+            );
+        }
     }
 
     #[test]
@@ -1212,6 +1302,41 @@ mod tests {
         assert_eq!(limited.len(), 2);
         assert_eq!(limited[0].timestamp_unix, 1_766_300_007);
         assert_eq!(limited[1].timestamp_unix, 1_766_300_008);
+    }
+
+    #[test]
+    fn unstarted_attempts_never_evict_started_wakes_and_stay_within_their_quota() {
+        const CAP: usize = 8;
+        let tmp = TestTempDir::new("refusal-flood");
+        let append = |entry: &HarnessWakeLogEntry| {
+            append_wake_log_entry_capped(tmp.path(), entry, CAP).unwrap();
+        };
+        for seq in 0..8 {
+            append(&sample_entry(seq, None));
+        }
+        for seq in 100..150 {
+            let mut refused = sample_entry(seq, None);
+            if seq % 2 == 0 {
+                refused.outcome = WakeLogOutcome::Refused;
+                refused.reason = Some("stale_dm".to_string());
+            } else {
+                refused.outcome = WakeLogOutcome::Failed;
+                refused.reason = Some(WAKE_LOG_REASON_QUEUE_FULL.to_string());
+            }
+            append(&refused);
+        }
+        let sequence = || -> Vec<u64> {
+            read_wake_log_entries(tmp.path(), None)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|e| e.timestamp_unix - 1_766_300_000)
+                .collect()
+        };
+        assert_eq!(sequence(), vec![0, 1, 2, 3, 4, 5, 6, 7, 148, 149]);
+
+        append(&sample_entry(200, None));
+        assert_eq!(sequence(), vec![1, 2, 3, 4, 5, 6, 7, 148, 149, 200]);
     }
 
     #[test]
