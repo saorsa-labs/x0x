@@ -248,10 +248,40 @@ pub async fn connections(client: &DaemonClient) -> Result<()> {
 /// `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or
 /// `unknown`. A logical id uses only `[a-z0-9-_.:]`, so it needs no escaping
 /// in the path.
+pub(crate) fn format_receipt_for_text(
+    resp: &serde_json::Value,
+    recipient_label: Option<&str>,
+) -> serde_json::Value {
+    let mut out = resp.clone();
+    if out.get("error").and_then(|v| v.as_str())
+        == Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+    {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "status".to_string(),
+                serde_json::Value::String(super::history::pending_approval_text(recipient_label)),
+            );
+        }
+    }
+    out
+}
+
 pub async fn receipt(client: &DaemonClient, logical_id: &str, agent_id: &str) -> Result<()> {
     let path = format!("/direct/receipts/{logical_id}");
     let resp = client.get_query(&path, &[("agent_id", agent_id)]).await?;
-    print_value(client.format(), &resp);
+    if matches!(client.format(), OutputFormat::Text)
+        && resp.get("error").and_then(|v| v.as_str())
+            == Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+    {
+        let labels = super::history::load_contact_labels(client).await;
+        let label = labels
+            .get(&agent_id.to_ascii_lowercase())
+            .map(String::as_str);
+        let rendered = format_receipt_for_text(&resp, label);
+        print_value(OutputFormat::Text, &rendered);
+    } else {
+        print_value(client.format(), &resp);
+    }
     Ok(())
 }
 
@@ -1434,6 +1464,33 @@ mod tests {
             requests_accept(&client_trusted, &"11".repeat(16), Some(true), false)
                 .await
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn format_receipt_for_text_surfaces_pending_approval_plain_english() {
+        let held = serde_json::json!({
+            "ok": true,
+            "status": "failed",
+            "error": "queued_pending_approval"
+        });
+        assert_eq!(
+            format_receipt_for_text(&held, Some("Bob"))["status"],
+            "waiting for Bob to approve"
+        );
+        assert_eq!(
+            format_receipt_for_text(&held, None)["status"],
+            "waiting for the recipient to approve"
+        );
+
+        let hard_fail = serde_json::json!({
+            "ok": true,
+            "status": "failed",
+            "error": "recipient_rejected"
+        });
+        assert_eq!(
+            format_receipt_for_text(&hard_fail, Some("Bob"))["status"],
+            "failed"
         );
     }
 }

@@ -422,6 +422,11 @@ impl DirectSendTerminal {
         match self {
             Self::Delivered | Self::DeliveredLate => DmDeliveryState::Delivered,
             Self::Expired => DmDeliveryState::Expired,
+            Self::Failed(code)
+                if code == crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL =>
+            {
+                DmDeliveryState::PendingApproval
+            }
             Self::Failed(_) | Self::Cancelled => DmDeliveryState::Failed,
         }
     }
@@ -2479,11 +2484,20 @@ impl DirectSendOutbox {
                         obligation.last_error = Some(code.to_string());
                         rescheduled.push((obligation, None));
                     } else {
+                        let terminal_code = match &error {
+                            DmError::RecipientRejected { reason }
+                                if reason
+                                    == crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL =>
+                            {
+                                crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL
+                            }
+                            _ => code,
+                        };
                         tracing::warn!(
                             request_id = %obligation.request_id,
-                            "#1109: queued direct send failed ({code}): {error}"
+                            "#1109: queued direct send failed ({terminal_code}): {error}"
                         );
-                        let failed = DirectSendTerminal::Failed(code.to_string());
+                        let failed = DirectSendTerminal::Failed(terminal_code.to_string());
                         ending.push((obligation, (request_id, failed, digest)));
                     }
                 }

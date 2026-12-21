@@ -1,7 +1,105 @@
 //! `x0x history …` — ADR-0023 durable-history commands.
 
-use crate::cli::{DaemonClient, NewerOperation};
+use crate::cli::{print_value, DaemonClient, NewerOperation, OutputFormat};
 use anyhow::Result;
+use std::collections::HashMap;
+
+pub(crate) fn pending_approval_text(recipient_label: Option<&str>) -> String {
+    match recipient_label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(friend) => format!("waiting for {friend} to approve"),
+        None => "waiting for the recipient to approve".to_string(),
+    }
+}
+
+fn has_pending_approval_row(value: &serde_json::Value) -> bool {
+    let row_pending = |row: &serde_json::Value| {
+        row.get("delivery_state").and_then(|v| v.as_str()) == Some("pending_approval")
+    };
+    if value.get("record").is_some_and(row_pending) {
+        return true;
+    }
+    value
+        .get("records")
+        .and_then(|v| v.as_array())
+        .is_some_and(|rows| rows.iter().any(row_pending))
+}
+
+fn rewrite_row_pending_approval(
+    row: &mut serde_json::Value,
+    contact_labels: &HashMap<String, String>,
+) {
+    let is_pending = row.get("delivery_state").and_then(|v| v.as_str()) == Some("pending_approval");
+    if !is_pending {
+        return;
+    }
+    let recipient_label = row
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.strip_prefix("dm:"))
+        .and_then(|agent| contact_labels.get(&agent.to_ascii_lowercase()))
+        .map(String::as_str);
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert(
+            "delivery_state".to_string(),
+            serde_json::Value::String(pending_approval_text(recipient_label)),
+        );
+    }
+}
+
+pub(crate) fn format_history_delivery_states_for_text(
+    value: &serde_json::Value,
+    contact_labels: &HashMap<String, String>,
+) -> serde_json::Value {
+    let mut out = value.clone();
+    if let Some(record) = out.get_mut("record") {
+        rewrite_row_pending_approval(record, contact_labels);
+    }
+    if let Some(records) = out.get_mut("records").and_then(|v| v.as_array_mut()) {
+        for row in records {
+            rewrite_row_pending_approval(row, contact_labels);
+        }
+    }
+    out
+}
+
+pub(crate) async fn load_contact_labels(client: &DaemonClient) -> HashMap<String, String> {
+    let Ok(resp) = client.get("/contacts").await else {
+        return HashMap::new();
+    };
+    resp.get("contacts")
+        .and_then(|v| v.as_array())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|c| {
+                    let agent = c.get("agent_id")?.as_str()?.to_ascii_lowercase();
+                    let label = c.get("label")?.as_str()?.trim();
+                    if label.is_empty() {
+                        None
+                    } else {
+                        Some((agent, label.to_string()))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn run_history_query_with_delivery_text(
+    client: &DaemonClient,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<()> {
+    let resp = client.get_query(path, query).await?;
+    if matches!(client.format(), OutputFormat::Text) && has_pending_approval_row(&resp) {
+        let labels = load_contact_labels(client).await;
+        let rendered = format_history_delivery_states_for_text(&resp, &labels);
+        print_value(OutputFormat::Text, &rendered);
+    } else {
+        print_value(client.format(), &resp);
+    }
+    Ok(())
+}
 
 /// Build the shared `(key, value)` query list for list/search.
 ///
@@ -51,7 +149,7 @@ pub async fn list(
     let lim = limit.map(|v| v.to_string());
     let before = before_id.map(|v| v.to_string());
     let q = common_query(Some(scope), &since, &until, &lim, &before);
-    client.run_get_query("/history", &q).await
+    run_history_query_with_delivery_text(client, "/history", &q).await
 }
 
 /// `x0x history message` — GET /history/message/:msg_id
@@ -63,9 +161,7 @@ pub async fn message(client: &DaemonClient, msg_id: &str, scope: Option<&str>) -
     if let Some(scope) = scope {
         q.push(("scope", scope));
     }
-    client
-        .run_get_query(&format!("/history/message/{msg_id}"), &q)
-        .await
+    run_history_query_with_delivery_text(client, &format!("/history/message/{msg_id}"), &q).await
 }
 
 /// `x0x history search` — GET /history/search
@@ -91,7 +187,7 @@ pub async fn search(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    client.run_get_query("/history/search", &q).await
+    run_history_query_with_delivery_text(client, "/history/search", &q).await
 }
 
 /// Split `x0x history search`'s positionals into `(scope, needle)`.
@@ -437,6 +533,46 @@ mod tests {
         assert_eq!(
             retain_body(Some(5), Some(50)),
             serde_json::json!({ "max_rows": 5, "budget_ms": 50 })
+        );
+    }
+
+    #[test]
+    fn pending_approval_formats_plain_english_in_text_without_mutating_json() {
+        let friend_hex = "aa".repeat(32);
+        let unknown_hex = "bb".repeat(32);
+        let mut labels = HashMap::new();
+        labels.insert(friend_hex.clone(), "Alice".to_string());
+
+        let raw = serde_json::json!({
+            "ok": true,
+            "records": [
+                {
+                    "scope": format!("dm:{friend_hex}"),
+                    "delivery_state": "pending_approval"
+                },
+                {
+                    "scope": format!("dm:{unknown_hex}"),
+                    "delivery_state": "pending_approval"
+                },
+                {
+                    "scope": format!("dm:{friend_hex}"),
+                    "delivery_state": "failed"
+                }
+            ]
+        });
+        let formatted = format_history_delivery_states_for_text(&raw, &labels);
+        assert_eq!(
+            formatted["records"][0]["delivery_state"],
+            "waiting for Alice to approve"
+        );
+        assert_eq!(
+            formatted["records"][1]["delivery_state"],
+            "waiting for the recipient to approve"
+        );
+        assert_eq!(formatted["records"][2]["delivery_state"], "failed");
+        assert_eq!(
+            raw["records"][0]["delivery_state"], "pending_approval",
+            "source JSON must keep machine value"
         );
     }
 }

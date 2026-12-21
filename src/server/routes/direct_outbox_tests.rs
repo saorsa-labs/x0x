@@ -4016,6 +4016,72 @@ async fn issue2454_cancelled_queued_send_reads_failed_in_history() {
     );
 }
 
+#[tokio::test]
+async fn queued_pending_approval_outbox_records_pending_approval_and_late_ack_delivers() {
+    use crate::history::DmDeliveryState;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("order-pending-approval", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    outbox.mirror_outcomes_to(history.clone());
+    outbox
+        .enqueue(
+            obligation("order-pending-approval", peer, NOW + 60_000),
+            no_record(),
+        )
+        .await;
+    let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+        reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+    })]);
+    outbox.step(at(NOW, 0), &pinned, &transport).await;
+    let receipt = status(&outbox, peer, &rid).await;
+    assert_eq!(receipt.status, "failed");
+    assert_eq!(
+        receipt.error.as_deref(),
+        Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+    );
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::PendingApproval).await,
+        Some(DmDeliveryState::PendingApproval)
+    );
+    assert!(outbox.settle_late_ack(&rid, &peer, &peer_machine()).await);
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Delivered).await,
+        Some(DmDeliveryState::Delivered)
+    );
+}
+
+#[tokio::test]
+async fn other_recipient_rejected_reasons_stay_failed_in_history() {
+    use crate::history::DmDeliveryState;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("order-unverified-reject", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    outbox.mirror_outcomes_to(history.clone());
+    outbox
+        .enqueue(
+            obligation("order-unverified-reject", peer, NOW + 60_000),
+            no_record(),
+        )
+        .await;
+    let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+        reason: "reject_unverified_sender".to_string(),
+    })]);
+    outbox.step(at(NOW, 0), &unknown, &transport).await;
+    let receipt = status(&outbox, peer, &rid).await;
+    assert_eq!(receipt.status, "failed");
+    assert_eq!(receipt.error.as_deref(), Some("recipient_rejected"));
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Failed).await,
+        Some(DmDeliveryState::Failed)
+    );
+}
+
 /// WHY: expiring a held send past `deliver_until_ms` must emit one WARN line with logical id, 8-hex recipient prefix, attempt count, and last_error, without leaking payload bytes or full recipient id.
 #[tokio::test]
 async fn d20_expiry_emits_warn_with_fields_and_no_payload() {
