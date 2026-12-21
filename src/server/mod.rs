@@ -1605,6 +1605,7 @@ async fn serve_with_options_inner(
         history_config: config.history.clone(),
         groups_config: config.groups.clone(),
         report_config: config.report.clone(),
+        a2a_tracker: Arc::new(a2a_events::A2aEventTracker::new()),
         subscriptions: RwLock::new(HashMap::new()),
         task_lists: RwLock::new(HashMap::new()),
         kv_stores: RwLock::new(HashMap::new()),

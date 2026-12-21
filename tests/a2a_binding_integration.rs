@@ -104,6 +104,18 @@ async fn setup_pair(
     temp_dir: &TempDir,
     alice_request_timeout: Duration,
 ) -> Result<BindingPair, Box<dyn std::error::Error>> {
+    let alice_config = BindingConfig {
+        request_timeout: alice_request_timeout,
+        ..BindingConfig::default()
+    };
+    setup_pair_with_configs(temp_dir, alice_config, BindingConfig::default()).await
+}
+
+async fn setup_pair_with_configs(
+    temp_dir: &TempDir,
+    alice_config: BindingConfig,
+    bob_config: BindingConfig,
+) -> Result<BindingPair, Box<dyn std::error::Error>> {
     let alice = create_loopback_test_agent(temp_dir, "alice").await?;
     let bob = create_loopback_test_agent(temp_dir, "bob").await?;
 
@@ -183,15 +195,8 @@ async fn setup_pair(
         .mark_connected(alice.agent_id(), alice.machine_id())
         .await;
 
-    let alice_config = BindingConfig {
-        request_timeout: alice_request_timeout,
-        ..BindingConfig::default()
-    };
     let alice_session = Arc::new(BindingSession::start(Arc::clone(&alice), alice_config));
-    let bob_session = Arc::new(BindingSession::start(
-        Arc::clone(&bob),
-        BindingConfig::default(),
-    ));
+    let bob_session = Arc::new(BindingSession::start(Arc::clone(&bob), bob_config));
 
     Ok(BindingPair {
         alice_id: alice.agent_id(),
@@ -703,19 +708,27 @@ async fn resubscribe_resumes_from_last_seq_to_terminal() -> Result<(), Box<dyn s
         .stream_call(
             &pair.bob_id,
             "message/stream",
-            Some(serde_json::json!({"id": "task-resub-1"})),
+            Some(serde_json::json!({"id": "client-supplied-ignored"})),
         )
         .await?;
     let first = initial.next().await.expect("first event")?;
     assert_eq!(first.seq, 0);
     assert_eq!(first.data["step"], 0);
+    let server_task_id = initial
+        .task_id()
+        .expect("server must assign task id")
+        .to_string();
+    assert_ne!(
+        server_task_id, "client-supplied-ignored",
+        "server must ignore client-chosen task ids"
+    );
     drop(initial);
 
     let _ = gate_tx.send(());
 
     let mut resumed = pair
         .alice_session
-        .resubscribe(&pair.bob_id, "task-resub-1", Some(0))
+        .resubscribe(&pair.bob_id, &server_task_id, Some(0))
         .await?;
     let mut rest = Vec::new();
     while let Some(item) = resumed.next().await {
@@ -886,5 +899,363 @@ async fn old_peer_without_streaming_returns_clear_fallback_error(
         }
     ));
     assert_eq!(pair.alice_session.in_flight_streams_len(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_emits_preserve_strict_sequence_order() -> Result<(), Box<dyn std::error::Error>>
+{
+    let temp_dir = TempDir::new().unwrap();
+    let pair = setup_pair(&temp_dir, Duration::from_secs(15)).await?;
+
+    pair.bob_session
+        .register_stream_handler("message/stream", |_ctx, sink| async move {
+            let mut set = tokio::task::JoinSet::new();
+            for worker in 0..4u64 {
+                let s = sink.clone();
+                set.spawn(async move {
+                    for i in 0..25u64 {
+                        let _ = s
+                            .emit(serde_json::json!({
+                                "kind": "status-update",
+                                "status": {"state": "working"},
+                                "worker": worker,
+                                "i": i,
+                            }))
+                            .await;
+                    }
+                });
+            }
+            while set.join_next().await.is_some() {}
+            let _ = sink.finish().await;
+        });
+
+    let mut stream = pair
+        .alice_session
+        .stream_call(&pair.bob_id, "message/stream", None)
+        .await?;
+
+    let mut seqs = Vec::with_capacity(100);
+    while let Some(item) = stream.next().await {
+        seqs.push(item?.seq);
+    }
+    let expected: Vec<u64> = (0..100).collect();
+    assert_eq!(seqs, expected);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_lived_streams_do_not_starve_unary_handlers_and_enforce_stream_cap(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let bob_cfg = BindingConfig {
+        max_concurrent_handlers: 2,
+        max_streams_per_peer: 3,
+        ..BindingConfig::default()
+    };
+    let pair = setup_pair_with_configs(&temp_dir, BindingConfig::default(), bob_cfg).await?;
+    register_a2a_handlers(&pair.bob_session);
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let dropped_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dropped_in_handler = Arc::clone(&dropped_count);
+    pair.bob_session
+        .register_stream_handler("message/stream", move |ctx, sink| {
+            let mut rx = stop_rx.clone();
+            let dropped = Arc::clone(&dropped_in_handler);
+            async move {
+                struct DropCounter(Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for DropCounter {
+                    fn drop(&mut self) {
+                        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _guard = DropCounter(dropped);
+                let _ = sink
+                    .emit(serde_json::json!({
+                        "kind": "status-update",
+                        "taskId": ctx.task_id,
+                        "status": {"state": "working"},
+                    }))
+                    .await;
+                let _ = rx.changed().await;
+            }
+        });
+
+    let mut open_streams = Vec::new();
+    for _ in 0..3 {
+        let s = pair
+            .alice_session
+            .stream_call(&pair.bob_id, "message/stream", None)
+            .await?;
+        open_streams.push(s);
+    }
+    assert_eq!(pair.bob_session.active_server_streams_len(), 3);
+
+    // Unary calls must succeed immediately even though active streams exceed max_concurrent_handlers (2).
+    let unary = pair
+        .alice_session
+        .call(
+            &pair.bob_id,
+            "tasks/get",
+            Some(serde_json::json!({"id": "health"})),
+        )
+        .await?;
+    assert_eq!(unary["id"], "health");
+
+    // Fourth stream exceeds max_streams_per_peer (3).
+    let cap_err = pair
+        .alice_session
+        .stream_call(&pair.bob_id, "message/stream", None)
+        .await
+        .err()
+        .expect("4th stream must be rejected by per-peer cap");
+    assert!(
+        matches!(cap_err, BindingError::Remote { ref message, .. } if message.contains("stream limit"))
+    );
+
+    // Dropping the server session must abort tracked stream handler tasks.
+    let bob_session = pair.bob_session;
+    drop(bob_session);
+    drop(open_streams);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while dropped_count.load(std::sync::atomic::Ordering::SeqCst) < 3 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(dropped_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+    let _ = stop_tx.send(true);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_tasks_evict_after_grace_period_and_enforce_task_caps(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let bob_cfg = BindingConfig {
+        task_retention_after_terminal: Duration::from_millis(120),
+        max_tasks_per_owner: 2,
+        ..BindingConfig::default()
+    };
+    let pair = setup_pair_with_configs(&temp_dir, BindingConfig::default(), bob_cfg).await?;
+
+    let sink1 = pair
+        .bob_session
+        .create_task_stream("cap-1", pair.alice_id)?;
+    let sink2 = pair
+        .bob_session
+        .create_task_stream("cap-2", pair.alice_id)?;
+    assert_eq!(pair.bob_session.tasks_len(), 2);
+
+    let err = pair
+        .bob_session
+        .create_task_stream("cap-3", pair.alice_id)
+        .err()
+        .expect("3rd task for owner must fail");
+    assert!(matches!(err, BindingError::InvalidResponse(ref m) if m.contains("task limit")));
+
+    sink1
+        .emit(serde_json::json!({
+            "kind": "status-update",
+            "final": true,
+            "status": {"state": "completed"},
+        }))
+        .await?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while pair.bob_session.tasks_len() > 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(pair.bob_session.tasks_len(), 1);
+
+    let _sink3 = pair
+        .bob_session
+        .create_task_stream("cap-3", pair.alice_id)?;
+    assert_eq!(pair.bob_session.tasks_len(), 2);
+    drop(sink2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_timeout_and_open_timeout_send_stream_cancel_to_server(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let alice_cfg = BindingConfig {
+        request_timeout: Duration::from_millis(300),
+        stream_idle_timeout: Some(Duration::from_millis(250)),
+        ..BindingConfig::default()
+    };
+    let pair = setup_pair_with_configs(&temp_dir, alice_cfg, BindingConfig::default()).await?;
+
+    pair.bob_session
+        .register_stream_handler("stream/stall_after_first", |_ctx, sink| async move {
+            let _ = sink
+                .emit(serde_json::json!({
+                    "kind": "status-update",
+                    "status": {"state": "working"},
+                }))
+                .await;
+            std::future::pending::<()>().await;
+        });
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    pair.bob_session
+        .register_stream_handler("stream/stall_before_first", move |_ctx, sink| {
+            let started_tx = started_tx.clone();
+            async move {
+                // An unused sink is not captured, and dropping it ends the stream.
+                let _open_sink = sink;
+                let _ = started_tx.send(());
+                std::future::pending::<()>().await;
+            }
+        });
+
+    let mut stream = pair
+        .alice_session
+        .stream_call(&pair.bob_id, "stream/stall_after_first", None)
+        .await?;
+    assert_eq!(stream.next().await.expect("first")?.seq, 0);
+    let err = stream
+        .next()
+        .await
+        .expect("idle timeout")
+        .expect_err("must timeout");
+    assert!(matches!(err, BindingError::Timeout(_)));
+    assert!(!err.should_fallback_to_tasks_get());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pair.bob_session.active_server_streams_len() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        pair.bob_session.active_server_streams_len(),
+        0,
+        "idle timeout must cancel server feeder"
+    );
+
+    let (open_result, active_while_opening) = tokio::join!(
+        pair.alice_session
+            .stream_call(&pair.bob_id, "stream/stall_before_first", None),
+        async {
+            started_rx.recv().await.expect("handler started");
+            pair.bob_session.active_server_streams_len()
+        }
+    );
+    assert_eq!(active_while_opening, 1);
+    let open_err = open_result.err().expect("open timeout must fail");
+    assert!(matches!(open_err, BindingError::Timeout(_)));
+    assert!(!open_err.should_fallback_to_tasks_get());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pair.bob_session.active_server_streams_len() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        pair.bob_session.active_server_streams_len(),
+        0,
+        "open timeout must cancel server feeder"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_sink_before_first_event_ends_stream_cleanly(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let pair = setup_pair(&temp_dir, Duration::from_secs(10)).await?;
+
+    pair.bob_session
+        .register_stream_handler("stream/drop_sink", |_ctx, sink| async move {
+            drop(sink);
+            std::future::pending::<()>().await;
+        });
+
+    let mut stream = pair
+        .alice_session
+        .stream_call(&pair.bob_id, "stream/drop_sink", None)
+        .await?;
+    assert!(stream.next().await.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registered_app_handler_takes_precedence_over_builtin(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let pair = setup_pair(&temp_dir, Duration::from_secs(10)).await?;
+
+    pair.bob_session
+        .register_handler("tasks/pushNotificationConfig/set", |_params| async move {
+            Ok(serde_json::json!({"handledBy": "app"}))
+        });
+    pair.bob_session
+        .register_handler("tasks/resubscribe", |_params| async move {
+            Ok(serde_json::json!({"handledBy": "app-resub"}))
+        });
+
+    let push_cfg = PushNotificationConfig {
+        url: format!("x0x://agent/{}", hex::encode(pair.alice_id.0)),
+        token: None,
+        authentication: None,
+    };
+    let set_resp = pair
+        .alice_session
+        .set_push_notification_config(&pair.bob_id, "missing-task", &push_cfg)
+        .await?;
+    assert_eq!(set_resp["handledBy"], "app");
+
+    let resub_resp = pair
+        .alice_session
+        .call(
+            &pair.bob_id,
+            "tasks/resubscribe",
+            Some(serde_json::json!({})),
+        )
+        .await?;
+    assert_eq!(resub_resp["handledBy"], "app-resub");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resubscribe_after_buffer_eviction_returns_clear_error(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let bob_cfg = BindingConfig {
+        stream_event_buffer: 3,
+        ..BindingConfig::default()
+    };
+    let pair = setup_pair_with_configs(&temp_dir, BindingConfig::default(), bob_cfg).await?;
+
+    let sink = pair
+        .bob_session
+        .create_task_stream("evict-replay", pair.alice_id)?;
+    for i in 0..6u64 {
+        sink.emit(serde_json::json!({
+            "kind": "status-update",
+            "status": {"state": "working"},
+            "i": i,
+        }))
+        .await?;
+    }
+
+    let err = pair
+        .alice_session
+        .resubscribe(&pair.bob_id, "evict-replay", Some(0))
+        .await
+        .err()
+        .expect("evicted sequence must return clear remote error");
+    match err {
+        BindingError::Remote {
+            code,
+            message,
+            data,
+        } => {
+            assert_eq!(code, JSONRPC_INVALID_PARAMS);
+            assert!(message.contains("evicted"), "unexpected message: {message}");
+            let data = data.expect("structured eviction data");
+            assert_eq!(data["evicted"], true);
+            assert_eq!(data["requestedStartSeq"], 1);
+            assert_eq!(data["earliestAvailableSeq"], 3);
+        }
+        other => panic!("expected Remote eviction error, got {other:?}"),
+    }
     Ok(())
 }

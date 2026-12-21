@@ -1069,6 +1069,9 @@ pub(in crate::server) async fn direct_send(
         payload
     };
 
+    // Observe outbound A2A stream requests/cancellations before queuing or direct send.
+    state.a2a_tracker.observe_outbound(&agent_id, &payload);
+
     // #1109: a send with a deadline is stored and sent by the worker.
     if let Some(deadline) = deadline {
         let obligation = queued_obligation(

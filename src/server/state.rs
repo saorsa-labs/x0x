@@ -1549,6 +1549,8 @@ pub(super) struct AppState {
     pub(super) groups_config: DaemonGroupsConfig,
     /// Problem-report delivery settings (`[report]`, #2157).
     pub(super) report_config: DaemonReportConfig,
+    /// Outbound stream correlation and push replay tracker for `a2a_events`.
+    pub(super) a2a_tracker: Arc<super::a2a_events::A2aEventTracker>,
     /// Live REST `/subscribe` forwarders, keyed by subscription id.
     ///
     /// #1288 row 2: the shutdown drain takes this map after cancelling
