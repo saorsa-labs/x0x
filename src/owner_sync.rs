@@ -103,9 +103,10 @@ const PROOF_MSG_PREFIX: &[u8] = b"x0x-adr0041-proof-v1";
 /// Bumped to 3 for [`SyncKind::DeviceEnrollment`] (#1107; A02 paragraph of
 /// 13 Nov 2026). Bumped to 4 for [`SyncKind::IssuanceMode`] (#2182; A02
 /// paragraph of 24 Nov 2026). Bumped to 5 for [`SyncKind::HarnessDirectory`]
-/// (A02 / A08 / A15 amendment of 8 Dec 2026). A session runs at the lower of
-/// the two `Hello` versions; see `negotiated_protocol`.
-pub const SYNC_PROTOCOL_VERSION: u32 = 5;
+/// (A02 / A08 / A15 amendment of 8 Dec 2026). Bumped to 6 for
+/// [`SyncKind::UserTrust`] (#2472; David's ruling of 21 Dec 2026). A session
+/// runs at the lower of the two `Hello` versions; see `negotiated_protocol`.
+pub const SYNC_PROTOCOL_VERSION: u32 = 6;
 
 /// The oldest SyncV1 protocol version this node still completes a session
 /// with. A protocol-2 session carries only the four kinds protocol 2 knows.
@@ -124,6 +125,10 @@ pub const ISSUANCE_MODE_PROTOCOL_VERSION: u32 = 4;
 /// (8 Dec 2026). A session below it never sends or accepts a record of that
 /// kind.
 pub const HARNESS_DIRECTORY_PROTOCOL_VERSION: u32 = 5;
+
+/// The first protocol version that carries [`SyncKind::UserTrust`] (#2472).
+/// A session below it never sends or accepts a record of that kind.
+pub const USER_TRUST_PROTOCOL_VERSION: u32 = 6;
 
 /// The protocol version a session runs at, given the version this side sent
 /// in its `Hello` and the version the peer sent: the lower of the two. A
@@ -209,6 +214,10 @@ const MODE_RECORDS_FILE: &str = "issuance_mode_records.json";
 /// `<data_dir>/sync/`. Kept separate so a binary built before kind 0x07 can
 /// still decode older files cleanly after rollback.
 const HARNESS_DIRECTORY_RECORDS_FILE: &str = "harness_directory_records.json";
+/// File holding the winning [`SyncKind::UserTrust`] records, inside
+/// `<data_dir>/sync/` (#2472). Kept separate so a binary built before kind
+/// 0x08 can still decode older files cleanly after rollback.
+const USER_TRUST_RECORDS_FILE: &str = "user_trust_records.json";
 /// File holding the `IssuanceJournal` records of a commit in progress,
 /// inside `<data_dir>/sync/` (#1542, see `recover_journal_commit`).
 const JOURNAL_INTENT_FILE: &str = "journal-intent.json";
@@ -254,12 +263,17 @@ pub enum SyncKind {
     /// machine id hex. Carried only in a protocol-5 session
     /// ([`HARNESS_DIRECTORY_PROTOCOL_VERSION`]).
     HarnessDirectory = 0x07,
+    /// Per-human allow/block of the owner — key = lowercase hex `user_id`
+    /// (#2472). Carried only in a protocol-6 session
+    /// ([`USER_TRUST_PROTOCOL_VERSION`]). Declared last so the encoding of
+    /// the older kinds does not change.
+    UserTrust = 0x08,
 }
 
 impl SyncKind {
-    /// All Tier-1 kinds. Length 7 is a load-bearing constant: Tier 3 states
+    /// All Tier-1 kinds. Length 8 is a load-bearing constant: Tier 3 states
     /// that no other state can be emitted.
-    pub const ALL: [SyncKind; 7] = [
+    pub const ALL: [SyncKind; 8] = [
         SyncKind::OwnerProfile,
         SyncKind::MachineNames,
         SyncKind::HomePointer,
@@ -267,6 +281,7 @@ impl SyncKind {
         SyncKind::DeviceEnrollment,
         SyncKind::IssuanceMode,
         SyncKind::HarnessDirectory,
+        SyncKind::UserTrust,
     ];
 
     /// Whether a session at protocol `version` carries this kind.
@@ -280,6 +295,7 @@ impl SyncKind {
             SyncKind::DeviceEnrollment => version >= DEVICE_ENROLLMENT_PROTOCOL_VERSION,
             SyncKind::IssuanceMode => version >= ISSUANCE_MODE_PROTOCOL_VERSION,
             SyncKind::HarnessDirectory => version >= HARNESS_DIRECTORY_PROTOCOL_VERSION,
+            SyncKind::UserTrust => version >= USER_TRUST_PROTOCOL_VERSION,
         }
     }
 
@@ -295,6 +311,7 @@ impl SyncKind {
             SyncKind::DeviceEnrollment => ENROLLMENT_RECORDS_FILE,
             SyncKind::IssuanceMode => MODE_RECORDS_FILE,
             SyncKind::HarnessDirectory => HARNESS_DIRECTORY_RECORDS_FILE,
+            SyncKind::UserTrust => USER_TRUST_RECORDS_FILE,
         }
     }
 
@@ -309,6 +326,7 @@ impl SyncKind {
             0x05 => Some(Self::DeviceEnrollment),
             0x06 => Some(Self::IssuanceMode),
             0x07 => Some(Self::HarnessDirectory),
+            0x08 => Some(Self::UserTrust),
             _ => None,
         }
     }
@@ -388,6 +406,14 @@ pub enum SyncValue {
         daemon_agent_id: String,
         group_id: String,
         entries: Vec<HarnessDirectoryEntry>,
+    },
+    /// Per-human allow/block of the owner (key = lowercase hex `user_id`;
+    /// #2472). Declared last so the encoding of the older values does not
+    /// change. The record version is
+    /// [`crate::user_trust::user_trust_version`].
+    UserTrust {
+        /// The human-level trust state.
+        state: crate::user_trust::UserTrustState,
     },
 }
 
@@ -493,6 +519,7 @@ impl SyncValue {
             SyncValue::DeviceEnrollment { .. } => SyncKind::DeviceEnrollment,
             SyncValue::IssuanceMode { .. } => SyncKind::IssuanceMode,
             SyncValue::HarnessDirectory { .. } => SyncKind::HarnessDirectory,
+            SyncValue::UserTrust { .. } => SyncKind::UserTrust,
         }
     }
 }
@@ -656,6 +683,14 @@ impl VersionedRecord {
                 ));
             }
         }
+        // #2472: owner-independent shape of a kind 0x08 record (canonical
+        // key, key == embedded user_id, label rules, version formula). The
+        // owner-dependent rule (user_id != owner) is in `verify_owner`; the
+        // future-time bound is applied by `commit_batch`, which skips such a
+        // record without failing the batch.
+        if let SyncValue::UserTrust { state } = &self.value {
+            check_user_trust_record_shape(&self.key, state, &self.clock)?;
+        }
         if self.key.len() > MAX_KEY_BYTES {
             return Err(SyncError::MalformedFrame(format!(
                 "record key of {} bytes exceeds limit {MAX_KEY_BYTES}",
@@ -695,7 +730,53 @@ impl VersionedRecord {
         if derive_peer_id_from_public_key(&pubkey).0 != owner.0 {
             return Err(SyncError::OwnerMismatch);
         }
+        // #2472: the owner cannot allow, block or remove itself.
+        if let SyncValue::UserTrust { state } = &self.value {
+            if state.user_id() == owner.0 {
+                return Err(SyncError::MalformedFrame(
+                    crate::user_trust::UserTrustError::SelfUser.to_string(),
+                ));
+            }
+        }
         Ok(())
+    }
+}
+
+/// Structural checks of a [`SyncKind::UserTrust`] record (#2472) that do
+/// not depend on the owner: the key is the canonical lowercase hex of a
+/// `user_id`, it equals the `user_id` embedded in the value, the label is
+/// at most 128 UTF-8 bytes with no control characters, and the clock
+/// version is `3*t_ms + rank` of the value (checked arithmetic).
+fn check_user_trust_record_shape(
+    key: &str,
+    state: &crate::user_trust::UserTrustState,
+    clock: &RecordClock,
+) -> Result<(), SyncError> {
+    use crate::user_trust::{
+        parse_user_trust_key, user_trust_version, UserTrustError, USER_TRUST_MAX_LABEL_BYTES,
+    };
+    let malformed = |e: UserTrustError| SyncError::MalformedFrame(e.to_string());
+    let key_id = parse_user_trust_key(key).map_err(malformed)?;
+    if key_id != state.user_id() {
+        return Err(malformed(UserTrustError::KeyMismatch));
+    }
+    if let Some(label) = state.label() {
+        if label.len() > USER_TRUST_MAX_LABEL_BYTES || label.chars().any(char::is_control) {
+            return Err(malformed(UserTrustError::BadLabel));
+        }
+    }
+    match user_trust_version(state) {
+        Some(v) if v == clock.version => Ok(()),
+        _ => Err(malformed(UserTrustError::BadVersion)),
+    }
+}
+
+/// The time `t_ms` of a [`SyncKind::UserTrust`] value; `None` for the other
+/// kinds.
+fn user_trust_time(value: &SyncValue) -> Option<u64> {
+    match value {
+        SyncValue::UserTrust { state } => Some(state.t_ms()),
+        _ => None,
     }
 }
 
@@ -1516,6 +1597,7 @@ impl OwnerSyncStore {
             ENROLLMENT_RECORDS_FILE,
             MODE_RECORDS_FILE,
             HARNESS_DIRECTORY_RECORDS_FILE,
+            USER_TRUST_RECORDS_FILE,
             DEVICES_FILE,
             APPLY_PENDING_FILE,
             TOMBSTONES_FILE,
@@ -1536,6 +1618,8 @@ impl OwnerSyncStore {
             Self::load_json(&dir.join(MODE_RECORDS_FILE)).await?;
         let persisted_harness_records: PersistedRecords =
             Self::load_json(&dir.join(HARNESS_DIRECTORY_RECORDS_FILE)).await?;
+        let persisted_user_trust_records: PersistedRecords =
+            Self::load_json(&dir.join(USER_TRUST_RECORDS_FILE)).await?;
         let persisted_devices: PersistedDevices = Self::load_json(&dir.join(DEVICES_FILE)).await?;
         let pending_apply: PersistedPendingApplies =
             Self::load_json(&dir.join(APPLY_PENDING_FILE)).await?;
@@ -1559,6 +1643,7 @@ impl OwnerSyncStore {
             .chain(persisted_enrollment_records.records)
             .chain(persisted_mode_records.records)
             .chain(persisted_harness_records.records)
+            .chain(persisted_user_trust_records.records)
         {
             let key = (record.kind, record.key.clone());
             let wins = records
@@ -1958,6 +2043,7 @@ impl OwnerSyncStore {
             ENROLLMENT_RECORDS_FILE,
             MODE_RECORDS_FILE,
             HARNESS_DIRECTORY_RECORDS_FILE,
+            USER_TRUST_RECORDS_FILE,
         ] {
             let wanted = part(&next, file);
             if wanted != part(&records, file) {
@@ -3120,6 +3206,19 @@ impl OwnerSyncStore {
                     continue;
                 }
             }
+            // #2472: the same bound for a kind 0x08 record, whose version
+            // comes from its time. Skipped, not an error, so the other
+            // records of the batch still commit.
+            if user_trust_time(&record.value).is_some_and(|t| {
+                t > now_ms.saturating_add(crate::user_trust::USER_TRUST_FUTURE_BOUND_MS)
+            }) {
+                tracing::warn!(
+                    target: "x0x::owner_sync",
+                    key = %record.key,
+                    "user trust record from the future not stored"
+                );
+                continue;
+            }
             if next.len() >= MAX_STORED_RECORDS
                 && !next.contains_key(&(record.kind, record.key.clone()))
             {
@@ -3777,6 +3876,13 @@ impl OwnerSyncStore {
         if stored.is_some_and(|r| r.value == *desired && r.verify_owner(&owner_id).is_ok()) {
             return Ok(());
         }
+        // #2472: a kind 0x08 version is 3*t_ms + rank of its value, which
+        // "stored version + 1" would break. Use `mint_user_trust`.
+        if kind == SyncKind::UserTrust || matches!(desired, SyncValue::UserTrust { .. }) {
+            return Err(SyncError::MalformedFrame(
+                "user trust records are minted with mint_user_trust".into(),
+            ));
+        }
         if let Some(epoch) = live_epoch {
             let pending = self.pending_apply.lock().await;
             let owed = pending
@@ -3874,6 +3980,146 @@ impl OwnerSyncStore {
     /// and the act that follows it one unit, nothing more.
     pub async fn canonical_home_gate_read(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
         self.canonical_home_gate.read().await
+    }
+
+    /// #2472: project the winning [`SyncKind::UserTrust`] records into a
+    /// [`crate::user_trust::UserTrustIndex`] for gate evaluation. The
+    /// register holds one winner per key, so each human appears once.
+    pub async fn user_trust_index(&self) -> crate::user_trust::UserTrustIndex {
+        let records = self.records.read().await;
+        crate::user_trust::UserTrustIndex::from_winners(records.values().filter_map(|r| {
+            match &r.value {
+                SyncValue::UserTrust { state } => Some(state),
+                _ => None,
+            }
+        }))
+    }
+
+    /// #2472: mint the owner's local user-trust state for the human named
+    /// by `desired` (Allowed, Blocked or Removed) and kick the sync task so
+    /// the change reaches the owner's other machines promptly.
+    ///
+    /// The state's time is replaced by the local mint clock
+    /// `max(now_ms, prev_t_ms + 1)`, where `prev_t_ms` is the time of the
+    /// stored winner for that human, and the version is `3*t_ms + rank`.
+    /// `Ok(None)` when the stored winner already has the same state and
+    /// label (nothing minted). `Ok(Some(record))` with the minted record
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::MalformedFrame`] when the human is the owner, the label
+    /// is invalid, the mint clock is exhausted, or a new active allow would
+    /// exceed the 512 soft cap (blocks, removals and updates to an existing
+    /// allow are never refused by it); [`SyncError::StoreLimit`] when a new
+    /// key would exceed [`MAX_STORED_RECORDS`]; see [`Self::mint`] for
+    /// signing and persistence errors.
+    pub async fn mint_user_trust(
+        &self,
+        desired: &crate::user_trust::UserTrustState,
+        owner: &UserKeypair,
+        writer_machine: MachineId,
+    ) -> Result<Option<VersionedRecord>, SyncError> {
+        use crate::user_trust::{mint_t_ms, user_trust_key, user_trust_version, UserTrustState};
+        if let Some(err) = self.poison_refusal() {
+            return Err(err);
+        }
+        let malformed = |m: String| SyncError::MalformedFrame(m);
+        let owner_id = owner.user_id();
+        let user_id = desired.user_id();
+        if user_id == owner_id.0 {
+            return Err(malformed(
+                crate::user_trust::UserTrustError::SelfUser.to_string(),
+            ));
+        }
+        if let Some(label) = desired.label() {
+            if label.len() > crate::user_trust::USER_TRUST_MAX_LABEL_BYTES
+                || label.chars().any(char::is_control)
+            {
+                return Err(malformed(
+                    crate::user_trust::UserTrustError::BadLabel.to_string(),
+                ));
+            }
+        }
+        let key = user_trust_key(&user_id);
+        let slot = (SyncKind::UserTrust, key.clone());
+        let records = Arc::clone(&self.records).write_owned().await;
+        let stored = records.get(&slot);
+        let previous = stored.and_then(|r| match &r.value {
+            SyncValue::UserTrust { state } => Some(state.clone()),
+            _ => None,
+        });
+        let same = |a: &UserTrustState, b: &UserTrustState| {
+            std::mem::discriminant(a) == std::mem::discriminant(b) && a.label() == b.label()
+        };
+        if previous.as_ref().is_some_and(|p| same(p, desired))
+            && stored.is_some_and(|r| r.verify_owner(&owner_id).is_ok())
+        {
+            return Ok(None);
+        }
+        let t_ms = mint_t_ms(now_unix_ms(), previous.as_ref().map(UserTrustState::t_ms))
+            .map_err(|e| malformed(e.to_string()))?;
+        let state = match desired {
+            UserTrustState::Allowed { label, .. } => UserTrustState::Allowed {
+                user_id,
+                label: label.clone(),
+                allowed_at_ms: t_ms,
+            },
+            UserTrustState::Blocked { label, .. } => UserTrustState::Blocked {
+                user_id,
+                label: label.clone(),
+                blocked_at_ms: t_ms,
+            },
+            UserTrustState::Removed { .. } => UserTrustState::Removed {
+                user_id,
+                deleted_at_ms: t_ms,
+            },
+        };
+        // Soft cap on active allows, counted over the winning states.
+        if matches!(state, UserTrustState::Allowed { .. }) {
+            let index =
+                crate::user_trust::UserTrustIndex::from_winners(records.values().filter_map(|r| {
+                    match &r.value {
+                        SyncValue::UserTrust { state } => Some(state),
+                        _ => None,
+                    }
+                }));
+            if !index.mint_within_soft_cap(&state) {
+                return Err(malformed(format!(
+                    "TrustQuotaExceeded: {} active allowed humans",
+                    crate::user_trust::USER_TRUST_ACTIVE_ALLOW_SOFT_CAP
+                )));
+            }
+        }
+        if stored.is_none() && records.len() >= MAX_STORED_RECORDS {
+            return Err(SyncError::StoreLimit(format!(
+                "store at capacity ({MAX_STORED_RECORDS} records)"
+            )));
+        }
+        let version = user_trust_version(&state)
+            .ok_or_else(|| malformed(crate::user_trust::UserTrustError::BadVersion.to_string()))?;
+        let value = SyncValue::UserTrust { state };
+        let value_bytes = bincode::serialize(&value)
+            .map_err(|e| SyncError::BadSignature(format!("value encode: {e}")))?;
+        if value_bytes.len() > MAX_VALUE_BYTES {
+            return Err(malformed(format!(
+                "value of {} bytes exceeds limit {MAX_VALUE_BYTES}",
+                value_bytes.len()
+            )));
+        }
+        let clock = RecordClock {
+            version,
+            signed_at_ms: now_unix_ms(),
+            writer_machine: writer_machine.0,
+        };
+        let record = VersionedRecord::sign(SyncKind::UserTrust, &key, &value, clock, owner)
+            .map_err(|e| SyncError::BadSignature(format!("mint: {e}")))?;
+        record.verify_owner(&owner_id)?;
+        let mut next = records.clone();
+        next.insert(slot, record.clone());
+        self.replace_records(records, next, ()).await?;
+        self.kick();
+        Ok(Some(record))
     }
 
     /// Full record snapshot (winners only), for surfaces and sessions.
@@ -4269,6 +4515,7 @@ pub(crate) async fn quarantine_foreign_owner_state(
         ENROLLMENT_RECORDS_FILE,
         MODE_RECORDS_FILE,
         HARNESS_DIRECTORY_RECORDS_FILE,
+        USER_TRUST_RECORDS_FILE,
     ] {
         let orig_path = sync_dir.join(filename);
         if !tokio::fs::try_exists(&orig_path)
@@ -6994,6 +7241,9 @@ pub(crate) fn local_names_of(
         SyncValue::IssuanceMode { .. } => None,
         // HarnessDirectory is read on demand by `/rider/directory`.
         SyncValue::HarnessDirectory { .. } => None,
+        // #2472: UserTrust is read on demand through
+        // `OwnerSyncStore::user_trust_index`, like HarnessDirectory.
+        SyncValue::UserTrust { .. } => None,
     }
 }
 
@@ -7909,7 +8159,7 @@ mod tests {
         // every other kind tag is undecodable (deny-by-default allowlist).
         // #1107 added the fifth, `DeviceEnrollment`; #2182 the sixth,
         // `IssuanceMode`.
-        assert_eq!(SyncKind::ALL.len(), 7);
+        assert_eq!(SyncKind::ALL.len(), 8);
         for byte in 0u8..=255 {
             let decoded = SyncKind::from_u8(byte);
             let known = SyncKind::ALL.iter().any(|k| k.as_u8() == byte);
@@ -7959,6 +8209,18 @@ mod tests {
                         not_after: None,
                         mode: crate::profile::CertMode::Rider,
                         label: Some("l".into()),
+                    }
+                }
+                SyncKind::UserTrust => {
+                    // #2472: key = lowercase hex user_id, version = 3*t_ms + rank.
+                    key = hex::encode([9u8; 32]);
+                    version = 3;
+                    SyncValue::UserTrust {
+                        state: crate::user_trust::UserTrustState::Allowed {
+                            user_id: [9u8; 32],
+                            label: Some("l".into()),
+                            allowed_at_ms: 1,
+                        },
                     }
                 }
                 SyncKind::HarnessDirectory => {
@@ -14541,3 +14803,7 @@ mod issue_1055_tests {
         assert_eq!(err_record.class(), "record_owner_mismatch");
     }
 }
+
+#[cfg(test)]
+#[path = "owner_sync_user_trust_tests.rs"]
+mod user_trust_tests;
