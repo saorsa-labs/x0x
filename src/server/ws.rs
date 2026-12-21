@@ -892,6 +892,7 @@ fn slow_consumer_close_message() -> axum::extract::ws::Message {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResyncStream {
     DirectRequest,
+    DirectSendDelivered,
     GroupJoinRequest,
 }
 
@@ -899,6 +900,7 @@ impl ResyncStream {
     const fn as_str(self) -> &'static str {
         match self {
             Self::DirectRequest => super::sse::DIRECT_REQUEST_EVENT,
+            Self::DirectSendDelivered => super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT,
             Self::GroupJoinRequest => super::sse::GROUP_JOIN_REQUEST_EVENT,
         }
     }
@@ -907,8 +909,10 @@ impl ResyncStream {
 #[derive(Default)]
 struct WsPendingResync {
     direct_request_pending: AtomicBool,
+    direct_send_delivered_pending: AtomicBool,
     group_join_request_pending: AtomicBool,
     direct_request_drops: AtomicU64,
+    direct_send_delivered_drops: AtomicU64,
     group_join_request_drops: AtomicU64,
     notify: tokio::sync::Notify,
 }
@@ -919,6 +923,12 @@ impl WsPendingResync {
             ResyncStream::DirectRequest => {
                 self.direct_request_drops.fetch_add(1, Ordering::Relaxed);
                 self.direct_request_pending.store(true, Ordering::Release);
+            }
+            ResyncStream::DirectSendDelivered => {
+                self.direct_send_delivered_drops
+                    .fetch_add(1, Ordering::Relaxed);
+                self.direct_send_delivered_pending
+                    .store(true, Ordering::Release);
             }
             ResyncStream::GroupJoinRequest => {
                 self.group_join_request_drops
@@ -935,6 +945,10 @@ impl WsPendingResync {
             ResyncStream::DirectRequest => {
                 self.direct_request_pending.store(true, Ordering::Release);
             }
+            ResyncStream::DirectSendDelivered => {
+                self.direct_send_delivered_pending
+                    .store(true, Ordering::Release);
+            }
             ResyncStream::GroupJoinRequest => {
                 self.group_join_request_pending
                     .store(true, Ordering::Release);
@@ -945,6 +959,7 @@ impl WsPendingResync {
 
     fn has_pending(&self) -> bool {
         self.direct_request_pending.load(Ordering::Acquire)
+            || self.direct_send_delivered_pending.load(Ordering::Acquire)
             || self.group_join_request_pending.load(Ordering::Acquire)
     }
 
@@ -956,6 +971,11 @@ impl WsPendingResync {
             .swap(false, Ordering::AcqRel)
         {
             Some(ResyncStream::GroupJoinRequest)
+        } else if self
+            .direct_send_delivered_pending
+            .swap(false, Ordering::AcqRel)
+        {
+            Some(ResyncStream::DirectSendDelivered)
         } else {
             None
         }
@@ -969,6 +989,9 @@ impl WsPendingResync {
     fn is_pending(&self, stream: ResyncStream) -> bool {
         match stream {
             ResyncStream::DirectRequest => self.direct_request_pending.load(Ordering::Acquire),
+            ResyncStream::DirectSendDelivered => {
+                self.direct_send_delivered_pending.load(Ordering::Acquire)
+            }
             ResyncStream::GroupJoinRequest => {
                 self.group_join_request_pending.load(Ordering::Acquire)
             }
@@ -979,6 +1002,9 @@ impl WsPendingResync {
     fn drops(&self, stream: ResyncStream) -> u64 {
         match stream {
             ResyncStream::DirectRequest => self.direct_request_drops.load(Ordering::Relaxed),
+            ResyncStream::DirectSendDelivered => {
+                self.direct_send_delivered_drops.load(Ordering::Relaxed)
+            }
             ResyncStream::GroupJoinRequest => self.group_join_request_drops.load(Ordering::Relaxed),
         }
     }
@@ -1501,6 +1527,7 @@ fn spawn_navigation_forwarder(
                                 "[6/6 x0xd] WS navigation forwarder lagged behind broadcast stream"
                             );
                             pending_resync.mark_lagged(ResyncStream::GroupJoinRequest);
+                            pending_resync.mark_lagged(ResyncStream::DirectSendDelivered);
                             if call_tx.is_closed() {
                                 break;
                             }
@@ -1612,14 +1639,16 @@ fn spawn_navigation_forwarder(
                         }
                         _ => continue,
                     };
-                    let kept = if matches!(out, WsOutbound::GroupJoinRequest { .. }) {
-                        feed_request_droppable(
-                            &call_tx,
-                            out,
-                            &call_stats,
-                            &pending_resync,
-                            ResyncStream::GroupJoinRequest,
-                        ) != FeedOutcome::Closed
+                    let resync_stream = match &out {
+                        WsOutbound::GroupJoinRequest { .. } => Some(ResyncStream::GroupJoinRequest),
+                        WsOutbound::DirectSendDelivered { .. } => {
+                            Some(ResyncStream::DirectSendDelivered)
+                        }
+                        _ => None,
+                    };
+                    let kept = if let Some(stream) = resync_stream {
+                        feed_request_droppable(&call_tx, out, &call_stats, &pending_resync, stream)
+                            != FeedOutcome::Closed
                     } else {
                         feed_critical(&call_tx, out, &call_stats, &call_slow_close, &call_counted)
                     };
@@ -7703,7 +7732,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ws_direct_lagged_broadcast_emits_group_join_request_resync() -> anyhow::Result<()> {
+    async fn ws_lagged_broadcast_emits_join_request_and_direct_send_delivered_resync(
+    ) -> anyhow::Result<()> {
         let (state, _dir) = isolated_ws_test_state().await;
         let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), true).await;
 
@@ -7721,21 +7751,17 @@ mod tests {
             });
         }
 
-        let resync_direct = loop {
-            let val = next_ws_json(&mut ws_direct).await;
-            if val["type"] == "resync" {
-                break val;
+        for ws in [&mut ws_direct, &mut ws_general] {
+            for stream in ["group.join_request", "direct_send.delivered"] {
+                let resync = loop {
+                    let val = next_ws_json(ws).await;
+                    if val["type"] == "resync" {
+                        break val;
+                    }
+                };
+                assert_eq!(resync["stream"], stream);
             }
-        };
-        assert_eq!(resync_direct["stream"], "group.join_request");
-
-        let resync_general = loop {
-            let val = next_ws_json(&mut ws_general).await;
-            if val["type"] == "resync" {
-                break val;
-            }
-        };
-        assert_eq!(resync_general["stream"], "group.join_request");
+        }
 
         let _ = shutdown.send(());
         Ok(())

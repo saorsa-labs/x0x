@@ -250,6 +250,9 @@ pub(super) async fn events_sse(
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] SSE client lagged behind broadcast stream");
                             yield Ok(resync_sse_event(GROUP_JOIN_REQUEST_EVENT));
+                            yield Ok(resync_sse_event(
+                                super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT,
+                            ));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -637,6 +640,9 @@ pub(super) async fn direct_events_sse(
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] direct SSE client lagged behind broadcast stream");
+                            yield Ok(resync_sse_event(
+                                super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT,
+                            ));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             broadcast_open = false;
@@ -1415,7 +1421,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn sse_lagged_broadcast_emits_group_join_request_resync() {
+    fn sse_lagged_broadcast_emits_join_request_and_direct_send_delivered_resync() {
         run_with_large_stack(async {
             let (state, _dir) = isolated_test_state().await;
 
@@ -1430,6 +1436,17 @@ pub(super) mod tests {
                 .await,
             );
             let mut events_stream = events_resp.into_body().into_data_stream();
+            let direct_resp = axum::response::IntoResponse::into_response(
+                direct_events_sse(
+                    State(Arc::clone(&state)),
+                    axum::extract::Query(DirectEventsParams {
+                        backfill: None,
+                        include_protocol: false,
+                    }),
+                )
+                .await,
+            );
+            let mut direct_stream = direct_resp.into_body().into_data_stream();
 
             for i in 0..270u16 {
                 let _ = state.broadcast_tx.send(SseEvent {
@@ -1444,6 +1461,10 @@ pub(super) mod tests {
                     && events_text.contains("\"stream\":\"group.join_request\""),
                 "{events_text}"
             );
+            let delivered_stream = "\"stream\":\"direct_send.delivered\"";
+            read_sse_until(&mut events_stream, delivered_stream).await;
+            let direct_text = read_sse_until(&mut direct_stream, "event: resync").await;
+            assert!(direct_text.contains(delivered_stream), "{direct_text}");
         });
     }
 

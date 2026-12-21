@@ -510,6 +510,18 @@ enum OutboundHistoryOutcome {
     Outbox,
 }
 
+/// What became of one attempt to publish the late `Accepted` ACK of an
+/// approved DM request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LateAckPublish {
+    /// Handed to the ACK publisher. This does not prove receipt.
+    Scheduled,
+    /// A signing, revocation or pairing gate refuses this ACK now.
+    Refused,
+    /// The DM inbox is stopped or the publisher queue is full.
+    Unavailable,
+}
+
 /// #2454: the history delivery state a finished send reports. `proven` is
 /// whether the receipt ledger (or loopback) proves delivery: a send that
 /// returned without that proof, or a timeout (the `504`), leaves delivery
@@ -21400,20 +21412,12 @@ impl Agent {
         request_id: [u8; 16],
         protocol_version: u16,
         binding: dm::DmDurableBindingDigest,
-    ) -> bool {
+    ) -> LateAckPublish {
         if protocol_version < dm::DM_PROTOCOL_DURABLE_ACK
             || sender_agent_id == self.identity.agent_id()
+            || !self.signing_gate_allows(&self.identity.agent_id()).await
         {
-            return false;
-        }
-        let dedupe = dm::DedupeKey::new(*sender_agent_id.as_bytes(), request_id);
-        self.recent_delivery_cache.promote_queued_durable_accepted(
-            dedupe,
-            protocol_version,
-            binding,
-        );
-        if !self.signing_gate_allows(&self.identity.agent_id()).await {
-            return false;
+            return LateAckPublish::Refused;
         }
         if self.recipient_machine_revoked(&sender_machine_id).await
             || self
@@ -21421,7 +21425,7 @@ impl Agent {
                 .await
                 .is_some()
         {
-            return false;
+            return LateAckPublish::Refused;
         }
         let bound = dm_inbox::authenticated_machine_binding(
             &self.authenticated_machine_bindings,
@@ -21436,9 +21440,9 @@ impl Agent {
                 .map(dm_inbox::DmInboxService::pipeline_handle)
         };
         let Some(pipeline) = pipeline else {
-            return false;
+            return LateAckPublish::Unavailable;
         };
-        pipeline
+        match pipeline
             .publish_accepted_request_durable_ack(
                 sender_agent_id,
                 sender_machine_id,
@@ -21448,7 +21452,11 @@ impl Agent {
                 binding,
             )
             .await
-            .unwrap_or(false)
+        {
+            Ok(true) => LateAckPublish::Scheduled,
+            Ok(false) => LateAckPublish::Refused,
+            Err(_) => LateAckPublish::Unavailable,
+        }
     }
 
     /// W3-H only: advertise `registry` in place of this release's

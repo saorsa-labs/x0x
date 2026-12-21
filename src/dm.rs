@@ -2044,6 +2044,14 @@ impl DmDurableBindingDigest {
         hasher.update(application_payload);
         Self(*hasher.finalize().as_bytes())
     }
+
+    pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 /// A cached per-DM outcome.
@@ -3172,7 +3180,10 @@ impl Default for InFlightAcks {
 
 #[derive(Debug, Clone, Copy)]
 struct QueuedApprovalMachineEntry {
+    agent: AgentId,
     machine: MachineId,
+    /// The late `Accepted` ACK already arrived from this agent and machine.
+    accepted: bool,
     expires: Instant,
     seq: u64,
 }
@@ -3198,14 +3209,16 @@ impl QueuedApprovalMachines {
         }
     }
 
-    fn record(&mut self, request_id: [u8; 16], machine: MachineId, now: Instant) {
+    fn record(&mut self, request_id: [u8; 16], agent: AgentId, machine: MachineId, now: Instant) {
         self.prune(now);
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         self.entries.insert(
             request_id,
             QueuedApprovalMachineEntry {
+                agent,
                 machine,
+                accepted: false,
                 expires: now + RECEIPT_LEDGER_TTL,
                 seq,
             },
@@ -3225,12 +3238,15 @@ impl QueuedApprovalMachines {
         }
     }
 
-    fn get(&mut self, request_id: &[u8; 16], now: Instant) -> Option<MachineId> {
+    fn get(
+        &mut self,
+        request_id: &[u8; 16],
+        now: Instant,
+    ) -> Option<&mut QueuedApprovalMachineEntry> {
         self.prune(now);
         self.entries
-            .get(request_id)
+            .get_mut(request_id)
             .filter(|entry| entry.expires > now)
-            .map(|entry| entry.machine)
     }
 }
 
@@ -3638,7 +3654,7 @@ impl InFlightAcks {
                                 }
                             }
                             if let Ok(mut guard) = self.queued_approval_machines.lock() {
-                                guard.record(*request_id, ack_machine, Instant::now());
+                                guard.record(*request_id, ack_sender, ack_machine, Instant::now());
                             }
                         }
                         _ => {}
@@ -3656,7 +3672,7 @@ impl InFlightAcks {
                 // gave up is still proof of delivery; record it. The return
                 // stays `false`: no waiter was resolved, and callers key
                 // origin attribution on a resolved waiter.
-                let recorded = self.resolve_late(
+                let offer_to_outbox = self.resolve_late(
                     request_id,
                     protocol_version,
                     ack_sender,
@@ -3664,13 +3680,19 @@ impl InFlightAcks {
                     &outcome,
                     Instant::now(),
                 );
-                // #1109 S2: no waiter and no tombstone (the sender
-                // restarted, or the record expired). An outbox that still
-                // holds this request may settle it.
-                if !recorded
+                // #1109 S2: the outbox may still hold this request, or have
+                // it recorded as pending approval. It applies its own
+                // recipient, machine and digest checks.
+                if offer_to_outbox
                     && protocol_version >= DM_PROTOCOL_DURABLE_ACK
                     && matches!(outcome, DmAckOutcome::Accepted)
                 {
+                    if let Ok(mut guard) = self.queued_approval_machines.lock() {
+                        if let Some(entry) = guard.get(request_id, Instant::now()) {
+                            entry.accepted |=
+                                entry.agent == ack_sender && entry.machine == ack_machine;
+                        }
+                    }
                     let _ = self.orphan_acks.send(OrphanDurableAck {
                         request_id: *request_id,
                         sender: ack_sender,
@@ -3686,8 +3708,10 @@ impl InFlightAcks {
     /// carries the exact binding the abandoned waiter held. Anything else
     /// (no tombstone, a mismatched sender, machine or protocol, a refusal
     /// outcome) changes nothing.
-    /// Returns whether a tombstone for `request_id` exists (whether or not
-    /// this ACK matched it).
+    /// Returns whether the outbox must also see this ACK. Only a request
+    /// already `delivered` inside its budget needs no outbox settle: a
+    /// pending tombstone from a resend can sit in front of an outbox record
+    /// made by an earlier attempt.
     fn resolve_late(
         &self,
         request_id: &[u8; 16],
@@ -3701,13 +3725,11 @@ impl InFlightAcks {
             return false;
         }
         let Ok(mut ledger) = self.receipts.lock() else {
-            return false;
+            return true;
         };
         ledger.prune(now);
-        if !ledger.entries.contains_key(request_id) {
-            return false;
-        }
         let binding = match ledger.entries.get(request_id) {
+            None => return true,
             Some(entry)
                 if entry.status == DmReceiptStatus::Pending
                     && entry.expires > now
@@ -3720,7 +3742,7 @@ impl InFlightAcks {
             {
                 entry.binding
             }
-            _ => return true,
+            Some(entry) => return entry.status != DmReceiptStatus::Delivered,
         };
         ledger.record(*request_id, DmReceiptStatus::DeliveredLate, binding, now);
         drop(ledger);
@@ -3870,11 +3892,24 @@ impl InFlightAcks {
         self.queued_approval_machines
             .lock()
             .ok()
-            .and_then(|mut map| map.get(request_id, now))
+            .and_then(|mut map| map.get(request_id, now).map(|entry| entry.machine))
     }
 
-    /// #1109 S2: subscribe to accepted v2 ACKs that matched no waiter and no
-    /// tombstone. A lagged receiver loses only the prompt settle; the
+    /// Whether the late `Accepted` ACK for a request held for approval has
+    /// already arrived from the agent and machine that queued it. A caller
+    /// that records the pending approval checks this afterwards, because an
+    /// ACK that arrived first found no record to settle.
+    pub(crate) fn queued_approval_accepted(&self, request_id: &[u8; 16]) -> bool {
+        let now = Instant::now();
+        self.queued_approval_machines
+            .lock()
+            .ok()
+            .and_then(|mut map| map.get(request_id, now).map(|entry| entry.accepted))
+            .unwrap_or(false)
+    }
+
+    /// #1109 S2: subscribe to accepted v2 ACKs that matched no waiter, unless
+    /// the request already reads `delivered`. A lagged receiver loses only the prompt settle; the
     /// outbox still sends again and the recipient re-ACKs.
     #[must_use]
     pub fn subscribe_orphan_acks(&self) -> tokio::sync::broadcast::Receiver<OrphanDurableAck> {
@@ -5012,11 +5047,11 @@ mod tests {
         assert_eq!(acks.receipt_machine(&[0x1d; 16]), None);
     }
 
-    /// WHY: #1109 S2 an accepted v2 ACK with no waiter and no tombstone
-    /// (a restart lost them) is offered to the outbox; one a tombstone
-    /// knows, a v1 ACK or a refusal is not.
+    /// WHY: #1109 S2 an accepted v2 ACK with no waiter is offered to the
+    /// outbox, also when a resend left a pending tombstone; a v1 ACK, a
+    /// refusal, or a repeat for a request already `delivered` is not.
     #[test]
-    fn issue1109_orphan_v2_ack_is_signalled_only_without_a_record() {
+    fn issue1109_orphan_v2_ack_is_signalled_unless_already_delivered() {
         let acks = super::InFlightAcks::new();
         let mut rx = acks.subscribe_orphan_acks();
         let (agent, machine) = (AgentId([0x41; 32]), MachineId([0x42; 32]));
@@ -5062,7 +5097,75 @@ mod tests {
             DM_PROTOCOL_DURABLE_ACK,
             DmAckOutcome::Accepted
         ));
+        assert_eq!(
+            rx.try_recv()
+                .expect("pending tombstone is offered")
+                .request_id,
+            [0x24; 16]
+        );
+        let _delivered =
+            acks.register_for_protocol([0x25; 16], DM_PROTOCOL_DURABLE_ACK, agent, Some(machine));
+        assert!(resolve(
+            [0x25; 16],
+            DM_PROTOCOL_DURABLE_ACK,
+            DmAckOutcome::Accepted
+        ));
+        assert!(!resolve(
+            [0x25; 16],
+            DM_PROTOCOL_DURABLE_ACK,
+            DmAckOutcome::Accepted
+        ));
         assert!(rx.try_recv().is_err(), "nothing else was signalled");
+    }
+
+    #[test]
+    fn late_ack_after_resend_timeout_reaches_orphan_stream_and_receipt_ledger() {
+        let acks = super::InFlightAcks::new();
+        let mut orphan_rx = acks.subscribe_orphan_acks();
+        let rid = [0x95; 16];
+        let (peer, machine) = (AgentId([0x41; 32]), MachineId([0x42; 32]));
+        let resolve = |sender: AgentId, outcome: DmAckOutcome| {
+            acks.resolve_for_ingress(
+                &rid,
+                DM_PROTOCOL_DURABLE_ACK,
+                sender,
+                machine,
+                outcome,
+                super::DmAckIngress::Subscription,
+            )
+        };
+        let _first = acks.register_for_protocol(rid, DM_PROTOCOL_DURABLE_ACK, peer, Some(machine));
+        assert!(resolve(
+            peer,
+            DmAckOutcome::RejectedByPolicy {
+                reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            }
+        ));
+        let _resend = acks.register_for_protocol(rid, DM_PROTOCOL_DURABLE_ACK, peer, Some(machine));
+        acks.abandon(&rid);
+        assert_eq!(acks.receipt_status(&rid), super::DmReceiptStatus::Pending);
+
+        assert!(!resolve(AgentId([0x99; 32]), DmAckOutcome::Accepted));
+        assert!(
+            !acks.queued_approval_accepted(&rid),
+            "another agent on the same machine cannot mark the approval"
+        );
+        assert_eq!(orphan_rx.try_recv().expect("offered").sender.0, [0x99; 32]);
+
+        assert!(!resolve(peer, DmAckOutcome::Accepted));
+        assert_eq!(
+            acks.receipt_status(&rid),
+            super::DmReceiptStatus::DeliveredLate
+        );
+        assert!(acks.queued_approval_accepted(&rid));
+        assert_eq!(
+            orphan_rx.try_recv().expect("late ACK offered to outbox"),
+            super::OrphanDurableAck {
+                request_id: rid,
+                sender: peer,
+                machine,
+            }
+        );
     }
 
     /// #1109 risk: a tombstone keeps the exact ACK binding. A late ACK from

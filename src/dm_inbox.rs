@@ -3078,29 +3078,6 @@ impl DmInboxService {
             .await
     }
 
-    /// Publish a late durable v2 `Accepted` ACK for a previously queued
-    /// `dm_requests` entry after its durable history commit completed.
-    pub async fn publish_accepted_request_durable_ack(
-        &self,
-        sender_agent_id: AgentId,
-        sender_machine_id: MachineId,
-        pin_inbox_owner: bool,
-        request_id: [u8; 16],
-        protocol_version: u16,
-        binding: crate::dm::DmDurableBindingDigest,
-    ) -> NetworkResult<bool> {
-        self.pipeline
-            .publish_accepted_request_durable_ack(
-                sender_agent_id,
-                sender_machine_id,
-                pin_inbox_owner,
-                request_id,
-                protocol_version,
-                binding,
-            )
-            .await
-    }
-
     pub(crate) fn pipeline_handle(&self) -> InboxPipeline {
         self.pipeline.clone()
     }

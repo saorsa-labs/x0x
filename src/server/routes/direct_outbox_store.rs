@@ -12,7 +12,8 @@ use super::{
     DirectSendOptions, DirectSendTerminal, TerminalLedger, DIRECT_SEND_ATTEMPT_DIGESTS_CAP,
     DIRECT_SEND_ATTEMPT_MACHINES_CAP, DIRECT_SEND_OUTBOX_CAPS, DIRECT_SEND_OUTBOX_FILE,
     DIRECT_SEND_OUTBOX_LEGACY_FILE, DIRECT_SEND_OUTCOMES_CAP, DIRECT_SEND_OUTCOMES_FILE,
-    DIRECT_SEND_OUTCOMES_KEEP_MS, DIRECT_SEND_PENDING_APPROVAL_KEEP_MS,
+    DIRECT_SEND_OUTCOMES_KEEP_MS, DIRECT_SEND_PENDING_APPROVAL_DB_GRACE_MS,
+    DIRECT_SEND_PENDING_APPROVAL_KEEP_MS,
 };
 
 const OUTBOX_DB_SCHEMA_VERSION: i32 = 1;
@@ -1449,6 +1450,9 @@ fn read_and_validate_db(
                 wall_now_ms,
             ) {
                 has_expired_ledger_rows = true;
+                if matches!(outcome_row.outcome, DirectSendTerminal::PendingApproval) {
+                    terminal.expired_approvals.push(outcome_row.request_id);
+                }
                 continue;
             }
             if kept_outcomes.len() >= DIRECT_SEND_OUTCOMES_CAP {
@@ -1706,8 +1710,10 @@ fn prune_and_cap_ledger_tx(tx: &Transaction<'_>, wall_now_ms: u64) -> Result<(),
         )
         .map_err(|e| format!("prune expired terminal_outcomes: {e}"))?;
     }
-    if wall_now_ms >= DIRECT_SEND_PENDING_APPROVAL_KEEP_MS {
-        let pending_cutoff = u64_to_i64(wall_now_ms - DIRECT_SEND_PENDING_APPROVAL_KEEP_MS);
+    let pending_keep_ms =
+        DIRECT_SEND_PENDING_APPROVAL_KEEP_MS + DIRECT_SEND_PENDING_APPROVAL_DB_GRACE_MS;
+    if wall_now_ms >= pending_keep_ms {
+        let pending_cutoff = u64_to_i64(wall_now_ms - pending_keep_ms);
         tx.execute(
             "DELETE FROM terminal_outcomes
              WHERE status = 'pending' AND error IS NULL AND reason IS ?2

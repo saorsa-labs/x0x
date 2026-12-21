@@ -52,6 +52,7 @@ use crate::storage::outbox::{OutboxCaps, OutboxMap, OutboxRecord};
 #[path = "direct_outbox_store.rs"]
 mod store;
 
+use crate::dm_requests::OwedAckPeer;
 use store::{OutcomeRow, RescheduleRow, SqliteOutboxStore};
 
 pub(in crate::server) const DIRECT_SEND_OUTBOX_FILE: &str = "direct_send_outbox.db";
@@ -489,6 +490,10 @@ pub(in crate::server) const DIRECT_SEND_OUTCOMES_KEEP_MS: u64 = 24 * 60 * 60 * 1
 pub(in crate::server) const DIRECT_SEND_PENDING_APPROVAL_KEEP_MS: u64 =
     crate::dm_requests::REQUEST_TTL_MS;
 
+/// How long the database keeps an expired pending approval. A daemon that
+/// stopped before mirroring the expiry to history does it at the next load.
+const DIRECT_SEND_PENDING_APPROVAL_DB_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// The most terminal outcomes (and, separately, attempt records) kept; the
 /// oldest goes first.
 pub(in crate::server) const DIRECT_SEND_OUTCOMES_CAP: usize = RECEIPT_LEDGER_CAP;
@@ -580,6 +585,11 @@ struct OutcomesFile {
 struct TerminalLedger {
     entries: HashMap<[u8; 16], TerminalEntry>,
     order: VecDeque<([u8; 16], u64)>,
+    /// Pending approvals are kept longer than other outcomes, so they need
+    /// their own queue for the front of each to be the first to expire.
+    pending_order: VecDeque<([u8; 16], u64)>,
+    /// Pending approvals dropped without an ACK, not yet mirrored to history.
+    expired_approvals: Vec<[u8; 16]>,
     next_seq: u64,
     attempts: HashMap<[u8; 16], AttemptEntry>,
 }
@@ -602,33 +612,19 @@ fn kept_outcome(outcome: &DirectSendTerminal, recorded_ms: u64, now_ms: u64) -> 
 
 impl TerminalLedger {
     fn prune(&mut self, now_ms: u64) {
-        let mut need_full_scan = false;
-        while let Some(&(id, seq)) = self.order.front() {
-            if let Some(entry) = self.entries.get(&id).filter(|e| e.seq == seq) {
-                if kept(entry.recorded_at_ms, now_ms) {
-                    break;
+        for queue in [&mut self.order, &mut self.pending_order] {
+            while let Some(&(id, seq)) = queue.front() {
+                if let Some(entry) = self.entries.get(&id).filter(|e| e.seq == seq) {
+                    if kept_outcome(&entry.outcome, entry.recorded_at_ms, now_ms) {
+                        break;
+                    }
+                    if matches!(entry.outcome, DirectSendTerminal::PendingApproval) {
+                        self.expired_approvals.push(id);
+                    }
+                    self.entries.remove(&id);
                 }
-                if kept_outcome(&entry.outcome, entry.recorded_at_ms, now_ms) {
-                    need_full_scan = true;
-                    break;
-                }
-                self.entries.remove(&id);
+                queue.pop_front();
             }
-            self.order.pop_front();
-        }
-        if need_full_scan {
-            let entries = &mut self.entries;
-            self.order.retain(|&(id, seq)| {
-                let Some(entry) = entries.get(&id).filter(|e| e.seq == seq) else {
-                    return false;
-                };
-                if kept_outcome(&entry.outcome, entry.recorded_at_ms, now_ms) {
-                    true
-                } else {
-                    entries.remove(&id);
-                    false
-                }
-            });
         }
         let entries = &self.entries;
         self.attempts.retain(|id, a| {
@@ -638,6 +634,50 @@ impl TerminalLedger {
                         && kept_outcome(&e.outcome, e.recorded_at_ms, now_ms)
                 })
         });
+    }
+
+    /// Queue the entry just stored under `request_id`, then drop the oldest
+    /// entries past the cap.
+    fn push_order(&mut self, request_id: [u8; 16], seq: u64) {
+        let pending = self
+            .entries
+            .get(&request_id)
+            .is_some_and(|e| matches!(e.outcome, DirectSendTerminal::PendingApproval));
+        if pending {
+            self.pending_order.push_back((request_id, seq));
+        } else {
+            self.order.push_back((request_id, seq));
+        }
+        while self.order.len().saturating_add(self.pending_order.len()) > DIRECT_SEND_OUTCOMES_CAP {
+            let pending_is_oldest = match (self.order.front(), self.pending_order.front()) {
+                (Some((_, ended)), Some((_, pending))) => pending < ended,
+                (None, _) => true,
+                (Some(_), None) => false,
+            };
+            let oldest = if pending_is_oldest {
+                self.pending_order.pop_front()
+            } else {
+                self.order.pop_front()
+            };
+            let Some((id, old_seq)) = oldest else {
+                break;
+            };
+            if self.entries.get(&id).is_some_and(|e| e.seq == old_seq) {
+                self.entries.remove(&id);
+                if pending_is_oldest {
+                    self.expired_approvals.push(id);
+                }
+            }
+        }
+    }
+
+    /// Requests whose pending approval ended without an ACK since the last
+    /// call. An id with a newer outcome is left out.
+    fn take_expired_approvals(&mut self, now_ms: u64) -> Vec<[u8; 16]> {
+        self.prune(now_ms);
+        let mut expired = std::mem::take(&mut self.expired_approvals);
+        expired.retain(|id| !self.entries.contains_key(id));
+        expired
     }
 
     fn record(
@@ -659,15 +699,7 @@ impl TerminalLedger {
                 seq,
             },
         );
-        self.order.push_back((request_id, seq));
-        while self.order.len() > DIRECT_SEND_OUTCOMES_CAP {
-            let Some((id, old_seq)) = self.order.pop_front() else {
-                break;
-            };
-            if self.entries.get(&id).is_some_and(|e| e.seq == old_seq) {
-                self.entries.remove(&id);
-            }
-        }
+        self.push_order(request_id, seq);
     }
 
     /// Note that `digest` is about to be sent under `request_id` to
@@ -801,20 +833,14 @@ impl TerminalLedger {
                 seq,
             },
         );
-        self.order.push_back((request_id, seq));
-        while self.order.len() > DIRECT_SEND_OUTCOMES_CAP {
-            let Some((id, old_seq)) = self.order.pop_front() else {
-                break;
-            };
-            if self.entries.get(&id).is_some_and(|e| e.seq == old_seq) {
-                self.entries.remove(&id);
-            }
-        }
+        self.push_order(request_id, seq);
     }
 
     fn ordered_outcomes(&self) -> Vec<([u8; 16], DirectSendTerminal, [u8; 32], u64)> {
-        self.order
-            .iter()
+        let mut order: Vec<_> = self.order.iter().chain(&self.pending_order).collect();
+        order.sort_by_key(|(_, seq)| *seq);
+        order
+            .into_iter()
             .filter_map(|(id, seq)| {
                 let entry = self.entries.get(id).filter(|e| e.seq == *seq)?;
                 Some((
@@ -1016,6 +1042,16 @@ pub(in crate::server) trait DirectSendTransport: Send + Sync {
         Box::pin(async { Vec::new() })
     }
 
+    /// `peer` came back: publish the late ACKs owed to it.
+    fn wake_owed_acks(&self, _peer: OwedAckPeer, _reconnected: bool) -> TransportFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    /// Publish the owed late ACKs whose deferred wake is due.
+    fn flush_owed_acks(&self) -> TransportFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// Send `payload` to `recipient` once with `config`, taking no longer
     /// than `budget`.
     fn send(
@@ -1034,6 +1070,14 @@ pub(in crate::server) struct AgentDirectSendTransport<'a>(
 );
 
 impl DirectSendTransport for AgentDirectSendTransport<'_> {
+    fn wake_owed_acks(&self, peer: OwedAckPeer, reconnected: bool) -> TransportFuture<'_, ()> {
+        Box::pin(super::owed_late_acks::wake(self.0, peer, reconnected))
+    }
+
+    fn flush_owed_acks(&self) -> TransportFuture<'_, ()> {
+        Box::pin(super::owed_late_acks::flush_deferred(self.0))
+    }
+
     fn recipient_blocked(&self, recipient: AgentId) -> TransportFuture<'_, bool> {
         Box::pin(async move {
             let contacts = self.0.contacts.read().await;
@@ -2092,8 +2136,8 @@ impl DirectSendOutbox {
     }
 
     /// #1109 S2: an accepted v2 ACK for `request_id` arrived from `sender`
-    /// on `machine` with no waiter and no tombstone (for example after a
-    /// restart). It proves delivery only of the bytes ever attempted under
+    /// on `machine` with no waiter (for example after a restart, or after a
+    /// resend timed out). It proves delivery only of the bytes ever attempted under
     /// that id, so it counts only when exactly one digest was attempted, to
     /// `sender`, and an attempt was pinned to `machine` (#2007; an attempt
     /// record with no machine, such as one written before #2007, matches no
@@ -2101,8 +2145,8 @@ impl DirectSendOutbox {
     ///
     /// - a held obligation with that digest is settled `delivered` (no
     ///   further send);
-    /// - with nothing held, an `expired`, `failed` or `cancelled` outcome
-    ///   with that digest becomes `delivered_late`.
+    /// - with nothing held, an `expired`, `failed`, `cancelled` or pending
+    ///   approval outcome with that digest becomes `delivered_late`.
     ///
     /// Anything else changes nothing. Returns whether something changed.
     pub(in crate::server) async fn settle_late_ack(
@@ -2411,6 +2455,29 @@ impl DirectSendOutbox {
         }
     }
 
+    /// Move the history row of each pending approval that ended without an
+    /// ACK to `expired`.
+    fn mirror_expired_approvals(&self) {
+        let expired = self.inner.terminal().take_expired_approvals(now_unix_ms());
+        if let Some(history) = self.inner.history.get() {
+            for request_id in expired {
+                history.mirror_dm_delivery(
+                    request_id,
+                    None,
+                    crate::history::DmDeliveryState::Expired,
+                );
+            }
+        }
+    }
+
+    /// Whether `request_id` is recorded as held by its recipient for approval.
+    pub(in crate::server) fn is_pending_approval(&self, request_id: &[u8; 16]) -> bool {
+        matches!(
+            self.inner.terminal().get(request_id, now_unix_ms()),
+            Some((DirectSendTerminal::PendingApproval, _))
+        )
+    }
+
     /// Drop unwritten outcomes whose send is no longer held (cancelled or
     /// dropped since), so a later send under the same key starts fresh.
     async fn forget_unwritten_not_held(&self) {
@@ -2449,6 +2516,7 @@ impl DirectSendOutbox {
         ledger: &(dyn Fn(&[u8; 16]) -> LedgerReceipt + Sync),
         transport: &dyn DirectSendTransport,
     ) {
+        self.mirror_expired_approvals();
         let admission = self.inner.admission.lock().await;
         self.forget_unwritten_not_held().await;
         self.flush_pending_nudges(now).await;
@@ -3023,7 +3091,7 @@ impl DirectSendOutbox {
 /// What wakes the worker between ticks.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::server) enum DirectSendWake {
-    /// An accepted v2 ACK matched no waiter and no tombstone.
+    /// An accepted v2 ACK matched no waiter.
     LateAck(crate::dm::OrphanDurableAck),
     /// A recipient's durable-capable advert arrived.
     Advert(AgentId),
@@ -3054,6 +3122,7 @@ pub(in crate::server) async fn run_direct_send_worker(
             biased;
             () = &mut shutdown => break,
             _ = tick.tick() => {
+                transport.flush_owed_acks().await;
                 outbox.step(clock(), ledger, transport).await;
             }
             wake = wakes.recv(), if wakes_open => match wake {
@@ -3067,12 +3136,18 @@ pub(in crate::server) async fn run_direct_send_worker(
                     }
                 }
                 Some(DirectSendWake::Advert(recipient) | DirectSendWake::AgentOnline(recipient)) => {
+                    transport
+                        .wake_owed_acks(OwedAckPeer::Agent(recipient), false)
+                        .await;
                     let now = clock();
                     if outbox.nudge_recipient(&recipient, now).await {
                         outbox.step(now, ledger, transport).await;
                     }
                 }
                 Some(DirectSendWake::PeerConnected(machine)) => {
+                    transport
+                        .wake_owed_acks(OwedAckPeer::Machine(machine), true)
+                        .await;
                     let held = outbox.held_recipients().await;
                     if held.is_empty() {
                         continue;

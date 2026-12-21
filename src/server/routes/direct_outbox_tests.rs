@@ -5259,6 +5259,89 @@ async fn queued_pending_approval_stays_pending_across_7d_and_settles_delivered_l
 }
 
 #[tokio::test]
+async fn pending_approval_without_an_ack_reads_expired_in_history_after_7_days() {
+    use crate::history::DmDeliveryState;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(43);
+    let rid = request_id_for("never-approved", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    {
+        let outbox = outbox_in(&dir);
+        outbox.mirror_outcomes_to(history.clone());
+        outbox
+            .record_pending_approval(
+                rid,
+                "never-approved",
+                peer,
+                peer_machine(),
+                digest_of(b"hello"),
+            )
+            .await
+            .expect("record");
+        assert!(outbox.is_pending_approval(&rid));
+        let expired_ms = now_unix_ms() - DIRECT_SEND_PENDING_APPROVAL_KEEP_MS - 60_000;
+        rusqlite::Connection::open(outbox.db_path())
+            .expect("open db")
+            .execute(
+                "UPDATE terminal_outcomes SET recorded_at_ms = ?1 WHERE request_id = ?2",
+                rusqlite::params![expired_ms as i64, rid.as_slice()],
+            )
+            .expect("backdate");
+    }
+
+    {
+        let stopped_before_mirroring = outbox_in(&dir);
+        stopped_before_mirroring
+            .load(now_unix_ms())
+            .await
+            .expect("load");
+    }
+    let outbox = outbox_in(&dir);
+    outbox.mirror_outcomes_to(history.clone());
+    outbox.load(now_unix_ms()).await.expect("reload");
+    assert_eq!(
+        history
+            .store()
+            .dm_delivery_states(&[msg_id])
+            .expect("states")[&msg_id],
+        DmDeliveryState::Pending
+    );
+    let transport = ScriptedTransport::with(Vec::new());
+    outbox
+        .step(at(now_unix_ms(), 0), &|_| no_record(), &transport)
+        .await;
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Expired).await,
+        Some(DmDeliveryState::Expired)
+    );
+    assert_eq!(status(&outbox, peer, &rid).await.status, "unknown");
+}
+
+#[test]
+fn pending_approval_expiry_is_reported_once_and_not_after_a_late_ack() {
+    let day_ms = DIRECT_SEND_OUTCOMES_KEEP_MS;
+    let mut ledger = TerminalLedger::default();
+    ledger.record([1; 16], DirectSendTerminal::PendingApproval, [0; 32], NOW);
+    ledger.record([2; 16], DirectSendTerminal::PendingApproval, [0; 32], NOW);
+    ledger.record([3; 16], DirectSendTerminal::Expired, [0; 32], NOW);
+
+    assert!(ledger.take_expired_approvals(NOW + 2 * day_ms).is_empty());
+    assert!(!ledger.entries.contains_key(&[3; 16]));
+    ledger.record(
+        [2; 16],
+        DirectSendTerminal::DeliveredLate,
+        [0; 32],
+        NOW + 2 * day_ms,
+    );
+    let expired_at = NOW + DIRECT_SEND_PENDING_APPROVAL_KEEP_MS;
+    assert_eq!(ledger.take_expired_approvals(expired_at), vec![[1; 16]]);
+    assert!(ledger.take_expired_approvals(expired_at).is_empty());
+    assert!(ledger.entries.is_empty());
+}
+
+#[tokio::test]
 async fn outbox_receipt_preserves_recipient_rejected_reason_and_upgrades_v1_table() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join(DIRECT_SEND_OUTBOX_FILE);
