@@ -7,6 +7,10 @@
 //! Handshake (`initialize`, `ping`, `tools/list`) is answered immediately
 //! without requiring enrollment or a running daemon; the rider client opens
 //! lazily on the first `tools/call`.
+//!
+//! Serves protocol revisions `2024-11-05`, `2025-11-25` and `2026-07-28` (see
+//! `mcp_protocol`), and pushes inbox events to `2026-07-28` clients through the
+//! MCP Events extension (see `mcp_events`).
 
 use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -15,8 +19,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::cli::commands::harness::{send_as, RiderClient};
+use crate::cli::commands::mcp_events::EventStreams;
+use crate::cli::commands::mcp_protocol::{self, ProtocolVersion};
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const INBOX_DEFAULT_LIMIT: u64 = x0x_api::harness::RIDER_INBOX_DEFAULT_LIMIT as u64;
 /// Maximum `x0x_inbox` page size — mirrors `crate::server::rider_auth::RIDER_HISTORY_MAX_LIMIT`
 /// (pinned by `server::rider_auth::tests::mcp_inbox_max_limit_matches_rider_history_cap`).
@@ -139,17 +144,21 @@ fn classify_request(req: &Value) -> RpcAction {
     };
 
     match method {
-        "initialize" => RpcAction::Respond(Some(ok_response(
+        "initialize" => {
+            let version = ProtocolVersion::negotiate(req);
+            RpcAction::Respond(Some(ok_response(
+                id,
+                json!({
+                    "protocolVersion": version.as_str(),
+                    "capabilities": mcp_protocol::capabilities(version),
+                    "serverInfo": mcp_protocol::server_info(),
+                    "instructions": SERVER_INSTRUCTIONS,
+                }),
+            )))
+        }
+        "server/discover" => RpcAction::Respond(Some(ok_response(
             id,
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "x0x-mcp",
-                    "version": crate::VERSION,
-                },
-                "instructions": SERVER_INSTRUCTIONS,
-            }),
+            mcp_protocol::discover_result(SERVER_INSTRUCTIONS),
         ))),
         "ping" => RpcAction::Respond(Some(ok_response(id, json!({})))),
         "tools/list" => RpcAction::Respond(Some(ok_response(
@@ -364,6 +373,70 @@ where
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("rider client is not initialized"))
     }
+
+    /// A second client for the same rider, for use outside the request loop.
+    fn open_separate(&mut self) -> Result<RiderClient> {
+        let rc = self.get_or_open()?;
+        RiderClient::open_in(
+            rc.data_dir().to_path_buf(),
+            rc.base_url().to_string(),
+            rc.label(),
+        )
+    }
+}
+
+/// Negotiation and event-stream state of one stdio process.
+struct McpSession {
+    /// Version settled by `initialize`; requests may override it in `_meta`.
+    version: ProtocolVersion,
+    events: EventStreams,
+}
+
+impl McpSession {
+    fn new() -> Self {
+        Self {
+            version: ProtocolVersion::V2024_11_05,
+            events: EventStreams::new(),
+        }
+    }
+
+    async fn handle<F>(&mut self, req: &Value, rider: &mut DeferredRider<F>) -> Option<Value>
+    where
+        F: FnMut() -> Result<RiderClient>,
+    {
+        let method = req["method"].as_str().unwrap_or_default();
+        if req.get("id").is_none() {
+            if method == "notifications/cancelled" {
+                self.events.cancel(&req["params"]["requestId"]);
+            }
+            return None;
+        }
+        if method == "initialize" {
+            self.version = ProtocolVersion::negotiate(req);
+        }
+        let version = match mcp_protocol::request_version(req, self.version) {
+            Ok(version) => version,
+            Err(reply) => return Some(reply),
+        };
+        let mut reply = if version.is_modern() && method.starts_with("events/") {
+            self.events.handle_request(req, || rider.open_separate())?
+        } else {
+            match classify_request(req) {
+                RpcAction::Respond(reply) => reply?,
+                RpcAction::InvokeTool { id, name, args } => {
+                    let outcome = match rider.get_or_open() {
+                        Ok(rc) => dispatch_tool(rc, &name, &args).await,
+                        Err(e) => Err(e),
+                    };
+                    tool_call_response(id, outcome)
+                }
+            }
+        };
+        if version.is_modern() {
+            mcp_protocol::modernize_reply(method, &mut reply);
+        }
+        Some(reply)
+    }
 }
 
 async fn run_loop<R, W, F>(reader: R, mut writer: W, rider: &mut DeferredRider<F>) -> Result<()>
@@ -373,35 +446,36 @@ where
     F: FnMut() -> Result<RiderClient>,
 {
     let mut lines = reader.lines();
-    while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(req) => match classify_request(&req) {
-                RpcAction::Respond(reply) => reply,
-                RpcAction::InvokeTool { id, name, args } => {
-                    let outcome = match rider.get_or_open() {
-                        Ok(rc) => dispatch_tool(rc, &name, &args).await,
-                        Err(e) => Err(e),
-                    };
-                    Some(tool_call_response(id, outcome))
+    let mut session = McpSession::new();
+    loop {
+        let message = tokio::select! {
+            line = lines.next_line() => {
+                let Some(line) = line? else {
+                    break;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
-            },
-            Err(e) => Some(err_response(
-                Value::Null,
-                -32700,
-                &format!("parse error: {e}"),
-            )),
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(req) => session.handle(&req, rider).await,
+                    Err(e) => Some(err_response(
+                        Value::Null,
+                        -32700,
+                        &format!("parse error: {e}"),
+                    )),
+                }
+            }
+            message = session.events.next_message() => Some(message),
         };
-        if let Some(resp) = response {
-            let mut encoded = serde_json::to_string(&resp)?;
+        if let Some(message) = message {
+            let mut encoded = serde_json::to_string(&message)?;
             encoded.push('\n');
             writer.write_all(encoded.as_bytes()).await?;
             writer.flush().await?;
         }
     }
+    session.events.shutdown().await;
     Ok(())
 }
 
@@ -426,6 +500,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use crate::cli::commands::mcp_events::test_daemon::{rider_dm, TestDaemon};
     use x0x_client::rider::{save_local_state, save_rider_token, HarnessLocalState};
 
     const ANNOTATION_HINTS: [&str; 4] = [
@@ -588,7 +663,7 @@ mod tests {
             panic!("initialize must reply without opening rider");
         };
         let result = &reply["result"];
-        assert_eq!(result["protocolVersion"], MCP_PROTOCOL_VERSION);
+        assert_eq!(result["protocolVersion"], "2024-11-05");
         assert_eq!(result["capabilities"], json!({ "tools": {} }));
         assert_eq!(result["serverInfo"]["name"], "x0x-mcp");
         assert_eq!(result["serverInfo"]["version"], crate::VERSION);
@@ -1014,5 +1089,223 @@ mod tests {
         assert!(payload_note.get("warnings").is_none(), "{payload_note}");
 
         let _ = tx.send(());
+    }
+
+    /// Drives `run_loop` over in-memory stdio, checking every line is one JSON message.
+    struct StdioClient {
+        stdin: Option<tokio::io::DuplexStream>,
+        stdout: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        server: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    impl StdioClient {
+        fn start(daemon: std::sync::Arc<TestDaemon>) -> Self {
+            let (stdin, server_in) = tokio::io::duplex(64 * 1024);
+            let (server_out, stdout) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut rider = DeferredRider::new("claude", || daemon.client());
+                run_loop(BufReader::new(server_in), server_out, &mut rider).await
+            });
+            Self {
+                stdin: Some(stdin),
+                stdout: BufReader::new(stdout).lines(),
+                server,
+            }
+        }
+
+        async fn send(&mut self, message: Value) {
+            let stdin = self.stdin.as_mut().unwrap();
+            stdin
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+
+        async fn recv(&mut self) -> Value {
+            let line =
+                tokio::time::timeout(std::time::Duration::from_secs(10), self.stdout.next_line())
+                    .await
+                    .expect("stdout line")
+                    .unwrap()
+                    .expect("stdout open");
+            serde_json::from_str(&line).unwrap()
+        }
+
+        async fn call(&mut self, message: Value) -> Value {
+            self.send(message).await;
+            self.recv().await
+        }
+    }
+
+    fn modern_request(id: u64, method: &str, mut params: Value) -> Value {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {
+                "extensions": { "io.modelcontextprotocol/events": {} },
+            },
+        });
+        rpc_request(id, method, params)
+    }
+
+    #[tokio::test]
+    async fn legacy_sessions_keep_their_responses_and_have_no_events() {
+        for version in ["2024-11-05", "2025-11-25"] {
+            let mut rider = DeferredRider::new("claude", || anyhow::bail!("not enrolled"));
+            let replies = run_test_session(
+                &[
+                    rpc_request(1, "initialize", json!({ "protocolVersion": version })),
+                    rpc_request(2, "ping", json!({})),
+                    rpc_request(3, "tools/list", json!({})),
+                    rpc_request(4, "events/list", json!({})),
+                    rpc_request(5, "events/stream", json!({})),
+                ],
+                &mut rider,
+            )
+            .await;
+            assert_eq!(
+                replies[0]["result"],
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "x0x-mcp", "version": crate::VERSION },
+                    "instructions": SERVER_INSTRUCTIONS,
+                })
+            );
+            assert_eq!(replies[1]["result"], json!({}));
+            assert_eq!(replies[2]["result"], json!({ "tools": tool_definitions() }));
+            assert_eq!(replies[3]["error"]["code"], -32601);
+            assert_eq!(replies[4]["error"]["code"], -32601);
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_advertises_events_and_modern_results_are_complete() {
+        let mut rider = DeferredRider::new("claude", || anyhow::bail!("not enrolled"));
+        let mut bad_version = modern_request(4, "tools/list", json!({}));
+        bad_version["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] =
+            json!("2099-01-01");
+        let replies = run_test_session(
+            &[
+                modern_request(1, "server/discover", json!({})),
+                modern_request(2, "tools/list", json!({})),
+                modern_request(3, "events/list", json!({})),
+                bad_version,
+                modern_request(5, "tools/call", json!({ "name": "x0x_who" })),
+                rpc_request(6, "initialize", json!({ "protocolVersion": "2026-07-28" })),
+                rpc_request(7, "events/list", json!({})),
+            ],
+            &mut rider,
+        )
+        .await;
+
+        assert_eq!(
+            replies[0]["result"],
+            json!({
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28", "2025-11-25", "2024-11-05"],
+                "capabilities": {
+                    "tools": {},
+                    "extensions": {
+                        "io.modelcontextprotocol/events": {
+                            "listChanged": false,
+                            "delivery": ["push"],
+                            "methods": ["events/list", "events/stream", "events/unsubscribe"],
+                        },
+                    },
+                },
+                "instructions": SERVER_INSTRUCTIONS,
+                "ttlMs": 3_600_000,
+                "cacheScope": "public",
+                "_meta": {
+                    "io.modelcontextprotocol/serverInfo": {
+                        "name": "x0x-mcp",
+                        "version": crate::VERSION,
+                    },
+                },
+            })
+        );
+        assert_eq!(replies[1]["result"]["resultType"], "complete");
+        assert_eq!(replies[1]["result"]["tools"], tool_definitions());
+        assert_eq!(replies[2]["result"]["resultType"], "complete");
+        assert_eq!(replies[3]["error"]["code"], -32022);
+        assert_eq!(replies[4]["result"]["resultType"], "complete");
+        assert_eq!(replies[4]["result"]["isError"], true);
+        assert_eq!(replies[5]["result"]["protocolVersion"], "2026-07-28");
+        assert_eq!(
+            replies[5]["result"]["capabilities"],
+            replies[0]["result"]["capabilities"]
+        );
+        assert_eq!(
+            replies[6]["result"]["events"],
+            replies[2]["result"]["events"]
+        );
+    }
+
+    #[tokio::test]
+    async fn events_share_stdout_with_responses_until_cancelled() {
+        let daemon = std::sync::Arc::new(TestDaemon::start(0).await);
+        let mut client = StdioClient::start(std::sync::Arc::clone(&daemon));
+        let active = client
+            .call(modern_request(1, "events/stream", json!({})))
+            .await;
+        assert_eq!(active["method"], "notifications/events/active");
+
+        // `recv` parses each line, so interleaved writes would fail here.
+        const COUNT: u64 = 40;
+        let mut events = Vec::new();
+        let mut replies = Vec::new();
+        for n in 1..=COUNT {
+            daemon.push_row(&rider_dm(n));
+            client
+                .send(rpc_request(100 + n, "tools/list", json!({})))
+                .await;
+            for _ in 0..2 {
+                let message = client.recv().await;
+                match message["params"]["eventId"].as_str() {
+                    Some(event_id) => events.push(event_id.to_string()),
+                    None => replies.push(message["id"].as_u64().unwrap()),
+                }
+            }
+        }
+        assert_eq!(
+            events,
+            (1..=COUNT).map(|n| format!("msg-{n}")).collect::<Vec<_>>()
+        );
+        assert_eq!(replies, (101..=100 + COUNT).collect::<Vec<_>>());
+
+        client
+            .send(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 1 },
+            }))
+            .await;
+        daemon.wait_for_open_streams(0).await;
+        daemon.push_row(&rider_dm(COUNT + 1));
+        // Neither the late event nor a reply to the cancelled request appears.
+        assert_eq!(
+            client.call(rpc_request(2, "ping", json!({}))).await["id"],
+            2
+        );
+        client.stdin.take();
+        client.server.await.unwrap().unwrap();
+        assert_eq!(client.stdout.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn stdin_eof_closes_open_event_streams() {
+        let daemon = std::sync::Arc::new(TestDaemon::start(0).await);
+        let mut client = StdioClient::start(std::sync::Arc::clone(&daemon));
+        client
+            .call(modern_request(1, "events/stream", json!({})))
+            .await;
+        daemon.wait_for_open_streams(1).await;
+        client.stdin.take();
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.server)
+            .await
+            .expect("loop ends at EOF")
+            .unwrap()
+            .unwrap();
+        daemon.wait_for_open_streams(0).await;
     }
 }

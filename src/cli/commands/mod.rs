@@ -25,6 +25,8 @@ pub mod lifecycle;
 mod lifecycle_fallback;
 pub mod machines;
 pub mod mcp;
+pub(crate) mod mcp_events;
+mod mcp_protocol;
 pub mod messaging;
 pub mod names;
 pub mod network;

@@ -5182,6 +5182,86 @@ pub fn format_inbox_output_for_event(
     }
 }
 
+const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SseFrame {
+    pub(crate) id: Option<String>,
+    pub(crate) event: String,
+    pub(crate) data: String,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SseFrameParser {
+    buf: Vec<u8>,
+    last_id: Option<String>,
+    event_name: Option<String>,
+    data_lines: Vec<String>,
+    total_data_bytes: usize,
+}
+
+impl SseFrameParser {
+    pub(crate) fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>> {
+        self.buf.extend_from_slice(chunk);
+        let mut frames = Vec::new();
+        while let Some(nl_pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut raw_line: Vec<u8> = self.buf.drain(..=nl_pos).collect();
+            if raw_line.last() == Some(&b'\n') {
+                raw_line.pop();
+            }
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
+            }
+            let line = String::from_utf8_lossy(&raw_line);
+            if line.is_empty() {
+                let event = self
+                    .event_name
+                    .take()
+                    .unwrap_or_else(|| "message".to_string());
+                self.total_data_bytes = 0;
+                if !self.data_lines.is_empty() {
+                    let data = std::mem::take(&mut self.data_lines).join("\n");
+                    frames.push(SseFrame {
+                        id: self.last_id.clone(),
+                        event,
+                        data,
+                    });
+                }
+                continue;
+            }
+            if line.starts_with(':') {
+                continue;
+            }
+            let (field, raw_val) = match line.split_once(':') {
+                Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+                None => (line.as_ref(), ""),
+            };
+            match field {
+                "event" => {
+                    self.event_name = Some(raw_val.to_string());
+                }
+                "data" => {
+                    self.total_data_bytes = self
+                        .total_data_bytes
+                        .saturating_add(raw_val.len().saturating_add(1));
+                    if self.total_data_bytes > MAX_SSE_BUFFER_BYTES {
+                        bail!("SSE event exceeded {MAX_SSE_BUFFER_BYTES} byte limit");
+                    }
+                    self.data_lines.push(raw_val.to_string());
+                }
+                "id" if !raw_val.contains('\0') => {
+                    self.last_id = Some(raw_val.to_string());
+                }
+                _ => {}
+            }
+        }
+        if self.buf.len() > MAX_SSE_BUFFER_BYTES {
+            bail!("SSE line exceeded {MAX_SSE_BUFFER_BYTES} byte limit");
+        }
+        Ok(frames)
+    }
+}
+
 /// `x0x harness inbox --as <label> [--peek] [--defer-ack] [--limit N] [--mode plain|claude|gemini|agy|grok] [--event EVENT]`
 #[allow(clippy::too_many_arguments)]
 pub async fn inbox(

@@ -607,6 +607,7 @@ async fn same_owner_rider_on_another_daemon_gets_through() {
     let items = local.inbox(&rider).await;
     assert_eq!(bodies(&items), vec!["from studio".to_string()]);
     let item = &items[0];
+    crate::cli::commands::mcp_events::assert_row_conforms(item, "x0x.rider_dm");
     assert_eq!(item["content_type"], RIDER_DM_CONTENT_TYPE);
     assert_eq!(item["author_agent"], studio.hex().as_str());
     assert_eq!(
