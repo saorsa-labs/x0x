@@ -218,6 +218,12 @@
             "in": "query",
             "name": "no_addresses",
             "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "compact",
+            "required": false
           }
         ],
         "kind": "fields"
@@ -259,6 +265,12 @@
             "cli": "derived",
             "in": "query",
             "name": "card_file",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "compact",
             "required": false
           }
         ],

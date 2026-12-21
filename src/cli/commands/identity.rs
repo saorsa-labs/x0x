@@ -123,6 +123,7 @@ pub async fn announce(
 }
 
 /// `x0x agent card` — GET /agent/card
+#[allow(clippy::too_many_arguments)]
 pub async fn card(
     client: &DaemonClient,
     display_name: Option<&str>,
@@ -130,6 +131,7 @@ pub async fn card(
     include_local_addresses: bool,
     include_stores: bool,
     no_addresses: bool,
+    compact: bool,
     verbose: bool,
 ) -> Result<()> {
     client.ensure_running().await?;
@@ -150,6 +152,9 @@ pub async fn card(
     }
     if no_addresses {
         query.push(("no_addresses", "true"));
+    }
+    if compact {
+        query.push(("compact", "true"));
     }
     let resp = client.get_query("/agent/card", &query).await?;
 
@@ -185,19 +190,9 @@ pub async fn card(
 const ONBOARD_ADDRESS_HINT: &str =
     "use `x0x agent card --no-addresses` or `x0x onboard --no-card` to omit dial addresses";
 
-/// Decode an `x0x://agent/...` card link (or raw base64url payload) into JSON.
+/// Decode an `x0x://agent/...` card link (legacy JSON or compact v3) into JSON.
 fn decode_card_link_json(link: &str) -> Option<serde_json::Value> {
-    let b64 = link.strip_prefix("x0x://agent/").unwrap_or(link).trim();
-    let json_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(b64)
-        .ok()?;
-    let val: serde_json::Value = serde_json::from_slice(&json_bytes).ok()?;
-    let obj = val.as_object()?;
-    let has_required = obj.get("display_name").and_then(|v| v.as_str()).is_some()
-        && obj.get("agent_id").and_then(|v| v.as_str()).is_some()
-        && obj.get("machine_id").and_then(|v| v.as_str()).is_some()
-        && obj.get("created_at").and_then(|v| v.as_u64()).is_some();
-    has_required.then_some(val)
+    x0x_identity::card_wire::decode_card_link_json(link)
 }
 
 fn card_reveal_note_with_hint(card: &serde_json::Value, address_hint: &str) -> String {
@@ -1154,7 +1149,7 @@ mod tests {
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).unwrap();
         for verbose in [false, true] {
-            card(&client, None, false, false, false, false, verbose)
+            card(&client, None, false, false, false, false, false, verbose)
                 .await
                 .expect("text-mode card");
         }
@@ -1165,7 +1160,17 @@ mod tests {
         let mock_resp = serde_json::json!({"link": "x0x-card:abc", "ok": true});
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
-        let result = card(&client, Some("Alice"), true, false, false, false, false).await;
+        let result = card(
+            &client,
+            Some("Alice"),
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .await;
         assert!(result.is_ok(), "card should succeed: {:?}", result);
     }
 
@@ -1200,12 +1205,13 @@ mod tests {
         });
         let url = format!("http://{addr}");
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
-        card(&client, None, false, false, true, true, false)
+        card(&client, None, false, false, true, true, true, false)
             .await
             .unwrap();
         let uri = captured.lock().await.clone().expect("request captured");
         assert!(uri.contains("include_stores=true"), "uri: {uri}");
         assert!(uri.contains("no_addresses=true"), "uri: {uri}");
+        assert!(uri.contains("compact=true"), "uri: {uri}");
         drop(tx);
     }
 
@@ -1306,6 +1312,7 @@ mod tests {
         let result = card(
             &client,
             Some("Alice & Bob"),
+            false,
             false,
             false,
             false,
@@ -1555,6 +1562,60 @@ mod tests {
         assert!(
             fallback.contains("x0x agent card --no-addresses"),
             "{fallback}"
+        );
+    }
+
+    #[test]
+    fn card_link_reveal_note_decodes_compact_v3_links() {
+        use x0x_identity::card_wire::{
+            encode_v3_link, AgentCardWireV3, CardGroupWireV3, CardStoreWireV3, DmCapabilitiesWireV3,
+        };
+
+        let wire_with_addrs = AgentCardWireV3 {
+            display_name: "Alice".to_string(),
+            agent_id: [0x11; 32],
+            machine_id: [0x22; 32],
+            user_id: Some([0x33; 32]),
+            addresses: vec!["198.51.100.1:5483".to_string()],
+            groups: vec![CardGroupWireV3 {
+                name: "g".to_string(),
+                invite_link: "x0x://invite/abc".to_string(),
+            }],
+            stores: vec![CardStoreWireV3 {
+                name: "s".to_string(),
+                topic: "t".to_string(),
+            }],
+            created_at: 1_700_000_000,
+            dm_capabilities: Some(DmCapabilitiesWireV3 {
+                max_protocol_version: 2,
+                gossip_inbox: true,
+                kem_algorithm: "ML-KEM-768".to_string(),
+                max_envelope_bytes: 65_536,
+                kem_public_key: vec![0x44; 1184],
+                digest_support: true,
+            }),
+            agent_public_key: Some(vec![0x55; 32]),
+            signature: Some(vec![0x66; 64]),
+            owner_name: Some("Alice Owner".to_string()),
+            signature_scheme: Some("x0x.agent-card.v2.ml-dsa-65".to_string()),
+        };
+        let v3_link = encode_v3_link(&wire_with_addrs).expect("v3 link");
+        let note = card_link_reveal_note(&v3_link);
+        assert!(note.starts_with("Reveals:"), "{note}");
+        assert!(note.contains("user_id"), "{note}");
+        assert!(note.contains("dial addresses"), "{note}");
+        assert!(note.contains("group invites"), "{note}");
+        assert!(note.contains("store topics"), "{note}");
+
+        let mut wire_no_addrs = wire_with_addrs;
+        wire_no_addrs.addresses.clear();
+        wire_no_addrs.user_id = None;
+        let v3_no_addr_link = encode_v3_link(&wire_no_addrs).expect("v3 no-addr link");
+        let note_no_addr = card_link_reveal_note(&v3_no_addr_link);
+        assert!(!note_no_addr.contains("user_id"), "{note_no_addr}");
+        assert!(
+            note_no_addr.contains("dial addresses omitted"),
+            "{note_no_addr}"
         );
     }
 }

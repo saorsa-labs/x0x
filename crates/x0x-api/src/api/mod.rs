@@ -386,6 +386,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("include_local_addresses", false),
             RequestField::query("include_stores", false),
             RequestField::query("no_addresses", false),
+            RequestField::query("compact", false),
         ]),
     },
     EndpointDef {
@@ -407,6 +408,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::Fields(&[
             RequestField::query_derived("card", false),
             RequestField::query_derived("card_file", false),
+            RequestField::query("compact", false),
         ]),
     },
     EndpointDef {

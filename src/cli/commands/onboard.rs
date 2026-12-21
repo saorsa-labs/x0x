@@ -39,7 +39,12 @@ pub(crate) fn default_card_file_path(client: &DaemonClient) -> Result<PathBuf> {
 }
 
 /// `x0x onboard` — GET /onboard, print the install-and-join recipe.
-pub async fn run(client: &DaemonClient, json: bool, delivery: CardDelivery) -> Result<()> {
+pub async fn run(
+    client: &DaemonClient,
+    json: bool,
+    delivery: CardDelivery,
+    compact: bool,
+) -> Result<()> {
     client.ensure_running().await?;
     let (mode, file_path) = match &delivery {
         CardDelivery::File(Some(path)) => ("file", Some(path.clone())),
@@ -59,6 +64,9 @@ pub async fn run(client: &DaemonClient, json: bool, delivery: CardDelivery) -> R
             bail!("--card-file: {e}");
         }
         path.push_str(&format!("&card_file={name}"));
+    }
+    if compact {
+        path.push_str("&compact=true");
     }
     let mut resp = client.get(&path).await?;
     if resp["ok"].as_bool() != Some(true) {
@@ -179,7 +187,7 @@ mod tests {
         let client =
             DaemonClient::new_in(None, None, Some("tok"), dir.path(), OutputFormat::Text).unwrap();
 
-        run(&client, false, CardDelivery::File(None))
+        run(&client, false, CardDelivery::File(None), false)
             .await
             .expect("onboard run");
 

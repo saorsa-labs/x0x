@@ -411,6 +411,9 @@ pub(in crate::server) struct CardQuery {
     /// Omit dial addresses from the card (default: false).
     #[serde(default)]
     pub(in crate::server) no_addresses: bool,
+    /// Encode the shareable link in compact binary v3 format (default: false).
+    #[serde(default)]
+    pub(in crate::server) compact: bool,
 }
 
 /// Assemble observed and interface hints while keeping shared cards public-only.
@@ -876,13 +879,20 @@ pub(in crate::server) async fn get_agent_card(
         }
     }
 
-    let link = finish_signed_card(&state, &mut card, query.include_stores).await;
+    let link =
+        match finish_signed_card(&state, &mut card, query.include_stores, query.compact).await {
+            Ok(link) => link,
+            Err(e) => return bad_request(format!("failed to encode agent card: {e}")),
+        };
 
-    Json(serde_json::json!({
-        "ok": true,
-        "card": card,
-        "link": link,
-    }))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "card": card,
+            "link": link,
+        })),
+    )
 }
 
 /// Build the base identity card every card surface shares: identity ids,
@@ -943,7 +953,8 @@ pub(in crate::server) async fn finish_signed_card(
     state: &Arc<AppState>,
     card: &mut x0x::groups::card::AgentCard,
     include_stores: bool,
-) -> String {
+    compact: bool,
+) -> Result<String, String> {
     if include_stores {
         let stores: Vec<(String, x0x::KvStoreHandle)> = {
             let guard = state.kv_stores.read().await;
@@ -972,7 +983,11 @@ pub(in crate::server) async fn finish_signed_card(
         tracing::warn!("failed to sign agent card: {e}");
     }
 
-    card.to_link()
+    if compact {
+        card.to_link_v3()
+    } else {
+        Ok(card.to_link())
+    }
 }
 
 /// GET /.well-known/agent-card.json — A2A-compatible discovery card (ADR-0017).
@@ -1050,14 +1065,10 @@ pub(in crate::server) async fn import_agent_card(
         }
     };
 
-    // ADR-0017: reject tampered signed cards. A signed card whose signature
-    // fails verification (or whose embedded key does not match its agent_id)
-    // is dropped. Legacy unsigned cards (signature == None) remain importable
-    // for backward compatibility.
-    if card.signature.is_some() {
-        if let Err(e) = card.verify_signature() {
-            return bad_request(format!("agent card signature invalid: {e}"));
-        }
+    // Fail closed on unsigned, tampered, or mismatched-key cards across all
+    // encodings (legacy JSON and compact v3).
+    if let Err(e) = card.verify_signature() {
+        return bad_request(format!("agent card signature invalid: {e}"));
     }
 
     // Parse trust level — surface the FromStr error rather than silently
@@ -1204,17 +1215,12 @@ pub(in crate::server) async fn import_agent_card(
             .await;
     }
 
-    // ADR-0023 §4: agent cards are Replaceable — latest per agent id. Signed
-    // cards were verified above; legacy unsigned imports are recorded as a
-    // locally-accepted fact.
+    // ADR-0023 §4: agent cards are Replaceable — latest per agent id. Every
+    // imported card has already passed `verify_signature()` above.
     if let Some(history) = state.agent.history() {
         if let Ok(card_json) = serde_json::to_vec(&card) {
             let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
-            let provenance = if card.signature.is_some() {
-                x0x::history::Provenance::VerifiedEnvelope
-            } else {
-                x0x::history::Provenance::LocalAppDecrypt
-            };
+            let provenance = x0x::history::Provenance::VerifiedEnvelope;
             history.record(x0x::history::HistoryRecord {
                 msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &card_json),
                 scope: x0x::history::Scope::Dm(card.agent_id.clone()),

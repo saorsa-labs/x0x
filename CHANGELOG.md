@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Compact binary AgentCard v3 links (0.66, friend-invite Phase 2):** `x0x agent card --compact` and `x0x onboard --compact` (API: `GET /agent/card?compact=true`, `GET /onboard?compact=true`) mint `x0x://agent/<base64url>` links whose payload is a version byte `0x03` followed by a dedicated positional `postcard` struct with raw ids and keys (about 8.8 KB instead of about 20.9 KB). Decoders accept both legacy JSON links and v3 links, reject unknown version bytes, trailing bytes and oversized payloads, and the signature stays over the existing v1/v2 signable bytes. `POST /agent/card/import` verifies the signature on every format and rejects unsigned cards. JSON stays the default mint format in 0.66.
+
 ### Documentation
 
 - **Encrypted Spaces: document the web app vs CLI/MCP two-channel split (#2466):** `README.md` and `SKILL.md` now say that an encrypted Space (`private_secure`, `public_request_secure`) has two chat channels that do not see each other: the web app (`x0x gui`) encrypts with `POST /groups/:id/secure/encrypt` and publishes on the Space chat topic, while `x0x group send`, `x0x harness send` and `x0x mcp` use `POST /groups/:id/secure/send` and `GET /history`. Teams should pick one channel per encrypted Space. This matches the note already in `docs/api-reference.md` and `docs/primers/groups.md`. Docs only; moving the web app onto the secure channel is a separate decision.

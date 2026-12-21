@@ -14,6 +14,14 @@ use ant_quic::crypto::raw_public_keys::pqc::{
 };
 use ant_quic::MlDsaPublicKey;
 use serde::{Deserialize, Serialize};
+use x0x_identity::card_wire::{
+    decode_card_link_payload, decode_lower_hex_32, decode_lower_hex_vec, decode_v3_bytes,
+    encode_v3_bytes, encode_v3_link, DecodedCardPayload,
+};
+pub use x0x_identity::card_wire::{
+    AgentCardWireV3, CardGroupWireV3, CardStoreWireV3, DmCapabilitiesWireV3,
+    AGENT_CARD_LINK_PREFIX, AGENT_CARD_WIRE_V3, MAX_AGENT_CARD_DECODED_BYTES,
+};
 
 /// FROZEN: v1 bytes are exactly the pre-0036 encoding — see
 /// [`AgentCard::signable_bytes`].
@@ -33,7 +41,7 @@ pub const AGENT_CARD_SIGNATURE_SCHEME_V2: &str = "x0x.agent-card.v2.ml-dsa-65";
 /// Ownerless cards interoperate both ways.
 ///
 /// Contains everything someone needs to find and trust you on the network.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCard {
     /// Human-readable display name (e.g., "David", "alice-bot").
     pub display_name: String,
@@ -104,7 +112,7 @@ pub struct AgentCard {
 }
 
 /// A group reference inside an agent card.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardGroup {
     /// Group name.
     pub name: String,
@@ -113,7 +121,7 @@ pub struct CardGroup {
 }
 
 /// A store reference inside an agent card.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardStore {
     /// Store name.
     pub name: String,
@@ -147,7 +155,7 @@ impl AgentCard {
         }
     }
 
-    /// Encode this card as a shareable link.
+    /// Encode this card as a shareable JSON link (default format in v0.66).
     ///
     /// Format: `x0x://agent/<base64url(json)>`
     #[must_use]
@@ -155,27 +163,61 @@ impl AgentCard {
         let json = serde_json::to_string(self).unwrap_or_default();
         use base64::Engine;
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes());
-        format!("x0x://agent/{b64}")
+        format!("{AGENT_CARD_LINK_PREFIX}{b64}")
     }
 
-    /// Parse a card from a link string.
-    ///
-    /// Accepts `x0x://agent/<base64>` or raw base64.
+    /// Encode this card into compact version-prefixed postcard v3 bytes.
     ///
     /// # Errors
     ///
-    /// Returns an error if the link is malformed.
+    /// Returns an error if an ID or hex key field is not lossless lowercase hex
+    /// or if the encoded payload exceeds [`MAX_AGENT_CARD_DECODED_BYTES`].
+    pub fn to_v3_bytes(&self) -> std::result::Result<Vec<u8>, String> {
+        let wire = AgentCardWireV3::try_from(self)?;
+        encode_v3_bytes(&wire)
+    }
+
+    /// Decode an `AgentCard` from compact version-prefixed postcard v3 bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the version byte is not [`AGENT_CARD_WIRE_V3`], the
+    /// payload is oversized or malformed, or trailing bytes remain.
+    pub fn from_v3_bytes(bytes: &[u8]) -> std::result::Result<Self, String> {
+        let wire = decode_v3_bytes(bytes)?;
+        Self::try_from(wire)
+    }
+
+    /// Encode this card as a compact binary v3 shareable link.
+    ///
+    /// Format: `x0x://agent/<base64url(0x03 || postcard)>`
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if lossless v3 encoding fails.
+    pub fn to_link_v3(&self) -> std::result::Result<String, String> {
+        let wire = AgentCardWireV3::try_from(self)?;
+        encode_v3_link(&wire)
+    }
+
+    /// Parse a card from a link string (dual-decodes legacy JSON and postcard v3).
+    ///
+    /// Accepts `x0x://agent/<base64>` or raw base64, ignoring surrounding or
+    /// line-wrap whitespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the link is oversized, has an unknown version byte,
+    /// or fails JSON/postcard decoding.
     pub fn from_link(link: &str) -> std::result::Result<Self, String> {
-        let b64 = link.strip_prefix("x0x://agent/").unwrap_or(link).trim();
-
-        use base64::Engine;
-        let json_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(b64)
-            .map_err(|e| format!("invalid base64: {e}"))?;
-
-        let json_str = String::from_utf8(json_bytes).map_err(|e| format!("invalid UTF-8: {e}"))?;
-
-        serde_json::from_str(&json_str).map_err(|e| format!("invalid card JSON: {e}"))
+        match decode_card_link_payload(link)? {
+            DecodedCardPayload::Json(json_bytes) => {
+                let json_str =
+                    String::from_utf8(json_bytes).map_err(|e| format!("invalid UTF-8: {e}"))?;
+                serde_json::from_str(&json_str).map_err(|e| format!("invalid card JSON: {e}"))
+            }
+            DecodedCardPayload::V3(wire) => Self::try_from(*wire),
+        }
     }
 
     /// Get a short display string for this card.
@@ -370,6 +412,127 @@ impl AgentCard {
 fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     buf.extend_from_slice(bytes);
+}
+
+impl TryFrom<&AgentCard> for AgentCardWireV3 {
+    type Error = String;
+
+    fn try_from(card: &AgentCard) -> std::result::Result<Self, Self::Error> {
+        let agent_id = decode_lower_hex_32("agent_id", &card.agent_id)?;
+        let machine_id = decode_lower_hex_32("machine_id", &card.machine_id)?;
+        let user_id = card
+            .user_id
+            .as_deref()
+            .map(|uid| decode_lower_hex_32("user_id", uid))
+            .transpose()?;
+        let agent_public_key = card
+            .agent_public_key
+            .as_deref()
+            .map(|pk| decode_lower_hex_vec("agent_public_key", pk))
+            .transpose()?;
+        let signature = card
+            .signature
+            .as_deref()
+            .map(|sig| decode_lower_hex_vec("signature", sig))
+            .transpose()?;
+        let dm_capabilities = card
+            .dm_capabilities
+            .as_ref()
+            .map(|caps| {
+                let max_envelope_bytes = u64::try_from(caps.max_envelope_bytes)
+                    .map_err(|e| format!("invalid max_envelope_bytes: {e}"))?;
+                Ok::<DmCapabilitiesWireV3, String>(DmCapabilitiesWireV3 {
+                    max_protocol_version: caps.max_protocol_version,
+                    gossip_inbox: caps.gossip_inbox,
+                    kem_algorithm: caps.kem_algorithm.clone(),
+                    max_envelope_bytes,
+                    kem_public_key: caps.kem_public_key.clone(),
+                    digest_support: caps.digest_support,
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            display_name: card.display_name.clone(),
+            agent_id,
+            machine_id,
+            user_id,
+            addresses: card.addresses.clone(),
+            groups: card
+                .groups
+                .iter()
+                .map(|g| CardGroupWireV3 {
+                    name: g.name.clone(),
+                    invite_link: g.invite_link.clone(),
+                })
+                .collect(),
+            stores: card
+                .stores
+                .iter()
+                .map(|s| CardStoreWireV3 {
+                    name: s.name.clone(),
+                    topic: s.topic.clone(),
+                })
+                .collect(),
+            created_at: card.created_at,
+            dm_capabilities,
+            agent_public_key,
+            signature,
+            owner_name: card.owner_name.clone(),
+            signature_scheme: card.signature_scheme.clone(),
+        })
+    }
+}
+
+impl TryFrom<AgentCardWireV3> for AgentCard {
+    type Error = String;
+
+    fn try_from(wire: AgentCardWireV3) -> std::result::Result<Self, Self::Error> {
+        let dm_capabilities = wire
+            .dm_capabilities
+            .map(|caps| {
+                let max_envelope_bytes = usize::try_from(caps.max_envelope_bytes)
+                    .map_err(|e| format!("max_envelope_bytes overflows usize: {e}"))?;
+                Ok::<crate::dm::DmCapabilities, String>(crate::dm::DmCapabilities {
+                    max_protocol_version: caps.max_protocol_version,
+                    gossip_inbox: caps.gossip_inbox,
+                    kem_algorithm: caps.kem_algorithm,
+                    max_envelope_bytes,
+                    kem_public_key: caps.kem_public_key,
+                    digest_support: caps.digest_support,
+                    application_registry: crate::dm::CapabilityRegistry::default(),
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            display_name: wire.display_name,
+            agent_id: hex::encode(wire.agent_id),
+            machine_id: hex::encode(wire.machine_id),
+            user_id: wire.user_id.map(hex::encode),
+            addresses: wire.addresses,
+            groups: wire
+                .groups
+                .into_iter()
+                .map(|g| CardGroup {
+                    name: g.name,
+                    invite_link: g.invite_link,
+                })
+                .collect(),
+            stores: wire
+                .stores
+                .into_iter()
+                .map(|s| CardStore {
+                    name: s.name,
+                    topic: s.topic,
+                })
+                .collect(),
+            created_at: wire.created_at,
+            dm_capabilities,
+            agent_public_key: wire.agent_public_key.map(hex::encode),
+            signature: wire.signature.map(hex::encode),
+            owner_name: wire.owner_name,
+            signature_scheme: wire.signature_scheme,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -812,5 +975,365 @@ mod tests {
             "the true bit appends one byte"
         );
         assert_ne!(frozen, full);
+    }
+
+    fn deterministic_keypair(seed: [u8; 32]) -> AgentKeypair {
+        use fips204::traits::{KeyGen, SerDes};
+        let (pk, sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
+        AgentKeypair::from_bytes(&pk.into_bytes(), &sk.into_bytes()).expect("seeded keypair")
+    }
+
+    fn sample_full_signed_card(with_owner: bool) -> (AgentKeypair, AgentCard) {
+        let kp = deterministic_keypair([0x42; 32]);
+        let mut card = AgentCard::new(
+            "Alice".to_string(),
+            &kp.agent_id(),
+            &hex::encode([0x24u8; 32]),
+        );
+        card.created_at = 1_735_000_000;
+        card.user_id = Some(hex::encode([0x55u8; 32]));
+        card.addresses = vec![
+            "203.0.113.7:5483".to_string(),
+            "[2001:db8::7]:5483".to_string(),
+        ];
+        card.groups.push(CardGroup {
+            name: "core-dev".to_string(),
+            invite_link: "x0x://invite/abc123def456".to_string(),
+        });
+        card.stores.push(CardStore {
+            name: "notes".to_string(),
+            topic: "app/public-notes".to_string(),
+        });
+        let kem_key: Vec<u8> = (0..1184u16).map(|i| (i % 251) as u8).collect();
+        let mut caps = crate::dm::DmCapabilities::v2_durable_gossip_ready(kem_key);
+        caps.application_registry = crate::dm::CapabilityRegistry::default();
+        card.dm_capabilities = Some(caps);
+        if with_owner {
+            card.owner_name = Some("Alice Example".to_string());
+        }
+        card.sign(&kp).expect("sign card");
+        (kp, card)
+    }
+
+    #[test]
+    fn v3_roundtrip_json_equality_v1_and_v2() {
+        for with_owner in [false, true] {
+            let (_kp, mut card) = sample_full_signed_card(with_owner);
+            if !with_owner {
+                if let Some(caps) = card.dm_capabilities.as_mut() {
+                    caps.digest_support = false;
+                }
+            }
+            let json_link = card.to_link();
+            let v3_link = card.to_link_v3().expect("encode v3 link");
+
+            let from_json = AgentCard::from_link(&json_link).expect("decode json link");
+            let from_v3 = AgentCard::from_link(&v3_link).expect("decode v3 link");
+            assert_eq!(from_v3, from_json);
+            assert_eq!(from_v3, card);
+            assert_eq!(from_v3.signable_bytes(), card.signable_bytes());
+            assert_eq!(from_v3.signable_bytes_v2(), card.signable_bytes_v2());
+            from_v3
+                .verify_signature()
+                .expect("v3 decoded card verifies");
+
+            let transcoded_v3 = from_json.to_link_v3().expect("transcode to v3");
+            assert_eq!(transcoded_v3, v3_link);
+            let back_to_json = AgentCard::from_link(&transcoded_v3)
+                .expect("decode transcoded")
+                .to_link();
+            assert_eq!(
+                AgentCard::from_link(&back_to_json).expect("decode back_to_json"),
+                card
+            );
+
+            let cli_json =
+                x0x_identity::card_wire::decode_card_link_json(&v3_link).expect("cli json");
+            let expected_json = serde_json::to_value(&card).expect("card json value");
+            assert_eq!(cli_json, expected_json);
+        }
+
+        let mut minimal =
+            AgentCard::new("Min".to_string(), &agent(0x11), &hex::encode([0x22u8; 32]));
+        minimal.created_at = 1_700_000_001;
+        minimal.dm_capabilities = None;
+        let min_v3 = minimal.to_link_v3().expect("minimal v3");
+        let min_decoded = AgentCard::from_link(&min_v3).expect("decode minimal v3");
+        assert_eq!(min_decoded, minimal);
+        assert_eq!(
+            x0x_identity::card_wire::decode_card_link_json(&min_v3),
+            Some(serde_json::to_value(&minimal).expect("minimal json"))
+        );
+    }
+
+    #[test]
+    fn v3_size_is_substantially_smaller_than_json() {
+        let kp = deterministic_keypair([0x77; 32]);
+        let mut card = AgentCard::new(
+            "Alice".to_string(),
+            &kp.agent_id(),
+            &hex::encode([0x88u8; 32]),
+        );
+        card.created_at = 1_735_000_000;
+        card.addresses = vec!["203.0.113.7:5483".to_string()];
+        card.dm_capabilities = Some(crate::dm::DmCapabilities::v2_durable_gossip_ready(vec![
+            0xAB;
+            1184
+        ]));
+        card.sign(&kp).expect("sign");
+
+        let json_link = card.to_link();
+        let v3_link = card.to_link_v3().expect("v3 link");
+        let v3_bytes = card.to_v3_bytes().expect("v3 bytes");
+
+        eprintln!(
+            "measured AgentCard link sizes: json={} bytes, v3={} bytes (raw v3={} bytes, delta={:.1}%)",
+            json_link.len(),
+            v3_link.len(),
+            v3_bytes.len(),
+            ((v3_link.len() as f64 - json_link.len() as f64) / json_link.len() as f64) * 100.0
+        );
+
+        assert_eq!(v3_bytes[0], AGENT_CARD_WIRE_V3);
+        assert!(
+            json_link.len() > 19_000,
+            "expected ~20.7 KB JSON link, got {}",
+            json_link.len()
+        );
+        assert!(
+            v3_link.len() < 9_500,
+            "expected ~8.7 KB v3 link, got {}",
+            v3_link.len()
+        );
+        assert!(
+            v3_link.len() * 2 < json_link.len(),
+            "v3 link ({}) must be >50% smaller than JSON link ({})",
+            v3_link.len(),
+            json_link.len()
+        );
+    }
+
+    #[test]
+    fn v3_tamper_detection_and_trailing_bytes_rejected() {
+        use base64::Engine as _;
+
+        let (_kp, card) = sample_full_signed_card(true);
+        let orig_bytes = card.to_v3_bytes().expect("v3 bytes");
+
+        for idx in (1..orig_bytes.len()).step_by(97) {
+            let mut tampered = orig_bytes.clone();
+            tampered[idx] ^= 0x01;
+            let link = format!(
+                "{AGENT_CARD_LINK_PREFIX}{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&tampered)
+            );
+            if let Ok(decoded) = AgentCard::from_link(&link) {
+                assert!(
+                    decoded.verify_signature().is_err(),
+                    "byte flip at offset {idx} must invalidate signature or fail decode"
+                );
+            }
+        }
+
+        // ADR-0085 / A15: trailing bytes must fail closed (exact body consumption).
+        let mut with_trailing = orig_bytes;
+        with_trailing.push(0x00);
+        let err = AgentCard::from_v3_bytes(&with_trailing).expect_err("trailing byte rejected");
+        assert!(err.contains("trailing"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn v3_unknown_version_and_truncated_postcard_rejected() {
+        use base64::Engine as _;
+
+        let (_kp, card) = sample_full_signed_card(false);
+        let valid = card.to_v3_bytes().expect("v3 bytes");
+
+        for bad_ver in [0x00u8, 0x01, 0x02, 0x04, 0x5B, 0x7A, 0xFF] {
+            let mut payload = valid.clone();
+            payload[0] = bad_ver;
+            let err_bytes = AgentCard::from_v3_bytes(&payload).expect_err("bad version");
+            assert!(
+                err_bytes.contains("unsupported agent card version byte"),
+                "{err_bytes}"
+            );
+            let link = format!(
+                "{AGENT_CARD_LINK_PREFIX}{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&payload)
+            );
+            let err_link = AgentCard::from_link(&link).expect_err("bad version link");
+            assert!(
+                err_link.contains("unsupported agent card version byte"),
+                "{err_link}"
+            );
+        }
+
+        assert!(AgentCard::from_v3_bytes(&[]).is_err());
+        assert!(AgentCard::from_link("").is_err());
+        assert!(AgentCard::from_link("x0x://agent/   ").is_err());
+        for cut in (0..valid.len()).step_by(31) {
+            assert!(
+                AgentCard::from_v3_bytes(&valid[..cut]).is_err(),
+                "truncated v3 prefix of len {cut} must fail"
+            );
+        }
+        assert!(
+            AgentCard::from_v3_bytes(&valid[..valid.len() - 1]).is_err(),
+            "1-byte short v3 payload must fail"
+        );
+
+        let oversized = vec![AGENT_CARD_WIRE_V3; MAX_AGENT_CARD_DECODED_BYTES + 1];
+        assert!(AgentCard::from_v3_bytes(&oversized).is_err());
+        let oversized_link = format!(
+            "{AGENT_CARD_LINK_PREFIX}{}",
+            "A".repeat(x0x_identity::card_wire::MAX_AGENT_CARD_B64_BYTES + 1)
+        );
+        assert!(AgentCard::from_link(&oversized_link).is_err());
+    }
+
+    #[test]
+    fn v3_whitespace_wrapped_and_raw_b64_links_decode() {
+        let (_kp, card) = sample_full_signed_card(true);
+        let link = card.to_link_v3().expect("v3 link");
+        let raw_b64 = link.strip_prefix(AGENT_CARD_LINK_PREFIX).expect("prefix");
+
+        let from_raw = AgentCard::from_link(raw_b64).expect("raw v3 b64");
+        assert_eq!(from_raw, card);
+
+        let wrapped_b64: String = raw_b64
+            .as_bytes()
+            .chunks(76)
+            .map(|c| std::str::from_utf8(c).expect("ascii"))
+            .collect::<Vec<_>>()
+            .join("\r\n  ");
+        let wrapped_link = format!("  \n\t{AGENT_CARD_LINK_PREFIX}{wrapped_b64}\r\n ");
+        let from_wrapped = AgentCard::from_link(&wrapped_link).expect("wrapped v3 link");
+        assert_eq!(from_wrapped, card);
+        from_wrapped
+            .verify_signature()
+            .expect("wrapped v3 card verifies");
+    }
+
+    #[test]
+    fn v3_decoder_handles_random_and_mutated_bytes_without_panic() {
+        use base64::Engine as _;
+
+        // Adversarial huge-varint prefixes claiming multi-gigabyte slices/vecs.
+        let adversarial: &[&[u8]] = &[
+            &[AGENT_CARD_WIRE_V3, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F],
+            &[AGENT_CARD_WIRE_V3, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F],
+            &[
+                AGENT_CARD_WIRE_V3,
+                0x80,
+                0x80,
+                0x80,
+                0x80,
+                0x80,
+                0x80,
+                0x80,
+                0x80,
+                0x80,
+                0x02,
+            ],
+        ];
+        for sample in adversarial {
+            assert!(AgentCard::from_v3_bytes(sample).is_err());
+            let link = format!(
+                "{AGENT_CARD_LINK_PREFIX}{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sample)
+            );
+            assert!(AgentCard::from_link(&link).is_err());
+            assert!(x0x_identity::card_wire::decode_card_link_json(&link).is_none());
+        }
+
+        // Deterministic xorshift64 random and mutated corpus (2,048 inputs).
+        let (_kp, card) = sample_full_signed_card(true);
+        let base = card.to_v3_bytes().expect("v3 bytes");
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for i in 0..2048usize {
+            let buf = if i.is_multiple_of(2) {
+                let len = (next_u64() as usize) % 512;
+                let mut v = Vec::with_capacity(len + 1);
+                if i.is_multiple_of(4) {
+                    v.push(AGENT_CARD_WIRE_V3);
+                }
+                for _ in 0..len {
+                    v.push(next_u64() as u8);
+                }
+                v
+            } else {
+                let cut = (next_u64() as usize) % base.len();
+                let mut v = base[..cut].to_vec();
+                if !v.is_empty() {
+                    let pos = (next_u64() as usize) % v.len();
+                    v[pos] ^= (next_u64() as u8) | 1;
+                }
+                v
+            };
+
+            let _ = AgentCard::from_v3_bytes(&buf);
+            let link = format!(
+                "{AGENT_CARD_LINK_PREFIX}{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&buf)
+            );
+            let _ = AgentCard::from_link(&link);
+            let _ = x0x_identity::card_wire::decode_card_link_json(&link);
+        }
+    }
+
+    #[test]
+    fn v3_golden_vector_decodes_verifies_and_reencodes_identically() {
+        use base64::Engine as _;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/agent_card_v3_golden.bin");
+        let golden = std::fs::read(&path).unwrap_or_else(|e| {
+            panic!("missing golden fixture at {}: {e}", path.display());
+        });
+        assert_eq!(golden[0], AGENT_CARD_WIRE_V3);
+
+        let decoded = AgentCard::from_v3_bytes(&golden).expect("decode golden v3 bytes");
+        decoded
+            .verify_signature()
+            .expect("golden v3 card ML-DSA-65 signature verifies");
+        assert_eq!(decoded.display_name, "Alice");
+        assert_eq!(decoded.owner_name.as_deref(), Some("Alice Example"));
+        assert_eq!(
+            decoded.signature_scheme.as_deref(),
+            Some(AGENT_CARD_SIGNATURE_SCHEME_V2)
+        );
+        assert_eq!(decoded.created_at, 1_735_000_000);
+        assert_eq!(
+            decoded.addresses,
+            vec![
+                "203.0.113.7:5483".to_string(),
+                "[2001:db8::7]:5483".to_string()
+            ]
+        );
+        assert_eq!(decoded.groups.len(), 1);
+        assert_eq!(decoded.stores.len(), 1);
+        assert_eq!(
+            decoded
+                .dm_capabilities
+                .as_ref()
+                .map(|c| c.kem_public_key.len()),
+            Some(1184)
+        );
+
+        let reencoded = decoded.to_v3_bytes().expect("re-encode golden card");
+        assert_eq!(reencoded, golden);
+
+        let link = format!(
+            "{AGENT_CARD_LINK_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&golden)
+        );
+        assert_eq!(AgentCard::from_link(&link).expect("decode link"), decoded);
     }
 }
