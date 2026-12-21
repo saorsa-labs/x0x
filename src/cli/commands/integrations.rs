@@ -107,7 +107,7 @@ Reply via `x0x harness send --as <label> <peer> <msg>`.
 - Another owner's agent: `x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> <message>`. `x0x harness send` reaches local/room peers only, so never use it to answer another owner. A plain `x0x direct send <agent_id> <message>` reaches the other daemon's inbox but never wakes their agent.
 - If the printed reply line above suggests `x0x harness send` for a `[FOREIGN/UNTRUSTED]` message, use `x0x harness dm` instead.
 - A `known` contact's cross-owner DMs wait as DM requests until your human approves. Your human can accept a request, issue `x0x grant dm` (messages only; no wake unless a harness is named), or raise trust to `trusted` (which also lets that contact wake harnesses). Only your human decides trust: never raise it yourself.
-- New messages are pushed to your session by the x0x hook. Do not poll the inbox in a loop and do not ask your human to keep checking; answer each message when it arrives, in plain words your human can read.
+- Do not poll the inbox in a loop and do not ask your human to keep checking; answer each message when it reaches your session, in plain words your human can read.
 
 ## Cards & Requests (State-Changing)
 
@@ -1508,45 +1508,25 @@ fn apply_mcp(
     Ok(rep)
 }
 
-/// Notice emitted when a Claude artifact was installed or updated during this
-/// run while Claude Desktop is open.
-pub(crate) const CLAUDE_DESKTOP_RESTART_NOTICE: &str = "Claude Desktop is running. Quit and reopen Claude Desktop once so it loads the new x0x message hook and skill; new x0x messages then show up without asking it to check.";
+pub(crate) const CLAUDE_DESKTOP_RESTART_NOTICE: &str = "Claude Desktop is running. Quit and reopen Claude Desktop once to load the new x0x skill/MCP configuration.";
 
-/// Hint emitted on `--yes` / non-interactive plan-only runs when Claude
-/// integration was skipped for no consent while Claude Desktop is running.
-pub(crate) const CLAUDE_DESKTOP_INTEGRATE_HINT: &str = "Claude Desktop is running, and Claude integration was not fully installed in this plan-only run. Run interactive `x0x setup` or `x0x setup --integrate claude`, then quit and reopen Claude Desktop once to load it.";
+pub(crate) const CLAUDE_DESKTOP_INTEGRATE_HINT: &str = "Claude Desktop is running, and Claude integration was not fully installed in this plan-only run. Run `x0x setup --integrate claude --yes`, or `x0x setup` in an interactive terminal, then quit and reopen Claude Desktop once to load it.";
 
-/// True when a process-list line (one executable path per line, as printed by
-/// macOS `ps -axo comm=`) belongs to the Claude Desktop app. A bare `claude` or
-/// `claude.exe` never matches: the Claude Code CLI uses the same names, so only
-/// a path identifies Claude Desktop.
+/// Only the app bundle path identifies Claude Desktop: the Claude Code CLI uses
+/// the same executable names.
 fn process_line_is_claude_desktop(line: &str) -> bool {
-    let line = line.trim().trim_matches('"');
-    if line.is_empty() {
-        return false;
-    }
-    let lower = line.to_ascii_lowercase();
-    if lower.contains(".app/") || lower.ends_with(".app") {
-        // Case-sensitive: the Claude Code CLI ships in a lowercase `claude.app`.
-        return line.contains("/Claude.app/") || line.ends_with("/Claude.app");
-    }
-    let base = lower
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(lower.as_str())
-        .trim_end_matches(".exe");
-    base == "claude" && (lower.contains("anthropicclaude") || lower.contains("claude-desktop"))
+    let line = line.trim();
+    // Case-sensitive: the Claude Code CLI ships in a lowercase `claude.app`.
+    line.contains("/Claude.app/") || line.ends_with("/Claude.app")
 }
 
-/// Pure check over process-list output.
 pub(crate) fn process_list_has_claude_desktop(list: &str) -> bool {
     list.lines().any(process_line_is_claude_desktop)
 }
 
-/// Lists running processes on macOS, one executable path per line. Subprocess
-/// errors and other platforms return `None`: Linux `ps -axo comm=` truncates to
-/// 15 chars without paths, and Windows `tasklist` prints bare image names, which
-/// cannot tell Claude Desktop from the Claude Code CLI (both `claude.exe`).
+/// Only macOS is supported: Linux `ps -axo comm=` truncates to 15 chars without
+/// paths, and Windows `tasklist` prints bare image names, which cannot tell
+/// Claude Desktop from the Claude Code CLI (both `claude.exe`).
 fn list_running_processes() -> Option<String> {
     #[cfg(not(all(not(test), target_os = "macos")))]
     {
@@ -1568,13 +1548,10 @@ fn list_running_processes() -> Option<String> {
 
 #[cfg(test)]
 thread_local! {
-    /// Test override for Claude Desktop detection (`None`: use the real check).
     static CLAUDE_DESKTOP_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// Whether the Claude Desktop app is running right now (macOS only; returns
-/// `false` on other platforms).
 pub(crate) fn claude_desktop_running() -> bool {
     #[cfg(test)]
     if let Some(v) = CLAUDE_DESKTOP_TEST_OVERRIDE.with(|c| c.get()) {
@@ -2891,15 +2868,14 @@ mod tests {
     fn claude_desktop_detection_matches_desktop_app_only() {
         let mac = "/Applications/Claude.app/Contents/MacOS/Claude\n/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper\n/usr/local/bin/claude\n";
         assert!(process_list_has_claude_desktop(mac));
-        assert!(process_list_has_claude_desktop(
-            "C:\\Users\\alice\\AppData\\Local\\AnthropicClaude\\claude.exe"
-        ));
         for other in [
             "/usr/local/bin/claude",
             "claude",
             "claude.exe",
             "\"claude.exe\"",
             "C:\\Users\\alice\\.local\\bin\\claude.exe",
+            "C:\\Users\\alice\\AppData\\Local\\AnthropicClaude\\claude.exe",
+            "/opt/claude-desktop/bin/claude",
             "/Users/alice/claude/claude",
             "/Users/alice/Library/Application Support/Claude/claude-code/2.1.0/claude.app/Contents/MacOS/claude",
             "/Applications/Codex.app/Contents/MacOS/Codex",
@@ -2912,6 +2888,10 @@ mod tests {
 
     #[test]
     fn claude_desktop_notice_tracks_actual_install_and_plan_only_hint() {
+        assert!(CLAUDE_DESKTOP_RESTART_NOTICE.contains("skill/MCP configuration"));
+        assert!(!CLAUDE_DESKTOP_RESTART_NOTICE.contains("hook"));
+        assert!(CLAUDE_DESKTOP_INTEGRATE_HINT.contains("`x0x setup --integrate claude --yes`"));
+
         let has_restart = |o: &ApplyOutcome| {
             o.next_steps
                 .iter()
@@ -2923,8 +2903,6 @@ mod tests {
                 .any(|s| s == CLAUDE_DESKTOP_INTEGRATE_HINT)
         };
 
-        // Plan-only (--yes / non-interactive) never claims skill/hook installed;
-        // it emits the integrate hint when Claude was skipped while Desktop runs.
         let rig = Rig::new(&["claude"]);
         let yes = setup::Options {
             yes: true,
@@ -2951,7 +2929,6 @@ mod tests {
         }
         assert!(!rig.p(".claude/skills/x0x/SKILL.md").exists());
 
-        // Full path: declining consent skips Claude -> no restart notice.
         {
             let _g = set_claude_desktop(true);
             let out = rig.run(
@@ -2962,22 +2939,18 @@ mod tests {
             assert!(!has_restart(&out), "next_steps: {:?}", out.next_steps);
         }
 
-        // Full path: fresh Claude install with Desktop running -> restart notice.
         let add = claude_runner(rig.p(".claude.json"), rig.x0x(), true);
         {
             let _g = set_claude_desktop(true);
             let out = rig.ok(&["claude"], &add);
             assert!(has_restart(&out), "next_steps: {:?}", out.next_steps);
-            // Re-run when Claude is already present (unchanged) -> no notice.
             let rerun = rig.ok(&["claude"], &add);
             assert!(!has_restart(&rerun), "next_steps: {:?}", rerun.next_steps);
-            // Plan-only run when already present -> no integrate hint either.
             let plan = rig.run(&yes, false, &mut FakePrompter::default());
             assert!(!has_restart(&plan), "next_steps: {:?}", plan.next_steps);
             assert!(!has_hint(&plan), "next_steps: {:?}", plan.next_steps);
         }
 
-        // Full path: Claude installed when Desktop is NOT running -> no notice.
         let rig_off = Rig::new(&["claude"]);
         {
             let _g = set_claude_desktop(false);
@@ -2988,7 +2961,6 @@ mod tests {
             assert!(!has_restart(&out), "next_steps: {:?}", out.next_steps);
         }
 
-        // Full path: Claude integration leaves everything untouched/failed -> no notice.
         let rig_fail = Rig::new(&["claude"]);
         rig_fail.write(".claude/skills/x0x/SKILL.md", "foreign skill");
         let fail_r = FakeCliRunner::with(|_| Ok(ExitStatus::from_raw(1 << 8)));
@@ -2998,7 +2970,6 @@ mod tests {
             assert!(!has_restart(&out), "next_steps: {:?}", out.next_steps);
         }
 
-        // Full path: installing a non-Claude tool while Desktop runs -> no notice.
         let rig_other = Rig::new(&["gemini"]);
         {
             let _g = set_claude_desktop(true);

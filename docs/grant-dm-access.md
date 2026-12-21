@@ -115,7 +115,7 @@ Override these at enrolment with `x0x harness enrol --max-wakes-per-hour <N> --m
 
 ### Backing up a phrase-less owner key
 
-A random `user.key` (created without a recovery phrase) has no 24-word recovery phrase, and one cannot be added to it later. Back up `~/.x0x/user.key` (mode `600`) yourself, for example by copying it to a private encrypted drive; to use that identity on another computer, copy the backup there and run `x0x user-id adopt`. Agents never read, copy or print `user.key`.
+A random `user.key` (created without a recovery phrase) has no 24-word recovery phrase, and one cannot be added to it later. Back up `~/.x0x/user.key` (mode `600`) yourself, for example by copying it to a private encrypted drive; to use that identity on another computer, stop `x0xd` there first (`x0x stop`, then wait for it to exit), copy the backup there (mode `600`) and run `x0x user-id adopt <BACKUP_FILE>`. Agents never read, copy or print `user.key`.
 
 ## Optional local fallback: trust
 
