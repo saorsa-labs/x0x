@@ -114,6 +114,7 @@ pub mod dm_requests;
 pub mod owner_sync;
 pub mod owner_trust;
 pub mod share_grant;
+pub mod user_trust;
 
 pub mod announce_blob;
 /// V3 identity announcement (L3 slimming — merged + digest, self-verifying).
