@@ -148,7 +148,7 @@ echo "STEP2 OK"
 )
 ```
 
-On a 404 or a checksum mismatch, stop and try no other URL (`LC_ALL=C` keeps the checksum tool's `OK` in English regardless of locale). If the installer's own checks fail it installs nothing; do not retry it. When `gpg` is present, the installer verifies the release against the pinned Saorsa Labs GPG key (`CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29`); on Linux without `gpg` it skips the GPG check and prints a warning: keep it for the report (reference, "Installer checks").
+On a 404 or a checksum mismatch, stop and try no other URL (`LC_ALL=C` keeps the checksum tool's `OK` in English regardless of locale). If the installer's own checks fail it installs nothing; do not retry it. When `gpg` is present, the installer verifies the release against the pinned Saorsa Labs GPG key (`CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29`). On macOS `gpg` is optional (`brew install gnupg` if wanted): the Apple Developer ID `codesign` check verifies the binaries there, so a "gpg not found; skipping GPG check" note on macOS is normal and not a warning for the person. On Linux without `gpg` it skips the GPG check and prints a warning: keep it for the report (reference, "Installer checks").
 
 If x0x was already installed in `$HOME/.local/bin` and step 0 said the daemon is not running, run `X0X="$HOME/.local/bin/x0x"; "$X0X" start` once, wait about 5 seconds (`sleep 5`), and run `X0X="$HOME/.local/bin/x0x"; "$X0X" health` again. Then `X0X="$HOME/.local/bin/x0x"; "$X0X" --version` and `X0X="$HOME/.local/bin/x0x"; "$X0X" health` must answer; report FAILED only if `health` still does not answer.
 
@@ -160,15 +160,22 @@ Autostart: skip this with **no systemd** (with no systemd, after a future reboot
 
 ## Step 4: Run `x0x setup`
 
-Build `<AGENT_FLAGS>`: `--agent <YOUR_AGENT>` (if you are a supported assistant) plus one `--agent <name>` per other supported assistant picked in step 1 — including a single other supported assistant included by default unless the person said not to. Never run setup without `--agent` flags (it would enrol every assistant it finds). Skip step 4 and record "no agent enrolled" only if `<AGENT_FLAGS>` is empty (no supported `<YOUR_AGENT>` and no default or chosen pick). Every run of step 4, re-runs included, starts with a fresh dry run and a fresh yes.
+Build `<AGENT_FLAGS>`: `--agent <YOUR_AGENT>` (if you are a supported assistant) plus one `--agent <name>` per other supported assistant picked in step 1 — including a single other supported assistant included by default unless the person said not to. Never run setup without `--agent` flags (it would enrol every assistant it finds). Skip step 4 and record "no agent enrolled" only if `<AGENT_FLAGS>` is empty (no supported `<YOUR_AGENT>` and no default or chosen pick).
 
-1. Run `X0X="$HOME/.local/bin/x0x"; "$X0X" setup --dry-run <AGENT_FLAGS>`. An "invalid user identity file ... No such file or directory" message on a fresh machine is expected (setup creates the key), not a failure. If the output starts with "Everything is in place.", nothing needs changing: go to step 5.
+Build `<OWNER_FLAGS>` to make the owner choice explicit from the upfront check-in in step 1 (first run `[ -e "$HOME/.x0x/user.key" ] && echo "owner key: present" || echo "owner key: none"`):
+
+- If `~/.x0x/user.key` already exists on this computer (for example on a re-run): `<OWNER_FLAGS>` is empty (setup uses the existing key; `--new-owner` refuses when a key is already present).
+- Otherwise, tie `<OWNER_FLAGS>` to the answer from the step 1 check-in: `--new-owner --no-recovery-phrase` for a first computer with no recoverable owner (so no recovery phrase is printed into chat), or `--recover` for an existing owner (interactive terminal recovery; remember step 1 stops before step 2 when the person already uses x0x on another computer, and never ask for or accept a recovery phrase in chat).
+
+Every run of step 4, re-runs included, starts with a fresh dry run and a fresh yes.
+
+1. Run `X0X="$HOME/.local/bin/x0x"; "$X0X" setup --dry-run <OWNER_FLAGS> <AGENT_FLAGS>` (for example `--new-owner --no-recovery-phrase` on a fresh first computer, `--recover` for an existing owner, or omitted when `~/.x0x/user.key` already exists). An "invalid user identity file ... No such file or directory" message on a fresh machine is expected (setup creates the key), not a failure. If the output starts with "Everything is in place.", nothing needs changing: go to step 5.
 
    Otherwise ask ONE closed yes/no question that lists, in plain words and from the real output, what setup will do: each assistant connected, how many settings files change, whether x0x restarts, whether a new secret is created, and the test message. Offer the full output. The yes from step 1 does not cover this. Continue only on a new, clear yes. On no, skip to step 7 and record "setup not run: the person said no". After the yes, ask nothing more until the report.
 
-2. Only then run `X0X="$HOME/.local/bin/x0x"; "$X0X" setup --yes --json <AGENT_FLAGS>` (JSON on stdout, progress on stderr). Never pass `--yes` earlier. Never pass `--no-auto-wake`, `--no-hooks` or `--no-test`. It does not pause for the key backup: record whether it created a key and offer the backup in the report.
+2. Only then run `X0X="$HOME/.local/bin/x0x"; "$X0X" setup --yes --json <OWNER_FLAGS> <AGENT_FLAGS>` (with the same `<OWNER_FLAGS>`: `--new-owner --no-recovery-phrase` for a first computer with no recoverable owner, `--recover` for an existing owner, or omitted when `~/.x0x/user.key` already exists; JSON on stdout, progress on stderr). Never pass `--yes` earlier. Never pass `--no-auto-wake`, `--no-hooks` or `--no-test`. It does not pause for the key backup: record whether it created a key and offer the backup in the report.
 
-Record `agents` and `test_message.delivered` from the JSON. If setup added a hook, tell the person: "Please restart <assistant name> after we're done, so it picks up the change."
+Record `agents` and `test_message.delivered` from the JSON. If setup added a hook, tell the person: "Please restart <assistant name> after we're done, so it picks up the change." For Claude Desktop's Code tab, the hook in `~/.claude/settings.json` only loads when Claude Code starts, so the person must quit and reopen Claude Desktop (not just start a new chat) for incoming-message hooks to work.
 
 ## Step 5: Check the agents
 
@@ -198,7 +205,7 @@ Only if step 6 ran, check for a reply (if step 6 was skipped, skip the inbox che
 - **PARTIAL**: every step that ran succeeded, but something is missing or incomplete (no supported assistant — say x0x can connect Claude Code, Gemini CLI, Antigravity and Grok — no second agent, not delivered, daemon not running because step 2 was skipped for an install in another place, health status `degraded`, second computer already uses x0x, another install). Wording: reference, "Partial results".
 - **FAILED**: "I couldn't finish installing x0x. This step failed: <plain step name>. The error was: <the exact error message>. Nothing important was lost. Want me to try again?" Quote the error; add no guessed cause.
 
-WORKING: "All done: x0x is installed and working, and your assistants can message each other. Please restart <assistant name> so it picks up the change." With **no systemd** add "It won't start by itself after a restart; just ask me to start it." If the installer skipped the GPG check (Linux without `gpg`), add to any result: "One extra safety check on the download couldn't run, because a tool it needs isn't installed on this computer. The basic check passed."
+WORKING: "All done: x0x is installed and working, and your assistants can message each other. Please restart <assistant name> so it picks up the change." (When Claude was connected, add: "If you use Claude in Claude Desktop's Code tab, please quit and reopen Claude Desktop — starting a new chat alone won't load the update.") With **no systemd** add "It won't start by itself after a restart; just ask me to start it." If the installer skipped the GPG check on Linux (Linux without `gpg` — do not say this on macOS, where Apple's Developer ID check verified the binaries), add to any result: "One extra safety check on the download couldn't run, because a tool it needs isn't installed on this computer. The basic check passed."
 
 If setup created an owner key, add: "I made a secret that proves these assistants are yours. Please keep a backup: if it's lost, it can't be recovered." **On macOS only**, also offer: "Want me to open its folder so you can copy it somewhere safe?" and on yes run `open -R ~/.x0x/user.key`. On Linux and WSL make no folder offer. Never print or send the key.
 
