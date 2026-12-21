@@ -56,9 +56,27 @@ pub async fn dm(
     if !client.dumping_requests() {
         let (wakeable_line, disabled_line) =
             format_dm_grant_harness_wake_lines(&grantee_desc, &resolved_harnesses);
+        let peer_dm_lines = if resolved_harnesses.is_empty() {
+            Vec::new()
+        } else {
+            let daemon_id = client
+                .get("/agent")
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("agent_id")
+                        .and_then(|id| id.as_str())
+                        .map(str::to_string)
+                })
+                .or_else(|| resolve_daemon_agent_id_fallback(&resp, &harness_ids));
+            format_dm_grant_peer_dm_commands(daemon_id.as_deref(), &resolved_harnesses)
+        };
         match client.format() {
             OutputFormat::Text => {
                 if let Some(line) = wakeable_line {
+                    println!("{line}");
+                }
+                for line in peer_dm_lines {
                     println!("{line}");
                 }
                 if let Some(note) = disabled_line {
@@ -78,9 +96,41 @@ pub async fn dm(
                 if let Some(line) = wakeable_line {
                     eprintln!("{line}");
                 }
+                for line in peer_dm_lines {
+                    eprintln!("{line}");
+                }
                 if let Some(note) = disabled_line {
                     eprintln!("{note}");
                 }
+            }
+        }
+        if has_rider_excluded(&resp) {
+            let mut harness_labels: std::collections::HashMap<String, String> = resolved_harnesses
+                .iter()
+                .map(|h| (h.sub_agent_id.clone(), h.label.clone()))
+                .collect();
+            if let Ok(listed) = client.get("/owner/harnesses").await {
+                if let Some(entries) = listed.get("harnesses").and_then(|v| v.as_array()) {
+                    for entry in entries {
+                        if let (Some(sub_id), Some(label)) = (
+                            entry
+                                .get("sub_agent_id")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty()),
+                            entry
+                                .get("label")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty()),
+                        ) {
+                            harness_labels
+                                .entry(sub_id.to_string())
+                                .or_insert_with(|| label.to_string());
+                        }
+                    }
+                }
+            }
+            for hint in format_dm_grant_rider_excluded_hints(&resp, user, agent, &harness_labels) {
+                eprintln!("{hint}");
             }
         }
     }
@@ -189,9 +239,142 @@ pub fn format_dm_grant_harness_wake_lines(
     (wakeable_line, disabled_line)
 }
 
+fn has_rider_excluded(resp: &serde_json::Value) -> bool {
+    resp.get("skipped_agents")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|entry| entry.get("reason").and_then(|r| r.as_str()) == Some("rider_excluded"))
+        })
+}
+
+fn resolve_daemon_agent_id_fallback(
+    resp: &serde_json::Value,
+    harness_ids: &[String],
+) -> Option<String> {
+    let candidates: Vec<&str> = resp
+        .get("grant")
+        .and_then(|g| g.get("agents"))
+        .and_then(|v| v.as_array())?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .filter(|id| !id.is_empty() && !harness_ids.iter().any(|h| h == id))
+        .collect();
+    if candidates.len() == 1 {
+        Some(candidates[0].to_string())
+    } else {
+        None
+    }
+}
+
+/// Format exact `x0x harness dm` commands the grantee should run to DM each
+/// granted local harness.
+pub fn format_dm_grant_peer_dm_commands(
+    daemon_agent_id: Option<&str>,
+    harnesses: &[x0x_client::ResolvedHarness],
+) -> Vec<String> {
+    let daemon_id = daemon_agent_id
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<daemon_agent_id>");
+    harnesses
+        .iter()
+        .map(|h| {
+            let sub_id = if h.sub_agent_id.is_empty() {
+                "<sub_agent_id>"
+            } else {
+                h.sub_agent_id.as_str()
+            };
+            format!(
+                "Peer command to DM harness {}: x0x harness dm --as <their-label> {daemon_id} {sub_id} \"<message>\"",
+                h.label
+            )
+        })
+        .collect()
+}
+
+/// Format actionable next-step hints when `skipped_agents` contains
+/// `rider_excluded` entries (enrolled harnesses excluded from a daemon-only
+/// `x0x grant dm`).
+pub fn format_dm_grant_rider_excluded_hints(
+    resp: &serde_json::Value,
+    user: Option<&str>,
+    agent: Option<&str>,
+    harness_labels: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let excluded_ids: Vec<&str> = resp
+        .get("skipped_agents")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.get("reason").and_then(|r| r.as_str()) == Some("rider_excluded"))
+        .filter_map(|entry| entry.get("agent_id").and_then(|id| id.as_str()))
+        .filter(|id| !id.is_empty())
+        .collect();
+    if excluded_ids.is_empty() {
+        return Vec::new();
+    }
+    let grantee_flag = match (user, agent) {
+        (Some(u), None) if !u.is_empty() => format!("--user {u}"),
+        (None, Some(a)) if !a.is_empty() => format!("--agent {a}"),
+        _ => {
+            if let Some(u) = resp
+                .get("grant")
+                .and_then(|g| g.get("grantee"))
+                .and_then(|g| g.get("user"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                format!("--user {u}")
+            } else if let Some(a) = resp
+                .get("grant")
+                .and_then(|g| g.get("grantee"))
+                .and_then(|g| g.get("agent"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                format!("--agent {a}")
+            } else {
+                "--user <uid>".to_string()
+            }
+        }
+    };
+    let mut matched_labels: Vec<String> = Vec::new();
+    let mut unmatched_ids: Vec<&str> = Vec::new();
+    for id in excluded_ids {
+        if let Some(label) = harness_labels.get(id) {
+            if !matched_labels.contains(label) {
+                matched_labels.push(label.clone());
+            }
+        } else {
+            unmatched_ids.push(id);
+        }
+    }
+    let mut hints = Vec::new();
+    if !matched_labels.is_empty() {
+        let harness_flags = matched_labels
+            .iter()
+            .map(|l| format!("--harness {l}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        hints.push(format!(
+            "hint: enrolled harness(es) excluded from this daemon-only DM grant (reason: rider_excluded): {}. The peer can DM the daemon but cannot wake {} until granted; run: x0x grant dm {grantee_flag} {harness_flags} (note: --harness takes the harness label from `x0x harness list`, not the daemon display name)",
+            matched_labels.join(", "),
+            matched_labels.join(", "),
+        ));
+    }
+    if !unmatched_ids.is_empty() {
+        hints.push(format!(
+            "hint: rider agent(s) excluded from this daemon-only DM grant (reason: rider_excluded): {}. The peer can DM the daemon but cannot wake a harness until it is granted; run: x0x grant dm {grantee_flag} --harness <label> (find the harness label with `x0x harness list`, not the daemon display name)",
+            unmatched_ids.join(", "),
+        ));
+    }
+    hints
+}
+
 /// Actionable stderr hints for `x0x grant dm` when the local daemon or any
-/// skipped own daemon has not yet announced its user identity. Empty
-/// `delivery` is never reported as an error because `User` grant
+/// skipped own daemon has not yet announced its user identity, or when a peer
+/// grant notice is queued waiting for the recipient's capability advert.
+/// Empty `delivery` is never reported as an error because `User` grant
 /// enforcement happens on the issuer's side.
 pub fn format_dm_grant_stderr_hints(
     resp: &serde_json::Value,
@@ -218,6 +401,47 @@ pub fn format_dm_grant_stderr_hints(
             "hint: skipped own daemon(s) missing cached certificates ({}); run `{ANNOUNCE_CONSENT_HINT_CMD}` on each of them and re-run `x0x grant dm`",
             uncached_own.join(", ")
         ));
+    }
+    let pending_cap: Vec<&str> = resp
+        .get("delivery")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry.get("delivered").and_then(|v| v.as_bool()) == Some(false)
+                && entry.get("queued").and_then(|v| v.as_bool()) == Some(true)
+                && entry
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|e| e.contains("recipient_capability_pending"))
+        })
+        .filter_map(|entry| entry.get("agent").and_then(|v| v.as_str()))
+        .filter(|id| !id.is_empty())
+        .collect();
+    let has_pending_cap_entry =
+        resp.get("delivery")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|entry| {
+                    entry.get("delivered").and_then(|v| v.as_bool()) == Some(false)
+                        && entry.get("queued").and_then(|v| v.as_bool()) == Some(true)
+                        && entry
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|e| e.contains("recipient_capability_pending"))
+                })
+            });
+    if has_pending_cap_entry {
+        if pending_cap.is_empty() {
+            hints.push(
+                "hint: local grant is active now; peer notice is queued for automatic delivery (waiting for the peer's capability advert — no action needed)".to_string(),
+            );
+        } else {
+            hints.push(format!(
+                "hint: local grant is active now; peer notice to {} is queued for automatic delivery (waiting for the peer's capability advert — no action needed)",
+                pending_cap.join(", ")
+            ));
+        }
     }
     hints
 }
@@ -1038,5 +1262,262 @@ mod tests {
             assert!(!lower.contains("pair"), "{line}");
             assert!(!lower.contains("trust"), "{line}");
         }
+    }
+
+    #[test]
+    fn grant_dm_rider_excluded_hints_name_exact_harness_command_or_fallback() {
+        let user_id = "aa".repeat(32);
+        let agent_id = "bb".repeat(32);
+        let claude_sub = "44".repeat(32);
+        let unknown_sub = "55".repeat(32);
+        let resp = serde_json::json!({
+            "ok": true,
+            "skipped_agents": [
+                {"agent_id": claude_sub, "reason": "rider_excluded"},
+                {"agent_id": "cc".repeat(32), "reason": "certificate_not_in_cache"},
+            ],
+        });
+        let mut labels = std::collections::HashMap::new();
+        labels.insert(claude_sub.clone(), "claude".to_string());
+
+        let hints = format_dm_grant_rider_excluded_hints(&resp, Some(&user_id), None, &labels);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert!(
+            hints[0].contains(&format!("x0x grant dm --user {user_id} --harness claude")),
+            "{}",
+            hints[0]
+        );
+        assert!(hints[0].contains("cannot wake claude"), "{}", hints[0]);
+        assert!(hints[0].contains("x0x harness list"), "{}", hints[0]);
+        assert!(
+            hints[0].contains("not the daemon display name"),
+            "{}",
+            hints[0]
+        );
+
+        let resp_unknown = serde_json::json!({
+            "ok": true,
+            "skipped_agents": [
+                {"agent_id": unknown_sub, "reason": "rider_excluded"},
+            ],
+        });
+        let fallback_hints =
+            format_dm_grant_rider_excluded_hints(&resp_unknown, None, Some(&agent_id), &labels);
+        assert_eq!(fallback_hints.len(), 1, "{fallback_hints:?}");
+        assert!(
+            fallback_hints[0].contains(&format!(
+                "x0x grant dm --agent {agent_id} --harness <label>"
+            )),
+            "{}",
+            fallback_hints[0]
+        );
+        assert!(
+            fallback_hints[0].contains("x0x harness list"),
+            "{}",
+            fallback_hints[0]
+        );
+        assert!(
+            fallback_hints[0].contains("not the daemon display name"),
+            "{}",
+            fallback_hints[0]
+        );
+
+        let no_riders = serde_json::json!({
+            "ok": true,
+            "skipped_agents": [{"agent_id": "cc".repeat(32), "reason": "certificate_not_in_cache"}],
+        });
+        assert!(
+            format_dm_grant_rider_excluded_hints(&no_riders, Some(&user_id), None, &labels)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn grant_dm_peer_dm_commands_include_real_ids_or_placeholder() {
+        let daemon_id = "11".repeat(32);
+        let sub_id = "44".repeat(32);
+        let harness = x0x_client::ResolvedHarness {
+            label: "claude".to_string(),
+            sub_agent_id: sub_id.clone(),
+            allow_foreign_wake: Some(true),
+            foreign_wake_profile: Some("text_only".to_string()),
+        };
+
+        let with_daemon =
+            format_dm_grant_peer_dm_commands(Some(&daemon_id), std::slice::from_ref(&harness));
+        assert_eq!(with_daemon.len(), 1);
+        assert_eq!(
+            with_daemon[0],
+            format!("Peer command to DM harness claude: x0x harness dm --as <their-label> {daemon_id} {sub_id} \"<message>\"")
+        );
+
+        let without_daemon = format_dm_grant_peer_dm_commands(None, &[harness]);
+        assert_eq!(without_daemon.len(), 1);
+        assert!(
+            without_daemon[0].contains(&format!(
+                "x0x harness dm --as <their-label> <daemon_agent_id> {sub_id}"
+            )),
+            "{}",
+            without_daemon[0]
+        );
+    }
+
+    #[test]
+    fn grant_dm_stderr_hints_clarify_queued_capability_pending_delivery() {
+        let peer_id = "77".repeat(32);
+        let queued = serde_json::json!({
+            "ok": true,
+            "user_identity_consented": true,
+            "delivery": [{
+                "agent": peer_id,
+                "delivered": false,
+                "queued": true,
+                "error": "recipient_capability_pending: share_grant_v1",
+                "envelope": "v1",
+            }],
+        });
+        let hints = format_dm_grant_stderr_hints(&queued, true);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert!(hints[0].contains("local grant is active"), "{}", hints[0]);
+        assert!(
+            hints[0].contains("queued for automatic delivery"),
+            "{}",
+            hints[0]
+        );
+        assert!(hints[0].contains(&peer_id), "{}", hints[0]);
+
+        let delivered = serde_json::json!({
+            "ok": true,
+            "user_identity_consented": true,
+            "delivery": [{
+                "agent": peer_id,
+                "delivered": true,
+                "queued": false,
+                "envelope": "v1",
+            }],
+        });
+        assert!(format_dm_grant_stderr_hints(&delivered, true).is_empty());
+
+        let unqueued = serde_json::json!({
+            "ok": true,
+            "user_identity_consented": true,
+            "delivery": [{
+                "agent": peer_id,
+                "delivered": false,
+                "queued": false,
+                "error": "recipient_capability_pending: share_grant_v1",
+                "envelope": "v1",
+            }],
+        });
+        assert!(format_dm_grant_stderr_hints(&unqueued, true).is_empty());
+    }
+
+    #[tokio::test]
+    async fn grant_dm_fetches_harnesses_for_rider_excluded_and_agent_for_peer_dm_command() {
+        use axum::extract::State;
+        use std::sync::{Arc, Mutex};
+
+        type Log = Arc<Mutex<Vec<String>>>;
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let daemon_id = "11".repeat(32);
+        let claude_sub = "44".repeat(32);
+        let claude_for_harnesses = claude_sub.clone();
+        let claude_for_grant = claude_sub.clone();
+        let daemon_for_agent = daemon_id.clone();
+
+        let app = axum::Router::new()
+            .route(
+                "/agent",
+                axum::routing::get(move |State(log): State<Log>| {
+                    let daemon_for_agent = daemon_for_agent.clone();
+                    async move {
+                        log.lock().expect("lock").push("/agent".to_string());
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "agent_id": daemon_for_agent,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/owner/harnesses",
+                axum::routing::get(move |State(log): State<Log>| {
+                    let claude_for_harnesses = claude_for_harnesses.clone();
+                    async move {
+                        log.lock().expect("lock").push("/owner/harnesses".to_string());
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "harnesses": [{
+                                "label": "claude",
+                                "sub_agent_id": claude_for_harnesses,
+                                "allow_foreign_wake": true,
+                                "foreign_wake_profile": "text_only",
+                            }],
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/grants",
+                axum::routing::post(move |State(log): State<Log>| {
+                    let claude_for_grant = claude_for_grant.clone();
+                    async move {
+                        log.lock().expect("lock").push("/grants".to_string());
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "user_identity_consented": true,
+                            "skipped_agents": [{"agent_id": claude_for_grant, "reason": "rider_excluded"}],
+                            "delivery": [{
+                                "agent": "77".repeat(32),
+                                "delivered": false,
+                                "queued": true,
+                                "error": "recipient_capability_pending: share_grant_v1",
+                                "envelope": "v1",
+                            }],
+                        }))
+                    }
+                }),
+            )
+            .with_state(Arc::clone(&log));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).expect("client");
+
+        let user_id = "aa".repeat(32);
+        // Daemon-only grant triggers best-effort GET /owner/harnesses for rider_excluded.
+        dm(&client, Some(&user_id), None, None, &[], &[], false, false)
+            .await
+            .expect("daemon-only dm");
+        // Harness grant fetches GET /agent to print exact daemon_id + sub_id command.
+        dm(
+            &client,
+            Some(&user_id),
+            None,
+            None,
+            &[],
+            &["claude".to_string()],
+            false,
+            false,
+        )
+        .await
+        .expect("harness dm");
+        server.abort();
+
+        let entries = log.lock().expect("lock").clone();
+        assert_eq!(
+            entries,
+            vec![
+                "/grants".to_string(),
+                "/owner/harnesses".to_string(),
+                "/owner/harnesses".to_string(),
+                "/grants".to_string(),
+                "/agent".to_string(),
+                "/owner/harnesses".to_string(),
+            ]
+        );
     }
 }
