@@ -131,6 +131,8 @@ export PATH="$HOME/.local/bin:$PATH"
 # powershell -ExecutionPolicy Bypass -File install.ps1 -Start
 ```
 
+The Windows x64 binaries link the C runtime statically, so the Microsoft Visual C++ redistributable is not needed.
+
 ### From source (Cargo)
 
 crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so `cargo install x0x` gets an old release. Build a release tag instead. Swap `v0.65.0` for the newest tag on the [Releases page](https://github.com/saorsa-labs/x0x/releases):
