@@ -171,3 +171,53 @@ fn skill_md_and_install_facts_match_install_sh() {
         "SKILL.md must not suggest stale crates.io `cargo add x0x` while publishing is paused (#2451)"
     );
 }
+
+/// #2466: an encrypted Space has two chat channels (the web app vs CLI/MCP
+/// `secure/send`) that do not see each other. README.md and SKILL.md must say
+/// so, matching docs/api-reference.md, or readers take the two as interchangeable.
+#[test]
+fn encrypted_space_two_channel_split_is_documented_in_readme_and_skill() {
+    let readme = repo_file("README.md");
+    let bullet = readme
+        .lines()
+        .find(|line| line.starts_with("- **Encrypted Spaces**"))
+        .unwrap_or_else(|| panic!("README.md must keep its Encrypted Spaces bullet"));
+    for needle in [
+        "two chat channels that do not see each other",
+        "pick one channel per encrypted Space",
+        "secure/encrypt",
+        "secure/send",
+        "x0x gui",
+    ] {
+        assert!(
+            bullet.contains(needle),
+            "README.md Encrypted Spaces bullet must mention {needle:?} (#2466): {bullet}"
+        );
+    }
+
+    let skill = repo_file("SKILL.md");
+    let note = skill
+        .lines()
+        .find(|line| line.starts_with("**Encrypted Spaces**"))
+        .unwrap_or_else(|| {
+            panic!("SKILL.md must document the encrypted Space two-channel split (#2466)")
+        });
+    for needle in [
+        "two chat channels that do not see each other",
+        "Pick one channel per encrypted Space",
+        "/secure/encrypt",
+        "/secure/send",
+        "x0x gui",
+    ] {
+        assert!(
+            note.contains(needle),
+            "SKILL.md Encrypted Spaces note must mention {needle:?} (#2466): {note}"
+        );
+    }
+
+    let api_reference = repo_file("docs/api-reference.md");
+    assert!(
+        api_reference.contains("two separate chat channels that do not see each other"),
+        "docs/api-reference.md must keep the encrypted Space two-channel split note (#2466)"
+    );
+}

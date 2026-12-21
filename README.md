@@ -127,8 +127,9 @@ export PATH="$HOME/.local/bin:$PATH"
     # Install x0xd.exe + x0x.exe to %LOCALAPPDATA%\x0x\bin and add to user PATH
     powershell -ExecutionPolicy Bypass -File install.ps1
 }
-# Or install and start x0xd immediately (replace the last line inside the block above with):
-# powershell -ExecutionPolicy Bypass -File install.ps1 -Start
+# install.ps1 starts x0xd after installing, like install.sh. To install without starting it,
+# replace the last line inside the block above with:
+# powershell -ExecutionPolicy Bypass -File install.ps1 -NoStart
 ```
 
 The Windows x64 binaries link the C runtime statically, so the Microsoft Visual C++ redistributable is not needed.
@@ -441,7 +442,7 @@ Spaces are decentralized workspaces with built-in **Chat**, **Kanban Board**, **
 
 Where you chat depends on the preset:
 
-- **Encrypted Spaces** (`private_secure`, `public_request_secure`): chat from the CLI with `x0x group send` and `x0x group messages` (supports message body and `--mentions`; routes through `POST /groups/:id/secure/send` and `GET /history`), or in the web app (`x0x gui`).
+- **Encrypted Spaces** (`private_secure`, `public_request_secure`): there are two chat channels that do not see each other, so pick one channel per encrypted Space. The CLI (`x0x group send` and `x0x group messages`, which support message body and `--mentions`), `x0x harness send` and `x0x mcp` use `POST /groups/:id/secure/send`, and the daemon stores what it receives in `GET /history`. The web app (`x0x gui`) instead encrypts with `POST /groups/:id/secure/encrypt` and publishes on the Space chat topic. A message sent on one channel is not shown on the other, and neither side reports an error. See [Encrypted Spaces in v0.65.0: GUI vs CLI/MCP two-channel split](docs/api-reference.md#encrypted-spaces-in-v0650-gui-vs-climcp-two-channel-split).
 - **Signed-public Spaces** (`public_open`, `public_announce`): chat from the CLI with `x0x group send` and `x0x group messages` (also supports `--kind`, `--thread-root`, `--reply-to`, and `--delegation-digest`), or in the web app.
 
 ```bash

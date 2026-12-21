@@ -266,7 +266,7 @@ jobs:
   # PR's Rust. No daemon is ever started: macOS and Windows runners have no
   # loopback-only network namespace, and a started daemon would join the
   # real network (tests/AGENTS.md isolation rule) — install.sh gets
-  # --no-start and install.ps1 simply omits -Start.
+  # --no-start and install.ps1 gets -NoStart (it starts the daemon by default, #2431).
   installer-smoke:
     name: Installer smoke (${{ matrix.os }})
     if: *run-unless-member-draft
@@ -290,13 +290,13 @@ jobs:
           test -x "$HOME/.local/bin/x0x"
           "$HOME/.local/bin/x0xd" --version
           "$HOME/.local/bin/x0x" --version
-      - name: Run install.ps1 (no -Start) and check the installed binaries
+      - name: Run install.ps1 -NoStart and check the installed binaries
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          powershell -ExecutionPolicy Bypass -File scripts/install.ps1
+          powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -NoStart
           $bin = Join-Path $env:LOCALAPPDATA "x0x\bin"
           if (-not (Test-Path (Join-Path $bin "x0xd.exe"))) { throw "x0xd.exe not installed" }
           if (-not (Test-Path (Join-Path $bin "x0x.exe"))) { throw "x0x.exe not installed" }
