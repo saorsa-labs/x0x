@@ -1577,6 +1577,382 @@ pub(in crate::server) async fn agent_verify(
     )
 }
 
+/// POST /agent/user-id request body (#2416). Every field is optional;
+/// an empty body or no body means "create a fresh owner key".
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server) struct CreateUserIdRequest {
+    /// 64-hex FIPS 204 seed to import.
+    #[serde(default)]
+    from_seed: Option<String>,
+    /// Owner's human name, stored in the self-profile.
+    #[serde(default)]
+    human_name: Option<String>,
+    /// Publish the user identity in announces (explicit consent). Default false.
+    #[serde(default)]
+    publish_in_announces: Option<bool>,
+    /// Never accepted: rotation stays CLI-only.
+    #[serde(default)]
+    rotate_owner: Option<bool>,
+}
+
+fn user_id_error(
+    status: StatusCode,
+    code: &str,
+    detail: Option<String>,
+) -> axum::response::Response {
+    let mut body = serde_json::json!({ "ok": false, "error": code });
+    if let Some(detail) = detail {
+        body["detail"] = serde_json::Value::String(detail);
+    }
+    (status, Json(body)).into_response()
+}
+
+/// Loopback check for POST /agent/user-id (#2416): true for loopback
+/// addresses and for IPv4-mapped IPv6 loopback (for example
+/// ::ffff:127.0.0.1), which a dual-stack listener reports for a local
+/// IPv4 client. Other mapped addresses stay non-local.
+fn peer_is_local(ip: std::net::IpAddr) -> bool {
+    if x0x::connect::is_loopback(ip) {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        std::net::IpAddr::V4(_) => false,
+    }
+}
+
+/// Serializes live owner creation within this daemon.
+static USER_ID_CREATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// POST /agent/user-id — create (or import from seed) the owner user id and
+/// load the user key live, without a daemon restart (#2416).
+///
+/// Localhost only, durable API token only. Idempotent: an existing owner is
+/// returned (200), never overwritten; rotation is never available here.
+pub(in crate::server) async fn create_agent_user_id(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    actor: Option<axum::extract::Extension<crate::server::rider_auth::ActorContext>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    // Loopback first, from the accepted peer address only; a missing
+    // ConnectInfo fails closed.
+    let loopback = connect_info
+        .map(|peer| peer_is_local(peer.0.ip()))
+        .unwrap_or(false);
+    if !loopback {
+        return user_id_error(
+            StatusCode::FORBIDDEN,
+            "localhost_only",
+            Some("POST /agent/user-id is only accepted from localhost".to_string()),
+        );
+    }
+    let durable = actor.is_some_and(|axum::extract::Extension(a)| a.is_durable_owner());
+    if !durable {
+        return user_id_error(
+            StatusCode::FORBIDDEN,
+            "durable_token_required",
+            Some("POST /agent/user-id requires the durable API token".to_string()),
+        );
+    }
+
+    let req: CreateUserIdRequest = if body.is_empty() {
+        CreateUserIdRequest::default()
+    } else {
+        match serde_json::from_slice::<CreateUserIdRequest>(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                // Classify on serde's message, but never return it: serde
+                // echoes the offending value (for example a mistyped
+                // numeric from_seed), which must not leak into the body.
+                let msg = e.to_string();
+                let code = if msg.contains("unknown field") {
+                    if msg.contains("unknown field `rotate_owner`") {
+                        "rotation_not_supported"
+                    } else {
+                        "invalid_request"
+                    }
+                } else if msg.contains("human_name") {
+                    "invalid_human_name"
+                } else if msg.contains("from_seed")
+                    || (msg.contains("invalid type")
+                        && String::from_utf8_lossy(&body).contains("from_seed"))
+                {
+                    "invalid_seed"
+                } else {
+                    "invalid_request"
+                };
+                let detail = match code {
+                    "rotation_not_supported" => {
+                        "rotation is not available through the API; use x0x user-id create --rotate-owner"
+                    }
+                    "invalid_seed" => "from_seed must be a 64-hex string",
+                    "invalid_human_name" => "human_name must be a string",
+                    _ => "request body must be a JSON object with optional from_seed, human_name and publish_in_announces",
+                };
+                return user_id_error(StatusCode::BAD_REQUEST, code, Some(detail.to_string()));
+            }
+        }
+    };
+    let _ = &headers;
+    if req.rotate_owner.is_some() {
+        return user_id_error(
+            StatusCode::BAD_REQUEST,
+            "rotation_not_supported",
+            Some(
+                "rotation is not available through the API; use x0x user-id create --rotate-owner"
+                    .to_string(),
+            ),
+        );
+    }
+    if let Some(seed) = &req.from_seed {
+        let t = seed.trim();
+        if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return user_id_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_seed",
+                Some("from_seed must be 64 hex chars encoding 32 bytes".to_string()),
+            );
+        }
+    }
+    let human_name = match &req.human_name {
+        Some(name) => {
+            if let Err(reason) = crate::profile::SelfProfile::validate_name("human_name", name) {
+                return user_id_error(StatusCode::BAD_REQUEST, "invalid_human_name", Some(reason));
+            }
+            Some(name.trim().to_string())
+        }
+        None => None,
+    };
+    let publish = req.publish_in_announces.unwrap_or(false);
+
+    let Some(key_path) = state.agent.user_key_storage_path() else {
+        return user_id_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "persistence_failed",
+            Some("no user key path is resolvable".to_string()),
+        );
+    };
+
+    let _guard = USER_ID_CREATE_LOCK.lock().await;
+
+    // A certificate-only device is bound to its issuer: creating a
+    // different owner here would orphan that binding.
+    let live_user = state.agent.identity().user_keypair().is_some();
+    let cert_issuer = if live_user {
+        None
+    } else {
+        state
+            .agent
+            .agent_certificate()
+            .and_then(|c| c.user_id().ok())
+    };
+
+    // The owner the running daemon is bound to, if any. Passed into
+    // ensure_owner_live so a create that the daemon could not bind is
+    // refused BEFORE a new key or owner record is written.
+    let bound_owner = state.agent.user_id().or(cert_issuer);
+    let from_seed = req.from_seed.as_deref().map(str::trim);
+    let ensured = match crate::cli::commands::user_id::ensure_owner_live(
+        key_path.clone(),
+        from_seed,
+        bound_owner,
+    )
+    .await
+    {
+        Ok(e) => e,
+        Err(e) => {
+            use crate::cli::commands::user_id::EnsureOwnerError as E;
+            return match e {
+                E::InvalidSeed(m) => {
+                    user_id_error(StatusCode::BAD_REQUEST, "invalid_seed", Some(m))
+                }
+                E::IdentityMismatch {
+                    existing,
+                    requested,
+                } => user_id_error(
+                    StatusCode::CONFLICT,
+                    "owner_identity_mismatch",
+                    Some(if requested == "a new random owner" {
+                        format!(
+                            "this install is bound to owner {}; creating a new random owner is refused",
+                            crate::cli::commands::user_id::short_id(&existing)
+                        )
+                    } else {
+                        format!(
+                            "this install already has owner {}; the seed derives {}",
+                            crate::cli::commands::user_id::short_id(&existing),
+                            crate::cli::commands::user_id::short_id(&requested)
+                        )
+                    }),
+                ),
+                E::StoreCorrupt(m) => {
+                    user_id_error(StatusCode::CONFLICT, "owner_store_corrupt", Some(m))
+                }
+                E::LockBusy(m) => user_id_error(StatusCode::LOCKED, "owner_lock_busy", Some(m)),
+                E::Persistence(m) => user_id_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "persistence_failed",
+                    Some(m),
+                ),
+            };
+        }
+    };
+    let owner_id = ensured.keypair.user_id();
+    let owner_hex = hex::encode(owner_id.as_bytes());
+
+    if let Some(issuer) = cert_issuer {
+        if issuer != owner_id {
+            return user_id_error(
+                StatusCode::CONFLICT,
+                "owner_identity_mismatch",
+                Some(
+                    "this device holds an agent certificate issued by a different owner"
+                        .to_string(),
+                ),
+            );
+        }
+    }
+    if let Some(current) = state.agent.user_id() {
+        if current != owner_id {
+            return user_id_error(
+                StatusCode::CONFLICT,
+                "owner_identity_mismatch",
+                Some("the running daemon is bound to a different owner".to_string()),
+            );
+        }
+    }
+
+    // Certificate: keep a valid one for this owner and agent, else issue.
+    let cert_path = state.agent.agent_certificate_storage_path();
+    let current_cert = state.agent.agent_certificate().cloned();
+    let cert_ok = current_cert.as_ref().is_some_and(|c| {
+        c.user_id().ok() == Some(owner_id)
+            && c.agent_id().ok() == Some(state.agent.agent_id())
+            && c.verify().is_ok()
+    });
+    let certificate = if cert_ok {
+        current_cert
+    } else {
+        match crate::identity::AgentCertificate::issue(
+            &ensured.keypair,
+            state.agent.identity().agent_keypair(),
+        ) {
+            Ok(cert) => {
+                if let Some(p) = &cert_path {
+                    if let Err(e) = crate::storage::save_agent_certificate_to(&cert, p).await {
+                        return user_id_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "persistence_failed",
+                            Some(format!("failed to write agent certificate: {e}")),
+                        );
+                    }
+                }
+                Some(cert)
+            }
+            Err(e) => {
+                return user_id_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "persistence_failed",
+                    Some(format!("failed to issue agent certificate: {e}")),
+                );
+            }
+        }
+    };
+    let Some(certificate) = certificate else {
+        return user_id_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "persistence_failed",
+            Some("no agent certificate".to_string()),
+        );
+    };
+
+    // Bind when no owner is live yet, or when the same owner is live but
+    // its certificate in use is missing or does not verify (the identity
+    // then installs this certificate live). A usable live certificate is
+    // left untouched.
+    let live_cert_usable = live_user
+        && state.agent.agent_certificate().is_some_and(|c| {
+            c.user_id().ok() == Some(owner_id)
+                && c.agent_id().ok() == Some(state.agent.agent_id())
+                && c.verify().is_ok()
+        });
+    if !live_cert_usable {
+        if let Err(e) = state
+            .agent
+            .bind_owner_live(&ensured.keypair, certificate.clone())
+        {
+            return match e {
+                crate::BindOwnerLiveError::Refused(refusal) => user_id_error(
+                    StatusCode::CONFLICT,
+                    "owner_identity_mismatch",
+                    Some(format!("live owner load refused: {refusal:?}")),
+                ),
+                crate::BindOwnerLiveError::Storage(err) => user_id_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "persistence_failed",
+                    Some(format!("live owner load failed: {err}")),
+                ),
+            };
+        }
+    }
+    let agent_certificate_issued = state
+        .agent
+        .agent_certificate()
+        .is_some_and(|c| c.user_id().ok() == Some(owner_id));
+
+    // human_name: stored in the self-profile (PUT /profile), applied on
+    // creation; an existing owner keeps its stored name unless a name is
+    // given and none is stored.
+    if let Some(name) = human_name {
+        let mut profile = state.profile.write().await;
+        if ensured.created || profile.human_name.is_none() {
+            // Persist first, then update memory, so a failed write never
+            // leaves the in-memory profile ahead of disk.
+            let mut next = profile.clone();
+            next.human_name = Some(name);
+            if let Err(e) = next.save_to(&state.profile_path).await {
+                return user_id_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "persistence_failed",
+                    Some(format!("failed to persist profile: {e}")),
+                );
+            }
+            *profile = next;
+        }
+    }
+    let stored_human_name = state.profile.read().await.human_name.clone();
+
+    let mut published = state.agent.user_identity_consented();
+    if publish && !published {
+        match state.agent.announce_identity(true, true).await {
+            Ok(()) => published = true,
+            Err(e) => tracing::warn!("POST /agent/user-id: consented announce failed: {e}"),
+        }
+    }
+
+    let status = if ensured.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "ok": true,
+            "user_id": owner_hex,
+            "human_name": stored_human_name,
+            "created": ensured.created,
+            "agent_certificate_issued": agent_certificate_issued,
+            "publish_in_announces": published,
+            "requires_restart": false,
+        })),
+    )
+        .into_response()
+}
+
 /// GET /agent/user-id
 pub(in crate::server) async fn agent_user_id_handler(
     State(state): State<Arc<AppState>>,
@@ -3486,5 +3862,462 @@ mod issue1458_tests {
             creator_hex,
             "creator provenance must be the group creator, not the inviting admin"
         );
+    }
+}
+
+#[cfg(test)]
+mod issue2416_tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    const DURABLE: &str = "test-token";
+
+    async fn fresh_state() -> (Arc<AppState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = Arc::new(
+            crate::Agent::builder()
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key(crate::identity::AgentKeypair::generate().expect("agent key"))
+                .with_agent_cert_path(dir.path().join("agent.cert"))
+                .with_user_key_path(dir.path().join("user.key"))
+                .with_identity_dir(dir.path())
+                .with_contact_store_path(dir.path().join("contacts.json"))
+                .with_peer_cache_disabled()
+                .build()
+                .await
+                .expect("offline agent"),
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            dir.path(),
+            agent,
+        )
+        .await
+        .expect("state");
+        (state, dir)
+    }
+
+    fn router(state: Arc<AppState>) -> axum::Router {
+        crate::server::build_api_router(&state)
+    }
+
+    struct Reply {
+        status: StatusCode,
+        json: serde_json::Value,
+    }
+
+    async fn post(
+        app: &axum::Router,
+        bearer: Option<&str>,
+        peer: Option<&str>,
+        body: &str,
+    ) -> Reply {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/agent/user-id")
+            .header("content-type", "application/json");
+        if let Some(b) = bearer {
+            req = req.header("authorization", format!("Bearer {b}"));
+        }
+        let mut req = req
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("request");
+        if let Some(p) = peer {
+            let addr: SocketAddr = p.parse().expect("peer addr");
+            req.extensions_mut().insert(ConnectInfo(addr));
+        }
+        let resp = app.clone().oneshot(req).await.expect("router answers");
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1 << 20).await.expect("body");
+        let json = serde_json::from_slice(&bytes).unwrap_or_default();
+        Reply { status, json }
+    }
+
+    async fn get_user_id(app: &axum::Router) -> serde_json::Value {
+        let req = Request::builder()
+            .method("GET")
+            .uri("/agent/user-id")
+            .header("authorization", format!("Bearer {DURABLE}"))
+            .body(axum::body::Body::empty())
+            .expect("request");
+        let resp = app.clone().oneshot(req).await.expect("router answers");
+        let bytes = to_bytes(resp.into_body(), 1 << 20).await.expect("body");
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    const LOCAL: Option<&str> = Some("127.0.0.1:40000");
+
+    #[tokio::test]
+    async fn issue2416_create_user_id_returns_201_then_200_idempotent() {
+        let (state, dir) = fresh_state().await;
+        let app = router(Arc::clone(&state));
+        assert!(state.agent.user_id().is_none());
+
+        let r = post(&app, Some(DURABLE), LOCAL, "{}").await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+        assert_eq!(r.json["ok"], true);
+        assert_eq!(r.json["created"], true);
+        assert_eq!(r.json["agent_certificate_issued"], true);
+        assert_eq!(r.json["publish_in_announces"], false);
+        assert_eq!(r.json["requires_restart"], false);
+        let uid = r.json["user_id"].as_str().expect("user_id").to_string();
+        assert_eq!(uid.len(), 64);
+        assert!(dir.path().join("user.key").exists());
+        assert!(dir.path().join("owner.json").exists());
+        assert!(dir.path().join("agent.cert").exists());
+
+        // Live identity sees the new owner without a restart, including
+        // through a cloned Arc<Identity>-backed accessor and GET.
+        assert_eq!(
+            state.agent.user_id().map(|u| hex::encode(u.as_bytes())),
+            Some(uid.clone())
+        );
+        assert!(state.agent.agent_certificate().is_some());
+        let g = get_user_id(&app).await;
+        assert_eq!(g["user_id"], uid);
+
+        let r2 = post(&app, Some(DURABLE), LOCAL, "").await;
+        assert_eq!(r2.status, StatusCode::OK, "{}", r2.json);
+        assert_eq!(r2.json["created"], false);
+        assert_eq!(r2.json["user_id"], uid);
+    }
+
+    #[tokio::test]
+    async fn issue2416_from_seed_is_deterministic_and_mismatch_is_409() {
+        let (state, _dir) = fresh_state().await;
+        let app = router(state);
+        let seed_a = "11".repeat(32);
+        let seed_b = "22".repeat(32);
+        let expected = crate::identity::UserKeypair::from_seed(&[0x11; 32]).expect("seed");
+        let r = post(
+            &app,
+            Some(DURABLE),
+            LOCAL,
+            &serde_json::json!({ "from_seed": seed_a }).to_string(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+        assert_eq!(
+            r.json["user_id"],
+            hex::encode(expected.user_id().as_bytes())
+        );
+
+        let same = post(
+            &app,
+            Some(DURABLE),
+            LOCAL,
+            &serde_json::json!({ "from_seed": seed_a }).to_string(),
+        )
+        .await;
+        assert_eq!(same.status, StatusCode::OK, "{}", same.json);
+
+        let other = post(
+            &app,
+            Some(DURABLE),
+            LOCAL,
+            &serde_json::json!({ "from_seed": seed_b }).to_string(),
+        )
+        .await;
+        assert_eq!(other.status, StatusCode::CONFLICT, "{}", other.json);
+        assert_eq!(other.json["error"], "owner_identity_mismatch");
+        let g = get_user_id(&app).await;
+        assert_eq!(g["user_id"], hex::encode(expected.user_id().as_bytes()));
+    }
+
+    #[tokio::test]
+    async fn issue2416_human_name_is_stored_and_invalid_name_is_400() {
+        let (state, _dir) = fresh_state().await;
+        let app = router(Arc::clone(&state));
+        let bad = post(
+            &app,
+            Some(DURABLE),
+            LOCAL,
+            &serde_json::json!({ "human_name": "bad\u{7}name" }).to_string(),
+        )
+        .await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.json);
+        assert_eq!(bad.json["error"], "invalid_human_name");
+        assert!(state.agent.user_id().is_none(), "nothing created on 400");
+
+        let ok = post(
+            &app,
+            Some(DURABLE),
+            LOCAL,
+            &serde_json::json!({ "human_name": "  Ada  " }).to_string(),
+        )
+        .await;
+        assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.json);
+        assert_eq!(ok.json["human_name"], "Ada");
+    }
+
+    #[tokio::test]
+    async fn issue2416_invalid_seed_unknown_field_and_rotation_are_400() {
+        let (state, _dir) = fresh_state().await;
+        let app = router(state);
+        for body in [
+            "{\"from_seed\":\"xyz\"}",
+            "{\"from_seed\":1234}",
+            "{\"from_seed\":\"abcd\"}",
+        ] {
+            let r = post(&app, Some(DURABLE), LOCAL, body).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.json);
+            assert_eq!(r.json["error"], "invalid_seed", "{body}");
+        }
+        let r = post(&app, Some(DURABLE), LOCAL, "{\"rotate_owner\":true}").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json);
+        assert_eq!(r.json["error"], "rotation_not_supported");
+        let r = post(&app, Some(DURABLE), LOCAL, "{\"surprise\":1}").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json);
+        assert_eq!(r.json["error"], "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn issue2416_publish_in_announces_defaults_off() {
+        let (state, _dir) = fresh_state().await;
+        let app = router(Arc::clone(&state));
+        let r = post(&app, Some(DURABLE), LOCAL, "{}").await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+        assert_eq!(r.json["publish_in_announces"], false);
+        assert!(!state.agent.user_identity_consented());
+        // Offline agent has no gossip runtime, so a requested consented
+        // announce cannot publish; consent must stay off and the call
+        // still succeeds idempotently.
+        let r = post(
+            &app,
+            Some(DURABLE),
+            LOCAL,
+            "{\"publish_in_announces\":true}",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        assert_eq!(r.json["publish_in_announces"], false);
+    }
+
+    #[tokio::test]
+    async fn issue2416_session_rider_and_missing_auth_are_refused() {
+        let (state, _dir) = fresh_state().await;
+        let session = state.sessions.issue();
+        let app = router(Arc::clone(&state));
+        let r = post(&app, Some(&session), LOCAL, "{}").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json);
+        let r = post(&app, None, LOCAL, "{}").await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.json);
+        assert!(state.agent.user_id().is_none());
+    }
+
+    #[tokio::test]
+    async fn issue2416_non_loopback_and_missing_connect_info_are_403_localhost_only() {
+        let (state, _dir) = fresh_state().await;
+        let app = router(Arc::clone(&state));
+        let r = post(&app, Some(DURABLE), Some("192.0.2.10:40000"), "{}").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json);
+        assert_eq!(r.json["error"], "localhost_only");
+        let r = post(&app, Some(DURABLE), Some("[::ffff:192.0.2.10]:40000"), "{}").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json);
+        assert_eq!(r.json["error"], "localhost_only");
+        let r = post(&app, Some(DURABLE), None, "{}").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json);
+        assert_eq!(r.json["error"], "localhost_only");
+        let r = post(&app, Some(DURABLE), Some("[::1]:40000"), "{}").await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    }
+
+    #[tokio::test]
+    async fn issue2416_ipv4_mapped_loopback_is_localhost() {
+        let (state, _dir) = fresh_state().await;
+        let app = router(Arc::clone(&state));
+        let r = post(&app, Some(DURABLE), Some("[::ffff:127.0.0.1]:40000"), "{}").await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    }
+
+    #[tokio::test]
+    async fn issue2416_bad_request_detail_never_echoes_body_values() {
+        let (state, dir) = fresh_state().await;
+        let app = router(state);
+        for (body, code) in [
+            ("{\"from_seed\":98765432109876543210}", "invalid_seed"),
+            ("{\"from_seed\":\"xyz\"}", "invalid_seed"),
+            ("{\"human_name\":424242}", "invalid_request"),
+            ("{\"surprise\":\"leaky-value-123\"}", "invalid_request"),
+            ("{\"from_seed\": ", "invalid_request"),
+        ] {
+            let r = post(&app, Some(DURABLE), LOCAL, body).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.json);
+            assert_eq!(r.json["error"], code, "{body}: {}", r.json);
+            let text = r.json.to_string();
+            for leak in ["98765432109876543210", "424242", "leaky-value-123", "xyz"] {
+                assert!(!text.contains(leak), "{body} leaked {leak}: {text}");
+            }
+        }
+        assert!(!dir.path().join("user.key").exists());
+    }
+
+    #[tokio::test]
+    async fn issue2416_fresh_rotate_lock_is_423() {
+        let (state, dir) = fresh_state().await;
+        let app = router(Arc::clone(&state));
+        std::fs::write(dir.path().join("user.key.ownerlock"), b"").expect("lock");
+        let r = post(&app, Some(DURABLE), LOCAL, "{}").await;
+        assert_eq!(r.status, StatusCode::LOCKED, "{}", r.json);
+        assert_eq!(r.json["error"], "owner_lock_busy");
+        assert!(state.agent.user_id().is_none());
+    }
+
+    #[tokio::test]
+    async fn issue2416_corrupt_owner_store_is_409() {
+        let (state, dir) = fresh_state().await;
+        let app = router(state);
+        std::fs::write(dir.path().join("owner.json"), b"{not json").expect("owner");
+        let r = post(&app, Some(DURABLE), LOCAL, "{}").await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+        assert_eq!(r.json["error"], "owner_store_corrupt");
+
+        let (state, dir) = fresh_state().await;
+        let app = router(state);
+        std::fs::write(dir.path().join("user.key"), b"garbage").expect("key");
+        let r = post(&app, Some(DURABLE), LOCAL, "{}").await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+        assert_eq!(r.json["error"], "owner_store_corrupt");
+    }
+
+    async fn rebuild_state(dir: &std::path::Path) -> Arc<AppState> {
+        let agent = Arc::new(
+            crate::Agent::builder()
+                .with_machine_key(dir.join("machine.key"))
+                .with_agent_key_path(dir.join("agent.key"))
+                .with_agent_cert_path(dir.join("agent.cert"))
+                .with_user_key_path(dir.join("user.key"))
+                .with_identity_dir(dir)
+                .with_contact_store_path(dir.join("contacts.json"))
+                .with_peer_cache_disabled()
+                .build()
+                .await
+                .expect("offline agent"),
+        );
+        crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(dir, agent)
+            .await
+            .expect("state")
+    }
+
+    #[tokio::test]
+    async fn issue2416_refused_bound_owner_create_writes_nothing() {
+        // A certificate-only device issued by owner A: creating a fresh
+        // random owner, or importing a seed for owner B, is refused before
+        // any key or owner record is written.
+        // Start with a persisted agent key and no user key, then add an
+        // owner-issued certificate and restart so the daemon is
+        // certificate-only.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = rebuild_state(dir.path()).await;
+        let issuer = crate::identity::UserKeypair::from_seed(&[0x41; 32]).expect("issuer");
+        let cert = crate::identity::AgentCertificate::issue(
+            &issuer,
+            first.agent.identity().agent_keypair(),
+        )
+        .expect("cert");
+        crate::storage::save_agent_certificate_to(&cert, dir.path().join("agent.cert"))
+            .await
+            .expect("save cert");
+        drop(first);
+        let state = rebuild_state(dir.path()).await;
+        assert!(
+            state.agent.user_id().is_none(),
+            "expected certificate-only start"
+        );
+        assert!(
+            state.agent.agent_certificate().is_some(),
+            "expected cert loaded"
+        );
+        let app = router(Arc::clone(&state));
+        let seed_hex = "42".repeat(32);
+        for body in [
+            "{}".to_string(),
+            serde_json::json!({ "from_seed": seed_hex }).to_string(),
+        ] {
+            let r = post(&app, Some(DURABLE), LOCAL, &body).await;
+            assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+            assert_eq!(r.json["error"], "owner_identity_mismatch");
+            assert!(
+                !dir.path().join("user.key").exists(),
+                "refused create wrote user.key"
+            );
+            assert!(
+                !dir.path().join("owner.json").exists(),
+                "refused create wrote owner.json"
+            );
+        }
+        // The issuer's own seed is accepted and bound live.
+        let issuer_hex = "41".repeat(32);
+        let r = post(
+            &app,
+            Some(DURABLE),
+            LOCAL,
+            &serde_json::json!({ "from_seed": issuer_hex }).to_string(),
+        )
+        .await;
+        assert!(r.status.is_success(), "{}", r.json);
+        assert_eq!(r.json["user_id"], hex::encode(issuer.user_id().as_bytes()));
+        assert_eq!(state.agent.user_id(), Some(issuer.user_id()));
+    }
+
+    #[tokio::test]
+    async fn issue2416_bound_owner_with_unverifiable_cert_gets_cert_live() {
+        // Daemon started with the owner key but an agent.cert whose
+        // signature does not verify (load does not check signatures).
+        // POST must issue a fresh certificate AND make it the live one.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = rebuild_state(dir.path()).await;
+        let app = router(Arc::clone(&first));
+        let r = post(&app, Some(DURABLE), LOCAL, "{}").await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+        drop(app);
+        drop(first);
+
+        let cert_path = dir.path().join("agent.cert");
+        let mut bytes = std::fs::read(&cert_path).expect("read cert");
+        let n = bytes.len();
+        bytes[n - 12] ^= 0xff;
+        std::fs::write(&cert_path, &bytes).expect("corrupt cert");
+
+        let state = rebuild_state(dir.path()).await;
+        assert!(state.agent.user_id().is_some(), "owner key loaded");
+        let before_ok = state
+            .agent
+            .agent_certificate()
+            .is_some_and(|c| c.verify().is_ok());
+        assert!(!before_ok, "corrupted cert must not verify at start");
+
+        let app = router(Arc::clone(&state));
+        let r = post(&app, Some(DURABLE), LOCAL, "{}").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        assert_eq!(r.json["created"], false);
+        assert_eq!(r.json["agent_certificate_issued"], true, "{}", r.json);
+        let live = state.agent.agent_certificate().expect("live cert");
+        assert!(live.verify().is_ok(), "live certificate must verify");
+        assert_eq!(live.user_id().ok(), state.agent.user_id());
+        let on_disk = crate::storage::load_agent_certificate_from(&cert_path)
+            .await
+            .expect("disk cert");
+        assert!(on_disk.verify().is_ok(), "disk certificate rewritten");
+    }
+
+    #[tokio::test]
+    async fn issue2416_existing_disk_owner_written_while_running_is_loaded_live() {
+        // The CLI wrote a key while the daemon ran (old behaviour): the
+        // endpoint returns that owner (200) and loads it live.
+        let (state, dir) = fresh_state().await;
+        let kp = crate::identity::UserKeypair::from_seed(&[0x33; 32]).expect("seed");
+        crate::storage::save_user_keypair_to(&kp, dir.path().join("user.key"))
+            .await
+            .expect("write key");
+        let app = router(Arc::clone(&state));
+        let r = post(&app, Some(DURABLE), LOCAL, "{}").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        assert_eq!(r.json["created"], false);
+        assert_eq!(r.json["user_id"], hex::encode(kp.user_id().as_bytes()));
+        assert_eq!(state.agent.user_id(), Some(kp.user_id()));
     }
 }

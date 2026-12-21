@@ -3776,7 +3776,138 @@ async fn run(
                     (None, None) => None,
                 };
                 let data_dir = commands::user_id::resolve_sync_data_dir(path.as_deref(), name);
+                // #2416: when this instance's daemon is reachable and the
+                // key goes to its own identity directory, create (or
+                // return) the owner through POST /agent/user-id so the
+                // running daemon loads the key live. Rotation, an explicit
+                // output PATH, and phrase flows stay local. An older daemon
+                // without the endpoint (404/405) falls back to the local
+                // write below. If the daemon is reachable but the request
+                // fails in transport (or no client can be built), the
+                // command fails instead of writing locally, so a running
+                // daemon is never left without the live key.
+                // --from-seed-stdin also goes online when the daemon runs:
+                // the seed is read once here and reused for the local
+                // fallback write if the daemon is older (404/405).
                 let mut tty_secret = commands::recovery_io::TtySecretPrompter;
+                let stdin_seed: Option<zeroize::Zeroizing<String>> = if *from_seed_stdin
+                    && path.is_none()
+                    && !*rotate_owner
+                    && !dump_request
+                    && commands::user_id::daemon_running(name)
+                {
+                    Some(commands::user_id::read_seed_hex_once(&mut tty_secret)?)
+                } else {
+                    None
+                };
+                let online_eligible = path.is_none()
+                    && !*phrase
+                    && !*recover
+                    && !*rotate_owner
+                    && (!*from_seed_stdin || stdin_seed.is_some());
+                // `--dump-request` [dev] prints the wire request the online
+                // path would send, without needing a running daemon; the
+                // optional local output PATH is not a request field, so the
+                // parity harness's dummy positional does not suppress it.
+                let dump_online =
+                    dump_request && !*phrase && !*recover && !*rotate_owner && !*from_seed_stdin;
+                if dump_online || (online_eligible && commands::user_id::daemon_running(name)) {
+                    let online = if dump_online {
+                        DaemonClient::new_dump(api, format)
+                    } else {
+                        DaemonClient::new(name, api, format)
+                    };
+                    if online.is_err() && !dump_online {
+                        anyhow::bail!(
+                            "the daemon is running but no API client could be built for POST /agent/user-id; not writing the key locally while the daemon runs"
+                        );
+                    }
+                    if let Ok(online) = online {
+                        let mut req = serde_json::Map::new();
+                        if let Some(seed) = from_seed.as_deref() {
+                            req.insert("from_seed".to_string(), serde_json::json!(seed));
+                        } else if let Some(seed) = stdin_seed.as_deref() {
+                            req.insert("from_seed".to_string(), serde_json::json!(seed.trim()));
+                        }
+                        let outcome = online
+                            .post_with_status("/agent/user-id", &serde_json::Value::Object(req))
+                            .await;
+                        // The dump client already printed the wire request;
+                        // nothing was sent, so print no create result.
+                        // Dump mode never creates anything: stop here even
+                        // if the dump failed.
+                        if dump_online {
+                            outcome.map_err(|e| anyhow::anyhow!("--dump-request failed: {e}"))?;
+                            return Ok(());
+                        }
+                        match outcome {
+                            Ok((status, resp)) if (200..300).contains(&status) => {
+                                let key_path = match name {
+                                    Some(instance) => {
+                                        commands::user_id::instance_user_key_path(instance)?
+                                    }
+                                    None => commands::user_id::default_user_key_path()?,
+                                };
+                                match format {
+                                    OutputFormat::Json => {
+                                        let mut obj = resp.clone();
+                                        if !obj.is_object() {
+                                            obj =
+                                                serde_json::json!({ "ok": true, "response": obj });
+                                        }
+                                        obj["path"] = serde_json::json!(key_path.to_string_lossy());
+                                        obj["restart_required"] = serde_json::json!(false);
+                                        x0x::cli::print_value(format, &obj);
+                                    }
+                                    OutputFormat::Text => {
+                                        let uid = resp["user_id"].as_str().unwrap_or("");
+                                        if resp["created"].as_bool() == Some(false) {
+                                            println!(
+                                                "User id already exists: {uid} (returned unchanged)."
+                                            );
+                                        } else {
+                                            println!(
+                                                "Created user identity keypair at {}",
+                                                key_path.display()
+                                            );
+                                        }
+                                        println!(
+                                            "Back up {} now. It is your owner key, and x0x cannot recover it if it is lost.",
+                                            key_path.display()
+                                        );
+                                        println!(
+                                            "x0xd loaded the user key live; no restart is needed."
+                                        );
+                                    }
+                                }
+                                return Ok(());
+                            }
+                            // Older daemon without the endpoint: local write.
+                            Ok((404 | 405, _)) => {}
+                            Ok((status, resp)) => {
+                                let err = resp["error"].as_str().unwrap_or("unknown error");
+                                let detail = resp["detail"].as_str().unwrap_or("");
+                                if detail.is_empty() {
+                                    anyhow::bail!(
+                                        "daemon refused POST /agent/user-id (HTTP {status}): {err}"
+                                    );
+                                }
+                                anyhow::bail!(
+                                    "daemon refused POST /agent/user-id (HTTP {status}): {err}: {detail}"
+                                );
+                            }
+                            // The daemon was reachable but the request failed
+                            // in transport: it may be the new version and may
+                            // even have created the owner already, so do not
+                            // write locally behind its back.
+                            Err(e) => {
+                                anyhow::bail!(
+                                    "the daemon is running but POST /agent/user-id failed: {e}; not writing the key locally while the daemon runs (stop the daemon to create the user id offline)"
+                                );
+                            }
+                        }
+                    }
+                }
                 let (source, (resolved, quarantined)) = if *phrase {
                     (
                         x0x_identity::profile::KeySource::NewPhrase,
@@ -3794,6 +3925,17 @@ async fn run(
                             output,
                             data_dir,
                             &mut tty_secret,
+                        )
+                        .await?,
+                    )
+                } else if let Some(seed) = stdin_seed.as_deref() {
+                    // Seed already read for the online attempt; the daemon
+                    // answered 404/405, so write it locally without
+                    // prompting again.
+                    (
+                        x0x_identity::profile::KeySource::Seed,
+                        commands::user_id::create_from_seed_hex_with_data_dir(
+                            output, data_dir, seed,
                         )
                         .await?,
                     )

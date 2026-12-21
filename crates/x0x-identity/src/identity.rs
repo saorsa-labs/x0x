@@ -892,6 +892,34 @@ pub struct Identity {
     /// later than the one in use, so the chain grows only when an owner
     /// issues a new certificate for this agent.
     renewals: std::sync::OnceLock<Box<CertificateRenewal>>,
+    /// Owner binding installed live after start-up (#2416,
+    /// POST /agent/user-id). Set at most once and never replaced, so the
+    /// accessors can keep returning borrows without a lock, and every
+    /// Arc<Identity> clone sees the binding as soon as it is set.
+    late_owner: std::sync::OnceLock<LateOwnerBinding>,
+    /// Agent certificate installed live for an owner that was already
+    /// bound but whose certificate in use is missing or does not verify
+    /// (#2416). Set at most once; consulted only while no renewal has
+    /// been adopted and the certificate otherwise in use is unusable.
+    late_certificate: std::sync::OnceLock<AgentCertificate>,
+}
+
+/// The user key and agent certificate bound live by
+/// [`Identity::bind_owner_live`].
+struct LateOwnerBinding {
+    user_keypair: UserKeypair,
+    agent_certificate: AgentCertificate,
+}
+
+/// Why [`Identity::bind_owner_live`] refused to bind an owner live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LiveOwnerBindRefusal {
+    /// This identity already holds a different user key (rotation is never
+    /// live).
+    DifferentUserKey,
+    /// The certificate does not bind this agent to the given user key.
+    CertificateMismatch,
 }
 
 /// One link of [`Identity`]'s runtime renewal chain.
@@ -956,6 +984,8 @@ impl Identity {
             user_keypair: None,
             agent_certificate: None,
             renewals: std::sync::OnceLock::new(),
+            late_owner: std::sync::OnceLock::new(),
+            late_certificate: std::sync::OnceLock::new(),
         }
     }
     /// Create a new Identity with all three layers.
@@ -972,6 +1002,8 @@ impl Identity {
             user_keypair: Some(user_keypair),
             agent_certificate: Some(agent_certificate),
             renewals: std::sync::OnceLock::new(),
+            late_owner: std::sync::OnceLock::new(),
+            late_certificate: std::sync::OnceLock::new(),
         }
     }
     /// Create an Identity that holds an owner-issued agent certificate but
@@ -989,6 +1021,8 @@ impl Identity {
             user_keypair: None,
             agent_certificate: Some(agent_certificate),
             renewals: std::sync::OnceLock::new(),
+            late_owner: std::sync::OnceLock::new(),
+            late_certificate: std::sync::OnceLock::new(),
         }
     }
     /// Generate a new Identity with fresh machine and agent keypairs.
@@ -1002,6 +1036,8 @@ impl Identity {
             user_keypair: None,
             agent_certificate: None,
             renewals: std::sync::OnceLock::new(),
+            late_owner: std::sync::OnceLock::new(),
+            late_certificate: std::sync::OnceLock::new(),
         })
     }
     /// Get the machine ID.
@@ -1020,7 +1056,7 @@ impl Identity {
     #[inline]
     #[must_use]
     pub fn user_id(&self) -> Option<UserId> {
-        self.user_keypair.as_ref().map(|kp| kp.user_id())
+        self.user_keypair().map(|kp| kp.user_id())
     }
     /// The user ID an identity announce discloses: the user key's, else
     /// the issuer of this agent's certificate (a certificate-only device,
@@ -1047,7 +1083,63 @@ impl Identity {
     #[inline]
     #[must_use]
     pub fn user_keypair(&self) -> Option<&UserKeypair> {
-        self.user_keypair.as_ref()
+        self.user_keypair
+            .as_ref()
+            .or_else(|| self.late_owner.get().map(|late| &late.user_keypair))
+    }
+
+    /// Bind an owner live (#2416): install the user keypair and the
+    /// agent certificate this owner issued for this agent, without a
+    /// restart. Set-once: a later call never replaces the binding.
+    ///
+    /// On success returns true when this call installed the binding and
+    /// false when the same owner was already bound (idempotent).
+    ///
+    /// # Errors
+    /// LiveOwnerBindRefusal when this identity already holds a
+    /// different user key, or the certificate does not bind this agent to
+    /// the user keypair. Nothing changes on a refusal.
+    pub fn bind_owner_live(
+        &self,
+        user_keypair: UserKeypair,
+        agent_certificate: AgentCertificate,
+    ) -> Result<bool, LiveOwnerBindRefusal> {
+        let user_id = user_keypair.user_id();
+        let binds_this_agent = agent_certificate.agent_id().ok() == Some(self.agent_id());
+        let issued_by_user = agent_certificate.user_id().ok() == Some(user_id);
+        let cert_valid = binds_this_agent && issued_by_user && agent_certificate.verify().is_ok();
+        if let Some(existing) = self.user_keypair() {
+            if existing.user_id() != user_id {
+                return Err(LiveOwnerBindRefusal::DifferentUserKey);
+            }
+            // Same owner already bound. If its certificate in use is
+            // usable, nothing to do; otherwise install the supplied
+            // certificate live when it verifies for this owner and agent.
+            if self.certificate_in_use_is_usable(user_id) {
+                return Ok(false);
+            }
+            if !cert_valid {
+                return Err(LiveOwnerBindRefusal::CertificateMismatch);
+            }
+            return match self.late_certificate.set(agent_certificate) {
+                Ok(()) => Ok(true),
+                // A concurrent call installed one first.
+                Err(_) if self.certificate_in_use_is_usable(user_id) => Ok(false),
+                Err(_) => Err(LiveOwnerBindRefusal::CertificateMismatch),
+            };
+        }
+        if !cert_valid {
+            return Err(LiveOwnerBindRefusal::CertificateMismatch);
+        }
+        match self.late_owner.set(LateOwnerBinding {
+            user_keypair,
+            agent_certificate,
+        }) {
+            Ok(()) => Ok(true),
+            // A concurrent bind won the slot: same owner is idempotent.
+            Err(_) if self.user_id() == Some(user_id) => Ok(false),
+            Err(_) => Err(LiveOwnerBindRefusal::DifferentUserKey),
+        }
     }
     /// Get a reference to the agent certificate in use, if present: the
     /// newest renewal adopted at runtime, else the certificate loaded at
@@ -1060,7 +1152,38 @@ impl Identity {
             latest = Some(&renewal.certificate);
             link = &renewal.next;
         }
+        // #2416: with no renewal adopted, a certificate bound live together
+        // with the owner key is the certificate in use.
+        if self.renewals.get().is_none() {
+            if let Some(late) = self.late_owner.get() {
+                latest = Some(&late.agent_certificate);
+            }
+            // #2416: a certificate installed live for an already-bound
+            // owner replaces one that is missing or does not verify.
+            if let Some(late_cert) = self.late_certificate.get() {
+                let bound_user = self.user_keypair().map(|kp| kp.user_id());
+                let usable = latest.is_some_and(|c| {
+                    c.agent_id().ok() == Some(self.agent_id())
+                        && bound_user.is_some()
+                        && c.user_id().ok() == bound_user
+                        && c.verify().is_ok()
+                });
+                if !usable {
+                    latest = Some(late_cert);
+                }
+            }
+        }
         latest
+    }
+
+    /// Whether the certificate currently in use binds this agent to
+    /// user_id and verifies (#2416).
+    fn certificate_in_use_is_usable(&self, user_id: UserId) -> bool {
+        self.agent_certificate().is_some_and(|c| {
+            c.user_id().ok() == Some(user_id)
+                && c.agent_id().ok() == Some(self.agent_id())
+                && c.verify().is_ok()
+        })
     }
 
     /// The first unset link of the renewal chain.

@@ -1039,6 +1039,8 @@ pub struct Agent {
     /// Identity-scoped directory.  When `Some`, revocations.bin is saved here
     /// instead of `~/.x0x/`.
     identity_dir: Option<std::path::PathBuf>,
+    /// Explicit user (owner) key path from the builder (#2416), if any.
+    user_key_path: Option<std::path::PathBuf>,
     /// Cancellation token driving deterministic teardown of all long-lived
     /// Agent background loops (identity/network-event/direct listeners and the
     /// presence broadcast-peer refresh). Cancelling it makes every token-aware
@@ -9823,6 +9825,29 @@ async fn evaluate_raw_direct_post_phase_a_trust(
     (decision, false)
 }
 
+/// Why Agent::bind_owner_live failed (#2416). Keeps an identity refusal
+/// (409 at the API) apart from a storage/serialization failure (500 at
+/// the API).
+#[derive(Debug)]
+pub enum BindOwnerLiveError {
+    /// The identity refused the binding (different owner, or the
+    /// certificate does not bind this agent to that owner).
+    Refused(identity::LiveOwnerBindRefusal),
+    /// The user key could not be copied for the live slot.
+    Storage(error::IdentityError),
+}
+
+impl std::fmt::Display for BindOwnerLiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(refusal) => write!(f, "live owner bind refused: {refusal:?}"),
+            Self::Storage(e) => write!(f, "live owner bind failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BindOwnerLiveError {}
+
 impl Agent {
     /// The DM allow ladder for one `(agent, machine)` pair, as the raw-QUIC
     /// listener runs it after its early drops: a same-owner agent (owner
@@ -11032,6 +11057,66 @@ impl Agent {
     #[must_use]
     pub fn agent_certificate(&self) -> Option<&identity::AgentCertificate> {
         self.identity.agent_certificate()
+    }
+
+    /// Path of the user (owner) key this agent loads, resolved as the
+    /// builder resolves it (#2416): explicit user key path, else the
+    /// identity directory, else the default x0x home.
+    #[must_use]
+    pub fn user_key_storage_path(&self) -> Option<std::path::PathBuf> {
+        if let Some(path) = &self.user_key_path {
+            return Some(path.clone());
+        }
+        self.identity_dir
+            .clone()
+            .or_else(storage::x0x_home_dir)
+            .map(|dir| dir.join("user.key"))
+    }
+
+    /// Path of this agent's certificate file (#2416): the explicit
+    /// certificate path, else the identity directory, else the default
+    /// x0x home.
+    #[must_use]
+    pub fn agent_certificate_storage_path(&self) -> Option<std::path::PathBuf> {
+        if let Some(path) = &self.agent_cert_path {
+            return Some(path.clone());
+        }
+        self.identity_dir
+            .clone()
+            .or_else(storage::x0x_home_dir)
+            .map(|dir| dir.join("agent.cert"))
+    }
+
+    /// Bind an owner live (#2416, POST /agent/user-id): install the user
+    /// key and this agent's certificate in the running identity without a
+    /// restart, and point the announce-blob certificate pair at them.
+    /// When the same owner is already bound but its certificate in use is
+    /// missing or does not verify, the supplied certificate is installed
+    /// live instead. The caller persists both files first.
+    ///
+    /// # Errors
+    /// The refusal from the identity, or a storage error when the user key
+    /// cannot be cloned for the live slot.
+    pub fn bind_owner_live(
+        &self,
+        user_keypair: &identity::UserKeypair,
+        certificate: identity::AgentCertificate,
+    ) -> Result<bool, BindOwnerLiveError> {
+        let copy = storage::serialize_user_keypair(user_keypair)
+            .and_then(|bytes| storage::deserialize_user_keypair(&bytes))
+            .map_err(BindOwnerLiveError::Storage)?;
+        let installed = self
+            .identity
+            .bind_owner_live(copy, certificate.clone())
+            .map_err(BindOwnerLiveError::Refused)?;
+        if installed {
+            *self
+                .own_cert_pair
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                (self.identity.disclosed_user_id(), Some(certificate));
+        }
+        Ok(installed)
     }
 
     /// Adopt a verified renewal of this daemon's OWN agent certificate
@@ -31456,7 +31541,7 @@ impl AgentBuilder {
         // legitimate opt-out.
         let user_keypair = if let Some(kp) = self.user_keypair {
             Some(kp)
-        } else if let Some(path) = self.user_key_path {
+        } else if let Some(ref path) = self.user_key_path {
             // Custom path: load if exists, otherwise None (don't auto-generate)
             if tokio::fs::try_exists(&path).await.unwrap_or(false) {
                 Some(storage::load_user_keypair_from(&path).await?)
@@ -32283,6 +32368,7 @@ impl AgentBuilder {
             revocation_set,
             s4_revocation_intake,
             identity_dir: self.identity_dir,
+            user_key_path: self.user_key_path.clone(),
             shutdown_token: tokio_util::sync::CancellationToken::new(),
             tracked_tasks: std::sync::Arc::new(std::sync::Mutex::new(TrackedTasks {
                 closed: false,
