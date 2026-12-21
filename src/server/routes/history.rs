@@ -835,12 +835,21 @@ pub(in crate::server) async fn history_list(
             // so `count` can be smaller than the requested limit. The cursor
             // stays on the last stored row, including a hidden one.
             let rows = visible_history_rows(&state, rows).await;
-            let items: Vec<_> = rows
+            let mut items: Vec<_> = rows
                 .iter()
                 .map(|row| {
                     row_json_with_delivery(row, marker_for(&markers, &row.record.scope), &states)
                 })
                 .collect();
+            // #2475: tag group rows with the sender's standing.
+            let target = crate::server::sender_standing::target_for_actor(&state, &actor);
+            crate::server::sender_standing::tag_history_rows(
+                &state,
+                &rows,
+                &mut items,
+                target.as_ref(),
+            )
+            .await;
             (
                 StatusCode::OK,
                 Json(annotate(
@@ -938,8 +947,17 @@ pub(in crate::server) async fn history_message(
                 markers_for_scopes(&state, std::iter::once(&row.record.scope)).await,
             )
             .await;
-            let record =
+            let mut record =
                 row_json_with_delivery(&row, marker_for(&markers, &row.record.scope), &states);
+            // #2475: tag group rows with the sender's standing.
+            let target = crate::server::sender_standing::target_for_actor(&state, &actor);
+            crate::server::sender_standing::tag_history_row(
+                &state,
+                &row,
+                &mut record,
+                target.as_ref(),
+            )
+            .await;
             (
                 StatusCode::OK,
                 Json(annotate(
@@ -1074,12 +1092,21 @@ pub(in crate::server) async fn history_search(
             // #1229: same author filter as `GET /history`. Markers were taken
             // from the stored page, before hidden rows were removed.
             let rows = visible_history_rows(&state, rows).await;
-            let items: Vec<_> = rows
+            let mut items: Vec<_> = rows
                 .iter()
                 .map(|row| {
                     row_json_with_delivery(row, marker_for(&markers, &row.record.scope), &states)
                 })
                 .collect();
+            // #2475: tag group rows with the sender's standing.
+            let target = crate::server::sender_standing::target_for_actor(&state, &actor);
+            crate::server::sender_standing::tag_history_rows(
+                &state,
+                &rows,
+                &mut items,
+                target.as_ref(),
+            )
+            .await;
             (
                 StatusCode::OK,
                 Json(annotate(

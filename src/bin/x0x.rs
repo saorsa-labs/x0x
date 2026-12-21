@@ -853,6 +853,9 @@ enum Commands {
     Subscribe {
         /// Topic name.
         topic: String,
+        /// Which publishers to accept: `trusted-only` (default) or `anyone`.
+        #[arg(long, value_name = "POLICY", value_parser = ["trusted-only", "trusted_only", "anyone"])]
+        publishers: Option<String>,
     },
     /// Unsubscribe from a topic by subscription ID.
     Unsubscribe {
@@ -4630,7 +4633,9 @@ async fn run(
         Commands::Publish { topic, payload } => {
             commands::messaging::publish(&client, &topic, &payload).await
         }
-        Commands::Subscribe { topic } => commands::messaging::subscribe(&client, &topic).await,
+        Commands::Subscribe { topic, publishers } => {
+            commands::messaging::subscribe(&client, &topic, publishers.as_deref()).await
+        }
         Commands::Unsubscribe { id } => commands::messaging::unsubscribe(&client, &id).await,
         Commands::Events { backfill } => commands::messaging::events(&client, backfill).await,
         Commands::Exec {
@@ -8298,6 +8303,33 @@ mod tests {
         assert!(
             missing_daemon.is_err(),
             "daemon_agent_id must remain required when --to-rider is set"
+        );
+    }
+}
+
+#[cfg(test)]
+mod issue2473_subscribe_publishers_cli_tests {
+    use super::*;
+
+    fn publishers_of(args: &[&str]) -> Option<String> {
+        let cli = Cli::try_parse_from(args).expect("parse");
+        match cli.command {
+            Commands::Subscribe { publishers, .. } => publishers,
+            _ => panic!("expected subscribe"),
+        }
+    }
+
+    #[test]
+    fn subscribe_publishers_flag_accepts_documented_values() {
+        assert_eq!(publishers_of(&["x0x", "subscribe", "news"]), None);
+        for value in ["trusted-only", "trusted_only", "anyone"] {
+            assert_eq!(
+                publishers_of(&["x0x", "subscribe", "news", "--publishers", value]).as_deref(),
+                Some(value)
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["x0x", "subscribe", "news", "--publishers", "everyone"]).is_err()
         );
     }
 }
