@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- **Remote exec audit and ACL hardening (0.68):** refused exec requests can no longer grow the audit log without limit. Denials record at most 256 bytes and 32 tokens of argv, are limited to 5 a minute per trusted sender (one shared budget each for `unverified_sender` and `trust_rejected`), and the rest are totalled in a `denials_suppressed` event and in `totals.audit_denials_suppressed` on `GET /diagnostics/exec`. The log rotates at 16 MiB and keeps four older files. On Unix it is created `0600` in a `0700` directory, and an existing looser log is changed to `0600`. A request from an unverified sender is dropped without a reply. Loading an ACL command whose `argv[0]` is a template or not an absolute path logs a warning; the entry still loads.
 - **Agent card imports fail closed on unsigned cards (0.66, friend-invite Phase 2):** `POST /agent/card/import` now rejects a card with no signature with 400 `agent card is unsigned; only signed cards can be imported`, and still rejects any card whose signature fails. `GET /agent/card` and `GET /onboard` return 500 instead of handing out an unsigned card if signing fails. `AgentCard::from_link` (and the CLI card-link decoder) strip all ASCII whitespace, so a card link wrapped by email imports. A regression test checks that the `GET /onboard` card link carries no store topics by default.
 
 ### Changed

@@ -20,6 +20,7 @@ pub struct ExecDiagnostics {
     sessions_completed: AtomicU64,
     sessions_cancelled: AtomicU64,
     audit_write_failures: AtomicU64,
+    audit_denials_suppressed: AtomicU64,
     denial_breakdown: Mutex<HashMap<DenialReason, u64>>,
     cap_breaches: Mutex<HashMap<&'static str, u64>>,
     cap_warnings: Mutex<HashMap<WarningKind, u64>>,
@@ -40,6 +41,7 @@ impl ExecDiagnostics {
             sessions_completed: AtomicU64::new(0),
             sessions_cancelled: AtomicU64::new(0),
             audit_write_failures: AtomicU64::new(0),
+            audit_denials_suppressed: AtomicU64::new(0),
             denial_breakdown: Mutex::new(HashMap::new()),
             cap_breaches: Mutex::new(HashMap::new()),
             cap_warnings: Mutex::new(HashMap::new()),
@@ -94,6 +96,11 @@ impl ExecDiagnostics {
 
     pub fn record_audit_failure(&self) {
         self.audit_write_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_audit_denial_suppressed(&self) {
+        self.audit_denials_suppressed
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_cap_breach(&self, stream: &'static str) {
@@ -178,6 +185,7 @@ impl ExecDiagnostics {
                 sessions_completed: self.sessions_completed.load(Ordering::Relaxed),
                 sessions_cancelled: self.sessions_cancelled.load(Ordering::Relaxed),
                 audit_write_failures: self.audit_write_failures.load(Ordering::Relaxed),
+                audit_denials_suppressed: self.audit_denials_suppressed.load(Ordering::Relaxed),
                 denial_breakdown,
                 cap_breaches,
                 cap_warnings,
@@ -220,6 +228,9 @@ pub struct ExecTotalsSnapshot {
     pub sessions_completed: u64,
     pub sessions_cancelled: u64,
     pub audit_write_failures: u64,
+    /// Denials counted in `denial_breakdown` but rate-limited out of the
+    /// audit log.
+    pub audit_denials_suppressed: u64,
     pub denial_breakdown: HashMap<String, u64>,
     pub cap_breaches: HashMap<&'static str, u64>,
     pub cap_warnings: HashMap<String, u64>,
@@ -283,6 +294,7 @@ mod tests {
         assert_eq!(snap.totals.sessions_completed, 0);
         assert_eq!(snap.totals.sessions_cancelled, 0);
         assert_eq!(snap.totals.audit_write_failures, 0);
+        assert_eq!(snap.totals.audit_denials_suppressed, 0);
     }
 
     #[test]
