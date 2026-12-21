@@ -40644,7 +40644,13 @@ pub(in crate::server) async fn update_named_group(
         description: desc_update,
         commit: Some(commit),
     };
-    publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
+    // #2499: GroupMetadataUpdated carries the new name/description in
+    // plaintext, so Hidden or MlsEncrypted groups must not gossip it on
+    // the .meta topic. The full event still goes to active members over
+    // encrypted direct deliveries and stays in the TreeKEM catch-up log below.
+    if !group_suppresses_plaintext_wire_labels(&delivery_roster.policy) {
+        publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
+    }
     // #1623: the catch-up log serves this signed link to a joiner whose gap holds it.
     remember_treekem_membership_event(&state, &event).await;
     spawn_named_group_event_delivery_to_active_members(&state, &delivery_roster, &event, &[]);

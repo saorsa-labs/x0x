@@ -492,3 +492,204 @@ async fn issue2499_invite_join_hidden_mls_keeps_label_local_and_off_wire() -> an
 
     Ok(())
 }
+
+/// #2499: rename a group through PATCH /groups/:id and check what leaves the
+/// daemon. For a hidden/encrypted group the plaintext .meta gossip must not
+/// carry the new name or description, while active members still get the full
+/// event over direct delivery and the catch-up log keeps it. A public_open
+/// group must keep publishing the rename on .meta.
+async fn issue2499_rename_canary_case(preset: &str, tag: &str) -> anyhow::Result<()> {
+    let (state, _dir) = daemon_state().await?;
+
+    let create_resp = create_named_group(
+        State(Arc::clone(&state)),
+        Json(CreateGroupRequest {
+            name: format!("rename-base-{tag}"),
+            description: format!("rename base description {tag}"),
+            display_name: Some(format!("rename-creator-{tag}")),
+            preset: Some(preset.to_string()),
+            policy: None,
+            tags: Vec::new(),
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let create_body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(create_resp.into_body(), usize::MAX).await?)?;
+    let group_id = create_body["group_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing group_id"))?
+        .to_string();
+
+    let member_kp = AgentKeypair::generate()?;
+    let member_hex = hex::encode(member_kp.agent_id().as_bytes());
+    let tk_seed = [0x24u8; 32];
+    let prepared = x0x_identity::mls_member::prepare_member(member_kp.agent_id(), &tk_seed)?;
+    let kp_b64 = base64::engine::general_purpose::STANDARD.encode(prepared.key_package_bytes());
+    let add_resp = add_named_group_member(
+        State(Arc::clone(&state)),
+        axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
+        Path(group_id.clone()),
+        Json(AddNamedGroupMemberRequest {
+            agent_id: member_hex.clone(),
+            display_name: Some(format!("rename-member-{tag}")),
+            treekem_key_package_b64: Some(kp_b64),
+        }),
+    )
+    .await
+    .into_response();
+    let add_status = add_resp.status();
+    let add_bytes = axum::body::to_bytes(add_resp.into_body(), usize::MAX).await?;
+    anyhow::ensure!(
+        add_status == StatusCode::OK,
+        "add_named_group_member failed: {add_status} {}",
+        String::from_utf8_lossy(&add_bytes)
+    );
+
+    let (metadata_topic, stable_group_id, suppressed) = {
+        let groups = state.named_groups.read().await;
+        let info = groups
+            .get(&group_id)
+            .ok_or_else(|| anyhow::anyhow!("group missing from local store"))?;
+        (
+            info.metadata_topic.clone(),
+            info.stable_group_id().to_string(),
+            group_suppresses_plaintext_wire_labels(&info.policy),
+        )
+    };
+
+    // Only observe what the rename itself emits.
+    state
+        .named_group_test_recorders
+        .publish_bytes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    state
+        .named_group_test_recorders
+        .direct_deliveries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+
+    let new_name = format!("canary-rename-name-{tag}");
+    let new_desc = format!("canary-rename-desc-{tag}");
+    let patch_resp = update_named_group(
+        State(Arc::clone(&state)),
+        axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
+        Path(group_id.clone()),
+        Json(UpdateGroupRequest {
+            name: Some(new_name.clone()),
+            description: Some(new_desc.clone()),
+        }),
+    )
+    .await
+    .into_response();
+    let patch_status = patch_resp.status();
+    let patch_bytes = axum::body::to_bytes(patch_resp.into_body(), usize::MAX).await?;
+    anyhow::ensure!(
+        patch_status == StatusCode::OK,
+        "update_named_group ({preset}) failed: {patch_status} {}",
+        String::from_utf8_lossy(&patch_bytes)
+    );
+
+    let published = state
+        .named_group_test_recorders
+        .publish_bytes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let deliveries = state
+        .named_group_test_recorders
+        .direct_deliveries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    if suppressed {
+        // (a) No gossip publish carries the canary name or description.
+        for (topic, bytes) in &published {
+            let raw = String::from_utf8_lossy(bytes);
+            assert!(
+                !raw.contains(&new_name),
+                "{preset} rename leaked new name on topic {topic}: {raw}"
+            );
+            assert!(
+                !raw.contains(&new_desc),
+                "{preset} rename leaked new description on topic {topic}: {raw}"
+            );
+            assert!(
+                !(topic == &metadata_topic
+                    && matches!(
+                        serde_json::from_slice::<NamedGroupMetadataEvent>(bytes),
+                        Ok(NamedGroupMetadataEvent::GroupMetadataUpdated { .. })
+                    )),
+                "{preset} rename must not gossip GroupMetadataUpdated on .meta"
+            );
+        }
+
+        // (b) The added member still gets the full event by direct delivery.
+        assert!(
+            deliveries.iter().any(|(recipient, gid, kind, _)| {
+                recipient == &member_hex
+                    && (gid == &stable_group_id || gid == &group_id)
+                    && *kind == "group_metadata_updated"
+            }),
+            "{preset} rename must still direct-deliver GroupMetadataUpdated to the member; recorded: {deliveries:?}"
+        );
+
+        // (c) The catch-up log retains the full event with name and description.
+        let logs = state.treekem_event_log.read().await;
+        let retained = logs
+            .iter()
+            .filter(|(gid, _)| *gid == &stable_group_id || *gid == &group_id)
+            .flat_map(|(_, log)| log.iter())
+            .any(|event| {
+                matches!(
+                    event,
+                    NamedGroupMetadataEvent::GroupMetadataUpdated {
+                        name,
+                        description,
+                        ..
+                    } if name.as_deref() == Some(new_name.as_str())
+                        && description.as_deref() == Some(new_desc.as_str())
+                )
+            });
+        assert!(
+            retained,
+            "{preset} rename must stay in the TreeKEM catch-up log with the full name and description"
+        );
+    } else {
+        // (d) Public control: the rename is still gossiped on .meta.
+        let saw_rename = published.iter().any(|(topic, bytes)| {
+            topic == &metadata_topic
+                && matches!(
+                    serde_json::from_slice::<NamedGroupMetadataEvent>(bytes),
+                    Ok(NamedGroupMetadataEvent::GroupMetadataUpdated {
+                        name,
+                        description,
+                        ..
+                    }) if name.as_deref() == Some(new_name.as_str())
+                        && description.as_deref() == Some(new_desc.as_str())
+                )
+        });
+        assert!(
+            saw_rename,
+            "{preset} rename must continue publishing GroupMetadataUpdated on .meta; published topics: {:?}",
+            published.iter().map(|(t, _)| t).collect::<Vec<_>>()
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn issue2499_hidden_group_rename_stays_off_meta_gossip() -> anyhow::Result<()> {
+    issue2499_rename_canary_case("private_secure", "9cba68").await
+}
+
+#[tokio::test]
+async fn issue2499_public_open_group_rename_still_publishes_on_meta() -> anyhow::Result<()> {
+    issue2499_rename_canary_case("public_open", "pub0pen").await
+}
