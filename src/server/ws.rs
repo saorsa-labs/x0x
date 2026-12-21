@@ -436,6 +436,8 @@ enum WsOutbound {
     /// Lagged request-stream notification asking the client to reconcile via REST.
     #[serde(rename = "resync")]
     Resync { stream: String },
+    #[serde(untagged)]
+    Broadcast(super::sse::SseEvent),
 }
 
 /// Client → Server WebSocket command.
@@ -1464,6 +1466,52 @@ async fn recv_optional_dm_req(
     }
 }
 
+const WS_PASSTHROUGH_EVENT_PREFIXES: &[&str] = &[
+    "direct_send.",
+    "direct.request.",
+    "group.",
+    "grant.",
+    "file:",
+    "rider:",
+    "kv:",
+    "task:",
+    "owner.",
+    "presence.",
+    "identity.",
+    "system.",
+];
+
+fn is_ws_passthrough_broadcast_type(event_type: &str) -> bool {
+    event_type == "status"
+        || WS_PASSTHROUGH_EVENT_PREFIXES
+            .iter()
+            .any(|prefix| event_type.starts_with(prefix))
+}
+
+async fn passthrough_broadcast_visible_to_actor(
+    state: &AppState,
+    event: &super::sse::SseEvent,
+    durable_owner: bool,
+) -> bool {
+    if durable_owner {
+        return true;
+    }
+    let event_type = event.event_type.as_str();
+    // `/owner/riders*` and `/grants*` require the durable API token on REST.
+    if event_type.starts_with("rider:") || event_type.starts_with("grant.") {
+        return false;
+    }
+    if event_type.starts_with("group.join_request.") {
+        let gid = event
+            .data
+            .get("group_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return super::sse::group_join_request_visible_to_actor(state, gid, false).await;
+    }
+    true
+}
+
 /// ADR-0073: forward `call.*`, `gui.show`, (#1351) `system.*`, and pending
 /// request notifications (`group.join_request`, and `direct.request` on `/ws`)
 /// onto one session queue.
@@ -1604,18 +1652,40 @@ fn spawn_navigation_forwarder(
                                 request_id,
                             }
                         }
+                        event_type if is_ws_passthrough_broadcast_type(event_type) => {
+                            if !passthrough_broadcast_visible_to_actor(
+                                &fwd_state,
+                                &event,
+                                durable_owner,
+                            )
+                            .await
+                            {
+                                continue;
+                            }
+                            WsOutbound::Broadcast(event)
+                        }
                         _ => continue,
                     };
-                    let kept = if matches!(out, WsOutbound::GroupJoinRequest { .. }) {
-                        feed_request_droppable(
+                    let kept = match &out {
+                        WsOutbound::GroupJoinRequest { .. } => {
+                            feed_request_droppable(
+                                &call_tx,
+                                out,
+                                &call_stats,
+                                &pending_resync,
+                                ResyncStream::GroupJoinRequest,
+                            ) != FeedOutcome::Closed
+                        }
+                        WsOutbound::Broadcast(ev) if ev.event_type == "file:request" => {
+                            feed_droppable(&call_tx, out, &call_stats)
+                        }
+                        _ => feed_critical(
                             &call_tx,
                             out,
                             &call_stats,
-                            &pending_resync,
-                            ResyncStream::GroupJoinRequest,
-                        ) != FeedOutcome::Closed
-                    } else {
-                        feed_critical(&call_tx, out, &call_stats, &call_slow_close, &call_counted)
+                            &call_slow_close,
+                            &call_counted,
+                        ),
                     };
                     if !kept {
                         break;
@@ -7864,5 +7934,354 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_forwards_broadcast_events_and_drops_message_and_unknown_types() -> anyhow::Result<()>
+    {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), true).await;
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+        assert_eq!(next_ws_json(&mut ws).await["type"], "connected");
+
+        let expected: Vec<(&str, serde_json::Value)> = vec![
+            (
+                "kv:changed",
+                serde_json::json!({
+                    "store_id": "x0x/group/g1/kv/s1",
+                    "origins": ["local"],
+                }),
+            ),
+            (
+                "task:changed",
+                serde_json::json!({
+                    "list_id": "list-alpha",
+                    "origins": ["remote"],
+                }),
+            ),
+            (
+                "kv:evicted",
+                serde_json::json!({
+                    "store_id": "x0x/self/s1",
+                    "key": "k-new",
+                    "evicted_keys": ["k-old"],
+                }),
+            ),
+            (
+                "file:request",
+                serde_json::json!({
+                    "transfer_id": "00000000-0000-4000-8000-000000000001",
+                    "filename": "stranger.txt",
+                    "size": 512,
+                    "sender": "11".repeat(32),
+                }),
+            ),
+            (
+                "file:offer",
+                serde_json::json!({
+                    "transfer_id": "00000000-0000-4000-8000-000000000002",
+                    "filename": "trusted.tar",
+                    "size": 4096,
+                    "sender": "22".repeat(32),
+                }),
+            ),
+            (
+                "file:complete",
+                serde_json::json!({
+                    "transfer_id": "00000000-0000-4000-8000-000000000002",
+                    "filename": "trusted.tar",
+                    "sha256": "33".repeat(32),
+                    "path": "/tmp/trusted.tar",
+                }),
+            ),
+            (
+                "rider:refreshed",
+                serde_json::json!({
+                    "sub_agent_id": "44".repeat(32),
+                    "label": "claude",
+                    "family_id": 9,
+                    "prev_token_id": 1,
+                    "token_id": 2,
+                    "refresh_seq": 1,
+                    "expires_at_unix": 1_900_000_000u64,
+                    "one_click_revoke_path": "/owner/riders/2",
+                }),
+            ),
+            (
+                "status",
+                serde_json::json!({
+                    "revocation_resync_required": true,
+                    "message": "revocation resync required",
+                }),
+            ),
+            (
+                "group.member_changed",
+                serde_json::json!({
+                    "group_id": "55".repeat(32),
+                    "agent_id": "66".repeat(32),
+                    "action": "added",
+                }),
+            ),
+            (
+                "direct_send.delivered",
+                serde_json::json!({
+                    "logical_id": "msg-7",
+                    "late": false,
+                }),
+            ),
+            (
+                "direct.request.accepted",
+                serde_json::json!({
+                    "id": "dm-req-1",
+                }),
+            ),
+            (
+                "grant.received",
+                serde_json::json!({
+                    "grant_id": "77".repeat(32),
+                }),
+            ),
+            (
+                "file:progress",
+                serde_json::json!({
+                    "transfer_id": "00000000-0000-4000-8000-000000000002",
+                    "bytes_transferred": 2048,
+                    "total_size": 4096,
+                }),
+            ),
+            (
+                "rider:refresh_vetoed",
+                serde_json::json!({
+                    "target_sub_agent_id": "44".repeat(32),
+                    "family_id": 9,
+                    "reason": "loop_detected",
+                }),
+            ),
+            (
+                "rider:token_reuse_revoked",
+                serde_json::json!({
+                    "family_id": 9,
+                    "sub_agent_id": "44".repeat(32),
+                    "presented_token_id": 1,
+                }),
+            ),
+            (
+                "owner.synced",
+                serde_json::json!({
+                    "registers": ["devices", "names"],
+                }),
+            ),
+            (
+                "presence.online",
+                serde_json::json!({
+                    "agent_id": "88".repeat(32),
+                }),
+            ),
+            (
+                "identity.revoked",
+                serde_json::json!({
+                    "subject_kind": "agent",
+                    "subject": "99".repeat(32),
+                }),
+            ),
+            (
+                "system.revocation_status",
+                serde_json::json!({
+                    "revocation_resync_required": false,
+                }),
+            ),
+        ];
+
+        let send_dropped = |state: &AppState, seq: u32| {
+            state
+                .broadcast_tx
+                .send(super::super::sse::SseEvent {
+                    event_type: "message".to_string(),
+                    data: serde_json::json!({
+                        "subscription_id": "sub-1",
+                        "topic": "x0x/topic",
+                        "payload": BASE64.encode(b"secret"),
+                        "seq": seq,
+                    }),
+                })
+                .expect("broadcast receiver");
+            state
+                .broadcast_tx
+                .send(super::super::sse::SseEvent {
+                    event_type: "test.noise".to_string(),
+                    data: serde_json::json!({ "seq": seq }),
+                })
+                .expect("broadcast receiver");
+        };
+
+        send_dropped(&state, 0);
+        for (idx, (event_type, data)) in expected.iter().enumerate() {
+            state
+                .broadcast_tx
+                .send(super::super::sse::SseEvent {
+                    event_type: (*event_type).to_string(),
+                    data: data.clone(),
+                })
+                .expect("broadcast receiver");
+            send_dropped(&state, (idx + 1) as u32);
+
+            let frame = next_ws_json(&mut ws).await;
+            assert_eq!(
+                frame,
+                serde_json::json!({
+                    "type": event_type,
+                    "data": data,
+                }),
+                "unexpected WS frame for {event_type}"
+            );
+        }
+
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout(
+            Duration::from_millis(100),
+            futures_util::StreamExt::next(&mut ws),
+        )
+        .await
+        {
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
+                let val: serde_json::Value = serde_json::from_str(&text)?;
+                if val["type"] == "pong" {
+                    continue;
+                }
+                anyhow::bail!("unexpected extra WS frame: {val}");
+            }
+        }
+
+        let _ = shutdown.send(());
+        Ok(())
+    }
+
+    #[test]
+    fn ws_session_token_withholds_durable_owner_only_broadcast_events() -> anyhow::Result<()> {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(16 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .expect("build tokio runtime");
+                rt.block_on(async {
+                    let (state, _dir) = isolated_ws_test_state().await;
+                    let home_gid = super::super::sse::tests::install_request_access_group(
+                        &state,
+                        b"ws-home-passthrough",
+                        "home-grp",
+                        true,
+                    )
+                    .await;
+                    let pub_gid = super::super::sse::tests::install_request_access_group(
+                        &state,
+                        b"ws-pub-passthrough",
+                        "pub-grp",
+                        false,
+                    )
+                    .await;
+
+                    let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), false).await;
+                    let (mut ws, _) =
+                        tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+                    assert_eq!(next_ws_json(&mut ws).await["type"], "connected");
+
+                    for (event_type, data) in [
+                        (
+                            "rider:refreshed",
+                            serde_json::json!({ "token_id": 2, "family_id": 1 }),
+                        ),
+                        (
+                            "rider:refresh_vetoed",
+                            serde_json::json!({ "family_id": 1 }),
+                        ),
+                        (
+                            "rider:token_reuse_revoked",
+                            serde_json::json!({ "family_id": 1 }),
+                        ),
+                        (
+                            "grant.received",
+                            serde_json::json!({ "grant_id": "aa".repeat(32) }),
+                        ),
+                        (
+                            "group.join_request.resolved",
+                            serde_json::json!({
+                                "group_id": home_gid,
+                                "request_id": "home-jr-1",
+                            }),
+                        ),
+                    ] {
+                        state
+                            .broadcast_tx
+                            .send(super::super::sse::SseEvent {
+                                event_type: event_type.to_string(),
+                                data,
+                            })
+                            .expect("broadcast receiver");
+                    }
+
+                    let visible = [
+                        (
+                            "group.join_request.resolved",
+                            serde_json::json!({
+                                "group_id": pub_gid,
+                                "request_id": "pub-jr-1",
+                            }),
+                        ),
+                        (
+                            "kv:changed",
+                            serde_json::json!({
+                                "store_id": "s1",
+                                "origins": ["local"],
+                            }),
+                        ),
+                        (
+                            "file:offer",
+                            serde_json::json!({
+                                "transfer_id": "00000000-0000-4000-8000-000000000009",
+                                "filename": "note.txt",
+                                "size": 12,
+                                "sender": "bb".repeat(32),
+                            }),
+                        ),
+                        (
+                            "status",
+                            serde_json::json!({
+                                "revocation_resync_required": true,
+                                "message": "resync",
+                            }),
+                        ),
+                    ];
+                    for (event_type, data) in &visible {
+                        state
+                            .broadcast_tx
+                            .send(super::super::sse::SseEvent {
+                                event_type: (*event_type).to_string(),
+                                data: data.clone(),
+                            })
+                            .expect("broadcast receiver");
+                    }
+
+                    for (event_type, data) in &visible {
+                        let frame = next_ws_json(&mut ws).await;
+                        assert_eq!(
+                            frame,
+                            serde_json::json!({
+                                "type": event_type,
+                                "data": data,
+                            })
+                        );
+                    }
+
+                    let _ = shutdown.send(());
+                    Ok(())
+                })
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread")
     }
 }
