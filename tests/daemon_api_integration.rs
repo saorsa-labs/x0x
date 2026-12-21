@@ -123,6 +123,8 @@ async fn daemon_api_onboard_recipe() {
     let recipe = r["recipe"].as_str().unwrap();
     assert!(recipe.contains(&format!("x0x direct send {agent_id}")));
     assert!(recipe.contains("install.sh"));
+    assert!(recipe.contains("--trust known"));
+    assert!(!recipe.contains("--trust trusted"));
     // Default delivery keeps the ~20 KB link OUT of the recipe text and in
     // its own field for the caller to hand over. The recipe may still NAME
     // the link scheme (a placeholder in the reply-with-your-card step), so
@@ -159,10 +161,9 @@ async fn daemon_api_onboard_recipe() {
         .unwrap();
     assert_eq!(lookup["ok"], true);
     assert!(lookup["card_link"].is_null());
-    assert!(lookup["recipe"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("x0x contacts add {agent_id}")));
+    assert!(lookup["recipe"].as_str().unwrap().contains(&format!(
+        "x0x contacts add {agent_id} --trust known --label inviter"
+    )));
 
     let bad = ca(&d)
         .get(d.url("/onboard?card=bogus"))
