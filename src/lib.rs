@@ -10145,6 +10145,24 @@ async fn dispatch_raw_direct_after_gates_with_policy(
         return dm_inbox::TypedRouteOutcome::RejectedPrefix;
     }
 
+    // #2477: the same catch-all for a verified certificate disclosure that
+    // no typed route consumed (the startup window, a receiver that has not
+    // registered the disclosure route yet, a trust-rejected sender). It is
+    // not a user DM and carries identity bytes, so it never reaches DM
+    // history or DM subscribers. Dropping it loses nothing the sender
+    // relies on: a disclosure is only useful once a route persists it.
+    if verified && data.starts_with(x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX) {
+        tracing::debug!(
+            target: "x0x::direct",
+            stage = "recv_cert_disclosure_dropped",
+            reason = "not_ready",
+            sender = %network::hex_prefix(&sender.0, 4),
+            payload_bytes = data.len(),
+            "verified certificate disclosure not consumed by a typed route; dropped"
+        );
+        return dm_inbox::TypedRouteOutcome::RejectedPrefix;
+    }
+
     // N12: an UNVERIFIED frame whose bytes claim a typed protocol route is
     // (the static production table covers the inbox-not-ready startup window)
     // not a user DM. The typed router already refuses unverified frames;
@@ -37792,6 +37810,72 @@ mod tests {
         assert!(
             generic.try_recv().is_none(),
             "a verified join-request outcome must never reach the generic bus"
+        );
+    }
+
+    /// #2477: a VERIFIED certificate disclosure that no typed route consumed
+    /// (the startup window, or a receiver without the disclosure route) is
+    /// dropped, never recorded in history or shown on the generic bus as an
+    /// ordinary DM. An UNVERIFIED frame claiming the prefix is suppressed by
+    /// the production typed-prefix table.
+    #[tokio::test]
+    async fn raw_path_verified_cert_disclosure_is_dropped_before_inbox_starts() {
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        let sender = identity::AgentId([0x9b; 32]);
+        let machine_id = identity::MachineId([0x9c; 32]);
+        let no_routes: Vec<dm_inbox::DmTypedPayloadRoute> = Vec::new();
+        let mut payload = x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX.to_vec();
+        payload.extend_from_slice(b"verified-startup-window-disclosure");
+        for verified in [true, false] {
+            let outcome = dispatch_raw_direct_after_gates(
+                &dm,
+                None,
+                &no_routes,
+                RawDirectDelivery {
+                    sender,
+                    machine_id,
+                    data: payload.clone(),
+                    verified,
+                    trust_decision: Some(trust::TrustDecision::Accept),
+                    observed_origin: None,
+                    digest: direct::dm_payload_digest_hex(&payload),
+                },
+            )
+            .await;
+            assert_eq!(
+                outcome,
+                dm_inbox::TypedRouteOutcome::RejectedPrefix,
+                "a disclosure with no registered route is dropped (verified={verified})"
+            );
+            assert!(
+                generic.try_recv().is_none(),
+                "a certificate disclosure must never reach the generic bus (verified={verified})"
+            );
+        }
+        // Control: a verified ORDINARY frame is still delivered.
+        let ordinary = b"verified ordinary DM beside a disclosure".to_vec();
+        dispatch_raw_direct_after_gates(
+            &dm,
+            None,
+            &no_routes,
+            RawDirectDelivery {
+                sender,
+                machine_id,
+                data: ordinary.clone(),
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Accept),
+                observed_origin: None,
+                digest: direct::dm_payload_digest_hex(&ordinary),
+            },
+        )
+        .await;
+        assert_eq!(
+            generic
+                .try_recv()
+                .expect("verified ordinary DMs still delivered")
+                .payload,
+            ordinary
         );
     }
 
