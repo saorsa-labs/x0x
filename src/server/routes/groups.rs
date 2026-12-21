@@ -110,6 +110,11 @@ pub(in crate::server) async fn create_mls_group(
                 .await
                 .insert(group_id_hex.clone(), group);
             save_mls_groups(&state).await;
+            super::named_groups::lifecycle_events::emit_mls_keys_ready(
+                &state,
+                &group_id_hex,
+                epoch,
+            );
 
             (
                 StatusCode::CREATED,
@@ -214,16 +219,18 @@ pub(in crate::server) async fn add_mls_member(
     // Do NOT call apply_commit() again — it would fail with epoch mismatch.
     match group.add_member(agent_id).await {
         Ok(_commit) => {
+            let epoch = group.current_epoch();
             let resp = (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "ok": true,
-                    "epoch": group.current_epoch(),
+                    "epoch": epoch,
                     "member_count": group.members().len()
                 })),
             );
             drop(groups);
             save_mls_groups(&state).await;
+            super::named_groups::lifecycle_events::emit_mls_epoch_changed(&state, &id, epoch);
             resp
         }
         Err(e) => {
@@ -260,16 +267,18 @@ pub(in crate::server) async fn remove_mls_member(
     // remove_member() auto-applies the commit internally.
     match group.remove_member(agent_id).await {
         Ok(_commit) => {
+            let epoch = group.current_epoch();
             let resp = (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "ok": true,
-                    "epoch": group.current_epoch(),
+                    "epoch": epoch,
                     "member_count": group.members().len()
                 })),
             );
             drop(groups);
             save_mls_groups(&state).await;
+            super::named_groups::lifecycle_events::emit_mls_epoch_changed(&state, &id, epoch);
             resp
         }
         Err(e) => {

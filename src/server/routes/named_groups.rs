@@ -16,6 +16,8 @@ mod group_recovery;
 mod gss_share_hold;
 pub(in crate::server) use gss_share_hold::GssShareHolds;
 mod key_republish;
+pub(in crate::server) mod lifecycle_events;
+pub(in crate::server) use lifecycle_events::TrackedJoinStatus;
 mod listener_lifecycle;
 pub(in crate::server) use key_republish::republish_outstanding_keyless_seats;
 pub(in crate::server) use key_republish::PendingKeyRepublish;
@@ -9472,6 +9474,9 @@ where
             }
         }
     }
+    if matches!(outcome, Ok(AtomicWriteOutcome::Durable)) {
+        lifecycle_events::emit_durable_group_transitions(state, &before, &candidate).await;
+    }
     outcome
 }
 
@@ -9568,9 +9573,12 @@ where
         compare_and_restore_named_groups(state, &before, &after).await;
     }
     match &outcome {
-        Ok(AtomicWriteOutcome::Durable) => state
-            .named_groups_requires_durability_confirmation
-            .store(false, Ordering::Release),
+        Ok(AtomicWriteOutcome::Durable) => {
+            state
+                .named_groups_requires_durability_confirmation
+                .store(false, Ordering::Release);
+            lifecycle_events::emit_durable_group_transitions(state, &before, &after).await;
+        }
         Ok(AtomicWriteOutcome::ReplacedNotDurable) => state
             .named_groups_requires_durability_confirmation
             .store(true, Ordering::Release),
@@ -10335,27 +10343,29 @@ async fn persist_named_group_info_inner(
         }
         return Ok(AtomicWriteOutcome::ReplacedNotDurable);
     }
-    if matches!(outcome, Ok(AtomicWriteOutcome::Durable))
-        && matches!(prejournaled, RebindOutcome::Rebound)
-    {
-        // Apply the journaled snapshot file and complete the sequence.
-        if let Err(e) = apply_rebind_journal_snapshot(state, group_id).await {
-            // #457 r5c: the named save is ALREADY DURABLE — the mutation
-            // is committed. Deleting the journals now would leave
-            // named=new / snapshot=old with nothing on disk to repair it
-            // (the exact #457 restart wedge). LEAVE both journals in
-            // place: startup replay re-applies the consistent
-            // named+sidecar+snapshot triple. Do not touch disk; still
-            // return the error so the caller knows the apply incomplete.
-            tracing::error!(
-                group_id = %LogHexId::group(group_id),
-                error = %e,
-                "#457 r5c: journaled rebind apply failed AFTER the durable named save — journals LEFT IN PLACE for startup replay (never discard a journal whose named half is durable)"
-            );
-            return Err(std::io::Error::other(format!(
-                "TreeKEM snapshot rebind apply failed (journals retained for startup replay): {e}"
-            )));
+    if matches!(outcome, Ok(AtomicWriteOutcome::Durable)) {
+        if matches!(prejournaled, RebindOutcome::Rebound) {
+            // Apply the journaled snapshot file and complete the sequence.
+            if let Err(e) = apply_rebind_journal_snapshot(state, group_id).await {
+                // #457 r5c: the named save is ALREADY DURABLE — the mutation
+                // is committed. Deleting the journals now would leave
+                // named=new / snapshot=old with nothing on disk to repair it
+                // (the exact #457 restart wedge). LEAVE both journals in
+                // place: startup replay re-applies the consistent
+                // named+sidecar+snapshot triple. Do not touch disk; still
+                // return the error so the caller knows the apply incomplete.
+                tracing::error!(
+                    group_id = %LogHexId::group(group_id),
+                    error = %e,
+                    "#457 r5c: journaled rebind apply failed AFTER the durable named save — journals LEFT IN PLACE for startup replay (never discard a journal whose named half is durable)"
+                );
+                return Err(std::io::Error::other(format!(
+                    "TreeKEM snapshot rebind apply failed (journals retained for startup replay): {e}"
+                )));
+            }
         }
+        let after = state.named_groups.read().await.clone();
+        lifecycle_events::emit_durable_group_transitions(state, &snapshot, &after).await;
     }
     outcome
 }
@@ -10781,6 +10791,7 @@ async fn rebind_restore_live_group(state: &AppState, group_id: &str) {
     }
     match restore_local_treekem_group_from_snapshot(state, &info, &envelope.snapshot) {
         Ok(group) => {
+            let epoch = group.epoch();
             tracing::info!(
                 group_id = %LogHexId::group(group_id),
                 "repaired TreeKEM snapshot/named-group binding mismatch; secure content restored (#457)"
@@ -10790,6 +10801,20 @@ async fn rebind_restore_live_group(state: &AppState, group_id: &str) {
                 .write()
                 .await
                 .insert(group_id.to_string(), Arc::new(Mutex::new(group)));
+            if info.policy.confidentiality == x0x::groups::GroupConfidentiality::MlsEncrypted
+                && !info.withdrawn
+            {
+                let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+                if info.has_active_member(&local_hex) {
+                    lifecycle_events::ensure_join_tracking_if_untracked(
+                        state,
+                        info.stable_group_id(),
+                        group_id,
+                    );
+                }
+                lifecycle_events::emit_treekem_keys_ready(state, &info, epoch);
+                lifecycle_events::notify_secure_group_listener(state);
+            }
         }
         Err(e) => {
             tracing::warn!(
@@ -10943,6 +10968,8 @@ async fn install_joined_treekem_group_after_crypto_recheck(
     reason: &str,
 ) -> anyhow::Result<()> {
     let stable_group_id = info.stable_group_id().to_string();
+    let had_keys_before = holds_treekem_keys(state, group_id, &info).await;
+    let installed_epoch = group.epoch();
     ensure_named_group_key_material_install_allowed(
         state,
         group_id,
@@ -10950,7 +10977,13 @@ async fn install_joined_treekem_group_after_crypto_recheck(
         reason,
     )
     .await?;
-    persist_treekem_and_named_groups_atomic_with_info(state, group_id, info, &group).await?;
+    lifecycle_events::with_deferred_join_status(persist_treekem_and_named_groups_atomic_with_info(
+        state,
+        group_id,
+        info.clone(),
+        &group,
+    ))
+    .await?;
     ensure_named_group_key_material_install_allowed(
         state,
         group_id,
@@ -10987,6 +11020,17 @@ async fn install_joined_treekem_group_after_crypto_recheck(
         group_id.to_string(),
         Arc::new(tokio::sync::Mutex::new(group)),
     );
+    drop(groups);
+    drop(treekem_groups);
+    if !had_keys_before {
+        let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+        if info.has_active_member(&local_hex) {
+            lifecycle_events::ensure_join_tracking_if_untracked(state, &stable_group_id, group_id);
+        }
+        lifecycle_events::emit_treekem_keys_ready(state, &info, installed_epoch);
+    }
+    lifecycle_events::notify_secure_group_listener(state);
+    lifecycle_events::refresh_join_status_for_group(state, &stable_group_id).await;
     Ok(())
 }
 
@@ -15131,7 +15175,7 @@ pub(in crate::server) async fn replay_pending_causal_approvals(
         // the in-memory state if persistence fails. Without this, the next
         // replay sees the advanced in-memory state_hash as already_current
         // and drops the entry while the durable file is still stale.
-        let group_snapshot = {
+        let mut group_snapshot = {
             let groups = state.named_groups.read().await;
             groups.get(group_id).cloned()
         };
@@ -15214,7 +15258,7 @@ pub(in crate::server) async fn replay_pending_causal_approvals(
                     request_id = %pending.request_id,
                     "ADR 0028 B5: group persistence failed, rolling back in-memory state, retaining queue entry"
                 );
-                if let Some(snapshot) = group_snapshot {
+                if let Some(snapshot) = group_snapshot.take() {
                     let mut groups = state.named_groups.write().await;
                     groups.insert(group_id.to_string(), snapshot);
                 }
@@ -15225,6 +15269,19 @@ pub(in crate::server) async fn replay_pending_causal_approvals(
         };
         drop(replay_gss_guard);
         if applied.accepted && group_persisted {
+            if let Some(before_info) = group_snapshot {
+                let after_info = state.named_groups.read().await.get(group_id).cloned();
+                if let Some(after_info) = after_info {
+                    let before_map = HashMap::from([(group_id.to_string(), before_info)]);
+                    let after_map = HashMap::from([(group_id.to_string(), after_info)]);
+                    lifecycle_events::emit_durable_group_transitions(
+                        state,
+                        &before_map,
+                        &after_map,
+                    )
+                    .await;
+                }
+            }
             // #759 item 1: the candidate is DURABLE, so a marker clear it
             // carried is real — promote it to the caller's notification set.
             // (Rolled-back and visible-but-not-durable candidates keep their
@@ -21700,12 +21757,37 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         record_wait_rejected(LocalWaitRejectReason::Other);
                         return ApplyMetadataResult::REJECTED;
                     }
-                    if let Err(e) = install_joined_treekem_group_after_crypto_recheck(
-                        state,
-                        &resolved_group_key,
-                        next.clone(),
-                        tk,
-                        "member_added_welcome",
+                    let welcome_lifecycle_ctx = lifecycle_events::ApplyLifecycleContext {
+                        invite_redemption: member_joined_recovery.as_deref().and_then(|rec| {
+                            match rec {
+                                NamedGroupMetadataEvent::MemberJoined {
+                                    invite_secret,
+                                    inviter_agent_id,
+                                    ..
+                                } if !invite_secret.is_empty() => {
+                                    Some(lifecycle_events::InviteRedemptionOrigin {
+                                        agent_id: agent_id.clone(),
+                                        invite_id: lifecycle_events::invite_id_from_secret(
+                                            invite_secret,
+                                        ),
+                                        inviter: inviter_agent_id.clone(),
+                                    })
+                                }
+                                _ => None,
+                            }
+                        }),
+                        reseat_subject: reseat_accepted.then(|| agent_id.clone()),
+                        defer_join_status: false,
+                    };
+                    if let Err(e) = lifecycle_events::with_apply_lifecycle_context(
+                        welcome_lifecycle_ctx,
+                        install_joined_treekem_group_after_crypto_recheck(
+                            state,
+                            &resolved_group_key,
+                            next.clone(),
+                            tk,
+                            "member_added_welcome",
+                        ),
                     )
                     .await
                     {
@@ -21719,14 +21801,39 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         map.get(&resolved_group_key).cloned()
                     };
                     if let Some(group) = group {
-                        if let Err(e) = process_treekem_commit_after_crypto_recheck(
-                            state,
-                            &resolved_group_key,
-                            &next,
-                            group,
-                            &commit_bytes,
-                            epoch,
-                            "member_added_commit",
+                        let commit_lifecycle_ctx = lifecycle_events::ApplyLifecycleContext {
+                            invite_redemption: member_joined_recovery.as_deref().and_then(|rec| {
+                                match rec {
+                                    NamedGroupMetadataEvent::MemberJoined {
+                                        invite_secret,
+                                        inviter_agent_id,
+                                        ..
+                                    } if !invite_secret.is_empty() => {
+                                        Some(lifecycle_events::InviteRedemptionOrigin {
+                                            agent_id: agent_id.clone(),
+                                            invite_id: lifecycle_events::invite_id_from_secret(
+                                                invite_secret,
+                                            ),
+                                            inviter: inviter_agent_id.clone(),
+                                        })
+                                    }
+                                    _ => None,
+                                }
+                            }),
+                            reseat_subject: reseat_accepted.then(|| agent_id.clone()),
+                            defer_join_status: false,
+                        };
+                        if let Err(e) = lifecycle_events::with_apply_lifecycle_context(
+                            commit_lifecycle_ctx,
+                            process_treekem_commit_after_crypto_recheck(
+                                state,
+                                &resolved_group_key,
+                                &next,
+                                group,
+                                &commit_bytes,
+                                epoch,
+                                "member_added_commit",
+                            ),
                         )
                         .await
                         {
@@ -21777,8 +21884,30 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 }
                 drop(mls_groups);
             }
+            let persist_lifecycle_ctx = lifecycle_events::ApplyLifecycleContext {
+                invite_redemption: member_joined_recovery.as_deref().and_then(|rec| match rec {
+                    NamedGroupMetadataEvent::MemberJoined {
+                        invite_secret,
+                        inviter_agent_id,
+                        ..
+                    } if !invite_secret.is_empty() => {
+                        Some(lifecycle_events::InviteRedemptionOrigin {
+                            agent_id: agent_id.clone(),
+                            invite_id: lifecycle_events::invite_id_from_secret(invite_secret),
+                            inviter: inviter_agent_id.clone(),
+                        })
+                    }
+                    _ => None,
+                }),
+                reseat_subject: reseat_accepted.then(|| agent_id.clone()),
+                defer_join_status: false,
+            };
             if !matches!(
-                persist_named_group_info(state, &resolved_group_key, next.clone()).await,
+                lifecycle_events::with_apply_lifecycle_context(
+                    persist_lifecycle_ctx,
+                    persist_named_group_info(state, &resolved_group_key, next.clone()),
+                )
+                .await,
                 Ok(AtomicWriteOutcome::Durable)
             ) {
                 record_wait_rejected(LocalWaitRejectReason::Other);
@@ -24754,11 +24883,27 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     );
                     return ApplyMetadataResult::REJECTED;
                 }
-                if let Err(e) = persist_treekem_and_named_groups_atomic_with_info(
-                    state,
-                    &resolved_group_key,
-                    next.clone(),
-                    &guard,
+                let is_reseat_invite = reseat_mandate.is_some()
+                    || group_recovery::has_recorded_reseat_for_secret(
+                        state,
+                        info.stable_group_id(),
+                        &member_agent_id,
+                        &invite_secret,
+                    )
+                    .await;
+                let joined_lifecycle_ctx = lifecycle_events::ApplyLifecycleContext {
+                    invite_redemption: None,
+                    reseat_subject: is_reseat_invite.then(|| member_agent_id.clone()),
+                    defer_join_status: false,
+                };
+                if let Err(e) = lifecycle_events::with_apply_lifecycle_context(
+                    joined_lifecycle_ctx,
+                    persist_treekem_and_named_groups_atomic_with_info(
+                        state,
+                        &resolved_group_key,
+                        next.clone(),
+                        &guard,
+                    ),
                 )
                 .await
                 {
@@ -24859,7 +25004,25 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             // slow (coverage-instrumented) builds: member seated live,
             // event reported failed, counter 0, retries burning on the
             // already-consumed secret.
-            match persist_named_group_info(state, &resolved_group_key, next.clone()).await {
+            let is_reseat_invite = reseat_mandate.is_some()
+                || group_recovery::has_recorded_reseat_for_secret(
+                    state,
+                    info.stable_group_id(),
+                    &member_agent_id,
+                    &invite_secret,
+                )
+                .await;
+            let joined_persist_ctx = lifecycle_events::ApplyLifecycleContext {
+                invite_redemption: None,
+                reseat_subject: is_reseat_invite.then(|| member_agent_id.clone()),
+                defer_join_status: false,
+            };
+            match lifecycle_events::with_apply_lifecycle_context(
+                joined_persist_ctx,
+                persist_named_group_info(state, &resolved_group_key, next.clone()),
+            )
+            .await
+            {
                 Ok(AtomicWriteOutcome::Durable) => {}
                 Ok(AtomicWriteOutcome::ReplacedNotDurable) => {
                     tracing::warn!(
@@ -25834,8 +25997,16 @@ pub(in crate::server) async fn list_named_groups(
 pub(in crate::server) async fn get_group_join_status(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let (code, body) = join_status_body(&state, &id).await;
+    let effective_keys = params
+        .get("effective_keys")
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
+    let (code, body) = if effective_keys {
+        join_status_body_with_mode(&state, &id, true).await
+    } else {
+        join_status_body(&state, &id).await
+    };
     (code, Json(body)).into_response()
 }
 
@@ -25844,6 +26015,14 @@ pub(in crate::server) async fn get_group_join_status(
 /// terminal outcome), 404 WITH the outcome after a terminal finalize
 /// removed the stub.
 async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json::Value) {
+    join_status_body_with_mode(state, id, false).await
+}
+
+async fn join_status_body_with_mode(
+    state: &AppState,
+    id: &str,
+    effective_keys: bool,
+) -> (StatusCode, serde_json::Value) {
     // #477 (r6 item 1 → r7 item 5): the read side takes the SAME locks in
     // the SAME order as the install and the finalizers — the lookup-gated
     // membership mutex (none for an unknown group, C7) then the
@@ -25856,33 +26035,76 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
         None => None,
     };
     let _persistence_guard = state.named_groups_persistence_lock.lock().await;
-    let (join_state, membership_state, keys_state, outcome, pending_cause, local_wait) = {
+    let (
+        join_state,
+        membership_state,
+        keys_state,
+        outcome,
+        pending_cause,
+        local_wait,
+        resolved_ids,
+        open_join_pending,
+    ) = {
         let resolved = {
             let groups = state.named_groups.read().await;
             groups
                 .get(id)
+                .map(|info| {
+                    (
+                        id.to_string(),
+                        info.stable_group_id().to_string(),
+                        info.clone(),
+                    )
+                })
                 .or_else(|| {
                     groups
-                        .values()
-                        .find(|info| info.stable_group_id() == id || info.mls_group_id == id)
+                        .iter()
+                        .find(|(_, info)| info.stable_group_id() == id || info.mls_group_id == id)
+                        .map(|(k, info)| {
+                            (k.clone(), info.stable_group_id().to_string(), info.clone())
+                        })
                 })
-                .map(|info| (info.stable_group_id().to_string(), info.clone()))
         };
+        let stable_for_open = resolved
+            .as_ref()
+            .map(|(_, stable, _)| stable.as_str())
+            .unwrap_or(id);
+        let open_join_pending =
+            lifecycle_events::has_pending_open_join_for_group(state, stable_for_open);
         // #1166 S5 ceiling: the join-status BODY field (`join_state`),
         // not route admission — the PublicRead row never refuses.
         #[allow(clippy::disallowed_methods)]
-        let (join_state, membership_state, keys_state) = match resolved.as_ref() {
-            Some((_, info)) => {
+        let (join_state, membership_state, keys_state, eff_js, eff_ks) = match resolved.as_ref() {
+            Some((map_key, _, info)) => {
                 let agent_hex = hex::encode(state.agent.agent_id().as_bytes());
-                let (label, keys_state) =
-                    local_join_membership_and_keys_state(state, id, info, &agent_hex).await;
-                let join_state = match label {
-                    "pending_authority_commit" | "awaiting_keys" => label,
-                    _ => "idle",
-                };
-                (join_state, label, Some(keys_state))
+                let (eff_js, eff_ms, eff_ks) = lifecycle_events::effective_join_and_keys_state(
+                    state,
+                    map_key,
+                    info,
+                    &agent_hex,
+                    open_join_pending,
+                )
+                .await;
+                if effective_keys {
+                    (eff_js, eff_ms, Some(eff_ks), eff_js, Some(eff_ks))
+                } else {
+                    let (label, ks) =
+                        local_join_membership_and_keys_state(state, id, info, &agent_hex).await;
+                    let js = match label {
+                        "pending_authority_commit" | "awaiting_keys" => label,
+                        _ => "idle",
+                    };
+                    (js, label, Some(ks), eff_js, Some(eff_ks))
+                }
             }
-            None => ("idle", "not_member", None),
+            None if effective_keys && open_join_pending => (
+                "pending_authority_commit",
+                "not_member",
+                None,
+                "pending_authority_commit",
+                None,
+            ),
+            None => ("idle", "not_member", None, "idle", None),
         };
         let pending = join_state != "idle";
         let outcome = state
@@ -25901,10 +26123,12 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
                 .pending_join_attempts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mls_id = resolved.as_ref().map(|(_, info)| info.mls_group_id.clone());
+            let mls_id = resolved
+                .as_ref()
+                .map(|(_, _, info)| info.mls_group_id.clone());
             let attempt = [
                 Some(id.to_string()),
-                resolved.clone().map(|(stable, _)| stable),
+                resolved.as_ref().map(|(_, stable, _)| stable.clone()),
                 mls_id,
             ]
             .into_iter()
@@ -25935,6 +26159,14 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
         } else {
             (None, None)
         };
+        let resolved_ids = resolved.map(|(map_key, stable, info)| {
+            let mls_id = if info.mls_group_id.is_empty() {
+                map_key
+            } else {
+                info.mls_group_id
+            };
+            (stable, mls_id, eff_js, eff_ks)
+        });
         (
             join_state,
             membership_state,
@@ -25942,9 +26174,28 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
             outcome,
             pending_cause,
             local_wait,
+            resolved_ids,
+            open_join_pending,
         )
     };
-    let group_exists = state.named_groups.read().await.contains_key(id);
+    let outcome_json = last_join_outcome_json(outcome.as_ref());
+    if let Some((stable_id, mls_id, eff_js, eff_ks)) = &resolved_ids {
+        let pc_val = pending_cause.clone().unwrap_or(serde_json::Value::Null);
+        lifecycle_events::observe_non_idle_join_status(
+            state,
+            stable_id,
+            mls_id,
+            eff_js,
+            *eff_ks,
+            &pc_val,
+            &outcome_json,
+        );
+    }
+    let group_exists = if effective_keys {
+        resolved_ids.is_some() || open_join_pending
+    } else {
+        state.named_groups.read().await.contains_key(id)
+    };
     if !group_exists {
         // #477 O2: after a terminal finalize removed the stub, the route
         // answers 404 WITH the terminal outcome in the body; with neither
@@ -25953,7 +26204,7 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
             StatusCode::NOT_FOUND,
             serde_json::json!({
                 "error": "group_not_found",
-                "last_join_outcome": last_join_outcome_json(outcome.as_ref()),
+                "last_join_outcome": outcome_json,
             }),
         );
     }
@@ -25968,7 +26219,7 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
             // Refused replaces it.
             "pending_cause": pending_cause,
             "local_wait": local_wait,
-            "last_join_outcome": last_join_outcome_json(outcome.as_ref()),
+            "last_join_outcome": outcome_json,
         }),
     )
 }
@@ -30475,6 +30726,8 @@ async fn rearm_sealed_unconfirmed_join(
         );
     }
     drop(membership_guard);
+    lifecycle_events::begin_join_tracking(state.as_ref(), &stable, &remnant_key);
+    lifecycle_events::refresh_join_status_for_group(state.as_ref(), &remnant_key).await;
     tracing::info!(
         group_id = %LogHexId::group(&remnant_key),
         revision = remnant.state_revision,
@@ -30698,6 +30951,7 @@ pub(in crate::server) async fn open_join_named_group(
             "pending_open_join_cap",
         );
     }
+    lifecycle_events::begin_join_tracking(&state, &stable_group_id, &stable_group_id);
     let dm = JoinResultMessage::OpenJoinRequest {
         group_id: stable_group_id.clone(),
         member_agent_id: local_hex,
@@ -30705,6 +30959,7 @@ pub(in crate::server) async fn open_join_named_group(
     };
     let Ok(payload) = serde_json::to_vec(&dm) else {
         clear_pending_open_join(&state, &stable_group_id, authority);
+        lifecycle_events::cancel_join_tracking(&state, &stable_group_id);
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "failed to serialize open-join request",
@@ -30716,6 +30971,7 @@ pub(in crate::server) async fn open_join_named_group(
         .await
     {
         clear_pending_open_join(&state, &stable_group_id, authority);
+        lifecycle_events::cancel_join_tracking(&state, &stable_group_id);
         if !state.agent.holds_gossip_usable_dm_binding(&authority) {
             let agent = Arc::clone(&state.agent);
             tokio::spawn(async move {
@@ -30732,6 +30988,7 @@ pub(in crate::server) async fn open_join_named_group(
         );
     }
     let authority_hex = hex::encode(authority.as_bytes());
+    lifecycle_events::refresh_join_status_for_group(&state, &stable_group_id).await;
     (
         StatusCode::ACCEPTED,
         Json(serde_json::json!({
@@ -32125,6 +32382,7 @@ pub(super) async fn join_group_via_invite_inner(
                             local_wait: LocalWaitState::new(),
                         },
                     );
+                lifecycle_events::begin_join_tracking(&state, &stable_id_for_event, &group_id_hex);
             }
             // #477 (r4 item 3): listeners install while the guard
             // is STILL held; their token is written into the
@@ -32363,6 +32621,7 @@ pub(super) async fn join_group_via_invite_inner(
             // release the membership guard BEFORE the network work (the
             // publish below awaits up to the publish timeout).
             drop(membership_guard);
+            lifecycle_events::refresh_join_status_for_group(&state, &group_id_hex).await;
             if drop_initial_volley(&event) {
                 tracing::warn!(
                     group_id = %group_id_hex,
@@ -32388,6 +32647,11 @@ pub(super) async fn join_group_via_invite_inner(
                 publish_named_group_metadata_event(&state, &info.metadata_topic, &event).await;
             }
             let join_keys_state = keys_state_label(&info, local_keys_held);
+            if base_seats_joiner
+                && info.policy.confidentiality == x0x::groups::GroupConfidentiality::MlsEncrypted
+            {
+                lifecycle_events::notify_secure_group_listener(&state);
+            }
 
             (
                 StatusCode::OK,
@@ -42221,6 +42485,7 @@ pub(in crate::server) async fn create_join_request(
         );
     }
     drop(membership_guard);
+    lifecycle_events::begin_join_tracking(&state, &event_group_id, &id);
 
     // Include our ML-KEM-768 public key so the approver can seal the group
     // shared secret directly to us on approval.
@@ -42957,6 +43222,11 @@ pub(in crate::server) async fn approve_join_request(
     drop(approval_gss_guard);
     drop(roster_persistence_guard);
     drop(relay_persistence_guard);
+    {
+        let before_map = HashMap::from([(id.clone(), pre_mutation_snapshot)]);
+        let after_map = HashMap::from([(id.clone(), delivery_roster.clone())]);
+        lifecycle_events::emit_durable_group_transitions(&state, &before_map, &after_map).await;
+    }
 
     // Phase D.2: deliver the current group shared secret to the new member
     // via a `SecureShareDelivered` envelope on the group metadata topic,
@@ -43533,6 +43803,7 @@ pub(in crate::server) async fn cancel_join_request(
         );
     }
     drop(membership_guard);
+    lifecycle_events::cancel_join_tracking(&state, &event_group_id);
 
     let event = NamedGroupMetadataEvent::JoinRequestCancelled {
         group_id: event_group_id,
@@ -45179,38 +45450,54 @@ pub(in crate::server) async fn spawn_secure_group_chat_listener(
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut shutdown_rx = state.shutdown_notify.subscribe();
     vec![tokio::spawn(async move {
-        let mut subscribed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut tick = tokio::time::interval(Duration::from_secs(3));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let subscribed: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         let local_hex = hex::encode(state.agent.agent_id().as_bytes());
 
         loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => break,
-                _ = tick.tick() => {}
+            if *shutdown_rx.borrow() {
+                break;
             }
+            let notified = state.secure_group_listener_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let targets: Vec<String> = {
                 let groups = state.named_groups.read().await;
+                let guard = subscribed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 groups
                     .values()
                     .filter(|info| {
-                        info.policy.confidentiality
-                            == x0x::groups::GroupConfidentiality::MlsEncrypted
+                        !info.withdrawn
+                            && info.policy.confidentiality
+                                == x0x::groups::GroupConfidentiality::MlsEncrypted
                             && info.has_active_member(&local_hex)
                     })
                     .map(|info| info.stable_group_id().to_string())
-                    .filter(|gid| !subscribed.contains(gid))
+                    .filter(|gid| !guard.contains(gid))
                     .collect()
             };
             for gid in targets {
-                if !subscribed.insert(gid.clone()) {
-                    continue;
+                {
+                    let mut guard = subscribed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !guard.insert(gid.clone()) {
+                        continue;
+                    }
                 }
                 let topic = group_secure_chat_topic(&gid);
                 let state_c = Arc::clone(&state);
+                let subscribed_c = Arc::clone(&subscribed);
                 let mut child_shutdown = state.shutdown_notify.subscribe();
                 tokio::spawn(async move {
                     let Ok(mut sub) = state_c.agent.subscribe(&topic).await else {
+                        subscribed_c
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&gid);
                         return;
                     };
                     loop {
@@ -45227,7 +45514,16 @@ pub(in crate::server) async fn spawn_secure_group_chat_listener(
                             }
                         }
                     }
+                    subscribed_c
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&gid);
                 });
+            }
+
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = &mut notified => {}
             }
         }
     })]
@@ -47042,12 +47338,13 @@ async fn persist_treekem_and_named_groups_atomic_locked(
     tests::issue1368_crash_matrix::take_crash_image(state, "seal-5-named");
     // #732 r8: the durable install converges the same way (see the
     // ReplacedNotDurable arm).
-    {
+    let (before_groups, after_groups) = {
         let mut groups = state.named_groups.write().await;
         let before = groups.clone();
         groups.insert(group_id_hex.to_string(), info);
         enforce_containment_invariant(&mut groups, &before);
-    }
+        (before, groups.clone())
+    };
     if let Err(e) = tokio::fs::remove_file(&journal_path).await {
         if e.kind() != std::io::ErrorKind::NotFound {
             return Err(anyhow::Error::new(EpochInstalledPersistError)
@@ -47067,6 +47364,7 @@ async fn persist_treekem_and_named_groups_atomic_locked(
     remove_home_suite_sidecar_journal(&state.treekem_dir, group_id_hex).await;
     #[cfg(test)]
     tests::issue1368_crash_matrix::take_crash_image(state, "seal-7-done");
+    lifecycle_events::emit_durable_group_transitions(state, &before_groups, &after_groups).await;
     Ok(())
 }
 
@@ -47109,12 +47407,13 @@ async fn persist_named_half_without_snapshot_locked(
         .named_groups_requires_durability_confirmation
         .store(!durable, Ordering::Release);
     // #732 r8: the install converges, as the atomic persist's does.
-    {
+    let (before_groups, after_groups) = {
         let mut groups = state.named_groups.write().await;
         let before = groups.clone();
         groups.insert(group_id_hex.to_string(), info);
         enforce_containment_invariant(&mut groups, &before);
-    }
+        (before, groups.clone())
+    };
     if !durable {
         return Err(anyhow::Error::new(EpochInstalledPersistError)
             .context("named groups replacement was not directory-durable"));
@@ -47124,6 +47423,7 @@ async fn persist_named_half_without_snapshot_locked(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(group_id_hex);
+    lifecycle_events::emit_durable_group_transitions(state, &before_groups, &after_groups).await;
     Ok(())
 }
 
@@ -54051,32 +54351,36 @@ async fn verify_and_hold_join_pending_notice(
         return false;
     }
     let canonical_hash = hex::encode(blake3::hash(&canonical).as_bytes());
-    let mut attempts = state
-        .pending_join_attempts
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(attempt) = attempts.get_mut(&key) else {
-        return false;
+    let local_group_key = {
+        let mut attempts = state
+            .pending_join_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(attempt) = attempts.get_mut(&key) else {
+            return false;
+        };
+        if attempt.attempt_id != notice.attempt_id {
+            return false;
+        };
+        if attempt
+            .held_pending_notice
+            .as_ref()
+            .is_some_and(|held| held.issued_at_ms >= notice.issued_at_ms)
+        {
+            // §8: older (or same-age) notices are ignored.
+            tracing::debug!(group_id = %LogHexId::group(&notice.group_id), "#1575: pending notice is not newer than the held one — ignored");
+            return false;
+        }
+        attempt.held_pending_notice = Some(HeldJoinPendingNotice {
+            cause: notice.cause.clone(),
+            detail: notice.detail.clone(),
+            issued_at_ms: notice.issued_at_ms,
+            signer_agent_id: notice.signer_agent_id.clone(),
+            canonical_hash,
+        });
+        attempt.local_group_key.clone()
     };
-    if attempt.attempt_id != notice.attempt_id {
-        return false;
-    }
-    if attempt
-        .held_pending_notice
-        .as_ref()
-        .is_some_and(|held| held.issued_at_ms >= notice.issued_at_ms)
-    {
-        // §8: older (or same-age) notices are ignored.
-        tracing::debug!(group_id = %LogHexId::group(&notice.group_id), "#1575: pending notice is not newer than the held one — ignored");
-        return false;
-    }
-    attempt.held_pending_notice = Some(HeldJoinPendingNotice {
-        cause: notice.cause.clone(),
-        detail: notice.detail.clone(),
-        issued_at_ms: notice.issued_at_ms,
-        signer_agent_id: notice.signer_agent_id.clone(),
-        canonical_hash,
-    });
+    lifecycle_events::refresh_join_status_for_group(state, &local_group_key).await;
     tracing::debug!(
         group_id = %LogHexId::group(&notice.group_id),
         cause = %notice.cause,
@@ -55438,6 +55742,7 @@ pub(in crate::server) async fn finalize_join_attempt_with_reason(
         #[cfg(test)]
         join_apply_test_barrier::park(3).await;
         drop(persistence_guard);
+        lifecycle_events::refresh_join_status_for_group(state, local_group_key).await;
         if stub_is_pending {
             // J2: remove the listener ONLY when its registration token is
             // still this attempt's (compare-AND-abort under the registry
@@ -59958,6 +60263,7 @@ async fn poll_join_result_until_membership_confirmed(
                     finished_at_ms: now_millis_u64(),
                 },
             );
+            lifecycle_events::refresh_join_status_for_group(state.as_ref(), &group_id).await;
             return;
         }
         tracing::warn!(group_id = %LogHexId::group(&group_id), member = %LogHexId::agent(&member_agent_id), await_treekem, "timed out polling authority for join result; finalizing the attempt as timed_out");
@@ -61818,6 +62124,7 @@ pub(in crate::server) mod tests {
     pub(in crate::server) mod pr291_restart_marker_matrix;
     #[path = "issue1105_public_revision_catchup.rs"]
     mod public_revision_catchup_1105;
+    mod push_wake_lifecycle_events;
     mod r17_cert_hydrate;
     mod r19_cert_carry;
     mod r2_journal_ratchet_regression;
@@ -62729,6 +63036,8 @@ pub(in crate::server) mod tests {
             start_time: Instant::now(),
             health_snapshot: Arc::new(crate::server::routes::status::HealthSnapshot::default()),
             broadcast_tx,
+            secure_group_listener_notify: Arc::new(tokio::sync::Notify::new()),
+            join_status_tracker: StdMutex::new(HashMap::new()),
             calls: crate::server::routes::calls::new_registry(),
             file_transfers: crate::server::state::FileTransferTable::new(),
             file_requests: crate::server::state::FileRequestQueue::new(),

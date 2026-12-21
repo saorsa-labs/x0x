@@ -4467,6 +4467,7 @@ async fn end_on_welcome_loss(
             finished_at_ms: now_ms(),
         },
     );
+    super::lifecycle_events::refresh_join_status_for_group(state, group_key).await;
     tracing::warn!(group_id = %LogHexId::group(group_key), "ADR 0109 S3: the sealer's staged Welcome is gone after readmission; the join attempt ends timed_out (rearm_original_result_unavailable), readmission_required (base_beyond_retention)");
     true
 }
@@ -6600,6 +6601,17 @@ async fn recorded_reseat_for_secret(
         .cloned()
 }
 
+pub(super) async fn has_recorded_reseat_for_secret(
+    state: &AppState,
+    stable_group_id: &str,
+    subject_hex: &str,
+    invite_secret: &str,
+) -> bool {
+    recorded_reseat_for_secret(state, stable_group_id, subject_hex, invite_secret)
+        .await
+        .is_some()
+}
+
 /// The outcome of the §3a seal step for one `MemberJoined`.
 pub(super) enum ReseatSeal {
     /// Not a promoted-admin re-seat: seal as today.
@@ -7746,20 +7758,23 @@ async fn rollback_reseat(state: &Arc<AppState>, stable: &str, expected: [u8; 32]
         .filter(|live| {
             journal.phase == ReseatPhase::Prepared || is_journalled_original(live, &journal)
         });
-    let (restored, revision) = match still_live {
-        Some(original) => {
-            let revision = original.state_revision;
-            let durable = matches!(
-                super::persist_named_group_info(state, &key, original).await,
-                Ok(super::AtomicWriteOutcome::Durable)
-            );
-            (durable, revision)
+    let (restored, revision) = super::lifecycle_events::with_suppressed_lifecycle_events(async {
+        match still_live {
+            Some(original) => {
+                let revision = original.state_revision;
+                let durable = matches!(
+                    super::persist_named_group_info(state, &key, original).await,
+                    Ok(super::AtomicWriteOutcome::Durable)
+                );
+                (durable, revision)
+            }
+            None => (
+                restore_record_from_journal(state, stable, &key, &record, &journal).await,
+                record.state_revision,
+            ),
         }
-        None => (
-            restore_record_from_journal(state, stable, &key, &record, &journal).await,
-            record.state_revision,
-        ),
-    };
+    })
+    .await;
     if !restored {
         tracing::warn!(group_id = %LogHexId::group(stable), why, "ADR 0109 S3: the re-seat rollback is not durable yet; the journal stays and the worker retries");
         return;
@@ -7982,15 +7997,26 @@ async fn swap_if_seated(state: &AppState, stable: &str) -> bool {
         return false;
     }
     let expected = journal.record_digest;
+    let original_was_quarantined = serde_json::from_slice::<GroupInfo>(&journal.live_record)
+        .ok()
+        .is_some_and(|orig| orig.is_fork_quarantined());
     // §3 step 3 (#1533 review): `Swapping` lifts the legacy overlay and the
     // marker hold, then one durable roster write puts the staged record in
     // the legacy files without the original's marker before the journal
     // closes. A crash before that write loads the original, which rolls
     // back.
-    if !swap_staged_tree(state, stable, journal, &key, source).await {
+    if !super::lifecycle_events::with_suppressed_lifecycle_events(swap_staged_tree(
+        state, stable, journal, &key, source,
+    ))
+    .await
+    {
         return true;
     }
-    if !lift_staging_marker(state, stable, journal).await {
+    if !super::lifecycle_events::with_suppressed_lifecycle_events(lift_staging_marker(
+        state, stable, journal,
+    ))
+    .await
+    {
         tracing::warn!(group_id = %LogHexId::group(stable), "ADR 0109 S3: the swapped-in record is not durable yet; it keeps the original's marker and the swap is retried");
         return true;
     }
@@ -8026,6 +8052,25 @@ async fn swap_if_seated(state: &AppState, stable: &str) -> bool {
         drop(inner);
         if swapped {
             tracing::info!(group_id = %LogHexId::group(stable), "ADR 0109 S3: re-seat swapped in; the old record is retired");
+            let live_info = state.named_groups.live_read().await.get(&key).cloned();
+            if let Some(live_info) = live_info {
+                let tree_arc = state.treekem_groups.live_read().await.get(&key).cloned();
+                let (has_tk, tk_epoch) = match tree_arc {
+                    Some(tk) => (true, Some(tk.lock().await.epoch())),
+                    None => (false, None),
+                };
+                let quarantine_cleared =
+                    original_was_quarantined && !live_info.is_fork_quarantined();
+                super::lifecycle_events::emit_reseat_swapped(
+                    state,
+                    &live_info,
+                    &local,
+                    quarantine_cleared,
+                    has_tk,
+                    tk_epoch,
+                );
+                super::lifecycle_events::refresh_join_status_for_group(state, stable).await;
+            }
         }
     }
     true

@@ -1773,6 +1773,8 @@ async fn serve_with_options_inner(
             snap
         },
         broadcast_tx,
+        secure_group_listener_notify: Arc::new(tokio::sync::Notify::new()),
+        join_status_tracker: StdMutex::new(HashMap::new()),
         calls: routes::calls::new_registry(),
         file_transfers: FileTransferTable::new(),
         file_requests: FileRequestQueue::new(),
@@ -1912,6 +1914,7 @@ async fn serve_with_options_inner(
     // or seal a commit. A recorded attestation conflict then bounds the
     // first commit after a restart.
     boxed_future(|| routes::named_groups::restore_group_recovery_containment(&state)).await;
+    routes::named_groups::lifecycle_events::seed_join_status_tracker(&state).await;
 
     // Startup recovery (engineer ruling 23 Oct 2026): a receipt-less
     // upgrade-flush.json or an upgrade-flush-rollback.json whose owning

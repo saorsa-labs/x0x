@@ -12,6 +12,11 @@ use serde_json::{json, Value};
 // Intentionally isolated as the maintainer-facing verb-swap handle.
 pub const DELETE_VERB: &str = "delete";
 
+/// Default timeout in seconds for `--wait` on group join / request commands.
+pub const DEFAULT_GROUP_WAIT_TIMEOUT_SECS: u64 = 60;
+
+const MAX_GROUP_WAIT_TIMEOUT_SECS: u64 = 86_400;
+
 // ── Core CRUD ───────────────────────────────────────────────────────────
 
 /// `x0x group list` — GET /groups.
@@ -175,9 +180,15 @@ pub async fn join(
     display_name: Option<&str>,
     home: bool,
     expected_owner_user_id: Option<&str>,
-    wait: Option<u64>,
+    wait: bool,
+    timeout_secs: Option<u64>,
 ) -> Result<()> {
     client.ensure_running().await?;
+    let sse_resp = if wait && !client.dumping_requests() {
+        Some(client.events_stream(None).await?)
+    } else {
+        None
+    };
     let mut body = json!({ "invite": invite_link });
     if let Some(dn) = display_name {
         body["display_name"] = Value::String(dn.to_string());
@@ -189,57 +200,502 @@ pub async fn join(
         }
     }
     let resp = client.post("/groups/join", &body).await?;
-    print_value(client.format(), &resp);
-    if let Some(seconds) = wait {
-        // #477: --wait polls the typed status; the refusal (or seat /
-        // timeout) is printed when it lands.
-        if let Some(group_id) = resp.get("group_id").and_then(|v| v.as_str()) {
-            join_wait(client, group_id, seconds).await?;
-        }
-    }
-    Ok(())
+    let Some(sse_resp) = sse_resp else {
+        print_value(client.format(), &resp);
+        return Ok(());
+    };
+    wait_for_group_join_ready(
+        client,
+        sse_resp,
+        None,
+        resp,
+        timeout_secs,
+        WaitOutputMode::ActionResponse,
+        false,
+    )
+    .await
 }
 
 /// `x0x group join-status` — GET /groups/:id/join-status (#477): the
 /// pending-join state plus any terminal typed outcome.
-pub async fn join_status(client: &DaemonClient, group_id: &str) -> Result<()> {
+pub async fn join_status(
+    client: &DaemonClient,
+    group_id: &str,
+    wait: bool,
+    timeout_secs: Option<u64>,
+) -> Result<()> {
     client.ensure_running().await?;
-    let resp = client
-        .get_with_error_body(&format!("/groups/{group_id}/join-status"))
-        .await?;
-    print_value(client.format(), &resp);
-    Ok(())
-}
-
-/// `x0x group join --wait <secs>` — poll join-status until terminal or the
-/// window closes; prints the typed refusal when one is recorded (#477).
-/// `awaiting_keys` keeps waiting: the seat exists but its TreeKEM Welcome
-/// has not been applied yet.
-pub async fn join_wait(client: &DaemonClient, group_id: &str, seconds: u64) -> Result<()> {
-    client.ensure_running().await?;
-    // #477 (r1 review item 11): checked — `Instant + Duration` panics on
-    // overflow; cap the wait at one day instead.
-    let wait = std::time::Duration::from_secs(seconds.min(86_400));
-    let Some(deadline) = std::time::Instant::now().checked_add(wait) else {
-        return Ok(());
+    let sse_resp = if wait && !client.dumping_requests() {
+        Some(client.events_stream(None).await?)
+    } else {
+        None
     };
-    loop {
+    let Some(sse_resp) = sse_resp else {
         let resp = client
             .get_with_error_body(&format!("/groups/{group_id}/join-status"))
             .await?;
-        if resp.get("last_join_outcome").is_some_and(|v| !v.is_null()) {
-            print_value(client.format(), &resp);
-            return Ok(());
+        print_value(client.format(), &resp);
+        return Ok(());
+    };
+    let resp = fetch_effective_join_status(client, group_id).await?;
+    wait_for_group_join_ready(
+        client,
+        sse_resp,
+        Some(group_id),
+        resp,
+        timeout_secs,
+        WaitOutputMode::StatusPayload,
+        false,
+    )
+    .await
+}
+
+async fn fetch_effective_join_status(client: &DaemonClient, group_id: &str) -> Result<Value> {
+    client
+        .get_with_error_body(&format!(
+            "/groups/{group_id}/join-status?effective_keys=true"
+        ))
+        .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitOutputMode {
+    ActionResponse,
+    StatusPayload,
+}
+
+fn effective_wait_secs(timeout_secs: Option<u64>) -> u64 {
+    timeout_secs
+        .unwrap_or(DEFAULT_GROUP_WAIT_TIMEOUT_SECS)
+        .min(MAX_GROUP_WAIT_TIMEOUT_SECS)
+}
+
+fn join_status_is_ready(val: &Value) -> bool {
+    let active = val.get("membership_state").and_then(Value::as_str) == Some("active")
+        || val.get("join_state").and_then(Value::as_str) == Some("active");
+    let keys_ok = matches!(
+        val.get("keys_state").and_then(Value::as_str),
+        Some("ready" | "not_applicable")
+    );
+    active && keys_ok
+}
+
+fn format_join_outcome_error(outcome: &Value) -> String {
+    let kind = outcome
+        .get("outcome")
+        .and_then(Value::as_str)
+        .unwrap_or("failed");
+    let reason = outcome
+        .get("rejected_reason")
+        .and_then(Value::as_str)
+        .or_else(|| outcome.get("reason").and_then(Value::as_str));
+    match reason {
+        Some(r) if !r.is_empty() => format!("group join {kind}: {r}"),
+        _ => format!("group join {kind}"),
+    }
+}
+
+fn seed_target_group_ids(
+    target_ids: &mut std::collections::BTreeSet<String>,
+    explicit_id: Option<&str>,
+    val: &Value,
+) {
+    if let Some(id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        target_ids.insert(id.to_ascii_lowercase());
+    }
+    for key in ["group_id", "stable_group_id", "mls_group_id"] {
+        if let Some(id) = val
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            target_ids.insert(id.to_ascii_lowercase());
         }
-        let pending = resp
-            .get("join_state")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| matches!(s, "pending_authority_commit" | "awaiting_keys"));
-        if !pending || std::time::Instant::now() >= deadline {
-            print_value(client.format(), &resp);
-            return Ok(());
+    }
+}
+
+fn event_matches_target_group(
+    target_ids: &mut std::collections::BTreeSet<String>,
+    payload: &Value,
+) -> bool {
+    let gid = payload
+        .get("group_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let mls_id = payload
+        .get("mls_group_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let matched = gid.as_ref().is_some_and(|id| target_ids.contains(id))
+        || mls_id.as_ref().is_some_and(|id| target_ids.contains(id));
+    if matched {
+        if let Some(id) = gid {
+            target_ids.insert(id);
         }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if let Some(id) = mls_id {
+            target_ids.insert(id);
+        }
+    }
+    matched
+}
+
+struct ParsedSseEvent {
+    event_type: String,
+    payload: Value,
+}
+
+fn extract_next_sse_frame(buffer: &mut String) -> Option<ParsedSseEvent> {
+    while let Some(pos) = buffer.find("\n\n") {
+        let frame = buffer[..pos].to_string();
+        buffer.drain(..pos + 2);
+
+        let mut event_name: Option<String> = None;
+        let mut data_lines: Vec<&str> = Vec::new();
+        for raw_line in frame.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() || line.starts_with(':') {
+                continue;
+            }
+            if let Some(ev) = line.strip_prefix("event:") {
+                event_name = Some(ev.trim().to_string());
+            } else if let Some(d) = line.strip_prefix("data:") {
+                data_lines.push(d.strip_prefix(' ').unwrap_or(d));
+            }
+        }
+        if data_lines.is_empty() {
+            continue;
+        }
+        let joined = data_lines.join("\n");
+        let Ok(parsed) = serde_json::from_str::<Value>(&joined) else {
+            continue;
+        };
+        let ev_type = event_name
+            .or_else(|| {
+                parsed
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        let payload = parsed
+            .get("data")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or(parsed);
+        return Some(ParsedSseEvent {
+            event_type: ev_type,
+            payload,
+        });
+    }
+    None
+}
+
+async fn recv_next_sse_event<S>(
+    stream: &mut S,
+    buffer: &mut String,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<Result<Option<ParsedSseEvent>>, tokio::time::error::Elapsed>
+where
+    S: futures::Stream<Item = std::result::Result<bytes::Bytes, reqwest::Error>> + Unpin,
+{
+    use futures::StreamExt as _;
+
+    loop {
+        if let Some(ev) = extract_next_sse_frame(buffer) {
+            return Ok(Ok(Some(ev)));
+        }
+        let next_chunk = tokio::time::timeout_at(deadline, stream.next()).await?;
+        match next_chunk {
+            Some(Ok(chunk)) => {
+                let text = String::from_utf8_lossy(&chunk);
+                if text.contains('\r') {
+                    buffer.push_str(&text.replace('\r', ""));
+                } else {
+                    buffer.push_str(&text);
+                }
+            }
+            Some(Err(err)) => return Ok(Err(err.into())),
+            None => return Ok(Ok(None)),
+        }
+    }
+}
+
+fn merge_join_status_into_output(out: &mut Value, status: &Value, mode: WaitOutputMode) {
+    if mode == WaitOutputMode::StatusPayload {
+        *out = status.clone();
+        return;
+    }
+    let Some(obj) = out.as_object_mut() else {
+        return;
+    };
+    for field in [
+        "join_state",
+        "membership_state",
+        "keys_state",
+        "pending_cause",
+        "last_join_outcome",
+    ] {
+        if let Some(v) = status.get(field) {
+            obj.insert(field.to_string(), v.clone());
+        }
+    }
+}
+
+async fn wait_for_group_join_ready(
+    client: &DaemonClient,
+    sse_resp: reqwest::Response,
+    explicit_group_id: Option<&str>,
+    initial_resp: Value,
+    timeout_secs: Option<u64>,
+    mode: WaitOutputMode,
+    keys_always_not_applicable: bool,
+) -> Result<()> {
+    let mut out = initial_resp;
+    if let Some(outcome) = out
+        .get("last_join_outcome")
+        .filter(|v| !v.is_null())
+        .cloned()
+    {
+        if mode == WaitOutputMode::ActionResponse {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("ok".to_string(), Value::Bool(false));
+            }
+        }
+        print_value(client.format(), &out);
+        anyhow::bail!("{}", format_join_outcome_error(&outcome));
+    }
+
+    let mut seat_committed = matches!(
+        out.get("membership_state").and_then(Value::as_str),
+        Some("active" | "awaiting_keys")
+    ) || matches!(
+        out.get("join_state").and_then(Value::as_str),
+        Some("active" | "awaiting_keys")
+    ) || out.get("status").and_then(Value::as_str)
+        == Some("already_member");
+    let mut keys_ready = if keys_always_not_applicable {
+        true
+    } else {
+        match out.get("keys_state").and_then(Value::as_str) {
+            Some("ready") => true,
+            Some("not_applicable") if mode == WaitOutputMode::StatusPayload => true,
+            Some("not_applicable") if seat_committed => {
+                let check_gid = explicit_group_id.map(str::to_string).or_else(|| {
+                    out.get("group_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+                match check_gid {
+                    Some(gid) => match fetch_effective_join_status(client, &gid).await {
+                        Ok(eff) => {
+                            if let Some(ks) = eff.get("keys_state").and_then(Value::as_str) {
+                                if let Some(obj) = out.as_object_mut() {
+                                    obj.insert(
+                                        "keys_state".to_string(),
+                                        Value::String(ks.to_string()),
+                                    );
+                                }
+                                matches!(ks, "ready" | "not_applicable")
+                            } else {
+                                true
+                            }
+                        }
+                        Err(_) => true,
+                    },
+                    None => true,
+                }
+            }
+            _ => false,
+        }
+    };
+
+    if seat_committed && keys_ready {
+        if let Some(obj) = out.as_object_mut() {
+            if mode == WaitOutputMode::ActionResponse {
+                obj.entry("membership_state".to_string())
+                    .or_insert_with(|| Value::String("active".to_string()));
+                if keys_always_not_applicable {
+                    obj.entry("keys_state".to_string())
+                        .or_insert_with(|| Value::String("not_applicable".to_string()));
+                }
+            } else {
+                obj.insert(
+                    "membership_state".to_string(),
+                    Value::String("active".to_string()),
+                );
+                obj.insert("join_state".to_string(), Value::String("idle".to_string()));
+            }
+        }
+        print_value(client.format(), &out);
+        return Ok(());
+    }
+
+    let mut target_ids = std::collections::BTreeSet::new();
+    seed_target_group_ids(&mut target_ids, explicit_group_id, &out);
+    if target_ids.is_empty() {
+        print_value(client.format(), &out);
+        anyhow::bail!("daemon response did not include a group_id to wait on");
+    }
+    let primary_gid = explicit_group_id
+        .map(str::to_string)
+        .or_else(|| {
+            out.get("group_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| target_ids.iter().next().cloned().unwrap_or_default());
+
+    let secs = effective_wait_secs(timeout_secs);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut stream = sse_resp.bytes_stream();
+    let mut buffer = String::new();
+
+    loop {
+        match recv_next_sse_event(&mut stream, &mut buffer, deadline).await {
+            Ok(Ok(Some(ev))) => match ev.event_type.as_str() {
+                "group.join_status" => {
+                    if !event_matches_target_group(&mut target_ids, &ev.payload) {
+                        continue;
+                    }
+                    merge_join_status_into_output(&mut out, &ev.payload, mode);
+                    if let Some(outcome) = ev
+                        .payload
+                        .get("last_join_outcome")
+                        .filter(|v| !v.is_null())
+                        .cloned()
+                    {
+                        if mode == WaitOutputMode::ActionResponse {
+                            if let Some(obj) = out.as_object_mut() {
+                                obj.insert("ok".to_string(), Value::Bool(false));
+                            }
+                        }
+                        print_value(client.format(), &out);
+                        anyhow::bail!("{}", format_join_outcome_error(&outcome));
+                    }
+                    seat_committed = matches!(
+                        ev.payload.get("membership_state").and_then(Value::as_str),
+                        Some("active" | "awaiting_keys")
+                    ) || matches!(
+                        ev.payload.get("join_state").and_then(Value::as_str),
+                        Some("active" | "awaiting_keys")
+                    );
+                    keys_ready = keys_always_not_applicable
+                        || matches!(
+                            ev.payload.get("keys_state").and_then(Value::as_str),
+                            Some("ready" | "not_applicable")
+                        );
+                    if seat_committed && keys_ready {
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert(
+                                "membership_state".to_string(),
+                                Value::String("active".to_string()),
+                            );
+                            if mode == WaitOutputMode::ActionResponse {
+                                obj.insert(
+                                    "join_state".to_string(),
+                                    Value::String("active".to_string()),
+                                );
+                                if obj.contains_key("status") {
+                                    obj.insert(
+                                        "status".to_string(),
+                                        Value::String("active".to_string()),
+                                    );
+                                }
+                            } else {
+                                obj.insert(
+                                    "join_state".to_string(),
+                                    Value::String("idle".to_string()),
+                                );
+                            }
+                        }
+                        print_value(client.format(), &out);
+                        return Ok(());
+                    }
+                }
+                "group.keys_ready" => {
+                    if !event_matches_target_group(&mut target_ids, &ev.payload) {
+                        continue;
+                    }
+                    keys_ready = true;
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("keys_state".to_string(), Value::String("ready".to_string()));
+                    }
+                    if seat_committed && keys_ready {
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert(
+                                "membership_state".to_string(),
+                                Value::String("active".to_string()),
+                            );
+                            if mode == WaitOutputMode::ActionResponse {
+                                obj.insert(
+                                    "join_state".to_string(),
+                                    Value::String("active".to_string()),
+                                );
+                            } else {
+                                obj.insert(
+                                    "join_state".to_string(),
+                                    Value::String("idle".to_string()),
+                                );
+                            }
+                        }
+                        print_value(client.format(), &out);
+                        return Ok(());
+                    }
+                }
+                "resync" => {
+                    let status = fetch_effective_join_status(client, &primary_gid).await?;
+                    merge_join_status_into_output(&mut out, &status, mode);
+                    if let Some(outcome) = status
+                        .get("last_join_outcome")
+                        .filter(|v| !v.is_null())
+                        .cloned()
+                    {
+                        if mode == WaitOutputMode::ActionResponse {
+                            if let Some(obj) = out.as_object_mut() {
+                                obj.insert("ok".to_string(), Value::Bool(false));
+                            }
+                        }
+                        print_value(client.format(), &out);
+                        anyhow::bail!("{}", format_join_outcome_error(&outcome));
+                    }
+                    if join_status_is_ready(&status) {
+                        if mode == WaitOutputMode::ActionResponse {
+                            if let Some(obj) = out.as_object_mut() {
+                                obj.insert(
+                                    "join_state".to_string(),
+                                    Value::String("active".to_string()),
+                                );
+                            }
+                        }
+                        print_value(client.format(), &out);
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            },
+            Ok(Ok(None)) => {
+                print_value(client.format(), &out);
+                anyhow::bail!("events stream closed before group join completed");
+            }
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                if mode == WaitOutputMode::ActionResponse {
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("ok".to_string(), Value::Bool(false));
+                        obj.insert("timed_out".to_string(), Value::Bool(true));
+                    }
+                }
+                print_value(client.format(), &out);
+                anyhow::bail!(
+                    "timed out after {secs}s waiting for group join to become active with keys ready"
+                );
+            }
+        }
     }
 }
 
@@ -442,8 +898,15 @@ pub async fn request_access(
     client: &DaemonClient,
     group_id: &str,
     message: Option<&str>,
+    wait: bool,
+    timeout_secs: Option<u64>,
 ) -> Result<()> {
     client.ensure_running().await?;
+    let sse_resp = if wait && !client.dumping_requests() {
+        Some(client.events_stream(None).await?)
+    } else {
+        None
+    };
     let body = match message {
         Some(m) => json!({ "message": m }),
         None => json!({}),
@@ -451,8 +914,256 @@ pub async fn request_access(
     let resp = client
         .post(&format!("/groups/{group_id}/requests"), &body)
         .await?;
-    print_value(client.format(), &resp);
-    Ok(())
+    let Some(sse_resp) = sse_resp else {
+        print_value(client.format(), &resp);
+        return Ok(());
+    };
+    wait_for_join_request_ready(client, sse_resp, group_id, resp, timeout_secs).await
+}
+
+async fn wait_for_join_request_ready(
+    client: &DaemonClient,
+    sse_resp: reqwest::Response,
+    group_id: &str,
+    initial_resp: Value,
+    timeout_secs: Option<u64>,
+) -> Result<()> {
+    let mut out = initial_resp;
+    let request_id = out
+        .get("request_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut target_ids = std::collections::BTreeSet::new();
+    seed_target_group_ids(&mut target_ids, Some(group_id), &out);
+
+    let secs = effective_wait_secs(timeout_secs);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut stream = sse_resp.bytes_stream();
+    let mut buffer = String::new();
+    let mut approved = false;
+    let mut keys_ready = false;
+    let mut resolved_keys_state = "ready".to_string();
+
+    loop {
+        match recv_next_sse_event(&mut stream, &mut buffer, deadline).await {
+            Ok(Ok(Some(ev))) => match ev.event_type.as_str() {
+                "group.keys_ready" => {
+                    if !event_matches_target_group(&mut target_ids, &ev.payload) {
+                        continue;
+                    }
+                    keys_ready = true;
+                    resolved_keys_state = "ready".to_string();
+                    if approved {
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert(
+                                "outcome".to_string(),
+                                Value::String("approved".to_string()),
+                            );
+                            obj.insert(
+                                "membership_state".to_string(),
+                                Value::String("active".to_string()),
+                            );
+                            obj.insert(
+                                "keys_state".to_string(),
+                                Value::String(resolved_keys_state),
+                            );
+                        }
+                        print_value(client.format(), &out);
+                        return Ok(());
+                    }
+                }
+                "group.join_status" => {
+                    if !event_matches_target_group(&mut target_ids, &ev.payload) {
+                        continue;
+                    }
+                    if join_status_is_ready(&ev.payload) {
+                        let ks = ev
+                            .payload
+                            .get("keys_state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ready")
+                            .to_string();
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert(
+                                "outcome".to_string(),
+                                Value::String("approved".to_string()),
+                            );
+                            obj.insert(
+                                "membership_state".to_string(),
+                                Value::String("active".to_string()),
+                            );
+                            obj.insert("keys_state".to_string(), Value::String(ks));
+                        }
+                        print_value(client.format(), &out);
+                        return Ok(());
+                    }
+                }
+                "group.join_request_outcome" => {
+                    if !event_matches_target_group(&mut target_ids, &ev.payload) {
+                        continue;
+                    }
+                    if let (Some(expected_rid), Some(actual_rid)) = (
+                        request_id.as_deref(),
+                        ev.payload.get("request_id").and_then(Value::as_str),
+                    ) {
+                        if !expected_rid.is_empty() && expected_rid != actual_rid {
+                            continue;
+                        }
+                    }
+                    match ev.payload.get("outcome").and_then(Value::as_str) {
+                        Some(kind @ ("rejected" | "refused")) => {
+                            let reason = ev.payload.get("reason").cloned().unwrap_or(Value::Null);
+                            let retryable = ev
+                                .payload
+                                .get("retryable")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if let Some(obj) = out.as_object_mut() {
+                                obj.insert("ok".to_string(), Value::Bool(false));
+                                obj.insert("outcome".to_string(), Value::String(kind.to_string()));
+                                obj.insert("reason".to_string(), reason.clone());
+                                obj.insert("retryable".to_string(), Value::Bool(retryable));
+                            }
+                            print_value(client.format(), &out);
+                            match reason.as_str() {
+                                Some(r) if !r.is_empty() => {
+                                    anyhow::bail!("join request {kind}: {r}")
+                                }
+                                _ => anyhow::bail!("join request {kind}"),
+                            }
+                        }
+                        Some("approved") => {
+                            approved = true;
+                            if !keys_ready {
+                                if let Ok(status) =
+                                    fetch_effective_join_status(client, group_id).await
+                                {
+                                    if join_status_is_ready(&status) {
+                                        let ks = status
+                                            .get("keys_state")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("ready");
+                                        keys_ready = true;
+                                        resolved_keys_state = ks.to_string();
+                                    }
+                                }
+                            }
+                            if keys_ready {
+                                if let Some(obj) = out.as_object_mut() {
+                                    obj.insert(
+                                        "outcome".to_string(),
+                                        Value::String("approved".to_string()),
+                                    );
+                                    obj.insert(
+                                        "membership_state".to_string(),
+                                        Value::String("active".to_string()),
+                                    );
+                                    obj.insert(
+                                        "keys_state".to_string(),
+                                        Value::String(resolved_keys_state),
+                                    );
+                                }
+                                print_value(client.format(), &out);
+                                return Ok(());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "resync" => {
+                    if let Ok(status) = fetch_effective_join_status(client, group_id).await {
+                        if join_status_is_ready(&status) {
+                            let ks = status
+                                .get("keys_state")
+                                .and_then(Value::as_str)
+                                .unwrap_or("ready")
+                                .to_string();
+                            if let Some(obj) = out.as_object_mut() {
+                                obj.insert(
+                                    "outcome".to_string(),
+                                    Value::String("approved".to_string()),
+                                );
+                                obj.insert(
+                                    "membership_state".to_string(),
+                                    Value::String("active".to_string()),
+                                );
+                                obj.insert("keys_state".to_string(), Value::String(ks));
+                            }
+                            print_value(client.format(), &out);
+                            return Ok(());
+                        }
+                    }
+                    if let Ok(detail) = client.get(&format!("/groups/{group_id}")).await {
+                        if let Some(own_req) =
+                            detail.get("own_join_request").filter(|v| v.is_object())
+                        {
+                            let matches_req = match (
+                                request_id.as_deref(),
+                                own_req.get("request_id").and_then(Value::as_str),
+                            ) {
+                                (Some(exp), Some(act)) if !exp.is_empty() => exp == act,
+                                _ => true,
+                            };
+                            if matches_req {
+                                if let Some(refusal) =
+                                    own_req.get("refusal").filter(|v| v.is_object())
+                                {
+                                    let reason =
+                                        refusal.get("reason").cloned().unwrap_or(Value::Null);
+                                    let retryable = refusal
+                                        .get("retryable")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    if let Some(obj) = out.as_object_mut() {
+                                        obj.insert("ok".to_string(), Value::Bool(false));
+                                        obj.insert(
+                                            "outcome".to_string(),
+                                            Value::String("refused".to_string()),
+                                        );
+                                        obj.insert("reason".to_string(), reason.clone());
+                                        obj.insert("retryable".to_string(), Value::Bool(retryable));
+                                    }
+                                    print_value(client.format(), &out);
+                                    match reason.as_str() {
+                                        Some(r) if !r.is_empty() => {
+                                            anyhow::bail!("join request refused: {r}")
+                                        }
+                                        _ => anyhow::bail!("join request refused"),
+                                    }
+                                }
+                                if own_req.get("status").and_then(Value::as_str) == Some("rejected")
+                                {
+                                    if let Some(obj) = out.as_object_mut() {
+                                        obj.insert("ok".to_string(), Value::Bool(false));
+                                        obj.insert(
+                                            "outcome".to_string(),
+                                            Value::String("rejected".to_string()),
+                                        );
+                                    }
+                                    print_value(client.format(), &out);
+                                    anyhow::bail!("join request rejected");
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Ok(None)) => {
+                print_value(client.format(), &out);
+                anyhow::bail!("events stream closed before join request resolved");
+            }
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("ok".to_string(), Value::Bool(false));
+                    obj.insert("timed_out".to_string(), Value::Bool(true));
+                }
+                print_value(client.format(), &out);
+                anyhow::bail!("timed out after {secs}s waiting for join request approval and keys");
+            }
+        }
+    }
 }
 
 /// `x0x group approve-request` — POST /groups/:id/requests/:request_id/approve.
@@ -694,8 +1405,15 @@ pub async fn open_join(
     client: &DaemonClient,
     group_id: &str,
     display_name: Option<&str>,
+    wait: bool,
+    timeout_secs: Option<u64>,
 ) -> Result<()> {
     client.ensure_running().await?;
+    let sse_resp = if wait && !client.dumping_requests() {
+        Some(client.events_stream(None).await?)
+    } else {
+        None
+    };
     let mut body = json!({});
     if let Some(dn) = display_name {
         body["display_name"] = Value::String(dn.to_string());
@@ -703,8 +1421,20 @@ pub async fn open_join(
     let resp = client
         .post(&format!("/groups/{group_id}/open-join"), &body)
         .await?;
-    print_value(client.format(), &resp);
-    Ok(())
+    let Some(sse_resp) = sse_resp else {
+        print_value(client.format(), &resp);
+        return Ok(());
+    };
+    wait_for_group_join_ready(
+        client,
+        sse_resp,
+        Some(group_id),
+        resp,
+        timeout_secs,
+        WaitOutputMode::ActionResponse,
+        true,
+    )
+    .await
 }
 
 /// `x0x group messages` — GET /groups/:id/messages (or GET /history for MlsEncrypted).
@@ -1444,7 +2174,7 @@ mod tests {
         let mock_resp = serde_json::json!({"id": "joined-group"});
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
-        let result = join(&client, "invite-code-123", None, false, None, None).await;
+        let result = join(&client, "invite-code-123", None, false, None, false, None).await;
         assert!(result.is_ok(), "join should succeed: {:?}", result);
     }
 
@@ -1453,7 +2183,7 @@ mod tests {
         let mock_resp = serde_json::json!({"ok": true});
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
-        let result = request_access(&client, "group-123", None).await;
+        let result = request_access(&client, "group-123", None, false, None).await;
         assert!(
             result.is_ok(),
             "request_access should succeed: {:?}",
@@ -2004,5 +2734,574 @@ mod tests {
         assert_eq!(out["messages"][0]["mentions"], json!(["aa".repeat(32)]));
         assert_eq!(out["messages"][0]["timestamp"], 500);
         assert_eq!(out["messages"][0]["direction"], "Outbound");
+    }
+
+    async fn start_sse_and_rest_mock_server<F>(
+        rest_handler: F,
+    ) -> (
+        String,
+        tokio::sync::broadcast::Sender<(String, Value)>,
+        tokio::sync::oneshot::Sender<()>,
+        CapturedRequests,
+    )
+    where
+        F: Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync + 'static,
+    {
+        use axum::response::sse::{Event, Sse};
+        use std::convert::Infallible;
+        use std::sync::{Arc, Mutex};
+
+        let captured: CapturedRequests = Arc::new(Mutex::new(Vec::new()));
+        let cap = Arc::clone(&captured);
+        let handler = Arc::new(rest_handler);
+        let (sse_tx, _) = tokio::sync::broadcast::channel::<(String, Value)>(32);
+        let sse_tx_srv = sse_tx.clone();
+
+        let app = axum::Router::new()
+            .route(
+                "/events",
+                axum::routing::get({
+                    let cap_ev = Arc::clone(&captured);
+                    move || {
+                        let mut rx = sse_tx_srv.subscribe();
+                        cap_ev.lock().unwrap().push((
+                            "GET".to_string(),
+                            "/events".to_string(),
+                            Value::Null,
+                        ));
+                        async move {
+                            let stream = async_stream::stream! {
+                                while let Ok((ev_type, payload)) = rx.recv().await {
+                                    let frame = json!({
+                                        "type": ev_type,
+                                        "data": payload,
+                                    });
+                                    yield Ok::<Event, Infallible>(
+                                        Event::default()
+                                            .event(ev_type)
+                                            .data(frame.to_string()),
+                                    );
+                                }
+                            };
+                            Sse::new(stream)
+                        }
+                    }
+                }),
+            )
+            .fallback(move |req: axum::extract::Request| {
+                let cap = Arc::clone(&cap);
+                let handler = Arc::clone(&handler);
+                async move {
+                    let method = req.method().as_str().to_string();
+                    let path_and_query = req
+                        .uri()
+                        .path_and_query()
+                        .map(|pq| pq.as_str().to_string())
+                        .unwrap_or_else(|| req.uri().path().to_string());
+                    let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                    if path_and_query != "/health" {
+                        cap.lock().unwrap().push((
+                            method.clone(),
+                            path_and_query.clone(),
+                            body.clone(),
+                        ));
+                    }
+                    let (status, resp) = if path_and_query == "/health" {
+                        (200, json!({"ok": true}))
+                    } else {
+                        handler(&method, &path_and_query, &body)
+                    };
+                    axum::response::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+                        .unwrap()
+                }
+            });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        (format!("http://{addr}"), sse_tx, tx, captured)
+    }
+
+    #[tokio::test]
+    async fn join_wait_blocks_on_sse_until_active_and_keys_ready_with_zero_polls() {
+        let (url, sse_tx, _shutdown, captured) =
+            start_sse_and_rest_mock_server(|method, path, _body| {
+                assert_eq!(
+                    (method, path),
+                    ("POST", "/groups/join"),
+                    "join --wait must never poll /join-status"
+                );
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "group_id": "mls-1",
+                        "group_name": "Encrypted Team",
+                        "join_state": "pending_authority_commit",
+                        "keys_state": "awaiting_keys",
+                    }),
+                )
+            })
+            .await;
+
+        let tx_clone = sse_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let _ = tx_clone.send((
+                "group.join_status".to_string(),
+                json!({
+                    "group_id": "stable-1",
+                    "mls_group_id": "mls-1",
+                    "join_state": "awaiting_keys",
+                    "membership_state": "awaiting_keys",
+                    "keys_state": "awaiting_keys",
+                    "pending_cause": null,
+                    "last_join_outcome": null,
+                }),
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = tx_clone.send((
+                "group.join_status".to_string(),
+                json!({
+                    "group_id": "stable-1",
+                    "mls_group_id": "mls-1",
+                    "join_state": "idle",
+                    "membership_state": "active",
+                    "keys_state": "ready",
+                    "pending_cause": null,
+                    "last_join_outcome": null,
+                }),
+            ));
+        });
+
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        join(
+            &client,
+            "x0x://invite/tok",
+            None,
+            false,
+            None,
+            true,
+            Some(5),
+        )
+        .await
+        .expect("join --wait should succeed once active + keys ready");
+
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(
+            reqs.len(),
+            2,
+            "expected only GET /events + POST /groups/join: {reqs:?}"
+        );
+        assert_eq!(
+            reqs[0].1, "/events",
+            "SSE must open before POST /groups/join"
+        );
+        assert_eq!(reqs[1].1, "/groups/join");
+    }
+
+    #[tokio::test]
+    async fn join_wait_returns_err_on_refused_outcome_and_on_timeout() {
+        let (url, sse_tx, _shutdown, _captured) =
+            start_sse_and_rest_mock_server(|_method, _path, _body| {
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "group_id": "g-refused",
+                        "join_state": "pending_authority_commit",
+                        "keys_state": "awaiting_keys",
+                    }),
+                )
+            })
+            .await;
+
+        let tx_clone = sse_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = tx_clone.send((
+                "group.join_status".to_string(),
+                json!({
+                    "group_id": "g-refused",
+                    "mls_group_id": "g-refused",
+                    "join_state": "idle",
+                    "membership_state": "not_member",
+                    "keys_state": null,
+                    "pending_cause": null,
+                    "last_join_outcome": {
+                        "outcome": "refused",
+                        "reason": "banned",
+                        "finished_at_ms": 1234,
+                    },
+                }),
+            ));
+        });
+
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        let err = join(
+            &client,
+            "x0x://invite/tok",
+            None,
+            false,
+            None,
+            true,
+            Some(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("refused") && err.to_string().contains("banned"),
+            "unexpected refusal error: {err}"
+        );
+
+        // Timeout case: stream stays open without emitting terminal event.
+        let err_timeout = join(
+            &client,
+            "x0x://invite/tok",
+            None,
+            false,
+            None,
+            true,
+            Some(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_timeout.to_string().contains("timed out after 1s"),
+            "unexpected timeout error: {err_timeout}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_join_and_join_status_wait_resolve_via_sse_events() {
+        let (url, sse_tx, _shutdown, captured) =
+            start_sse_and_rest_mock_server(|method, path, _body| match (method, path) {
+                ("POST", "/groups/pub-open/open-join") => (
+                    202,
+                    json!({
+                        "ok": true,
+                        "status": "requested",
+                        "group_id": "pub-open",
+                    }),
+                ),
+                ("GET", "/groups/g-status/join-status?effective_keys=true") => (
+                    200,
+                    json!({
+                        "join_state": "awaiting_keys",
+                        "membership_state": "awaiting_keys",
+                        "keys_state": "awaiting_keys",
+                        "pending_cause": null,
+                        "local_wait": null,
+                        "last_join_outcome": null,
+                    }),
+                ),
+                _ => (404, json!({"error": "unexpected"})),
+            })
+            .await;
+
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+
+        let tx1 = sse_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = tx1.send((
+                "group.join_status".to_string(),
+                json!({
+                    "group_id": "pub-open",
+                    "mls_group_id": "pub-open",
+                    "join_state": "idle",
+                    "membership_state": "active",
+                    "keys_state": "not_applicable",
+                    "pending_cause": null,
+                    "last_join_outcome": null,
+                }),
+            ));
+        });
+        open_join(&client, "pub-open", None, true, Some(5))
+            .await
+            .expect("open_join --wait should succeed");
+
+        let tx2 = sse_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = tx2.send((
+                "group.join_status".to_string(),
+                json!({
+                    "group_id": "g-status",
+                    "mls_group_id": "g-status",
+                    "join_state": "idle",
+                    "membership_state": "active",
+                    "keys_state": "ready",
+                    "pending_cause": null,
+                    "last_join_outcome": null,
+                }),
+            ));
+        });
+        join_status(&client, "g-status", true, Some(5))
+            .await
+            .expect("join_status --wait should succeed");
+
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 4, "{reqs:?}");
+        assert_eq!(reqs[0].1, "/events");
+        assert_eq!(reqs[1].1, "/groups/pub-open/open-join");
+        assert_eq!(reqs[2].1, "/events");
+        assert_eq!(
+            reqs[3].1,
+            "/groups/g-status/join-status?effective_keys=true"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_access_wait_waits_for_keys_ready_and_fails_on_rejection() {
+        let (url, sse_tx, _shutdown, captured) =
+            start_sse_and_rest_mock_server(|method, path, _body| match (method, path) {
+                ("POST", "/groups/g-req/requests") => (
+                    201,
+                    json!({
+                        "ok": true,
+                        "request_id": "req-42",
+                        "group_id": "g-req",
+                    }),
+                ),
+                ("GET", "/groups/g-req/join-status?effective_keys=true") => (
+                    200,
+                    json!({
+                        "join_state": "awaiting_keys",
+                        "membership_state": "awaiting_keys",
+                        "keys_state": "awaiting_keys",
+                        "pending_cause": null,
+                        "local_wait": null,
+                        "last_join_outcome": null,
+                    }),
+                ),
+                _ => (404, json!({"error": "unexpected"})),
+            })
+            .await;
+
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+
+        let tx_ok = sse_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = tx_ok.send((
+                "group.join_request_outcome".to_string(),
+                json!({
+                    "group_id": "g-req",
+                    "request_id": "req-42",
+                    "outcome": "approved",
+                    "reason": null,
+                    "retryable": false,
+                }),
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let _ = tx_ok.send((
+                "group.keys_ready".to_string(),
+                json!({
+                    "group_id": "g-req",
+                    "secure_plane": "gss",
+                    "secret_epoch": 1,
+                    "keys_state": "ready",
+                }),
+            ));
+        });
+        request_access(&client, "g-req", Some("hi"), true, Some(5))
+            .await
+            .expect("request_access --wait should resolve after keys_ready");
+
+        let join_status_reads = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p, _)| p == "/groups/g-req/join-status?effective_keys=true")
+            .count();
+        assert_eq!(join_status_reads, 1);
+
+        let tx_refused = sse_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = tx_refused.send((
+                "group.join_request_outcome".to_string(),
+                json!({
+                    "group_id": "g-req",
+                    "request_id": "req-42",
+                    "outcome": "refused",
+                    "reason": "banned",
+                    "retryable": false,
+                }),
+            ));
+        });
+        let err = request_access(&client, "g-req", None, true, Some(5))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("refused") && err.to_string().contains("banned"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn awaiting_keys_join_status_and_gss_join_and_request_access_handle_key_readiness() {
+        let (url, sse_tx, _shutdown, _captured) =
+            start_sse_and_rest_mock_server(|method, path, _body| match (method, path) {
+                ("GET", "/groups/g-await/join-status?effective_keys=true") => (
+                    200,
+                    json!({
+                        "join_state": "awaiting_keys",
+                        "membership_state": "awaiting_keys",
+                        "keys_state": "awaiting_keys",
+                        "pending_cause": null,
+                        "local_wait": null,
+                        "last_join_outcome": null,
+                    }),
+                ),
+                ("GET", "/groups/g-gss-ready/join-status?effective_keys=true") => (
+                    200,
+                    json!({
+                        "join_state": "idle",
+                        "membership_state": "active",
+                        "keys_state": "ready",
+                        "pending_cause": null,
+                        "local_wait": null,
+                        "last_join_outcome": null,
+                    }),
+                ),
+                ("POST", "/groups/join") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "already_joined": true,
+                        "group_id": "g-gss-rejoin",
+                        "join_state": "active",
+                        "keys_state": "not_applicable",
+                    }),
+                ),
+                ("GET", "/groups/g-gss-rejoin/join-status?effective_keys=true") => (
+                    200,
+                    json!({
+                        "join_state": "awaiting_keys",
+                        "membership_state": "awaiting_keys",
+                        "keys_state": "awaiting_keys",
+                        "pending_cause": null,
+                        "local_wait": null,
+                        "last_join_outcome": null,
+                    }),
+                ),
+                ("POST", "/groups/g-gss-req/requests") => (
+                    201,
+                    json!({
+                        "ok": true,
+                        "request_id": "req-gss-1",
+                        "group_id": "g-gss-req",
+                    }),
+                ),
+                ("GET", "/groups/g-gss-req/join-status?effective_keys=true") => (
+                    200,
+                    json!({
+                        "join_state": "awaiting_keys",
+                        "membership_state": "awaiting_keys",
+                        "keys_state": "awaiting_keys",
+                        "pending_cause": null,
+                        "local_wait": null,
+                        "last_join_outcome": null,
+                    }),
+                ),
+                _ => (404, json!({"error": "unexpected"})),
+            })
+            .await;
+
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+
+        let tx1 = sse_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = tx1.send((
+                "group.keys_ready".to_string(),
+                json!({
+                    "group_id": "g-await",
+                    "secure_plane": "treekem",
+                    "secret_epoch": 1,
+                    "keys_state": "ready",
+                }),
+            ));
+        });
+        join_status(&client, "g-await", true, Some(5))
+            .await
+            .expect("join_status --wait from awaiting_keys should resolve on group.keys_ready");
+
+        // GSS encrypted group whose secret is already installed resolves immediately.
+        join_status(&client, "g-gss-ready", true, Some(1))
+            .await
+            .expect("join_status --wait on already-keyed GSS group should resolve immediately");
+
+        // Duplicate `join --wait` on a seated GSS group still awaiting `SecureShareDelivered`
+        // checks `?effective_keys=true` and waits for `group.keys_ready`.
+        let tx_rejoin = sse_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+            let _ = tx_rejoin.send((
+                "group.keys_ready".to_string(),
+                json!({
+                    "group_id": "g-gss-rejoin",
+                    "secure_plane": "gss",
+                    "secret_epoch": 1,
+                    "keys_state": "ready",
+                }),
+            ));
+        });
+        join(
+            &client,
+            "x0x://invite/gss-rejoin",
+            None,
+            false,
+            None,
+            true,
+            Some(5),
+        )
+        .await
+        .expect("join --wait on keyless seated GSS group must wait for group.keys_ready");
+
+        let tx2 = sse_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = tx2.send((
+                "group.join_request_outcome".to_string(),
+                json!({
+                    "group_id": "g-gss-req",
+                    "request_id": "req-gss-1",
+                    "outcome": "approved",
+                    "reason": null,
+                    "retryable": false,
+                }),
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = tx2.send((
+                "group.keys_ready".to_string(),
+                json!({
+                    "group_id": "g-gss-req",
+                    "secure_plane": "gss",
+                    "secret_epoch": 1,
+                    "keys_state": "ready",
+                }),
+            ));
+        });
+        request_access(&client, "g-gss-req", None, true, Some(5))
+            .await
+            .expect("GSS mls_encrypted request_access --wait must wait for group.keys_ready");
     }
 }

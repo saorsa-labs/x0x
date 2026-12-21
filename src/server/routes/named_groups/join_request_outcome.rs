@@ -290,6 +290,13 @@ pub(in crate::server) async fn handle_join_request_outcome_typed_payload(
     .await
     {
         Ok(true) => {
+            super::lifecycle_events::emit_join_request_refused(
+                state,
+                &outcome.group_id,
+                &outcome.request_id,
+                outcome.reason.as_str(),
+                outcome.reason.is_retryable(),
+            );
             tracing::warn!(
                 group_id = %crate::logging::LogHexId::group(&outcome.group_id),
                 request_id = %outcome.request_id,
