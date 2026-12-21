@@ -366,6 +366,13 @@ async fn run_pubsub_dispatcher(
 ) {
     let mut timeout_warns = TimeoutWarnLimiter::new(DISPATCH_TIMEOUT_WARN_WINDOW);
     loop {
+        // Register before re-reading the active count. notify_waiters stores
+        // no permit, so a stall (or supervisor scale-up) that fires after the
+        // count is read and before notified() is registered would otherwise
+        // leave this worker parked until the poll interval.
+        let notified = worker_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let worker_count = active_pubsub_workers(
             target_count.load(Ordering::Relaxed),
             dispatch_stats
@@ -379,7 +386,9 @@ async fn run_pubsub_dispatcher(
                 "X0X-0009 PubSub dispatcher worker parked above target"
             );
             tokio::select! {
-                _ = worker_notify.notified() => {}
+                // Wait on the future registered before the count was read,
+                // so a wakeup between that read and this wait is not lost.
+                _ = &mut notified => {}
                 _ = tokio::time::sleep(PUBSUB_WORKER_PARK_POLL_INTERVAL) => {}
             }
             continue;
@@ -1308,6 +1317,39 @@ mod tests {
         assert_eq!(started.elapsed(), PUBSUB_MESSAGE_HANDLE_TIMEOUT);
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.pubsub_stalled_workers, 0);
+        assert_eq!(snapshot.pubsub_stall_covers, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn issue2456_aborting_a_stalled_handler_releases_its_count() {
+        let stats = Arc::new(GossipDispatchStats::new(8));
+        let notify = Arc::new(Notify::new());
+        let task = {
+            let stats = Arc::clone(&stats);
+            let notify = Arc::clone(&notify);
+            tokio::spawn(async move {
+                run_with_stall_cover(
+                    std::future::pending::<()>(),
+                    &stats,
+                    &notify,
+                    PUBSUB_WORKER_STALL_THRESHOLD,
+                    PUBSUB_MESSAGE_HANDLE_TIMEOUT,
+                )
+                .await
+            })
+        };
+
+        tokio::time::sleep(PUBSUB_WORKER_STALL_THRESHOLD + Duration::from_millis(1)).await;
+        assert_eq!(stats.snapshot().pubsub_stalled_workers, 1);
+
+        task.abort();
+        let joined = task.await;
+        assert!(joined.is_err_and(|error| error.is_cancelled()));
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            snapshot.pubsub_stalled_workers, 0,
+            "aborting a stalled handler must release its stall count"
+        );
         assert_eq!(snapshot.pubsub_stall_covers, 1);
     }
 

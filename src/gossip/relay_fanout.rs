@@ -312,6 +312,14 @@ impl RelayFanout {
         {
             return;
         }
+        // #2456: the inner name is attacker-chosen until the author's ML-DSA
+        // signature is checked. Without this, a peer can mint canonical-looking
+        // frames for 16,384 topic ids and fill the lifetime cap, so later real
+        // DM inbox and ACK topics stay Normal. Verify once per newly seen
+        // topic, outside the write lock.
+        if crate::gossip::pubsub::decode_verified_signed_envelope(payload).is_err() {
+            return;
+        }
         {
             let mut topics = write_unpoisoned(&self.relayed_inbox_topics);
             if topics.contains(topic) {
@@ -1157,10 +1165,38 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
     }
 
+    /// A real ML-DSA-signed V2 inner envelope for the given topic name.
+    fn signed_v2_envelope(topic: &str) -> Vec<u8> {
+        let keypair = crate::identity::AgentKeypair::generate().expect("keygen");
+        let ctx = crate::gossip::pubsub::SigningContext::from_keypair(&keypair);
+        let payload = b"body";
+        let mut signed = b"x0x-msg-v2".to_vec();
+        signed.extend_from_slice(ctx.agent_id.as_bytes());
+        signed.extend_from_slice(topic.as_bytes());
+        signed.extend_from_slice(payload);
+        let signature = ctx.sign(&signed).expect("sign inner v2");
+        let mut frame = vec![0x02];
+        frame.extend_from_slice(ctx.agent_id.as_bytes());
+        for field in [
+            ctx.public_key_bytes.as_slice(),
+            signature.as_slice(),
+            topic.as_bytes(),
+        ] {
+            frame.extend_from_slice(
+                &u16::try_from(field.len())
+                    .expect("field length")
+                    .to_be_bytes(),
+            );
+            frame.extend_from_slice(field);
+        }
+        frame.extend_from_slice(payload);
+        frame
+    }
+
     fn canonical_inbox(agent: u8) -> (TopicId, Vec<u8>) {
         let topic = crate::dm::dm_inbox_topic(&crate::identity::AgentId([agent; 32]));
         let name = format!("x0x/dm/v1/inbox/{}", hex::encode(topic.as_bytes()));
-        (topic, signed_inner(0x02, &name))
+        (topic, signed_v2_envelope(&name))
     }
 
     fn priority_recorder(fanout: &RelayFanout) -> Arc<Mutex<Vec<TopicId>>> {
@@ -1226,6 +1262,49 @@ mod tests {
             "a frame whose inbox name does not carry its own topic id raises nothing"
         );
         assert_eq!(fanout.relayed_inbox_priority_topics(), 0);
+    }
+
+    #[test]
+    fn issue2456_forged_inner_signature_leaves_the_inbox_topic_normal() {
+        let fanout = RelayFanout::new(subscriber_set());
+        let raised = priority_recorder(&fanout);
+        let (inbox, _) = canonical_inbox(0x44);
+        let name = format!("x0x/dm/v1/inbox/{}", hex::encode(inbox.as_bytes()));
+
+        // Canonical name and topic id, but no valid author signature.
+        let unsigned_shape = signed_inner(0x02, &name);
+        let mut tampered = signed_v2_envelope(&name);
+        // Signature field: version(1) + agent(32) + pk_len(2) + pubkey + sig_len(2).
+        let pk_len = usize::from(u16::from_be_bytes([tampered[33], tampered[34]]));
+        let sig_at = 35 + pk_len + 2;
+        tampered[sig_at] ^= 0x01;
+
+        for payload in [unsigned_shape, tampered] {
+            assert_eq!(
+                fanout.verdict(&inbox, &payload),
+                ValidationAction::LazyForward
+            );
+        }
+
+        assert!(
+            raised
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "a forged inner signature must not raise the inbox topic to Critical"
+        );
+        assert_eq!(fanout.relayed_inbox_priority_topics(), 0);
+
+        // A later genuine frame for the same topic still raises it.
+        let genuine = signed_v2_envelope(&name);
+        assert_eq!(
+            fanout.verdict(&inbox, &genuine),
+            ValidationAction::LazyForward
+        );
+        assert_eq!(
+            *raised.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![inbox]
+        );
     }
 
     #[test]
