@@ -259,6 +259,10 @@ ONBOARD=$(curl -s -H "Authorization: Bearer $AT" "$AA/onboard")
 printf '%s' "$ONBOARD" | json "['recipe']" > "$WORK/onboard-recipe.md"
 grep -qF "install.sh" "$WORK/onboard-recipe.md" \
     || { echo "FAIL: onboard recipe has no install step" >&2; exit 1; }
+grep -qF -- "--trust known" "$WORK/onboard-recipe.md" \
+    || { echo "FAIL: onboard recipe does not import at --trust known" >&2; exit 1; }
+! grep -qF -- "--trust trusted" "$WORK/onboard-recipe.md" \
+    || { echo "FAIL: onboard recipe must not import at --trust trusted" >&2; exit 1; }
 grep -qF "x0x direct send $AID" "$WORK/onboard-recipe.md" \
     || { echo "FAIL: onboard recipe does not target the inviter's agent id" >&2; exit 1; }
 INVITER_ID=$(printf '%s' "$ONBOARD" | json "['inviter_agent_id']")
@@ -273,7 +277,7 @@ echo "PASS: GET /onboard serves the recipe, inviter id and signed card link"
 # Carol follows the recipe's import + DM steps (REST spellings of
 # `x0x agent import` and `x0x direct send`).
 IMPORT=$(curl -s -m 10 -X POST -H "Authorization: Bearer $CT" -H "Content-Type: application/json" \
-    -d "{\"card\":\"$CARD_LINK\",\"trust_level\":\"trusted\"}" "$CA/agent/card/import")
+    -d "{\"card\":\"$CARD_LINK\",\"trust_level\":\"known\"}" "$CA/agent/card/import")
 [ "$(printf '%s' "$IMPORT" | json "['ok']")" = True ] \
     || { echo "FAIL: carol could not import the inviter card: $IMPORT" >&2; exit 1; }
 echo "PASS: carol imported the inviter's card from the onboard output"

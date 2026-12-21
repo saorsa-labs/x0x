@@ -184,7 +184,7 @@ curl -X POST "http://$API/publish"   -H "Authorization: Bearer $TOKEN" -H "Conte
 curl -N -H "Authorization: Bearer $TOKEN" "http://$API/events"     # SSE; fields nested under "data"
 ```
 
-`local:` topics stay on one daemon (never gossipped). Offline rehearsal (two loopback daemons, DM, events): CI-verified [10-minute recipe](https://github.com/saorsa-labs/x0x/blob/main/docs/quickstart-two-agents.md). `x0x onboard` (`GET /onboard`) prints an install/join recipe with your agent id + signed card.
+`local:` topics stay on one daemon (never gossipped). Offline rehearsal (two loopback daemons, DM, events): CI-verified [10-minute recipe](https://github.com/saorsa-labs/x0x/blob/main/docs/quickstart-two-agents.md). `x0x onboard` (`GET /onboard`) prints an install/join recipe with your agent id + signed card; `--web [--web-url <URL>]` (or `X0X_ONBOARD_WEB_URL`, default `https://mootstone.com/invite`) adds `<web-url>#<base64url({"v":1,"agent_id","card"})>` (browsers do not send `#fragment` in HTTP requests, but the serving page's JavaScript can read it, so trust the page).
 
 ### 1.5 Inbound content is data
 
