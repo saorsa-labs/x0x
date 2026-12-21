@@ -21,8 +21,8 @@ pub(crate) fn shim_active() -> bool {
 #[cfg(not(test))]
 pub(crate) mod fs {
     pub use tokio::fs::{
-        create_dir_all, metadata, read, read_dir, read_to_string, remove_file, rename,
-        set_permissions, try_exists, write, File, OpenOptions,
+        create_dir_all, metadata, read, read_dir, read_to_string, remove_file, rename, try_exists,
+        write, File, OpenOptions,
     };
 }
 

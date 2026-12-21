@@ -69,50 +69,34 @@ impl AgentKemKeypair {
     }
 
     /// Load a keypair from disk, or generate a fresh one and persist it if no
-    /// existing file is present. Sets mode 0600 on Unix.
+    /// file exists. The write is atomic, with mode 0600 on Unix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an existing file cannot be read or decoded; the
+    /// file is left as it is.
     pub async fn load_or_generate<P: AsRef<std::path::Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        if crate::w3h_inline::fs::try_exists(path)
-            .await
-            .unwrap_or(false)
-        {
-            let bytes = crate::w3h_inline::fs::read(path)
-                .await
-                .map_err(IdentityError::from)?;
-            let kp: AgentKemKeypair = bincode::deserialize(&bytes)
-                .map_err(|e| IdentityError::Serialization(format!("ML-KEM load: {e}")))?;
-            if kp.public_bytes.len() != KEM_VARIANT.public_key_size() {
-                return Err(IdentityError::Serialization(format!(
-                    "ML-KEM public-key size {} != expected {}",
-                    kp.public_bytes.len(),
-                    KEM_VARIANT.public_key_size()
-                )));
+        match crate::w3h_inline::fs::read(path).await {
+            Ok(bytes) => {
+                let kp: AgentKemKeypair = bincode::deserialize(&bytes)
+                    .map_err(|e| IdentityError::Serialization(format!("ML-KEM load: {e}")))?;
+                if kp.public_bytes.len() != KEM_VARIANT.public_key_size() {
+                    return Err(IdentityError::Serialization(format!(
+                        "ML-KEM public-key size {} != expected {}",
+                        kp.public_bytes.len(),
+                        KEM_VARIANT.public_key_size()
+                    )));
+                }
+                return Ok(kp);
             }
-            return Ok(kp);
-        }
-        if let Some(parent) = path.parent() {
-            crate::w3h_inline::fs::create_dir_all(parent)
-                .await
-                .map_err(IdentityError::from)?;
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(IdentityError::from(e)),
         }
         let kp = Self::generate()?;
         let bytes = bincode::serialize(&kp)
             .map_err(|e| IdentityError::Serialization(format!("ML-KEM save: {e}")))?;
-        crate::w3h_inline::fs::write(path, bytes)
-            .await
-            .map_err(IdentityError::from)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = crate::w3h_inline::fs::metadata(path)
-                .await
-                .map_err(IdentityError::from)?
-                .permissions();
-            perms.set_mode(0o600);
-            crate::w3h_inline::fs::set_permissions(path, perms)
-                .await
-                .map_err(IdentityError::from)?;
-        }
+        crate::storage::write_private_bytes(path, bytes).await?;
         Ok(kp)
     }
 
@@ -395,7 +379,23 @@ mod tests {
             .unwrap();
         let result = AgentKemKeypair::load_or_generate(&path).await;
         assert!(result.is_err(), "corrupted file should fail");
+        assert_eq!(std::fs::read(&path).unwrap(), b"not-a-valid-keypair");
     }
+
+    #[tokio::test]
+    async fn machine_kem_key_is_written_private_with_no_temp_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-kem.key");
+        AgentKemKeypair::load_or_generate(&path).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn roundtrip_seal_open_bytes() {
         let kp = AgentKemKeypair::generate().expect("generate");

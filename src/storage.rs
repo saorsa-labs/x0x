@@ -120,51 +120,6 @@ mod w3h_fs {
     }
 
     pub use tokio::fs::read_dir;
-
-    /// File handle that uses `std::fs` inline under the W3-H shim so durable
-    /// create/write/sync do not schedule on the blocking pool (#1245).
-    pub struct File {
-        inner: FileInner,
-    }
-
-    enum FileInner {
-        Std(std::fs::File),
-        Tokio(tokio::fs::File),
-    }
-
-    impl File {
-        pub async fn create(path: impl AsRef<Path>) -> io::Result<Self> {
-            if inline() {
-                Ok(Self {
-                    inner: FileInner::Std(std::fs::File::create(path)?),
-                })
-            } else {
-                Ok(Self {
-                    inner: FileInner::Tokio(tokio::fs::File::create(path).await?),
-                })
-            }
-        }
-
-        pub async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-            match &mut self.inner {
-                FileInner::Std(file) => {
-                    use std::io::Write;
-                    file.write_all(buf)
-                }
-                FileInner::Tokio(file) => {
-                    use tokio::io::AsyncWriteExt;
-                    file.write_all(buf).await
-                }
-            }
-        }
-
-        pub async fn sync_all(&self) -> io::Result<()> {
-            match &self.inner {
-                FileInner::Std(file) => file.sync_all(),
-                FileInner::Tokio(file) => file.sync_all().await,
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -300,6 +255,34 @@ const REVOKED_MACHINE_LINKS_FILE: &str = "revoked-machine-links.bin";
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Create a fresh temp file in `parent`, private from the moment it exists.
+///
+/// A temp file left by a crashed process with the same PID is skipped, not
+/// reused: PIDs repeat across restarts, always so in a container.
+async fn create_private_temp(
+    parent: &Path,
+    file_name: &std::ffi::OsStr,
+) -> std::io::Result<(crate::w3h_inline::fs::File, std::path::PathBuf)> {
+    let mut options = crate::w3h_inline::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    loop {
+        let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(
+            ".{}.{}.{}.tmp",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            unique
+        ));
+        match options.open(&tmp_path).await {
+            Ok(file) => return Ok((file, tmp_path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 async fn write_private_file(path: &Path, bytes: Vec<u8>) -> Result<()> {
     let _revocation_guard = revocation_write_guard(path).await?;
     #[cfg(not(test))]
@@ -324,31 +307,20 @@ async fn write_private_file(path: &Path, bytes: Vec<u8>) -> Result<()> {
                 "invalid path: missing file name",
             ))
         })?;
-        let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(
-            ".{}.{}.{}.tmp",
-            file_name.to_string_lossy(),
-            std::process::id(),
-            unique
-        ));
-
-        fs::write(&tmp_path, bytes)
+        let (mut file, tmp_path) = create_private_temp(parent, file_name)
             .await
             .map_err(IdentityError::from)?;
 
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(&tmp_path)
-                .await
-                .map_err(IdentityError::from)?
-                .permissions();
-            perms.set_mode(0o600);
-            fs::set_permissions(&tmp_path, perms)
-                .await
-                .map_err(IdentityError::from)?;
-        }
-
-        if let Err(err) = fs::rename(&tmp_path, path).await {
+        let written = match file.write_all(&bytes).await {
+            Ok(()) => file.sync_all().await,
+            Err(err) => Err(err),
+        };
+        drop(file);
+        let published = match written {
+            Ok(()) => fs::rename(&tmp_path, path).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = published {
             let _ = fs::remove_file(&tmp_path).await;
             return Err(IdentityError::from(err));
         }
@@ -1261,8 +1233,8 @@ async fn write_private_bytes_durable_guarded_after_rename(
     _revocation_guard: Option<RevocationWriteGuard>,
     on_renamed: impl FnOnce() + Send,
 ) -> std::result::Result<(), DurableWriteError> {
-    // Production uses tokio::fs::File + AsyncWriteExt; test builds use
-    // w3h_fs::File's inherent write_all (inline under the shim).
+    // Production uses tokio::fs::File + AsyncWriteExt; test builds use the
+    // w3h_inline File's inherent write_all (inline under the shim).
     #[cfg(not(test))]
     use tokio::io::AsyncWriteExt;
 
@@ -1280,15 +1252,7 @@ async fn write_private_bytes_durable_guarded_after_rename(
             "invalid path: missing file name",
         ))
     })?;
-    let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".{}.{}.{}.tmp",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        unique
-    ));
-
-    let mut file = fs::File::create(&tmp_path)
+    let (mut file, tmp_path) = create_private_temp(parent, file_name)
         .await
         .map_err(DurableWriteError::BeforeRename)?;
     if let Err(err) = file.write_all(&bytes).await {
@@ -1302,18 +1266,6 @@ async fn write_private_bytes_durable_guarded_after_rename(
         return Err(DurableWriteError::BeforeRename(err));
     }
     drop(file);
-
-    #[cfg(unix)]
-    {
-        let mut perms = fs::metadata(&tmp_path)
-            .await
-            .map_err(DurableWriteError::BeforeRename)?
-            .permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(&tmp_path, perms)
-            .await
-            .map_err(DurableWriteError::BeforeRename)?;
-    }
 
     #[cfg(test)]
     if fails_durable_before_rename_for_testing(path) {
@@ -2675,6 +2627,41 @@ pub async fn save_private_bytes_to(path: &std::path::Path, bytes: Vec<u8>) -> Re
     }
 }
 
+/// Durably store an imported agent key: the file, its name in `imported/`,
+/// and the name of `imported/` itself, which the first import creates.
+pub(crate) async fn save_imported_agent_key(path: &Path, bytes: Vec<u8>) -> Result<()> {
+    write_private_bytes_durable(path, bytes).await?;
+    if let Some(identity_dir) = path
+        .parent()
+        .and_then(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        sync_path(identity_dir, true)
+            .await
+            .map_err(IdentityError::from)?;
+    }
+    Ok(())
+}
+
+/// The startup error for a key file that is present but did not load.
+///
+/// Callers return it instead of generating a replacement, which would
+/// destroy the identity the file may still hold.
+pub(crate) fn unreadable_key_error(label: &str, path: &Path, err: IdentityError) -> IdentityError {
+    let kind = match &err {
+        IdentityError::Storage(io) => io.kind(),
+        _ => std::io::ErrorKind::InvalidData,
+    };
+    IdentityError::Storage(std::io::Error::new(
+        kind,
+        format!(
+            "{label} key {} could not be loaded ({err}); refusing to replace it. \
+             Fix or restore the file, or move it aside to start with a new identity",
+            path.display()
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3666,6 +3653,18 @@ mod tests {
     // Round-trip coverage is extended to agent + user keypairs (machine was
     // already covered above).
     // ========================================================================
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_temp_is_0600_before_any_byte_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_file, tmp) = create_private_temp(dir.path(), std::ffi::OsStr::new("agent.key"))
+            .await
+            .unwrap();
+        let meta = std::fs::metadata(&tmp).unwrap();
+        assert_eq!(meta.len(), 0);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
 
     #[tokio::test]
     async fn write_private_bytes_fails_when_parent_is_a_file_not_a_dir() {

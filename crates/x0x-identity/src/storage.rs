@@ -3,11 +3,11 @@
 use crate::error::{KeyError, Result};
 use crate::identity::{AgentCertificate, AgentKeypair, MachineKeypair, UserKeypair};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
 
 #[derive(Serialize, Deserialize)]
 struct SerializedKeypair {
@@ -172,7 +172,35 @@ pub const AGENT_CERT_FILE: &str = "agent.cert";
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Create a fresh temp file beside `path`, private from the moment it exists.
+///
+/// A temp file left by a crashed process with the same PID is skipped, not
+/// reused: PIDs repeat across restarts, always so in a container.
+async fn create_private_temp(parent: &Path, file_name: &OsStr) -> Result<(fs::File, PathBuf)> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    loop {
+        let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(
+            ".{}.{}.{}.tmp",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            unique
+        ));
+        match options.open(&tmp_path).await {
+            Ok(file) => return Ok((file, tmp_path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(KeyError::from(err)),
+        }
+    }
+}
+
 /// Atomically write `bytes` to `path` with mode `0o600` on Unix.
+///
+/// The temp file is created `0o600` and fsynced before the rename, so the
+/// secret is never readable by others and `path` never holds partial bytes.
 pub async fn write_private_file(path: &Path, bytes: Vec<u8>) -> Result<()> {
     let parent = path
         .parent()
@@ -186,29 +214,18 @@ pub async fn write_private_file(path: &Path, bytes: Vec<u8>) -> Result<()> {
             "invalid path: missing file name",
         ))
     })?;
-    let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".{}.{}.{}.tmp",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        unique
-    ));
+    let (mut file, tmp_path) = create_private_temp(parent, file_name).await?;
 
-    fs::write(&tmp_path, bytes).await.map_err(KeyError::from)?;
-
-    #[cfg(unix)]
-    {
-        let mut perms = fs::metadata(&tmp_path)
-            .await
-            .map_err(KeyError::from)?
-            .permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(&tmp_path, perms)
-            .await
-            .map_err(KeyError::from)?;
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path).await {
+    let written = match file.write_all(&bytes).await {
+        Ok(()) => file.sync_all().await,
+        Err(err) => Err(err),
+    };
+    drop(file);
+    let published = match written {
+        Ok(()) => fs::rename(&tmp_path, path).await,
+        Err(err) => Err(err),
+    };
+    if let Err(err) = published {
         let _ = fs::remove_file(&tmp_path).await;
         return Err(KeyError::from(err));
     }
@@ -356,4 +373,77 @@ pub async fn save_agent_certificate_in(dir: &Path, cert: &AgentCertificate) -> R
 /// Load an AgentCertificate from `dir/agent.cert`.
 pub async fn load_agent_certificate_in(dir: &Path) -> Result<AgentCertificate> {
     load_agent_certificate_from(dir.join(AGENT_CERT_FILE)).await
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_temp_is_0600_before_any_byte_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (_file, tmp) = create_private_temp(dir.path(), OsStr::new("agent.key"))
+            .await
+            .unwrap();
+        let meta = std::fs::metadata(&tmp).unwrap();
+        assert_eq!(meta.len(), 0);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn write_private_file_replaces_atomically_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("agent.key");
+        write_private_file(&path, vec![1; 64]).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A replaced file must not inherit loose permissions.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_private_file(&path, vec![2; 8]).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), vec![2; 8]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(names(path.parent().unwrap()), ["agent.key"]);
+    }
+
+    #[tokio::test]
+    async fn write_private_file_failure_removes_the_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.key");
+        std::fs::create_dir(&path).unwrap();
+        write_private_file(&path, vec![1]).await.unwrap_err();
+        assert_eq!(names(dir.path()), ["agent.key"]);
+    }
+
+    #[tokio::test]
+    async fn write_private_file_survives_stale_temps_from_a_reused_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.key");
+        let next = TEMP_FILE_COUNTER.load(Ordering::Relaxed);
+        for n in next..next + 16 {
+            let stale = format!(".agent.key.{}.{n}.tmp", std::process::id());
+            std::fs::write(dir.path().join(stale), b"stale").unwrap();
+        }
+        write_private_file(&path, vec![7]).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), vec![7]);
+    }
 }
