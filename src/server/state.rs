@@ -2120,6 +2120,7 @@ pub(super) struct AppState {
     /// [`super::routes::status::HealthSnapshot`].
     pub(super) health_snapshot: Arc<super::routes::status::HealthSnapshot>,
     pub(super) broadcast_tx: broadcast::Sender<SseEvent>,
+    pub(super) presence_sse_tx: broadcast::Sender<super::push_bridges::PresenceSseFrame>,
     /// ADR-0073 call lifecycle registry (slice 1: signalling only).
     pub(super) calls: tokio::sync::Mutex<x0x::calls::CallRegistry>,
     /// Active file transfers.

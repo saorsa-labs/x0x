@@ -148,6 +148,9 @@ pub(in crate::server) async fn owner_agents_issue(
     }
     drop(journal_guard);
 
+    if let Some(sync) = state.owner_sync.as_ref() {
+        sync.kick();
+    }
     let storage_b64 = cert
         .to_storage_bytes()
         .map(|bytes| BASE64.encode(bytes))
@@ -666,6 +669,9 @@ pub(in crate::server) async fn owner_riders_issue(
         }
     };
 
+    if let Some(sync) = state.owner_sync.as_ref() {
+        sync.kick();
+    }
     (
         StatusCode::OK,
         Json(serde_json::json!({

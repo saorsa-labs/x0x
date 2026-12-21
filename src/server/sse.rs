@@ -159,6 +159,14 @@ pub(super) async fn events_sse(
     let mut dm_req_rx = state.dm_requests.subscribe();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
 
+    let initial_revocation_hold = {
+        let set = state.agent.revocation_set();
+        let guard = set.read().await;
+        guard
+            .revocation_resync_required()
+            .then(|| guard.revocation_status_sentence())
+    };
+
     let emit_marker = params.backfill.is_some();
     let mut backfill_dm_requests = Vec::new();
     let mut backfill_join_requests = Vec::new();
@@ -217,6 +225,19 @@ pub(super) async fn events_sse(
             let data = serde_json::to_string(&live_event).unwrap_or_default();
             yield Ok(Event::default().event("live").data(data));
         }
+        let mut last_revocation_status: Option<serde_json::Value> = None;
+        if let Some(sentence) = initial_revocation_hold {
+            let payload = super::push_bridges::revocation_status_event_data(true, Some(sentence));
+            last_revocation_status = Some(payload.clone());
+            let ev = SseEvent {
+                event_type: super::push_bridges::SYSTEM_REVOCATION_STATUS_EVENT.to_string(),
+                data: payload,
+            };
+            let data = serde_json::to_string(&ev).unwrap_or_default();
+            yield Ok(Event::default()
+                .event(super::push_bridges::SYSTEM_REVOCATION_STATUS_EVENT)
+                .data(data));
+        }
 
         loop {
             tokio::select! {
@@ -227,6 +248,12 @@ pub(super) async fn events_sse(
                 result = rx.recv() => {
                     match result {
                         Ok(event) => {
+                            if event.event_type == super::push_bridges::SYSTEM_REVOCATION_STATUS_EVENT {
+                                if last_revocation_status.as_ref() == Some(&event.data) {
+                                    continue;
+                                }
+                                last_revocation_status = Some(event.data.clone());
+                            }
                             if event.event_type == GROUP_JOIN_REQUEST_EVENT {
                                 let gid = event.data.get("group_id").and_then(|v| v.as_str()).unwrap_or("");
                                 let rid = event.data.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -292,57 +319,91 @@ pub(super) async fn events_sse(
 pub(super) async fn presence_events(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let mut rx = state.presence_sse_tx.subscribe();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
     let stream = async_stream::stream! {
-        use std::collections::HashMap;
+        use std::collections::{HashMap, HashSet};
 
-        let mut previous: HashMap<String, DiscoveredAgentEntry> = HashMap::new();
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut online_set: HashSet<String> = HashSet::new();
+        if let Ok(agents) = state.agent.discovered_agents().await {
+            for entry in agents.into_iter().map(discovered_agent_entry) {
+                if online_set.insert(entry.agent_id.clone()) {
+                    let frame = super::push_bridges::PresenceSseFrame::Online {
+                        agent_id: entry.agent_id,
+                        reachable: Some(!entry.addresses.is_empty()),
+                    };
+                    yield Ok::<Event, std::convert::Infallible>(
+                        Event::default()
+                            .event("presence")
+                            .data(frame.to_sse_json_string()),
+                    );
+                }
+            }
+        }
 
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
-                _ = interval.tick() => {
-                    let current_entries: Vec<DiscoveredAgentEntry> = match state.agent.discovered_agents().await {
-                        Ok(agents) => agents.into_iter().map(discovered_agent_entry).collect(),
-                        Err(_) => Vec::new(),
-                    };
-
-                    let current: HashMap<String, DiscoveredAgentEntry> = current_entries
-                        .into_iter()
-                        .map(|entry| (entry.agent_id.clone(), entry))
-                        .collect();
-
-                    for (agent_id, entry) in &current {
-                        if !previous.contains_key(agent_id) {
-                            let reachable = Some(!entry.addresses.is_empty());
-                            let data = serde_json::json!({
-                                "event": "online",
-                                "agent_id": agent_id,
-                                "reachable": reachable
-                            })
-                            .to_string();
-                            yield Ok::<Event, std::convert::Infallible>(
-                                Event::default().event("presence").data(data),
-                            );
+                res = rx.recv() => {
+                    match res {
+                        Ok(ref frame @ super::push_bridges::PresenceSseFrame::Online { ref agent_id, .. }) => {
+                            if online_set.insert(agent_id.clone()) {
+                                yield Ok::<Event, std::convert::Infallible>(
+                                    Event::default()
+                                        .event("presence")
+                                        .data(frame.to_sse_json_string()),
+                                );
+                            }
                         }
-                    }
-
-                    for agent_id in previous.keys() {
-                        if !current.contains_key(agent_id) {
-                            let data = serde_json::json!({
-                                "event": "offline",
-                                "agent_id": agent_id
-                            })
-                            .to_string();
-                            yield Ok::<Event, std::convert::Infallible>(
-                                Event::default().event("presence").data(data),
-                            );
+                        Ok(ref frame @ super::push_bridges::PresenceSseFrame::Offline { ref agent_id }) => {
+                            if online_set.remove(agent_id) {
+                                yield Ok::<Event, std::convert::Infallible>(
+                                    Event::default()
+                                        .event("presence")
+                                        .data(frame.to_sse_json_string()),
+                                );
+                            }
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let current: HashMap<String, DiscoveredAgentEntry> =
+                                match state.agent.discovered_agents().await {
+                                    Ok(agents) => agents
+                                        .into_iter()
+                                        .map(discovered_agent_entry)
+                                        .map(|e| (e.agent_id.clone(), e))
+                                        .collect(),
+                                    Err(_) => HashMap::new(),
+                                };
+                            let departed: Vec<String> = online_set
+                                .iter()
+                                .filter(|id| !current.contains_key(*id))
+                                .cloned()
+                                .collect();
+                            for agent_id in departed {
+                                online_set.remove(&agent_id);
+                                let frame = super::push_bridges::PresenceSseFrame::Offline { agent_id };
+                                yield Ok::<Event, std::convert::Infallible>(
+                                    Event::default()
+                                        .event("presence")
+                                        .data(frame.to_sse_json_string()),
+                                );
+                            }
+                            for (agent_id, entry) in current {
+                                if online_set.insert(agent_id.clone()) {
+                                    let frame = super::push_bridges::PresenceSseFrame::Online {
+                                        agent_id,
+                                        reachable: Some(!entry.addresses.is_empty()),
+                                    };
+                                    yield Ok::<Event, std::convert::Infallible>(
+                                        Event::default()
+                                            .event("presence")
+                                            .data(frame.to_sse_json_string()),
+                                    );
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-
-                    previous = current;
                 }
             }
         }

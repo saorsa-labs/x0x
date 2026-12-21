@@ -10,11 +10,11 @@ pub(in crate::server) mod ai_v1;
 pub(super) mod calls;
 pub(super) mod connect;
 pub(in crate::server) mod contacts;
-mod direct;
+pub(in crate::server) mod direct;
 #[cfg(test)]
 pub(in crate::server) use direct::release_queued_dms_for_grant;
 pub(in crate::server) mod direct_outbox;
-mod discovery;
+pub(in crate::server) mod discovery;
 mod exec;
 mod files;
 mod grants;

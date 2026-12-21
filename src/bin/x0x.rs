@@ -2415,10 +2415,14 @@ enum AgentsSub {
     Get {
         /// Agent ID (hex).
         agent_id: String,
-        /// Wait (up to the daemon's fixed discovery window) for the agent
+        /// Wait (up to the daemon's fixed 10 s discovery window) for the agent
         /// to appear in the local cache before answering.
         #[arg(long)]
         wait: bool,
+        /// Wait up to this many seconds (1..=300) for the agent to be
+        /// discovered reactively before answering.
+        #[arg(long, value_name = "SECS")]
+        wait_secs: Option<u64>,
     },
     /// Find an agent on the network (3-stage lookup).
     Find {
@@ -2594,6 +2598,10 @@ enum DirectSub {
     Connect {
         /// Agent ID (hex).
         agent_id: String,
+        /// Wait up to this many seconds (1..=300) for the agent to be
+        /// discovered and reachable before returning.
+        #[arg(long, value_name = "SECS")]
+        wait: Option<u64>,
     },
     /// Send a direct message to an agent.
     Send {
@@ -4530,9 +4538,11 @@ async fn run(
             Some(AgentsSub::List { unfiltered }) => {
                 commands::discovery::list(&client, unfiltered).await
             }
-            Some(AgentsSub::Get { agent_id, wait }) => {
-                commands::discovery::get(&client, &agent_id, wait).await
-            }
+            Some(AgentsSub::Get {
+                agent_id,
+                wait,
+                wait_secs,
+            }) => commands::discovery::get(&client, &agent_id, wait, wait_secs).await,
             Some(AgentsSub::Find { agent_id }) => {
                 commands::discovery::find(&client, &agent_id).await
             }
@@ -4692,7 +4702,9 @@ async fn run(
             }
         },
         Commands::Direct { sub } => match sub {
-            DirectSub::Connect { agent_id } => commands::direct::connect(&client, &agent_id).await,
+            DirectSub::Connect { agent_id, wait } => {
+                commands::direct::connect(&client, &agent_id, wait).await
+            }
             DirectSub::Send {
                 agent_id,
                 message,

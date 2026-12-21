@@ -4903,14 +4903,36 @@ async fn publish_group_card_to_discovery_inner(
             }
             _ => x0x::groups::CachedCardTrust::inferred_without_delegation(&signed_card),
         };
-        let mut cache = state.directory_cache.write().await;
-        for (kind, shard, _) in &shards {
-            let _ = cache.insert_with_verified_trust(
-                *kind,
-                *shard,
-                signed_card.clone(),
-                local_trust.clone(),
-            );
+        let subscribed_shards = state.directory_subscriptions.read().await.clone();
+        let active_shard_tasks: HashSet<(x0x::groups::ShardKind, u32)> =
+            state.directory_tasks.read().await.keys().copied().collect();
+        let mut notify_shards: Vec<(x0x::groups::ShardKind, u32)> = Vec::new();
+        {
+            let mut cache = state.directory_cache.write().await;
+            for (kind, shard, _) in &shards {
+                let prior = cache
+                    .get_in_shard(*kind, *shard, &signed_card.group_id)
+                    .cloned();
+                let inserted = cache.insert_with_verified_trust(
+                    *kind,
+                    *shard,
+                    signed_card.clone(),
+                    local_trust.clone(),
+                );
+                let is_subscribed = subscribed_shards.contains(*kind, *shard)
+                    || active_shard_tasks.contains(&(*kind, *shard));
+                let changed = if signed_card.withdrawn {
+                    prior.is_some()
+                } else {
+                    prior.as_ref() != Some(&signed_card)
+                };
+                if inserted && is_subscribed && changed {
+                    notify_shards.push((*kind, *shard));
+                }
+            }
+        }
+        for (kind, shard) in notify_shards {
+            emit_group_discovered_event(state, kind, shard, &signed_card);
         }
     }
     for (kind, shard, key) in shards {
@@ -5574,6 +5596,27 @@ async fn respond_to_pull(
     }
 }
 
+fn emit_group_discovered_event(
+    state: &AppState,
+    kind: x0x::groups::ShardKind,
+    shard: u32,
+    card: &x0x::groups::GroupCard,
+) {
+    let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
+        event_type: crate::server::push_bridges::GROUP_DISCOVERED_EVENT.to_string(),
+        data: serde_json::json!({
+            "group_id": card.group_id,
+            "shard_kind": kind.as_str(),
+            "shard": shard,
+            "name": card.name,
+            "description": card.description,
+            "tags": card.tags,
+            "revision": card.revision,
+            "withdrawn": card.withdrawn,
+        }),
+    });
+}
+
 /// Handle one message arriving on a shard topic: Card / Digest / Pull.
 pub(in crate::server) async fn handle_directory_message(
     state: &AppState,
@@ -5626,24 +5669,23 @@ pub(in crate::server) async fn handle_directory_message(
                 None
             };
             let now_ms = now_millis_u64();
-            let shard_verdict = {
+            let (prior, shard_verdict) = {
                 let revocation_set = state.agent.revocation_set();
                 let revocations = revocation_set.read().await;
                 let floors = state.delegation_floors.read().await;
-                state
-                    .directory_cache
-                    .write()
-                    .await
-                    .insert_checked_with_stub_owner(
-                        kind,
-                        shard,
-                        (*card).clone(),
-                        stub_owner.as_deref(),
-                        roster_admins.as_ref(),
-                        now_ms,
-                        &revocations,
-                        &floors,
-                    )
+                let mut cache = state.directory_cache.write().await;
+                let prior = cache.get_in_shard(kind, shard, &card.group_id).cloned();
+                let verdict = cache.insert_checked_with_stub_owner(
+                    kind,
+                    shard,
+                    (*card).clone(),
+                    stub_owner.as_deref(),
+                    roster_admins.as_ref(),
+                    now_ms,
+                    &revocations,
+                    &floors,
+                );
+                (prior, verdict)
             };
             let accepted = match shard_verdict {
                 Ok(verdict) => {
@@ -5654,7 +5696,15 @@ pub(in crate::server) async fn handle_directory_message(
                     false
                 }
             };
+            let changed = if card.withdrawn {
+                prior.is_some()
+            } else {
+                prior.as_ref() != Some(&*card)
+            };
             if accepted {
+                if changed {
+                    emit_group_discovered_event(state, kind, shard, &card);
+                }
                 // Also update the legacy bridge cache so existing
                 // /groups/discover responses continue to reflect shard
                 // discoveries until D.4 deprecates that path.
@@ -62525,6 +62575,9 @@ pub(in crate::server) mod tests {
         agent.set_contacts(Arc::clone(&contacts));
 
         let (broadcast_tx, _) = broadcast::channel::<SseEvent>(16);
+        let (presence_sse_tx, _) = broadcast::channel::<
+            crate::server::push_bridges::PresenceSseFrame,
+        >(crate::server::push_bridges::PRESENCE_SSE_CAPACITY);
         let (shutdown_tx, _) = mpsc::channel::<()>(1);
         let (shutdown_notify, _) = watch::channel(false);
         let (_exec_dm_tx, exec_dm_rx) = mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(1);
@@ -62729,6 +62782,7 @@ pub(in crate::server) mod tests {
             start_time: Instant::now(),
             health_snapshot: Arc::new(crate::server::routes::status::HealthSnapshot::default()),
             broadcast_tx,
+            presence_sse_tx,
             calls: crate::server::routes::calls::new_registry(),
             file_transfers: crate::server::state::FileTransferTable::new(),
             file_requests: crate::server::state::FileRequestQueue::new(),

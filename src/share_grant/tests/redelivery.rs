@@ -1168,8 +1168,8 @@ async fn share_grant_revocation_from_a_legacy_carrier_survives_restart() {
     );
     let spawned = rust_fn_body(lib, "fn spawn_cert_recovery_task(");
     assert!(
-        spawned.contains("apply_legacy_revocation_records("),
-        "tracked recovery must apply a v1 batch through apply_legacy_revocation_records"
+        spawned.contains("apply_legacy_revocation_records_notifying("),
+        "tracked recovery must apply a v1 batch through apply_legacy_revocation_records_notifying"
     );
     assert!(
         spawned.contains("apply_v2_revocation_records("),
@@ -1179,7 +1179,7 @@ async fn share_grant_revocation_from_a_legacy_carrier_survives_restart() {
         (
             "DiscoveryMessage::Revocation(msg) => {",
             "DiscoveryMessage::RevocationV2(msg) => {",
-            "apply_legacy_revocation_records(",
+            "apply_legacy_revocation_records_notifying(",
         ),
         (
             "DiscoveryMessage::RevocationV2(msg) => {",

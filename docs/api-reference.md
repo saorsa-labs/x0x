@@ -2093,11 +2093,13 @@ without leaking events to the mesh.
 Query params:
 - `/agents/discovered?unfiltered=true`
 - `/agents/discovered/:agent_id?wait=true`
+- `/agents/discovered/:agent_id?wait_secs=<N>`
 - `/machines/discovered?unfiltered=true`
 - `/machines/discovered/:machine_id?wait=true`
 
-`wait` is a **boolean**: the daemon waits its fixed discovery window when
-`true` (a numeric value such as `wait=5` is a query-deserialize 400).
+`wait` is a **boolean** (fixed 10 s reactive discovery window when `true`);
+`wait_secs` accepts an optional bounded integer window in seconds (`1..=300`,
+or `0` for immediate cache check without waiting; `x0x agents get <agent_id> --wait-secs <SECS>`).
 
 ## Contacts, machines, and trust
 
@@ -2208,7 +2210,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 
 | Method | Endpoint | CLI | Purpose |
 |---|---|---|---|
-| POST | `/agents/connect` | `x0x direct connect <agent_id>` | Establish a direct connection |
+| POST | `/agents/connect` | `x0x direct connect <agent_id> [--wait <secs>]` | Establish a direct connection (optional `wait_secs` body field `1..=300` waits reactively for discovery/reachability before returning) |
 | POST | `/machines/connect` | `x0x machines connect <machine_id>` | Establish a machine-id transport connection |
 | POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--no-queue] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send immediately and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). By default, a durable send that fails with a retryable error (timeout, offline/disconnected peer, undiscovered recipient, or transient sender network/publish fault) is queued for up to 24 h (`202 outcome: "queued"`); pass `queue_on_ack_timeout_ms: 0` (`--no-queue`) to opt out or a positive duration (`--queue-on-timeout`) to override; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-24-h-default) |
 | GET | `/direct/connections` | `x0x direct connections` | List active direct connections |
@@ -5346,7 +5348,12 @@ structured push.
 | `GET /events` | `system.upgrade_state` | (#1351) `{"type":"system.upgrade_state","data":{"state":"ok"\|"degraded"\|"error","previous_state":"<state>","update_available":<bool\|null>,"latest_version":"<v>"\|null,"handoff_pending":<bool>,"failed_artifact":<bool>,"at_unix":<secs>}}` — the M1 upgrade input of `/health` changed (its state, `update_available`, `latest_version`, `handoff_pending` or `failed_artifact`; the check age alone is not a change). Same cadence and baseline rule as `system.health_verdict` |
 | `GET /events` | `system.network_resume` | `{"type":"system.network_resume","data":{"reason":"sleep_wake"\|"interface_change"\|"external_addr_change","jump_secs"?:<secs>,"at_unix":<secs>}}` — emitted when the sleep/wake and interface/NAT watcher triggers recovery (`jump_secs` is present only for `"sleep_wake"`). `x0x-client` exports `SystemNetworkResumeEvent` to decode `data` from push streams (`DaemonClient` does not subscribe to SSE/WS streams directly) |
 | `GET /events` | `direct_send.expired` | (#2359) `{"type":"direct_send.expired","data":{"logical_id":"<id>","request_id":"<32-hex>","agent_id":"<64-hex>","retry_count":<n>,"last_error":<string\|null>,"expired_at_ms":<ms>}}` — emitted after a queued durable direct send passes `deliver_until_ms` and the `expired` outcome is durably committed (no payload bytes). `x0x-client` exports `DirectSendExpiredEvent` to decode `data` from push streams |
-| `GET /presence/events` | `presence` | `{"event":"online","agent_id","reachable"}` / `{"event":"offline","agent_id"}` |
+| `GET /events` | `presence.agent_discovered` / `presence.machine_discovered` / `presence.online` / `presence.offline` | Reactive discovery and presence transitions (`presence` webhook selector). `presence.agent_discovered` and `presence.machine_discovered` carry the `DiscoveredAgentEntry` / `DiscoveredMachineEntry` objects on initial discovery or externally visible field updates; `presence.online` carries `{"agent_id","machine_id","reachable","addresses","self_name"}` and `presence.offline` carries `{"agent_id","reason":"ttl_expired"\|"revoked"\|"evicted"}` |
+| `GET /events` | `system.revocation_status` | `{"type":"system.revocation_status","data":{"revocation_resync_required":true,"message":"..."}}` (and `{"revocation_resync_required":false}` on recovery) — pushed immediately when a revocation carrier enters or leaves resync hold, and on `/events` connect or `system` webhook startup when already held |
+| `GET /events` | `identity.revoked` | `{"type":"identity.revoked","data":{"kind":"agent"\|"machine"\|"binding"\|"share_grant",...,"revoked_at":<secs>,"record_hash":"<64-hex>"}}` — pushed when a verified `Agent`, `Machine`, `AgentMachineBinding`, or `ShareGrant` (`x0x.revocation.v3`) revocation record is newly applied locally (`identity` webhook selector) |
+| `GET /events` | `owner.synced` | `{"type":"owner.synced","data":{"generation":<u64>,"registers":["devices"\|"agents"\|"harnesses"\|"names"\|"profile"\|"home"\|"user_trust",...]}}` — 100 ms-coalesced notice pushed when `OwnerSync` Tier-1 registers change from a remote CRDT merge or local mint/enrollment (`owner` webhook selector) |
+| `GET /events` | `group.discovered` | `{"type":"group.discovered","data":{"group_id","shard_kind":"tag"\|"name"\|"id","shard":<u32>,"name","description","tags","revision":<u64>,"withdrawn":<bool>}}` — pushed when a subscribed directory shard inserts or updates a verified `GroupCard` (`group.discovered` webhook selector; unchanged re-inserts emit nothing) |
+| `GET /presence/events` | `presence` | `{"event":"online","agent_id","reachable"}` / `{"event":"offline","agent_id"}` (driven reactively from discovery-cache broadcast and deadline-driven TTL expiry, with no polling loop) |
 | `GET /direct/events` | `direct_message` | flat DM row (`sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?`, `request_id?`, `msg_id?`); omits protocol frames by default (`?include_protocol=true` opts in); `?backfill=N` attempts to replay `history_direct_message` rows (with additive `direction`: `"inbound"` \| `"outbound"`, plus `msg_id` and `request_id?`) then emits `live` `{}` even when history is unavailable or its query fails; 15 s keepalive is a `ping` comment |
 | `GET /peers/events` | `peer-lifecycle` | `{"peer_id","event","at_ms"}` — `event` is the Debug text of the transition (`Established`, `Replaced`, `Closing`, `Closed`, `ReaderExited`); treat as open string |
 

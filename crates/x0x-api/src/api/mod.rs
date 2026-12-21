@@ -1085,7 +1085,10 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "agents get",
         description: "Get discovered agent details",
         category: "discovery",
-        request: RequestSpec::Fields(&[RequestField::query("wait", false)]),
+        request: RequestSpec::Fields(&[
+            RequestField::query("wait", false),
+            RequestField::query("wait_secs", false),
+        ]),
     },
     EndpointDef {
         method: Method::Get,
@@ -1265,7 +1268,10 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "direct connect",
         description: "Connect to agent",
         category: "direct",
-        request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID")]),
+        request: RequestSpec::Fields(&[
+            RequestField::body_as("agent_id", true, "AGENT_ID"),
+            RequestField::body_as("wait_secs", false, "--wait"),
+        ]),
     },
     EndpointDef {
         method: Method::Post,

@@ -51,6 +51,7 @@ mod update_check;
 pub(crate) mod upgrade_flush;
 mod upgrade_health_commit;
 pub use update_check::run_update_check_and_report;
+mod push_bridges;
 mod w3h;
 #[cfg(all(test, tokio_unstable))]
 pub(crate) use w3h::counted_spawn_blocking;
@@ -1178,6 +1179,8 @@ async fn serve_with_options_inner(
     }
 
     let (broadcast_tx, _) = broadcast::channel::<SseEvent>(256);
+    let (presence_sse_tx, _) =
+        broadcast::channel::<push_bridges::PresenceSseFrame>(push_bridges::PRESENCE_SSE_CAPACITY);
     // This keypair is the root of trust for `SecureShareDelivered`: only the
     // holder of the secret half can open group-shared-secret envelopes.
     let agent_kem_path = config.data_dir.join("agent_kem.key");
@@ -1773,6 +1776,7 @@ async fn serve_with_options_inner(
             snap
         },
         broadcast_tx,
+        presence_sse_tx,
         calls: routes::calls::new_registry(),
         file_transfers: FileTransferTable::new(),
         file_requests: FileRequestQueue::new(),
@@ -2247,8 +2251,38 @@ async fn serve_with_options_inner(
         cache.reclassify_attribution(|peer| protected.contains(&peer));
     }
 
+    {
+        let bridge_state = Arc::clone(&state);
+        let shutdown_rx = state.shutdown_notify.subscribe();
+        bg_tasks.push((
+            "presence_discovery_bridge",
+            boxed_future(|| {
+                push_bridges::spawn_presence_discovery_bridge(bridge_state, shutdown_rx)
+            })
+            .await,
+        ));
+    }
+    {
+        let bridge_state = Arc::clone(&state);
+        let shutdown_rx = state.shutdown_notify.subscribe();
+        bg_tasks.push((
+            "revocation_bridge",
+            boxed_future(|| push_bridges::spawn_revocation_bridge(bridge_state, shutdown_rx)).await,
+        ));
+    }
+
     if let Some(sync) = state.owner_sync.as_ref() {
         routes::DaemonView::attach(sync, &state).await;
+        let bridge_state = Arc::clone(&state);
+        let bridge_sync = Arc::clone(sync);
+        let bridge_shutdown_rx = state.shutdown_notify.subscribe();
+        bg_tasks.push((
+            "owner_sync_bridge",
+            boxed_future(|| {
+                push_bridges::spawn_owner_sync_bridge(bridge_state, bridge_sync, bridge_shutdown_rx)
+            })
+            .await,
+        ));
         let service = Arc::clone(sync);
         let shutdown_rx = state.shutdown_notify.subscribe();
         bg_tasks.push((

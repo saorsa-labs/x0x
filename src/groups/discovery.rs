@@ -645,6 +645,14 @@ impl DirectoryShardCache {
             .max_by_key(|card| (card.revision, card.issued_at))
     }
 
+    /// Look up the cached card for `group_id` inside one specific `(kind, shard)`.
+    #[must_use]
+    pub fn get_in_shard(&self, kind: ShardKind, shard: u32, group_id: &str) -> Option<&GroupCard> {
+        self.shards
+            .get(&(kind, shard))
+            .and_then(|slot| slot.get(group_id))
+    }
+
     /// Remove a group from a specific shard. Idempotent.
     pub fn remove(&mut self, kind: ShardKind, shard: u32, group_id: &str) {
         let key = (kind, shard);

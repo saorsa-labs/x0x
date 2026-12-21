@@ -2216,8 +2216,11 @@ impl OwnerSyncStore {
         };
         let bytes = serde_json::to_vec(&persisted)
             .map_err(|e| SyncError::Io(format!("encode tombstones: {e}")))?;
-        self.replace_state(tombstones, next, TOMBSTONES_FILE, bytes, held, || {})
-            .await
+        let generation = Arc::clone(&self.generation_tx);
+        self.replace_state(tombstones, next, TOMBSTONES_FILE, bytes, held, move || {
+            Self::kick_generation(&generation);
+        })
+        .await
     }
 
     /// Poison the store: a durable write crossed the rename but could not
@@ -3021,6 +3024,72 @@ impl OwnerSyncStore {
     /// Subscribe to generation changes.
     pub fn generation_rx(&self) -> tokio::sync::watch::Receiver<u64> {
         self.generation_tx.subscribe()
+    }
+
+    /// Subscribe to generation changes.
+    pub fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.generation_tx.subscribe()
+    }
+
+    /// Per-register content digests across all Tier-1 state so daemon push
+    /// bridges can report which logical registers changed after a local mint
+    /// or remote CRDT merge. Each lock is acquired and dropped independently.
+    pub(crate) async fn register_digests(&self) -> BTreeMap<&'static str, [u8; 32]> {
+        let mut devices_hasher = blake3::Hasher::new();
+        {
+            let tombstones = self.unenroll_tombstones.read().await;
+            for (machine, ts) in tombstones.iter() {
+                devices_hasher.update(&[0x01]);
+                devices_hasher.update(machine);
+                devices_hasher.update(&ts.to_le_bytes());
+            }
+        }
+        {
+            let devices = self.devices.read().await;
+            for (machine, enrollment) in devices.iter() {
+                devices_hasher.update(&[0x02]);
+                devices_hasher.update(machine);
+                devices_hasher.update(&enrollment.enrolled_at_ms.to_le_bytes());
+                devices_hasher.update(&enrollment.expires_at_ms.unwrap_or(0).to_le_bytes());
+                devices_hasher.update(&enrollment.signature);
+            }
+        }
+
+        let mut agents_hasher = blake3::Hasher::new();
+        let mut harnesses_hasher = blake3::Hasher::new();
+        let mut names_hasher = blake3::Hasher::new();
+        let mut profile_hasher = blake3::Hasher::new();
+        let mut home_hasher = blake3::Hasher::new();
+        let mut trust_hasher = blake3::Hasher::new();
+
+        {
+            let records = self.records.read().await;
+            for ((kind, key), record) in records.iter() {
+                let target = match kind {
+                    SyncKind::DeviceEnrollment => &mut devices_hasher,
+                    SyncKind::IssuanceJournal | SyncKind::IssuanceMode => &mut agents_hasher,
+                    SyncKind::HarnessDirectory => &mut harnesses_hasher,
+                    SyncKind::MachineNames => &mut names_hasher,
+                    SyncKind::OwnerProfile => &mut profile_hasher,
+                    SyncKind::HomePointer => &mut home_hasher,
+                    SyncKind::UserTrust => &mut trust_hasher,
+                };
+                target.update(&[*kind as u8]);
+                target.update(&(key.len() as u64).to_le_bytes());
+                target.update(key.as_bytes());
+                target.update(&record.record_hash());
+            }
+        }
+
+        BTreeMap::from([
+            ("devices", *devices_hasher.finalize().as_bytes()),
+            ("agents", *agents_hasher.finalize().as_bytes()),
+            ("harnesses", *harnesses_hasher.finalize().as_bytes()),
+            ("names", *names_hasher.finalize().as_bytes()),
+            ("profile", *profile_hasher.finalize().as_bytes()),
+            ("home", *home_hasher.finalize().as_bytes()),
+            ("user_trust", *trust_hasher.finalize().as_bytes()),
+        ])
     }
 
     /// Pure classification of `record` against `stored` under the full
@@ -7172,6 +7241,11 @@ impl OwnerSyncService {
                 view.apply_names(names.human_name, names.display_name, names.machine_name);
             }
         }
+    }
+
+    /// Subscribe to `OwnerSync` generation changes (local mints and remote CRDT merges).
+    pub fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.store.subscribe_generation()
     }
 
     /// Spawn the periodic + on-change pass loop (owned by the daemon's
