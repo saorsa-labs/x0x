@@ -5853,7 +5853,7 @@ let selectedMlsGroup='';
 function renderMls(){
   return `<h2>Encrypted Groups (MLS)</h2>
   <p style="color:var(--tx2);font-size:12px;margin-bottom:var(--sp3)">
-    Post-quantum end-to-end encryption with key rotation per epoch. New members are added via signed welcome messages; removed members lose access on the next key rotation.
+    Legacy low-level MLS groups. Encrypt, Decrypt and Welcome were retired in v0.67 (410 Gone) because they did not provide real confidentiality. For encrypted messaging, use an encrypted Space.
   </p>
   <div class="row mb" style="gap:var(--sp2)">
     <input id="mls-new-id" placeholder="Group id (optional — auto if blank)" style="flex:1">

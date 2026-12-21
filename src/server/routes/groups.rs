@@ -4,16 +4,12 @@
 //! server decomposition. The router registrations stay in the parent module.
 
 use super::super::state::AppState;
-use super::super::{api_error, bad_request, decode_base64_payload, not_found, parse_agent_id_hex};
-use super::named_groups::secure_group_effect_response_after_terminality_recheck;
+use super::super::{api_error, bad_request, not_found, parse_agent_id_hex};
 use crate as x0x;
-use anyhow::Result;
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -33,6 +29,7 @@ pub(in crate::server) struct AddMlsMemberRequest {
 
 /// POST /mls/groups/:id/encrypt request body.
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub(in crate::server) struct MlsEncryptRequest {
     /// Base64-encoded plaintext.
     pub(in crate::server) payload: String,
@@ -40,6 +37,7 @@ pub(in crate::server) struct MlsEncryptRequest {
 
 /// POST /mls/groups/:id/decrypt request body.
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub(in crate::server) struct MlsDecryptRequest {
     /// Base64-encoded ciphertext.
     pub(in crate::server) ciphertext: String,
@@ -49,6 +47,7 @@ pub(in crate::server) struct MlsDecryptRequest {
 
 /// POST /mls/groups/:id/welcome request body.
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub(in crate::server) struct CreateWelcomeRequest {
     /// Invitee agent ID as hex string.
     pub(in crate::server) agent_id: String,
@@ -279,193 +278,59 @@ pub(in crate::server) async fn remove_mls_member(
     }
 }
 
-/// POST /mls/groups/:id/encrypt — encrypt data with group key.
-pub(in crate::server) async fn mls_encrypt(
-    State(state): State<Arc<AppState>>,
-    Extension(actor): Extension<crate::server::rider_auth::ActorContext>,
-    Path(id): Path<String>,
-    Json(req): Json<MlsEncryptRequest>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    if let Err(response) = mls_requires_durable_owner(&actor) {
-        return response;
-    }
-    let plaintext = match decode_base64_payload(&req.payload) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-
-    let groups = state.mls_groups.read().await;
-    let Some(group) = groups.get(&id) else {
-        return not_found("group not found");
-    };
-
-    let (cipher, epoch) = match make_mls_cipher(group) {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-
-    match cipher.encrypt(&plaintext, &[], epoch) {
-        Ok(ciphertext) => {
-            drop(groups);
-            secure_group_effect_response_after_terminality_recheck(
-                state.as_ref(),
-                &id,
-                Some(&id),
-                serde_json::json!({
-                "ok": true,
-                "ciphertext": BASE64.encode(&ciphertext),
-                "epoch": epoch
-                }),
-            )
-            .await
-        }
-        Err(e) => {
-            tracing::error!("mls_encrypt failed: {e}");
-            api_error(StatusCode::INTERNAL_SERVER_ERROR, "encryption failed")
-        }
-    }
+/// Response for the retired legacy/demo MLS crypto routes.
+fn legacy_mls_stub_retired() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::GONE,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": "legacy_mls_stub_retired",
+            "detail": "this legacy/demo MLS stub endpoint was retired in v0.67 because it did not provide real confidentiality; use a named group with confidentiality mls_encrypted and POST /groups/:id/secure/encrypt, /groups/:id/secure/decrypt or /groups/:id/secure/send (CLI: x0x group secure-encrypt, x0x group secure-decrypt, x0x group send)"
+        })),
+    )
 }
 
-/// POST /mls/groups/:id/decrypt — decrypt data with group key.
-pub(in crate::server) async fn mls_decrypt(
-    State(state): State<Arc<AppState>>,
+/// POST /mls/groups/:id/encrypt — retired in v0.67; always 410 Gone for the durable owner.
+pub(in crate::server) async fn mls_encrypt(
+    State(_state): State<Arc<AppState>>,
     Extension(actor): Extension<crate::server::rider_auth::ActorContext>,
-    Path(id): Path<String>,
-    Json(req): Json<MlsDecryptRequest>,
+    Path(_id): Path<String>,
+    Json(_req): Json<MlsEncryptRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     if let Err(response) = mls_requires_durable_owner(&actor) {
         return response;
     }
-    let ciphertext = match decode_base64_payload(&req.ciphertext) {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
+    legacy_mls_stub_retired()
+}
 
-    let groups = state.mls_groups.read().await;
-    let Some(group) = groups.get(&id) else {
-        return not_found("group not found");
-    };
-
-    let (cipher, _epoch) = match make_mls_cipher(group) {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-
-    match cipher.decrypt(&ciphertext, &[], req.epoch) {
-        Ok(plaintext) => {
-            drop(groups);
-            secure_group_effect_response_after_terminality_recheck(
-                state.as_ref(),
-                &id,
-                Some(&id),
-                serde_json::json!({
-                "ok": true,
-                "payload": BASE64.encode(&plaintext)
-                }),
-            )
-            .await
-        }
-        Err(e) => {
-            tracing::error!("mls_decrypt failed: {e}");
-            api_error(StatusCode::INTERNAL_SERVER_ERROR, "decryption failed")
-        }
+/// POST /mls/groups/:id/decrypt — retired in v0.67; always 410 Gone for the durable owner.
+pub(in crate::server) async fn mls_decrypt(
+    State(_state): State<Arc<AppState>>,
+    Extension(actor): Extension<crate::server::rider_auth::ActorContext>,
+    Path(_id): Path<String>,
+    Json(_req): Json<MlsDecryptRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if let Err(response) = mls_requires_durable_owner(&actor) {
+        return response;
     }
+    legacy_mls_stub_retired()
 }
 
 // ---------------------------------------------------------------------------
 // Agent discovery & connectivity handlers
 // ---------------------------------------------------------------------------
 
-/// Whether `id` names a TreeKEM-plane named group, by any of its ids.
-fn treekem_named_group(
-    groups: &std::collections::HashMap<String, x0x::groups::GroupInfo>,
-    id: &str,
-) -> bool {
-    groups.iter().any(|(key, info)| {
-        (key == id || info.stable_group_id() == id || info.mls_group_id == id)
-            && info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem
-    })
-}
-
-/// POST /mls/groups/:id/welcome — generate a welcome message for a new member.
+/// POST /mls/groups/:id/welcome — retired in v0.67; always 410 Gone for the durable owner.
 pub(in crate::server) async fn create_mls_welcome(
-    State(state): State<Arc<AppState>>,
+    State(_state): State<Arc<AppState>>,
     Extension(actor): Extension<crate::server::rider_auth::ActorContext>,
-    Path(id): Path<String>,
-    Json(req): Json<CreateWelcomeRequest>,
+    Path(_id): Path<String>,
+    Json(_req): Json<CreateWelcomeRequest>,
 ) -> impl IntoResponse {
     if let Err(response) = mls_requires_durable_owner(&actor) {
         return response;
     }
-    let invitee = match parse_agent_id_hex(&req.agent_id) {
-        Ok(id) => id,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "ok": false, "error": e })),
-            );
-        }
-    };
-
-    if treekem_named_group(&*state.named_groups.read().await, &id) {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "treekem_legacy_welcome_unsupported",
-                "detail": "a TreeKEM group's joiners get their Welcome from the admitting admin during the join"
-            })),
-        );
-    }
-    let groups = state.mls_groups.read().await;
-    let Some(group) = groups.get(&id) else {
-        return not_found("group not found");
-    };
-
-    match x0x::mls::MlsWelcome::create(group, &invitee) {
-        Ok(welcome) => {
-            let welcome_bytes = match bincode::serialize(&welcome) {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::error!("welcome serialization failed: {e}");
-                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, "serialization failed");
-                }
-            };
-
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "ok": true,
-                    "welcome": BASE64.encode(&welcome_bytes),
-                    "group_id": id,
-                    "epoch": welcome.epoch()
-                })),
-            )
-        }
-        Err(e) => {
-            tracing::error!("create_mls_welcome failed: {e}");
-            api_error(StatusCode::INTERNAL_SERVER_ERROR, "welcome creation failed")
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Constitution handlers
-// ---------------------------------------------------------------------------
-
-/// Derive an MLS cipher from a group's current key schedule.
-fn make_mls_cipher(
-    group: &x0x::mls::MlsGroup,
-) -> Result<(x0x::mls::MlsCipher, u64), (StatusCode, Json<serde_json::Value>)> {
-    let key_schedule = x0x::mls::MlsKeySchedule::from_group(group).map_err(|e| {
-        tracing::error!("MLS key derivation failed: {e}");
-        api_error(StatusCode::INTERNAL_SERVER_ERROR, "key derivation failed")
-    })?;
-    let cipher = x0x::mls::MlsCipher::new(
-        key_schedule.encryption_key().to_vec(),
-        key_schedule.base_nonce().to_vec(),
-    );
-    Ok((cipher, group.current_epoch()))
+    legacy_mls_stub_retired()
 }
 
 // ---------------------------------------------------------------------------
@@ -487,8 +352,100 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
+    use crate::server::rider_auth::ActorContext;
+
+    async fn call_retired_routes(
+        state: &Arc<AppState>,
+        actor: &ActorContext,
+        id: &str,
+    ) -> Vec<(&'static str, StatusCode, serde_json::Value)> {
+        let (encrypt_status, encrypt_body) = mls_encrypt(
+            State(Arc::clone(state)),
+            Extension(actor.clone()),
+            Path(id.to_string()),
+            Json(MlsEncryptRequest {
+                payload: "c2VjcmV0".to_string(),
+            }),
+        )
+        .await;
+        let (decrypt_status, decrypt_body) = mls_decrypt(
+            State(Arc::clone(state)),
+            Extension(actor.clone()),
+            Path(id.to_string()),
+            Json(MlsDecryptRequest {
+                ciphertext: "c2VjcmV0".to_string(),
+                epoch: 0,
+            }),
+        )
+        .await;
+        let welcome = create_mls_welcome(
+            State(Arc::clone(state)),
+            Extension(actor.clone()),
+            Path(id.to_string()),
+            Json(CreateWelcomeRequest {
+                agent_id: "cd".repeat(32),
+            }),
+        )
+        .await
+        .into_response();
+        let welcome_status = welcome.status();
+        let welcome_body = axum::body::to_bytes(welcome.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        vec![
+            ("encrypt", encrypt_status, encrypt_body.0),
+            ("decrypt", decrypt_status, decrypt_body.0),
+            (
+                "welcome",
+                welcome_status,
+                serde_json::from_slice(&welcome_body).unwrap(),
+            ),
+        ]
+    }
+
+    async fn assert_retired(state: &Arc<AppState>, id: &str) {
+        let owner = ActorContext::Owner { durable: true };
+        for (route, status, body) in call_retired_routes(state, &owner, id).await {
+            assert_eq!(status, StatusCode::GONE, "{route} {id}: {body}");
+            assert_eq!(body["ok"], false, "{route} {id}");
+            assert_eq!(body["error"], "legacy_mls_stub_retired", "{route} {id}");
+            let detail = body["detail"].as_str().unwrap();
+            for named in [
+                "v0.67",
+                "mls_encrypted",
+                "/groups/:id/secure/encrypt",
+                "/groups/:id/secure/decrypt",
+                "/groups/:id/secure/send",
+            ] {
+                assert!(detail.contains(named), "{route} detail omits {named}");
+            }
+            for leaked in ["ciphertext", "payload", "welcome", "epoch"] {
+                assert!(body.get(leaked).is_none(), "{route} returned {leaked}");
+            }
+        }
+    }
+
+    async fn install_legacy_group(state: &Arc<AppState>, id: &str) {
+        let group = x0x::mls::MlsGroup::new(hex::decode(id).unwrap(), state.agent.agent_id())
+            .await
+            .unwrap();
+        state.mls_groups.write().await.insert(id.to_string(), group);
+    }
+
     #[tokio::test]
-    async fn legacy_welcome_on_a_treekem_group_is_409() {
+    async fn legacy_mls_routes_are_410_for_the_durable_owner() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .unwrap();
+        let existing = "ef".repeat(32);
+        install_legacy_group(&state, &existing).await;
+        assert_retired(&state, &existing).await;
+        assert_retired(&state, "nonexistent").await;
+    }
+
+    #[tokio::test]
+    async fn legacy_mls_routes_on_a_treekem_group_are_410() {
         let (state, _dir) =
             crate::server::routes::named_groups::tests::secure_endpoint_test_state()
                 .await
@@ -508,38 +465,26 @@ mod tests {
             .write()
             .await
             .insert(mls_group_id.clone(), info);
+        install_legacy_group(&state, &mls_group_id).await;
         for id in [mls_group_id, stable] {
-            let response = create_mls_welcome(
-                State(Arc::clone(&state)),
-                Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
-                Path(id),
-                Json(CreateWelcomeRequest {
-                    agent_id: "cd".repeat(32),
-                }),
-            )
-            .await
-            .into_response();
-            assert_eq!(response.status(), StatusCode::CONFLICT);
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["error"], "treekem_legacy_welcome_unsupported");
+            assert_retired(&state, &id).await;
         }
     }
 
-    #[test]
-    fn a_gss_group_is_not_treekem() {
-        let mut groups = std::collections::HashMap::new();
-        let mut info = x0x::groups::GroupInfo::with_policy(
-            "g".to_string(),
-            String::new(),
-            x0x::identity::AgentId([7; 32]),
-            "ef".repeat(32),
-            x0x::groups::GroupPolicy::default(),
-        );
-        info.secure_plane = x0x::mls::SecureGroupPlane::Gss;
-        groups.insert("ef".repeat(32), info);
-        assert!(!treekem_named_group(&groups, &"ef".repeat(32)));
+    #[tokio::test]
+    async fn legacy_mls_routes_refuse_a_session_actor_before_the_410() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .unwrap();
+        let existing = "ef".repeat(32);
+        install_legacy_group(&state, &existing).await;
+        let session = ActorContext::Owner { durable: false };
+        for id in [existing.as_str(), "nonexistent"] {
+            for (route, status, body) in call_retired_routes(&state, &session, id).await {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{route} {id}: {body}");
+                assert_ne!(body["error"], "legacy_mls_stub_retired", "{route} {id}");
+            }
+        }
     }
 }

@@ -2804,14 +2804,14 @@ enum GroupsSub {
         /// Agent ID to remove (hex).
         agent_id: String,
     },
-    /// Encrypt a payload for the raw MLS group.
+    /// Retired in v0.67 (410 Gone): use `x0x group secure-encrypt`.
     Encrypt {
         /// Group ID (hex).
         group_id: String,
         /// Plaintext payload.
         payload: String,
     },
-    /// Decrypt ciphertext from a raw MLS group.
+    /// Retired in v0.67 (410 Gone): use `x0x group secure-decrypt`.
     Decrypt {
         /// Group ID (hex).
         group_id: String,
@@ -2826,7 +2826,7 @@ enum GroupsSub {
         #[command(subcommand)]
         sub: QuarantineSub,
     },
-    /// Create a welcome message for a new member in a raw MLS group.
+    /// Retired in v0.67 (410 Gone): encrypted named groups welcome joiners during the join.
     Welcome {
         /// Group ID (hex).
         group_id: String,
@@ -5842,9 +5842,9 @@ const TREE_SECTIONS: &[TreeSection] = &[
                     "mls get            Get raw MLS group details and members",
                     "mls add-member     Add member (ML-KEM-768 key exchange)",
                     "mls remove-member  Remove member",
-                    "mls encrypt        Encrypt payload with group key",
-                    "mls decrypt        Decrypt ciphertext",
-                    "mls welcome        Generate welcome message for new member",
+                    "mls encrypt        Retired (410): use group secure-encrypt",
+                    "mls decrypt        Retired (410): use group secure-decrypt",
+                    "mls welcome        Retired (410): joins deliver the Welcome",
                 ],
             },
         ],

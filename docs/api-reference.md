@@ -2690,31 +2690,34 @@ token. A session token is refused before the body is read.
 
 | Method | Endpoint | CLI | Purpose |
 |---|---|---|---|
-| POST | `/mls/groups` | `x0x groups create` | Create an encrypted group |
+| POST | `/mls/groups` | `x0x groups create` | Create a legacy MLS group |
 | GET | `/mls/groups` | `x0x groups list` | List groups |
 | GET | `/mls/groups/:id` | `x0x groups get <group_id>` | Group details |
 | POST | `/mls/groups/:id/members` | `x0x groups add-member ...` | Add a member |
 | DELETE | `/mls/groups/:id/members/:agent_id` | `x0x groups remove-member ...` | Remove a member |
-| POST | `/mls/groups/:id/encrypt` | `x0x groups encrypt <group_id> <payload>` | Encrypt plaintext for the group |
-| POST | `/mls/groups/:id/decrypt` | `x0x groups decrypt ... --epoch <n>` | Decrypt ciphertext |
-| POST | `/mls/groups/:id/welcome` | `x0x groups welcome <group_id> <agent_id>` | Create a legacy MLS welcome message. A TreeKEM-plane named group answers `409` `treekem_legacy_welcome_unsupported`: its joiners get their Welcome from the admitting admin during the join |
+| POST | `/mls/groups/:id/encrypt` | `x0x groups encrypt <group_id> <payload>` | **Retired: `410 Gone` since v0.67.** Use `POST /groups/:id/secure/encrypt` |
+| POST | `/mls/groups/:id/decrypt` | `x0x groups decrypt ... --epoch <n>` | **Retired: `410 Gone` since v0.67.** Use `POST /groups/:id/secure/decrypt` |
+| POST | `/mls/groups/:id/welcome` | `x0x groups welcome <group_id> <agent_id>` | **Retired: `410 Gone` since v0.67.** Joiners of an encrypted named group get their Welcome from the admitting admin during the join |
 
-### Encrypt request body
+### Retired encrypt, decrypt and welcome routes
 
-```json
-{
-  "payload": "c2VjcmV0"
-}
-```
-
-### Decrypt request body
+These three legacy/demo routes did not provide real confidentiality. Since
+v0.67 they answer `410 Gone` whether or not the group exists. The durable-owner
+check still runs first, so a session token gets `403`.
 
 ```json
 {
-  "ciphertext": "...base64...",
-  "epoch": 1
+  "ok": false,
+  "error": "legacy_mls_stub_retired",
+  "detail": "..."
 }
 ```
+
+For encrypted messaging, create a named group with confidentiality
+`mls_encrypted` (preset `private_secure`) and use
+`POST /groups/:id/secure/encrypt`, `/groups/:id/secure/decrypt` or
+`/groups/:id/secure/send` (CLI: `x0x group secure-encrypt`,
+`x0x group secure-decrypt`, `x0x group send`).
 
 ## Named groups
 
