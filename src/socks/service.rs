@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::identity::AgentId;
@@ -23,6 +24,10 @@ pub(crate) const MAX_SOCKS_SESSIONS: usize = 32;
 /// Per-step cap for method negotiation, user/pass auth, and the CONNECT read.
 /// Matches forward `HEADER_READ_TIMEOUT`.
 const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long live sessions may finish on their own after cancel. Shorter than
+/// [`ACCEPT_LOOP_STOP_TIMEOUT`] so the accept loop can also join the aborts.
+const SESSION_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 const ACCEPT_LOOP_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -66,7 +71,9 @@ pub struct SocksService {
     cancel: CancellationToken,
     /// CONNECTs refused by ruleset (`0x02`).
     denied: Arc<AtomicU64>,
-    /// Accept-loop task. Taken by [`SocksService::shutdown_and_wait`].
+    /// Sessions refused before CONNECT for lack of a valid login.
+    auth_failures: Arc<AtomicU64>,
+    /// Accept-loop task. It owns the session tasks. Taken by [`SocksService::shutdown_and_wait`].
     accept_loop: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -99,6 +106,8 @@ impl SocksService {
         let cancel = parent_cancel.child_token();
         let denied = Arc::new(AtomicU64::new(0));
         let denied_task = Arc::clone(&denied);
+        let auth_failures = Arc::new(AtomicU64::new(0));
+        let auth_failures_task = Arc::clone(&auth_failures);
         let cancel_task = cancel.clone();
         let sessions = Arc::new(tokio::sync::Semaphore::new(MAX_SOCKS_SESSIONS));
         let accept_loop = tokio::spawn(async move {
@@ -108,6 +117,7 @@ impl SocksService {
                 connector,
                 cancel_task,
                 denied_task,
+                auth_failures_task,
                 sessions,
             )
             .await;
@@ -115,6 +125,7 @@ impl SocksService {
         Ok(Self {
             cancel,
             denied,
+            auth_failures,
             accept_loop: Mutex::new(Some(accept_loop)),
         })
     }
@@ -125,15 +136,25 @@ impl SocksService {
         self.denied.load(Ordering::Relaxed)
     }
 
-    /// Stop accepting. Idempotent. In-flight sessions observe the same token.
+    /// Count of failed logins since start: a wrong or malformed RFC 1929
+    /// login, or an offer without USERNAME/PASSWORD (refused with `0xFF`).
+    #[must_use]
+    pub fn auth_failure_count(&self) -> u64 {
+        self.auth_failures.load(Ordering::Relaxed)
+    }
+
+    /// Stop accepting. Idempotent. Handshakes end at once. Live tunnels get
+    /// 1 second to finish, then they are aborted.
     pub fn shutdown(&self) {
         self.cancel.cancel();
     }
 
-    /// Cancel the listener, then wait for the accept loop to finish.
+    /// Cancel the listener, then wait for the accept loop and every session
+    /// to finish.
     ///
     /// After 2 seconds the accept-loop task is aborted and joined so the
-    /// bound socket is released. Idempotent with [`Self::shutdown`].
+    /// bound socket is released. That also aborts any session still running.
+    /// Idempotent with [`Self::shutdown`].
     pub async fn shutdown_and_wait(&self) {
         self.shutdown();
         let handle = self
@@ -156,8 +177,8 @@ impl SocksService {
 
 impl Drop for SocksService {
     fn drop(&mut self) {
-        // Cancel in-flight handshakes and abort the accept loop so a dropped
-        // service releases the listen port. Drop must not wait.
+        // Aborting the accept loop releases the listen port and drops its
+        // `JoinSet`, which aborts every session. Drop must not wait.
         self.shutdown();
         let slot = self
             .accept_loop
@@ -175,12 +196,15 @@ async fn accept_loop(
     connector: Arc<dyn SocksConnector>,
     cancel: CancellationToken,
     denied: Arc<AtomicU64>,
+    auth_failures: Arc<AtomicU64>,
     sessions: Arc<tokio::sync::Semaphore>,
 ) {
+    let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            Some(_) = tasks.join_next() => {}
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
@@ -191,14 +215,16 @@ async fn accept_loop(
                         let token = Arc::clone(&api_token);
                         let conn = Arc::clone(&connector);
                         let denied = Arc::clone(&denied);
+                        let auth_failures = Arc::clone(&auth_failures);
                         let child = cancel.child_token();
-                        tokio::spawn(async move {
+                        tasks.spawn(async move {
                             let permit = permit;
-                            let _ = handle_tcp_client(
+                            let _ = handle_session(
                                 stream,
                                 &token,
                                 conn.as_ref(),
                                 &denied,
+                                &auth_failures,
                                 None,
                                 &child,
                             )
@@ -219,6 +245,19 @@ async fn accept_loop(
             }
         }
     }
+    drop(listener);
+    let drained = tokio::time::timeout(SESSION_DRAIN_TIMEOUT, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        tracing::debug!(
+            target: "x0x::socks",
+            sessions = tasks.len(),
+            "aborting live socks sessions at shutdown"
+        );
+        tasks.shutdown().await;
+    }
 }
 
 /// Full SOCKS5 session on a real `TcpStream` (production + integration tests).
@@ -228,25 +267,60 @@ async fn accept_loop(
 /// Cancel or timeout before `prepare` returns an I/O error and does not open
 /// a tunnel. A client hang-up during `prepare` drops that future so the
 /// session permit is released without waiting out the deadline.
+///
+/// `cancel` does not end an established tunnel. [`SocksService`] stops those
+/// when it shuts down.
 pub async fn handle_tcp_client(
-    mut client: TcpStream,
+    client: TcpStream,
     api_token: &str,
     connector: &dyn SocksConnector,
     denied: &AtomicU64,
     connect_attempted: Option<&AtomicBool>,
     cancel: &CancellationToken,
 ) -> Result<(), ProtoError> {
+    handle_session(
+        client,
+        api_token,
+        connector,
+        denied,
+        &AtomicU64::new(0),
+        connect_attempted,
+        cancel,
+    )
+    .await
+}
+
+async fn handle_session(
+    mut client: TcpStream,
+    api_token: &str,
+    connector: &dyn SocksConnector,
+    denied: &AtomicU64,
+    auth_failures: &AtomicU64,
+    connect_attempted: Option<&AtomicBool>,
+    cancel: &CancellationToken,
+) -> Result<(), ProtoError> {
     let negotiated = handshake_step(cancel, negotiate_method(&mut client)).await?;
     if !negotiated {
+        record_auth_failure(auth_failures, "username/password not offered");
         return Ok(());
     }
     let authed = handshake_step(
         cancel,
         authenticate_userpass(&mut client, |password| token_eq(password, api_token)),
     )
-    .await?;
-    if !authed {
-        return Ok(());
+    .await;
+    match authed {
+        Ok(true) => {}
+        Ok(false) => {
+            record_auth_failure(auth_failures, "wrong password");
+            return Ok(());
+        }
+        Err(err) => {
+            if matches!(err, ProtoError::Protocol(_)) {
+                record_auth_failure(auth_failures, "malformed login");
+            }
+            return Err(err);
+        }
     }
 
     let request = match handshake_step(cancel, read_connect_request(&mut client)).await? {
@@ -267,10 +341,8 @@ pub async fn handle_tcp_client(
         }
     };
 
-    // Cancel before prepare and before every reply. `SocksTunnel::bridge` is
-    // not cancel-safe to abort: the forward copy loop resets QUIC and TCP
-    // only when it returns or its own guard fires. The bridge therefore runs
-    // until the tunnel ends. Handshake reads above still end when `cancel` fires.
+    // Cancel before prepare and before every reply. `SocksTunnel::bridge` does
+    // not race `cancel`: the accept loop lets it drain, then aborts the task.
     ensure_running(cancel)?;
     if let Some(flag) = connect_attempted {
         flag.store(true, Ordering::SeqCst);
@@ -328,18 +400,16 @@ enum PrepareWait {
 ///
 /// A byte that arrives early is left in the socket and this wait parks.
 /// SOCKS payload is not consumed before the success reply.
-async fn client_disconnected(client: &TcpStream) {
-    let mut buf = [0u8; 1];
-    loop {
-        match client.peek(&mut buf).await {
-            Ok(0) => return,
-            Ok(_) => std::future::pending::<()>().await,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                tokio::task::yield_now().await;
-            }
-            Err(_) => return,
-        }
+pub(super) async fn client_disconnected(client: &TcpStream) {
+    // `peek` waits for readiness itself and never returns `WouldBlock`.
+    if matches!(client.peek(&mut [0u8; 1]).await, Ok(n) if n > 0) {
+        std::future::pending::<()>().await;
     }
+}
+
+fn record_auth_failure(auth_failures: &AtomicU64, reason: &'static str) {
+    auth_failures.fetch_add(1, Ordering::Relaxed);
+    tracing::warn!(target: "x0x::socks", reason, "socks authentication failed");
 }
 
 async fn handshake_step<T>(

@@ -281,7 +281,9 @@ Authentication is RFC 1929 username/password. The password is the daemon API tok
 
 The listener accepts CONNECT only, to `<64-hex-agent-id>.x0x:port`. A denial from the peer connect gate is SOCKS `0x02`, and the target receives zero bytes.
 
-`GET /streams` includes `socks_denied`, the count of those connect-gate denials.
+`GET /streams` includes `socks_denied`, the count of those connect-gate denials. It also includes `socks_auth_failures`, the count of failed SOCKS logins and refused methods.
+
+When the daemon stops, it closes live SOCKS tunnels.
 
 ```toml
 [socks]
