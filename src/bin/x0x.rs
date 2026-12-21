@@ -734,6 +734,10 @@ enum Commands {
     Status,
     /// Show agent identity.
     Agent {
+        /// Include full public key material (ML-DSA and ML-KEM keys) in text
+        /// output (`--json` always includes all keys).
+        #[arg(long)]
+        keys: bool,
         #[command(subcommand)]
         sub: Option<AgentSub>,
     },
@@ -4370,62 +4374,72 @@ async fn run(
         },
         Commands::Health => commands::network::health(&client).await,
         Commands::Status => commands::network::status(&client).await,
-        Commands::Agent { sub } => match sub {
-            None => commands::identity::agent(&client).await,
-            Some(AgentSub::UserId) => commands::identity::user_id(&client).await,
-            Some(AgentSub::Card {
-                display_name,
-                include_groups,
-                include_local_addresses,
-                include_stores,
-                no_addresses,
-                verbose,
-            }) => {
-                commands::identity::card(
-                    &client,
-                    display_name.as_deref(),
+        Commands::Agent { keys, sub } => {
+            if sub.is_some() && keys {
+                anyhow::bail!("--keys applies only to `x0x agent`, not subcommands");
+            }
+            match sub {
+                None => commands::identity::agent(&client, keys).await,
+                Some(AgentSub::UserId) => commands::identity::user_id(&client).await,
+                Some(AgentSub::Card {
+                    display_name,
                     include_groups,
                     include_local_addresses,
                     include_stores,
                     no_addresses,
                     verbose,
-                )
-                .await
-            }
-            Some(AgentSub::Introduction { peer }) => {
-                commands::identity::introduction(&client, peer.as_deref()).await
-            }
-            Some(AgentSub::Import { card, trust }) => {
-                commands::identity::import_card(&client, &card, Some(trust.as_str())).await
-            }
-            Some(AgentSub::Sign {
-                file,
-                payload_b64,
-                context,
-            }) => {
-                commands::identity::sign(&client, file.as_deref(), payload_b64.as_deref(), &context)
+                }) => {
+                    commands::identity::card(
+                        &client,
+                        display_name.as_deref(),
+                        include_groups,
+                        include_local_addresses,
+                        include_stores,
+                        no_addresses,
+                        verbose,
+                    )
                     .await
+                }
+                Some(AgentSub::Introduction { peer }) => {
+                    commands::identity::introduction(&client, peer.as_deref()).await
+                }
+                Some(AgentSub::Import { card, trust }) => {
+                    commands::identity::import_card(&client, &card, Some(trust.as_str())).await
+                }
+                Some(AgentSub::Sign {
+                    file,
+                    payload_b64,
+                    context,
+                }) => {
+                    commands::identity::sign(
+                        &client,
+                        file.as_deref(),
+                        payload_b64.as_deref(),
+                        &context,
+                    )
+                    .await
+                }
+                Some(AgentSub::Verify {
+                    file,
+                    payload_b64,
+                    signature_b64,
+                    public_key_b64,
+                    context,
+                    algorithm,
+                }) => {
+                    commands::identity::verify(
+                        &client,
+                        file.as_deref(),
+                        payload_b64.as_deref(),
+                        &signature_b64,
+                        &public_key_b64,
+                        &context,
+                        algorithm.as_deref(),
+                    )
+                    .await
+                }
             }
-            Some(AgentSub::Verify {
-                file,
-                payload_b64,
-                signature_b64,
-                public_key_b64,
-                context,
-                algorithm,
-            }) => {
-                commands::identity::verify(
-                    &client,
-                    file.as_deref(),
-                    payload_b64.as_deref(),
-                    &signature_b64,
-                    &public_key_b64,
-                    &context,
-                    algorithm.as_deref(),
-                )
-                .await
-            }
-        },
+        }
         Commands::Announce {
             include_user,
             consent,
@@ -7430,6 +7444,47 @@ mod tests {
                 ])
                 .is_err());
                 assert!(Cli::try_parse_from(["x0x", "grant", "dm"]).is_err());
+                Ok(())
+            })
+            .map_err(|e| anyhow::anyhow!("spawn test thread: {e}"))?
+            .join()
+            .map_err(|_| anyhow::anyhow!("test thread panicked"))?
+    }
+
+    #[test]
+    fn agent_command_parses_keys_json_and_card_subcommand() -> anyhow::Result<()> {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| -> anyhow::Result<()> {
+                let cli = Cli::try_parse_from(["x0x", "agent"])?;
+                let Commands::Agent { keys, sub } = cli.command else {
+                    anyhow::bail!("expected agent");
+                };
+                assert!(!keys);
+                assert!(sub.is_none());
+                assert!(!cli.json);
+
+                let cli = Cli::try_parse_from(["x0x", "agent", "--keys"])?;
+                let Commands::Agent { keys, sub } = cli.command else {
+                    anyhow::bail!("expected agent");
+                };
+                assert!(keys);
+                assert!(sub.is_none());
+
+                let cli = Cli::try_parse_from(["x0x", "agent", "--json"])?;
+                let Commands::Agent { keys, sub } = cli.command else {
+                    anyhow::bail!("expected agent");
+                };
+                assert!(!keys);
+                assert!(sub.is_none());
+                assert!(cli.json);
+
+                let cli = Cli::try_parse_from(["x0x", "agent", "card"])?;
+                let Commands::Agent { keys, sub } = cli.command else {
+                    anyhow::bail!("expected agent");
+                };
+                assert!(!keys);
+                assert!(matches!(sub, Some(AgentSub::Card { .. })));
                 Ok(())
             })
             .map_err(|e| anyhow::anyhow!("spawn test thread: {e}"))?
