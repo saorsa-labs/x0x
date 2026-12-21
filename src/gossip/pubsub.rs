@@ -3682,6 +3682,20 @@ impl PubSubManager {
         }
     }
 
+    /// Hand `message` straight to local subscribers, skipping the
+    /// `decode_for_delivery` guard, so a test can check what a subscriber does
+    /// with a message the guard would drop. Returns the delivered count.
+    #[cfg(test)]
+    pub(crate) fn deliver_unguarded_for_test(&self, message: PubSubMessage) -> usize {
+        let topic = message.topic.clone();
+        let Some(slot) = self.live_topic_delivery(TopicId::from_entity(topic.as_bytes())) else {
+            return 0;
+        };
+        let recipients = established_recipient_ids(&slot);
+        let notification = PubSubNotification::bare(message);
+        deliver_copied_notification(&slot, &self.stats, &topic, &notification, &recipients)
+    }
+
     /// Subscribe to a topic.
     ///
     /// Creates a new subscription to receive messages published to the
