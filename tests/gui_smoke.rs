@@ -2500,14 +2500,37 @@ fn gui_push_events_replace_setinterval_polling() {
   assert(m,'GUI HTML must contain an inline <script>');
   const script=m[1].split('// Apply theme on startup')[0];
 
+  let now=100000;
+  class FakeDate extends Date{
+    constructor(...args){super(...(args.length?args:[now]));}
+    static now(){return now;}
+  }
   let nextTimerId=1;
   const timers=new Map();
-  const fakeSetTimeout=(fn,ms)=>{const id=nextTimerId++;timers.set(id,{fn,ms});return id;};
+  const fakeSetTimeout=(fn,ms)=>{const d=Math.max(0,Number(ms)||0);const id=nextTimerId++;timers.set(id,{fn,ms:d,dueAt:now+d});return id;};
   const fakeClearTimeout=id=>{timers.delete(id);};
+  const advanceTo=targetMs=>{
+    while(true){
+      let nextId=null,nextTimer=null;
+      for(const [id,t] of timers.entries()){
+        if(t.dueAt<=targetMs&&(!nextTimer||t.dueAt<nextTimer.dueAt||(t.dueAt===nextTimer.dueAt&&id<nextId))){
+          nextId=id;nextTimer=t;
+        }
+      }
+      if(!nextTimer)break;
+      now=Math.max(now,nextTimer.dueAt);
+      timers.delete(nextId);
+      nextTimer.fn();
+    }
+    now=Math.max(now,targetMs);
+  };
   const flushTimers=()=>{
     const entries=[...timers.entries()];
     timers.clear();
-    for(const [,t] of entries)t.fn();
+    for(const [,t] of entries){
+      now=Math.max(now,t.dueAt);
+      t.fn();
+    }
   };
 
   const storage=new Map();
@@ -2535,6 +2558,7 @@ fn gui_push_events_replace_setinterval_polling() {
   const registeredIntervals=[];
   const ctx=vm.createContext({
     console,
+    Date:FakeDate,
     setTimeout:fakeSetTimeout,
     clearTimeout:fakeClearTimeout,
     setInterval:(fn,ms)=>{registeredIntervals.push([fn,ms]);return registeredIntervals.length;},
@@ -2568,6 +2592,7 @@ fn gui_push_events_replace_setinterval_polling() {
   const S=vm.runInContext('S',ctx);
   vm.runInContext("SESSION_TOKEN='test-token';sessionExpired=false;",ctx);
 
+  const origSignedPublicPoll=ctx.signedPublicPoll;
   const calls={
     hydrateDm:[],pollBoard:0,pollTransfers:0,pollDash:0,pollNetworkView:0,
     refreshUpgradeBanner:0,pollContacts:0,pollGroups:0,checkNewMachines:0,
@@ -2779,6 +2804,217 @@ fn gui_push_events_replace_setinterval_polling() {
   assert.equal(timers.size,0,'closeActiveWs clears pending push-refresh timers');
   flushTimers();
   assert.equal(calls.pollGroups,0,'cleared timer does not fire after closeActiveWs');
+
+  // 11. B1: steady 50 ms event stream for 2 s still refreshes via max-wait.
+  reset();
+  S.set('view','space');S.set('spaceApp','files');
+  const startNow=now;
+  for(let elapsed=0;elapsed<=2000;elapsed+=50){
+    advanceTo(startNow+elapsed);
+    ctx.handleWsMsg({type:'file:progress',data:{}});
+  }
+  assert(calls.pollTransfers>=1,'steady 50ms file:progress stream must still trigger pollTransfers within 2s, got '+calls.pollTransfers);
+  assert(calls.pollTransfers<=3,'max-wait must keep coalescing active under steady stream, got '+calls.pollTransfers);
+  flushTimers();
+
+  // Synchronous flood where clock passes max-wait before timers drain fires immediately.
+  reset();
+  S.set('view','space');S.set('spaceApp','files');
+  ctx.handleWsMsg({type:'file:progress',data:{}});
+  assert.equal(calls.pollTransfers,0,'initial debounced event waits before firing');
+  now+=1050;
+  ctx.handleWsMsg({type:'file:progress',data:{}});
+  assert.equal(calls.pollTransfers,1,'event past max-wait fires immediately without waiting for timer');
+  timers.clear();
+
+  // 12. B2: signed-public global fallback topic x0x.groups.public.v1 and navigate unsubscribe.
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';signedPublicSeen.clear();signedPublicIdByKey.clear();",ctx);
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.v1',
+    origin:ALICE,
+    payload:b64({group_id:'g1',author_agent_id:ALICE,body:'via global',timestamp:1050,signature:'sig-glob-1111'}),
+  });
+  flushTimers();
+  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'matching x0x.groups.public.v1 frame schedules backfill');
+  reset();
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.v1',
+    origin:ALICE,
+    payload:b64({group_id:'other-group',author_agent_id:ALICE,body:'wrong group',timestamp:1051,signature:'sig-glob-2222'}),
+  });
+  flushTimers();
+  assert.deepEqual(calls.signedPublicPoll,[],'non-matching x0x.groups.public.v1 frame must not backfill');
+
+  // Verify navigate('home') unsubscribes both per-group and global signed-public topics.
+  const navSock=new FakeWebSocket('ws://127.0.0.1:12700/ws/direct');
+  vm.runInContext("ws=null;wsSubs.clear();wsSubs.add('x0x.groups.public.g1');wsSubs.add('x0x.groups.public.v1');",ctx);
+  ctx.ws=navSock;
+  const origRenderView=ctx.renderView,origUpdateSidebarActive=ctx.updateSidebarActive,origHideDetail=ctx.hideDetail,origSyncHash=ctx.syncHash;
+  ctx.renderView=()=>{};ctx.updateSidebarActive=()=>{};ctx.hideDetail=()=>{};ctx.syncHash=()=>{};
+  vm.runInContext("ws=globalThis.ws;navigate('home');",ctx);
+  ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
+  const remainingSubs=vm.runInContext('[...wsSubs]',ctx);
+  assert(!remainingSubs.includes('x0x.groups.public.g1'),'navigate away must drop per-group topic');
+  assert(!remainingSubs.includes('x0x.groups.public.v1'),'navigate away must drop global fallback topic');
+  const unsubTopics=navSock.sent.map(s=>JSON.parse(s)).filter(f=>f.type==='unsubscribe').flatMap(f=>f.topics);
+  assert(unsubTopics.includes('x0x.groups.public.g1'),'must send unsubscribe for per-group topic');
+  assert(unsubTopics.includes('x0x.groups.public.v1'),'must send unsubscribe for global fallback topic');
+
+  // 13. Non-blocking #3: dispatch assertions for direct.request*, grant.*, identity.*, status, rider:*, resync, group.public_message.
+  reset();
+  S.set('view','dm');S.set('dmTarget',ALICE);
+  ctx.handleWsMsg({type:'direct.request',data:{}});
+  flushTimers();
+  assert.equal(calls.pollContacts,1,'direct.request refreshes contacts');
+  assert.deepEqual(calls.hydrateDm,[ALICE],'direct.request refreshes open DM');
+  reset();
+  ctx.handleWsMsg({type:'direct.request.approved',data:{}});
+  flushTimers();
+  assert.equal(calls.pollContacts,1,'direct.request.approved refreshes contacts');
+  assert.deepEqual(calls.hydrateDm,[ALICE],'direct.request.approved refreshes open DM');
+
+  reset();
+  ctx.handleWsMsg({type:'grant.created',data:{}});
+  flushTimers();
+  assert.equal(calls.pollContacts,1,'grant.created refreshes contacts');
+  assert.deepEqual(calls.hydrateDm,[ALICE],'grant.created refreshes open DM');
+  reset();
+  ctx.handleWsMsg({type:'grant.revoked',data:{}});
+  flushTimers();
+  assert.equal(calls.pollContacts,1,'grant.revoked refreshes contacts');
+  assert.deepEqual(calls.hydrateDm,[ALICE],'grant.revoked refreshes open DM');
+
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'identity.revoked',data:{}});
+  flushTimers();
+  assert.equal(calls.pollContacts,1,'identity.revoked refreshes contacts');
+  assert.equal(calls.checkNewMachines,1,'identity.revoked checks new machines');
+  assert.equal(calls.pollDash,1,'identity.revoked refreshes home dashboard');
+
+  reset();
+  ctx.handleWsMsg({type:'status',data:{}});
+  flushTimers();
+  assert.equal(calls.pollContacts,1,'status refreshes contacts');
+  assert.equal(calls.pollDash,1,'status refreshes home dashboard');
+
+  reset();
+  ctx.handleWsMsg({type:'rider:updated',data:{}});
+  flushTimers();
+  assert.equal(calls.pollDash,1,'rider:updated refreshes home dashboard');
+
+  for(const resyncFrame of [{type:'resync'},{type:'resync',stream:'group.join_request'}]){
+    reset();
+    S.set('view','home');
+    ctx.handleWsMsg(resyncFrame);
+    flushTimers();
+    await Promise.resolve();
+    assert.equal(calls.pollDash,1,'resync triggers pollDash on home: '+JSON.stringify(resyncFrame));
+    assert.equal(calls.pollContacts,1,'resync triggers pollContacts: '+JSON.stringify(resyncFrame));
+    assert.equal(calls.pollGroups,1,'resync triggers pollGroups: '+JSON.stringify(resyncFrame));
+    reset();
+    S.set('view','space');S.set('spaceApp','board');
+    ctx.handleWsMsg(resyncFrame);
+    flushTimers();
+    await Promise.resolve();
+    assert.equal(calls.pollBoard,1,'resync triggers pollBoard on space/board: '+JSON.stringify(resyncFrame));
+    reset();
+    S.set('view','space');S.set('spaceApp','files');
+    ctx.handleWsMsg(resyncFrame);
+    flushTimers();
+    await Promise.resolve();
+    assert.equal(calls.pollTransfers,1,'resync triggers pollTransfers on space/files: '+JSON.stringify(resyncFrame));
+  }
+
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';",ctx);
+  ctx.handleWsMsg({type:'group.public_message',data:{group_id:'g1'}});
+  flushTimers();
+  assert.equal(calls.pollGroups,1,'group.public_message refreshes groups');
+  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'group.public_message for open group schedules backfill');
+  reset();
+  ctx.handleWsMsg({type:'group.public_message',data:{group_id:'other'}});
+  flushTimers();
+  assert.deepEqual(calls.signedPublicPoll,[],'group.public_message for other group skips backfill');
+
+  // 14. Non-blocking #4: GUI-sent signed-public message + own loopback frame renders exactly once.
+  const origApi=ctx.api,origResolveMentions=ctx.resolveSpaceMentions,origClearQuote=ctx.clearQuote,origIsMentioned=ctx.isMentioned,origUpdateLoadOlder=ctx.updateLoadOlderBar;
+  ctx.signedPublicPoll=origSignedPublicPoll;
+  ctx.resolveSpaceMentions=async()=>[];
+  ctx.clearQuote=()=>{};
+  ctx.isMentioned=()=>false;
+  ctx.updateLoadOlderBar=()=>{};
+  let apiResponses=[];
+  ctx.api=async()=>apiResponses.shift()||{ok:false};
+
+  // Ordering A: REST poll finishes first, then WS loopback arrives.
+  reset();
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';signedPublicSeen.clear();signedPublicIdByKey.clear();",ctx);
+  const canonA='a'.repeat(64);
+  apiResponses=[
+    {ok:true},
+    {ok:true,messages:[{author_agent_id:ME,body:'hello gui A',timestamp:2001,signature:'sig-gui-a-123456',msg_id:canonA}],has_more:false},
+  ];
+  await ctx.sendSpaceChatSignedPublic('g1','hello gui A',makeEl());
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.g1',
+    origin:ME,
+    payload:b64({author_agent_id:ME,body:'hello gui A',timestamp:2001,signature:'sig-gui-a-123456'}),
+  });
+  await Promise.resolve();
+  assert.equal(calls.addChatMsg.length,1,'GUI send followed by loopback must render once');
+
+  // Ordering B: WS loopback arrives first, then REST poll completes and upgrades canonical id.
+  reset();
+  vm.runInContext("signedPublicSeen.clear();signedPublicIdByKey.clear();",ctx);
+  const canonB='b'.repeat(64);
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.g1',
+    origin:ME,
+    payload:b64({author_agent_id:ME,body:'hello gui B',timestamp:2002,signature:'sig-gui-b-123456'}),
+  });
+  await Promise.resolve();
+  apiResponses=[
+    {ok:true,messages:[{author_agent_id:ME,body:'hello gui B',timestamp:2002,signature:'sig-gui-b-123456',msg_id:canonB}],has_more:false},
+  ];
+  await ctx.signedPublicPoll('g1',true);
+  assert.equal(calls.addChatMsg.length,1,'loopback followed by REST poll must render once');
+  const upgradedId=vm.runInContext("[...signedPublicIdByKey.values()][0]",ctx);
+  assert.equal(upgradedId,canonB,'REST poll upgrades loopback message to canonical msg_id');
+
+  ctx.api=origApi;ctx.resolveSpaceMentions=origResolveMentions;ctx.clearQuote=origClearQuote;ctx.isMentioned=origIsMentioned;ctx.updateLoadOlderBar=origUpdateLoadOlder;
+
+  // 15. Non-blocking #2: renderPeopleList skips no-op writes and preserves scrollTop + expanded blocked section.
+  let peopleWrites=0;
+  let peopleHtmlVal='';
+  const peopleEl={
+    get innerHTML(){return peopleHtmlVal;},
+    set innerHTML(v){peopleWrites++;peopleHtmlVal=v;},
+    querySelectorAll:()=>[],
+  };
+  els.set('people-list',peopleEl);
+  const mainEl=getEl('main');
+  mainEl.scrollTop=240;
+  const blockedEl=getEl('blocked-list');
+  blockedEl.style.display='block';
+  S.set('contacts',[
+    {agent_id:ALICE,label:'Alice',trust_level:'trusted',machines:[]},
+    {agent_id:BOB,label:'Bob',trust_level:'blocked',machines:[]},
+  ]);
+  S.set('discovered',[]);
+  ctx.renderPeopleList();
+  assert.equal(peopleWrites,1,'initial renderPeopleList writes DOM once');
+  assert(peopleHtmlVal.includes('id="blocked-list" style="display:block"'),'expanded blocked section stays open');
+  assert.equal(mainEl.scrollTop,240,'renderPeopleList preserves #main.scrollTop');
+  ctx.renderPeopleList();
+  assert.equal(peopleWrites,1,'identical contacts renderPeopleList is a no-op');
 
   console.log('PASS gui_push_events_replace_setinterval_polling');
 })();

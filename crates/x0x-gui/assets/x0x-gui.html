@@ -1111,23 +1111,52 @@ async function refreshAgentIdentity(){
   return a;
 }
 
+function closeActiveWs(){
+  clearPushRefreshTimers();
+  const prev=ws;
+  ws=null;
+  if(prev){try{prev.close()}catch(e){}}
+  S.set('connected',false);
+}
 let wsHasConnectedOnce=false;
+const PUSH_REFRESH_MAX_WAIT_MS=1000;
 const pushRefreshTimers={};
-function schedulePushRefresh(key,fn,delayMs){
+function runPushRefresh(key){
+  const entry=pushRefreshTimers[key];
+  if(!entry)return;
+  if(entry.timer!=null)clearTimeout(entry.timer);
+  delete pushRefreshTimers[key];
   if(sessionExpired||!SESSION_TOKEN)return;
-  if(pushRefreshTimers[key])clearTimeout(pushRefreshTimers[key]);
-  pushRefreshTimers[key]=setTimeout(()=>{
-    delete pushRefreshTimers[key];
-    if(sessionExpired||!SESSION_TOKEN)return;
-    try{
-      const res=fn();
-      if(res&&typeof res.catch==='function')res.catch(()=>{});
-    }catch(e){}
-  },delayMs==null?150:delayMs);
+  try{
+    const res=entry.fn();
+    if(res&&typeof res.catch==='function')res.catch(()=>{});
+  }catch(e){}
+}
+function schedulePushRefresh(key,fn,delayMs,maxWaitMs){
+  if(sessionExpired||!SESSION_TOKEN)return;
+  const delay=delayMs==null?150:delayMs;
+  const maxWait=Math.max(delay,maxWaitMs==null?PUSH_REFRESH_MAX_WAIT_MS:maxWaitMs);
+  const now=Date.now();
+  const prev=pushRefreshTimers[key];
+  const firstAt=prev?prev.firstAt:now;
+  const remaining=maxWait-(now-firstAt);
+  if(prev&&prev.timer!=null)clearTimeout(prev.timer);
+  if(remaining<=0){
+    pushRefreshTimers[key]={timer:null,firstAt,fn};
+    runPushRefresh(key);
+    return;
+  }
+  const wait=Math.min(delay,remaining);
+  pushRefreshTimers[key]={
+    timer:setTimeout(()=>runPushRefresh(key),wait),
+    firstAt,
+    fn
+  };
 }
 function clearPushRefreshTimers(){
   Object.keys(pushRefreshTimers).forEach(k=>{
-    clearTimeout(pushRefreshTimers[k]);
+    const entry=pushRefreshTimers[k];
+    if(entry&&entry.timer!=null)clearTimeout(entry.timer);
     delete pushRefreshTimers[k];
   });
 }
@@ -1141,13 +1170,6 @@ function catchUpAfterWsReconnect(){
   if(S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'&&S.get('spaceId')){
     signedPublicPoll(S.get('spaceId'),false);
   }
-}
-function closeActiveWs(){
-  clearPushRefreshTimers();
-  const prev=ws;
-  ws=null;
-  if(prev){try{prev.close()}catch(e){}}
-  S.set('connected',false);
 }
 function wsConnect(){
   if(ws&&ws.readyState<2)return;
@@ -1236,8 +1258,17 @@ function handleWsMsg(m){
     return;
   }
   if(m.type==='message'){
-    if(m.origin===S.get('agentId')&&!(signedPublicTopic&&m.topic===signedPublicTopic))return;
-    onGossipMessage(m.topic,m.origin,b64d(m.payload));
+    const isSignedPubTopic=!!(signedPublicTopic&&(m.topic===signedPublicTopic||m.topic===SIGNED_PUBLIC_GLOBAL_TOPIC));
+    if(m.origin===S.get('agentId')&&!isSignedPubTopic)return;
+    const decoded=b64d(m.payload);
+    if(isSignedPubTopic&&!decoded){
+      if(m.topic===signedPublicTopic&&S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'){
+        const targetSid=signedPublicSpaceId||S.get('spaceId');
+        if(targetSid)scheduleSignedPublicBackfill(targetSid);
+      }
+      return;
+    }
+    onGossipMessage(m.topic,m.origin,decoded);
     return;
   }
   // ADR 0083: navigate in place + origin banner.
@@ -1361,8 +1392,7 @@ function handleWsPushEvent(m){
     return;
   }
   if(t==='resync'){
-    if(!m.stream||m.stream==='direct.request')schedulePushRefresh('contacts',pollContacts,200);
-    if(!m.stream||m.stream==='group.join_request')schedulePushRefresh('groups',pollGroups,200);
+    schedulePushRefresh('resync',catchUpAfterWsReconnect,200);
   }
 }
 function onGuiShow(m){
@@ -1417,7 +1447,13 @@ function navigate(view,data){
   // Leaving the space view for any non-space view (Home, DMs, admin, …)
   // must drop the group's signed-public gossip subscription — mountSpace
   // only unsubscribes the PREVIOUS topic when another space is mounted.
-  if(view!=='space'&&signedPublicTopic)wsUnsub(signedPublicTopic);
+  if(view!=='space'){
+    if(signedPublicBackfillTimer){clearTimeout(signedPublicBackfillTimer);signedPublicBackfillTimer=null}
+    if(signedPublicTopic){wsUnsub(signedPublicTopic);signedPublicTopic=''}
+    wsUnsub(SIGNED_PUBLIC_GLOBAL_TOPIC);
+    signedPublicSpaceId='';
+    signedPublicGroupId='';
+  }
   hideDetail();
   S.set('view',view);
   if(data)Object.entries(data).forEach(([k,v])=>S.set(k,v));
@@ -3257,6 +3293,9 @@ async function mountSpace(){
   renderSidebar();
   if(signedPublicBackfillTimer){clearTimeout(signedPublicBackfillTimer);signedPublicBackfillTimer=null}
   if(signedPublicTopic){wsUnsub(signedPublicTopic);signedPublicTopic=''}
+  wsUnsub(SIGNED_PUBLIC_GLOBAL_TOPIC);
+  signedPublicSpaceId='';
+  signedPublicGroupId='';
   signedPublicSeen.clear();
   signedPublicIdByKey.clear();
   if(currentSpaceConfidentiality==='signed_public'){
@@ -3265,7 +3304,9 @@ async function mountSpace(){
     if(st&&st.ok&&st.group_id){
       signedPublicTopic='x0x.groups.public.'+st.group_id;
       signedPublicSpaceId=sid;
+      signedPublicGroupId=st.group_id;
       wsSub(signedPublicTopic);
+      wsSub(SIGNED_PUBLIC_GLOBAL_TOPIC);
     }
     currentChannelTopic='';
     signedPublicPoll(sid,true);
@@ -3440,6 +3481,8 @@ async function sendSpaceChatSignedPublic(sid,text,inp){
 }
 
 let signedPublicBackfillTimer=null;
+const SIGNED_PUBLIC_GLOBAL_TOPIC='x0x.groups.public.v1';
+let signedPublicGroupId='';
 let signedPublicTopic='';
 let spaceMountGen=0;
 let signedPublicSpaceId='';
@@ -5385,6 +5428,16 @@ async function mountPeople(){
 function renderPeopleList(){
   const contacts=S.get('contacts')||[];
   const el=document.getElementById('people-list');if(!el)return;
+  const prevBlocked=document.getElementById('blocked-list');
+  const blockedOpen=!!(prevBlocked&&prevBlocked.style&&prevBlocked.style.display==='block');
+  const collapsedUsers=new Set();
+  if(typeof el.querySelectorAll==='function'){
+    el.querySelectorAll('.person-group').forEach(g=>{
+      const uid=g.getAttribute&&g.getAttribute('data-user-id');
+      const list=g.querySelector&&g.querySelector('.person-agents');
+      if(uid&&list&&list.style&&list.style.display==='none')collapsedUsers.add(uid);
+    });
+  }
 
   // Split into active and blocked
   const active=contacts.filter(c=>!isBlockedContact(c));
@@ -5412,13 +5465,13 @@ function renderPeopleList(){
   let h='';
   // User groups
   groups.forEach(group=>{
-    h+=`<div class="person-group">
+    h+=`<div class="person-group" data-user-id="${esc(group.userId)}">
       <div class="person-header" onclick="this.nextElementSibling.style.display=this.nextElementSibling.style.display==='none'?'block':'none'">
         <span style="font-size:16px">&#128100;</span>
         <span class="user-name">User ${short(group.userId,8)}</span>
         <span style="color:var(--tx3);font-size:11px">${group.agents.length} agent${group.agents.length>1?'s':''}</span>
       </div>
-      <div class="person-agents">`;
+      <div class="person-agents" style="display:${collapsedUsers.has(group.userId)?'none':'block'}">`;
     group.agents.forEach(c=>{
       h+=renderAgentRow(c);
     });
@@ -5441,14 +5494,19 @@ function renderPeopleList(){
       <div class="sb-section-title" style="cursor:pointer" onclick="const s=document.getElementById('blocked-list');s.style.display=s.style.display==='none'?'block':'none'">
         <span>Blocked (${blocked.length})</span>
       </div>
-      <div id="blocked-list" style="display:none">`;
+      <div id="blocked-list" style="display:${blockedOpen?'block':'none'}">`;
     blocked.map(c=>({...c,discovered:(S.get('discovered')||[]).find(d=>d.agent_id===c.agent_id)}))
       .sort(comparePeople)
       .forEach(c=>{h+=renderAgentRow(c)});
     h+='</div></div>';
   }
 
+  if(el._lastPeopleHtml===h)return;
+  const scroller=document.getElementById('main');
+  const prevScroll=(scroller&&typeof scroller.scrollTop==='number')?scroller.scrollTop:null;
   el.innerHTML=h;
+  el._lastPeopleHtml=h;
+  if(scroller&&prevScroll!==null)scroller.scrollTop=prevScroll;
 }
 
 function renderAgentRow(c){
@@ -8243,6 +8301,15 @@ async function onGossipMessage(topic,origin,data){
   const sid=S.get('spaceId');
   const chan=S.get('channel')||'general';
 
+  if(signedPublicTopic&&topic===SIGNED_PUBLIC_GLOBAL_TOPIC){
+    const targetSid=signedPublicSpaceId||sid;
+    const gid=data.group_id||'';
+    if(targetSid&&gid&&(gid===signedPublicGroupId||gid===targetSid||signedPublicTopic==='x0x.groups.public.'+gid)){
+      scheduleSignedPublicBackfill(targetSid);
+    }
+    return;
+  }
+
   // SignedPublic push path. Always pinned to #general.
   if(signedPublicTopic && topic===signedPublicTopic && data.signature){
     const targetSid=signedPublicSpaceId||sid;
@@ -8408,7 +8475,6 @@ async function checkNewMachines(){
   }
 }
 
-// Catch-up refresh for the currently visible view (invoked on WS reconnect)
 async function pollAll(){
   if(S.get('view')==='home')pollDash();
   if(S.get('view')==='network')pollNetworkView();
