@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **No duplicate DM dispatch after a receiver stops mid-delivery (#2742):** the durable (v2/v3) receive path now commits the history row before it dispatches to `/direct/events`, `/ws/direct`, webhooks and library subscribers, and dispatches only when the commit inserted the row. Before, dispatch came first, so a receiver killed between the two had delivered a DM with no row and the sender's retry was delivered again; a failed commit had the same effect on every retry. A receiver that stops between the commit and the dispatch now keeps the row and sends no live frame; the retry is acknowledged from the row (#2733) and consumers read the DM from `/history` or `?backfill=N`. The v1 receive path now reads durable history before dispatch, so a v1 retry after a restart or a replay-cache eviction that matches an existing row is acknowledged `Accepted` and not delivered again. A v1 DM that left no history row still depends on the in-memory replay cache. No wire, API or schema change.
+
 ## [0.65.0] - 2026-12-20
 
 ### Breaking and behaviour changes
