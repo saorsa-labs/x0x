@@ -289,6 +289,9 @@ jobs:
       - name: Windows flush-owner acceptance controls
         run: python3 -B scripts/ci/test_windows_flush_acceptance.py -v
 
+      - name: Windows static CRT import check (#2665)
+        run: python3 -B scripts/ci/test_check_windows_pe_imports.py -v
+
       - name: Train bundle skip condition
         run: python3 -B scripts/ci/test_train_bundle_skip.py -v
 
