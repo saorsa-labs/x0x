@@ -29,7 +29,8 @@ states that contract. Decision: D3 of the crate-split plan (9 Dec 2026).
 - `x0x stop` with `--api` or `--dump-request` (or when `x0xd` is absent or older
   than `x0x`, without `--for-good`) stays in the CLI and sends `POST /shutdown`.
   Local `x0x stop [--for-good]` runs `x0xd service stop` so supervisor detection
-  and `--for-good` unloading share `src/lifecycle/service.rs`.
+  and `--for-good` unloading share `src/lifecycle/service.rs`. Both binaries
+  refuse `--for-good` together with `--api`.
 
 ## Finding x0xd
 

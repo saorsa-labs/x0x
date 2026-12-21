@@ -396,7 +396,7 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
         ) {
             let eff = effective_name.as_deref();
             match handover_to_installed_supervisor(eff, Some(&instance_dir)).await? {
-                SupervisorHandover::NotInstalled => {}
+                SupervisorHandover::NotInstalled | SupervisorHandover::StartFailed => {}
                 SupervisorHandover::AlreadyRunning => {
                     if let Some(note) = custom_config_note {
                         eprintln!("{note}");
@@ -488,10 +488,16 @@ async fn wait_for_supervised_reachable(name: Option<&str>, verb: &str) -> Result
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(test, target_os = "linux", target_os = "macos")),
+    allow(dead_code)
+)]
 pub(crate) enum SupervisorHandover {
     NotInstalled,
     AlreadyRunning,
     Started,
+    /// The old daemon is stopped but the supervisor did not start a new one.
+    StartFailed,
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -625,7 +631,7 @@ fn probe_macos_supervisor_with(
     daemon: Option<crate::lifecycle::supervisor::LiveDaemon>,
 ) -> MacosSupervisorDecision {
     use crate::lifecycle::supervisor::{
-        installed_launchd_jobs_in, parse_launchctl_print, LaunchdJobState,
+        installed_launchd_jobs_in, launchctl_domain_missing, parse_launchctl_print, LaunchdJobState,
     };
 
     let Ok(home) = host.home_dir() else {
@@ -639,6 +645,7 @@ fn probe_macos_supervisor_with(
     }
     let uid = host.uid();
     let gui_domain = host.gui_domain();
+    let mut gui_domain_missing = false;
     let states: Vec<(Option<&str>, LaunchdJobState)> = jobs
         .iter()
         .map(|job| {
@@ -648,6 +655,9 @@ fn probe_macos_supervisor_with(
                 match host.run_captured("launchctl", &["print", &target]) {
                     Ok(out) => {
                         let combined = format!("{}{}", out.stdout, out.stderr);
+                        if domain == "gui" && launchctl_domain_missing(&combined, out.success) {
+                            gui_domain_missing = true;
+                        }
                         match parse_launchctl_print(&combined, out.success) {
                             LaunchdJobState::NotLoaded => {}
                             LaunchdJobState::Unknown => unknown = true,
@@ -667,7 +677,27 @@ fn probe_macos_supervisor_with(
             )
         })
         .collect();
+    let loaded = states
+        .iter()
+        .any(|(_, state)| matches!(state, LaunchdJobState::Loaded { .. }));
+    // Without a GUI login (SSH, headless) launchd cannot bootstrap the job.
+    if gui_domain_missing && !loaded {
+        return MacosSupervisorDecision::NotInstalled;
+    }
     decide_macos_supervisor(&jobs, &states, daemon, uid, &gui_domain)
+}
+
+/// Refuse a start that launchd would reject, before anything is stopped.
+#[cfg(any(test, target_os = "macos"))]
+fn preflight_macos_supervisor_start(
+    host: &dyn AutostartHost,
+    start: &LaunchdSupervisorStart,
+) -> Result<()> {
+    host.check_caller()?;
+    if let LaunchdSupervisorStart::Bootstrap { plist, .. } = start {
+        host.check_plist_safe(plist)?;
+    }
+    Ok(())
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -959,7 +989,9 @@ pub(crate) fn has_installed_supervisor(name: Option<&str>, instance_dir: Option<
     }
 }
 
-pub(crate) fn start_installed_supervisor_after_stop(
+/// Check that the installed supervisor may start the daemon, so a caller can
+/// refuse before it stops a healthy one.
+pub(crate) fn preflight_installed_supervisor(
     name: Option<&str>,
     instance_dir: Option<&Path>,
 ) -> Result<()> {
@@ -969,25 +1001,81 @@ pub(crate) fn start_installed_supervisor_after_stop(
         if let MacosSupervisorDecision::Handover { start, .. } =
             probe_macos_supervisor_with(&RealAutostartHost, name, live)
         {
-            execute_macos_supervisor_start(&RealAutostartHost, &start)?;
+            preflight_macos_supervisor_start(&RealAutostartHost, &start)?;
         }
-        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (name, instance_dir);
+    Ok(())
+}
+
+/// Start the installed supervisor once the old daemon is gone. A failure is
+/// reported as [`SupervisorHandover::StartFailed`], never as an error: the
+/// caller has already stopped the daemon and must start one another way.
+pub(crate) fn start_installed_supervisor_after_stop(
+    name: Option<&str>,
+    instance_dir: Option<&Path>,
+) -> SupervisorHandover {
+    #[cfg(target_os = "macos")]
+    {
+        let live = instance_dir.and_then(crate::lifecycle::supervisor::read_live_daemon);
+        start_macos_supervisor_after_stop_with(&RealAutostartHost, name, live)
     }
     #[cfg(target_os = "linux")]
     {
         let lock_pid =
             instance_dir.and_then(crate::lifecycle::supervisor::read_live_lock_holder_pid);
-        if let LinuxSupervisorDecision::Handover { start, .. } =
-            probe_linux_supervisor_with(&RealAutostartHost, name, lock_pid)
-        {
-            execute_linux_supervisor_start(&RealAutostartHost, &start)?;
-        }
-        Ok(())
+        start_linux_supervisor_after_stop_with(&RealAutostartHost, name, lock_pid)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (name, instance_dir);
-        Ok(())
+        SupervisorHandover::NotInstalled
+    }
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+fn supervisor_start_outcome(started: Result<()>) -> SupervisorHandover {
+    match started {
+        Ok(()) => SupervisorHandover::Started,
+        Err(e) => {
+            eprintln!(
+                "warning: the installed service supervisor could not start x0xd: {e:#}\n\
+                 warning: starting x0xd in the background instead; nothing restarts it if it \
+                 exits. Run `x0x doctor` to check the supervisor."
+            );
+            SupervisorHandover::StartFailed
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn start_macos_supervisor_after_stop_with(
+    host: &dyn AutostartHost,
+    name: Option<&str>,
+    live: Option<crate::lifecycle::supervisor::LiveDaemon>,
+) -> SupervisorHandover {
+    match probe_macos_supervisor_with(host, name, live) {
+        MacosSupervisorDecision::NotInstalled => SupervisorHandover::NotInstalled,
+        MacosSupervisorDecision::AlreadySupervised { .. } => SupervisorHandover::AlreadyRunning,
+        MacosSupervisorDecision::Handover { start, .. } => {
+            supervisor_start_outcome(execute_macos_supervisor_start(host, &start))
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn start_linux_supervisor_after_stop_with(
+    host: &dyn AutostartHost,
+    name: Option<&str>,
+    lock_pid: Option<u32>,
+) -> SupervisorHandover {
+    match probe_linux_supervisor_with(host, name, lock_pid) {
+        LinuxSupervisorDecision::NotInstalled => SupervisorHandover::NotInstalled,
+        LinuxSupervisorDecision::AlreadySupervised { .. } => SupervisorHandover::AlreadyRunning,
+        LinuxSupervisorDecision::Handover { start, .. } => {
+            supervisor_start_outcome(execute_linux_supervisor_start(host, &start))
+        }
     }
 }
 
@@ -1450,6 +1538,12 @@ pub async fn stop(name: Option<&str>, api: Option<&str>, for_good: bool, json: b
         OutputFormat::Text
     };
     if api.is_some() {
+        if for_good {
+            anyhow::bail!(
+                "stop --for-good does not manage a daemon specified with --api; it unloads a \
+                 supervisor on this machine. Drop --api, or drop --for-good"
+            );
+        }
         let client = DaemonClient::new(name, api, format)?;
         return crate::cli::commands::lifecycle::stop(&client).await;
     }
@@ -1461,8 +1555,17 @@ pub async fn stop(name: Option<&str>, api: Option<&str>, for_good: bool, json: b
     );
     let old_pid = live_instance_x0xd_pid(&instance_dir);
     let plan = probe_stop_plan_for_host(name, Some(&instance_dir), for_good);
+    execute_stop_plan(&plan, name, &instance_dir, old_pid, format).await
+}
 
-    match &plan {
+async fn execute_stop_plan(
+    plan: &StopPlan,
+    name: Option<&str>,
+    instance_dir: &Path,
+    old_pid: Option<u32>,
+    format: OutputFormat,
+) -> Result<()> {
+    match plan {
         StopPlan::UnloadSupervisorForGood {
             targets,
             reset_failed,
@@ -1483,20 +1586,18 @@ pub async fn stop(name: Option<&str>, api: Option<&str>, for_good: bool, json: b
                 let _ = (targets, reset_failed);
             }
             stop_unsupervised_instance(name, old_pid).await?;
-            let remaining_pid = live_instance_x0xd_pid(&instance_dir);
+            let remaining_pid = live_instance_x0xd_pid(instance_dir);
             wait_for_x0xd_pid_exit(remaining_pid, Duration::from_secs(15)).await?;
-            if let Some(msg) = stop_message_for_plan(&plan, name) {
+            if let Some(msg) = stop_message_for_plan(plan, name) {
                 println!("{msg}");
             }
             Ok(())
         }
         StopPlan::ExternalSupervisorCannotStopForGood { supervisor_kind } => {
-            let client = DaemonClient::new(name, None, format)?;
-            client.ensure_running().await?;
-            crate::cli::commands::lifecycle::request_shutdown(&client).await?;
             anyhow::bail!(
                 "daemon is managed by an external {supervisor_kind} supervisor not installed by \
-                 `x0x autostart`, so it will respawn; stop that service directly to keep it stopped"
+                 `x0x autostart`, which would start it again, so it was left running; stop that \
+                 service directly to keep it stopped"
             );
         }
         StopPlan::PlainShutdown { wait_for_exit } => {
@@ -1506,7 +1607,7 @@ pub async fn stop(name: Option<&str>, api: Option<&str>, for_good: bool, json: b
             if *wait_for_exit {
                 wait_for_x0xd_pid_exit(old_pid, Duration::from_secs(15)).await?;
             }
-            if let Some(msg) = stop_message_for_plan(&plan, name) {
+            if let Some(msg) = stop_message_for_plan(plan, name) {
                 println!("{msg}");
             }
             Ok(())
@@ -1515,7 +1616,7 @@ pub async fn stop(name: Option<&str>, api: Option<&str>, for_good: bool, json: b
             let client = DaemonClient::new(name, None, format)?;
             client.ensure_running().await?;
             crate::cli::commands::lifecycle::request_shutdown(&client).await?;
-            if let Some(msg) = stop_message_for_plan(&plan, name) {
+            if let Some(msg) = stop_message_for_plan(plan, name) {
                 println!("{msg}");
             }
             Ok(())
@@ -1726,7 +1827,7 @@ pub async fn restart(name: Option<&str>) -> Result<()> {
         }
         RestartPlan::HandoverToInstalledSupervisor { .. } => {
             match handover_to_installed_supervisor(name, Some(&instance_dir)).await? {
-                SupervisorHandover::NotInstalled => {
+                SupervisorHandover::NotInstalled | SupervisorHandover::StartFailed => {
                     stop_unsupervised_instance(name, daemon_pid).await?;
                     spawn_background_and_wait_restarted(name).await
                 }
@@ -1753,49 +1854,90 @@ pub async fn restart(name: Option<&str>) -> Result<()> {
     }
 }
 
+/// Move the instance under its installed supervisor, stopping an unsupervised
+/// daemon first. On `NotInstalled` and `StartFailed` no supervisor runs the
+/// daemon, and the caller starts one in the background if none answers.
 pub(crate) async fn handover_to_installed_supervisor(
     name: Option<&str>,
     instance_dir: Option<&Path>,
 ) -> Result<SupervisorHandover> {
     #[cfg(target_os = "macos")]
     {
-        let live = instance_dir.and_then(crate::lifecycle::supervisor::read_live_daemon);
-        match probe_macos_supervisor_with(&RealAutostartHost, name, live) {
-            MacosSupervisorDecision::NotInstalled => Ok(SupervisorHandover::NotInstalled),
-            MacosSupervisorDecision::AlreadySupervised { .. } => {
-                Ok(SupervisorHandover::AlreadyRunning)
-            }
-            MacosSupervisorDecision::Handover {
-                unsupervised_pid, ..
-            } => {
-                stop_unsupervised_instance(name, unsupervised_pid).await?;
-                start_installed_supervisor_after_stop(name, instance_dir)?;
-                Ok(SupervisorHandover::Started)
-            }
-        }
+        let read_live = || instance_dir.and_then(crate::lifecycle::supervisor::read_live_daemon);
+        handover_macos_with(&RealAutostartHost, name, read_live, |pid| {
+            stop_unsupervised_instance(name, pid)
+        })
+        .await
     }
     #[cfg(target_os = "linux")]
     {
-        let lock_pid =
-            instance_dir.and_then(crate::lifecycle::supervisor::read_live_lock_holder_pid);
-        match probe_linux_supervisor_with(&RealAutostartHost, name, lock_pid) {
-            LinuxSupervisorDecision::NotInstalled => Ok(SupervisorHandover::NotInstalled),
-            LinuxSupervisorDecision::AlreadySupervised { .. } => {
-                Ok(SupervisorHandover::AlreadyRunning)
-            }
-            LinuxSupervisorDecision::Handover {
-                unsupervised_pid, ..
-            } => {
-                stop_unsupervised_instance(name, unsupervised_pid).await?;
-                start_installed_supervisor_after_stop(name, instance_dir)?;
-                Ok(SupervisorHandover::Started)
-            }
-        }
+        let read_lock_pid =
+            || instance_dir.and_then(crate::lifecycle::supervisor::read_live_lock_holder_pid);
+        handover_linux_with(&RealAutostartHost, name, read_lock_pid, |pid| {
+            stop_unsupervised_instance(name, pid)
+        })
+        .await
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (name, instance_dir);
         Ok(SupervisorHandover::NotInstalled)
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+async fn handover_macos_with<H, Stopping>(
+    host: &H,
+    name: Option<&str>,
+    read_live: impl Fn() -> Option<crate::lifecycle::supervisor::LiveDaemon>,
+    stop: impl FnOnce(Option<u32>) -> Stopping,
+) -> Result<SupervisorHandover>
+where
+    H: AutostartHost,
+    Stopping: std::future::Future<Output = Result<()>>,
+{
+    match probe_macos_supervisor_with(host, name, read_live()) {
+        MacosSupervisorDecision::NotInstalled => Ok(SupervisorHandover::NotInstalled),
+        MacosSupervisorDecision::AlreadySupervised { .. } => Ok(SupervisorHandover::AlreadyRunning),
+        MacosSupervisorDecision::Handover {
+            unsupervised_pid,
+            start,
+        } => {
+            preflight_macos_supervisor_start(host, &start)?;
+            stop(unsupervised_pid).await?;
+            Ok(start_macos_supervisor_after_stop_with(
+                host,
+                name,
+                read_live(),
+            ))
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+async fn handover_linux_with<H, Stopping>(
+    host: &H,
+    name: Option<&str>,
+    read_lock_pid: impl Fn() -> Option<u32>,
+    stop: impl FnOnce(Option<u32>) -> Stopping,
+) -> Result<SupervisorHandover>
+where
+    H: AutostartHost,
+    Stopping: std::future::Future<Output = Result<()>>,
+{
+    match probe_linux_supervisor_with(host, name, read_lock_pid()) {
+        LinuxSupervisorDecision::NotInstalled => Ok(SupervisorHandover::NotInstalled),
+        LinuxSupervisorDecision::AlreadySupervised { .. } => Ok(SupervisorHandover::AlreadyRunning),
+        LinuxSupervisorDecision::Handover {
+            unsupervised_pid, ..
+        } => {
+            stop(unsupervised_pid).await?;
+            Ok(start_linux_supervisor_after_stop_with(
+                host,
+                name,
+                read_lock_pid(),
+            ))
+        }
     }
 }
 
@@ -5100,6 +5242,7 @@ struct CommandOutcome {
 struct CapturedCommand {
     success: bool,
     stdout: String,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     stderr: String,
 }
 
@@ -5133,6 +5276,12 @@ trait AutostartHost {
     #[cfg(any(test, target_os = "macos"))]
     fn read_plist_json(&self, _path: &Path) -> Option<serde_json::Value> {
         None
+    }
+
+    /// Refuse a caller (root or `sudo`) that cannot manage the user's jobs.
+    #[cfg(any(test, target_os = "macos"))]
+    fn check_caller(&self) -> Result<()> {
+        Ok(())
     }
 
     #[cfg(any(test, target_os = "macos"))]
@@ -5226,6 +5375,11 @@ impl AutostartHost for RealAutostartHost {
             let _ = path;
             None
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_caller(&self) -> Result<()> {
+        refuse_privileged_caller()
     }
 
     #[cfg(any(test, target_os = "macos"))]
@@ -8841,6 +8995,7 @@ mod tests {
         config: std::path::PathBuf,
         uid: u32,
         plist_safe: bool,
+        privileged: bool,
         calls: std::sync::Mutex<Vec<String>>,
         respond: FakeCapturedResponder,
     }
@@ -8852,6 +9007,7 @@ mod tests {
                 config: root.join("config"),
                 uid: 501,
                 plist_safe: true,
+                privileged: false,
                 calls: std::sync::Mutex::new(Vec::new()),
                 respond: Box::new(respond),
             }
@@ -8898,6 +9054,11 @@ mod tests {
         fn read_plist_json(&self, path: &Path) -> Option<serde_json::Value> {
             let bytes = std::fs::read(path).ok()?;
             serde_json::from_slice(&bytes).ok()
+        }
+
+        fn check_caller(&self) -> Result<()> {
+            anyhow::ensure!(!self.privileged, "do not run this with sudo");
+            Ok(())
         }
 
         fn check_plist_safe(&self, path: &Path) -> Result<()> {
@@ -9300,6 +9461,186 @@ mod tests {
                 "systemctl --user start x0xd",
             ]
         );
+        Ok(())
+    }
+
+    fn captured(success: bool, stdout: &str, stderr: &str) -> CapturedCommand {
+        CapturedCommand {
+            success,
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+        }
+    }
+
+    fn write_default_launch_agent(host: &FakeSupervisorHost) -> Result<()> {
+        let dir = host.home.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("com.saorsalabs.x0xd.plist"),
+            serde_json::to_vec(&serde_json::json!({
+                "Label": "com.saorsalabs.x0xd",
+                "ProgramArguments": ["/Users/u/.local/bin/x0xd"],
+            }))?,
+        )?;
+        Ok(())
+    }
+
+    /// Run a macOS handover over a live unsupervised daemon (pid 4242).
+    /// Returns the outcome and whether the daemon was stopped.
+    async fn run_macos_handover(host: &FakeSupervisorHost) -> (Result<SupervisorHandover>, bool) {
+        use crate::lifecycle::supervisor::LiveDaemon;
+
+        let stopped = std::cell::Cell::new(false);
+        let read_live = || {
+            (!stopped.get()).then_some(LiveDaemon {
+                pid: 4242,
+                ppid: Some(1),
+            })
+        };
+        let outcome = handover_macos_with(host, None, read_live, |pid| {
+            assert_eq!(pid, Some(4242));
+            stopped.set(true);
+            async { Ok(()) }
+        })
+        .await;
+        (outcome, stopped.get())
+    }
+
+    #[tokio::test]
+    async fn macos_handover_without_gui_domain_leaves_the_daemon_running() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = FakeSupervisorHost::new(dir.path(), |_, args| match args {
+            ["print", target] if target.starts_with("gui/") => captured(
+                false,
+                "",
+                "Bad request.\nCould not find domain for user gui: 501\n",
+            ),
+            _ => captured(false, "", "Could not find service"),
+        });
+        write_default_launch_agent(&host)?;
+
+        let (outcome, stopped) = run_macos_handover(&host).await;
+        assert_eq!(outcome?, SupervisorHandover::NotInstalled);
+        assert!(!stopped);
+        assert_eq!(
+            host.recorded_calls(),
+            vec![
+                "launchctl print gui/501/com.saorsalabs.x0xd",
+                "launchctl print user/501/com.saorsalabs.x0xd",
+            ]
+        );
+
+        // A job loaded in the user domain can still be started.
+        let dir = tempfile::tempdir()?;
+        let host = FakeSupervisorHost::new(dir.path(), |_, args| match args {
+            ["print", target] if target.starts_with("gui/") => {
+                captured(false, "", "Could not find domain for user gui: 501")
+            }
+            ["print", _] => captured(true, "x = {\n\tstate = not running\n}\n", ""),
+            _ => captured(true, "", ""),
+        });
+        write_default_launch_agent(&host)?;
+        let (outcome, stopped) = run_macos_handover(&host).await;
+        assert_eq!(outcome?, SupervisorHandover::Started);
+        assert!(stopped);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn macos_handover_refuses_unsafe_plist_or_sudo_before_stopping() -> Result<()> {
+        for (plist_safe, privileged, want) in [
+            (false, false, "writable by group or others"),
+            (true, true, "sudo"),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let mut host = FakeSupervisorHost::new(dir.path(), |_, _| {
+                captured(false, "", "Could not find service")
+            });
+            host.plist_safe = plist_safe;
+            host.privileged = privileged;
+            write_default_launch_agent(&host)?;
+
+            let (outcome, stopped) = run_macos_handover(&host).await;
+            let err = outcome.expect_err("unsafe start must be refused");
+            assert!(err.to_string().contains(want), "{err:#}");
+            assert!(!stopped, "the healthy daemon must keep running");
+            assert!(host
+                .recorded_calls()
+                .iter()
+                .all(|call| call.starts_with("launchctl print ")));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handover_reports_start_failed_after_stop_so_callers_spawn() -> Result<()> {
+        // `launchctl disable`d job: print finds no service, bootstrap fails.
+        let dir = tempfile::tempdir()?;
+        let host = FakeSupervisorHost::new(dir.path(), |_, args| match args {
+            ["bootstrap", ..] => captured(false, "", "Bootstrap failed: 5: Input/output error"),
+            _ => captured(false, "", "Could not find service"),
+        });
+        write_default_launch_agent(&host)?;
+        let (outcome, stopped) = run_macos_handover(&host).await;
+        assert_eq!(outcome?, SupervisorHandover::StartFailed);
+        assert!(stopped);
+
+        let dir = tempfile::tempdir()?;
+        let host = FakeSupervisorHost::new(dir.path(), |_, args| {
+            match args {
+            ["--user", "show", ..] => captured(
+                true,
+                "ActiveState=failed\nSubState=failed\nNRestarts=5\nMainPID=0\nUnitFileState=enabled\n",
+                "",
+            ),
+            _ => captured(false, "", "Failed to start x0xd.service"),
+        }
+        });
+        let unit_dir = host.config.join("systemd/user");
+        std::fs::create_dir_all(&unit_dir)?;
+        std::fs::write(
+            unit_dir.join("x0xd.service"),
+            "[Service]\nExecStart=/home/u/.local/bin/x0xd\n",
+        )?;
+        let stopped = std::cell::Cell::new(false);
+        let outcome = handover_linux_with(
+            &host,
+            None,
+            || (!stopped.get()).then_some(5198),
+            |pid| {
+                assert_eq!(pid, Some(5198));
+                stopped.set(true);
+                async { Ok(()) }
+            },
+        )
+        .await?;
+        assert_eq!(outcome, SupervisorHandover::StartFailed);
+        assert!(stopped.get());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_for_good_refuses_api_and_external_supervisors_without_shutdown() -> Result<()> {
+        let err = stop(None, Some("127.0.0.1:9"), true, false)
+            .await
+            .expect_err("--api with --for-good must be refused");
+        assert!(err.to_string().contains("--api"), "{err:#}");
+
+        // The instance does not exist, so any attempt to reach a daemon would
+        // fail with a "not running" error instead of the refusal.
+        let dir = tempfile::tempdir()?;
+        let err = execute_stop_plan(
+            &StopPlan::ExternalSupervisorCannotStopForGood {
+                supervisor_kind: "systemd",
+            },
+            Some("no-such-instance-for-stop-test"),
+            dir.path(),
+            None,
+            OutputFormat::Text,
+        )
+        .await
+        .expect_err("external supervisor must be refused");
+        assert!(err.to_string().contains("left running"), "{err:#}");
         Ok(())
     }
 

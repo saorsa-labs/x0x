@@ -1,9 +1,11 @@
 //! Daemon lifecycle CLI commands.
 //!
-//! `x0x stop` talks to the daemon over HTTP. The other lifecycle commands
-//! run in the sibling `x0xd` (`x0xd service ...`, `x0xd admin ...`) through
-//! the argv, stdout, stderr and exit-code contract in
-//! `docs/x0xd-service-contract.md`. For one release, `instances`,
+//! The lifecycle commands run in the sibling `x0xd` (`x0xd service ...`,
+//! `x0xd admin ...`) through the argv, stdout, stderr and exit-code contract
+//! in `docs/x0xd-service-contract.md`. `x0x stop` runs `x0xd service stop`
+//! for a local instance. It sends `POST /shutdown` itself with `--api` or
+//! `--dump-request`, and, without `--for-good`, when `x0xd` is absent or
+//! older than this `x0x`. For one release, `instances`,
 //! `autostart --remove`, `doctor` and `identity rebuild-revocation-store`
 //! run the built-in code in `lifecycle_fallback.rs` when no usable
 //! `x0xd` is found.

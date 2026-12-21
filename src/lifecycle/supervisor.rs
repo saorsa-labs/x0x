@@ -411,6 +411,13 @@ pub(crate) fn launchd_plist_manages_instance(
     label_matches_x0xd_instance(label, want)
 }
 
+/// Whether `launchctl print <domain>/<uid>/<label>` failed because the domain
+/// itself does not exist, as `gui/<uid>` does not without a GUI login.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn launchctl_domain_missing(output: &str, success: bool) -> bool {
+    !success && output.contains("Could not find domain")
+}
+
 /// Classify combined `launchctl print <domain>/<uid>/<label>` output
 /// (stdout and stderr together) and whether `launchctl` exited `0`.
 #[cfg(any(test, target_os = "macos"))]
@@ -419,7 +426,7 @@ pub(crate) fn parse_launchctl_print(output: &str, success: bool) -> LaunchdJobSt
         // A domain that does not exist (for example `gui/<uid>` in an SSH
         // session) cannot hold the job either.
         return if output.contains("Could not find service")
-            || output.contains("Could not find domain")
+            || launchctl_domain_missing(output, success)
         {
             LaunchdJobState::NotLoaded
         } else {
@@ -456,9 +463,9 @@ pub(crate) fn job_runs_daemon(job_pid: Option<u32>, daemon: LiveDaemon) -> bool 
 }
 
 #[cfg(any(test, target_os = "macos"))]
-fn launchd_bootstrap_hint(job: &LaunchdPlistJob) -> String {
+fn launchd_bootstrap_hint(job: &LaunchdPlistJob, x0x: &str) -> String {
     if job.label == AUTOSTART_LAUNCHD_LABEL {
-        "x0x autostart".to_string()
+        format!("{x0x} autostart")
     } else {
         format!("launchctl bootstrap gui/$(id -u) {}", job.path.display())
     }
@@ -478,13 +485,15 @@ fn fix_order<'a>(
 
 /// Evaluate the macOS supervisor state of one instance from the launchd
 /// job files on disk that manage it, each job's loaded state (same order),
-/// and the live daemon. Pure, so every state is unit-testable without
+/// and the live daemon. `instance` is the instance name (`None` is the
+/// default instance). Pure, so every state is unit-testable without
 /// touching launchd. Always returns `ok` or `warn` (never `fail`).
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn evaluate_launchd_supervisor(
     jobs: &[LaunchdPlistJob],
     states: &[LaunchdJobState],
     daemon: Option<LiveDaemon>,
+    instance: Option<&str>,
 ) -> DoctorCheck {
     let daemon_json = daemon.map(|d| d.pid);
     if jobs.is_empty() {
@@ -590,14 +599,18 @@ pub(crate) fn evaluate_launchd_supervisor(
         .map(|(job, state)| describe(job, state))
         .collect::<Vec<_>>()
         .join("; ");
+    let x0x = match instance {
+        Some(name) => format!("x0x --name {name}"),
+        None => "x0x".to_string(),
+    };
     let fix = fix_order(jobs, states)
         .into_iter()
         .map(|(job, state)| match (state, daemon) {
             (LaunchdJobState::NotLoaded, Some(_)) => {
-                format!("x0x stop && {}", launchd_bootstrap_hint(job))
+                format!("{x0x} stop && {}", launchd_bootstrap_hint(job, &x0x))
             }
-            (LaunchdJobState::NotLoaded, None) => launchd_bootstrap_hint(job),
-            (_, Some(_)) => "x0x start".to_string(),
+            (LaunchdJobState::NotLoaded, None) => launchd_bootstrap_hint(job, &x0x),
+            (_, Some(_)) => format!("{x0x} start"),
             (_, None) => format!("launchctl kickstart gui/$(id -u)/{}", job.label),
         })
         .next()
@@ -863,7 +876,12 @@ fn probe_macos_supervisor(instance_dir: Option<&Path>) -> DoctorCheck {
     };
     let jobs = installed_launchd_jobs(want);
     if jobs.is_empty() {
-        return evaluate_launchd_supervisor(&[], &[], instance_dir.and_then(read_live_daemon));
+        return evaluate_launchd_supervisor(
+            &[],
+            &[],
+            instance_dir.and_then(read_live_daemon),
+            want,
+        );
     }
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
@@ -871,7 +889,12 @@ fn probe_macos_supervisor(instance_dir: Option<&Path>) -> DoctorCheck {
         .iter()
         .map(|job| launchd_job_state(uid, &job.label))
         .collect();
-    evaluate_launchd_supervisor(&jobs, &states, instance_dir.and_then(read_live_daemon))
+    evaluate_launchd_supervisor(
+        &jobs,
+        &states,
+        instance_dir.and_then(read_live_daemon),
+        want,
+    )
 }
 
 #[cfg(test)]
@@ -1176,6 +1199,7 @@ mod launchd_tests {
             &[job("com.saorsa.x0xd")],
             &[LaunchdJobState::NotLoaded],
             daemon(4242, 1),
+            None,
         );
         assert_eq!(c.status, Warn, "{c:?}");
         for needle in [
@@ -1199,6 +1223,7 @@ mod launchd_tests {
             &[job("com.saorsalabs.x0xd")],
             &[LaunchdJobState::NotLoaded],
             daemon(77, 1),
+            None,
         );
         assert_eq!(c.status, Warn);
         assert!(
@@ -1214,6 +1239,7 @@ mod launchd_tests {
             &[job("com.saorsalabs.x0xd")],
             &[loaded(Some(5128), "running")],
             daemon(5128, 1),
+            None,
         );
         assert_eq!(c.status, Ok, "{c:?}");
         assert!(c.detail.contains("supervised by launchd"), "{}", c.detail);
@@ -1227,6 +1253,7 @@ mod launchd_tests {
             &[job("com.saorsalabs.x0xd")],
             &[loaded(Some(900), "running")],
             daemon(950, 900),
+            None,
         );
         assert_eq!(c.status, Ok, "{c:?}");
         assert!(c.detail.contains("via job process 900"), "{}", c.detail);
@@ -1238,6 +1265,7 @@ mod launchd_tests {
             &[job("com.saorsalabs.x0xd")],
             &[loaded(Some(600), "running")],
             daemon(700, 1),
+            None,
         );
         assert_eq!(c.status, Warn, "{c:?}");
         assert!(c.detail.contains("pid 700"), "{}", c.detail);
@@ -1258,6 +1286,7 @@ mod launchd_tests {
             &[job("com.saorsalabs.x0xd")],
             &[loaded(None, "not running")],
             daemon(700, 1),
+            None,
         );
         assert_eq!(c.status, Warn, "{c:?}");
         assert!(
@@ -1271,8 +1300,39 @@ mod launchd_tests {
     }
 
     #[test]
+    fn issue2367_fix_hints_name_the_instance() {
+        for (instance, x0x) in [(None, "x0x"), (Some("alice"), "x0x --name alice")] {
+            for (state, live, fix) in [
+                (
+                    loaded(None, "not running"),
+                    daemon(700, 1),
+                    format!("Fix: {x0x} start"),
+                ),
+                (
+                    LaunchdJobState::NotLoaded,
+                    daemon(700, 1),
+                    format!("Fix: {x0x} stop && {x0x} autostart"),
+                ),
+                (
+                    LaunchdJobState::NotLoaded,
+                    None,
+                    format!("Fix: {x0x} autostart"),
+                ),
+            ] {
+                let c = evaluate_launchd_supervisor(
+                    &[job("com.saorsalabs.x0xd")],
+                    &[state],
+                    live,
+                    instance,
+                );
+                assert!(c.detail.ends_with(&fix), "want {fix:?} in {}", c.detail);
+            }
+        }
+    }
+
+    #[test]
     fn issue2367_no_plist_is_not_installed_ok() {
-        let running = evaluate_launchd_supervisor(&[], &[], daemon(321, 1));
+        let running = evaluate_launchd_supervisor(&[], &[], daemon(321, 1), None);
         assert_eq!(running.status, Ok);
         assert!(running.detail.starts_with("no x0xd LaunchAgent installed"));
         assert!(
@@ -1281,7 +1341,7 @@ mod launchd_tests {
             running.detail
         );
         assert_eq!(state_of(&running), "not_installed");
-        let stopped = evaluate_launchd_supervisor(&[], &[], None);
+        let stopped = evaluate_launchd_supervisor(&[], &[], None, None);
         assert_eq!(stopped.status, Ok);
         assert_eq!(stopped.detail, "no x0xd LaunchAgent installed");
     }
@@ -1289,8 +1349,12 @@ mod launchd_tests {
     #[test]
     fn issue2367_unknown_launchd_state_is_skipped_not_warned() {
         for states in [vec![LaunchdJobState::Unknown], vec![]] {
-            let c =
-                evaluate_launchd_supervisor(&[job("com.saorsalabs.x0xd")], &states, daemon(5, 1));
+            let c = evaluate_launchd_supervisor(
+                &[job("com.saorsalabs.x0xd")],
+                &states,
+                daemon(5, 1),
+                None,
+            );
             assert_eq!(c.status, Ok, "{c:?}");
             assert!(c
                 .detail
@@ -1306,12 +1370,14 @@ mod launchd_tests {
             &jobs,
             &[LaunchdJobState::NotLoaded, loaded(Some(42), "running")],
             daemon(42, 1),
+            None,
         );
         assert_eq!(c.status, Ok, "{c:?}");
         let c = evaluate_launchd_supervisor(
             &jobs,
             &[LaunchdJobState::NotLoaded, LaunchdJobState::NotLoaded],
             daemon(42, 1),
+            None,
         );
         assert_eq!(c.status, Warn, "{c:?}");
         assert!(c
@@ -1328,6 +1394,7 @@ mod launchd_tests {
             &[job("com.saorsalabs.x0xd")],
             &[LaunchdJobState::NotLoaded],
             None,
+            None,
         );
         assert_eq!(not_loaded.status, Warn);
         assert!(
@@ -1340,6 +1407,7 @@ mod launchd_tests {
         let loaded_idle = evaluate_launchd_supervisor(
             &[job("com.saorsalabs.x0xd")],
             &[loaded(None, "not running")],
+            None,
             None,
         );
         assert_eq!(loaded_idle.status, Warn);

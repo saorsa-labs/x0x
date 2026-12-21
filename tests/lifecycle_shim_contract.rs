@@ -92,6 +92,23 @@ fn text(bytes: &[u8]) -> String {
 }
 
 #[test]
+fn stop_for_good_with_api_is_refused_before_anything_runs() {
+    let fixture = Fixture::new(true);
+    let out = fixture.run(
+        &["--api", "127.0.0.1:9", "stop", "--for-good"],
+        &current_probe_line(),
+        &[],
+    );
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("--for-good does not manage a daemon specified with --api"),
+        "{stderr}"
+    );
+    assert_eq!(fixture.recorded_argv(), None);
+}
+
+#[test]
 fn every_shimmed_command_maps_to_its_x0xd_argv() {
     let fixture = Fixture::new(true);
     let cli = format!("--cli={}", fixture.x0x.display());

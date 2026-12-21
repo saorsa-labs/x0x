@@ -3741,6 +3741,12 @@ async fn run(
         Commands::Start { config, foreground } => {
             return commands::lifecycle::start(name, config.as_deref(), *foreground).await;
         }
+        Commands::Stop { for_good: true } if api.is_some() => {
+            anyhow::bail!(
+                "x0x stop --for-good does not manage a daemon specified with --api; it unloads a \
+                 supervisor on this machine. Drop --api, or drop --for-good"
+            );
+        }
         Commands::Stop { for_good } if !dump_request && api.is_none() => {
             return commands::lifecycle::stop_local(name, format, *for_good).await;
         }

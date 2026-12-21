@@ -314,7 +314,7 @@ impl DaemonControl for LocalDaemon {
         )
         .await?
         {
-            daemon::SupervisorHandover::NotInstalled => {}
+            daemon::SupervisorHandover::NotInstalled | daemon::SupervisorHandover::StartFailed => {}
             daemon::SupervisorHandover::AlreadyRunning | daemon::SupervisorHandover::Started => {
                 if self.answers_within(DAEMON_START_TIMEOUT).await {
                     return Ok(());
@@ -349,6 +349,12 @@ impl DaemonControl for LocalDaemon {
                 .and_then(daemon::respawns_after_exit)
         };
         let strategy = choose_setup_restart_strategy(has_supervisor, respawns);
+        if strategy == SetupRestartStrategy::InstalledSupervisor {
+            daemon::preflight_installed_supervisor(
+                self.instance.as_deref(),
+                instance_dir.as_deref(),
+            )?;
+        }
         let uptime_before = uptime_secs(&old).await;
         let asked = Instant::now();
         lifecycle::request_shutdown(&old)
@@ -359,16 +365,23 @@ impl DaemonControl for LocalDaemon {
         match strategy {
             SetupRestartStrategy::InstalledSupervisor => {
                 daemon::wait_for_x0xd_pid_exit(old_pid, DAEMON_STOP_TIMEOUT).await?;
-                daemon::start_installed_supervisor_after_stop(
+                match daemon::start_installed_supervisor_after_stop(
                     self.instance.as_deref(),
                     instance_dir.as_deref(),
-                )?;
-                if self.answers_within(DAEMON_START_TIMEOUT).await {
-                    return Ok(());
+                ) {
+                    daemon::SupervisorHandover::NotInstalled
+                    | daemon::SupervisorHandover::StartFailed => {}
+                    daemon::SupervisorHandover::AlreadyRunning
+                    | daemon::SupervisorHandover::Started => {
+                        if self.answers_within(DAEMON_START_TIMEOUT).await {
+                            return Ok(());
+                        }
+                        return Err(self.not_back(
+                            "the daemon was restarted through the service manager but does not \
+                             answer.",
+                        ));
+                    }
                 }
-                return Err(self.not_back(
-                    "the daemon was restarted through the service manager but does not answer.",
-                ));
             }
             SetupRestartStrategy::PassiveRespawnThenSpawn => {
                 // A daemon under a service manager comes back by itself. Starting a

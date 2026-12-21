@@ -316,8 +316,11 @@ esac
                 calls.read_text(encoding="utf-8").splitlines(),
                 ["--name alice autostart"],
             )
+            calls = systemctl_calls.read_text(encoding="utf-8").splitlines()
+            query = "--user show x0xd -p MainPID"
+            self.assertIn(query, calls, "the unit must be checked after it starts")
             self.assertEqual(
-                systemctl_calls.read_text(encoding="utf-8").splitlines(),
+                [call for call in calls if call != query],
                 ["--user start x0xd"],
             )
             self.assertEqual(
@@ -2535,7 +2538,9 @@ exit 0
             )
         else:
             active_state = "active" if supervised_pid is not None else "inactive"
-            main_pid = supervised_pid if supervised_pid is not None else 0
+            main_pid = tmp / "unit-main-pid"
+            main_pid.write_text(str(supervised_pid or 0), encoding="utf-8")
+            started_pid = write_lock_pid if write_lock_pid is not None else "0"
             fail_marker = tmp / "systemctl-failed-once"
             first_fail_block = (
                 f"""if [ ! -f "{fail_marker}" ]; then
@@ -2549,17 +2554,20 @@ exit 0
             write_executable(
                 fake_bin / "systemctl",
                 f"""#!/usr/bin/env sh
-printf 'systemctl:%s\\n' "$*" >> "{events}"
 case "$*" in
     "--user show x0xd"*)
-        printf 'ActiveState={active_state}\\nMainPID={main_pid}\\n'
+        printf 'ActiveState={active_state}\\nMainPID=%s\\n' "$(cat "{main_pid}")"
         exit 0
         ;;
+esac
+printf 'systemctl:%s\\n' "$*" >> "{events}"
+case "$*" in
     "--user reset-failed x0xd")
         exit 0
         ;;
     "--user start x0xd"|"--user restart x0xd")
         {first_fail_block}
+        printf '%s' "{started_pid}" > "{main_pid}"
         "$HOME/.local/bin/x0xd"
         exit 0
         ;;
@@ -2599,7 +2607,12 @@ esac
         }
 
     def _run_installer(
-        self, tmp: Path, paths: dict[str, Path], args: list[str]
+        self,
+        tmp: Path,
+        paths: dict[str, Path],
+        args: list[str],
+        *,
+        install_sh: Path = INSTALL_SH,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.pop("XDG_CONFIG_HOME", None)
@@ -2613,7 +2626,7 @@ esac
             }
         )
         return subprocess.run(
-            ["sh", str(INSTALL_SH), *args],
+            ["sh", str(install_sh), *args],
             cwd=ROOT,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -2621,6 +2634,73 @@ esac
             capture_output=True,
             timeout=20,
         )
+
+    def _install_over_holder_in_unrelated_service(
+        self, tmp: Path, *, environ: bytes, holder_stops: bool
+    ) -> tuple[subprocess.CompletedProcess[str], list[str], bool]:
+        """Run `--autostart` on Linux while the lock holder looks supervised
+        but is not the MainPID of the user unit x0xd. The installer reads a
+        copy of /proc, so the test also runs on macOS."""
+        holder = subprocess.Popen(["sleep", "60"])
+        try:
+            paths = self._prepare_fixture(
+                tmp,
+                os_name="Linux",
+                # A new x0xd that finds the lock held exits without writing it.
+                write_lock_pid="7373" if holder_stops else None,
+                stop_kills_pid=holder.pid if holder_stops else None,
+            )
+            proc_dir = tmp / "proc" / str(holder.pid)
+            proc_dir.mkdir(parents=True)
+            (proc_dir / "environ").write_bytes(environ)
+            (proc_dir / "cgroup").write_text(
+                "0::/user.slice/user-501.slice/user@501.service/app.slice/terminal.service\n",
+                encoding="utf-8",
+            )
+            install_sh = tmp / "install.sh"
+            install_sh.write_text(
+                INSTALL_SH.read_text(encoding="utf-8").replace("/proc/", f"{tmp}/proc/"),
+                encoding="utf-8",
+            )
+            instance_dir = paths["data_home"] / "x0x"
+            instance_dir.mkdir(parents=True)
+            (instance_dir / "instance.lock").write_text(str(holder.pid), encoding="utf-8")
+
+            result = self._run_installer(tmp, paths, ["--autostart"], install_sh=install_sh)
+            if holder_stops:
+                holder.wait(timeout=5)
+            stopped = holder.poll() is not None
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait(timeout=5)
+        self.assertFalse(paths["nohup_calls"].exists())
+        return result, paths["events"].read_text(encoding="utf-8").splitlines(), stopped
+
+    def test_linux_autostart_stops_holder_supervised_by_an_unrelated_service(self) -> None:
+        for environ in (b"INVOCATION_ID=0123456789abcdef\0", b"X0X_SUPERVISED=1\0"):
+            with self.subTest(environ=environ), tempfile.TemporaryDirectory() as tmpdir:
+                result, events, stopped = self._install_over_holder_in_unrelated_service(
+                    Path(tmpdir), environ=environ, holder_stops=True
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(stopped, "the old lock holder must be stopped")
+                self.assertEqual(
+                    events,
+                    ["x0x:autostart", "x0x:stop", "systemctl:--user restart x0xd", "x0xd:"],
+                )
+                self.assertIn("  PID:      7373\n", result.stdout)
+
+    def test_linux_autostart_fails_when_the_old_holder_keeps_the_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, events, stopped = self._install_over_holder_in_unrelated_service(
+                Path(tmpdir), environ=b"X0X_SUPERVISED=1\0", holder_stops=False
+            )
+            self.assertFalse(stopped)
+            self.assertIn("x0x:stop", events)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("x0xd.service did not take over", result.stderr)
+            self.assertNotIn("x0x is running", result.stdout)
 
     def test_macos_autostart_uses_launchd_without_nohup_and_reads_or_omits_pid(self) -> None:
         for lock_pid in ("4242", None):

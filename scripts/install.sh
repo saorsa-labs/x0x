@@ -843,6 +843,31 @@ instance_daemon_running() {
     return 1
 }
 
+# Whether the systemd user unit x0xd runs the process that holds instance.lock.
+user_unit_owns_lock() {
+    OWN_PID=$(read_instance_lock_pid || true)
+    [ -n "$OWN_PID" ] || return 1
+    UNIT_MAIN_PID=$(systemctl --user show x0xd -p MainPID 2>/dev/null | awk -F= '$1 == "MainPID" {print $2; exit}')
+    [ "$UNIT_MAIN_PID" = "$OWN_PID" ]
+}
+
+# `systemctl start` returns before a Type=simple unit takes instance.lock.
+# Fails when another live process still holds the lock after the wait.
+wait_for_user_unit_lock() {
+    LOCK_TRIES=0
+    while ! user_unit_owns_lock; do
+        if [ "$LOCK_TRIES" -ge 15 ]; then
+            [ -n "$OWN_PID" ] || return 0
+            if kill -0 "$OWN_PID" 2>/dev/null || [ -d "/proc/$OWN_PID" ]; then
+                return 1
+            fi
+            return 0
+        fi
+        sleep 1
+        LOCK_TRIES=$((LOCK_TRIES + 1))
+    done
+}
+
 instance_daemon_supervised() {
     SUP_PID=$(read_instance_lock_pid || true)
     if [ -n "$SUP_PID" ] && ! kill -0 "$SUP_PID" 2>/dev/null; then
@@ -1373,13 +1398,26 @@ if [ "$AUTOSTART" = true ]; then
                 ;;
             Linux)
                 if command -v systemctl >/dev/null 2>&1; then
+                    UNIT_VERB=start
                     if [ "$PRE_SUPERVISED" = true ]; then
-                        systemctl --user restart x0xd || AUTOSTART_RC=$?
-                    else
-                        systemctl --user start x0xd || {
-                            systemctl --user reset-failed x0xd >/dev/null 2>&1 || true
-                            systemctl --user start x0xd || AUTOSTART_RC=$?
-                        }
+                        UNIT_VERB=restart
+                        # X0X_SUPERVISED or INVOCATION_ID can come from an
+                        # unrelated service. Only the unit's own process may
+                        # keep the lock across the restart.
+                        if ! user_unit_owns_lock; then
+                            stop_running_daemon_with_fallback
+                        fi
+                    fi
+                    systemctl --user "$UNIT_VERB" x0xd || {
+                        systemctl --user reset-failed x0xd >/dev/null 2>&1 || true
+                        systemctl --user "$UNIT_VERB" x0xd || AUTOSTART_RC=$?
+                    }
+                    if [ "$AUTOSTART_RC" -eq 0 ] && ! wait_for_user_unit_lock; then
+                        echo "Error: x0xd.service did not take over: x0xd (pid $OWN_PID) still holds $INSTANCE_DIR/instance.lock." >&2
+                        echo "  The new binaries are installed, but that process may still run the old one." >&2
+                        echo "  Stop it and whatever service starts it, then run:" >&2
+                        echo "    systemctl --user reset-failed x0xd; systemctl --user restart x0xd" >&2
+                        exit 1
                     fi
                 else
                     AUTOSTART_RC=127
