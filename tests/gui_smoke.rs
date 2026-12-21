@@ -2181,3 +2181,279 @@ function makeEl(id=''){
 "#,
     );
 }
+
+/// Regression test for #2388: outbound DMs record and display delivery state
+/// (`sending`, `queued`, `delivered`, `ack_unknown`, `expired`, `failed`)
+/// across `sendDm()`, `hydrateDm()` reconciliation, `localStorage` persistence,
+/// legacy back-compat, and `pollAll()` refresh.
+#[test]
+fn gui_dm_delivery_state_tracks_send_hydration_and_polling() {
+    run_gui_node_behavior(
+        "gui_dm_delivery_state_tracks_send_hydration_and_polling",
+        r#"
+(async () => {
+  const vm=require('node:vm');
+  const assert=require('node:assert/strict');
+  const fs=require('node:fs');
+  const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+  const m=html.match(/<script>([\s\S]*?)<\/script>/);
+  assert(m,'GUI HTML must contain an inline <script>');
+  const script=m[1].split('// Apply theme on startup')[0];
+
+  const storage=new Map();
+  const makeEl=()=>({
+    innerHTML:'',value:'',checked:false,textContent:'',className:'',style:{},
+    scrollTop:0,scrollHeight:0,clientHeight:0,children:[],
+    appendChild(c){this.children.push(c);this.innerHTML+=(c.innerHTML||'');return c;},
+    focus(){},addEventListener(){},removeEventListener(){},querySelector:()=>null,querySelectorAll:()=>[],
+    setAttribute(){},getAttribute:()=>null,classList:{add(){},remove(){},toggle(){},contains:()=>false},
+  });
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl());return els.get(id);};
+  const ctx=vm.createContext({
+    console,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){},
+    URL,URLSearchParams,TextEncoder,TextDecoder,Uint8Array,ArrayBuffer,
+    localStorage:{
+      getItem:k=>storage.has(k)?storage.get(k):null,
+      setItem:(k,v)=>storage.set(k,String(v)),
+      removeItem:k=>storage.delete(k),
+    },
+    sessionStorage:{getItem:()=>null,setItem(){},removeItem(){}},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:''},
+    history:{replaceState(){}},
+    navigator:{clipboard:{writeText:async()=>{}}},
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    matchMedia:()=>({matches:false,addEventListener(){}}),addEventListener(){},
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+
+  const S=vm.runInContext('S',ctx);
+  const LS=vm.runInContext('LS',ctx);
+  const dmHistory=vm.runInContext('dmHistory',ctx);
+  const ME='00'.repeat(32);
+  const ALICE='aa'.repeat(32);
+  S.set('agentId',ME);
+  S.set('view','dm');
+  S.set('dmTarget',ALICE);
+  ctx.renderSidebar=()=>{};
+  const toasts=[];
+  ctx.toast=(msg,kind)=>toasts.push({msg,kind});
+
+  const dmBox=getEl('dm-msgs');
+  const dmIn=getEl('dm-in');
+
+  // Legacy entry without state + inbound message must render cleanly with no dm-state badge.
+  dmHistory[ALICE]=[
+    {text:'legacy outbound',sender_name:'Me',sender_id:ME,timestamp:900,own:true},
+    {text:'hello from alice',sender_name:'Alice',sender_id:ALICE,timestamp:950,own:false},
+  ];
+  ctx.rerenderDmIfActive(ALICE);
+  assert(!dmBox.innerHTML.includes('data-delivery-state'),'legacy and inbound bubbles must not show delivery state');
+
+  // Space channel own bubble must not show DM delivery state even if state is set.
+  const spaceBox=makeEl();
+  ctx.appendChatMsg(spaceBox,{text:'in space',sender_name:'Me',sender_id:ME,timestamp:960,own:true,state:'queued'},'space-1');
+  assert(!spaceBox.innerHTML.includes('data-delivery-state'),'space messages must not render DM delivery state');
+
+  let nextSendHandler=null;
+  let historyCalls=0;
+  let historyRows=[];
+  ctx.api=async(path,opt)=>{
+    if(path==='/direct/send')return nextSendHandler(JSON.parse(opt.body));
+    if(path.startsWith('/history?')){historyCalls++;return {ok:true,records:historyRows};}
+    return {ok:true};
+  };
+
+  // 1. Queued send: shows 'sending' in flight, then transitions to 'queued' on 202.
+  let resolveQueued;
+  const queuedPromise=new Promise(r=>{resolveQueued=r;});
+  let sentQueuedPayload=null;
+  nextSendHandler=body=>{sentQueuedPayload=body.payload;return queuedPromise;};
+  dmIn.value='offline hello';
+  const send1=ctx.sendDm();
+  const qMsg=dmHistory[ALICE].find(x=>x.text==='offline hello');
+  assert.equal(qMsg.state,'sending','in-flight DM starts in sending state');
+  assert(dmBox.innerHTML.includes('data-delivery-state="sending"'),'DOM renders sending badge in flight');
+  resolveQueued({ok:true,outcome:'queued',logical_id:'log-1',request_id:'req-1'});
+  await send1;
+  assert.equal(qMsg.state,'queued','202 outcome=queued transitions bubble to queued');
+  assert.equal(qMsg.logical_id,'log-1');
+  assert.equal(qMsg.request_id,'req-1');
+  assert(dmBox.innerHTML.includes('data-delivery-state="queued"'),'DOM renders queued badge');
+  assert.equal(LS.get('dm_'+ALICE,[]).find(x=>x.text==='offline hello').state,'queued','localStorage persists queued state');
+
+  // 2. Synchronous 200 OK send transitions directly to 'delivered'.
+  nextSendHandler=async()=>({ok:true,request_id:'req-2'});
+  dmIn.value='sync hello';
+  await ctx.sendDm();
+  const dMsg=dmHistory[ALICE].find(x=>x.text==='sync hello');
+  assert.equal(dMsg.state,'delivered','200 OK send transitions to delivered');
+  assert(dmBox.innerHTML.includes('data-delivery-state="delivered"'),'DOM renders delivered badge');
+
+  // 3. Error response marks bubble 'failed' with escaped state_error tooltip.
+  nextSendHandler=async()=>({_http_ok:false,ok:false,error:'peer <unreachable>'});
+  dmIn.value='bad hello';
+  await ctx.sendDm();
+  const fMsg=dmHistory[ALICE].find(x=>x.text==='bad hello');
+  assert.equal(fMsg.state,'failed','error response transitions bubble to failed');
+  assert(dmBox.innerHTML.includes('data-delivery-state="failed"'),'DOM renders failed badge');
+  assert(dmBox.innerHTML.includes('peer &lt;unreachable&gt;'),'state_error tooltip is HTML-escaped');
+
+  // 4. Thrown transport error also marks bubble 'failed' instead of sticking in 'sending'.
+  nextSendHandler=async()=>{throw new Error('socket reset');};
+  dmIn.value='throw hello';
+  await ctx.sendDm();
+  assert.equal(dmHistory[ALICE].find(x=>x.text==='throw hello').state,'failed','thrown fetch transitions to failed');
+
+  // 5. hydrateDm reconciles pending -> queued, then updates already-hydrated msg_id to delivered,
+  //    and never regresses delivered back to queued.
+  const expPayload=Buffer.from(JSON.stringify({text:'will expire',sender_name:'Me',ts:2000})).toString('base64');
+  const unkPayload=Buffer.from(JSON.stringify({text:'ack unk',sender_name:'Me',ts:2100})).toString('base64');
+  historyRows=[
+    {msg_id:'m-unk',direction:'Outbound',author_agent:ME,sent_at_ms:2100,payload:unkPayload,delivery_state:'ack_unknown'},
+    {msg_id:'m-exp',direction:'Outbound',author_agent:ME,sent_at_ms:2000,payload:expPayload,delivery_state:'pending'},
+    {msg_id:'m-q1',direction:'Outbound',author_agent:ME,sent_at_ms:qMsg.timestamp,payload:sentQueuedPayload,delivery_state:'pending'},
+  ];
+  await ctx.hydrateDm(ALICE);
+  assert.equal(qMsg.msg_id,'m-q1','queued DM adopted history msg_id');
+  assert.equal(qMsg.state,'queued','pending history state maps cleanly to queued');
+  assert.equal(dmHistory[ALICE].find(x=>x.msg_id==='m-exp').state,'queued');
+  assert.equal(dmHistory[ALICE].find(x=>x.msg_id==='m-unk').state,'ack_unknown');
+  assert(dmBox.innerHTML.includes('data-delivery-state="ack_unknown"'),'DOM renders ack_unknown badge');
+
+  // 6. pollAll refreshes open DM view when unsettled messages exist and updates them to delivered/expired.
+  historyCalls=0;
+  historyRows=[
+    {msg_id:'m-unk',direction:'Outbound',author_agent:ME,sent_at_ms:2100,payload:unkPayload,delivery_state:'delivered'},
+    {msg_id:'m-exp',direction:'Outbound',author_agent:ME,sent_at_ms:2000,payload:expPayload,delivery_state:'expired'},
+    {msg_id:'m-q1',direction:'Outbound',author_agent:ME,sent_at_ms:qMsg.timestamp,payload:sentQueuedPayload,delivery_state:'delivered'},
+  ];
+  await ctx.pollAll();
+  // Allow the unawaited hydrateDm inside pollAll to finish.
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(historyCalls,1,'pollAll refreshes /history when unsettled DMs exist');
+  assert.equal(qMsg.state,'delivered','hydrated queued DM updated to delivered in place');
+  assert.equal(dmHistory[ALICE].find(x=>x.msg_id==='m-exp').state,'expired','hydrated queued DM updated to expired in place');
+  assert.equal(dmHistory[ALICE].find(x=>x.msg_id==='m-unk').state,'delivered','ack_unknown updated to delivered');
+  assert(dmBox.innerHTML.includes('data-delivery-state="expired"'),'DOM renders expired badge');
+
+  // Stale pending row must never regress delivered back to queued.
+  historyRows=[
+    {msg_id:'m-q1',direction:'Outbound',author_agent:ME,sent_at_ms:qMsg.timestamp,payload:sentQueuedPayload,delivery_state:'pending'},
+  ];
+  await ctx.hydrateDm(ALICE);
+  assert.equal(qMsg.state,'delivered','delivered state must not regress to queued on stale read');
+
+  // Stale pending row must never regress expired or ack_unknown back to queued.
+  const unk2Payload=Buffer.from(JSON.stringify({text:'ack unk 2',sender_name:'Me',ts:2200})).toString('base64');
+  historyRows=[
+    {msg_id:'m-unk2',direction:'Outbound',author_agent:ME,sent_at_ms:2200,payload:unk2Payload,delivery_state:'ack_unknown'},
+  ];
+  await ctx.hydrateDm(ALICE);
+  historyRows=[
+    {msg_id:'m-exp',direction:'Outbound',author_agent:ME,sent_at_ms:2000,payload:expPayload,delivery_state:'pending'},
+    {msg_id:'m-unk2',direction:'Outbound',author_agent:ME,sent_at_ms:2200,payload:unk2Payload,delivery_state:'pending'},
+  ];
+  await ctx.hydrateDm(ALICE);
+  assert.equal(dmHistory[ALICE].find(x=>x.msg_id==='m-exp').state,'expired','expired must not regress to queued on stale read');
+  assert.equal(dmHistory[ALICE].find(x=>x.msg_id==='m-unk2').state,'ack_unknown','ack_unknown must not regress to queued on stale read');
+  historyRows=[{msg_id:'m-unk2',direction:'Outbound',author_agent:ME,sent_at_ms:2200,payload:unk2Payload,delivery_state:'delivered'}];
+  await ctx.hydrateDm(ALICE);
+
+  // In-flight send error must not clobber a message that hydrateDm already moved to queued.
+  let resolveErrSend,errPayload;
+  const errPromise=new Promise(r=>{resolveErrSend=r;});
+  nextSendHandler=body=>{errPayload=body.payload;return errPromise;};
+  dmIn.value='race error';
+  const raceSend=ctx.sendDm();
+  const raceMsg=dmHistory[ALICE].find(x=>x.text==='race error');
+  historyRows=[{msg_id:'m-race',direction:'Outbound',author_agent:ME,sent_at_ms:raceMsg.timestamp,payload:errPayload,delivery_state:'pending'}];
+  await ctx.hydrateDm(ALICE);
+  assert.equal(raceMsg.state,'queued','hydrate moved in-flight row to queued');
+  resolveErrSend({_http_ok:false,ok:false,error:'timeout'});
+  await raceSend;
+  assert.equal(raceMsg.state,'queued','late send error must not clobber queued to failed');
+  historyRows=[{msg_id:'m-race',direction:'Outbound',author_agent:ME,sent_at_ms:raceMsg.timestamp,payload:errPayload,delivery_state:'delivered'}];
+  await ctx.hydrateDm(ALICE);
+
+  // In-flight send error must not clobber a message that hydrateDm already moved to ack_unknown,
+  // and pollAll must continue polling /history so a late ACK settles it to delivered.
+  let resolveAckErrSend,ackErrPayload;
+  const ackErrPromise=new Promise(r=>{resolveAckErrSend=r;});
+  nextSendHandler=body=>{ackErrPayload=body.payload;return ackErrPromise;};
+  dmIn.value='race ack_unknown error';
+  const raceAckSend=ctx.sendDm();
+  const raceAckMsg=dmHistory[ALICE].find(x=>x.text==='race ack_unknown error');
+  historyRows=[{msg_id:'m-race-ack',direction:'Outbound',author_agent:ME,sent_at_ms:raceAckMsg.timestamp,payload:ackErrPayload,delivery_state:'ack_unknown'}];
+  await ctx.hydrateDm(ALICE);
+  assert.equal(raceAckMsg.msg_id,'m-race-ack','hydrate adopted msg_id for in-flight ack_unknown row');
+  assert.equal(raceAckMsg.state,'ack_unknown','hydrate moved in-flight row to ack_unknown');
+  resolveAckErrSend({_http_ok:false,ok:false,error:'proxy reset'});
+  await raceAckSend;
+  assert.equal(raceAckMsg.state,'ack_unknown','late send error must not clobber ack_unknown to failed');
+  historyCalls=0;
+  historyRows=[{msg_id:'m-race-ack',direction:'Outbound',author_agent:ME,sent_at_ms:raceAckMsg.timestamp,payload:ackErrPayload,delivery_state:'delivered'}];
+  await ctx.pollAll();
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(historyCalls,1,'pollAll keeps polling /history while ack_unknown is unsettled');
+  assert.equal(raceAckMsg.state,'delivered','ack_unknown recovers to delivered after late send error');
+
+  // Recent unmatched failed send heals via pollAll when daemon actually persisted it.
+  let healPayload;
+  nextSendHandler=async body=>{healPayload=body.payload;return {_http_ok:false,ok:false,error:'gateway timeout'};};
+  dmIn.value='heal me';
+  await ctx.sendDm();
+  const healMsg=dmHistory[ALICE].find(x=>x.text==='heal me');
+  assert.equal(healMsg.state,'failed');
+  historyCalls=0;
+  historyRows=[{msg_id:'m-heal',direction:'Outbound',author_agent:ME,sent_at_ms:healMsg.timestamp,payload:healPayload,delivery_state:'delivered'}];
+  await ctx.pollAll();
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(historyCalls,1,'pollAll checks /history for recent unmatched failed send');
+  assert.equal(healMsg.state,'delivered','false failed send recovered to delivered from /history');
+
+  // Orphaned pre-reload sending entry (not in dmSendingInFlight and absent from /history) fails cleanly.
+  dmHistory[ALICE].push({text:'orphan reload',sender_name:'Me',sender_id:ME,timestamp:100,own:true,state:'sending'});
+  historyRows=[];
+  await ctx.hydrateDm(ALICE);
+  assert.equal(dmHistory[ALICE].find(x=>x.text==='orphan reload').state,'failed','orphaned pre-reload sending transitions to failed');
+
+  // Age out unmatched client-only failed sends (>60s) and verify pollAll makes zero /history calls.
+  dmHistory[ALICE].forEach(x=>{if(x.state==='failed'&&!x.msg_id)x.timestamp=100;});
+  historyCalls=0;
+  await ctx.pollAll();
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(historyCalls,0,'pollAll skips /history when all outbound DMs are settled');
+
+  // Durable 504: HTTP error carrying outcome 'ack_unknown' is unconfirmed, not failed.
+  nextSendHandler=async()=>({_http_ok:false,_http_status:504,ok:false,error:'timeout',outcome:'ack_unknown',logical_id:'log-504'});
+  dmIn.value='timed out';
+  await ctx.sendDm();
+  const tMsg=dmHistory[ALICE].find(x=>x.text==='timed out');
+  assert.equal(tMsg.state,'ack_unknown','durable 504 outcome=ack_unknown shows unconfirmed, not failed');
+  assert.equal(tMsg.logical_id,'log-504','durable 504 keeps logical_id');
+  assert(dmBox.innerHTML.includes('data-delivery-state="ack_unknown"'),'DOM renders ack_unknown badge for durable 504');
+  assert(toasts.some(x=>x.kind==='warning'&&x.msg.startsWith('Delivery unconfirmed')),'durable 504 toasts unconfirmed');
+  // History can still settle an unconfirmed send to delivered.
+  historyRows=[{msg_id:'m-504',direction:'Outbound',author_agent:ME,sent_at_ms:tMsg.timestamp,payload:tMsg.pk?undefined:undefined,delivery_state:'delivered'}];
+  tMsg.msg_id='m-504';
+  await ctx.hydrateDm(ALICE);
+  assert.equal(tMsg.state,'delivered','ack_unknown from durable 504 later settles to delivered');
+
+  // Raw 'pending' stored on a bubble is treated as queued by the transition rules.
+  assert.equal(vm.runInContext("dmStateAllows('pending','delivered',true)",ctx),true,'raw pending behaves as queued');
+  assert.equal(vm.runInContext("dmStateAllows('pending','queued',true)",ctx),false,'pending and queued are the same state');
+  assert.equal(vm.runInContext("dmStateAllows('ack_unknown','failed',false)",ctx),false,'client send error cannot clobber ack_unknown to failed');
+  assert.equal(vm.runInContext("dmStateAllows('ack_unknown','failed',true)",ctx),true,'history authority can move ack_unknown to failed');
+
+  console.log('PASS gui_dm_delivery_state_tracks_send_hydration_and_polling');
+})();
+"#,
+    );
+}

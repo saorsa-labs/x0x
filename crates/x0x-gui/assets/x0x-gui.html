@@ -178,6 +178,12 @@ tr:hover td{background:rgba(255,255,255,.01)}
 .chat-msg .meta .who.trusted{color:var(--gn)}
 .chat-msg .meta .who.known{color:var(--am)}
 .chat-msg .meta .who.unknown{color:var(--tx3)}
+.chat-msg .meta .dm-state{font-size:10px;padding:0 5px;border-radius:3px;font-weight:500}
+.chat-msg .meta .dm-state-sending{color:var(--tx3);background:var(--bg3)}
+.chat-msg .meta .dm-state-queued{color:var(--am);background:var(--am-dim)}
+.chat-msg .meta .dm-state-delivered{color:var(--gn);background:var(--gn-dim)}
+.chat-msg .meta .dm-state-ack_unknown{color:var(--tx2);background:var(--bg3)}
+.chat-msg .meta .dm-state-expired,.chat-msg .meta .dm-state-failed{color:var(--rd);background:var(--rd-dim)}
 .chat-msg .body{color:var(--tx);word-break:break-word;margin-top:1px}
 .chat-msg.system .body{color:var(--tx3);font-style:italic;font-size:12px}
 .chat-input{display:flex;gap:var(--sp2);padding-top:var(--sp3);border-top:1px solid var(--bd)}
@@ -3549,10 +3555,16 @@ function appendChatMsg(container,m,spaceId){
     '<button class="rxn'+(users.includes(me)?' mine':'')+'" onclick="toggleReaction(\''+escJs(chatKey)+'\',\''+escJs(msgId)+'\',\''+escJs(emoji)+'\')">'+esc(emoji)+'<span class="cnt">'+users.length+'</span></button>'
   ).join('')+'</div>':'';
 
+  const dmState=(isOwn&&!spaceId)?normalizeDmDeliveryState(m.state):null;
+  const dmStateLabel=dmState?dmDeliveryStateLabel(dmState):'';
+  const dmStateTitle=dmState&&m.state_error?(' title="'+esc(m.state_error)+'"'):'';
+  const dmStateHtml=dmStateLabel?'<span class="dm-state dm-state-'+dmState+'" data-delivery-state="'+dmState+'"'+dmStateTitle+'>'+esc(dmStateLabel)+'</span>':'';
+
   d.innerHTML=`${actionsHtml}${quoteHtml}<div class="meta">
     <span class="who ${tclass}">${isOwn?'you':esc(m.sender_name||short(m.sender_id))}</span>
     ${!isOwn&&trust?'<span class="trust trust-'+tnorm+'" style="font-size:8px;padding:0 4px">'+esc(typeof formatTrust==='function'?formatTrust(trust):trust)+'</span>':''}
     <span>${fmtTime(m.timestamp)}</span>
+    ${dmStateHtml}
     ${isBroadcast?'<span style="font-size:10px;color:var(--tx3);margin-left:4px">replied in thread</span>':''}
   </div>
   <div class="body">${bodyText}</div>
@@ -4900,12 +4912,61 @@ function mountDm(){
   hydrateDm(target).catch(()=>{});
 }
 
+function normalizeDmDeliveryState(raw){
+  if(typeof raw!=='string')return null;
+  const s=raw.trim().toLowerCase();
+  if(s==='pending'||s==='queued')return 'queued';
+  if(s==='sending'||s==='delivered'||s==='ack_unknown'||s==='expired'||s==='failed')return s;
+  return null;
+}
+function dmDeliveryStateLabel(state){
+  switch(state){
+    case 'sending':return 'Sending…';
+    case 'queued':return 'Queued';
+    case 'delivered':return 'Delivered';
+    case 'ack_unknown':return 'Sent (unconfirmed)';
+    case 'expired':return 'Expired';
+    case 'failed':return 'Failed';
+    default:return '';
+  }
+}
+function rerenderDmIfActive(target){
+  if(S.get('view')==='dm'&&S.get('dmTarget')===target){
+    const el=document.getElementById('dm-msgs');
+    if(el)rerenderPreservingScroll(el,c=>(dmHistory[target]||[]).forEach(m=>appendChatMsg(c,m)));
+  }
+}
+const dmSendingInFlight=new Set();
+function dmStateAllows(prev,next,fromHistory){
+  prev=normalizeDmDeliveryState(prev)||prev;
+  if(!next||prev===next)return false;
+  if(!prev)return true;
+  if(prev==='delivered'||next==='sending')return false;
+  if(prev==='sending')return true;
+  if(prev==='failed')return !!fromHistory;
+  if(prev==='expired')return next==='delivered';
+  if(prev==='ack_unknown')return next==='delivered'||next==='expired'||(!!fromHistory&&next==='failed');
+  if(prev==='queued')return next==='ack_unknown'||next==='delivered'||next==='expired'||(!!fromHistory&&next==='failed');
+  return false;
+}
+function updateDmMsgState(target,msg,state,extra){
+  const next=normalizeDmDeliveryState(state);
+  if(!dmStateAllows(msg.state,next,false))return;
+  msg.state=next;
+  if(extra&&extra.logical_id)msg.logical_id=extra.logical_id;
+  if(extra&&extra.request_id)msg.request_id=extra.request_id;
+  if(extra&&extra.state_error)msg.state_error=extra.state_error;
+  else delete msg.state_error;
+  if(dmHistory[target])LS.set('dm_'+target,dmHistory[target]);
+  rerenderDmIfActive(target);
+}
 async function sendDm(){
   const target=S.get('dmTarget');
   const inp=document.getElementById('dm-in');
   const t=inp.value.trim();if(!t||!target)return;
   const name=LS.get('display_name','')||short(S.get('agentId'));
-  const payload=u8encode(JSON.stringify({text:t,sender_name:name,ts:Date.now()}));
+  const now=Date.now();
+  const payload=u8encode(JSON.stringify({text:t,sender_name:name,ts:now}));
   const ackBox=document.getElementById('dm-require-ack');
   const body={agent_id:target,payload};
   // ADR 0030 §4: require_gossip_ack was removed from /direct/send and now
@@ -4914,19 +4975,40 @@ async function sendDm(){
   // this used to request. The checkbox keeps its remaining job, the
   // post-send liveness probe.
   if(ackBox&&ackBox.checked){body.require_ack_ms=5000}
-  const resp=await api('/direct/send',{method:'POST',body:JSON.stringify(body)});
+  const msg={text:t,sender_name:name,sender_id:S.get('agentId'),timestamp:now,own:true,pk:dmPk(S.get('agentId')||'',payload),state:'sending'};
+  dmSendingInFlight.add(msg);
+  addDmMsg(target,msg);
+  inp.value='';inp.focus();
+  let resp;
+  try{
+    resp=await api('/direct/send',{method:'POST',body:JSON.stringify(body)});
+  }catch(e){
+    resp={_http_ok:false,ok:false,error:e&&e.message?e.message:'network error'};
+  }finally{
+    dmSendingInFlight.delete(msg);
+  }
   if(!resp||resp._http_ok===false||resp.ok===false){
-    toast('Send failed: '+dmSendError(resp),'error');
+    const err=dmSendError(resp);
+    // #1109: a durable send that ran out of its ACK budget answers an HTTP
+    // error with outcome "ack_unknown": the recipient may hold the message,
+    // so show it as unconfirmed, not failed (history records ack_unknown too).
+    if(resp&&normalizeDmDeliveryState(resp.outcome)==='ack_unknown'){
+      updateDmMsgState(target,msg,'ack_unknown',{logical_id:resp.logical_id,request_id:resp.request_id,state_error:err});
+      toast('Delivery unconfirmed: '+err,'warning');
+      return;
+    }
+    updateDmMsgState(target,msg,'failed',{state_error:err});
+    toast('Send failed: '+err,'error');
     inp.focus();
     return;
   }
-  const msg={text:t,sender_name:name,sender_id:S.get('agentId'),timestamp:Date.now(),own:true,pk:dmPk(S.get('agentId')||'',payload)};
-  addDmMsg(target,msg);
-  inp.value='';inp.focus();
   if(resp&&resp.outcome==='queued'){
+    updateDmMsgState(target,msg,'queued',{logical_id:resp.logical_id,request_id:resp.request_id});
     toast('Message queued — will retry for up to 24 h','info');
     return;
   }
+  const outcomeState=normalizeDmDeliveryState(resp&&resp.outcome);
+  updateDmMsgState(target,msg,outcomeState||'delivered',{logical_id:resp&&resp.logical_id,request_id:resp&&resp.request_id});
   if(body.require_ack_ms&&resp&&resp.require_ack){
     const a=resp.require_ack;
     if(a.ok){
@@ -4984,13 +5066,35 @@ async function hydrateDm(target){
   if(!dmHistory[target])dmHistory[target]=LS.get('dm_'+target,[]);
   const arr=dmHistory[target];let ch=false,domChanged=false;
   for(const row of rows){
-    if(!row||!row.msg_id||arr.some(x=>x&&x.msg_id===row.msg_id))continue;
+    if(!row||!row.msg_id)continue;
+    const out=String(row.direction).toLowerCase()==='outbound';
+    const rowState=out?normalizeDmDeliveryState(row.delivery_state):null;
+    const byId=arr.find(x=>x&&x.msg_id===row.msg_id);
+    if(byId){
+      if(rowState&&dmStateAllows(byId.state,rowState,true)){
+        byId.state=rowState;delete byId.state_error;ch=true;domChanged=true;
+      }
+      continue;
+    }
     const d=decodeDirectMessagePayload(row.payload);if(!d)continue;
-    const out=String(row.direction).toLowerCase()==='outbound',sender=out?me:(row.author_agent||target),pk=dmPk(sender,row.payload);
+    const sender=out?me:(row.author_agent||target),pk=dmPk(sender,row.payload);
     const ts=typeof d.ts==='number'?d.ts:row.sent_at_ms,tol=out||typeof d.ts!=='number'?5000:0;
     const ex=arr.find(x=>x&&!x.msg_id&&(x.pk?x.pk===pk:x.text===d.text&&!!x.own===out&&Math.abs((x.timestamp||0)-ts)<=tol));
-    if(ex){ex.msg_id=row.msg_id;ex.pk=pk;ch=true;continue}
-    arr.push({text:d.text,sender_name:d.sender_name||(out?(LS.get('display_name','')||short(me)):short(sender)),sender_id:sender,timestamp:ts,own:out,msg_id:row.msg_id,pk});ch=true;domChanged=true;
+    if(ex){
+      ex.msg_id=row.msg_id;ex.pk=pk;ch=true;
+      if(rowState&&dmStateAllows(ex.state,rowState,true)){
+        ex.state=rowState;delete ex.state_error;domChanged=true;
+      }
+      continue;
+    }
+    const item={text:d.text,sender_name:d.sender_name||(out?(LS.get('display_name','')||short(me)):short(sender)),sender_id:sender,timestamp:ts,own:out,msg_id:row.msg_id,pk};
+    if(rowState)item.state=rowState;
+    arr.push(item);ch=true;domChanged=true;
+  }
+  for(const x of arr){
+    if(x&&x.own&&x.state==='sending'&&!dmSendingInFlight.has(x)){
+      x.state='failed';x.state_error='Send interrupted before confirmation';ch=true;domChanged=true;
+    }
   }
   if(!ch)return;
   arr.sort((a,b)=>(a.timestamp||0)-(b.timestamp||0));
@@ -8157,6 +8261,10 @@ async function checkNewMachines(){
 async function pollAll(){
   if(S.get('view')==='home')pollDash();
   if(S.get('view')==='network')pollNetworkView();
+  if(S.get('view')==='dm'&&S.get('dmTarget')){
+    const t=S.get('dmTarget'),h=dmHistory[t]||[],now=Date.now();
+    if(h.some(m=>m&&m.own&&(m.state==='queued'||m.state==='sending'||m.state==='ack_unknown'||(m.state==='failed'&&!m.msg_id&&now-(m.timestamp||0)<60000))))hydrateDm(t).catch(()=>{});
+  }
   if(S.get('view')==='space'&&S.get('spaceApp')==='board')pollBoard();
   if(S.get('view')==='space'&&S.get('spaceApp')==='files')pollTransfers();
 }
