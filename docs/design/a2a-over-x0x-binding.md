@@ -1,8 +1,8 @@
 # A2A-over-x0x Transport Binding
 
-> **Status:** Unary packet 1 implemented; streaming, push and large-artifact
-> sections remain design sketches, not implemented binding guarantees.
-> **Date:** 2026-06-15
+> **Status:** Unary (§4), streaming/resubscribe (§5), and push notifications
+> (§6) implemented; large-artifact transfer (§7) remains a design sketch.
+> **Date:** 2026-12-21
 > **Relates to:** A2A spec §5 (Protocol Binding Requirements) and §12 (Custom
 > Binding Guidelines); `x0x-transport-protocol-id.md`; `a2a-agent-card-adapter.md`.
 
@@ -90,31 +90,59 @@ A2A client                                   A2A server (x0x agent)
 - Max payload: 16 MB per `MAX_DIRECT_PAYLOAD_SIZE`; the larger-artifact mapping
   in §7 remains a future binding design.
 
-## 5. Streaming (message/stream) — future increment
+## 5. Streaming (`message/stream`, `tasks/resubscribe`)
 
 A2A streaming yields a sequence of `Task` / `statusUpdate` / `artifactUpdate`
-events. Over x0x:
+events. Over x0x (same `x0xBinding: "a2a/1"` version, no new capability bit):
 
-- Open with a `request` DM carrying the A2A `message/stream` call and
-  `"stream": true`.
-- Server emits a sequence of `RawQuicAcked` DMs, each
-  `{ corrId, kind:"stream", seq:N, jsonrpc:{ <event> } }`, terminated by
-  `{ corrId, kind:"stream-end", seq:N+1 }`.
-- `seq` gives ordering/gap detection; `RawQuicAcked` gives reliability. This is
-  the x0x equivalent of A2A's SSE event stream.
+- Open with a `request` DM carrying `message/stream` (or `tasks/resubscribe`
+  with optional `afterSeq`) and optional additive `"stream": true` and
+  `"taskId": "<id>"` envelope members.
+- Server validates `DirectMessage.verified == true` and binds the created task
+  to the authenticated originating `AgentId`. `tasks/resubscribe` refuses any
+  peer other than the task owner with JSON-RPC `-32005`.
+- Server emits ordered `RawQuicAcked`-preferred DMs with
+  `{ "x0xBinding": "a2a/1", "corrId": "...", "kind": "stream", "seq": N, "taskId": "...", "jsonrpc": { "jsonrpc": "2.0", "result": <event>, "id": "..." } }`,
+  terminated by `kind: "stream-end"` at `seq: next_seq`.
+- Dropping an open client `A2aEventStream` sends a best-effort
+  `kind: "stream-cancel"` DM; the server cancels only if the verified sender
+  owns that subscription.
+- Clients reorder out-of-order frames within a bounded window (`64`), ignore
+  duplicate/refused frames without advancing state, and detect gaps.
+- Compatibility: v0.65/v0.66 peers skip unknown `kind` values and ignore unknown
+  optional JSON members (`seq`, `stream`, `taskId`). An old server without a
+  `message/stream` handler returns `-32601` (or times out), surfaced with
+  `BindingError::should_fallback_to_tasks_get()`.
+- All stream/push envelopes classify as `protocol/a2a` (`Ephemeral`) in DM
+  history so they do not pollute chat transcripts.
 
-## 6. Push notifications (long-running tasks, disconnected client) — future increment
+## 6. Push notifications (long-running tasks, disconnected client)
 
-A2A push config (`CreateTaskPushNotificationConfig`, …) maps to a **gossip
-topic** instead of a webhook URL:
+Push configuration CRUD (`tasks/pushNotificationConfig/{set,get,delete}`) is
+authorized strictly for the verified task owner (`-32005` otherwise). Secret
+`authentication.credentials` are redacted in `set`/`get` responses.
 
-- Client creates a config whose "endpoint" is an x0x topic
-  `a2a.push.<taskId>` (and optionally an `AgentId` to DM).
-- Server publishes `statusUpdate`/`artifactUpdate` to that topic; the client
-  `subscribe()`s. Works even when the client is behind NAT and not directly
-  reachable — the gossip mesh delivers.
-- Authenticity: push events are signed by the server agent; client verifies via
-  `/agent/verify`.
+Supported targets in `src/a2a/push.rs`:
+
+- **x0x direct push** (`x0x://agent/<64-hex-id>` or `x0x://agent/<card-link>`):
+  target MUST equal the authenticated task owner to prevent DM amplification.
+  Delivered as `kind: "push"` carrying an ML-DSA-65 signed `SignedPushPayload`.
+- **x0x gossip topic push** (`x0x://topic/a2a.push.<taskId>[.<subtopic>]`):
+  scoped strictly under `a2a.push.<taskId>` so callers cannot inject arbitrary
+  internal x0x topics. Carries the same signed `SignedPushPayload`.
+- **Webhook callback** (`https://...`): SSRF-guarded against loopback, private,
+  link-local, multicast, CGNAT, documentation, reserved, IPv4-mapped/NAT64/6to4/
+  Teredo-embedded addresses, `localhost`/`*.localhost`/`*.local`, embedded
+  credentials, and non-HTTPS schemes (loopback HTTP requires explicit
+  `PushPolicy::allow_insecure_loopback = true`, default `false`). Uses a
+  no-redirect `reqwest::Client` with DNS-time SSRF validation. Attaches
+  `X-X0x-Agent-Id`, `X-X0x-Agent-Public-Key`, `X-X0x-Timestamp`,
+  `X-X0x-Signature` (ML-DSA-65), optional `X-A2A-Notification-Token`, and
+  optional `Authorization: Bearer` / `X-A2A-Hmac-Signature`.
+
+Authenticity: `SignedPushPayload` is signed under domain `x0x-a2a-push-v1\0`
+over canonical sorted-key JSON and verified against the sender's ML-DSA-65
+public key and `AgentId` binding.
 
 ## 7. Large artifacts — future increment
 
@@ -138,17 +166,18 @@ KvStore API. Keeps the control path small and reuses replicated storage.
 | Need | Existing x0x surface |
 |------|----------------------|
 | Send request/response/stream | `POST /direct/send` (`recipient_id`, `payload`), `RawQuicAcked` path |
-| Receive | `GET /direct/events` (SSE) / `recv_direct_annotated()` |
-| Push fan-out | gossip `publish`/`subscribe` |
+| Receive | `GET /direct/events` (SSE), `GET /events` (SSE: `a2a.stream`, `a2a.stream_end`, `a2a.push`), `GET /ws` |
+| Push fan-out | DM push (`kind: "push"`), gossip `a2a.push.<taskId>`, SSRF-guarded webhook |
 | Large artifacts | KvStore (`/stores`, CardStore) |
-| Sender authenticity | `DirectMessage.verified` + `trust_decision`; `/agent/verify` |
+| Sender authenticity | `DirectMessage.verified` + `trust_decision`; ML-DSA-65 `SignedPushPayload`; `/agent/verify` |
 | Connection | `POST /agents/connect` |
 
-`src/a2a/binding.rs` implements the envelope codec and unary correlation in
-§4. Streaming/sequence bookkeeping, push notifications and large-artifact
-transfer in §5-7 are not implemented by packet 1; its served Agent Card keeps
-`streaming` and `pushNotifications` false. The existing transport surfaces in
-the table do not themselves establish those later binding contracts.
+`src/a2a/binding.rs` and `src/a2a/push.rs` implement §4–§6; `src/server/a2a_events.rs`
+bridges verified inbound stream and push envelopes to local SSE (`GET /events`)
+and WebSocket (`GET /ws`) clients with no polling loops. The served Agent Card
+at `GET /.well-known/agent-card.json` advertises `capabilities.streaming: true`
+and `capabilities.pushNotifications: true`. Large-artifact transfer (§7)
+remains a future increment.
 
 ## 10. Open questions
 

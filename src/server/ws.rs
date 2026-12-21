@@ -411,6 +411,15 @@ enum WsOutbound {
     /// #2157: a verified problem-report bundle arrived over direct messaging.
     #[serde(rename = "system.report_received")]
     SystemReportReceived { data: serde_json::Value },
+    /// Verified A2A-over-x0x streamed task event.
+    #[serde(rename = "a2a.stream")]
+    A2aStream { data: serde_json::Value },
+    /// Verified A2A-over-x0x stream-end marker.
+    #[serde(rename = "a2a.stream_end")]
+    A2aStreamEnd { data: serde_json::Value },
+    /// Verified A2A-over-x0x signed push notification.
+    #[serde(rename = "a2a.push")]
+    A2aPush { data: serde_json::Value },
     /// #2359: a queued durable direct send expired past `deliver_until_ms`.
     #[serde(rename = "direct_send.expired")]
     DirectSendExpired { data: serde_json::Value },
@@ -1516,6 +1525,15 @@ fn spawn_navigation_forwarder(
                         }
                         super::report::REPORT_RECEIVED_EVENT => {
                             WsOutbound::SystemReportReceived { data: event.data }
+                        }
+                        super::a2a_events::A2A_STREAM_EVENT => {
+                            WsOutbound::A2aStream { data: event.data }
+                        }
+                        super::a2a_events::A2A_STREAM_END_EVENT => {
+                            WsOutbound::A2aStreamEnd { data: event.data }
+                        }
+                        super::a2a_events::A2A_PUSH_EVENT => {
+                            WsOutbound::A2aPush { data: event.data }
                         }
                         super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT => {
                             WsOutbound::DirectSendExpired { data: event.data }

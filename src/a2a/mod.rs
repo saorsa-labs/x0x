@@ -7,14 +7,16 @@
 //! This is the *discovery* half of A2A interop (ADR-0017,
 //! `docs/design/a2a-agent-card-adapter.md`). The *delivery* half — the
 //! A2A-over-x0x message binding — lives in the `binding` submodule (issue #112):
-//! increment 1 ships the envelope codec + unary request/response
-//! correlation; streaming, push notifications, and large artifacts are
-//! later increments, so `capabilities.streaming` / `pushNotifications`
-//! stay `false` until those land.
+//! unary request/response correlation, streaming (`message/stream`,
+//! `tasks/resubscribe`), and signed push notification config CRUD live in
+//! `binding` and `push`, so `capabilities.streaming` and
+//! `capabilities.pushNotifications` are advertised as `true`.
 
-/// A2A-over-x0x transport binding (issue #112): envelope codec + unary
-/// request/response over the DM channel.
+/// A2A-over-x0x transport binding (issue #112): envelope codec, unary RPC,
+/// streaming, and push notification config handling over the DM channel.
 pub mod binding;
+/// A2A-over-x0x push notification config, SSRF validation, signing, and delivery.
+pub mod push;
 
 use crate::groups::card::AgentCard;
 use serde::{Deserialize, Serialize};
@@ -230,9 +232,8 @@ pub fn a2a_card_from(card: &AgentCard, ctx: &A2aContext) -> A2aAgentCard {
         skills,
         security_schemes,
         capabilities: A2aCapabilities {
-            // Flipped on when the A2A-over-x0x binding (follow-up) ships.
-            streaming: false,
-            push_notifications: false,
+            streaming: true,
+            push_notifications: true,
         },
         default_input_modes: default_modes(),
         default_output_modes: default_modes(),
@@ -316,14 +317,12 @@ mod tests {
     }
 
     #[test]
-    fn capability_flags_stay_disabled_until_streaming_and_push_ship() {
-        // Issue #112 increment 1 lands the unary binding only — the served
-        // card MUST stay honest: streaming / push are not implemented.
+    fn capability_flags_advertise_streaming_and_push() {
         let kp = AgentKeypair::generate().expect("kp");
         let card = signed_card(&kp);
         let a2a = a2a_card_from(&card, &ctx(false));
-        assert!(!a2a.capabilities.streaming);
-        assert!(!a2a.capabilities.push_notifications);
+        assert!(a2a.capabilities.streaming);
+        assert!(a2a.capabilities.push_notifications);
     }
 
     #[test]

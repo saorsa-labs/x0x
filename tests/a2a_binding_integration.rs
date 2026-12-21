@@ -16,8 +16,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use x0x::a2a::binding::{
-    BindingConfig, BindingError, BindingSession, JsonRpcError, JSONRPC_METHOD_NOT_FOUND,
+    A2aLocalEvent, BindingConfig, BindingError, BindingSession, JsonRpcError, A2A_UNAUTHORIZED,
+    JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,
 };
+use x0x::a2a::push::{PushAuthenticationInfo, PushNotificationConfig};
 use x0x::network::NetworkConfig;
 use x0x::{Agent, DiscoveredAgent};
 
@@ -88,7 +90,10 @@ async fn create_loopback_test_agent(
 }
 
 struct BindingPair {
+    alice_id: x0x::identity::AgentId,
     bob_id: x0x::identity::AgentId,
+    bob: Arc<Agent>,
+    bob_addr: std::net::SocketAddr,
     alice_session: Arc<BindingSession>,
     bob_session: Arc<BindingSession>,
 }
@@ -189,7 +194,10 @@ async fn setup_pair(
     ));
 
     Ok(BindingPair {
+        alice_id: alice.agent_id(),
         bob_id: bob.agent_id(),
+        bob,
+        bob_addr,
         alice_session,
         bob_session,
     })
@@ -517,5 +525,366 @@ async fn concurrent_calls_do_not_cross_correlation() -> Result<(), Box<dyn std::
     }
     assert_eq!(completed, 16);
     assert_eq!(pair.alice_session.in_flight_len(), 0);
+    Ok(())
+}
+
+async fn connect_third_agent_to_bob(
+    temp_dir: &TempDir,
+    bob: &Arc<Agent>,
+    bob_addr: std::net::SocketAddr,
+) -> Result<(x0x::identity::AgentId, Arc<BindingSession>), Box<dyn std::error::Error>> {
+    let charlie = create_loopback_test_agent(temp_dir, "charlie").await?;
+    charlie.join_network().await?;
+    let charlie = Arc::new(charlie);
+    let charlie_net = charlie.network().expect("charlie network").clone();
+    let bob_net = bob.network().expect("bob network").clone();
+    let charlie_addr = normalize_loopback(charlie_net.bound_addr().await.expect("charlie bound"));
+    let charlie_peer = ant_quic::PeerId(charlie.machine_id().0);
+    let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+
+    let mut last_err = None;
+    let connected = loop {
+        match charlie_net.connect_addr(bob_addr).await {
+            Ok(peer) => break peer,
+            Err(err) => {
+                if last_err.is_some() {
+                    return Err(Box::new(err));
+                }
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    };
+    assert_eq!(connected.0, bob.machine_id().0);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if charlie_net.is_connected(&bob_peer).await && bob_net.is_connected(&charlie_peer).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(charlie_net.is_connected(&bob_peer).await);
+    assert!(bob_net.is_connected(&charlie_peer).await);
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("epoch")
+        .as_secs();
+    charlie
+        .insert_discovered_agent_for_testing(discovered_agent(bob, bob_addr, now_secs))
+        .await;
+    bob.insert_discovered_agent_for_testing(discovered_agent(&charlie, charlie_addr, now_secs))
+        .await;
+    charlie
+        .set_contact_trusted_for_testing(bob.agent_id())
+        .await;
+    bob.set_contact_trusted_for_testing(charlie.agent_id())
+        .await;
+    charlie
+        .direct_messaging()
+        .mark_connected(bob.agent_id(), bob.machine_id())
+        .await;
+    bob.direct_messaging()
+        .mark_connected(charlie.agent_id(), charlie.machine_id())
+        .await;
+
+    let session = Arc::new(BindingSession::start(
+        Arc::clone(&charlie),
+        BindingConfig::default(),
+    ));
+    Ok((charlie.agent_id(), session))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_delivers_ordered_updates_to_terminal_then_closes(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let pair = setup_pair(&temp_dir, Duration::from_secs(15)).await?;
+
+    pair.bob_session
+        .register_stream_handler("message/stream", |ctx, sink| async move {
+            let _ = sink
+                .emit(serde_json::json!({
+                    "kind": "status-update",
+                    "taskId": ctx.task_id,
+                    "status": {"state": "working"},
+                }))
+                .await;
+            let _ = sink
+                .emit(serde_json::json!({
+                    "kind": "artifact-update",
+                    "taskId": ctx.task_id,
+                    "artifact": {"name": "out", "parts": [{"kind": "text", "text": "chunk-1"}]},
+                }))
+                .await;
+            let _ = sink
+                .emit(serde_json::json!({
+                    "kind": "status-update",
+                    "taskId": ctx.task_id,
+                    "final": true,
+                    "status": {"state": "completed"},
+                }))
+                .await;
+        });
+
+    let mut stream = pair
+        .alice_session
+        .stream_call(
+            &pair.bob_id,
+            "message/stream",
+            Some(serde_json::json!({"id": "task-stream-1"})),
+        )
+        .await?;
+
+    let mut events = Vec::new();
+    while let Some(item) = stream.next().await {
+        events.push(item?);
+    }
+
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].seq, 0);
+    assert_eq!(events[0].data["status"]["state"], "working");
+    assert_eq!(events[1].seq, 1);
+    assert_eq!(events[1].data["kind"], "artifact-update");
+    assert_eq!(events[2].seq, 2);
+    assert_eq!(events[2].data["status"]["state"], "completed");
+    assert!(stream.next().await.is_none());
+    assert_eq!(pair.alice_session.in_flight_streams_len(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resubscribe_resumes_from_last_seq_to_terminal() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let pair = setup_pair(&temp_dir, Duration::from_secs(15)).await?;
+
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let gate_rx = Arc::new(tokio::sync::Mutex::new(Some(gate_rx)));
+    pair.bob_session.register_stream_handler("message/stream", {
+        let gate_rx = Arc::clone(&gate_rx);
+        move |ctx, sink| {
+            let gate_rx = Arc::clone(&gate_rx);
+            async move {
+                let _ = sink
+                    .emit(serde_json::json!({
+                        "kind": "status-update",
+                        "taskId": ctx.task_id,
+                        "status": {"state": "working"},
+                        "step": 0,
+                    }))
+                    .await;
+                if let Some(rx) = gate_rx.lock().await.take() {
+                    let _ = rx.await;
+                }
+                let _ = sink
+                    .emit(serde_json::json!({
+                        "kind": "status-update",
+                        "taskId": ctx.task_id,
+                        "status": {"state": "working"},
+                        "step": 1,
+                    }))
+                    .await;
+                let _ = sink
+                    .emit(serde_json::json!({
+                        "kind": "status-update",
+                        "taskId": ctx.task_id,
+                        "final": true,
+                        "status": {"state": "completed"},
+                        "step": 2,
+                    }))
+                    .await;
+            }
+        }
+    });
+
+    let mut initial = pair
+        .alice_session
+        .stream_call(
+            &pair.bob_id,
+            "message/stream",
+            Some(serde_json::json!({"id": "task-resub-1"})),
+        )
+        .await?;
+    let first = initial.next().await.expect("first event")?;
+    assert_eq!(first.seq, 0);
+    assert_eq!(first.data["step"], 0);
+    drop(initial);
+
+    let _ = gate_tx.send(());
+
+    let mut resumed = pair
+        .alice_session
+        .resubscribe(&pair.bob_id, "task-resub-1", Some(0))
+        .await?;
+    let mut rest = Vec::new();
+    while let Some(item) = resumed.next().await {
+        rest.push(item?);
+    }
+    assert_eq!(rest.len(), 2);
+    assert_eq!(rest[0].seq, 1);
+    assert_eq!(rest[0].data["step"], 1);
+    assert_eq!(rest[1].seq, 2);
+    assert_eq!(rest[1].data["step"], 2);
+    assert_eq!(rest[1].data["status"]["state"], "completed");
+    assert_eq!(pair.alice_session.in_flight_streams_len(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unauthorized_subscriber_rejected_on_resubscribe_and_push_config(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let pair = setup_pair(&temp_dir, Duration::from_secs(15)).await?;
+    let (_charlie_id, charlie_session) =
+        connect_third_agent_to_bob(&temp_dir, &pair.bob, pair.bob_addr).await?;
+
+    let sink = pair
+        .bob_session
+        .create_task_stream("task-owner-only", pair.alice_id)?;
+    let _ = sink
+        .emit(serde_json::json!({
+            "kind": "status-update",
+            "status": {"state": "working"},
+        }))
+        .await?;
+
+    let resub_err = charlie_session
+        .resubscribe(&pair.bob_id, "task-owner-only", None)
+        .await
+        .err()
+        .expect("charlie must be denied resubscribe");
+    assert!(
+        matches!(resub_err, BindingError::Remote { code, .. } if code == A2A_UNAUTHORIZED),
+        "expected A2A_UNAUTHORIZED on resubscribe, got {resub_err:?}"
+    );
+
+    let push_cfg = PushNotificationConfig {
+        url: format!("x0x://agent/{}", hex::encode(pair.alice_id.0)),
+        token: None,
+        authentication: None,
+    };
+    let set_err = charlie_session
+        .set_push_notification_config(&pair.bob_id, "task-owner-only", &push_cfg)
+        .await
+        .expect_err("charlie must be denied push config set");
+    assert!(
+        matches!(set_err, BindingError::Remote { code, .. } if code == A2A_UNAUTHORIZED),
+        "expected A2A_UNAUTHORIZED on push set, got {set_err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn push_notification_delivers_verified_dm_push_to_owner(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let pair = setup_pair(&temp_dir, Duration::from_secs(15)).await?;
+    let mut local_events = pair.alice_session.subscribe_events();
+
+    let sink = pair
+        .bob_session
+        .create_task_stream("task-push-1", pair.alice_id)?;
+
+    // SSRF callback must be rejected by the server.
+    let ssrf_cfg = PushNotificationConfig {
+        url: "http://127.0.0.1:9/hook".to_string(),
+        token: None,
+        authentication: None,
+    };
+    let ssrf_err = pair
+        .alice_session
+        .set_push_notification_config(&pair.bob_id, "task-push-1", &ssrf_cfg)
+        .await
+        .expect_err("SSRF URL must be rejected");
+    assert!(
+        matches!(ssrf_err, BindingError::Remote { code, .. } if code == JSONRPC_INVALID_PARAMS),
+        "expected JSONRPC_INVALID_PARAMS for SSRF URL, got {ssrf_err:?}"
+    );
+
+    let dm_cfg = PushNotificationConfig {
+        url: format!("x0x://agent/{}", hex::encode(pair.alice_id.0)),
+        token: Some("push-tok-1".to_string()),
+        authentication: Some(PushAuthenticationInfo {
+            schemes: vec!["Bearer".to_string()],
+            credentials: Some("never-echo-me".to_string()),
+        }),
+    };
+    let set_resp = pair
+        .alice_session
+        .set_push_notification_config(&pair.bob_id, "task-push-1", &dm_cfg)
+        .await?;
+    assert!(
+        set_resp["pushNotificationConfig"]["authentication"]["credentials"].is_null(),
+        "credentials must be redacted in set response"
+    );
+    let get_resp = pair
+        .alice_session
+        .get_push_notification_config(&pair.bob_id, "task-push-1")
+        .await?;
+    assert_eq!(get_resp["pushNotificationConfig"]["url"], dm_cfg.url);
+    assert!(
+        get_resp["pushNotificationConfig"]["authentication"]["credentials"].is_null(),
+        "credentials must be redacted in get response"
+    );
+
+    sink.emit(serde_json::json!({
+        "kind": "status-update",
+        "final": true,
+        "status": {"state": "completed"},
+    }))
+    .await?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let push_event = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, local_events.recv()).await {
+            Ok(Ok(ev @ A2aLocalEvent::Push { .. })) => break ev,
+            Ok(Ok(_other)) => continue,
+            other => panic!("expected verified A2aLocalEvent::Push, got {other:?}"),
+        }
+    };
+    match push_event {
+        A2aLocalEvent::Push {
+            peer,
+            task_id,
+            seq,
+            event,
+            token,
+        } => {
+            assert_eq!(peer, pair.bob_id);
+            assert_eq!(task_id, "task-push-1");
+            assert_eq!(seq, 0);
+            assert_eq!(event["status"]["state"], "completed");
+            assert_eq!(token.as_deref(), Some("push-tok-1"));
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_peer_without_streaming_returns_clear_fallback_error(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let pair = setup_pair(&temp_dir, Duration::from_secs(10)).await?;
+    register_a2a_handlers(&pair.bob_session);
+
+    let err = pair
+        .alice_session
+        .stream_call(&pair.bob_id, "message/stream", None)
+        .await
+        .err()
+        .expect("old server without message/stream must fail immediately");
+    assert!(err.is_streaming_unsupported());
+    assert!(err.should_fallback_to_tasks_get());
+    assert!(matches!(
+        err,
+        BindingError::Remote {
+            code: JSONRPC_METHOD_NOT_FOUND,
+            ..
+        }
+    ));
+    assert_eq!(pair.alice_session.in_flight_streams_len(), 0);
     Ok(())
 }

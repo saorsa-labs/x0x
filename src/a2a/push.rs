@@ -1,0 +1,1046 @@
+//! A2A-over-x0x push notification configuration, SSRF validation, signing, and delivery.
+
+use crate::a2a::binding::{encode_envelope, BindingEnvelope};
+use crate::dm::DmSendConfig;
+use crate::groups::card::AgentCard;
+use crate::identity::{AgentId, AgentKeypair};
+use crate::Agent;
+use ant_quic::crypto::raw_public_keys::pqc::{
+    sign_with_ml_dsa, verify_with_ml_dsa, MlDsaSignature,
+};
+use ant_quic::MlDsaPublicKey;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+/// Domain-separation prefix for ML-DSA-65 signatures over A2A push payloads.
+const A2A_PUSH_SIGNATURE_DOMAIN: &[u8] = b"x0x-a2a-push-v1\0";
+
+/// Maximum byte length of a `x0x://topic/<topic>` push destination.
+const MAX_PUSH_TOPIC_LEN: usize = 128;
+
+/// Prefix required for all gossip push topics to isolate A2A notifications.
+pub const PUSH_TOPIC_PREFIX: &str = "a2a.push.";
+
+/// Authentication metadata attached to a [`PushNotificationConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushAuthenticationInfo {
+    /// Supported authentication schemes (e.g. `["Bearer"]` or `["HMAC-SHA256"]`).
+    pub schemes: Vec<String>,
+    /// Optional secret credential (omitted when echoing config back via `get`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<String>,
+}
+
+impl PushAuthenticationInfo {
+    /// Return a copy with secret credentials stripped.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        Self {
+            schemes: self.schemes.clone(),
+            credentials: None,
+        }
+    }
+}
+
+/// Client-supplied A2A push notification configuration for a task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushNotificationConfig {
+    /// Destination URL: `x0x://agent/<id-or-card>`, `x0x://topic/a2a.push.<taskId>`, or `https://...`.
+    pub url: String,
+    /// Optional opaque token echoed with every push notification for this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Optional authentication descriptor for webhook callbacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<PushAuthenticationInfo>,
+}
+
+impl PushNotificationConfig {
+    /// Return a copy with webhook secret credentials removed.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        Self {
+            url: self.url.clone(),
+            token: self.token.clone(),
+            authentication: self
+                .authentication
+                .as_ref()
+                .map(PushAuthenticationInfo::redacted),
+        }
+    }
+}
+
+/// Validated delivery target for a push notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushTarget {
+    /// Direct x0x message push to the task owner's `AgentId`.
+    X0xAgent(AgentId),
+    /// Signed gossip push to a task-scoped topic (`a2a.push.<taskId>[...]`).
+    X0xTopic(String),
+    /// SSRF-guarded HTTP(S) webhook callback.
+    Webhook(reqwest::Url),
+}
+
+/// Server policy governing push notification validation and delivery.
+#[derive(Debug, Clone)]
+pub struct PushPolicy {
+    /// Explicitly allow `http://` and loopback webhook targets (default `false`).
+    pub allow_insecure_loopback: bool,
+    /// Request timeout applied to outbound webhook deliveries.
+    pub delivery_timeout: Duration,
+}
+
+impl Default for PushPolicy {
+    fn default() -> Self {
+        Self {
+            allow_insecure_loopback: false,
+            delivery_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Errors produced when validating, signing, verifying, or delivering push notifications.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PushConfigError {
+    /// URL could not be parsed or was empty.
+    #[error("invalid push notification URL: {0}")]
+    InvalidUrl(String),
+    /// URL carried embedded userinfo credentials.
+    #[error("push notification URL must not contain embedded credentials")]
+    UrlContainsCredentials,
+    /// URL used a disallowed scheme (must be `https://`, `x0x://agent/`, or `x0x://topic/`).
+    #[error("push notification URL must use https:// (or x0x://agent/ / x0x://topic/)")]
+    NonHttpsUrl,
+    /// URL had no host component.
+    #[error("push notification URL is missing a host")]
+    MissingHost,
+    /// Hostname is disallowed by SSRF policy (e.g. `localhost`, `*.local`).
+    #[error("push notification host {0:?} is blocked by SSRF policy")]
+    BlockedHost(String),
+    /// Resolved or literal IP address is disallowed by SSRF policy.
+    #[error("push notification IP {0} is blocked by SSRF policy")]
+    BlockedIp(IpAddr),
+    /// `x0x://agent/...` target does not match the task's authenticated owner.
+    #[error("push notification agent target must match the task owner")]
+    UnauthorizedTarget,
+    /// `x0x://topic/...` target is not scoped to `a2a.push.<taskId>` or is malformed.
+    #[error("invalid push notification topic: {0}")]
+    InvalidTopic(String),
+    /// Signing or signature verification failed.
+    #[error("push notification signature error: {0}")]
+    SignFailed(String),
+    /// Delivering the push notification failed.
+    #[error("push notification delivery failed: {0}")]
+    DeliveryFailed(String),
+}
+
+/// Validated push notification configuration bound to a task.
+#[derive(Debug, Clone)]
+pub struct ValidatedPushConfig {
+    /// Original configuration supplied by the task owner.
+    pub raw: PushNotificationConfig,
+    /// Parsed and policy-checked target.
+    pub target: PushTarget,
+    /// Whether loopback webhook resolution is permitted for this config.
+    pub allow_insecure_loopback: bool,
+}
+
+/// Signed task update payload delivered over DM, gossip topic, or webhook.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedPushPayload {
+    /// Task identifier this event belongs to.
+    pub task_id: String,
+    /// Monotonic per-task sequence number.
+    pub seq: u64,
+    /// Task status or artifact update event payload.
+    pub event: Value,
+    /// Optional client-configured notification token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Unix timestamp in seconds when the server signed this notification.
+    pub timestamp: u64,
+    /// Hex-encoded `AgentId` of the signing server agent.
+    pub sender_agent_id: String,
+    /// Hex-encoded ML-DSA-65 public key of the signing server agent.
+    pub sender_public_key: String,
+    /// Hex-encoded detached ML-DSA-65 signature over the canonical payload bytes.
+    pub signature: String,
+}
+
+fn is_ipv4_ssrf_blocked(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _d] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || a == 0
+        || (a == 100 && (b & 0xc0) == 64)
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 240
+}
+
+fn is_ipv6_ssrf_blocked(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_ipv4_ssrf_blocked(v4);
+    }
+    let segs = ip.segments();
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_ipv4_ssrf_blocked(v4);
+    }
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_ipv4_ssrf_blocked(v4);
+    }
+    if segs[0] == 0x2002 {
+        let v4 = Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            (segs[1] & 0xff) as u8,
+            (segs[2] >> 8) as u8,
+            (segs[2] & 0xff) as u8,
+        );
+        return is_ipv4_ssrf_blocked(v4);
+    }
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        let server_v4 = Ipv4Addr::new(
+            (segs[2] >> 8) as u8,
+            (segs[2] & 0xff) as u8,
+            (segs[3] >> 8) as u8,
+            (segs[3] & 0xff) as u8,
+        );
+        let client_v4 = Ipv4Addr::new(
+            !((segs[6] >> 8) as u8),
+            !((segs[6] & 0xff) as u8),
+            !((segs[7] >> 8) as u8),
+            !((segs[7] & 0xff) as u8),
+        );
+        return is_ipv4_ssrf_blocked(server_v4) || is_ipv4_ssrf_blocked(client_v4);
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+}
+
+/// Returns `true` if connecting to `ip` must be refused by SSRF policy.
+#[must_use]
+pub fn is_ip_ssrf_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_ipv4_ssrf_blocked(v4),
+        IpAddr::V6(v6) => is_ipv6_ssrf_blocked(v6),
+    }
+}
+
+fn check_ip_allowed(ip: IpAddr, allow_insecure_loopback: bool) -> Result<(), PushConfigError> {
+    if allow_insecure_loopback && ip.is_loopback() {
+        return Ok(());
+    }
+    if is_ip_ssrf_blocked(ip) {
+        return Err(PushConfigError::BlockedIp(ip));
+    }
+    Ok(())
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
+fn is_localhost_name(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost")
+}
+
+fn parse_agent_id_hex(s: &str) -> Option<AgentId> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = hex::decode(s).ok()?;
+    let mut id = [0u8; 32];
+    id.copy_from_slice(&bytes);
+    Some(AgentId(id))
+}
+
+fn parse_x0x_agent_target(url: &str) -> Result<AgentId, PushConfigError> {
+    let suffix = url
+        .strip_prefix("x0x://agent/")
+        .ok_or_else(|| PushConfigError::InvalidUrl("expected x0x://agent/<id>".to_string()))?;
+    if let Some(agent_id) = parse_agent_id_hex(suffix) {
+        return Ok(agent_id);
+    }
+    let card = AgentCard::from_link(url)
+        .map_err(|e| PushConfigError::InvalidUrl(format!("invalid x0x agent link: {e}")))?;
+    parse_agent_id_hex(&card.agent_id)
+        .ok_or_else(|| PushConfigError::InvalidUrl("agent card contained invalid agent_id".into()))
+}
+
+fn validate_push_topic(task_id: &str, topic: &str) -> Result<String, PushConfigError> {
+    if task_id.is_empty() {
+        return Err(PushConfigError::InvalidTopic(
+            "task id must not be empty".to_string(),
+        ));
+    }
+    let expected = format!("{PUSH_TOPIC_PREFIX}{task_id}");
+    if topic.is_empty() || topic.len() > MAX_PUSH_TOPIC_LEN {
+        return Err(PushConfigError::InvalidTopic(format!(
+            "topic length must be 1..={MAX_PUSH_TOPIC_LEN}"
+        )));
+    }
+    if topic.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(PushConfigError::InvalidTopic(
+            "topic must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    if topic != expected && !topic.starts_with(&format!("{expected}.")) {
+        return Err(PushConfigError::InvalidTopic(format!(
+            "topic must be {expected} or a subtopic under {expected}."
+        )));
+    }
+    Ok(topic.to_string())
+}
+
+/// Validate a push notification configuration for `task_id` owned by `owner`.
+///
+/// Security invariants:
+/// - `x0x://agent/` targets must resolve to `owner` (no DM amplification to third parties).
+/// - `x0x://topic/` targets must be scoped to `a2a.push.<taskId>[.*]`.
+/// - HTTP(S) webhook targets reject embedded credentials, non-HTTPS schemes,
+///   private/loopback/link-local/reserved IPs, and `localhost`/`*.local` hosts
+///   unless `policy.allow_insecure_loopback` is explicitly enabled.
+pub fn validate_push_config(
+    task_id: &str,
+    owner: &AgentId,
+    cfg: &PushNotificationConfig,
+    policy: &PushPolicy,
+) -> Result<ValidatedPushConfig, PushConfigError> {
+    let trimmed = cfg.url.trim();
+    if trimmed.is_empty() {
+        return Err(PushConfigError::InvalidUrl("URL is empty".to_string()));
+    }
+
+    let target = if trimmed.starts_with("x0x://agent/") {
+        let target_agent = parse_x0x_agent_target(trimmed)?;
+        if target_agent != *owner {
+            return Err(PushConfigError::UnauthorizedTarget);
+        }
+        PushTarget::X0xAgent(target_agent)
+    } else if let Some(topic) = trimmed.strip_prefix("x0x://topic/") {
+        PushTarget::X0xTopic(validate_push_topic(task_id, topic)?)
+    } else {
+        let url =
+            reqwest::Url::parse(trimmed).map_err(|e| PushConfigError::InvalidUrl(e.to_string()))?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(PushConfigError::UrlContainsCredentials);
+        }
+        let raw_host = url.host_str().ok_or(PushConfigError::MissingHost)?;
+        let host = normalize_host(raw_host);
+        if host.is_empty() {
+            return Err(PushConfigError::MissingHost);
+        }
+
+        let is_loopback_ip = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        let scheme_ok = url.scheme() == "https"
+            || (policy.allow_insecure_loopback
+                && url.scheme() == "http"
+                && (host == "localhost" || is_loopback_ip));
+        if !scheme_ok {
+            return Err(PushConfigError::NonHttpsUrl);
+        }
+
+        if !policy.allow_insecure_loopback && (is_localhost_name(&host) || host.ends_with(".local"))
+        {
+            return Err(PushConfigError::BlockedHost(host));
+        }
+
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            check_ip_allowed(ip, policy.allow_insecure_loopback)?;
+        }
+
+        PushTarget::Webhook(url)
+    };
+
+    Ok(ValidatedPushConfig {
+        raw: cfg.clone(),
+        target,
+        allow_insecure_loopback: policy.allow_insecure_loopback,
+    })
+}
+
+struct SsrfCheckedResolver {
+    allow_insecure_loopback: bool,
+}
+
+impl Resolve for SsrfCheckedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let allow_insecure_loopback = self.allow_insecure_loopback;
+        Box::pin(async move {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if resolved.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "DNS returned no addresses",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &resolved {
+                if let Err(err) = check_ip_allowed(addr.ip(), allow_insecure_loopback) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        err.to_string(),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let addrs: Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+fn build_webhook_client(
+    allow_insecure_loopback: bool,
+    timeout: Duration,
+) -> Result<reqwest::Client, PushConfigError> {
+    reqwest::Client::builder()
+        .dns_resolver(Arc::new(SsrfCheckedResolver {
+            allow_insecure_loopback,
+        }))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_json(v));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn push_signable_bytes(
+    task_id: &str,
+    seq: u64,
+    timestamp: u64,
+    token: Option<&str>,
+    event: &Value,
+    sender_agent_id: &[u8],
+    sender_public_key: &[u8],
+) -> Result<Vec<u8>, PushConfigError> {
+    let canonical_event = serde_json::to_vec(&canonicalize_json(event))
+        .map_err(|e| PushConfigError::SignFailed(format!("event serialize: {e}")))?;
+    let mut buf = Vec::with_capacity(128 + canonical_event.len() + sender_public_key.len());
+    buf.extend_from_slice(A2A_PUSH_SIGNATURE_DOMAIN);
+    push_len_prefixed(&mut buf, task_id.as_bytes());
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&timestamp.to_le_bytes());
+    push_len_prefixed(&mut buf, token.unwrap_or("").as_bytes());
+    push_len_prefixed(&mut buf, &canonical_event);
+    push_len_prefixed(&mut buf, sender_agent_id);
+    push_len_prefixed(&mut buf, sender_public_key);
+    Ok(buf)
+}
+
+/// Sign a task update notification using the server agent's ML-DSA-65 keypair.
+pub fn sign_push_payload(
+    keypair: &AgentKeypair,
+    task_id: &str,
+    seq: u64,
+    event: &Value,
+    token: Option<String>,
+    timestamp: u64,
+) -> Result<SignedPushPayload, PushConfigError> {
+    let sender_agent_id_bytes = keypair.agent_id().0;
+    let sender_public_key_bytes = keypair.public_key().as_bytes();
+    let signable = push_signable_bytes(
+        task_id,
+        seq,
+        timestamp,
+        token.as_deref(),
+        event,
+        &sender_agent_id_bytes,
+        sender_public_key_bytes,
+    )?;
+    let sig = sign_with_ml_dsa(keypair.secret_key(), &signable)
+        .map_err(|e| PushConfigError::SignFailed(format!("ml-dsa sign: {e:?}")))?;
+    Ok(SignedPushPayload {
+        task_id: task_id.to_string(),
+        seq,
+        event: event.clone(),
+        token,
+        timestamp,
+        sender_agent_id: hex::encode(sender_agent_id_bytes),
+        sender_public_key: hex::encode(sender_public_key_bytes),
+        signature: hex::encode(sig.as_bytes()),
+    })
+}
+
+/// Verify the ML-DSA-65 signature and key-to-AgentId binding of a push payload.
+///
+/// When `expected_sender` is `Some`, the verified signer must match it.
+pub fn verify_push_payload(
+    payload: &SignedPushPayload,
+    expected_sender: Option<&AgentId>,
+) -> Result<AgentId, PushConfigError> {
+    let pk_bytes = hex::decode(&payload.sender_public_key)
+        .map_err(|e| PushConfigError::SignFailed(format!("bad sender_public_key hex: {e}")))?;
+    let pubkey = MlDsaPublicKey::from_bytes(&pk_bytes)
+        .map_err(|e| PushConfigError::SignFailed(format!("bad sender_public_key: {e:?}")))?;
+    let derived_id = AgentId::from_public_key(&pubkey);
+    let claimed_id = parse_agent_id_hex(&payload.sender_agent_id)
+        .ok_or_else(|| PushConfigError::SignFailed("bad sender_agent_id hex".to_string()))?;
+    if derived_id != claimed_id {
+        return Err(PushConfigError::SignFailed(
+            "sender_agent_id does not match SHA-256 of sender_public_key".to_string(),
+        ));
+    }
+    if let Some(expected) = expected_sender {
+        if derived_id != *expected {
+            return Err(PushConfigError::SignFailed(
+                "signed push sender does not match expected peer".to_string(),
+            ));
+        }
+    }
+    let sig_bytes = hex::decode(&payload.signature)
+        .map_err(|e| PushConfigError::SignFailed(format!("bad signature hex: {e}")))?;
+    let sig = MlDsaSignature::from_bytes(&sig_bytes)
+        .map_err(|e| PushConfigError::SignFailed(format!("bad signature: {e:?}")))?;
+    let signable = push_signable_bytes(
+        &payload.task_id,
+        payload.seq,
+        payload.timestamp,
+        payload.token.as_deref(),
+        &payload.event,
+        &derived_id.0,
+        &pk_bytes,
+    )?;
+    verify_with_ml_dsa(&pubkey, &signable, &sig).map_err(|e| {
+        PushConfigError::SignFailed(format!("signature verification failed: {e:?}"))
+    })?;
+    Ok(derived_id)
+}
+
+/// Compute lowercase hex RFC 2104 HMAC-SHA256 over `"{timestamp}.{body}"`.
+#[must_use]
+pub fn hmac_sha256_hex(secret: &[u8], timestamp: u64, body: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_pad = Zeroizing::new([0u8; BLOCK_SIZE]);
+    if secret.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(secret);
+        k_pad[..32].copy_from_slice(&hashed);
+    } else {
+        k_pad[..secret.len()].copy_from_slice(secret);
+    }
+
+    let mut ipad = Zeroizing::new([0u8; BLOCK_SIZE]);
+    let mut opad = Zeroizing::new([0u8; BLOCK_SIZE]);
+    for i in 0..BLOCK_SIZE {
+        ipad[i] = k_pad[i] ^ 0x36;
+        opad[i] = k_pad[i] ^ 0x5c;
+    }
+
+    let prefix = format!("{timestamp}.");
+    let mut inner = Sha256::new();
+    inner.update(*ipad);
+    inner.update(prefix.as_bytes());
+    inner.update(body);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(*opad);
+    outer.update(inner_hash);
+    hex::encode(outer.finalize())
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Deliver a signed task update notification to a validated target.
+pub async fn deliver_push_notification(
+    agent: &Agent,
+    send_config: &DmSendConfig,
+    config: &ValidatedPushConfig,
+    task_id: &str,
+    seq: u64,
+    event: &Value,
+    delivery_timeout: Duration,
+) -> Result<(), PushConfigError> {
+    let timestamp = now_unix_secs();
+    let signed = sign_push_payload(
+        agent.identity().agent_keypair(),
+        task_id,
+        seq,
+        event,
+        config.raw.token.clone(),
+        timestamp,
+    )?;
+
+    match &config.target {
+        PushTarget::X0xAgent(peer) => {
+            let corr_id = format!("push-{}-{}", Uuid::new_v4(), seq);
+            let envelope = BindingEnvelope::new_push(corr_id, task_id.to_string(), seq, &signed)
+                .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))?;
+            let bytes = encode_envelope(&envelope)
+                .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))?;
+            agent
+                .send_direct_with_config(peer, bytes, send_config.clone())
+                .await
+                .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))?;
+            Ok(())
+        }
+        PushTarget::X0xTopic(topic) => {
+            let corr_id = format!("push-{}-{}", Uuid::new_v4(), seq);
+            let envelope = BindingEnvelope::new_push(corr_id, task_id.to_string(), seq, &signed)
+                .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))?;
+            let bytes = encode_envelope(&envelope)
+                .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))?;
+            agent
+                .publish(topic, bytes)
+                .await
+                .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))?;
+            Ok(())
+        }
+        PushTarget::Webhook(url) => {
+            let body = serde_json::to_vec(&signed)
+                .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))?;
+            let client = build_webhook_client(config.allow_insecure_loopback, delivery_timeout)?;
+            let mut req = client
+                .post(url.clone())
+                .header("Content-Type", "application/json")
+                .header("X-X0x-Agent-Id", &signed.sender_agent_id)
+                .header("X-X0x-Agent-Public-Key", &signed.sender_public_key)
+                .header("X-X0x-Timestamp", timestamp.to_string())
+                .header("X-X0x-Signature", &signed.signature);
+
+            if let Some(tok) = &config.raw.token {
+                req = req.header("X-A2A-Notification-Token", tok);
+            }
+            if let Some(auth) = &config.raw.authentication {
+                if let Some(cred) = &auth.credentials {
+                    let has_bearer = auth
+                        .schemes
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case("bearer"));
+                    let has_hmac = auth
+                        .schemes
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case("hmac-sha256"));
+                    if has_bearer {
+                        req = req.header("Authorization", format!("Bearer {cred}"));
+                    }
+                    if has_hmac || !has_bearer {
+                        let mac = hmac_sha256_hex(cred.as_bytes(), timestamp, &body);
+                        req = req.header("X-A2A-Hmac-Signature", format!("t={timestamp},v1={mac}"));
+                    }
+                }
+            }
+
+            let resp = req
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))?;
+            if !resp.status().is_success() {
+                return Err(PushConfigError::DeliveryFailed(format!(
+                    "webhook responded with HTTP {}",
+                    resp.status()
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use serde_json::json;
+    use tokio::sync::oneshot;
+
+    fn test_kp() -> AgentKeypair {
+        AgentKeypair::generate().expect("keypair")
+    }
+
+    fn cfg(url: &str) -> PushNotificationConfig {
+        PushNotificationConfig {
+            url: url.to_string(),
+            token: Some("tok-1".to_string()),
+            authentication: None,
+        }
+    }
+
+    #[test]
+    fn ssrf_rejects_loopback_private_link_local_and_special_ips() {
+        let owner = test_kp().agent_id();
+        let default_policy = PushPolicy::default();
+        for url in [
+            "https://127.0.0.1/hook",
+            "https://[::1]/hook",
+            "https://localhost/hook",
+            "https://sub.localhost/hook",
+            "https://printer.local/hook",
+            "https://10.0.0.1/hook",
+            "https://172.16.0.1/hook",
+            "https://192.168.1.1/hook",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.1/hook",
+            "https://[fe80::1]/hook",
+            "https://[fc00::1]/hook",
+            "https://[::ffff:127.0.0.1]/hook",
+            "https://[::ffff:169.254.169.254]/hook",
+            "http://example.com/hook",
+            "http://127.0.0.1:8080/hook",
+            "https://user:pass@example.com/hook",
+        ] {
+            assert!(
+                validate_push_config("t-1", &owner, &cfg(url), &default_policy).is_err(),
+                "must reject {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn webhook_allows_https_public_and_opt_in_loopback() {
+        let owner = test_kp().agent_id();
+        let default_policy = PushPolicy::default();
+        assert!(matches!(
+            validate_push_config(
+                "t-1",
+                &owner,
+                &cfg("https://example.com/a2a-hook"),
+                &default_policy
+            )
+            .expect("public https allowed")
+            .target,
+            PushTarget::Webhook(_)
+        ));
+
+        let loopback_policy = PushPolicy {
+            allow_insecure_loopback: true,
+            delivery_timeout: Duration::from_secs(5),
+        };
+        assert!(matches!(
+            validate_push_config(
+                "t-1",
+                &owner,
+                &cfg("http://127.0.0.1:9999/hook"),
+                &loopback_policy
+            )
+            .expect("explicit loopback allowed")
+            .target,
+            PushTarget::Webhook(_)
+        ));
+        assert!(validate_push_config(
+            "t-1",
+            &owner,
+            &cfg("https://10.0.0.5/hook"),
+            &loopback_policy
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn x0x_agent_target_requires_owner_and_accepts_hex_or_card_link() {
+        let owner_kp = test_kp();
+        let owner = owner_kp.agent_id();
+        let other = test_kp().agent_id();
+        let policy = PushPolicy::default();
+
+        let hex_url = format!("x0x://agent/{}", hex::encode(owner.0));
+        assert_eq!(
+            validate_push_config("t-1", &owner, &cfg(&hex_url), &policy)
+                .expect("owner hex allowed")
+                .target,
+            PushTarget::X0xAgent(owner)
+        );
+
+        let mut card = AgentCard::new("Owner".to_string(), &owner, &hex::encode([9u8; 32]));
+        card.sign(&owner_kp).expect("sign card");
+        let card_link = card.to_link();
+        assert_eq!(
+            validate_push_config("t-1", &owner, &cfg(&card_link), &policy)
+                .expect("owner card link allowed")
+                .target,
+            PushTarget::X0xAgent(owner)
+        );
+
+        let other_url = format!("x0x://agent/{}", hex::encode(other.0));
+        assert_eq!(
+            validate_push_config("t-1", &owner, &cfg(&other_url), &policy).unwrap_err(),
+            PushConfigError::UnauthorizedTarget
+        );
+    }
+
+    #[test]
+    fn x0x_topic_target_is_scoped_to_task_prefix() {
+        let owner = test_kp().agent_id();
+        let policy = PushPolicy::default();
+
+        assert_eq!(
+            validate_push_config(
+                "task-42",
+                &owner,
+                &cfg("x0x://topic/a2a.push.task-42"),
+                &policy
+            )
+            .expect("exact task topic allowed")
+            .target,
+            PushTarget::X0xTopic("a2a.push.task-42".to_string())
+        );
+        assert_eq!(
+            validate_push_config(
+                "task-42",
+                &owner,
+                &cfg("x0x://topic/a2a.push.task-42.sub"),
+                &policy
+            )
+            .expect("task subtopic allowed")
+            .target,
+            PushTarget::X0xTopic("a2a.push.task-42.sub".to_string())
+        );
+        for bad in [
+            "x0x://topic/x0x/presence",
+            "x0x://topic/a2a.push.task-420",
+            "x0x://topic/a2a.push.other",
+            "x0x://topic/a2a.push.task-42 bad",
+        ] {
+            assert!(
+                matches!(
+                    validate_push_config("task-42", &owner, &cfg(bad), &policy),
+                    Err(PushConfigError::InvalidTopic(_))
+                ),
+                "must reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn sign_and_verify_push_payload_detects_tampering() {
+        let server_kp = test_kp();
+        let other_id = test_kp().agent_id();
+        let event = json!({
+            "kind": "status-update",
+            "status": {"state": "working"},
+            "b": 2,
+            "a": 1,
+        });
+        let signed = sign_push_payload(
+            &server_kp,
+            "task-7",
+            3,
+            &event,
+            Some("tok-xyz".to_string()),
+            1_700_000_000,
+        )
+        .expect("sign");
+
+        let round_trip: SignedPushPayload =
+            serde_json::from_slice(&serde_json::to_vec(&signed).expect("encode")).expect("decode");
+        assert_eq!(
+            verify_push_payload(&round_trip, Some(&server_kp.agent_id())).expect("verify"),
+            server_kp.agent_id()
+        );
+        assert!(verify_push_payload(&round_trip, Some(&other_id)).is_err());
+
+        let mut tampered_event = round_trip.clone();
+        tampered_event.event = json!({"kind": "status-update", "status": {"state": "failed"}});
+        assert!(verify_push_payload(&tampered_event, None).is_err());
+
+        let mut tampered_seq = round_trip.clone();
+        tampered_seq.seq = 4;
+        assert!(verify_push_payload(&tampered_seq, None).is_err());
+
+        let mut tampered_token = round_trip;
+        tampered_token.token = Some("other-tok".to_string());
+        assert!(verify_push_payload(&tampered_token, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn webhook_delivery_attaches_authenticated_headers_and_verifies() {
+        let (tx, rx) = oneshot::channel::<(HeaderMap, Bytes)>();
+        let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+        let app = Router::new().route(
+            "/hook",
+            post({
+                let tx = Arc::clone(&tx);
+                move |headers: HeaderMap, body: Bytes| {
+                    let tx = Arc::clone(&tx);
+                    async move {
+                        if let Some(sender) = tx.lock().await.take() {
+                            let _ = sender.send((headers, body));
+                        }
+                        StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let agent = Agent::builder()
+            .with_identity_dir(data_dir.path())
+            .with_machine_key(data_dir.path().join("machine.key"))
+            .with_agent_key(test_kp())
+            .with_peer_cache_disabled()
+            .with_contact_store_path(data_dir.path().join("contacts.json"))
+            .build()
+            .await
+            .expect("agent");
+
+        let config = PushNotificationConfig {
+            url: format!("http://{addr}/hook"),
+            token: Some("secret-tok".to_string()),
+            authentication: Some(PushAuthenticationInfo {
+                schemes: vec!["Bearer".to_string(), "HMAC-SHA256".to_string()],
+                credentials: Some("cred-123".to_string()),
+            }),
+        };
+        let policy = PushPolicy {
+            allow_insecure_loopback: true,
+            delivery_timeout: Duration::from_secs(5),
+        };
+        let validated =
+            validate_push_config("task-99", &agent.agent_id(), &config, &policy).expect("valid");
+        let event =
+            json!({"kind": "status-update", "status": {"state": "completed"}, "final": true});
+        deliver_push_notification(
+            &agent,
+            &DmSendConfig::default(),
+            &validated,
+            "task-99",
+            5,
+            &event,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("deliver");
+
+        let (headers, body) = rx.await.expect("webhook received");
+        server.abort();
+
+        assert_eq!(
+            headers
+                .get("x-a2a-notification-token")
+                .and_then(|v| v.to_str().ok()),
+            Some("secret-tok")
+        );
+        assert_eq!(
+            headers.get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer cred-123")
+        );
+        let ts: u64 = headers
+            .get("x-x0x-timestamp")
+            .and_then(|v| v.to_str().ok())
+            .expect("ts")
+            .parse()
+            .expect("u64");
+        let expected_mac = format!("t={ts},v1={}", hmac_sha256_hex(b"cred-123", ts, &body));
+        assert_eq!(
+            headers
+                .get("x-a2a-hmac-signature")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_mac.as_str())
+        );
+
+        let payload: SignedPushPayload = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(
+            verify_push_payload(&payload, Some(&agent.agent_id())).expect("sig verifies"),
+            agent.agent_id()
+        );
+        assert_eq!(
+            headers.get("x-x0x-signature").and_then(|v| v.to_str().ok()),
+            Some(payload.signature.as_str())
+        );
+    }
+
+    #[test]
+    fn redacted_strips_authentication_credentials() {
+        let cfg = PushNotificationConfig {
+            url: "https://example.com/hook".to_string(),
+            token: Some("tok".to_string()),
+            authentication: Some(PushAuthenticationInfo {
+                schemes: vec!["Bearer".to_string()],
+                credentials: Some("top-secret".to_string()),
+            }),
+        };
+        let redacted = cfg.redacted();
+        assert_eq!(redacted.token.as_deref(), Some("tok"));
+        assert!(redacted.authentication.expect("auth").credentials.is_none());
+    }
+}
