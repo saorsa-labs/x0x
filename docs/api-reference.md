@@ -837,7 +837,7 @@ existing `GET /onboard` response. The `GET /onboard` REST endpoint is unchanged.
   Base64 (RFC 4648 §5) of UTF-8 JSON:
   `{"v":1,"agent_id":"<64-hex>","card":"<x0x://...>"}`.
 - **Base URL precedence:** `--web-url <URL>`, else `X0X_ONBOARD_WEB_URL`, else
-  `https://saorsalabs.com/x0x/onboard`.
+  `https://mootstone.com/invite`.
 - **Scheme and fragment rules:** The CLI accepts only `https://` URLs, plus
   `http://localhost` and `http://127.0.0.1` (with optional port and path) for
   local testing. It rejects all other schemes (including `javascript:`,

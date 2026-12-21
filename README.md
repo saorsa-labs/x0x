@@ -505,7 +505,7 @@ x0x onboard --no-card                # recipe uses network lookup by agent ID in
 x0x onboard --json                   # structured JSON recipe for automated harnesses
 ```
 
-With `--web` (configurable via `--web-url <URL>` or `X0X_ONBOARD_WEB_URL`, default `https://saorsalabs.com/x0x/onboard`), the `#fragment` carries `{"v":1,"agent_id","card"}` in unpadded base64url. Browsers do not send the `#fragment` in HTTP requests, but JavaScript on the serving page can read `window.location.hash`, so only point `--web-url` at a page you trust.
+With `--web` (configurable via `--web-url <URL>` or `X0X_ONBOARD_WEB_URL`, default `https://mootstone.com/invite`), the `#fragment` carries `{"v":1,"agent_id","card"}` in unpadded base64url. Browsers do not send the `#fragment` in HTTP requests, but JavaScript on the serving page can read `window.location.hash`, so only point `--web-url` at a page you trust.
 
 For agent-oriented REST/CLI reference, point your agent at **[SKILL.md](./SKILL.md)** and the topic pages under `docs/skill/`.
 

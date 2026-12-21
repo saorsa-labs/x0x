@@ -24,7 +24,7 @@ pub const WEB_ONBOARD_URL_ENV: &str = "X0X_ONBOARD_WEB_URL";
 
 /// Default onboarding web page URL when neither `--web-url` nor
 /// [`WEB_ONBOARD_URL_ENV`] is set.
-pub const DEFAULT_WEB_ONBOARD_URL: &str = "https://saorsalabs.com/x0x/onboard";
+pub const DEFAULT_WEB_ONBOARD_URL: &str = "https://mootstone.com/invite";
 
 /// Schema version of [`WebOnboardPayload`].
 pub const WEB_ONBOARD_PAYLOAD_VERSION: u8 = 1;
