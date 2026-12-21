@@ -112,9 +112,8 @@ async fn duplicate_record_is_dropped_before_verify() {
 }
 
 /// WHY: a forged push must be refused with no state change (#1003 test
-/// list). Tampered bytes still decode as a record, so they reach the
-/// shared ingest, whose ONE verify refuses them: `inserted` is false and
-/// the set stays empty.
+/// list). Tampered bytes still decode as a record, so the signature check
+/// is what refuses them, and the set stays empty.
 #[tokio::test]
 async fn forged_push_is_refused_and_inserts_nothing() {
     let owner = UserKeypair::generate().expect("owner key");
@@ -127,7 +126,7 @@ async fn forged_push_is_refused_and_inserts_nothing() {
     let receiver = Receiver::new();
     assert_eq!(
         receiver.handle(AgentId([0x03; 32]), &payload).await,
-        PushOutcome::Ingested { inserted: false }
+        PushOutcome::Dropped(PushDrop::BadSignature)
     );
     assert!(receiver.set.read().await.is_empty());
     assert!(!receiver
@@ -384,6 +383,66 @@ async fn pushed_revoke_parks_at_the_outbox_gate_until_the_in_flight_send_ends() 
     );
 }
 
+/// WHY: the DM sender costs nothing to create, so forged records must not
+/// use up a quota: neither the sender's own nor the total one. A real
+/// record still pays, and the limit still holds for it.
+#[tokio::test]
+async fn an_invalid_signature_does_not_consume_the_rate_limit() {
+    let owner = UserKeypair::generate().expect("owner key");
+    let other = UserKeypair::generate().expect("other key");
+    let receiver = Receiver::new();
+    let sender = AgentId([0x09; 32]);
+    let expiry = now_unix() + 86_400;
+
+    let mut forged = signed_record(&owner, [0x70; 32], expiry);
+    for i in 0..=PUSH_RATE_TOTAL_PER_MINUTE {
+        if let RevokedSubject::ShareGrant(subject) = &mut forged.subject {
+            subject.grant_id[..4].copy_from_slice(&i.to_le_bytes());
+        }
+        let payload = encode_grant_revocation_push(&forged).expect("encode");
+        assert_eq!(
+            receiver.handle(sender, &payload).await,
+            PushOutcome::Dropped(PushDrop::BadSignature)
+        );
+    }
+    // A valid signature by a key that is not the grant owner's.
+    let not_owner = RevocationRecord::sign(
+        RevokedSubject::ShareGrant(ShareGrantRevocation {
+            grant_id: [0x71; 32],
+            owner: owner.user_id(),
+            grant_expiry: expiry,
+        }),
+        other.public_key(),
+        other.secret_key(),
+        now_unix(),
+        None,
+    )
+    .expect("sign");
+    let payload = encode_grant_revocation_push(&not_owner).expect("encode");
+    assert_eq!(
+        receiver.handle(sender, &payload).await,
+        PushOutcome::Dropped(PushDrop::BadSignature)
+    );
+    {
+        let limiter = receiver.limiter.lock().await;
+        assert_eq!(limiter.total, 0);
+        assert!(limiter.per_sender.is_empty());
+    }
+
+    for i in 0..=PUSH_RATE_PER_SENDER_PER_MINUTE {
+        let mut grant_id = [0x72; 32];
+        grant_id[..4].copy_from_slice(&i.to_le_bytes());
+        let payload =
+            encode_grant_revocation_push(&signed_record(&owner, grant_id, expiry)).expect("encode");
+        let expected = if i < PUSH_RATE_PER_SENDER_PER_MINUTE {
+            PushOutcome::Ingested { inserted: true }
+        } else {
+            PushOutcome::Dropped(PushDrop::RateLimited)
+        };
+        assert_eq!(receiver.handle(sender, &payload).await, expected);
+    }
+}
+
 /// WHY: ADR 0080 §4 step 5 — at most 16 pushes per minute from one
 /// sender and 256 in total; the excess is dropped, not queued.
 #[test]
@@ -493,22 +552,107 @@ async fn schedule_counts_capable_not_capable_and_unknown() {
 
 /// WHY: ADR 0080 §3 — at most `MAX_PENDING_PUSHES` pushes pending in
 /// memory; one over the bound is skipped (RAII slots return on drop).
-/// Runs under nextest's process-per-test model, so the global counter is
-/// this test's alone.
 #[test]
 fn pending_slot_bound_is_enforced() {
+    static PENDING: PendingPushes = PendingPushes::new();
     let slots: Vec<PendingSlot> = (0..MAX_PENDING_PUSHES)
-        .map(|_| PendingSlot::try_take().expect("slot within the bound"))
+        .map(|_| PENDING.try_take(true).expect("slot within the bound"))
         .collect();
     assert!(
-        PendingSlot::try_take().is_none(),
+        PENDING.try_take(true).is_none(),
         "one push over the bound is refused"
+    );
+    assert!(PENDING.try_take(false).is_none());
+    assert_eq!(
+        PENDING.unknown_capability.load(Ordering::Relaxed),
+        0,
+        "a push refused by the total bound keeps no unknown-capability slot"
     );
     drop(slots);
     assert!(
-        PendingSlot::try_take().is_some(),
+        PENDING.try_take(true).is_some(),
         "a released slot is reusable"
     );
+}
+
+/// WHY: a push to a peer of unknown capability can hold its slot for
+/// `UNKNOWN_CAPABILITY_WAIT`. Such peers must not take the slots of peers
+/// known to be capable.
+#[test]
+fn unknown_capability_peers_cannot_starve_known_capable_ones() {
+    static PENDING: PendingPushes = PendingPushes::new();
+    let mut unknown: Vec<PendingSlot> = (0..MAX_PENDING_PUSHES)
+        .map_while(|_| PENDING.try_take(false))
+        .collect();
+    assert_eq!(unknown.len(), MAX_PENDING_UNKNOWN_CAPABILITY_PUSHES);
+
+    // A peer found to be capable frees its place among the waiting pushes,
+    // but still counts as pending.
+    unknown[0].capability_wait = None;
+    unknown.push(PENDING.try_take(false).expect("one wait ended"));
+    assert!(PENDING.try_take(false).is_none());
+
+    let known = (0..MAX_PENDING_PUSHES)
+        .map_while(|_| PENDING.try_take(true))
+        .collect::<Vec<_>>();
+    assert_eq!(known.len(), MAX_PENDING_PUSHES - unknown.len());
+
+    drop((unknown, known));
+    assert_eq!(PENDING.total.load(Ordering::Relaxed), 0);
+    assert_eq!(PENDING.unknown_capability.load(Ordering::Relaxed), 0);
+}
+
+/// The scheduler applies the smaller bound: with every unknown-capability
+/// slot taken, an unknown recipient is skipped and counted, and a capable
+/// one in the same revocation is still scheduled.
+#[tokio::test]
+async fn schedule_skips_only_the_unknown_peer_when_the_unknown_slots_are_full() {
+    static PENDING: PendingPushes = PendingPushes::new();
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let owner = UserKeypair::generate().expect("owner key");
+    let agent = std::sync::Arc::new(
+        crate::Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .build()
+            .await
+            .expect("offline agent"),
+    );
+    let capable = AgentId([0xA1; 32]);
+    let unknown = AgentId([0xA3; 32]);
+    let mut with_bit = crate::dm::DmCapabilities::pending();
+    with_bit.application_registry = crate::dm::CapabilityRegistry {
+        version: 1,
+        bits: crate::dm::CapabilityRegistry::current().bits
+            | crate::dm::CapabilityRegistry::GRANT_REVOCATION_PUSH_V1,
+    };
+    assert!(agent.capability_store().insert(
+        capable,
+        crate::identity::MachineId([0xB1; 32]),
+        with_bit,
+        crate::dm_capability::now_unix_ms()
+    ));
+    let grant = crate::share_grant::ShareGrant::sign(
+        &owner,
+        [0x51; 32],
+        crate::share_grant::Grantee::Agent(capable),
+        vec![unknown],
+        vec![crate::share_grant::ShareCap::Dm],
+        now_unix() - 60,
+        now_unix() + 86_400,
+    )
+    .expect("sign grant");
+    let record = signed_record(&owner, [0x51; 32], now_unix() + 86_400);
+
+    let _waiting: Vec<PendingSlot> = (0..MAX_PENDING_UNKNOWN_CAPABILITY_PUSHES)
+        .map(|_| PENDING.try_take(false).expect("slot within the bound"))
+        .collect();
+    let report = schedule_within(&PENDING, &agent, &record, &grant).await;
+    assert_eq!(report.recipients, 2);
+    assert_eq!(report.scheduled, 1, "the capable recipient");
+    assert_eq!(report.skipped_bound, 1, "the unknown recipient");
 }
 
 /// WHY: ADR 0080 §3 retry semantics — ONE successful send publishes

@@ -1492,7 +1492,7 @@ async fn serve_with_options_inner(
         let service =
             match x0x::owner_sync::OwnerSyncService::new(Arc::clone(&agent), &config.data_dir)
                 .await
-                .context("failed to register SyncV1 stream acceptor")
+                .context("failed to start owner sync")
             {
                 Ok(service) => service,
                 Err(primary) => {

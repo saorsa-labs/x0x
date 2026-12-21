@@ -481,10 +481,12 @@ async fn equal_clock_records_converge_over_the_wire() {
         &owner,
     )
     .unwrap();
-    let winner_hash = if record_a.record_hash() > record_b.record_hash() {
-        record_a.record_hash()
+    let winner_hash = if record_a.record_hash().expect("record hash")
+        > record_b.record_hash().expect("record hash")
+    {
+        record_a.record_hash().expect("record hash")
     } else {
-        record_b.record_hash()
+        record_b.record_hash().expect("record hash")
     };
 
     store_a.records_insert_for_testing(record_a).await;
@@ -500,8 +502,8 @@ async fn equal_clock_records_converge_over_the_wire() {
     let snap_b = store_b.records_snapshot().await;
     assert_eq!(snap_a.len(), 1);
     assert_eq!(snap_b.len(), 1);
-    assert_eq!(snap_a[0].record_hash(), winner_hash);
-    assert_eq!(snap_b[0].record_hash(), winner_hash);
+    assert_eq!(snap_a[0].record_hash().expect("record hash"), winner_hash);
+    assert_eq!(snap_b[0].record_hash().expect("record hash"), winner_hash);
     assert_eq!(snap_a[0].value, snap_b[0].value, "converged values");
 }
 
