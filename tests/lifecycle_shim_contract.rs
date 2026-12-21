@@ -98,6 +98,16 @@ fn every_shimmed_command_maps_to_its_x0xd_argv() {
     let probe = current_probe_line();
     let cases: Vec<(Vec<&str>, Vec<&str>)> = vec![
         (vec!["start"], vec!["service", "start"]),
+        (vec!["stop"], vec!["service", "stop"]),
+        (
+            vec!["--name", "alice", "--json", "stop", "--for-good"],
+            vec!["service", "stop", "--name=alice", "--for-good", "--json"],
+        ),
+        (vec!["restart"], vec!["service", "restart"]),
+        (
+            vec!["--name", "alice", "restart"],
+            vec!["service", "restart", "--name=alice"],
+        ),
         (
             vec![
                 "--name",

@@ -324,6 +324,13 @@ pub(crate) fn pid_is_live_x0xd(pid: u32) -> bool {
             return false;
         }
     }
+    if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        let text = exe.to_string_lossy();
+        let clean = text.strip_suffix(" (deleted)").unwrap_or(&text);
+        if Path::new(clean).file_name() == Some(std::ffi::OsStr::new("x0xd")) {
+            return true;
+        }
+    }
     std::fs::read_to_string(format!("/proc/{pid}/comm"))
         .ok()
         .is_some_and(|comm| comm.trim() == "x0xd")
@@ -590,10 +597,7 @@ pub(crate) fn evaluate_launchd_supervisor(
                 format!("x0x stop && {}", launchd_bootstrap_hint(job))
             }
             (LaunchdJobState::NotLoaded, None) => launchd_bootstrap_hint(job),
-            (_, Some(_)) => format!(
-                "launchctl print gui/$(id -u)/{} and check why launchd is not running this x0xd",
-                job.label
-            ),
+            (_, Some(_)) => "x0x start".to_string(),
             (_, None) => format!("launchctl kickstart gui/$(id -u)/{}", job.label),
         })
         .next()
@@ -1244,6 +1248,8 @@ mod launchd_tests {
             "{}",
             c.detail
         );
+        assert!(c.detail.contains("Fix: x0x start"), "{}", c.detail);
+        assert!(!c.detail.contains("launchctl print"), "{}", c.detail);
     }
 
     #[test]
@@ -1260,6 +1266,8 @@ mod launchd_tests {
             "{}",
             c.detail
         );
+        assert!(c.detail.contains("Fix: x0x start"), "{}", c.detail);
+        assert!(!c.detail.contains("launchctl print"), "{}", c.detail);
     }
 
     #[test]
@@ -1511,5 +1519,93 @@ mod launchd_tests {
             Some(&other),
             None
         ));
+    }
+
+    #[test]
+    fn linux_supervised_lock_conflict_exits_78_only_for_live_peer_x0xd() {
+        use crate::server::{
+            daemon_exit_status_for_error_with, InstanceLockError, LockTarget, OwnerMismatchError,
+        };
+
+        let held_by_peer = || {
+            anyhow::Error::new(InstanceLockError::Held {
+                target: LockTarget::DataDir,
+                dir: PathBuf::from("/tmp/x0x"),
+                path: PathBuf::from("/tmp/x0x/instance.lock"),
+                holder_pid: Some(2000),
+            })
+        };
+
+        // Supervised Linux x0xd hitting a lock held by a live peer x0xd -> 78 (stops Restart=always loop).
+        assert_eq!(
+            daemon_exit_status_for_error_with(&held_by_peer(), true, true, 1000, |pid| pid == 2000),
+            78
+        );
+        let wrapped = held_by_peer().context("failed to start x0xd");
+        assert_eq!(
+            daemon_exit_status_for_error_with(&wrapped, true, true, 1000, |pid| pid == 2000),
+            78
+        );
+
+        // Unsupervised Linux x0xd, non-Linux platform, dead/non-x0xd holder, or self-PID -> 1.
+        assert_eq!(
+            daemon_exit_status_for_error_with(&held_by_peer(), true, false, 1000, |pid| pid
+                == 2000),
+            1
+        );
+        assert_eq!(
+            daemon_exit_status_for_error_with(&held_by_peer(), false, true, 1000, |pid| pid
+                == 2000),
+            1
+        );
+        assert_eq!(
+            daemon_exit_status_for_error_with(&held_by_peer(), true, true, 1000, |_| false),
+            1
+        );
+        assert_eq!(
+            daemon_exit_status_for_error_with(&held_by_peer(), true, true, 2000, |_| true),
+            1
+        );
+
+        // Unknown holder PID or open/permission failure -> 1 even when supervised on Linux.
+        let held_unknown_pid = anyhow::Error::new(InstanceLockError::Held {
+            target: LockTarget::DataDir,
+            dir: PathBuf::from("/tmp/x0x"),
+            path: PathBuf::from("/tmp/x0x/instance.lock"),
+            holder_pid: None,
+        });
+        assert_eq!(
+            daemon_exit_status_for_error_with(&held_unknown_pid, true, true, 1000, |_| true),
+            1
+        );
+
+        let open_err = anyhow::Error::new(InstanceLockError::Open {
+            target: LockTarget::DataDir,
+            dir: PathBuf::from("/tmp/x0x"),
+            path: PathBuf::from("/tmp/x0x/instance.lock"),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        });
+        assert_eq!(
+            daemon_exit_status_for_error_with(&open_err, true, true, 1000, |_| true),
+            1
+        );
+
+        // Unrelated errors stay 1; OwnerMismatchError stays 78 everywhere.
+        let unrelated = anyhow::anyhow!("address already in use");
+        assert_eq!(
+            daemon_exit_status_for_error_with(&unrelated, true, true, 1000, |_| true),
+            1
+        );
+        let mismatch = anyhow::Error::new(OwnerMismatchError {
+            recorded_owner: "aa".repeat(32),
+            key_path: PathBuf::from("/tmp/user.key"),
+            loaded_user_id: "bb".repeat(32),
+        });
+        for (is_linux, supervised) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(
+                daemon_exit_status_for_error_with(&mismatch, is_linux, supervised, 1000, |_| false),
+                78
+            );
+        }
     }
 }

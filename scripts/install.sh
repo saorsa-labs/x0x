@@ -904,16 +904,282 @@ instance_daemon_supervised() {
     return 1
 }
 
-XOX="$BIN/x0x"
-if [ "$AUTOSTART" != true ] || [ "$NO_START" = true ]; then
+find_ps_cmd() {
+    if command -v ps >/dev/null 2>&1; then
+        printf '%s\n' "ps"
+    elif [ -x /bin/ps ]; then
+        printf '%s\n' "/bin/ps"
+    elif [ -x /usr/bin/ps ]; then
+        printf '%s\n' "/usr/bin/ps"
+    else
+        printf '%s\n' ""
+    fi
+}
+
+pid_is_live_x0xd() {
+    CHECK_PID="${1-}"
+    case "$CHECK_PID" in
+        ''|*[!0-9]*|0) return 1 ;;
+    esac
+    kill -0 "$CHECK_PID" 2>/dev/null || return 1
+    if [ "$OS" = "Linux" ] && [ -r "/proc/$CHECK_PID/stat" ]; then
+        if awk '{
+            idx = index($0, ")")
+            if (idx > 0) {
+                rest = substr($0, idx + 1)
+                sub(/^[ \t]+/, "", rest)
+                if (substr(rest, 1, 1) == "Z") exit 0
+            }
+            exit 1
+        }' "/proc/$CHECK_PID/stat" 2>/dev/null; then
+            return 1
+        fi
+    fi
+    if [ "$OS" = "Linux" ] && [ -r "/proc/$CHECK_PID/comm" ]; then
+        PROC_COMM=$(tr -d '\r\n' < "/proc/$CHECK_PID/comm" 2>/dev/null || true)
+        if [ "$PROC_COMM" = "x0xd" ]; then
+            return 0
+        fi
+    fi
+    if [ "$OS" = "Linux" ] && [ -r "/proc/$CHECK_PID/cmdline" ]; then
+        if tr '\0' '\n' < "/proc/$CHECK_PID/cmdline" 2>/dev/null | awk '
+            NR == 1 {
+                cmd1 = $0
+                sub(/^.*\//, "", cmd1)
+                if (cmd1 == "x0xd") { ok = 1; exit }
+                is_shell = (cmd1 == "sh" || cmd1 == "dash" || cmd1 == "bash")
+            }
+            NR > 1 && is_shell && !done_args {
+                if ($0 == "-c") { done_args = 1 }
+                else if (substr($0, 1, 1) != "-") {
+                    cmd2 = $0
+                    sub(/^.*\//, "", cmd2)
+                    if (cmd2 == "x0xd") { ok = 1 }
+                    done_args = 1
+                }
+            }
+            END { exit !ok }
+        '; then
+            return 0
+        fi
+    fi
+    PS_BIN=$(find_ps_cmd)
+    if [ -n "$PS_BIN" ]; then
+        PS_STAT=$("$PS_BIN" -o state= -p "$CHECK_PID" 2>/dev/null | tr -d ' \t\r\n' || true)
+        case "$PS_STAT" in
+            Z*) return 1 ;;
+        esac
+        PS_COMM=$("$PS_BIN" -o comm= -p "$CHECK_PID" 2>/dev/null | tr -d '\r\n' || true)
+        if [ "${PS_COMM##*/}" = "x0xd" ]; then
+            return 0
+        fi
+        PS_ARGS=$("$PS_BIN" -o command= -p "$CHECK_PID" 2>/dev/null || "$PS_BIN" -o args= -p "$CHECK_PID" 2>/dev/null || true)
+        if [ -n "$PS_ARGS" ] && printf '%s\n' "$PS_ARGS" | awk '
+            {
+                t1 = $1
+                sub(/^.*\//, "", t1)
+                if (t1 == "x0xd") { ok = 1; exit }
+                if (t1 == "sh" || t1 == "dash" || t1 == "bash") {
+                    for (i = 2; i <= NF; i++) {
+                        if ($i == "-c") break
+                        if (substr($i, 1, 1) == "-") continue
+                        ti = $i
+                        sub(/^.*\//, "", ti)
+                        if (ti == "x0xd") { ok = 1 }
+                        break
+                    }
+                }
+            }
+            END { exit !ok }
+        '; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+has_installed_supervisor_file() {
+    case "$OS" in
+        Darwin)
+            LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
+            [ -d "$LAUNCH_AGENTS_DIR" ] || return 1
+            for PLIST_PATH in "$LAUNCH_AGENTS_DIR"/*.plist; do
+                [ -f "$PLIST_PATH" ] || continue
+                PLIST_BASE="${PLIST_PATH##*/}"
+                PLIST_STEM="${PLIST_BASE%.plist}"
+                if awk -v stem="$PLIST_STEM" -v want="$NAME" '
+                    BEGIN { full = "" }
+                    { full = full "\n" $0 }
+                    END {
+                        label = stem
+                        if (match(full, /<key>[ \t]*Label[ \t]*<\/key>[ \t\r\n]*<string>[^<]+<\/string>/)) {
+                            s = substr(full, RSTART, RLENGTH)
+                            sub(/^.*<string>/, "", s)
+                            sub(/<\/string>.*$/, "", s)
+                            gsub(/^[ \t]+|[ \t]+$/, "", s)
+                            if (s != "") label = s
+                        } else if (match(full, /"Label"[ \t]*:[ \t]*"[^"]+"/)) {
+                            s = substr(full, RSTART, RLENGTH)
+                            sub(/^"Label"[ \t]*:[ \t]*"/, "", s)
+                            sub(/"$/, "", s)
+                            if (s != "") label = s
+                        }
+
+                        runs_x0xd = (full ~ /(\/|">|")x0xd(<|")/)
+                        has_name = 0
+                        plist_name = ""
+                        if (match(full, /<string>--name<\/string>[ \t\r\n]*<string>[^<]*<\/string>/)) {
+                            s = substr(full, RSTART, RLENGTH)
+                            sub(/^<string>--name<\/string>[ \t\r\n]*<string>/, "", s)
+                            sub(/<\/string>$/, "", s)
+                            has_name = 1
+                            plist_name = s
+                        } else if (match(full, /<string>--name=[^<]*<\/string>/)) {
+                            s = substr(full, RSTART, RLENGTH)
+                            sub(/^<string>--name=/, "", s)
+                            sub(/<\/string>$/, "", s)
+                            has_name = 1
+                            plist_name = s
+                        } else if (match(full, /"--name"[ \t]*,[ \t]*"[^"]*"/)) {
+                            s = substr(full, RSTART, RLENGTH)
+                            sub(/^"--name"[ \t]*,[ \t]*"/, "", s)
+                            sub(/"$/, "", s)
+                            has_name = 1
+                            plist_name = s
+                        } else if (match(full, /"--name=[^"]*"/)) {
+                            s = substr(full, RSTART, RLENGTH)
+                            sub(/^"--name=/, "", s)
+                            sub(/"$/, "", s)
+                            has_name = 1
+                            plist_name = s
+                        }
+
+                        if (has_name) {
+                            exit !(plist_name == want)
+                        }
+                        if (runs_x0xd) {
+                            exit !(want == "")
+                        }
+                        if (want == "") {
+                            ok = (label == "x0xd" || (length(label) > 5 && substr(label, length(label) - 4) == ".x0xd"))
+                            exit !ok
+                        } else {
+                            s1 = "x0xd." want
+                            s2 = "x0xd-" want
+                            s3 = ".x0xd." want
+                            s4 = ".x0xd-" want
+                            ok = (label == s1 || label == s2 || (length(label) > length(s3) && substr(label, length(label) - length(s3) + 1) == s3) || (length(label) > length(s4) && substr(label, length(label) - length(s4) + 1) == s4))
+                            exit !ok
+                        }
+                    }
+                ' "$PLIST_PATH" 2>/dev/null; then
+                    return 0
+                fi
+            done
+            return 1
+            ;;
+        Linux)
+            UNIT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/x0xd.service"
+            [ -f "$UNIT_FILE" ] || return 1
+            if [ -L "$UNIT_FILE" ] && [ ! -s "$UNIT_FILE" ]; then
+                return 1
+            fi
+            if awk -v want="$NAME" '
+                /^[ \t]*ExecStart[ \t]*=/ {
+                    line = $0
+                    sub(/^[ \t]*ExecStart[ \t]*=[ \t]*/, "", line)
+                    gsub(/"/, "", line)
+                    n = split(line, toks, /[ \t]+/)
+                    saw_x0xd = 0
+                    unit_name = ""
+                    for (i = 1; i <= n; i++) {
+                        base = toks[i]
+                        sub(/^.*\//, "", base)
+                        if (!saw_x0xd) {
+                            if (base == "x0xd") saw_x0xd = 1
+                            continue
+                        }
+                        if (toks[i] == "--name" && i + 1 <= n) {
+                            unit_name = toks[i + 1]
+                            i++
+                        } else if (index(toks[i], "--name=") == 1) {
+                            unit_name = substr(toks[i], 8)
+                        }
+                    }
+                    if (saw_x0xd) {
+                        matched = (unit_name == want)
+                        found = 1
+                        exit
+                    }
+                }
+                END { exit !(found && matched) }
+            ' "$UNIT_FILE" 2>/dev/null; then
+                return 0
+            fi
+            return 1
+            ;;
+    esac
+    return 1
+}
+
+STOPPED_LOCK_PID=""
+stop_running_daemon_with_fallback() {
+    STOPPED_LOCK_PID=$(read_instance_lock_pid || true)
+    STOP_RC=1
     if [ -f "$XOX" ]; then
         echo "Stopping running instance..."
+        STOP_RC=0
         if [ -n "$NAME" ]; then
-            "$XOX" --name "$NAME" stop >/dev/null 2>&1 || true
+            "$XOX" --name "$NAME" stop >/dev/null 2>&1 || STOP_RC=$?
         else
-            "$XOX" stop >/dev/null 2>&1 || true
+            "$XOX" stop >/dev/null 2>&1 || STOP_RC=$?
         fi
-        sleep 1
+    elif [ -n "$STOPPED_LOCK_PID" ] && pid_is_live_x0xd "$STOPPED_LOCK_PID"; then
+        echo "Stopping running instance..."
+    fi
+
+    SENT_TERM=false
+    if [ "$STOP_RC" -ne 0 ] && [ -n "$STOPPED_LOCK_PID" ] && pid_is_live_x0xd "$STOPPED_LOCK_PID"; then
+        kill -TERM "$STOPPED_LOCK_PID" 2>/dev/null || true
+        SENT_TERM=true
+    fi
+
+    STOP_TRIES=0
+    if [ -n "$STOPPED_LOCK_PID" ]; then
+        while kill -0 "$STOPPED_LOCK_PID" 2>/dev/null && [ "$STOP_TRIES" -lt 15 ]; do
+            if [ "$STOP_RC" -ne 0 ] && [ "$SENT_TERM" != true ]; then
+                break
+            fi
+            if [ "$SENT_TERM" != true ] && [ "$STOP_TRIES" -ge 3 ] && pid_is_live_x0xd "$STOPPED_LOCK_PID"; then
+                kill -TERM "$STOPPED_LOCK_PID" 2>/dev/null || true
+                SENT_TERM=true
+            fi
+            sleep 1
+            STOP_TRIES=$((STOP_TRIES + 1))
+        done
+    elif [ "$STOP_RC" -eq 0 ]; then
+        while instance_daemon_running && [ "$STOP_TRIES" -lt 15 ]; do
+            sleep 1
+            STOP_TRIES=$((STOP_TRIES + 1))
+        done
+    fi
+}
+
+XOX="$BIN/x0x"
+SUPERVISOR_ALREADY_INSTALLED=false
+if [ "$NO_START" != true ] && [ "$AUTOSTART" != true ]; then
+    if has_installed_supervisor_file; then
+        SUPERVISOR_ALREADY_INSTALLED=true
+    fi
+fi
+
+if [ "$NO_START" = true ]; then
+    if [ -f "$XOX" ] || instance_daemon_running; then
+        stop_running_daemon_with_fallback
+    fi
+elif [ "$AUTOSTART" != true ] && [ "$SUPERVISOR_ALREADY_INSTALLED" != true ]; then
+    if [ -f "$XOX" ] || instance_daemon_running; then
+        stop_running_daemon_with_fallback
     fi
 fi
 
@@ -1057,7 +1323,7 @@ echo ""
 XOXD="$BIN/x0xd"
 PID=""
 AUTOSTART_FAILED_RC=0
-STOPPED_LOCK_PID=""
+CUSTOM_SUPERVISOR_ROLLOVER_RC=0
 
 start_nohup_daemon() {
     if [ -n "$NAME" ]; then
@@ -1083,25 +1349,7 @@ if [ "$AUTOSTART" = true ]; then
     # Release instance.lock before bootstrapping a RunAtLoad LaunchAgent or
     # starting x0xd.service, without touching an already-supervised daemon.
     if [ "$PRE_RUNNING" = true ] && [ "$PRE_SUPERVISED" != true ]; then
-        STOPPED_LOCK_PID=$(read_instance_lock_pid || true)
-        echo "Stopping running instance..."
-        if [ -n "$NAME" ]; then
-            "$XOX" --name "$NAME" stop >/dev/null 2>&1 || true
-        else
-            "$XOX" stop >/dev/null 2>&1 || true
-        fi
-        STOP_TRIES=0
-        if [ -n "$STOPPED_LOCK_PID" ]; then
-            while kill -0 "$STOPPED_LOCK_PID" 2>/dev/null && [ "$STOP_TRIES" -lt 15 ]; do
-                sleep 1
-                STOP_TRIES=$((STOP_TRIES + 1))
-            done
-        else
-            while instance_daemon_running && [ "$STOP_TRIES" -lt 15 ]; do
-                sleep 1
-                STOP_TRIES=$((STOP_TRIES + 1))
-            done
-        fi
+        stop_running_daemon_with_fallback
     fi
 
     AUTOSTART_RC=0
@@ -1140,10 +1388,39 @@ if [ "$AUTOSTART" = true ]; then
         esac
     fi
     if [ "$AUTOSTART_RC" -ne 0 ]; then
-        AUTOSTART_FAILED_RC=$AUTOSTART_RC
-        if [ "$PRE_SUPERVISED" != true ] || ! instance_daemon_running; then
+        if [ "$PRE_SUPERVISED" = true ]; then
+            # Custom or legacy supervisor refused `x0x autostart`: stop the old
+            # supervised binary cleanly so its own supervisor respawns it on
+            # the newly installed binary.
+            stop_running_daemon_with_fallback
+            RESPAWN_TRIES=0
+            while ! instance_daemon_running && [ "$RESPAWN_TRIES" -lt 10 ]; do
+                sleep 1
+                RESPAWN_TRIES=$((RESPAWN_TRIES + 1))
+            done
+            if instance_daemon_running; then
+                CUSTOM_SUPERVISOR_ROLLOVER_RC=$AUTOSTART_RC
+            else
+                AUTOSTART_FAILED_RC=$AUTOSTART_RC
+                start_nohup_daemon
+            fi
+        else
+            AUTOSTART_FAILED_RC=$AUTOSTART_RC
             start_nohup_daemon
         fi
+    fi
+elif [ "$SUPERVISOR_ALREADY_INSTALLED" = true ]; then
+    if instance_daemon_running; then
+        stop_running_daemon_with_fallback
+    fi
+    START_RC=0
+    if [ -n "$NAME" ]; then
+        "$XOX" --name "$NAME" start || START_RC=$?
+    else
+        "$XOX" start || START_RC=$?
+    fi
+    if [ "$START_RC" -ne 0 ]; then
+        start_nohup_daemon
     fi
 else
     start_nohup_daemon
@@ -1217,7 +1494,12 @@ if [ -n "$PID" ]; then
 fi
 echo "  Details:  $CLI_HINT health   and   $CLI_HINT agent"
 
-if [ "$AUTOSTART_FAILED_RC" -ne 0 ]; then
+if [ "$CUSTOM_SUPERVISOR_ROLLOVER_RC" -ne 0 ]; then
+    echo ""
+    echo "Note: kept existing service supervisor ($CLI_HINT autostart exited $CUSTOM_SUPERVISOR_ROLLOVER_RC instead of replacing it)." >&2
+    echo "  x0xd was restarted under its existing supervisor on the newly installed binary." >&2
+    echo "  To inspect or migrate the supervisor later, run: $CLI_HINT doctor   or   $CLI_HINT autostart --repair" >&2
+elif [ "$AUTOSTART_FAILED_RC" -ne 0 ]; then
     echo ""
     echo "Warning: could not configure autostart on boot (exit $AUTOSTART_FAILED_RC)." >&2
     if [ "$OS" = "Linux" ]; then
