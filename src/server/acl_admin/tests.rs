@@ -867,3 +867,100 @@ async fn overlay_post_rename_failure_commits_memory_and_reports_error() {
         "127.0.0.1:8080"
     ));
 }
+
+/// Attach live daemon services whose exec policy comes from `exec_policy`.
+async fn attach_services(admin: &AclAdmin, dir: &Path, exec_policy: ExecPolicy) {
+    let agent = Arc::new(
+        x0x::Agent::builder()
+            .with_machine_key(dir.join("machine.key"))
+            .with_agent_key_path(dir.join("agent.key"))
+            .with_contact_store_path(dir.join("contacts.json"))
+            .with_peer_cache_disabled()
+            .build()
+            .await
+            .expect("agent"),
+    );
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let connect = admin.effective_connect().await;
+    admin
+        .attach(AclSink {
+            exec_service: x0x::exec::ExecService::spawn(Arc::clone(&agent), exec_policy, rx),
+            connect_diagnostics: Arc::new(x0x::connect::ConnectDiagnostics::new(connect.summary())),
+            agent,
+        })
+        .await;
+}
+
+/// WHY (v0.68 audit H2): an exec add the API reported as failed must not be
+/// on disk, or the privilege would silently appear at the next restart. The
+/// armed fsync seam would turn any write into a post-rename failure, so the
+/// check must come before the write on that branch too.
+#[tokio::test]
+async fn exec_add_refused_by_the_service_leaves_the_overlay_unchanged() {
+    let fx = Fixture::new();
+    let admin = fx.start().await;
+    // A service bound to another audit sink refuses the composed policy.
+    let other_path = fx.dir.path().join("other-exec-acl.toml");
+    std::fs::write(&other_path, exec_floor_toml(fx.dir.path(), "other.log"))
+        .expect("write other floor");
+    let other = x0x::exec::load_exec_policy(Some(&other_path), LoadMode::ExplicitPath)
+        .await
+        .expect("other policy");
+
+    // The first add precedes `attach`, so there is an overlay to preserve.
+    admin
+        .add_exec(exec_pair(0xcc, 0xdd, &["df", "-h"]), false)
+        .await
+        .expect("add before attach");
+    let path = fx.overlay_path("exec");
+    let before = std::fs::read(&path).expect("read overlay");
+    attach_services(&admin, fx.dir.path(), other).await;
+
+    for arm_fsync_failure in [false, true] {
+        let _seam =
+            arm_fsync_failure.then(|| x0x::storage::arm_fail_parent_dir_fsync_for_testing(&path));
+        let err = admin
+            .add_exec(exec_pair(0x21, 0x22, &["id"]), false)
+            .await
+            .expect_err("the service refuses the policy");
+        assert!(
+            matches!(&err, AclAdminError::Internal(m) if m.contains("audit sink")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&path).expect("read overlay"), before);
+        assert!(!exec_allowed(
+            &admin.effective_exec().await,
+            0x21,
+            0x22,
+            &["id"]
+        ));
+    }
+
+    let restarted = fx.start().await.effective_exec().await;
+    assert!(!exec_allowed(&restarted, 0x21, 0x22, &["id"]));
+    assert!(exec_allowed(&restarted, 0xcc, 0xdd, &["df", "-h"]));
+}
+
+/// WHY (v0.68 audit H2): the pre-write check must not refuse an add the
+/// running service accepts, and the service must enforce it at once.
+#[tokio::test]
+async fn exec_add_accepted_by_the_service_is_persisted_and_installed() {
+    let fx = Fixture::new();
+    let admin = fx.start().await;
+    let policy = admin.effective_exec().await.as_ref().clone();
+    attach_services(&admin, fx.dir.path(), policy).await;
+
+    admin
+        .add_exec(exec_pair(0x21, 0x22, &["id"]), false)
+        .await
+        .expect("add");
+    let live = admin
+        .sink
+        .get()
+        .expect("sink")
+        .exec_service
+        .current_policy();
+    assert!(exec_allowed(&live, 0x21, 0x22, &["id"]));
+    let restarted = fx.start().await.effective_exec().await;
+    assert!(exec_allowed(&restarted, 0x21, 0x22, &["id"]));
+}

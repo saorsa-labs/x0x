@@ -1,4 +1,28 @@
 //! Opt-in outbound signed webhook push for inbound x0x events.
+//!
+//! # Verifying a delivery (receivers)
+//!
+//! With `signing_secret_file` set, each POST carries
+//! `X-X0x-Signature: t=<sent_at>,v1=<hex>`, where `<sent_at>` is Unix seconds
+//! and `<hex>` is `HMAC-SHA256(secret, "<sent_at>.<raw body>")`. The daemon
+//! cannot stop a captured request from being replayed, so the receiver must:
+//!
+//! 1. Recompute the HMAC over the `t` value and the raw body bytes, before any
+//!    JSON parsing, and compare it with `v1` in constant time.
+//! 2. Reject the request when `|now - t|` exceeds a tolerance, for example 300
+//!    seconds. `t` is covered by the HMAC, so a replay cannot refresh it. The
+//!    window needs a receiver clock that is roughly in sync.
+//! 3. Deduplicate on the body's `batch_id`, keeping seen ids for at least the
+//!    whole acceptance window (twice the tolerance). This stops replays inside
+//!    the window.
+//!
+//! A retry is signed again with a new `t` and `sent_at` but keeps its
+//! `batch_id`, so a slow retry passes step 2 and step 3 recognises a batch that
+//! was already processed. Answer such a duplicate with a 2xx, or the daemon
+//! keeps retrying it. Retries back off for longer than the window, so keep ids
+//! longer if processing a batch twice is harmful.
+//!
+//! Without a signing secret there is no signature and none of this applies.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
@@ -343,6 +367,9 @@ pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 }
 
 /// Build the `X-X0x-Signature` header value for a timestamp and raw body.
+///
+/// The HMAC covers the timestamp, so receivers can enforce a freshness window
+/// on `t`. See the module docs for the full receiver checks.
 pub(crate) fn sign_payload(secret: &[u8], timestamp_secs: u64, raw_body: &[u8]) -> String {
     let prefix = format!("{timestamp_secs}.");
     let mut signed = Vec::with_capacity(prefix.len() + raw_body.len());

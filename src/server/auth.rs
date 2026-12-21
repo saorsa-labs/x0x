@@ -226,7 +226,12 @@ pub(super) async fn auth_middleware(
     if let Ok(grant) = grant {
         // Review fix #4: distinguish the DURABLE token (full authority,
         // including owner-admin acts) from a short-lived browser session
-        // bearer (read-only principal).
+        // bearer. A session is NOT read-only: it resolves to
+        // `Owner { durable: false }` and reaches every owner route,
+        // mutations included, except those refused by
+        // `requires_durable_owner` below or by a handler-side
+        // `is_durable_owner` check. Narrowing it is a breaking API change,
+        // tracked for a future release (v0.68 server auth audit, H1).
         let durable = grant == Grant::Durable;
         // Issue #446 (review round 2): owner-act surfaces require the
         // DURABLE token at the route layer — BEFORE extractors, so a
