@@ -4676,6 +4676,10 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/users/:user_id/agents", get(agents_by_user_handler))
         .route("/users/:user_id/machines", get(machines_by_user_handler))
         .route("/agent/user-id", get(agent_user_id_handler))
+        .route(
+            "/agent/user-id",
+            post(routes::identity::create_agent_user_id),
+        )
         .route("/contacts", get(list_contacts))
         .route("/contacts", post(add_contact))
         .route("/contacts/trust", post(quick_trust))

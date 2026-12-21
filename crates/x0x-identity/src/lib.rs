@@ -14,8 +14,8 @@ pub mod storage;
 pub use error::{KeyError, Result};
 pub use identity::{
     is_expired, AgentCertificate, AgentId, AgentKeypair, CertificateRenewalRefusal, Identity,
-    IntroductionCard, MachineId, MachineKeypair, PeerId, ServiceEntry, UserId, UserKeypair,
-    EXPIRY_CLOCK_SKEW_SECS, PEER_ID_LENGTH,
+    IntroductionCard, LiveOwnerBindRefusal, MachineId, MachineKeypair, PeerId, ServiceEntry,
+    UserId, UserKeypair, EXPIRY_CLOCK_SKEW_SECS, PEER_ID_LENGTH,
 };
 pub use mls_member::{
     identity_from_seed, member_id_from_seed, prepare_member, suite, MlsMemberError, PreparedMember,

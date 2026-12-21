@@ -75,6 +75,11 @@ const COVERED: &[CoveredEndpoint] = &[
     covered!(Get, "/agent", daemon_api_agent),
     covered!(Post, "/announce", daemon_api_announce),
     covered!(Get, "/agent/user-id", "GET /agent/user-id"),
+    covered!(
+        Post,
+        "/agent/user-id",
+        "issue2416_create_user_id_returns_201_then_200_idempotent"
+    ),
     covered!(Get, "/agent/card", "GET /agent/card"),
     covered!(Get, "/onboard", daemon_api_onboard_recipe),
     covered!(Get, "/introduction", "GET /introduction"),
@@ -877,6 +882,12 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
     ),
     // #1383: the owner machine census route's coverage lives in the
     // owner route lib tests.
+    // #2416: the POST /agent/user-id coverage lives in the identity
+    // route lib tests.
+    (
+        "src/server/routes/identity.rs",
+        include_str!("../src/server/routes/identity.rs"),
+    ),
     (
         "src/server/routes/owner.rs",
         include_str!("../src/server/routes/owner.rs"),
