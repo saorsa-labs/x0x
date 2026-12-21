@@ -1098,6 +1098,7 @@ pub(in crate::server) async fn direct_send(
         return queued;
     }
 
+    let payload_digest: Option<[u8; 32]> = durable.then(|| blake3::hash(&payload).into());
     let queue_on_timeout =
         effective_queue_on_ack_timeout_horizon_ms(&req, durable, is_internal_protocol).map(
             |horizon_ms| QueueOnAckTimeout {
@@ -1224,6 +1225,37 @@ pub(in crate::server) async fn direct_send(
             {
                 return queued;
             }
+            if durable
+                && matches!(
+                    &e,
+                    x0x::dm::DmError::RecipientRejected { reason }
+                        if reason == x0x::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL
+                )
+            {
+                if let (Some(logical_id), Some(request_id), Some(digest)) =
+                    (logical_id.as_deref(), logical_request_id, payload_digest)
+                {
+                    if let Some(machine) = state
+                        .agent
+                        .dm_inflight_acks()
+                        .queued_approval_machine(&request_id)
+                    {
+                        if let Err(err) = state
+                            .direct_send_outbox
+                            .record_pending_approval(
+                                request_id, logical_id, agent_id, machine, digest,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                logical_id,
+                                %err,
+                                "failed to record pending_approval in direct send outbox"
+                            );
+                        }
+                    }
+                }
+            }
             direct_send_error_response(
                 &state,
                 &e,
@@ -1257,6 +1289,21 @@ fn direct_send_error_response(
         if durable {
             attach_ack_unknown(&mut body, logical_id);
             attach_ack_timeout_detail(&mut body, e, recipient, ack_window_ms);
+        }
+    } else if durable
+        && matches!(
+            e,
+            x0x::dm::DmError::RecipientRejected { reason }
+                if reason == x0x::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL
+        )
+    {
+        body["agent_id"] = serde_json::json!(hex::encode(recipient.as_bytes()));
+        if let Some(logical_id) = logical_id {
+            body["logical_id"] = serde_json::json!(logical_id);
+            if let Ok(parsed) = x0x::dm::DmLogicalId::parse(logical_id) {
+                let request_id = parsed.request_id(state.agent.agent_id(), recipient);
+                body["request_id"] = serde_json::json!(hex::encode(request_id));
+            }
         }
     }
     (status, Json(body))
@@ -1488,6 +1535,9 @@ fn apply_queued_receipt(body: &mut serde_json::Value, receipt: DirectSendReceipt
     body["status"] = serde_json::json!(receipt.status);
     if let Some(error) = receipt.error {
         body["error"] = serde_json::json!(error);
+    }
+    if let Some(reason) = receipt.reason {
+        body["reason"] = serde_json::json!(reason);
     }
     if let Some(digest) = receipt.payload_digest {
         body["payload_digest"] = serde_json::json!(hex::encode(digest));
@@ -1998,6 +2048,15 @@ async fn accept_claimed_requests(
             promoted_sender = true;
         }
         super::contacts::note_dm_interaction(state, entry_sender).await;
+        let should_send_late_ack = msg_id_hex.is_some()
+            && entry.protocol_version >= x0x::dm::DM_PROTOCOL_DURABLE_ACK
+            && entry.origin_authenticated
+            && ant_quic::MlDsaPublicKey::from_bytes(&entry.sender_pubkey)
+                .ok()
+                .is_some_and(|pk| x0x::identity::AgentId::from_public_key(&pk) == entry_sender);
+        let durable_binding = should_send_late_ack.then(|| {
+            x0x::dm::DmDurableBindingDigest::accepted(entry.protocol_version, &entry.payload)
+        });
         state
             .agent
             .direct_messaging()
@@ -2013,6 +2072,18 @@ async fn accept_claimed_requests(
                 false,
             )
             .await;
+        if let Some(binding) = durable_binding {
+            let _ = state
+                .agent
+                .publish_accepted_request_durable_ack(
+                    entry_sender,
+                    entry_machine,
+                    entry.request_id,
+                    entry.protocol_version,
+                    binding,
+                )
+                .await;
+        }
         accepted_ids.push(entry.id);
     }
     if !accepted_ids.is_empty() {
@@ -7470,5 +7541,753 @@ mod tests {
         )
         .await
         .is_ok());
+    }
+
+    struct WireDaemonRig {
+        state: Arc<AppState>,
+        agent_kp: x0x::identity::AgentKeypair,
+        machine_kp: x0x::identity::MachineKeypair,
+        owner_kp: x0x::identity::UserKeypair,
+        cert: x0x::identity::AgentCertificate,
+        kem: Arc<x0x::groups::kem_envelope::AgentKemKeypair>,
+        worker_stop: Option<tokio::sync::oneshot::Sender<()>>,
+        worker_handle: Option<tokio::task::JoinHandle<()>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl WireDaemonRig {
+        async fn spawn() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data_dir = dir.path();
+            let owner_kp = x0x::identity::UserKeypair::generate().expect("owner");
+            let agent_kp = x0x::identity::AgentKeypair::generate().expect("agent");
+            let agent_kp_copy = x0x::identity::AgentKeypair::from_bytes(
+                agent_kp.public_key().as_bytes(),
+                agent_kp.secret_key().as_bytes(),
+            )
+            .expect("copy agent kp");
+            let cert = x0x::identity::AgentCertificate::issue(&owner_kp, &agent_kp).expect("cert");
+            let owner_copy = x0x::identity::UserKeypair::from_bytes(
+                owner_kp.public_key().as_bytes(),
+                owner_kp.secret_key().as_bytes(),
+            )
+            .expect("copy owner kp");
+
+            let net_cfg = x0x::network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                port_mapping_enabled: false,
+                ..x0x::network::NetworkConfig::default()
+            };
+            let agent = Arc::new(
+                x0x::Agent::builder()
+                    .with_identity_dir(data_dir)
+                    .with_machine_key(data_dir.join("machine.key"))
+                    .with_agent_key(agent_kp_copy)
+                    .with_agent_cert_path(data_dir.join("agent.cert"))
+                    .with_user_key(owner_copy)
+                    .with_peer_cache_disabled()
+                    .with_contact_store_path(data_dir.join("contacts.json"))
+                    .with_network_config(net_cfg)
+                    .with_history(x0x::history::HistoryConfig {
+                        enabled: true,
+                        db_path: Some(data_dir.join("history.db")),
+                        ..x0x::history::HistoryConfig::daemon_default()
+                    })
+                    .build()
+                    .await
+                    .expect("build agent"),
+            );
+            let (m_pub, m_sec) = agent.identity().machine_keypair().to_bytes();
+            let machine_kp =
+                x0x::identity::MachineKeypair::from_bytes(&m_pub, &m_sec).expect("copy machine kp");
+            let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+                data_dir, agent,
+            )
+            .await
+            .expect("build AppState");
+            if let Some(history) = state.agent.history() {
+                state.direct_send_outbox.mirror_outcomes_to(history.clone());
+            }
+            state
+                .direct_send_outbox
+                .emit_events_to(state.broadcast_tx.clone());
+
+            let kem = Arc::new(
+                x0x::groups::kem_envelope::AgentKemKeypair::generate().expect("kem keypair"),
+            );
+            state
+                .agent
+                .start_dm_inbox(Arc::clone(&kem), x0x::dm_inbox::DmInboxConfig::default())
+                .await
+                .expect("start_dm_inbox");
+
+            let (wake_tx, wake_rx) = tokio::sync::mpsc::channel::<
+                crate::server::routes::direct_outbox::DirectSendWake,
+            >(64);
+            let mut orphan_rx = state.agent.dm_inflight_acks().subscribe_orphan_acks();
+            let wake_tx_orphan = wake_tx.clone();
+            tokio::spawn(async move {
+                while let Ok(ack) = orphan_rx.recv().await {
+                    let _ = wake_tx_orphan
+                        .send(crate::server::routes::direct_outbox::DirectSendWake::LateAck(ack))
+                        .await;
+                }
+            });
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let worker_state = Arc::clone(&state);
+            let worker_handle = tokio::spawn(async move {
+                let acks = worker_state.agent.dm_inflight_acks();
+                let ledger = |id: &[u8; 16]| {
+                    crate::server::routes::direct_outbox::LedgerReceipt::of(&acks, id)
+                };
+                let transport =
+                    crate::server::routes::direct_outbox::AgentDirectSendTransport(&worker_state);
+                let clock = crate::server::routes::direct_outbox::DirectSendNow::current;
+                crate::server::routes::direct_outbox::run_direct_send_worker(
+                    &worker_state.direct_send_outbox,
+                    &ledger,
+                    &transport,
+                    &clock,
+                    wake_rx,
+                    async move {
+                        let _ = stop_rx.await;
+                    },
+                )
+                .await;
+            });
+
+            Self {
+                state,
+                agent_kp,
+                machine_kp,
+                owner_kp,
+                cert,
+                kem,
+                worker_stop: Some(stop_tx),
+                worker_handle: Some(worker_handle),
+                _dir: dir,
+            }
+        }
+
+        async fn shutdown(&mut self) {
+            if let Some(stop) = self.worker_stop.take() {
+                let _ = stop.send(());
+            }
+            if let Some(handle) = self.worker_handle.take() {
+                let _ = handle.await;
+            }
+            self.state.agent.stop_dm_inbox().await;
+        }
+    }
+
+    async fn deliver_dm_inbox_carrier(
+        to_pubsub: &x0x::gossip::PubSubManager,
+        expected_topic_name: &str,
+        topic_id: saorsa_gossip_types::TopicId,
+        raw_envelope: bytes::Bytes,
+    ) {
+        let decoded = x0x::gossip::pubsub::decode_verified_signed_envelope(&raw_envelope)
+            .expect("verify signed gossip envelope");
+        assert_eq!(decoded.topic, expected_topic_name);
+        let msg_id = *blake3::hash(&raw_envelope).as_bytes();
+        let outcome = to_pubsub
+            .deliver_terminal_local(
+                topic_id,
+                decoded.sender.expect("verified sender"),
+                decoded.sender_public_key.expect("verified sender pubkey"),
+                decoded.payload,
+                msg_id,
+            )
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                x0x::gossip::pubsub::TerminalLocalDelivery::Delivered(_)
+            ),
+            "terminal local delivery to {expected_topic_name} failed: {outcome:?}"
+        );
+    }
+
+    async fn bridge_dm_inbox_wire(
+        from: &Arc<x0x::Agent>,
+        to: &Arc<x0x::Agent>,
+        captured: Option<Arc<std::sync::Mutex<Vec<bytes::Bytes>>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let from_pubsub = from.pubsub_for_test().expect("from pubsub");
+        let to_pubsub = to.pubsub_for_test().expect("to pubsub");
+        let topic_name = x0x::dm_inbox::DmInboxService::inbox_topic_name(&to.agent_id());
+        let topic_id = x0x::dm::dm_inbox_topic(&to.agent_id());
+        let mut sub = from_pubsub
+            .subscribe_topic_id(topic_name.clone(), topic_id)
+            .await;
+        tokio::spawn(async move {
+            while let Some(msg) = sub.recv().await {
+                let Some(raw) = msg.raw_envelope else {
+                    continue;
+                };
+                if let Some(cap) = &captured {
+                    cap.lock().expect("capture lock").push(msg.payload.clone());
+                }
+                deliver_dm_inbox_carrier(&to_pubsub, &topic_name, topic_id, raw).await;
+            }
+        })
+    }
+
+    async fn query_receipt_json(
+        state: &Arc<AppState>,
+        logical_id: &str,
+        recipient: x0x::identity::AgentId,
+    ) -> serde_json::Value {
+        let resp = direct_receipt(
+            State(Arc::clone(state)),
+            axum::extract::Path(logical_id.to_string()),
+            axum::extract::Query(DirectReceiptQuery {
+                agent_id: hex::encode(recipient.as_bytes()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("receipt body");
+        serde_json::from_slice(&bytes).expect("receipt json")
+    }
+
+    async fn register_stranger_and_caps(sender: &WireDaemonRig, recipient: &WireDaemonRig) {
+        let now_ms = now_unix_ms();
+        let now_secs = now_ms / 1_000;
+        sender.state.agent.capability_store().insert(
+            recipient.state.agent.agent_id(),
+            recipient.state.agent.machine_id(),
+            x0x::dm::DmCapabilities::v3_durable_gossip_ready(recipient.kem.public_bytes.clone()),
+            now_ms,
+        );
+        insert_discovered_peer_for_guard_test(
+            &recipient.state,
+            &sender.agent_kp,
+            &sender.machine_kp,
+            Some(sender.owner_kp.user_id()),
+            Some(sender.cert.clone()),
+            Some(x0x::announce_v3::cert_digest(
+                &Some(sender.owner_kp.user_id()),
+                &Some(sender.cert.clone()),
+            )),
+            now_secs,
+        )
+        .await;
+        recipient
+            .state
+            .agent
+            .record_authenticated_machine_binding_for_testing(
+                sender.state.agent.agent_id(),
+                sender.state.agent.machine_id(),
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn e2e_queued_pending_approval_accept_grant_drop_forgery_and_old_sender_compat() {
+        use base64::Engine as _;
+
+        let mut sender = WireDaemonRig::spawn().await;
+        let mut recipient = WireDaemonRig::spawn().await;
+        register_stranger_and_caps(&sender, &recipient).await;
+
+        let captured_acks = Arc::new(std::sync::Mutex::new(Vec::<bytes::Bytes>::new()));
+        let fwd_s2r = bridge_dm_inbox_wire(&sender.state.agent, &recipient.state.agent, None).await;
+        let fwd_r2s = bridge_dm_inbox_wire(
+            &recipient.state.agent,
+            &sender.state.agent,
+            Some(Arc::clone(&captured_acks)),
+        )
+        .await;
+
+        let mut sender_events = sender.state.broadcast_tx.subscribe();
+        let recipient_id = recipient.state.agent.agent_id();
+        let recipient_hex = hex::encode(recipient_id.as_bytes());
+        let durable_owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+
+        // 1. Synchronous POST /direct/send -> 403 queued_pending_approval; receipt stays pending.
+        let secret_payload = b"secret-stranger-approval-dm";
+        let (send_status, send_body) = call_direct_send(
+            Arc::clone(&sender.state),
+            true,
+            parse_request(serde_json::json!({
+                "agent_id": recipient_hex,
+                "payload": base64::engine::general_purpose::STANDARD.encode(secret_payload),
+                "logical_id": "accept-flow-1",
+            })),
+        )
+        .await;
+        assert_eq!(send_status, StatusCode::FORBIDDEN, "{send_body}");
+        assert_eq!(send_body["error"], "recipient_rejected");
+        assert_eq!(send_body["reason"], "queued_pending_approval");
+        assert_eq!(send_body["logical_id"], "accept-flow-1");
+        let req_id_hex = send_body["request_id"]
+            .as_str()
+            .expect("request_id in 403 body")
+            .to_string();
+        let req_id_bytes: [u8; 16] = hex::decode(&req_id_hex)
+            .expect("hex")
+            .try_into()
+            .expect("16 bytes");
+
+        let pending_receipt =
+            query_receipt_json(&sender.state, "accept-flow-1", recipient_id).await;
+        assert_eq!(pending_receipt["status"], "pending", "{pending_receipt}");
+        assert_eq!(pending_receipt["reason"], "queued_pending_approval");
+        assert!(
+            pending_receipt.get("error").is_none(),
+            "queued_pending_approval must never record terminal failed: {pending_receipt}"
+        );
+
+        let sender_hist_store = sender.state.agent.history().expect("history").store();
+        let wait_history_state = |expected: x0x::history::DmDeliveryState| {
+            let store = Arc::clone(sender_hist_store);
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    let rows = store
+                        .query(&x0x::history::HistoryQuery::default())
+                        .expect("query history");
+                    let msg_ids: Vec<[u8; 32]> = rows.iter().map(|r| r.record.msg_id).collect();
+                    let states = store
+                        .dm_delivery_states(&msg_ids)
+                        .expect("query dm delivery states");
+                    if states.values().any(|state| *state == expected) {
+                        return;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "sender history did not reach {expected:?}: {states:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }
+        };
+        wait_history_state(x0x::history::DmDeliveryState::Pending).await;
+
+        // 2. Forged late v2 ACK from a third-party agent AND from an unpinned machine must be rejected.
+        {
+            let attacker_kp = x0x::identity::AgentKeypair::generate().expect("attacker");
+            let attacker_machine =
+                x0x::identity::MachineKeypair::generate().expect("attacker machine");
+            let attacker_node = Arc::new(
+                x0x::network::NetworkNode::new(
+                    x0x::network::NetworkConfig {
+                        bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                        bootstrap_nodes: Vec::new(),
+                        mdns_enabled: false,
+                        port_mapping_enabled: false,
+                        ..x0x::network::NetworkConfig::default()
+                    },
+                    None,
+                    None,
+                )
+                .await
+                .expect("attacker node"),
+            );
+            let attacker_signing =
+                Arc::new(x0x::gossip::SigningContext::from_keypair(&attacker_kp));
+            let attacker_pubsub =
+                x0x::gossip::PubSubManager::new(attacker_node, Arc::clone(&attacker_signing))
+                    .expect("attacker pubsub");
+            let sender_topic_id = x0x::dm::dm_inbox_topic(&sender.state.agent.agent_id());
+            let sender_topic_name =
+                x0x::dm_inbox::DmInboxService::inbox_topic_name(&sender.state.agent.agent_id());
+            let mut attacker_tap = attacker_pubsub
+                .subscribe_topic_id(sender_topic_name.clone(), sender_topic_id)
+                .await;
+
+            let now_ms = now_unix_ms();
+            let mut forged_env = x0x::dm::DmEnvelope {
+                protocol_version: x0x::dm::DM_PROTOCOL_DURABLE_ACK,
+                request_id: [0xA1; 16],
+                sender_agent_id: *attacker_kp.agent_id().as_bytes(),
+                sender_machine_id: *attacker_machine.machine_id().as_bytes(),
+                recipient_agent_id: *sender.state.agent.agent_id().as_bytes(),
+                created_at_unix_ms: now_ms,
+                expires_at_unix_ms: now_ms + 60_000,
+                body: x0x::dm::EnvelopeBuilder::build_ack_body(
+                    req_id_bytes,
+                    x0x::dm::DmAckOutcome::Accepted,
+                ),
+                signature: Vec::new(),
+                origin_attestation: None,
+            };
+            forged_env.signature = attacker_signing
+                .sign(&forged_env.signed_bytes().unwrap())
+                .unwrap();
+            let mut forged_att = x0x::dm::DmOriginAttestation::for_envelope(
+                &forged_env,
+                attacker_machine.public_key().as_bytes().to_vec(),
+            );
+            forged_att.sign(&attacker_machine).unwrap();
+            forged_env.origin_attestation = Some(forged_att);
+
+            attacker_pubsub
+                .publish_topic_id(
+                    sender_topic_name.clone(),
+                    sender_topic_id,
+                    bytes::Bytes::from(forged_env.to_wire_bytes().unwrap()),
+                )
+                .await
+                .unwrap();
+            let carrier = tokio::time::timeout(Duration::from_secs(2), attacker_tap.recv())
+                .await
+                .expect("attacker carrier")
+                .expect("msg")
+                .raw_envelope
+                .expect("raw");
+            deliver_dm_inbox_carrier(
+                sender.state.agent.pubsub_for_test().unwrap().as_ref(),
+                &sender_topic_name,
+                sender_topic_id,
+                carrier,
+            )
+            .await;
+
+            // Also test recipient agent key + wrong/unpinned machine attestation.
+            let wrong_machine = x0x::identity::MachineKeypair::generate().expect("wrong machine");
+            let recip_signing = x0x::gossip::SigningContext::from_keypair(&recipient.agent_kp);
+            let mut wrong_mach_env = x0x::dm::DmEnvelope {
+                protocol_version: x0x::dm::DM_PROTOCOL_DURABLE_ACK,
+                request_id: [0xA2; 16],
+                sender_agent_id: *recipient_id.as_bytes(),
+                sender_machine_id: *wrong_machine.machine_id().as_bytes(),
+                recipient_agent_id: *sender.state.agent.agent_id().as_bytes(),
+                created_at_unix_ms: now_ms,
+                expires_at_unix_ms: now_ms + 60_000,
+                body: x0x::dm::EnvelopeBuilder::build_ack_body(
+                    req_id_bytes,
+                    x0x::dm::DmAckOutcome::Accepted,
+                ),
+                signature: Vec::new(),
+                origin_attestation: None,
+            };
+            wrong_mach_env.signature = recip_signing
+                .sign(&wrong_mach_env.signed_bytes().unwrap())
+                .unwrap();
+            let mut wrong_att = x0x::dm::DmOriginAttestation::for_envelope(
+                &wrong_mach_env,
+                wrong_machine.public_key().as_bytes().to_vec(),
+            );
+            wrong_att.sign(&wrong_machine).unwrap();
+            wrong_mach_env.origin_attestation = Some(wrong_att);
+
+            let recip_pubsub = recipient.state.agent.pubsub_for_test().unwrap();
+            let mut recip_tap = recip_pubsub
+                .subscribe_topic_id(
+                    x0x::dm_inbox::DmInboxService::inbox_topic_name(&sender.state.agent.agent_id()),
+                    sender_topic_id,
+                )
+                .await;
+            recip_pubsub
+                .publish_topic_id(
+                    x0x::dm_inbox::DmInboxService::inbox_topic_name(&sender.state.agent.agent_id()),
+                    sender_topic_id,
+                    bytes::Bytes::from(wrong_mach_env.to_wire_bytes().unwrap()),
+                )
+                .await
+                .unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(2), recip_tap.recv())
+                .await
+                .expect("wrong-machine frame published");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            let still_pending =
+                query_receipt_json(&sender.state, "accept-flow-1", recipient_id).await;
+            assert_eq!(
+                still_pending["status"], "pending",
+                "forged and wrong-machine ACKs must never settle sender receipt: {still_pending}"
+            );
+            assert!(sender_events.try_recv().is_err());
+        }
+
+        // 3. Recipient approves via POST /direct/requests/:id/accept -> wire late v2 ACK -> delivered_late + event.
+        let queued_rows = recipient
+            .state
+            .dm_requests
+            .list(None, None, 10, now_unix_ms())
+            .expect("list requests");
+        assert_eq!(queued_rows.len(), 1);
+        let row_id = queued_rows[0].id.clone();
+
+        captured_acks.lock().unwrap().clear();
+        let before_body_unknown = x0x::wire_compat::unknown_variant_count("DmBody");
+        let before_ack_unknown = x0x::wire_compat::unknown_variant_count("DmAckOutcome");
+
+        let accept_resp = direct_requests_accept(
+            State(Arc::clone(&recipient.state)),
+            axum::extract::Extension(durable_owner.clone()),
+            axum::extract::Path(row_id),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(accept_resp.status(), StatusCode::OK);
+
+        let delivered_event = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let ev = sender_events.recv().await.expect("broadcast open");
+                if ev.event_type
+                    == crate::server::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT
+                {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("direct_send.delivered event after recipient accept");
+
+        assert_eq!(delivered_event.data["logical_id"], "accept-flow-1");
+        assert_eq!(delivered_event.data["request_id"], req_id_hex);
+        assert_eq!(delivered_event.data["agent_id"], recipient_hex);
+        assert_eq!(delivered_event.data["status"], "delivered_late");
+        assert_eq!(delivered_event.data["late"], true);
+        assert_eq!(
+            delivered_event.data["payload_digest"],
+            hex::encode(blake3::hash(secret_payload).as_bytes())
+        );
+        assert!(delivered_event.data.get("payload").is_none());
+
+        let settled_receipt =
+            query_receipt_json(&sender.state, "accept-flow-1", recipient_id).await;
+        assert_eq!(
+            settled_receipt["status"], "delivered_late",
+            "{settled_receipt}"
+        );
+        wait_history_state(x0x::history::DmDeliveryState::Delivered).await;
+
+        assert_eq!(
+            x0x::wire_compat::unknown_variant_count("DmBody"),
+            before_body_unknown
+        );
+        assert_eq!(
+            x0x::wire_compat::unknown_variant_count("DmAckOutcome"),
+            before_ack_unknown
+        );
+
+        // 4. Backward compatibility: old v0.65/v0.66 sender (no PendingApproval record) decodes and ignores cleanly.
+        let late_ack_wire = captured_acks
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("captured late v2 ACK wire bytes");
+        let decoded_late_ack =
+            x0x::dm::DmEnvelope::from_wire_bytes(&late_ack_wire).expect("valid DmEnvelope");
+        assert_eq!(
+            decoded_late_ack.protocol_version,
+            x0x::dm::DM_PROTOCOL_DURABLE_ACK
+        );
+        assert!(matches!(
+            decoded_late_ack.body,
+            x0x::dm::DmBody::Ack(x0x::dm::DmAckBody {
+                acks_request_id,
+                outcome: x0x::dm::DmAckOutcome::Accepted,
+            }) if acks_request_id == req_id_bytes
+        ));
+        {
+            let mut old_sender = WireDaemonRig::spawn().await;
+            let mut old_events = old_sender.state.broadcast_tx.subscribe();
+            let old_acks = old_sender.state.agent.dm_inflight_acks();
+            assert!(!old_acks.resolve_for_ingress(
+                &req_id_bytes,
+                decoded_late_ack.protocol_version,
+                recipient_id,
+                recipient.state.agent.machine_id(),
+                x0x::dm::DmAckOutcome::Accepted,
+                x0x::dm::DmAckIngress::Subscription,
+            ));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let old_receipt =
+                query_receipt_json(&old_sender.state, "accept-flow-1", recipient_id).await;
+            assert_eq!(old_receipt["status"], "unknown");
+            assert!(old_events.try_recv().is_err());
+            old_sender.shutdown().await;
+        }
+
+        // 5. Queued outbox (`deliver_until_ms`) send -> queued_pending_approval -> accept -> delivered_late.
+        let (q_status, q_body) = call_direct_send(
+            Arc::clone(&sender.state),
+            true,
+            parse_request(serde_json::json!({
+                "agent_id": recipient_hex,
+                "payload": base64::engine::general_purpose::STANDARD.encode(b"queued-outbox-dm"),
+                "logical_id": "accept-queued-1",
+                "deliver_until_ms": now_unix_ms() + 60_000,
+            })),
+        )
+        .await;
+        assert_eq!(q_status, StatusCode::ACCEPTED, "{q_body}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let rec = query_receipt_json(&sender.state, "accept-queued-1", recipient_id).await;
+                if rec["status"] == "pending" && rec["reason"] == "queued_pending_approval" {
+                    break;
+                }
+                assert_ne!(
+                    rec["status"], "failed",
+                    "outbox queued_pending_approval must not fail: {rec}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("outbox send transitioned to pending approval");
+
+        let queued_rows_q = recipient
+            .state
+            .dm_requests
+            .list(None, None, 10, now_unix_ms())
+            .expect("list queued outbox request");
+        assert_eq!(queued_rows_q.len(), 1);
+        let q_accept = direct_requests_accept(
+            State(Arc::clone(&recipient.state)),
+            axum::extract::Extension(durable_owner.clone()),
+            axum::extract::Path(queued_rows_q[0].id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(q_accept.status(), StatusCode::OK);
+        let q_ev = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let ev = sender_events.recv().await.expect("broadcast open");
+                if ev.event_type
+                    == crate::server::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT
+                    && ev.data["logical_id"] == "accept-queued-1"
+                {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("direct_send.delivered for queued outbox send");
+        assert_eq!(q_ev.data["late"], true);
+        assert_eq!(q_ev.data["status"], "delivered_late");
+        assert_eq!(
+            query_receipt_json(&sender.state, "accept-queued-1", recipient_id).await["status"],
+            "delivered_late"
+        );
+
+        // 6. Drop path (`DELETE /direct/requests/:id`) -> zero wire frames emitted, sender stays pending.
+        let (d_status, _) = call_direct_send(
+            Arc::clone(&sender.state),
+            true,
+            parse_request(serde_json::json!({
+                "agent_id": recipient_hex,
+                "payload": base64::engine::general_purpose::STANDARD.encode(b"drop-silent-dm"),
+                "logical_id": "drop-flow-1",
+            })),
+        )
+        .await;
+        assert_eq!(d_status, StatusCode::FORBIDDEN);
+        let drop_rows = recipient
+            .state
+            .dm_requests
+            .list(None, None, 10, now_unix_ms())
+            .expect("list drop request");
+        assert_eq!(drop_rows.len(), 1);
+        captured_acks.lock().unwrap().clear();
+        let mut bus_sub = recipient
+            .state
+            .agent
+            .pubsub_for_test()
+            .unwrap()
+            .subscribe(x0x::dm_inbox::DM_BUS_TOPIC.to_string())
+            .await;
+        let drop_resp = direct_requests_drop(
+            State(Arc::clone(&recipient.state)),
+            axum::extract::Extension(durable_owner.clone()),
+            axum::extract::Path(drop_rows[0].id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(drop_resp.status(), StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            captured_acks.lock().unwrap().is_empty(),
+            "drop must emit zero wire frames to sender inbox"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), bus_sub.recv())
+                .await
+                .is_err(),
+            "drop must emit zero wire frames on legacy bus"
+        );
+        assert_eq!(
+            query_receipt_json(&sender.state, "drop-flow-1", recipient_id).await["status"],
+            "pending"
+        );
+
+        // 7. Grant release path (`release_queued_dms_for_grant` / `x0x grant dm`) -> late v2 ACK -> delivered_late.
+        let mut grantee = WireDaemonRig::spawn().await;
+        register_stranger_and_caps(&grantee, &recipient).await;
+        let fwd_g2r =
+            bridge_dm_inbox_wire(&grantee.state.agent, &recipient.state.agent, None).await;
+        let fwd_r2g =
+            bridge_dm_inbox_wire(&recipient.state.agent, &grantee.state.agent, None).await;
+        let mut grantee_events = grantee.state.broadcast_tx.subscribe();
+
+        let (g_status, _) = call_direct_send(
+            Arc::clone(&grantee.state),
+            true,
+            parse_request(serde_json::json!({
+                "agent_id": recipient_hex,
+                "payload": base64::engine::general_purpose::STANDARD.encode(b"grant-release-dm"),
+                "logical_id": "grant-flow-1",
+            })),
+        )
+        .await;
+        assert_eq!(g_status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            query_receipt_json(&grantee.state, "grant-flow-1", recipient_id).await["status"],
+            "pending"
+        );
+
+        let now_secs = now_unix_ms() / 1_000;
+        let grant = x0x::share_grant::ShareGrant::sign(
+            &recipient.owner_kp,
+            [0x77; 32],
+            x0x::share_grant::Grantee::Agent(grantee.state.agent.agent_id()),
+            vec![recipient_id],
+            vec![x0x::share_grant::ShareCap::Dm],
+            now_secs.saturating_sub(5),
+            now_secs + 3600,
+        )
+        .expect("sign dm grant");
+        let released = release_queued_dms_for_grant(&recipient.state, &durable_owner, &grant).await;
+        assert_eq!(released, 1);
+
+        let g_ev = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let ev = grantee_events.recv().await.expect("grantee broadcast");
+                if ev.event_type
+                    == crate::server::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT
+                {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("direct_send.delivered after dm grant release");
+        assert_eq!(g_ev.data["logical_id"], "grant-flow-1");
+        assert_eq!(g_ev.data["late"], true);
+        assert_eq!(g_ev.data["status"], "delivered_late");
+        assert_eq!(
+            query_receipt_json(&grantee.state, "grant-flow-1", recipient_id).await["status"],
+            "delivered_late"
+        );
+
+        fwd_s2r.abort();
+        fwd_r2s.abort();
+        fwd_g2r.abort();
+        fwd_r2g.abort();
+        grantee.shutdown().await;
+        sender.shutdown().await;
+        recipient.shutdown().await;
     }
 }

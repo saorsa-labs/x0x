@@ -511,13 +511,27 @@ enum OutboundHistoryOutcome {
 /// whether the receipt ledger (or loopback) proves delivery: a send that
 /// returned without that proof, or a timeout (the `504`), leaves delivery
 /// unknown, and a late ACK can still prove it.
+#[cfg(test)]
 fn sent_delivery_state<T>(
     result: &Result<T, dm::DmError>,
     proven: bool,
 ) -> history::DmDeliveryState {
+    sent_delivery_state_for_mode(result, proven, true)
+}
+
+fn sent_delivery_state_for_mode<T>(
+    result: &Result<T, dm::DmError>,
+    proven: bool,
+    require_durable: bool,
+) -> history::DmDeliveryState {
     match result {
         Ok(_) if proven => history::DmDeliveryState::Delivered,
         Ok(_) | Err(dm::DmError::Timeout { .. }) => history::DmDeliveryState::AckUnknown,
+        Err(dm::DmError::RecipientRejected { reason })
+            if require_durable && reason == dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL =>
+        {
+            history::DmDeliveryState::Pending
+        }
         Err(_) => history::DmDeliveryState::Failed,
     }
 }
@@ -11401,6 +11415,13 @@ impl Agent {
         &self.direct_messaging
     }
 
+    #[cfg(test)]
+    pub(crate) fn pubsub_for_test(&self) -> Option<std::sync::Arc<gossip::PubSubManager>> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| std::sync::Arc::clone(rt.pubsub()))
+    }
+
     /// Record a `fan_out == 0` group publish and return whether to `warn!`.
     ///
     /// Increments `publish_zero_fanout` (surfaced as
@@ -14387,7 +14408,7 @@ impl Agent {
                 }
                 Err(_) => false,
             };
-            guard.state = sent_delivery_state(&result, proven);
+            guard.state = sent_delivery_state_for_mode(&result, proven, require_durable);
         }
         result
     }
@@ -21358,6 +21379,64 @@ impl Agent {
         // into a topic nobody is reading.
         self.dm_capabilities_tx
             .send_replace(dm::DmCapabilities::pending());
+    }
+
+    pub(crate) async fn publish_accepted_request_durable_ack(
+        &self,
+        sender_agent_id: identity::AgentId,
+        sender_machine_id: identity::MachineId,
+        request_id: [u8; 16],
+        protocol_version: u16,
+        binding: dm::DmDurableBindingDigest,
+    ) -> bool {
+        if protocol_version < dm::DM_PROTOCOL_DURABLE_ACK
+            || sender_agent_id == self.identity.agent_id()
+        {
+            return false;
+        }
+        let dedupe = dm::DedupeKey::new(*sender_agent_id.as_bytes(), request_id);
+        self.recent_delivery_cache.promote_queued_durable_accepted(
+            dedupe,
+            protocol_version,
+            binding,
+        );
+        if !self.signing_gate_allows(&self.identity.agent_id()).await {
+            return false;
+        }
+        if self.recipient_machine_revoked(&sender_machine_id).await
+            || self
+                .recipient_pairing_denied(&sender_agent_id, &sender_machine_id)
+                .await
+                .is_some()
+        {
+            return false;
+        }
+        let bound = dm_inbox::authenticated_machine_binding(
+            &self.authenticated_machine_bindings,
+            &sender_agent_id,
+        )
+        .await;
+        let pin_inbox_owner = bound.is_none_or(|b| b == sender_machine_id);
+        let pipeline = {
+            let guard = self.dm_inbox_service.lock().await;
+            guard
+                .as_ref()
+                .map(dm_inbox::DmInboxService::pipeline_handle)
+        };
+        let Some(pipeline) = pipeline else {
+            return false;
+        };
+        pipeline
+            .publish_accepted_request_durable_ack(
+                sender_agent_id,
+                sender_machine_id,
+                pin_inbox_owner,
+                request_id,
+                protocol_version,
+                binding,
+            )
+            .await
+            .unwrap_or(false)
     }
 
     /// W3-H only: advertise `registry` in place of this release's
@@ -42341,6 +42420,19 @@ mod tests {
         assert_eq!(
             sent_delivery_state(&refused, false),
             history::DmDeliveryState::Failed
+        );
+        let queued_pending: Result<(), dm::DmError> = Err(dm::DmError::RecipientRejected {
+            reason: dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+        });
+        assert_eq!(
+            sent_delivery_state_for_mode(&queued_pending, false, true),
+            history::DmDeliveryState::Pending,
+            "durable queued_pending_approval must keep history pending, not failed"
+        );
+        assert_eq!(
+            sent_delivery_state_for_mode(&queued_pending, false, false),
+            history::DmDeliveryState::Failed,
+            "v1 send has no late durable ACK path"
         );
         assert_eq!(
             sent_delivery_state::<()>(&Ok(()), true),

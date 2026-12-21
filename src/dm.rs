@@ -2211,6 +2211,47 @@ impl RecentDeliveryCache {
         Ok(())
     }
 
+    /// Upgrade a `queued_pending_approval` (or absent) replay-cache slot to a
+    /// completed durable `Accepted` binding after the queued request commits.
+    pub fn promote_queued_durable_accepted(
+        &self,
+        key: DedupeKey,
+        protocol_version: u16,
+        durable_binding: DmDurableBindingDigest,
+    ) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if let Some(existing) = inner.entries.get_mut(&key) {
+            if matches!(
+                &existing.outcome,
+                DmAckOutcome::RejectedByPolicy { reason }
+                    if reason == crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL
+            ) {
+                existing.outcome = DmAckOutcome::Accepted;
+                existing.protocol_version = protocol_version;
+                existing.durable_binding = Some(durable_binding);
+            }
+            return;
+        }
+        inner.entries.insert(
+            key,
+            CachedOutcome {
+                outcome: DmAckOutcome::Accepted,
+                protocol_version,
+                durable_binding: Some(durable_binding),
+                first_seen: Instant::now(),
+            },
+        );
+        inner.order.push_back(key);
+        while inner.entries.len() > inner.max_size {
+            let Some(oldest) = inner.order.pop_front() else {
+                break;
+            };
+            inner.entries.remove(&oldest);
+        }
+    }
+
     /// Return the shared per-logical-request lock used by the durable v2
     /// pipeline (ADR 0030 §1, first ordering step). Locks are bounded by the
     /// same capacity as cached outcomes.
@@ -3092,6 +3133,10 @@ pub struct InFlightAcks {
     /// #2454: told the request id when a late ACK turns a tombstone into
     /// `delivered_late`. Set once by the agent; it must not block.
     late_delivery: Arc<std::sync::OnceLock<LateDeliveryHook>>,
+    /// Authenticated recipient machines that returned `queued_pending_approval`
+    /// for durable sends. Kept separate from `receipts` so a later v2
+    /// `Accepted` ACK still travels `orphan_acks` into `DirectSendOutbox`.
+    queued_approval_machines: Arc<std::sync::Mutex<QueuedApprovalMachines>>,
 }
 
 /// #2454: the observer [`InFlightAcks`] calls on a late delivery.
@@ -3120,7 +3165,72 @@ impl Default for InFlightAcks {
             receipts: Arc::default(),
             orphan_acks: tokio::sync::broadcast::channel(ORPHAN_ACK_SIGNAL_CAPACITY).0,
             late_delivery: Arc::default(),
+            queued_approval_machines: Arc::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QueuedApprovalMachineEntry {
+    machine: MachineId,
+    expires: Instant,
+    seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct QueuedApprovalMachines {
+    entries: std::collections::HashMap<[u8; 16], QueuedApprovalMachineEntry>,
+    order: std::collections::VecDeque<([u8; 16], u64)>,
+    next_seq: u64,
+}
+
+impl QueuedApprovalMachines {
+    fn prune(&mut self, now: Instant) {
+        while let Some(&(id, seq)) = self.order.front() {
+            let current = self.entries.get(&id).filter(|entry| entry.seq == seq);
+            if let Some(entry) = current {
+                if entry.expires > now {
+                    break;
+                }
+                self.entries.remove(&id);
+            }
+            self.order.pop_front();
+        }
+    }
+
+    fn record(&mut self, request_id: [u8; 16], machine: MachineId, now: Instant) {
+        self.prune(now);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(
+            request_id,
+            QueuedApprovalMachineEntry {
+                machine,
+                expires: now + RECEIPT_LEDGER_TTL,
+                seq,
+            },
+        );
+        self.order.push_back((request_id, seq));
+        while self.entries.len() > RECEIPT_LEDGER_CAP {
+            let Some((id, old_seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&id)
+                .is_some_and(|entry| entry.seq == old_seq)
+            {
+                self.entries.remove(&id);
+            }
+        }
+    }
+
+    fn get(&mut self, request_id: &[u8; 16], now: Instant) -> Option<MachineId> {
+        self.prune(now);
+        self.entries
+            .get(request_id)
+            .filter(|entry| entry.expires > now)
+            .map(|entry| entry.machine)
     }
 }
 
@@ -3323,6 +3433,7 @@ impl Clone for InFlightAcks {
             receipts: Arc::clone(&self.receipts),
             orphan_acks: self.orphan_acks.clone(),
             late_delivery: Arc::clone(&self.late_delivery),
+            queued_approval_machines: Arc::clone(&self.queued_approval_machines),
         }
     }
 }
@@ -3504,15 +3615,34 @@ impl InFlightAcks {
                         *cell = Some(ingress);
                     }
                 }
-                if waiter.protocol_version >= DM_PROTOCOL_DURABLE_ACK
-                    && matches!(outcome, DmAckOutcome::Accepted)
-                {
-                    self.record_receipt(
-                        *request_id,
-                        DmReceiptStatus::Delivered,
-                        waiter.binding(),
-                        Instant::now(),
-                    );
+                if waiter.protocol_version >= DM_PROTOCOL_DURABLE_ACK {
+                    match &outcome {
+                        DmAckOutcome::Accepted => {
+                            self.record_receipt(
+                                *request_id,
+                                DmReceiptStatus::Delivered,
+                                waiter.binding(),
+                                Instant::now(),
+                            );
+                        }
+                        DmAckOutcome::RejectedByPolicy { reason }
+                            if reason == crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL =>
+                        {
+                            if let Ok(mut ledger) = self.receipts.lock() {
+                                if ledger
+                                    .entries
+                                    .get(request_id)
+                                    .is_some_and(|e| e.status == DmReceiptStatus::Pending)
+                                {
+                                    ledger.entries.remove(request_id);
+                                }
+                            }
+                            if let Ok(mut guard) = self.queued_approval_machines.lock() {
+                                guard.record(*request_id, ack_machine, Instant::now());
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 // Stamp BEFORE send so the receiver observes it after recv.
                 let _ = waiter.reply.send(outcome);
@@ -3730,6 +3860,17 @@ impl InFlightAcks {
                 .get(request_id)
                 .and_then(|waiter| waiter.expected_machine)
         })
+    }
+
+    /// Recipient machine that returned a `queued_pending_approval` durable ACK
+    /// for `request_id`, if still within [`RECEIPT_LEDGER_TTL`].
+    #[must_use]
+    pub fn queued_approval_machine(&self, request_id: &[u8; 16]) -> Option<MachineId> {
+        let now = Instant::now();
+        self.queued_approval_machines
+            .lock()
+            .ok()
+            .and_then(|mut map| map.get(request_id, now))
     }
 
     /// #1109 S2: subscribe to accepted v2 ACKs that matched no waiter and no
@@ -5532,6 +5673,54 @@ mod tests {
         let v1_caps = DmCapabilities::v1_gossip_ready(vec![1; 1184]);
         assert_eq!(v1_caps.max_protocol_version, DM_PROTOCOL_V1);
         assert!(!v1_caps.supports_durable_app_ack());
+    }
+
+    #[test]
+    fn queued_pending_approval_after_abandoned_attempt_forwards_late_ack_to_orphan_stream() {
+        let acks = InFlightAcks::new();
+        let mut orphan_rx = acks.subscribe_orphan_acks();
+        let rid = [0x94; 16];
+        let peer = AgentId([0x41; 32]);
+        let mach = MachineId([0x42; 32]);
+
+        let _attempt1 = acks.register_for_protocol(rid, DM_PROTOCOL_DURABLE_ACK, peer, Some(mach));
+        acks.abandon(&rid);
+        assert_eq!(acks.receipt_status(&rid), DmReceiptStatus::Pending);
+
+        let mut attempt2 =
+            acks.register_for_protocol(rid, DM_PROTOCOL_DURABLE_ACK, peer, Some(mach));
+        assert!(acks.resolve_for_ingress(
+            &rid,
+            DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            mach,
+            DmAckOutcome::RejectedByPolicy {
+                reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            },
+            DmAckIngress::Subscription,
+        ));
+        assert!(matches!(
+            attempt2.try_recv(),
+            Ok(DmAckOutcome::RejectedByPolicy { .. })
+        ));
+        assert_eq!(acks.queued_approval_machine(&rid), Some(mach));
+
+        assert!(!acks.resolve_for_ingress(
+            &rid,
+            DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            mach,
+            DmAckOutcome::Accepted,
+            DmAckIngress::Subscription,
+        ));
+        assert_eq!(
+            orphan_rx.try_recv().expect("late ACK forwarded to outbox"),
+            OrphanDurableAck {
+                request_id: rid,
+                sender: peer,
+                machine: mach,
+            }
+        );
     }
 }
 

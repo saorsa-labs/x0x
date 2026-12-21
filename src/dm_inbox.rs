@@ -3078,6 +3078,33 @@ impl DmInboxService {
             .await
     }
 
+    /// Publish a late durable v2 `Accepted` ACK for a previously queued
+    /// `dm_requests` entry after its durable history commit completed.
+    pub async fn publish_accepted_request_durable_ack(
+        &self,
+        sender_agent_id: AgentId,
+        sender_machine_id: MachineId,
+        pin_inbox_owner: bool,
+        request_id: [u8; 16],
+        protocol_version: u16,
+        binding: crate::dm::DmDurableBindingDigest,
+    ) -> NetworkResult<bool> {
+        self.pipeline
+            .publish_accepted_request_durable_ack(
+                sender_agent_id,
+                sender_machine_id,
+                pin_inbox_owner,
+                request_id,
+                protocol_version,
+                binding,
+            )
+            .await
+    }
+
+    pub(crate) fn pipeline_handle(&self) -> InboxPipeline {
+        self.pipeline.clone()
+    }
+
     #[must_use]
     pub fn topic(&self) -> &str {
         &self.topic
@@ -6171,6 +6198,53 @@ impl InboxPipeline {
             );
         }
         result
+    }
+
+    pub(crate) async fn publish_accepted_request_durable_ack(
+        &self,
+        sender_agent_id: AgentId,
+        sender_machine_id: MachineId,
+        pin_inbox_owner: bool,
+        request_id: [u8; 16],
+        protocol_version: u16,
+        binding: crate::dm::DmDurableBindingDigest,
+    ) -> NetworkResult<bool> {
+        if protocol_version < DM_PROTOCOL_DURABLE_ACK || sender_agent_id == self.self_agent_id {
+            return Ok(false);
+        }
+        let dedupe = crate::dm::DedupeKey::new(*sender_agent_id.as_bytes(), request_id);
+        {
+            let _lock_guard = match self.cache.delivery_lock(dedupe) {
+                Some(lock) => Some(lock.lock_owned().await),
+                None => None,
+            };
+            self.cache
+                .promote_queued_durable_accepted(dedupe, protocol_version, binding);
+        }
+        if pin_inbox_owner {
+            self.pubsub.note_dm_inbox_owner(
+                crate::dm::dm_inbox_topic(&sender_agent_id),
+                sender_machine_id,
+            );
+            mark_gossip_dm_sender_connected(&self.dm, sender_agent_id, sender_machine_id, true)
+                .await;
+        }
+        crate::dm_inbox::warm_reverse_ack_topics(
+            self.pubsub.as_ref(),
+            &self.self_agent_id,
+            &sender_agent_id,
+        )
+        .await;
+        let ack_protocol = ack_semantics(protocol_version);
+        self.publish_ack_for_protocol(
+            sender_agent_id,
+            request_id,
+            DmAckOutcome::Accepted,
+            ack_protocol,
+            false,
+        )
+        .await?;
+        Ok(true)
     }
 }
 

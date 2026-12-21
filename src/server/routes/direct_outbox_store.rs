@@ -8,11 +8,11 @@ use crate::identity::MachineId;
 use crate::storage::outbox::{OutboxMap, OutboxRecord};
 
 use super::{
-    decode_hex_array, kept, AttemptEntry, DirectSendNow, DirectSendObligation, DirectSendOptions,
-    DirectSendTerminal, TerminalLedger, DIRECT_SEND_ATTEMPT_DIGESTS_CAP,
+    decode_hex_array, kept, kept_outcome, AttemptEntry, DirectSendNow, DirectSendObligation,
+    DirectSendOptions, DirectSendTerminal, TerminalLedger, DIRECT_SEND_ATTEMPT_DIGESTS_CAP,
     DIRECT_SEND_ATTEMPT_MACHINES_CAP, DIRECT_SEND_OUTBOX_CAPS, DIRECT_SEND_OUTBOX_FILE,
     DIRECT_SEND_OUTBOX_LEGACY_FILE, DIRECT_SEND_OUTCOMES_CAP, DIRECT_SEND_OUTCOMES_FILE,
-    DIRECT_SEND_OUTCOMES_KEEP_MS,
+    DIRECT_SEND_OUTCOMES_KEEP_MS, DIRECT_SEND_PENDING_APPROVAL_KEEP_MS,
 };
 
 const OUTBOX_DB_SCHEMA_VERSION: i32 = 1;
@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS attempt_records (
     recipient TEXT NOT NULL,
     digests_json TEXT NOT NULL,
     machines_json TEXT NOT NULL,
-    last_ms INTEGER NOT NULL
+    last_ms INTEGER NOT NULL,
+    logical_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_attempt_records_last_ms
     ON attempt_records (last_ms);
@@ -695,6 +696,24 @@ fn open_and_init(db_path: &Path, busy_timeout_ms: i64) -> Result<Connection, Sto
                     )));
                 }
             }
+            let has_logical_id: bool = conn
+                .prepare("PRAGMA table_info(attempt_records)")
+                .and_then(|mut stmt| {
+                    let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                    let mut found = false;
+                    for col in cols {
+                        if col? == "logical_id" {
+                            found = true;
+                            break;
+                        }
+                    }
+                    Ok(found)
+                })
+                .map_err(|e| classify_sqlite_error("inspect attempt_records columns", e))?;
+            if !has_logical_id {
+                conn.execute("ALTER TABLE attempt_records ADD COLUMN logical_id TEXT", [])
+                    .map_err(|e| classify_sqlite_error("migrate attempt_records.logical_id", e))?;
+            }
         }
         other => {
             return Err(StoreOpenError::corrupt(format!(
@@ -1204,6 +1223,7 @@ fn decode_attempt_row(row: &rusqlite::Row<'_>) -> Result<([u8; 16], AttemptEntry
     let digests_json: String = row.get(2).map_err(|e| format!("digests_json: {e}"))?;
     let machines_json: String = row.get(3).map_err(|e| format!("machines_json: {e}"))?;
     let last_raw: i64 = row.get(4).map_err(|e| format!("last_ms: {e}"))?;
+    let logical_id: Option<String> = row.get(5).map_err(|e| format!("logical_id: {e}"))?;
 
     let request_id: [u8; 16] = rid_blob
         .try_into()
@@ -1234,6 +1254,7 @@ fn decode_attempt_row(row: &rusqlite::Row<'_>) -> Result<([u8; 16], AttemptEntry
         request_id,
         AttemptEntry {
             recipient,
+            logical_id,
             digests,
             machines,
             last_ms,
@@ -1358,7 +1379,11 @@ fn read_and_validate_db(
                     continue;
                 }
             };
-            if !kept(outcome_row.recorded_at_ms, wall_now_ms) {
+            if !kept_outcome(
+                &outcome_row.outcome,
+                outcome_row.recorded_at_ms,
+                wall_now_ms,
+            ) {
                 has_expired_ledger_rows = true;
                 continue;
             }
@@ -1390,7 +1415,7 @@ fn read_and_validate_db(
     {
         let mut stmt = conn
             .prepare(
-                "SELECT request_id, recipient, digests_json, machines_json, last_ms
+                "SELECT request_id, recipient, digests_json, machines_json, last_ms, logical_id
                  FROM attempt_records
                  ORDER BY last_ms DESC, request_id DESC",
             )
@@ -1414,7 +1439,11 @@ fn read_and_validate_db(
                     continue;
                 }
             };
-            if !kept(attempt.last_ms, wall_now_ms) {
+            let keep_for_pending = terminal.entries.get(&request_id).is_some_and(|e| {
+                matches!(e.outcome, DirectSendTerminal::PendingApproval)
+                    && kept_outcome(&e.outcome, e.recorded_at_ms, wall_now_ms)
+            });
+            if !kept(attempt.last_ms, wall_now_ms) && !keep_for_pending {
                 has_expired_ledger_rows = true;
                 continue;
             }
@@ -1561,14 +1590,15 @@ fn upsert_attempt_tx(
     let (digests_json, machines_json) = encode_attempt_json(entry)?;
     tx.execute(
         "INSERT OR REPLACE INTO attempt_records (
-             request_id, recipient, digests_json, machines_json, last_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5)",
+             request_id, recipient, digests_json, machines_json, last_ms, logical_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             request_id.as_slice(),
             &entry.recipient,
             &digests_json,
             &machines_json,
             u64_to_i64(entry.last_ms),
+            entry.logical_id.as_deref(),
         ],
     )
     .map_err(|e| format!("upsert attempt_records: {e}"))?;
@@ -1583,14 +1613,15 @@ fn insert_ignore_attempt_tx(
     let (digests_json, machines_json) = encode_attempt_json(entry)?;
     tx.execute(
         "INSERT OR IGNORE INTO attempt_records (
-             request_id, recipient, digests_json, machines_json, last_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5)",
+             request_id, recipient, digests_json, machines_json, last_ms, logical_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             request_id.as_slice(),
             &entry.recipient,
             &digests_json,
             &machines_json,
             u64_to_i64(entry.last_ms),
+            entry.logical_id.as_deref(),
         ],
     )
     .map_err(|e| format!("migrate attempt_records: {e}"))?;
@@ -1598,16 +1629,37 @@ fn insert_ignore_attempt_tx(
 }
 
 fn prune_and_cap_ledger_tx(tx: &Transaction<'_>, wall_now_ms: u64) -> Result<(), String> {
+    let pending_reason = crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL;
     if wall_now_ms >= DIRECT_SEND_OUTCOMES_KEEP_MS {
         let cutoff = u64_to_i64(wall_now_ms - DIRECT_SEND_OUTCOMES_KEEP_MS);
         tx.execute(
-            "DELETE FROM terminal_outcomes WHERE recorded_at_ms <= ?1",
-            params![cutoff],
+            "DELETE FROM terminal_outcomes
+             WHERE NOT (status = 'pending' AND error = ?2)
+               AND recorded_at_ms <= ?1",
+            params![cutoff, pending_reason],
         )
         .map_err(|e| format!("prune expired terminal_outcomes: {e}"))?;
+    }
+    if wall_now_ms >= DIRECT_SEND_PENDING_APPROVAL_KEEP_MS {
+        let pending_cutoff = u64_to_i64(wall_now_ms - DIRECT_SEND_PENDING_APPROVAL_KEEP_MS);
         tx.execute(
-            "DELETE FROM attempt_records WHERE last_ms <= ?1",
-            params![cutoff],
+            "DELETE FROM terminal_outcomes
+             WHERE status = 'pending' AND error = ?2
+               AND recorded_at_ms <= ?1",
+            params![pending_cutoff, pending_reason],
+        )
+        .map_err(|e| format!("prune expired pending_approval outcomes: {e}"))?;
+    }
+    if wall_now_ms >= DIRECT_SEND_OUTCOMES_KEEP_MS {
+        let cutoff = u64_to_i64(wall_now_ms - DIRECT_SEND_OUTCOMES_KEEP_MS);
+        tx.execute(
+            "DELETE FROM attempt_records
+             WHERE last_ms <= ?1
+               AND request_id NOT IN (
+                   SELECT request_id FROM terminal_outcomes
+                   WHERE status = 'pending' AND error = ?2
+               )",
+            params![cutoff, pending_reason],
         )
         .map_err(|e| format!("prune expired attempt_records: {e}"))?;
     }

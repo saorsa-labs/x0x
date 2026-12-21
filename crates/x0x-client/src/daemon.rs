@@ -1147,6 +1147,19 @@ pub struct DirectSendExpiredEvent {
     pub expired_at_ms: u64,
 }
 
+/// Payload carried by `direct_send.delivered` SSE/WS events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectSendDeliveredEvent {
+    #[serde(default)]
+    pub logical_id: Option<String>,
+    pub request_id: String,
+    pub agent_id: String,
+    pub status: String,
+    pub late: bool,
+    pub payload_digest: String,
+    pub delivered_at_ms: u64,
+}
+
 /// Payload carried by `system.network_resume` SSE/WS events.
 ///
 /// Decodes push frames received from `GET /events` or `/ws`; `DaemonClient`
@@ -3737,5 +3750,19 @@ mod tests {
         .unwrap();
         assert_eq!(ext.reason, "external_addr_change");
         assert_eq!(ext.jump_secs, None);
+
+        let delivered: DirectSendDeliveredEvent = serde_json::from_value(serde_json::json!({
+            "logical_id": "order-42",
+            "request_id": "0123456789abcdef0123456789abcdef",
+            "agent_id": "bb".repeat(32),
+            "status": "delivered_late",
+            "late": true,
+            "payload_digest": "cc".repeat(32),
+            "delivered_at_ms": 1_800_000_005_000u64,
+        }))
+        .unwrap();
+        assert_eq!(delivered.logical_id.as_deref(), Some("order-42"));
+        assert_eq!(delivered.status, "delivered_late");
+        assert!(delivered.late);
     }
 }

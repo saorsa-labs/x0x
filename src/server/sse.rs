@@ -474,6 +474,7 @@ pub(super) async fn direct_events_sse(
     // Live taps FIRST (ADR-0023 seam rule), then the stored backfill.
     let mut rx = state.agent.subscribe_direct();
     let mut dm_req_rx = state.dm_requests.subscribe();
+    let mut broadcast_rx = state.broadcast_tx.subscribe();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
 
     // Stored rows are fetched up-front so the live tap above is already
@@ -535,6 +536,7 @@ pub(super) async fn direct_events_sse(
         let mut seen_dm_request_ids: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut dm_req_open = true;
+        let mut broadcast_open = true;
 
         if let Some(records) = backfill_records {
             for record in records {
@@ -620,6 +622,24 @@ pub(super) async fn direct_events_sse(
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             dm_req_open = false;
+                        }
+                    }
+                }
+                result = broadcast_rx.recv(), if broadcast_open => {
+                    match result {
+                        Ok(event)
+                            if event.event_type
+                                == super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT =>
+                        {
+                            let data = serde_json::to_string(&event).unwrap_or_default();
+                            yield Ok(Event::default().event(event.event_type).data(data));
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "[6/6 x0xd] direct SSE client lagged behind broadcast stream");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            broadcast_open = false;
                         }
                     }
                 }

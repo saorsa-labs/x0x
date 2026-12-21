@@ -5061,3 +5061,199 @@ async fn resume_fix4_system_resume_retries_immediately_even_within_nudge_min_ms(
     let _ = stop_tx.send(());
     let _ = worker.await;
 }
+
+#[tokio::test]
+async fn queued_pending_approval_stays_pending_across_7d_and_settles_delivered_late_with_event() {
+    use crate::history::DmDeliveryState;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(42);
+    let peer_hex = hex::encode(peer.as_bytes());
+    let logical_id = "stranger-dm-22";
+    let rid = request_id_for(logical_id, peer);
+    let rid_hex = hex::encode(rid);
+    let wall_now = now_unix_ms();
+
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+
+    let acks = crate::dm::InFlightAcks::new();
+    {
+        let _rx = acks.register_for_protocol(
+            rid,
+            crate::dm::DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            Some(peer_machine()),
+        );
+        assert!(acks.resolve_for_protocol(
+            &rid,
+            crate::dm::DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            peer_machine(),
+            crate::dm::DmAckOutcome::RejectedByPolicy {
+                reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            },
+        ));
+    }
+    assert_eq!(
+        acks.queued_approval_machine(&rid),
+        Some(peer_machine()),
+        "queued_pending_approval must record the authenticated recipient machine"
+    );
+
+    {
+        let outbox = outbox_in(&dir);
+        outbox.mirror_outcomes_to(history.clone());
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
+        outbox.emit_events_to(tx);
+
+        let mut ob = obligation(logical_id, peer, wall_now + 10_000);
+        ob.payload = b"hello".to_vec();
+        assert_eq!(
+            outbox.enqueue(ob, LedgerReceipt::of(&acks, &rid)).await,
+            EnqueueOutcome::Queued
+        );
+
+        let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+            reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+        })]);
+        let ledger = |id: &[u8; 16]| LedgerReceipt::of(&acks, id);
+        outbox.step(at(wall_now, 0), &ledger, &transport).await;
+        assert_eq!(transport.calls(), 1);
+        assert!(
+            outbox.snapshot().await.is_empty(),
+            "queued_pending_approval must not stay in active retry schedule"
+        );
+
+        let rec = outbox
+            .receipt(&peer, &rid, LedgerReceipt::of(&acks, &rid))
+            .await;
+        assert_eq!(rec.status, "pending");
+        assert_eq!(rec.error, None, "must never be recorded as terminal failed");
+        assert_eq!(
+            rec.reason.as_deref(),
+            Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+        );
+        assert_eq!(rec.payload_digest, Some(digest_of(b"hello")));
+        assert_eq!(
+            issue2454_state_until(&history, msg_id, DmDeliveryState::Pending).await,
+            Some(DmDeliveryState::Pending)
+        );
+
+        outbox
+            .step(at(wall_now + 20_000, 20_000), &ledger, &transport)
+            .await;
+        assert_eq!(transport.calls(), 1);
+        assert!(
+            rx.try_recv().is_err(),
+            "held pending-approval send must not emit direct_send.expired past deliver_until_ms"
+        );
+
+        let three_days_ago = wall_now.saturating_sub(3 * 24 * 60 * 60 * 1000);
+        let expired_7d_rid = request_id_for("stranger-dm-expired-7d", peer);
+        let eight_days_ago = wall_now.saturating_sub(DIRECT_SEND_PENDING_APPROVAL_KEEP_MS + 60_000);
+        let conn = rusqlite::Connection::open(outbox.db_path()).expect("open db");
+        conn.execute(
+            "UPDATE terminal_outcomes SET recorded_at_ms = ?1 WHERE request_id = ?2",
+            rusqlite::params![three_days_ago as i64, rid.as_slice()],
+        )
+        .expect("backdate 3d outcome");
+        conn.execute(
+            "UPDATE attempt_records SET last_ms = ?1 WHERE request_id = ?2",
+            rusqlite::params![three_days_ago as i64, rid.as_slice()],
+        )
+        .expect("backdate 3d attempt");
+        conn.execute(
+            "INSERT INTO terminal_outcomes (request_id, status, error, payload_digest, recorded_at_ms, seq)
+             VALUES (?1, 'pending', 'queued_pending_approval', ?2, ?3, 9999)",
+            rusqlite::params![
+                expired_7d_rid.as_slice(),
+                digest_of(b"stale").as_slice(),
+                eight_days_ago as i64,
+            ],
+        )
+        .expect("insert 8d pending outcome");
+        conn.execute(
+            "INSERT INTO attempt_records (request_id, recipient, digests_json, machines_json, last_ms, logical_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'stranger-dm-expired-7d')",
+            rusqlite::params![
+                expired_7d_rid.as_slice(),
+                &peer_hex,
+                serde_json::to_string(&vec![hex::encode(digest_of(b"stale"))]).unwrap(),
+                serde_json::to_string(&vec![hex::encode(peer_machine().0)]).unwrap(),
+                eight_days_ago as i64,
+            ],
+        )
+        .expect("insert 8d attempt");
+    }
+
+    let restarted = outbox_in(&dir);
+    restarted.mirror_outcomes_to(history.clone());
+    let (broadcast_tx, mut broadcast_rx) =
+        tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
+    restarted.emit_events_to(broadcast_tx);
+    restarted.load(wall_now).await.expect("reload after 3 days");
+
+    let expired_7d_rid = request_id_for("stranger-dm-expired-7d", peer);
+    assert_eq!(
+        status(&restarted, peer, &expired_7d_rid).await.status,
+        "unknown",
+        "pending_approval past the 7-day request TTL must prune cleanly"
+    );
+
+    let after_3d = status(&restarted, peer, &rid).await;
+    assert_eq!(
+        after_3d.status, "pending",
+        "pending_approval within 7 days must survive 24h prune and restart"
+    );
+    assert_eq!(
+        after_3d.reason.as_deref(),
+        Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+    );
+
+    assert!(
+        !restarted
+            .settle_late_ack(&rid, &agent(99), &peer_machine())
+            .await,
+        "third-party agent late ACK must be rejected"
+    );
+    assert!(
+        !restarted
+            .settle_late_ack(&rid, &peer, &MachineId([0xee; 32]))
+            .await,
+        "unpinned machine late ACK must be rejected"
+    );
+    assert!(broadcast_rx.try_recv().is_err());
+
+    assert!(
+        restarted
+            .settle_late_ack(&rid, &peer, &peer_machine())
+            .await
+    );
+    let settled = status(&restarted, peer, &rid).await;
+    assert_eq!(settled.status, "delivered_late");
+    assert_eq!(settled.error, None);
+    assert_eq!(settled.reason, None);
+    assert_eq!(settled.payload_digest, Some(digest_of(b"hello")));
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Delivered).await,
+        Some(DmDeliveryState::Delivered)
+    );
+
+    let ev = broadcast_rx
+        .try_recv()
+        .expect("direct_send.delivered event emitted on late ACK settlement");
+    assert_eq!(ev.event_type, DIRECT_SEND_DELIVERED_EVENT);
+    assert_eq!(ev.data["logical_id"], logical_id);
+    assert_eq!(ev.data["request_id"], rid_hex);
+    assert_eq!(ev.data["agent_id"], peer_hex);
+    assert_eq!(ev.data["status"], "delivered_late");
+    assert_eq!(ev.data["late"], true);
+    assert_eq!(ev.data["payload_digest"], hex::encode(digest_of(b"hello")));
+    assert!(ev.data["delivered_at_ms"].is_u64());
+    assert!(
+        ev.data.get("payload").is_none(),
+        "direct_send.delivered must never leak raw payload bytes: {:?}",
+        ev.data
+    );
+}

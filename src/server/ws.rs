@@ -414,6 +414,9 @@ enum WsOutbound {
     /// #2359: a queued durable direct send expired past `deliver_until_ms`.
     #[serde(rename = "direct_send.expired")]
     DirectSendExpired { data: serde_json::Value },
+    /// A durable direct send settled via a late recipient ACK (`late: true`).
+    #[serde(rename = "direct_send.delivered")]
+    DirectSendDelivered { data: serde_json::Value },
     /// Host sleep/wake or local/external address change triggered resume recovery.
     #[serde(rename = "system.network_resume")]
     SystemNetworkResume { data: serde_json::Value },
@@ -1519,6 +1522,9 @@ fn spawn_navigation_forwarder(
                         }
                         super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT => {
                             WsOutbound::DirectSendExpired { data: event.data }
+                        }
+                        super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT => {
+                            WsOutbound::DirectSendDelivered { data: event.data }
                         }
                         super::system_events::NETWORK_RESUME_EVENT => {
                             WsOutbound::SystemNetworkResume { data: event.data }
@@ -6613,6 +6619,15 @@ mod tests {
             "jump_secs": 25,
             "at_unix": 1_800_000_025u64,
         });
+        let delivered_data = serde_json::json!({
+            "logical_id": "stranger-22",
+            "request_id": "11".repeat(16),
+            "agent_id": "22".repeat(32),
+            "status": "delivered_late",
+            "late": true,
+            "payload_digest": "33".repeat(32),
+            "delivered_at_ms": 1_800_000_026_000u64,
+        });
 
         state
             .broadcast_tx
@@ -6629,12 +6644,21 @@ mod tests {
                 data: resume_data.clone(),
             })
             .expect("receiver subscribed");
+        state
+            .broadcast_tx
+            .send(crate::server::sse::SseEvent {
+                event_type: super::super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT
+                    .to_string(),
+                data: delivered_data.clone(),
+            })
+            .expect("receiver subscribed");
 
         let mut frames = Vec::new();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while frames.len() < 2 {
+            while frames.len() < 3 {
                 match outbound_rx.recv().await {
                     Some(frame @ WsOutbound::DirectSendExpired { .. })
+                    | Some(frame @ WsOutbound::DirectSendDelivered { .. })
                     | Some(frame @ WsOutbound::SystemNetworkResume { .. }) => {
                         frames.push(serde_json::to_value(&frame).expect("frame json"))
                     }
@@ -6658,6 +6682,13 @@ mod tests {
             serde_json::json!({
                 "type": "system.network_resume",
                 "data": resume_data,
+            })
+        );
+        assert_eq!(
+            frames[2],
+            serde_json::json!({
+                "type": "direct_send.delivered",
+                "data": delivered_data,
             })
         );
         armed.forwarder.abort();
