@@ -655,7 +655,7 @@ fn gui_signed_public_live_msg_id_upgrade_and_backward_pagination_behavior() {
         .arg("-e")
         .arg(r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
 const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
-const start=html.indexOf('let signedPublicPollTimer=null;');
+const start=html.indexOf('let signedPublicBackfillTimer=null;');
 const end=html.indexOf('// --- Space: Board ---',start);
 assert(start>=0&&end>start,'SignedPublic chat section exists');
 const source=html.slice(start,end);
@@ -1435,7 +1435,7 @@ const mentionStart=html.indexOf('const MAX_MENTIONS=');
 const mentionEnd=html.indexOf('function renderSidebar()',mentionStart);
 assert(mentionStart>=0&&mentionEnd>mentionStart,'mention resolver section exists');
 const sendStart=html.indexOf('async function sendSpaceChatSignedPublic(');
-const sendEnd=html.indexOf('let signedPublicPollTimer=null;',sendStart);
+const sendEnd=html.indexOf('let signedPublicBackfillTimer=null;',sendStart);
 assert(sendStart>=0&&sendEnd>sendStart,'sendSpaceChatSignedPublic exists');
 const threadStart=html.indexOf('async function sendThreadReply(');
 const threadEnd=html.indexOf('async function showAgentDetail(',threadStart);
@@ -2453,6 +2453,334 @@ fn gui_dm_delivery_state_tracks_send_hydration_and_polling() {
   assert.equal(vm.runInContext("dmStateAllows('ack_unknown','failed',true)",ctx),true,'history authority can move ack_unknown to failed');
 
   console.log('PASS gui_dm_delivery_state_tracks_send_hydration_and_polling');
+})();
+"#,
+    );
+}
+
+/// Regression and behavior test for push-driven GUI refreshes replacing the
+/// five removed `setInterval` polling loops.
+#[test]
+fn gui_push_events_replace_setinterval_polling() {
+    let html = x0x_gui::INDEX_HTML;
+    let mut intervals = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find("setInterval(") {
+        let slice = &rest[pos..];
+        let end = slice.find(')').map(|i| i + 1).unwrap_or(slice.len());
+        intervals.push(&slice[..end]);
+        rest = &slice[end..];
+    }
+    assert_eq!(
+        intervals,
+        vec![
+            "setInterval(renderTypingIndicator,1000)",
+            "setInterval(maybeRefreshSession,30000)",
+        ],
+        "GUI must keep only the typing indicator animation and local session-clock timers, got: {intervals:?}"
+    );
+    assert!(
+        !html.contains("signedPublicPollTimer"),
+        "signedPublicPollTimer must be removed"
+    );
+    assert!(
+        !html.contains("nagDiscover.pollTimer"),
+        "nagDiscover.pollTimer must be removed"
+    );
+
+    run_gui_node_behavior(
+        "gui_push_events_replace_setinterval_polling",
+        r#"
+(async () => {
+  const vm=require('node:vm');
+  const assert=require('node:assert/strict');
+  const fs=require('node:fs');
+  const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+  const m=html.match(/<script>([\s\S]*?)<\/script>/);
+  assert(m,'GUI HTML must contain an inline <script>');
+  const script=m[1].split('// Apply theme on startup')[0];
+
+  let nextTimerId=1;
+  const timers=new Map();
+  const fakeSetTimeout=(fn,ms)=>{const id=nextTimerId++;timers.set(id,{fn,ms});return id;};
+  const fakeClearTimeout=id=>{timers.delete(id);};
+  const flushTimers=()=>{
+    const entries=[...timers.entries()];
+    timers.clear();
+    for(const [,t] of entries)t.fn();
+  };
+
+  const storage=new Map();
+  const makeEl=()=>({
+    innerHTML:'',value:'',checked:false,textContent:'',className:'',style:{},
+    scrollTop:0,scrollHeight:0,clientHeight:0,children:[],
+    appendChild(c){this.children.push(c);return c;},
+    focus(){},addEventListener(){},removeEventListener(){},querySelector:()=>null,querySelectorAll:()=>[],
+    setAttribute(){},getAttribute:()=>null,classList:{add(){},remove(){},toggle(){},contains:()=>false},
+  });
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl());return els.get(id);};
+
+  const sockets=[];
+  function FakeWebSocket(url){
+    this.url=url;
+    this.readyState=1;
+    this.sent=[];
+    this.closed=false;
+    this.send=data=>this.sent.push(data);
+    this.close=()=>{this.closed=true;this.readyState=3;};
+    sockets.push(this);
+  }
+
+  const registeredIntervals=[];
+  const ctx=vm.createContext({
+    console,
+    setTimeout:fakeSetTimeout,
+    clearTimeout:fakeClearTimeout,
+    setInterval:(fn,ms)=>{registeredIntervals.push([fn,ms]);return registeredIntervals.length;},
+    clearInterval(){},
+    URL,URLSearchParams,TextEncoder,TextDecoder,Uint8Array,ArrayBuffer,
+    localStorage:{
+      getItem:k=>storage.has(k)?storage.get(k):null,
+      setItem:(k,v)=>storage.set(k,String(v)),
+      removeItem:k=>storage.delete(k),
+    },
+    sessionStorage:{getItem:()=>null,setItem(){},removeItem(){}},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:''},
+    history:{replaceState(){}},
+    navigator:{clipboard:{writeText:async()=>{}}},
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    matchMedia:()=>({matches:false,addEventListener(){}}),addEventListener(){},
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},
+    WebSocket:FakeWebSocket,
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+
+  assert.equal(registeredIntervals.length,1,'only renderTypingIndicator interval may register before startup');
+  assert.equal(registeredIntervals[0][0].name,'renderTypingIndicator');
+  assert.equal(registeredIntervals[0][1],1000);
+
+  const S=vm.runInContext('S',ctx);
+  vm.runInContext("SESSION_TOKEN='test-token';sessionExpired=false;",ctx);
+
+  const calls={
+    hydrateDm:[],pollBoard:0,pollTransfers:0,pollDash:0,pollNetworkView:0,
+    refreshUpgradeBanner:0,pollContacts:0,pollGroups:0,checkNewMachines:0,
+    nagFetchDiscover:0,pollPresence:0,signedPublicPoll:[],addChatMsg:[],toasts:[],
+  };
+  ctx.hydrateDm=async t=>{calls.hydrateDm.push(t);};
+  ctx.pollBoard=async()=>{calls.pollBoard++;};
+  ctx.pollTransfers=async()=>{calls.pollTransfers++;};
+  ctx.pollDash=async()=>{calls.pollDash++;};
+  ctx.pollNetworkView=async()=>{calls.pollNetworkView++;};
+  ctx.refreshUpgradeBanner=async()=>{calls.refreshUpgradeBanner++;};
+  ctx.pollContacts=async()=>{calls.pollContacts++;};
+  ctx.pollGroups=async()=>{calls.pollGroups++;};
+  ctx.checkNewMachines=async()=>{calls.checkNewMachines++;};
+  ctx.nagFetchDiscover=async()=>{calls.nagFetchDiscover++;};
+  ctx.pollPresence=async()=>{calls.pollPresence++;};
+  ctx.signedPublicPoll=async(sid,force)=>{calls.signedPublicPoll.push([sid,force]);};
+  ctx.addChatMsg=(key,msg)=>{calls.addChatMsg.push([key,msg]);};
+  ctx.toast=(msg,kind)=>{calls.toasts.push([msg,kind]);};
+  const reset=()=>{
+    calls.hydrateDm=[];calls.pollBoard=0;calls.pollTransfers=0;calls.pollDash=0;
+    calls.pollNetworkView=0;calls.refreshUpgradeBanner=0;calls.pollContacts=0;
+    calls.pollGroups=0;calls.checkNewMachines=0;calls.nagFetchDiscover=0;
+    calls.pollPresence=0;calls.signedPublicPoll=[];calls.addChatMsg=[];calls.toasts=[];
+    timers.clear();
+  };
+
+  const ME='00'.repeat(32);
+  const ALICE='aa'.repeat(32);
+  const BOB='bb'.repeat(32);
+  S.set('agentId',ME);
+
+  // 1. direct_send.* refreshes open DM view only for matching recipient (or unspecified recipient).
+  S.set('view','dm');S.set('dmTarget',ALICE);
+  ctx.handleWsMsg({type:'direct_send.delivered',data:{recipient:BOB}});
+  flushTimers();
+  assert.deepEqual(calls.hydrateDm,[],'mismatched recipient must not refresh active DM');
+  ctx.handleWsMsg({type:'direct_send.delivered',data:{recipient:ALICE}});
+  ctx.handleWsMsg({type:'direct_send.expired',data:{agent_id:ALICE}});
+  ctx.handleWsMsg({type:'direct_send.failed',data:{}});
+  assert.equal(timers.size,1,'burst direct_send.* events coalesce into one timer');
+  flushTimers();
+  assert.deepEqual(calls.hydrateDm,[ALICE],'direct_send.* refreshes active DM once');
+
+  // 2. task:changed / kv:changed refresh board only on space/board.
+  reset();
+  S.set('view','home');S.set('spaceApp','board');
+  ctx.handleWsMsg({type:'task:changed',data:{}});
+  ctx.handleWsMsg({type:'kv:changed',data:{}});
+  flushTimers();
+  assert.equal(calls.pollBoard,0,'board events ignored outside space/board');
+  S.set('view','space');S.set('spaceApp','board');
+  ctx.handleWsMsg({type:'task:changed',data:{}});
+  ctx.handleWsMsg({type:'kv:changed',data:{}});
+  flushTimers();
+  assert.equal(calls.pollBoard,1,'task:changed + kv:changed coalesce into one pollBoard');
+
+  // 3. Burst file:* events coalesce into one pollTransfers only on space/files.
+  reset();
+  S.set('view','space');S.set('spaceApp','chat');
+  ctx.handleWsMsg({type:'file:progress',data:{}});
+  flushTimers();
+  assert.equal(calls.pollTransfers,0,'file events ignored outside space/files');
+  S.set('spaceApp','files');
+  ctx.handleWsMsg({type:'file:progress',data:{}});
+  ctx.handleWsMsg({type:'file:progress',data:{}});
+  ctx.handleWsMsg({type:'file:complete',data:{}});
+  assert.equal(timers.size,1,'burst file:* events coalesce into one timer');
+  flushTimers();
+  assert.equal(calls.pollTransfers,1,'burst file:* triggers one pollTransfers');
+
+  // 4. system.* events refresh home/network/upgrade banner appropriately.
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'system.health_verdict',data:{}});
+  flushTimers();
+  assert.equal(calls.pollDash,1,'system.health_verdict refreshes home dashboard');
+  reset();
+  S.set('view','network');
+  ctx.handleWsMsg({type:'system.network_resume',data:{}});
+  flushTimers();
+  assert.equal(calls.pollNetworkView,1,'system.network_resume refreshes network view');
+  reset();
+  S.set('view','people');
+  ctx.handleWsMsg({type:'system.upgrade_state',data:{}});
+  flushTimers();
+  assert.equal(calls.refreshUpgradeBanner,1,'system.upgrade_state off-home refreshes upgrade banner');
+  assert.equal(calls.pollDash,0,'system.upgrade_state off-home skips pollDash');
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'system.upgrade_state',data:{}});
+  flushTimers();
+  assert.equal(calls.pollDash,1,'system.upgrade_state on home refreshes pollDash');
+
+  // 5. presence.* events refresh contacts, machines, and active home/network/presence views.
+  reset();
+  S.set('view','people');
+  ctx.handleWsMsg({type:'presence.machine_discovered',data:{}});
+  flushTimers();
+  assert.equal(calls.pollContacts,1,'presence.machine_discovered refreshes contacts');
+  assert.equal(calls.checkNewMachines,1,'presence.machine_discovered checks new machines');
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'presence.online',data:{}});
+  flushTimers();
+  assert.equal(calls.pollContacts,1,'presence.online refreshes contacts');
+  assert.equal(calls.checkNewMachines,1,'presence.online checks new machines');
+  assert.equal(calls.pollDash,1,'presence.online refreshes home dashboard');
+
+  // 6. owner.synced refreshes contacts, groups, machines (when devices/agents changed), and home.
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'owner.synced',data:{changed:['devices']}});
+  flushTimers();
+  assert.equal(calls.pollContacts,1,'owner.synced refreshes contacts');
+  assert.equal(calls.pollGroups,1,'owner.synced refreshes groups');
+  assert.equal(calls.checkNewMachines,1,'owner.synced(devices) checks new machines');
+  assert.equal(calls.pollDash,1,'owner.synced refreshes home dashboard');
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'owner.synced',data:{changed:['names']}});
+  flushTimers();
+  assert.equal(calls.checkNewMachines,0,'owner.synced(names) skips checkNewMachines');
+
+  // 7. group.member_changed refreshes groups; group.discovered refreshes discover view only.
+  reset();
+  S.set('view','discover');
+  ctx.handleWsMsg({type:'group.discovered',data:{group_id:'g1'}});
+  flushTimers();
+  assert.equal(calls.nagFetchDiscover,1,'group.discovered refreshes discover view');
+  assert.equal(calls.pollGroups,0,'group.discovered does not refresh joined groups');
+  reset();
+  ctx.handleWsMsg({type:'group.member_changed',data:{group_id:'g1'}});
+  flushTimers();
+  assert.equal(calls.pollGroups,1,'group.member_changed refreshes groups');
+
+  // 8. SignedPublic message frames (remote + own-agent loopback) and mention backfill.
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicSeen.clear();signedPublicIdByKey.clear();",ctx);
+  const b64=obj=>Buffer.from(JSON.stringify(obj),'utf8').toString('base64');
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.g1',
+    origin:ALICE,
+    payload:b64({author_agent_id:ALICE,body:'hi remote',timestamp:1001,signature:'sig-remote-111111'}),
+  });
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.g1',
+    origin:ME,
+    payload:b64({author_agent_id:ME,body:'hi own cli',timestamp:1002,signature:'sig-own-222222'}),
+  });
+  await Promise.resolve();
+  assert.equal(calls.addChatMsg.length,2,'both remote and own-agent signed-public frames reach onGossipMessage');
+  assert.equal(calls.addChatMsg[0][1].text,'hi remote');
+  assert.equal(calls.addChatMsg[1][1].text,'hi own cli');
+  assert.equal(timers.size,1,'signed-public frames without canonical msg_id schedule one backfill');
+  flushTimers();
+  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'backfill timer invokes signedPublicPoll');
+
+  reset();
+  ctx.handleWsMsg({type:'mention',topic:'x0x.groups.public.g1',group_id:'g1',author_agent_id:ALICE,reason:'mention'});
+  flushTimers();
+  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'mention on open signed-public space schedules backfill');
+
+  // 9. wsConnect: initial open does not catch up; reconnect after drop does.
+  reset();
+  ctx.refreshAgentIdentity=async()=>({ok:true});
+  ctx.advertiseGuiVisibility=()=>{};
+  let catchUpCalls=0;
+  const origCatchUp=ctx.catchUpAfterWsReconnect;
+  ctx.catchUpAfterWsReconnect=()=>{catchUpCalls++;};
+  vm.runInContext('wsHasConnectedOnce=false;',ctx);
+  ctx.wsConnect();
+  assert.equal(sockets.length,1);
+  await sockets[0].onopen();
+  assert.equal(catchUpCalls,0,'initial ws.onopen must not fire reconnect catch-up');
+  sockets[0].readyState=3;
+  sockets[0].onclose({code:1006});
+  flushTimers();
+  assert.equal(sockets.length,2,'ws reconnect opens a new socket');
+  await sockets[1].onopen();
+  assert.equal(catchUpCalls,1,'reconnected ws.onopen fires catchUpAfterWsReconnect once');
+
+  // Verify real catchUpAfterWsReconnect refreshes visible views and chains checkNewMachines.
+  reset();
+  ctx.catchUpAfterWsReconnect=origCatchUp;
+  S.set('view','discover');
+  ctx.catchUpAfterWsReconnect();
+  await Promise.resolve();
+  assert.equal(calls.pollContacts,1,'reconnect catch-up refreshes contacts');
+  assert.equal(calls.pollGroups,1,'reconnect catch-up refreshes groups');
+  assert.equal(calls.checkNewMachines,1,'reconnect catch-up runs checkNewMachines after pollContacts');
+  assert.equal(calls.nagFetchDiscover,1,'reconnect catch-up refreshes discover view when active');
+
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';",ctx);
+  ctx.catchUpAfterWsReconnect();
+  await Promise.resolve();
+  assert.deepEqual(calls.signedPublicPoll,[['g1',false]],'reconnect catch-up refreshes signed-public chat');
+
+  // 10. closeActiveWs cancels pending push-refresh timers.
+  reset();
+  ctx.handleWsMsg({type:'group.member_changed',data:{group_id:'g1'}});
+  assert(timers.size>0,'pending timer exists before closeActiveWs');
+  ctx.closeActiveWs();
+  assert.equal(timers.size,0,'closeActiveWs clears pending push-refresh timers');
+  flushTimers();
+  assert.equal(calls.pollGroups,0,'cleared timer does not fire after closeActiveWs');
+
+  console.log('PASS gui_push_events_replace_setinterval_polling');
 })();
 "#,
     );

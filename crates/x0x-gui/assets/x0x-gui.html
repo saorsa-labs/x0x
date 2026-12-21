@@ -1111,7 +1111,39 @@ async function refreshAgentIdentity(){
   return a;
 }
 
+let wsHasConnectedOnce=false;
+const pushRefreshTimers={};
+function schedulePushRefresh(key,fn,delayMs){
+  if(sessionExpired||!SESSION_TOKEN)return;
+  if(pushRefreshTimers[key])clearTimeout(pushRefreshTimers[key]);
+  pushRefreshTimers[key]=setTimeout(()=>{
+    delete pushRefreshTimers[key];
+    if(sessionExpired||!SESSION_TOKEN)return;
+    try{
+      const res=fn();
+      if(res&&typeof res.catch==='function')res.catch(()=>{});
+    }catch(e){}
+  },delayMs==null?150:delayMs);
+}
+function clearPushRefreshTimers(){
+  Object.keys(pushRefreshTimers).forEach(k=>{
+    clearTimeout(pushRefreshTimers[k]);
+    delete pushRefreshTimers[k];
+  });
+}
+function catchUpAfterWsReconnect(){
+  if(sessionExpired||!SESSION_TOKEN)return;
+  pollAll();
+  pollContacts().then(()=>{if(SESSION_TOKEN&&!sessionExpired)checkNewMachines()}).catch(()=>{});
+  pollGroups();
+  if(S.get('view')==='discover')nagFetchDiscover();
+  if(S.get('view')==='presence')pollPresence();
+  if(S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'&&S.get('spaceId')){
+    signedPublicPoll(S.get('spaceId'),false);
+  }
+}
 function closeActiveWs(){
+  clearPushRefreshTimers();
   const prev=ws;
   ws=null;
   if(prev){try{prev.close()}catch(e){}}
@@ -1123,11 +1155,16 @@ function wsConnect(){
   const sock=ws;
   ws.onopen=async()=>{
     if(ws!==sock)return;
+    const isReconnect=wsHasConnectedOnce;
+    wsHasConnectedOnce=true;
     await refreshAgentIdentity();
     if(ws!==sock)return;
     S.set('connected',true);
     advertiseGuiVisibility();
     wsSubs.forEach(t=>wsSend({type:'subscribe',topics:[t]}));
+    if(isReconnect&&SESSION_TOKEN&&!sessionExpired){
+      catchUpAfterWsReconnect();
+    }
   };
   // #2079: the daemon closes a signed-out or idle-expired session's socket
   // with 1008; reconnecting would only retry a dead token.
@@ -1190,10 +1227,16 @@ function handleWsMsg(m){
     toast(m.reason==='delegation'
       ?'Delegation grant in '+where+' from '+who
       :'Mentioned by '+who+' in '+where,'info');
+    if(typeof scheduleSignedPublicBackfill==='function'&&S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'){
+      const sid=signedPublicSpaceId||S.get('spaceId');
+      if(sid&&(m.topic===signedPublicTopic||m.group_id===sid||(m.group_id&&signedPublicTopic==='x0x.groups.public.'+m.group_id))){
+        scheduleSignedPublicBackfill(sid);
+      }
+    }
     return;
   }
   if(m.type==='message'){
-    if(m.origin===S.get('agentId'))return;
+    if(m.origin===S.get('agentId')&&!(signedPublicTopic&&m.topic===signedPublicTopic))return;
     onGossipMessage(m.topic,m.origin,b64d(m.payload));
     return;
   }
@@ -1210,6 +1253,116 @@ function handleWsMsg(m){
       toast(msg,'error');
     }
     console.warn('ws error:',m.message||m);
+  }
+  if(typeof handleWsPushEvent==='function')handleWsPushEvent(m);
+}
+function handleWsPushEvent(m){
+  if(!m||typeof m.type!=='string')return;
+  const t=m.type;
+  const d=(m.data&&typeof m.data==='object')?m.data:{};
+  const view=S.get('view');
+  if(t.startsWith('direct_send.')){
+    if(view==='dm'&&S.get('dmTarget')){
+      const tgt=d.recipient||d.agent_id||d.target_agent_id||d.recipient_agent_id;
+      if(!tgt||tgt===S.get('dmTarget')){
+        schedulePushRefresh('dm',()=>{const cur=S.get('dmTarget');if(S.get('view')==='dm'&&cur)return hydrateDm(cur);},100);
+      }
+    }
+    return;
+  }
+  if(t==='direct.request'||t.startsWith('direct.request.')){
+    schedulePushRefresh('contacts',pollContacts,250);
+    if(view==='dm'&&S.get('dmTarget')){
+      schedulePushRefresh('dm',()=>{const cur=S.get('dmTarget');if(S.get('view')==='dm'&&cur)return hydrateDm(cur);},150);
+    }
+    return;
+  }
+  if(t==='task:changed'||t==='kv:changed'||t==='kv:evicted'){
+    if(view==='space'&&S.get('spaceApp')==='board'){
+      schedulePushRefresh('board',()=>{if(S.get('view')==='space'&&S.get('spaceApp')==='board')return pollBoard();},150);
+    }
+    return;
+  }
+  if(t.startsWith('file:')){
+    if(view==='space'&&S.get('spaceApp')==='files'){
+      schedulePushRefresh('files',()=>{if(S.get('view')==='space'&&S.get('spaceApp')==='files')return pollTransfers();},150);
+    }
+    return;
+  }
+  if(t==='group.discovered'){
+    if(view==='discover'){
+      schedulePushRefresh('discover',()=>{if(S.get('view')==='discover')return nagFetchDiscover();},200);
+    }
+    return;
+  }
+  if(t.startsWith('group.')){
+    schedulePushRefresh('groups',pollGroups,200);
+    if(view==='discover'){
+      schedulePushRefresh('discover',()=>{if(S.get('view')==='discover')return nagFetchDiscover();},250);
+    }
+    if(view==='space'&&S.get('spaceApp')==='board'&&(t==='group.keys_ready'||t==='group.epoch_changed'||t==='group.updated')){
+      schedulePushRefresh('board',()=>{if(S.get('view')==='space'&&S.get('spaceApp')==='board')return pollBoard();},200);
+    }
+    if(t==='group.public_message'&&view==='space'&&currentSpaceConfidentiality==='signed_public'){
+      const sid=signedPublicSpaceId||S.get('spaceId');
+      if(sid&&(!d.group_id||d.group_id===sid||signedPublicTopic==='x0x.groups.public.'+d.group_id)){
+        scheduleSignedPublicBackfill(sid);
+      }
+    }
+    return;
+  }
+  if(t.startsWith('presence.')){
+    schedulePushRefresh('contacts',pollContacts,250);
+    if(t==='presence.machine_discovered'||t==='presence.agent_discovered'||t==='presence.online'){
+      schedulePushRefresh('machines',checkNewMachines,t==='presence.machine_discovered'?250:500);
+    }
+    if(view==='home')schedulePushRefresh('dash',pollDash,200);
+    if(view==='network')schedulePushRefresh('network',pollNetworkView,250);
+    if(view==='presence')schedulePushRefresh('presence',()=>{if(S.get('view')==='presence')return pollPresence();},200);
+    return;
+  }
+  if(t.startsWith('owner.')){
+    schedulePushRefresh('contacts',pollContacts,250);
+    schedulePushRefresh('groups',pollGroups,250);
+    const changed=Array.isArray(d.changed)?d.changed:(Array.isArray(d.registers)?d.registers:null);
+    if(!changed||changed.includes('devices')||changed.includes('agents')){
+      schedulePushRefresh('machines',checkNewMachines,300);
+    }
+    if(view==='home')schedulePushRefresh('dash',pollDash,200);
+    if(view==='network')schedulePushRefresh('network',pollNetworkView,250);
+    return;
+  }
+  if(t.startsWith('grant.')){
+    schedulePushRefresh('contacts',pollContacts,250);
+    if(view==='dm'&&S.get('dmTarget')){
+      schedulePushRefresh('dm',()=>{const cur=S.get('dmTarget');if(S.get('view')==='dm'&&cur)return hydrateDm(cur);},150);
+    }
+    return;
+  }
+  if(t.startsWith('identity.')){
+    schedulePushRefresh('contacts',pollContacts,200);
+    schedulePushRefresh('machines',checkNewMachines,300);
+    if(view==='home')schedulePushRefresh('dash',pollDash,150);
+    return;
+  }
+  if(t.startsWith('system.')||t==='status'||t.startsWith('rider:')){
+    if(t==='system.upgrade_state'){
+      if(view==='home')schedulePushRefresh('dash',pollDash,150);
+      else schedulePushRefresh('upgrade',refreshUpgradeBanner,150);
+    }else if(view==='home'){
+      schedulePushRefresh('dash',pollDash,150);
+    }
+    if((t==='system.network_resume'||t==='system.health_verdict')&&view==='network'){
+      schedulePushRefresh('network',pollNetworkView,150);
+    }
+    if(t==='system.revocation_status'||t==='status'){
+      schedulePushRefresh('contacts',pollContacts,250);
+    }
+    return;
+  }
+  if(t==='resync'){
+    if(!m.stream||m.stream==='direct.request')schedulePushRefresh('contacts',pollContacts,200);
+    if(!m.stream||m.stream==='group.join_request')schedulePushRefresh('groups',pollGroups,200);
   }
 }
 function onGuiShow(m){
@@ -3102,7 +3255,6 @@ async function mountSpace(){
     if(!channelErrors[sid]&&!channelKeysIncomplete[sid]&&!loaded.some(c=>c.name===curChan))S.set('channel','general');
   }
   renderSidebar();
-  if(signedPublicPollTimer){clearInterval(signedPublicPollTimer);signedPublicPollTimer=null}
   if(signedPublicBackfillTimer){clearTimeout(signedPublicBackfillTimer);signedPublicBackfillTimer=null}
   if(signedPublicTopic){wsUnsub(signedPublicTopic);signedPublicTopic=''}
   signedPublicSeen.clear();
@@ -3117,9 +3269,6 @@ async function mountSpace(){
     }
     currentChannelTopic='';
     signedPublicPoll(sid,true);
-    signedPublicPollTimer=setInterval(()=>{
-      if(S.get('view')==='space'&&S.get('spaceId')===sid)signedPublicPoll(sid,false);
-    },30000);
   }else{
     if(spaceChatTopic)wsSub(spaceChatTopic);
     const chan=S.get('channel')||'general';
@@ -3290,7 +3439,6 @@ async function sendSpaceChatSignedPublic(sid,text,inp){
   }
 }
 
-let signedPublicPollTimer=null;
 let signedPublicBackfillTimer=null;
 let signedPublicTopic='';
 let spaceMountGen=0;
@@ -5576,6 +5724,7 @@ function togglePeerEvents(on){
       line.textContent=new Date().toLocaleString()+' '+e.data;
       out.prepend(line);
       while(out.children.length>20)out.removeChild(out.lastChild);
+      if(S.get('view')==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},300);
     });
     // #893: never let EventSource auto-retry — it reuses the original URL,
     // whose session token a refresh has revoked. Close and reopen with the
@@ -7013,7 +7162,7 @@ function showSpaceInfo(groupId){
    ═══════════════════════════════════════════════════════════════════ */
 
 // Persistent state for the Discover view.
-const nagDiscover={mode:'all',query:'',cards:[],err:null,reqStatus:{},joinStatus:{},seq:0,pollTimer:null,debounceTimer:null};
+const nagDiscover={mode:'all',query:'',cards:[],err:null,reqStatus:{},joinStatus:{},seq:0,debounceTimer:null};
 
 function nagLabelDiscoverability(v){return {hidden:'hidden',listed_to_contacts:'contacts',public_directory:'public'}[v]||v||'?'}
 function nagLabelAdmission(v){return {invite_only:'invite only',request_access:'request access',open_join:'open join'}[v]||v||'?'}
@@ -7063,9 +7212,7 @@ function mountDiscover(){
     nagDiscover.mode='nearby';
     navigate('discover');
   });
-  if(nagDiscover.pollTimer){clearInterval(nagDiscover.pollTimer);nagDiscover.pollTimer=null}
   nagFetchDiscover();
-  nagDiscover.pollTimer=setInterval(()=>{if(S.get('view')==='discover')nagFetchDiscover()},10000);
 }
 
 async function nagSearchMesh(){
@@ -8192,7 +8339,11 @@ async function onGossipMessage(topic,origin,data){
    ═══════════════════════════════════════════════════════════════════ */
 async function pollContacts(){
   const c=await api('/contacts');
-  if(c&&c.contacts){S.set('contacts',c.contacts);renderSidebar()}
+  if(c&&c.contacts){
+    S.set('contacts',c.contacts);
+    renderSidebar();
+    if(S.get('view')==='people'&&typeof renderPeopleList==='function')renderPeopleList();
+  }
 }
 
 async function pollGroups(){
@@ -8257,7 +8408,7 @@ async function checkNewMachines(){
   }
 }
 
-// Main polling loop
+// Catch-up refresh for the currently visible view (invoked on WS reconnect)
 async function pollAll(){
   if(S.get('view')==='home')pollDash();
   if(S.get('view')==='network')pollNetworkView();
@@ -8275,10 +8426,11 @@ applyParkedVisibility();
 
 // Init. Confirm the daemon token clock before the socket says this tab is live.
 function startGuiActive(){
+  wsHasConnectedOnce=false;
   wsConnect();
   fetchDaemonStatus();
   pollDash();
-  pollContacts();
+  pollContacts().then(()=>{if(SESSION_TOKEN&&!sessionExpired)checkNewMachines()}).catch(()=>{});
   pollGroups();
   if(!applyHashRoute())renderView();
   renderSidebar();
@@ -8312,10 +8464,6 @@ window.ononline=()=>maybeRefreshSession();
 for(const type of ['pointerdown','pointermove','keydown','wheel','touchstart','input']){
   document.addEventListener(type,noteUserActivity,{capture:true,passive:true});
 }
-
-setInterval(()=>{if(SESSION_TOKEN&&!sessionExpired)pollAll()},5000);
-setInterval(()=>{if(SESSION_TOKEN&&!sessionExpired){pollContacts();pollGroups()}},8000);
-setInterval(()=>{if(SESSION_TOKEN&&!sessionExpired)checkNewMachines()},30000);
 
 // Restore last view
 const lastView=LS.get('last_view','home');
