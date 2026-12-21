@@ -174,6 +174,40 @@ impl std::fmt::Debug for RiderClient {
     }
 }
 
+/// Non-2xx HTTP response returned by `GET /rider/events`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiderEventsHttpError {
+    status_code: u16,
+    status_display: String,
+    body: String,
+}
+
+impl RiderEventsHttpError {
+    pub fn status_code(&self) -> u16 {
+        self.status_code
+    }
+
+    pub fn is_too_many_requests(&self) -> bool {
+        self.status_code == reqwest::StatusCode::TOO_MANY_REQUESTS.as_u16()
+    }
+
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+}
+
+impl std::fmt::Display for RiderEventsHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GET /rider/events returned {}: {}",
+            self.status_display, self.body
+        )
+    }
+}
+
+impl std::error::Error for RiderEventsHttpError {}
+
 impl RiderClient {
     pub fn open(instance: Option<&str>, api_override: Option<&str>, label: &str) -> Result<Self> {
         validate_label(label)?;
@@ -419,7 +453,12 @@ impl RiderClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            bail!("GET /rider/events returned {status}: {text}");
+            return Err(RiderEventsHttpError {
+                status_code: status.as_u16(),
+                status_display: status.to_string(),
+                body: text,
+            }
+            .into());
         }
         Ok(resp)
     }
@@ -733,5 +772,28 @@ mod tests {
                 || msg.contains("connect"),
             "unexpected network failure error: {msg}"
         );
+    }
+
+    #[test]
+    fn rider_events_http_error_preserves_display_and_detects_429() {
+        let too_many = RiderEventsHttpError {
+            status_code: 429,
+            status_display: "429 Too Many Requests".to_string(),
+            body: "{\"reason\":\"rider_sse_limit\"}".to_string(),
+        };
+        assert_eq!(too_many.status_code(), 429);
+        assert!(too_many.is_too_many_requests());
+        assert_eq!(too_many.body(), "{\"reason\":\"rider_sse_limit\"}");
+        assert_eq!(
+            too_many.to_string(),
+            "GET /rider/events returned 429 Too Many Requests: {\"reason\":\"rider_sse_limit\"}"
+        );
+
+        let unavailable = RiderEventsHttpError {
+            status_code: 503,
+            status_display: "503 Service Unavailable".to_string(),
+            body: "busy".to_string(),
+        };
+        assert!(!unavailable.is_too_many_requests());
     }
 }

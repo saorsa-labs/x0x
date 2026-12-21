@@ -415,6 +415,41 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn is_auto_header_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && !tok.contains(':')
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+/// Returns whether `body`'s first line carries a harness `[auto]` reply prefix.
+pub fn is_auto_reply_body(body: &str) -> bool {
+    body.lines().next().is_some_and(|line| {
+        let trimmed = line.trim_start();
+        if trimmed == "[auto]"
+            || trimmed.starts_with("[auto]:")
+            || trimmed.starts_with("[auto] ")
+            || trimmed.starts_with("[auto]\t")
+        {
+            return true;
+        }
+        let Some((prefix, _)) = trimmed.split_once(" [auto]:") else {
+            return false;
+        };
+        let parts: Vec<&str> = prefix.split_whitespace().collect();
+        match parts.as_slice() {
+            [sender] => is_auto_header_token(sender),
+            [sender, arrow, target] => {
+                matches!(*arrow, "→" | "->")
+                    && is_auto_header_token(sender)
+                    && is_auto_header_token(target)
+            }
+            _ => false,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -739,6 +774,38 @@ mod tests {
         const {
             assert!(RIDER_INBOX_DEFAULT_LIMIT >= 1);
             assert!(RIDER_INBOX_DEFAULT_LIMIT <= RIDER_INBOX_MAX_LIMIT);
+        }
+    }
+
+    #[test]
+    fn is_auto_reply_body_matches_direct_and_routed_headers() {
+        for auto in [
+            "[auto]",
+            "[auto]: pong",
+            "[auto] pong",
+            "[auto]\tpong",
+            "  [auto]: indented",
+            "claude [auto]: pong",
+            "gemini@remote [auto]: pong",
+            "claude → @antigravity [auto]: pong",
+            "claude -> @antigravity [auto]: pong",
+            "claude [auto]: first line\nsecond line",
+        ] {
+            assert!(is_auto_reply_body(auto), "expected auto match for {auto:?}");
+        }
+        for plain in [
+            "",
+            "claude → @antigravity: ping",
+            "hello [auto] middle",
+            "first line\nclaude [auto]: second line",
+            "bad:sender [auto]: pong",
+            "claude => @antigravity [auto]: pong",
+            "a b c d [auto]: pong",
+        ] {
+            assert!(
+                !is_auto_reply_body(plain),
+                "unexpected auto match for {plain:?}"
+            );
         }
     }
 }

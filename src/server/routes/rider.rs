@@ -682,6 +682,55 @@ struct RiderVisibleScan {
     held_back: bool,
 }
 
+#[cfg(test)]
+static TEST_FAIL_SCANS_FOR_SUB: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(in crate::server::routes::rider) fn inject_rider_scan_failures_for_test(
+    sub_agent_id: &str,
+    failures: usize,
+) {
+    let lock = TEST_FAIL_SCANS_FOR_SUB
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if failures == 0 {
+        map.remove(sub_agent_id);
+    } else {
+        map.insert(sub_agent_id.to_string(), failures);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::server::routes::rider) fn remaining_injected_scan_failures_for_test(
+    sub_agent_id: &str,
+) -> usize {
+    let Some(lock) = TEST_FAIL_SCANS_FOR_SUB.get() else {
+        return 0;
+    };
+    let map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(sub_agent_id).copied().unwrap_or(0)
+}
+
+#[cfg(test)]
+fn take_injected_scan_failure(sub_agent_id: &str) -> bool {
+    let Some(lock) = TEST_FAIL_SCANS_FOR_SUB.get() else {
+        return false;
+    };
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get_mut(sub_agent_id) {
+        Some(rem) if *rem > 0 => {
+            *rem -= 1;
+            if *rem == 0 {
+                map.remove(sub_agent_id);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 async fn scan_visible_rows_for_rider(
     state: &AppState,
     record: &RiderTokenRecord,
@@ -689,6 +738,10 @@ async fn scan_visible_rows_for_rider(
     limit: usize,
     scope_filter: Option<&str>,
 ) -> Result<RiderVisibleScan, String> {
+    #[cfg(test)]
+    if take_injected_scan_failure(&record.sub_agent_id) {
+        return Err("injected transient history query failure".to_string());
+    }
     let (raw_rows, oldest_seen, raw_batch_max_id, all_visible_max_id) =
         collect_candidate_rows_for_rider(state, record, after_id, Some(limit), scope_filter)
             .await?;
@@ -2082,46 +2135,69 @@ pub(in crate::server) async fn rider_events_sse(
         let mut wake_rx_open = true;
         let mut commit_rx_open = commit_rx.is_some();
         let mut cert_rx_open = true;
-        let mut held_back = false;
+        let mut held_back;
         let mut more_pages_pending = false;
+        let mut consecutive_scan_failures: usize = 0;
         // Bounded initial replay strictly within granted scopes.
-        if let Ok(scan) = scan_visible_rows_for_rider(
+        match scan_visible_rows_for_rider(
             &state_clone,
             &initial_record,
             high_water,
             RIDER_HISTORY_MAX_LIMIT,
             None,
-        ).await {
-            let prev_high_water = high_water;
-            held_back = scan.held_back;
-            insert_pending_unverified(&mut pending_unverified, scan.deferred);
-            let acked = match (scan.rows.first(), scan.rows.last()) {
-                (Some(first), Some(last)) => {
-                    let inbox = Arc::clone(&state_clone.rider_inbox);
-                    let sub = sub_agent_id.clone();
-                    let lo = row_id_u64(first.id);
-                    let hi = row_id_u64(last.id);
-                    tokio::task::spawn_blocking(move || inbox.acked_msg_ids_in_range(&sub, lo, hi))
+        )
+        .await
+        {
+            Ok(scan) => {
+                let prev_high_water = high_water;
+                held_back = scan.held_back;
+                insert_pending_unverified(&mut pending_unverified, scan.deferred);
+                let acked = match (scan.rows.first(), scan.rows.last()) {
+                    (Some(first), Some(last)) => {
+                        let inbox = Arc::clone(&state_clone.rider_inbox);
+                        let sub = sub_agent_id.clone();
+                        let lo = row_id_u64(first.id);
+                        let hi = row_id_u64(last.id);
+                        tokio::task::spawn_blocking(move || {
+                            inbox.acked_msg_ids_in_range(&sub, lo, hi)
+                        })
                         .await
                         .ok()
                         .and_then(Result::ok)
                         .unwrap_or_default()
+                    }
+                    _ => HashSet::new(),
+                };
+                high_water = high_water.max(scan.batch_max_id);
+                more_pages_pending = !held_back
+                    && high_water > prev_high_water
+                    && scan.all_visible_max_id > high_water;
+                for row in scan.rows {
+                    let payload = serialize_inbox_row(
+                        &state_clone,
+                        &row,
+                        &sub_agent_id,
+                        initial_cursor,
+                        &acked,
+                    )
+                    .await;
+                    let data = serde_json::to_string(&payload).unwrap_or_default();
+                    yield Ok::<Event, Infallible>(
+                        Event::default()
+                            .id(row.id.to_string())
+                            .event("inbox")
+                            .data(data),
+                    );
                 }
-                _ => HashSet::new(),
-            };
-            high_water = high_water.max(scan.batch_max_id);
-            more_pages_pending =
-                !held_back && high_water > prev_high_water && scan.all_visible_max_id > high_water;
-            for row in scan.rows {
-                let payload = serialize_inbox_row(
-                    &state_clone,
-                    &row,
-                    &sub_agent_id,
-                    initial_cursor,
-                    &acked,
-                ).await;
-                let data = serde_json::to_string(&payload).unwrap_or_default();
-                yield Ok::<Event, Infallible>(Event::default().id(row.id.to_string()).event("inbox").data(data));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    token_id,
+                    error = %err,
+                    "rider events initial history scan failed; arming held-row retry"
+                );
+                held_back = true;
+                consecutive_scan_failures = 1;
             }
         }
 
@@ -2212,7 +2288,7 @@ pub(in crate::server) async fn rider_events_sse(
                         }
                     }
                     // Active only while a row sits behind a temporary Busy or
-                    // revocation_resync_required hold, neither of which writes history.db.
+                    // revocation_resync_required hold, or while retrying a failed scan.
                     _ = held_recheck_tick.tick(), if held_back => {
                         scan_history = true;
                     }
@@ -2237,42 +2313,72 @@ pub(in crate::server) async fn rider_events_sse(
                 Vec::new()
             };
             if scan_history {
-                if let Ok(mut scan) = scan_visible_rows_for_rider(
+                match scan_visible_rows_for_rider(
                     &state_clone,
                     &live_record,
                     high_water,
                     RIDER_HISTORY_MAX_LIMIT,
                     None,
-                ).await {
-                    let prev_high_water = high_water;
-                    held_back = scan.held_back;
-                    high_water = high_water.max(scan.batch_max_id);
-                    more_pages_pending = !held_back
-                        && high_water > prev_high_water
-                        && scan.all_visible_max_id > high_water;
-                    if !pending_unverified.is_empty() {
-                        let matching_authors: HashSet<String> = scan
-                            .rows
-                            .iter()
-                            .filter(|r| matches!(r.record.scope, Scope::Dm(_)))
-                            .filter_map(|r| r.record.author_agent.as_deref())
-                            .map(str::to_ascii_lowercase)
-                            .filter(|author| pending_has_author(&pending_unverified, author))
-                            .collect();
-                        for author in matching_authors {
-                            to_emit.extend(
-                                reevaluate_pending_unverified(
-                                    &state_clone,
-                                    &live_record,
-                                    &mut pending_unverified,
-                                    Some(&author),
-                                )
-                                .await,
+                )
+                .await
+                {
+                    Ok(mut scan) => {
+                        consecutive_scan_failures = 0;
+                        let was_held_back = held_back;
+                        let prev_high_water = high_water;
+                        held_back = scan.held_back;
+                        if held_back && !was_held_back {
+                            held_recheck_tick.reset();
+                        }
+                        high_water = high_water.max(scan.batch_max_id);
+                        more_pages_pending = !held_back
+                            && high_water > prev_high_water
+                            && scan.all_visible_max_id > high_water;
+                        if !pending_unverified.is_empty() {
+                            let matching_authors: HashSet<String> = scan
+                                .rows
+                                .iter()
+                                .filter(|r| matches!(r.record.scope, Scope::Dm(_)))
+                                .filter_map(|r| r.record.author_agent.as_deref())
+                                .map(str::to_ascii_lowercase)
+                                .filter(|author| pending_has_author(&pending_unverified, author))
+                                .collect();
+                            for author in matching_authors {
+                                to_emit.extend(
+                                    reevaluate_pending_unverified(
+                                        &state_clone,
+                                        &live_record,
+                                        &mut pending_unverified,
+                                        Some(&author),
+                                    )
+                                    .await,
+                                );
+                            }
+                        }
+                        insert_pending_unverified(&mut pending_unverified, scan.deferred);
+                        to_emit.append(&mut scan.rows);
+                    }
+                    Err(err) => {
+                        consecutive_scan_failures = consecutive_scan_failures.saturating_add(1);
+                        if consecutive_scan_failures == 1 {
+                            tracing::warn!(
+                                token_id,
+                                error = %err,
+                                "rider events live history scan failed; retrying on held-row interval"
+                            );
+                        } else {
+                            tracing::debug!(
+                                token_id,
+                                consecutive_scan_failures,
+                                error = %err,
+                                "rider events history scan retry failed; keeping held-row retry armed"
                             );
                         }
+                        if !held_back {
+                            held_recheck_tick.reset();
+                        }
+                        held_back = true;
                     }
-                    insert_pending_unverified(&mut pending_unverified, scan.deferred);
-                    to_emit.append(&mut scan.rows);
                 }
             }
             if !to_emit.is_empty() {

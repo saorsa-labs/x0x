@@ -27,9 +27,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use x0x::history::{Direction, HistoryQuery, HistoryRecord, Provenance, Scope, StoredRecord};
 use x0x_api::harness::{
-    harness_bin_name_matches, is_executable_file, ForeignSenderWakeOverride, ForeignWakeProfile,
-    DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY, DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
-    DEFAULT_MAX_WAKES_PER_DAY, DEFAULT_MAX_WAKES_PER_HOUR, MAX_WAKE_BUDGET_CEILING,
+    harness_bin_name_matches, is_auto_reply_body, is_executable_file, ForeignSenderWakeOverride,
+    ForeignWakeProfile, DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
+    DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR, DEFAULT_MAX_WAKES_PER_DAY,
+    DEFAULT_MAX_WAKES_PER_HOUR, MAX_WAKE_BUDGET_CEILING,
 };
 
 use crate as x0x;
@@ -2613,40 +2614,6 @@ fn validate_label(label: &str) -> bool {
         && label
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-}
-
-fn is_auto_header_token(tok: &str) -> bool {
-    !tok.is_empty()
-        && !tok.contains(':')
-        && tok
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
-}
-
-pub(crate) fn is_auto_reply_body(body: &str) -> bool {
-    body.lines().next().is_some_and(|line| {
-        let trimmed = line.trim_start();
-        if trimmed == "[auto]"
-            || trimmed.starts_with("[auto]:")
-            || trimmed.starts_with("[auto] ")
-            || trimmed.starts_with("[auto]\t")
-        {
-            return true;
-        }
-        let Some((prefix, _)) = trimmed.split_once(" [auto]:") else {
-            return false;
-        };
-        let parts: Vec<&str> = prefix.split_whitespace().collect();
-        match parts.as_slice() {
-            [sender] => is_auto_header_token(sender),
-            [sender, arrow, target] => {
-                matches!(*arrow, "→" | "->")
-                    && is_auto_header_token(sender)
-                    && is_auto_header_token(target)
-            }
-            _ => false,
-        }
-    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

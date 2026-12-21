@@ -9,6 +9,13 @@
 //! client sends `notifications/initialized` and a rider client can open, a
 //! background task streams `GET /rider/events` and pushes server-initiated
 //! `notifications/resources/updated` and `notifications/message` events.
+//!
+//! Protocol note: `x0x://inbox/<label>` starts subscribed by default after
+//! `notifications/initialized`, so `notifications/resources/updated` is emitted
+//! without requiring a prior `resources/subscribe` request. Most stdio MCP
+//! hosts do not send `resources/subscribe`, and pushing resource updates out of
+//! the box lets them react without polling; clients that do not want these
+//! notifications can silence them via `resources/unsubscribe`.
 
 use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
@@ -26,6 +33,7 @@ use crate::cli::commands::harness::{
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const SSE_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const SSE_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
+const SSE_SLOT_LIMIT_BACKOFF_MULTIPLIER: u32 = 6;
 const MAX_SEEN_SSE_ROWS: usize = 1024;
 const INBOX_DEFAULT_LIMIT: u64 = x0x_api::harness::RIDER_INBOX_DEFAULT_LIMIT as u64;
 /// Maximum `x0x_inbox` page size — mirrors `crate::server::rider_auth::RIDER_HISTORY_MAX_LIMIT`
@@ -162,6 +170,9 @@ impl LogLevel {
 struct McpSessionState {
     label: String,
     client_initialized: bool,
+    /// Defaults to `true` so stdio MCP hosts receive `notifications/resources/updated`
+    /// after `notifications/initialized` without first sending `resources/subscribe`;
+    /// cleared by `resources/unsubscribe` and re-enabled by `resources/subscribe`.
     inbox_subscribed: bool,
     min_log_level: LogLevel,
 }
@@ -589,7 +600,7 @@ fn classify_inbound_row_kind(row: &Value) -> &'static str {
         .as_str()
         .and_then(|b64| BASE64.decode(b64).ok())
         .and_then(|bytes| String::from_utf8(bytes).ok())
-        .is_some_and(|text| crate::server::harness_supervisor::is_auto_reply_body(&text));
+        .is_some_and(|text| x0x_api::harness::is_auto_reply_body(&text));
     if is_auto {
         return "auto_reply";
     }
@@ -669,6 +680,27 @@ fn logging_message_notification(label: &str, row: &Value) -> Value {
     })
 }
 
+fn slot_limit_warning_notification(label: &str, retry_in_ms: u64) -> Value {
+    let summary = format!(
+        "GET /rider/events returned 429 Too Many Requests for {label:?} (per-token SSE stream limit reached); live inbox push paused, retrying in {retry_in_ms}ms"
+    );
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {
+            "level": "warning",
+            "logger": "x0x-mcp",
+            "data": {
+                "uri": inbox_resource_uri(label),
+                "kind": "sse_slot_limit",
+                "status": 429,
+                "retry_in_ms": retry_in_ms,
+                "summary": summary,
+            }
+        }
+    })
+}
+
 #[derive(Default)]
 struct SeenRowSet {
     order: VecDeque<String>,
@@ -697,6 +729,7 @@ impl SeenRowSet {
 enum McpSseSignal {
     InboundRow(Value),
     Reconnected,
+    SlotLimitReached { retry_in_ms: u64 },
 }
 
 fn spawn_rider_events_task(
@@ -705,8 +738,12 @@ fn spawn_rider_events_task(
     initial_backoff: Duration,
     max_backoff: Duration,
 ) -> tokio::task::JoinHandle<()> {
+    let slot_limit_backoff = max_backoff
+        .saturating_mul(SSE_SLOT_LIMIT_BACKOFF_MULTIPLIER)
+        .max(initial_backoff);
     tokio::spawn(async move {
         let mut ever_connected = false;
+        let mut reported_slot_limit = false;
         let mut backoff = initial_backoff;
         let mut seen = SeenRowSet::default();
 
@@ -714,30 +751,73 @@ fn spawn_rider_events_task(
             if tx.is_closed() {
                 return;
             }
-            if let Ok(mut resp) = bg_rc.get_events_stream(None).await {
-                backoff = initial_backoff;
-                if ever_connected && tx.send(McpSseSignal::Reconnected).await.is_err() {
-                    return;
-                }
-                ever_connected = true;
-                let mut parser = SseFrameParser::default();
-                while let Ok(Some(bytes)) = resp.chunk().await {
-                    let Ok(frames) = parser.push_chunk(&bytes) else {
-                        break;
-                    };
-                    for frame in frames {
-                        if frame.event != "inbox" {
-                            continue;
+            match bg_rc.get_events_stream(None).await {
+                Ok(mut resp) => {
+                    let mut saw_stream_chunk = false;
+                    let mut parser = SseFrameParser::default();
+                    while let Ok(Some(bytes)) = resp.chunk().await {
+                        if !saw_stream_chunk && !bytes.is_empty() {
+                            saw_stream_chunk = true;
+                            backoff = initial_backoff;
+                            reported_slot_limit = false;
+                            if ever_connected && tx.send(McpSseSignal::Reconnected).await.is_err() {
+                                return;
+                            }
+                            ever_connected = true;
                         }
-                        let Ok(row) = serde_json::from_str::<Value>(&frame.data) else {
-                            continue;
+                        let Ok(frames) = parser.push_chunk(&bytes) else {
+                            break;
                         };
-                        if is_inbound_unacked_inbox_item(&row)
-                            && seen.insert(&row)
-                            && tx.send(McpSseSignal::InboundRow(row)).await.is_err()
-                        {
+                        for frame in frames {
+                            if frame.event != "inbox" {
+                                continue;
+                            }
+                            let Ok(row) = serde_json::from_str::<Value>(&frame.data) else {
+                                continue;
+                            };
+                            if is_inbound_unacked_inbox_item(&row)
+                                && seen.insert(&row)
+                                && tx.send(McpSseSignal::InboundRow(row)).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Ok(reloaded) = RiderClient::open_in(
+                        bg_rc.data_dir().to_path_buf(),
+                        bg_rc.base_url().to_string(),
+                        bg_rc.label(),
+                    ) {
+                        bg_rc = reloaded;
+                    }
+                    let is_slot_limit = err
+                        .downcast_ref::<x0x_client::rider::RiderEventsHttpError>()
+                        .is_some_and(x0x_client::rider::RiderEventsHttpError::is_too_many_requests);
+                    if is_slot_limit {
+                        let retry_in_ms =
+                            u64::try_from(slot_limit_backoff.as_millis()).unwrap_or(u64::MAX);
+                        if !reported_slot_limit {
+                            reported_slot_limit = true;
+                            eprintln!(
+                                "x0x-mcp ({}): GET /rider/events returned 429 Too Many Requests (per-token SSE stream limit reached); backing off for {}ms",
+                                bg_rc.label(),
+                                retry_in_ms
+                            );
+                            if tx
+                                .send(McpSseSignal::SlotLimitReached { retry_in_ms })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        if tx.is_closed() {
                             return;
                         }
+                        tokio::time::sleep(slot_limit_backoff).await;
+                        continue;
                     }
                 }
             }
@@ -920,6 +1000,13 @@ where
                         if session.inbox_subscribed {
                             let notif = resources_updated_notification(&session.label);
                             write_json_line(&mut writer, &notif).await?;
+                        }
+                    }
+                    McpSseSignal::SlotLimitReached { retry_in_ms } => {
+                        if LogLevel::Warning >= session.min_log_level {
+                            let warn_notif =
+                                slot_limit_warning_notification(&session.label, retry_in_ms);
+                            write_json_line(&mut writer, &warn_notif).await?;
                         }
                     }
                 }
@@ -2106,6 +2193,313 @@ mod tests {
         assert!(
             resource_updates >= 3,
             "expected reconnect resources/updated notification, got {resource_updates}: {received:?}"
+        );
+
+        drop(client_in);
+        server_handle.await.unwrap().unwrap();
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn mcp_sse_surfaces_429_slot_limit_warning_and_uses_longer_backoff() {
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connect_times: Arc<Mutex<Vec<tokio::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+        let connects_route = Arc::clone(&connects);
+        let times_route = Arc::clone(&connect_times);
+        let sender_sub = "dd".repeat(32);
+
+        let app = axum::Router::new().route(
+            "/rider/events",
+            axum::routing::get(move || {
+                let n = connects_route.fetch_add(1, Ordering::SeqCst) + 1;
+                times_route.lock().unwrap().push(tokio::time::Instant::now());
+                let sender = sender_sub.clone();
+                async move {
+                    if n <= 2 {
+                        return axum::response::Response::builder()
+                            .status(429)
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(
+                                "{\"ok\":false,\"error\":\"rider token exceeded max 4 concurrent SSE streams\",\"reason\":\"rider_sse_limit\"}",
+                            ))
+                            .unwrap();
+                    }
+                    let stream = async_stream::stream! {
+                        yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(
+                            sse_inbox_frame(
+                                1,
+                                "msg-after-slot-freed",
+                                &sender,
+                                "application/x0x-rider-dm+json",
+                                "slot freed",
+                                false,
+                            ),
+                        ));
+                        std::future::pending::<()>().await;
+                    };
+                    axum::response::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let base_url = format!("http://{addr}");
+        let (_dir, rc) = enrolled_test_rider_dir(&base_url, "claude");
+        let data_dir = rc.data_dir().to_path_buf();
+        drop(rc);
+
+        let (mut client_in, server_in) = tokio::io::duplex(16 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(16 * 1024);
+        let mut out_lines = BufReader::new(client_out).lines();
+
+        let initial_backoff = Duration::from_millis(20);
+        let max_backoff = Duration::from_millis(50);
+        let expected_429_backoff = max_backoff.saturating_mul(SSE_SLOT_LIMIT_BACKOFF_MULTIPLIER);
+
+        let server_handle = tokio::spawn(async move {
+            let mut rider = DeferredRider::new("claude", move || {
+                RiderClient::open_in(data_dir.clone(), base_url.clone(), "claude")
+            });
+            run_loop_with_backoff(
+                BufReader::new(server_in),
+                server_out,
+                &mut rider,
+                initial_backoff,
+                max_backoff,
+            )
+            .await
+        });
+
+        let mut init_payload =
+            serde_json::to_string(&rpc_request(1, "initialize", json!({}))).unwrap();
+        init_payload.push('\n');
+        init_payload.push_str(
+            &serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .unwrap(),
+        );
+        init_payload.push('\n');
+        client_in.write_all(init_payload.as_bytes()).await.unwrap();
+        client_in.flush().await.unwrap();
+
+        let mut warning_count = 0usize;
+        let mut delivered = false;
+        while !delivered {
+            let line = tokio::time::timeout(Duration::from_secs(3), out_lines.next_line())
+                .await
+                .expect("timed out waiting for 429 warning and subsequent SSE delivery")
+                .unwrap()
+                .unwrap();
+            let val: Value = serde_json::from_str(&line).unwrap();
+            if val["method"] == "notifications/message"
+                && val["params"]["data"]["kind"] == "sse_slot_limit"
+            {
+                warning_count += 1;
+                assert_eq!(val["params"]["level"], "warning");
+                assert_eq!(val["params"]["data"]["status"], 429);
+                assert_eq!(
+                    val["params"]["data"]["retry_in_ms"],
+                    u64::try_from(expected_429_backoff.as_millis()).unwrap()
+                );
+            } else if val["method"] == "notifications/message"
+                && val["params"]["data"]["msg_id"] == "msg-after-slot-freed"
+            {
+                delivered = true;
+            }
+        }
+
+        // Consecutive 429s within one episode emit a single warning rather than spamming.
+        assert_eq!(warning_count, 1);
+        assert_eq!(connects.load(Ordering::SeqCst), 3);
+        let stamps = connect_times.lock().unwrap().clone();
+        assert_eq!(stamps.len(), 3);
+        let gap1 = stamps[1].duration_since(stamps[0]);
+        let gap2 = stamps[2].duration_since(stamps[1]);
+        // Must wait for the longer 429 backoff (~300 ms) rather than normal 20..50 ms backoff.
+        assert!(
+            gap1 >= Duration::from_millis(200) && gap2 >= Duration::from_millis(200),
+            "expected longer 429 slot-limit backoff (~{expected_429_backoff:?}), got gap1={gap1:?}, gap2={gap2:?}"
+        );
+
+        drop(client_in);
+        server_handle.await.unwrap().unwrap();
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn mcp_sse_does_not_reset_backoff_or_spam_reconnected_on_empty_200_eof() {
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connect_times: Arc<Mutex<Vec<tokio::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+        let connects_route = Arc::clone(&connects);
+        let times_route = Arc::clone(&connect_times);
+        let sender_sub = "ee".repeat(32);
+
+        let app = axum::Router::new().route(
+            "/rider/events",
+            axum::routing::get(move || {
+                let n = connects_route.fetch_add(1, Ordering::SeqCst) + 1;
+                times_route
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now());
+                let sender = sender_route_clone(&sender_sub);
+                async move {
+                    if n == 2 || n == 3 {
+                        // Immediate empty 200 OK EOF (0 body chunks).
+                        return axum::response::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                    }
+                    let stream = async_stream::stream! {
+                        if n == 1 {
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(
+                                sse_inbox_frame(
+                                    1,
+                                    "msg-before-empty-eof",
+                                    &sender,
+                                    "application/x0x-rider-dm+json",
+                                    "first",
+                                    false,
+                                ),
+                            ));
+                        } else {
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(
+                                sse_inbox_frame(
+                                    2,
+                                    "msg-after-empty-eof",
+                                    &sender,
+                                    "application/x0x-rider-dm+json",
+                                    "second",
+                                    false,
+                                ),
+                            ));
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    axum::response::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+
+        fn sender_route_clone(s: &str) -> String {
+            s.to_string()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let base_url = format!("http://{addr}");
+        let (_dir, rc) = enrolled_test_rider_dir(&base_url, "claude");
+        let data_dir = rc.data_dir().to_path_buf();
+        drop(rc);
+
+        let (mut client_in, server_in) = tokio::io::duplex(16 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(16 * 1024);
+        let mut out_lines = BufReader::new(client_out).lines();
+
+        let initial_backoff = Duration::from_millis(40);
+        let max_backoff = Duration::from_millis(240);
+
+        let server_handle = tokio::spawn(async move {
+            let mut rider = DeferredRider::new("claude", move || {
+                RiderClient::open_in(data_dir.clone(), base_url.clone(), "claude")
+            });
+            run_loop_with_backoff(
+                BufReader::new(server_in),
+                server_out,
+                &mut rider,
+                initial_backoff,
+                max_backoff,
+            )
+            .await
+        });
+
+        let mut init_payload =
+            serde_json::to_string(&rpc_request(1, "initialize", json!({}))).unwrap();
+        init_payload.push('\n');
+        init_payload.push_str(
+            &serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .unwrap(),
+        );
+        init_payload.push('\n');
+        client_in.write_all(init_payload.as_bytes()).await.unwrap();
+        client_in.flush().await.unwrap();
+
+        let mut received: Vec<Value> = Vec::new();
+        while !received.iter().any(|v| {
+            v["method"] == "notifications/message"
+                && v["params"]["data"]["msg_id"] == "msg-after-empty-eof"
+        }) {
+            let line = tokio::time::timeout(Duration::from_secs(3), out_lines.next_line())
+                .await
+                .expect("timed out waiting for delivery after empty 200 EOFs")
+                .unwrap()
+                .unwrap();
+            received.push(serde_json::from_str(&line).unwrap());
+        }
+
+        assert_eq!(connects.load(Ordering::SeqCst), 4);
+        let stamps = connect_times.lock().unwrap().clone();
+        assert_eq!(stamps.len(), 4);
+        // Backoff across n=1->2 (~40ms), n=2->3 (~80ms), n=3->4 (~160ms) must grow
+        // rather than resetting to 40ms on empty 200 responses.
+        let gap23 = stamps[2].duration_since(stamps[1]);
+        let gap34 = stamps[3].duration_since(stamps[2]);
+        assert!(
+            gap23 >= Duration::from_millis(65) && gap34 >= Duration::from_millis(130),
+            "expected exponential backoff across empty 200 EOFs, got gap23={gap23:?}, gap34={gap34:?}"
+        );
+
+        // Empty 200 EOFs (n=2, n=3) must not emit spurious `resources/updated` notifications:
+        // total is 1 (msg-before-empty-eof) + 1 (Reconnected on n=4 chunk) + 1 (msg-after-empty-eof) = 3.
+        let resource_updates = received
+            .iter()
+            .filter(|v| v["method"] == "notifications/resources/updated")
+            .count();
+        assert_eq!(
+            resource_updates, 3,
+            "empty 200 EOFs must not emit Reconnected notifications: {received:?}"
         );
 
         drop(client_in);
