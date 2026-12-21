@@ -5658,5 +5658,249 @@ async fn s8a_r7h_owner_restart_welcome_offer_and_complete_take_the_admitted_path
     Ok(())
 }
 
+/// #2461: retrying a stuck `public_open` (`SignedPublic`) join remnant with
+/// a fresh verified invite whose base already seats the joiner must clear the
+/// remnant and seat directly from the authority-signed base — not enter ADR
+/// 0107 fetch-only re-arm and dead-end on `rearm_original_result_unavailable`.
+#[tokio::test]
+async fn issue2461_signed_public_remnant_fresh_invite_seats_directly_without_rearm(
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let authority = device(
+        dir.path(),
+        "authority",
+        x0x::identity::AgentKeypair::generate()?,
+    )
+    .await?;
+    let joiner = device(
+        dir.path(),
+        "joiner",
+        x0x::identity::AgentKeypair::generate()?,
+    )
+    .await?;
+    let joiner_hex = hex_of(&joiner);
+
+    // Create a SignedPublic (public_open) group on the authority.
+    let create_resp = create_named_group(
+        State(Arc::clone(&authority)),
+        Json(CreateGroupRequest {
+            name: "issue2461-public-open".to_string(),
+            description: "SignedPublic retry regression".to_string(),
+            display_name: Some("Authority".to_string()),
+            preset: Some("public_open".to_string()),
+            policy: None,
+            tags: Vec::new(),
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let create_bytes = axum::body::to_bytes(create_resp.into_body(), usize::MAX).await?;
+    let create_body: serde_json::Value = serde_json::from_slice(&create_bytes)?;
+    let group_id = create_body["group_id"]
+        .as_str()
+        .expect("group_id")
+        .to_string();
+
+    // Mint invite 1 at pre-seat revision r and install an UnseatedJoinRemnant
+    // on the joiner (simulating a timed-out first join whose carry remnant
+    // stayed behind at revision r with no own seat).
+    let invite1_link = mint_for(&authority, &group_id, &joiner).await?;
+    let (st1, body1) = join(&joiner, invite1_link, None).await?;
+    assert_eq!(st1, StatusCode::OK, "first join failed: {body1}");
+    assert_eq!(body1["join_state"], "pending_authority_commit", "{body1}");
+    // Simulate the first attempt timing out after the local stub was promoted
+    // to a durable carry remnant (no longer in pending_join_stubs or
+    // pending_join_attempts, seated_at_revision still None).
+    joiner
+        .pending_join_stubs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&group_id);
+    {
+        let mut attempts = joiner
+            .pending_join_attempts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for (key, entry) in attempts.drain() {
+            clear_expected_join_result_inviter(&joiner, &key);
+            for h in entry.polls.into_iter().chain(entry.tasks.into_iter()) {
+                h.abort();
+            }
+        }
+    }
+    let pre_seat_rev = {
+        let groups = joiner.named_groups.read().await;
+        let info = groups.get(&group_id).expect("remnant installed");
+        assert_eq!(
+            info.policy.confidentiality,
+            x0x::groups::GroupConfidentiality::SignedPublic
+        );
+        assert_ne!(info.secure_plane, x0x::mls::SecureGroupPlane::TreeKem);
+        info.state_revision
+    };
+    // Confirm the local row is classified as UnseatedJoinRemnant.
+    {
+        let groups = joiner.named_groups.read().await;
+        let info = groups.get(&group_id).expect("remnant installed");
+        assert_eq!(
+            classify_not_member_join_row(info, &joiner_hex),
+            NotMemberJoinRow::UnseatedJoinRemnant
+        );
+    }
+
+    // Authority commits the joiner as Active at r+1, and does NOT hold any
+    // staged JoinResult for the joiner (simulating evicted/expired stage).
+    let add_resp = add_named_group_member(
+        State(Arc::clone(&authority)),
+        axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
+        axum::extract::Path(group_id.clone()),
+        Json(AddNamedGroupMemberRequest {
+            agent_id: joiner_hex.clone(),
+            display_name: Some("Joiner".to_string()),
+            treekem_key_package_b64: None,
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(add_resp.status(), StatusCode::OK);
+
+    // Authority mints a fresh invite (invite 2) whose verified base seats J.
+    let invite2_link = mint_for(&authority, &group_id, &joiner).await?;
+    let invite2 = x0x::groups::invite::SignedInvite::from_link(&invite2_link)
+        .map_err(|e| anyhow::anyhow!("parse invite2: {e}"))?;
+    assert!(invite2.base_state_revision.unwrap_or(0) > pre_seat_rev);
+
+    // Retry with invite 2 (in-process, no network, no staged Welcome/Result).
+    let (status, body) = join(&joiner, invite2_link, None).await?;
+    assert_eq!(status, StatusCode::OK, "fresh invite retry failed: {body}");
+    assert_eq!(
+        body["join_state"], "active",
+        "expected direct active seat: {body}"
+    );
+    assert!(
+        body.get("already_joined").is_none(),
+        "fresh SignedPublic seat must not return the ADR 0107 re-arm shape: {body}"
+    );
+
+    let installed = joiner
+        .named_groups
+        .read()
+        .await
+        .get(&group_id)
+        .cloned()
+        .expect("installed group");
+    assert!(installed.has_active_member(&joiner_hex));
+    assert_eq!(
+        installed.state_revision,
+        invite2.base_state_revision.unwrap()
+    );
+    assert_eq!(
+        installed
+            .invite_lineage
+            .as_ref()
+            .and_then(|l| l.seated_at_revision),
+        Some(installed.state_revision)
+    );
+    let last_outcome = joiner
+        .last_join_outcomes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&group_id)
+        .cloned();
+    assert!(
+        last_outcome.is_none(),
+        "unexpected terminal outcome: {last_outcome:?}"
+    );
+    Ok(())
+}
+
+/// #2461 control: a stale invite whose base_state_revision is lower than the
+/// remnant's revision, or any MlsEncrypted group (TreeKEM or GSS), must NOT
+/// bypass ADR 0107 re-arm.
+#[tokio::test]
+async fn issue2461_signed_public_helper_guards_rollback_and_encrypted_groups() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let authority = device(
+        dir.path(),
+        "authority",
+        x0x::identity::AgentKeypair::generate()?,
+    )
+    .await?;
+    let joiner = device(
+        dir.path(),
+        "joiner",
+        x0x::identity::AgentKeypair::generate()?,
+    )
+    .await?;
+    let joiner_hex = hex_of(&joiner);
+
+    let create_resp = create_named_group(
+        State(Arc::clone(&authority)),
+        Json(CreateGroupRequest {
+            name: "issue2461-controls".to_string(),
+            description: String::new(),
+            display_name: None,
+            preset: Some("public_open".to_string()),
+            policy: None,
+            tags: Vec::new(),
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let create_bytes = axum::body::to_bytes(create_resp.into_body(), usize::MAX).await?;
+    let group_id = serde_json::from_slice::<serde_json::Value>(&create_bytes)?["group_id"]
+        .as_str()
+        .expect("group_id")
+        .to_string();
+    let invite_link = mint_for(&authority, &group_id, &joiner).await?;
+    let mut invite = x0x::groups::invite::SignedInvite::from_link(&invite_link)
+        .map_err(|e| anyhow::anyhow!("parse invite: {e}"))?;
+    let mut remnant = invite_join_group_info(
+        &invite,
+        authority.agent.agent_id(),
+        &hex_of(&authority),
+        &group_id,
+        &joiner_hex,
+        None,
+        None,
+        None,
+    );
+    // Equal/higher revision SignedPublic -> allowed.
+    assert!(signed_public_remnant_seats_from_verified_base(
+        &remnant, &invite, false
+    ));
+    // Rollback (invite rev < remnant rev) -> refused.
+    remnant.state_revision = invite.base_state_revision.unwrap_or(0) + 1;
+    assert!(!signed_public_remnant_seats_from_verified_base(
+        &remnant, &invite, false
+    ));
+    remnant.state_revision = invite.base_state_revision.unwrap_or(0);
+    // TreeKEM invite or remnant -> refused.
+    assert!(!signed_public_remnant_seats_from_verified_base(
+        &remnant, &invite, true
+    ));
+    remnant.secure_plane = x0x::mls::SecureGroupPlane::TreeKem;
+    assert!(!signed_public_remnant_seats_from_verified_base(
+        &remnant, &invite, false
+    ));
+    remnant.secure_plane = x0x::mls::SecureGroupPlane::Gss;
+    // MlsEncrypted GSS remnant or invite -> refused (needs SecureShareDelivered).
+    remnant.policy.confidentiality = x0x::groups::GroupConfidentiality::MlsEncrypted;
+    assert!(!signed_public_remnant_seats_from_verified_base(
+        &remnant, &invite, false
+    ));
+    remnant.policy.confidentiality = x0x::groups::GroupConfidentiality::SignedPublic;
+    if let Some(p) = invite.policy.as_mut() {
+        p.confidentiality = x0x::groups::GroupConfidentiality::MlsEncrypted;
+    }
+    assert!(!signed_public_remnant_seats_from_verified_base(
+        &remnant, &invite, false
+    ));
+    Ok(())
+}
+
 // D204 / #1217: main-compatible owner-removal regression and controls.
 include!("issue1217_owner_removal.rs");

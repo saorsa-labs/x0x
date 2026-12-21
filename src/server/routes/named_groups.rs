@@ -30318,6 +30318,35 @@ async fn clear_stale_not_member_join_row(
     ClearStaleNotMemberJoinRowResult::Cleared
 }
 
+/// #2461: whether a verified invite whose base already seats this device
+/// can replace an [`NotMemberJoinRow::UnseatedJoinRemnant`] directly
+/// instead of entering ADR 0107's fetch-only re-arm.
+///
+/// ADR 0107 re-arm exists to recover a one-time TreeKEM Welcome (or
+/// encrypted-group key material) that an invite cannot carry. A
+/// `SignedPublic` (`public_open`) group has no group secret and no
+/// Welcome, so re-arming against the sealer's staged join result only
+/// dead-ends with `rearm_original_result_unavailable` once that staged
+/// result is gone. When both the local remnant and the verified invite
+/// are non-TreeKEM `SignedPublic` and the invite's base state revision
+/// does not roll back the remnant, clearing the remnant and seating from
+/// the authority-signed invite base is safe and completes immediately.
+fn signed_public_remnant_seats_from_verified_base(
+    remnant: &x0x::groups::GroupInfo,
+    invite: &x0x::groups::invite::SignedInvite,
+    invite_is_treekem: bool,
+) -> bool {
+    !invite_is_treekem
+        && remnant.secure_plane != x0x::mls::SecureGroupPlane::TreeKem
+        && remnant.policy.confidentiality == x0x::groups::GroupConfidentiality::SignedPublic
+        && invite.policy.as_ref().is_some_and(|policy| {
+            policy.confidentiality == x0x::groups::GroupConfidentiality::SignedPublic
+        })
+        && invite
+            .base_state_revision
+            .is_some_and(|rev| rev >= remnant.state_revision)
+}
+
 /// ADR 0107 (0088 S8 (a)): re-arm this device's sealed-but-unconfirmed
 /// join.
 ///
@@ -31429,7 +31458,13 @@ pub(super) async fn join_group_via_invite_inner(
                     #[cfg(test)]
                     let base_seats_device =
                         base_seats_device && !rearm_disabled_for_test(&group_id_hex);
-                    if base_seats_device {
+                    if base_seats_device
+                        && !signed_public_remnant_seats_from_verified_base(
+                            &info,
+                            &invite,
+                            invite_is_treekem,
+                        )
+                    {
                         rearm_remnant = Some(info);
                     } else {
                         stale_not_member_row = true;
