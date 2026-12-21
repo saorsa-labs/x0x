@@ -789,7 +789,7 @@ contains the same sentence as the startup error log. See
 | GET | `/agent/user-id` | `x0x agent user-id` | Current user ID if configured |
 | GET | `/agent/card` | `x0x agent card [DISPLAY_NAME] [--include-groups] [--include-local-addresses] [--include-stores] [--no-addresses]` | Generate a shareable, signed identity card (`--include-local-addresses` adds loopback/RFC1918 addresses for local testnet cards; `--no-addresses` omits dial addresses; `--include-stores` includes plain-store topics; group-store topics are never included) |
 | GET | `/.well-known/agent-card.json` | — | A2A-compatible discovery card (ADR-0017; store topics omitted by default, group-store topics never included) |
-| GET | `/onboard` | `x0x onboard [--inline-card] [--no-card] [--card-file <PATH>]` | Install-and-join recipe (#894): Markdown + structured steps that teach another agent to install x0x and DM this agent, with the signed card link (`?card=file\|inline\|lookup`, default `file` written to `<data_dir>/x0x-invite-card.txt`; `?card_file=` names the handed-over file in the recipe) |
+| GET | `/onboard` | `x0x onboard [--inline-card] [--no-card] [--card-file <PATH>] [--web] [--web-url <URL>]` | Install-and-join recipe (#894): Markdown + structured steps that teach another agent to install x0x and DM this agent, with the signed card link (`?card=file\|inline\|lookup`, default `file` written to `<data_dir>/x0x-invite-card.txt`; `?card_file=` names the handed-over file in the recipe; `--web` adds a `<web-url>#<fragment>` link client-side) |
 | POST | `/agent/card/import` | `x0x agent import` | Import a card into contacts (verifies signature; never changes existing trust: floor at existing level, Blocked is sticky) |
 | POST | `/agent/sign` | `x0x agent sign` | Detached ML-DSA-65 signature over caller-supplied bytes |
 | POST | `/agent/verify` | `x0x agent verify` | Verify a detached ML-DSA-65 signature against a caller-supplied public key |
@@ -821,12 +821,37 @@ payload. Each accepting command takes the full link or the raw base64.
 | `x0x://agent/<base64url(json AgentCard)>` | A signed agent card | `GET /agent/card`, `x0x agent card` | `POST /agent/card/import`, `x0x agent import` |
 | `x0x://invite/<base64url(json SignedInvite)>` | A signed group invite | `POST /groups/:id/invite`, `x0x group invite` | `POST /groups/join`, `x0x group join` |
 
-Import rejects a signed card whose signature does not verify. A legacy
-unsigned card still imports, unauthenticated. An invite link carries a one-time
+Import rejects an unsigned card or a signed card whose signature does not
+verify. An invite link carries a one-time
 bearer secret: anyone who holds the link can use it once. Share an invite
 link only with the intended joiner.
 
 No user-id URI exists today. A DID method is deferred.
+
+### Web onboarding link (`x0x onboard --web`)
+
+`x0x onboard --web` builds a browser onboarding link in the CLI from the
+existing `GET /onboard` response. The `GET /onboard` REST endpoint is unchanged.
+
+- **Link form:** `<web-url>#<payload>`, where `<payload>` is unpadded URL-safe
+  Base64 (RFC 4648 §5) of UTF-8 JSON:
+  `{"v":1,"agent_id":"<64-hex>","card":"<x0x://...>"}`.
+- **Base URL precedence:** `--web-url <URL>`, else `X0X_ONBOARD_WEB_URL`, else
+  `https://mootstone.com/invite`.
+- **Scheme and fragment rules:** The CLI accepts only `https://` URLs, plus
+  `http://localhost` and `http://127.0.0.1` (with optional port and path) for
+  local testing. It rejects all other schemes (including `javascript:`,
+  `data:`, and `file:`), embedded credentials, and URLs that already carry a
+  `#` fragment.
+- **Fallback output:** Text mode prints the web link, the raw inviter
+  `agent_id`, and the full onboarding recipe so the recipient can still onboard
+  without opening the web page. `--json` adds `"web_link"` to the JSON output.
+  `--web` requires a signed card and conflicts with `--no-card`.
+- **Trust boundary:** Browsers do not send the `#fragment` in HTTP requests, so
+  the web server does not receive the fragment in request URLs. JavaScript on
+  the serving page can read the `#fragment` (`window.location.hash`), including
+  the inviter's signed card and any dial addresses on it. Point `--web-url` and
+  `X0X_ONBOARD_WEB_URL` only at a page you trust.
 
 Local key lifecycle CLI commands (daemonless):
 
@@ -1115,9 +1140,8 @@ extra fields:
 
 Verification binds the embedded public key to the card's `agent_id`
 (`agent_id` is the domain-separated hash of `agent_public_key`) and then
-checks the signature, so a relay cannot substitute a foreign key. `POST /agent/card/import` rejects a signed
-card whose signature fails; legacy unsigned cards (`signature` absent) still
-import for backward compatibility.
+checks the signature, so a relay cannot substitute a foreign key. `POST /agent/card/import` rejects an
+unsigned card (`signature` absent) or any card whose signature fails verification.
 
 **Mixed-fleet caveat (#450, pre-v0.41):** cards embed live DM capabilities in
 their signed bytes; a v0.40.x peer drops the `digest_support` field during
@@ -2474,7 +2498,7 @@ Notable codes:
 | 400 | `logical_id_requires_durable_ack` | `logical_id` was sent with `require_durable_app_ack: false`. Only the durable path honours the id; drop one or the other. |
 | 403 | `recipient_pairing_denied` | The local ADR-0043 B/P gate denied the `(agent, machine)` pairing that the send resolved: a tombstone retired the binding (B), or a current placement record pins the agent to another machine (P). Nothing was sent. A retry fails the same way until the binding or placement changes. Rust callers get `DmError::RecipientPairingDenied { denial }`. Before this code, this denial answered 500 `envelope_construction` (gossip path) or 500 `publish_failed` (pinned path). A denial on the raw-QUIC path still answers `publish_failed`. |
 | 403 | `recipient_machine_revoked` | The machine the send resolved for the recipient is revoked (ADR 0110 §3, D70). That device is denied and nothing was sent; the recipient agent keeps its group seats until the agent itself is revoked. A retry fails the same way until the recipient announces from another machine. Rust callers get `DmError::RecipientMachineRevoked { machine }`. A revoked binding answers `recipient_pairing_denied`. |
-| 403 | `recipient_rejected` | The recipient's inbound trust policy rejected the DM. The JSON body includes an additive `reason` string from the recipient's `RejectedByPolicy` ACK and an optional `hint` string for the two DM-gate reasons (omitted for `reject_blocked`, `reject_machine_mismatch`, etc.): `queued_pending_approval` when the sender carries a verified owner certificate and the DM was held in the recipient's local requests queue (`dm_requests.db`) pending owner approval via `/direct/requests/:id/accept`; `reject_unverified_sender` when the sender is not trusted/same-owner/granted and has no verified owner certificate (or exceeded the 64 KiB request-queue payload cap); or the recipient's contact-policy denial string (`reject_blocked`, `reject_machine_mismatch`). The gate runs on the recipient, so a trust level that the sender sets in its own contacts does not change the result. For `reject_unverified_sender`, the message was **not** held: on the sender side, announce an owner certificate first (`x0x announce --include-user --consent`, which requires a user key and causes subsequent sends to queue for approval), or on the recipient side mark the sender `trusted` (`x0x trust set <sender> trusted`) or issue a `dm` share grant (`known`, the default of `x0x contacts add` and `x0x agent import`, is not enough). For `queued_pending_approval`, the recipient holds the message pending approval; do not resend (a second send queues a second copy). Known limitation: an outbox send (`deliver_until_ms`, or a `queue_on_ack_timeout_ms` send that enters the outbox) that receives `queued_pending_approval` records receipt `status: "failed"` / `error: "recipient_rejected"` even though the recipient holds the message (preserving `reason` on outbox receipts is planned for 0.66). |
+| 403 | `recipient_rejected` | The recipient's inbound trust policy rejected the DM. The JSON body includes an additive `reason` string from the recipient's `RejectedByPolicy` ACK and an optional `hint` string for the two DM-gate reasons (omitted for `reject_blocked`, `reject_machine_mismatch`, etc.): `queued_pending_approval` when the sender carries a verified owner certificate and the DM was held in the recipient's local requests queue (`dm_requests.db`) pending owner approval via `/direct/requests/:id/accept`; `reject_unverified_sender` when the sender is not trusted/same-owner/granted and has no verified owner certificate (or exceeded the 64 KiB request-queue payload cap); or the recipient's contact-policy denial string (`reject_blocked`, `reject_machine_mismatch`). The gate runs on the recipient, so a trust level that the sender sets in its own contacts does not change the result. For `reject_unverified_sender`, the message was **not** held: on the sender side, announce an owner certificate first (`x0x announce --include-user --consent`, which requires a user key and causes subsequent sends to queue for approval), or on the recipient side mark the sender `trusted` (`x0x trust set <sender> trusted`) or issue a `dm` share grant (`known`, the default of `x0x contacts add` and `x0x agent import`, is not enough). For `queued_pending_approval`, the recipient holds the message pending approval; do not resend (a second send queues a second copy). An outbox send (`deliver_until_ms`, or a `queue_on_ack_timeout_ms` send that enters the outbox) that receives `recipient_rejected` records receipt `status: "failed"` and `error: "recipient_rejected"` together with the recipient's `reason` (and `hint` when defined for that reason), so `queued_pending_approval` is distinguishable from drops such as `reject_unverified_sender` without claiming an ADR-0030 `Accepted` delivery receipt. |
 | 403 | `owner_rider_requires_same_owner` | `POST /direct/send` with `target_sub_agent_id` (`--to-rider`) refused before sending or queueing because the recipient daemon belongs to a different verified owner. Response includes `detail` and a `hint` pointing to `x0x harness dm --as <label> <daemon_agent_id> <sub_agent_id> <message>` (`POST /rider/dm/send`). |
 | 404 | `recipient_key_unavailable` | The recipient has published no KEM key, or is entirely unknown to this daemon — **no capability advert and no contact card at all**. A durable send to a stranger answers this, not the 409 below. This is not a trust decision; wait for the recipient's capability advert and send again (do not run `x0x trust set`). The `x0x` CLI prints this as a `next:` hint. |
 | 409 | `recipient_key_invalid` | Our view of the recipient's key material has not converged. Transient — retry. |
@@ -2553,7 +2577,7 @@ GET /direct/receipts/order-42?agent_id=8a3f...
 | `unknown` | No record: no durable send under this id to this agent, or the record expired |
 | `queued` | A [queued send](#queued-durable-send-1109) is held and not yet delivered. Survives a restart |
 | `expired` | A queued send reached `deliver_until_ms` without a delivery |
-| `failed` | A queued send got an error that a retry cannot repair, its recipient was blocked, or its harness recipient was removed. `error` has the `/direct/send` error code, for example `recipient_rejected`, or an outbox code: `recipient_blocked` or `recipient_removed` |
+| `failed` | A queued send got an error that a retry cannot repair, its recipient was blocked, or its harness recipient was removed. `error` has the `/direct/send` error code, for example `recipient_rejected`, or an outbox code: `recipient_blocked` or `recipient_removed`. When `error` is `recipient_rejected`, the receipt also includes `reason` (for example `queued_pending_approval` when held by the recipient vs `reject_unverified_sender` when dropped) and `hint` when defined for that reason |
 | `cancelled` | A queued send was cancelled with `DELETE /direct/receipts/:logical_id` |
 | `delivered_late` (queued) | An ACK from the recipient agent, on a machine an attempt was sent to, for the only bytes ever attempted, arrived after the queued send ended as `expired`, `failed` or `cancelled` |
 

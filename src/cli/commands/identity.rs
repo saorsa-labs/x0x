@@ -187,9 +187,11 @@ const ONBOARD_ADDRESS_HINT: &str =
 
 /// Decode an `x0x://agent/...` card link (or raw base64url payload) into JSON.
 fn decode_card_link_json(link: &str) -> Option<serde_json::Value> {
-    let b64 = link.strip_prefix("x0x://agent/").unwrap_or(link).trim();
+    let trimmed = link.trim_matches(|c: char| c.is_ascii_whitespace());
+    let raw = trimmed.strip_prefix("x0x://agent/").unwrap_or(trimmed);
+    let b64: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     let json_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(b64)
+        .decode(&b64)
         .ok()?;
     let val: serde_json::Value = serde_json::from_slice(&json_bytes).ok()?;
     let obj = val.as_object()?;
@@ -1556,5 +1558,17 @@ mod tests {
             fallback.contains("x0x agent card --no-addresses"),
             "{fallback}"
         );
+
+        let chunks: Vec<&str> = encoded_with_addrs
+            .as_bytes()
+            .chunks(24)
+            .map(|c| std::str::from_utf8(c).expect("ascii"))
+            .collect();
+        let wrapped_link = format!(" \r\nx0x://agent/{}\r\n ", chunks.join("\r\n  \t"));
+        assert!(
+            decode_card_link_json(&wrapped_link).is_some(),
+            "wrapped card link should decode"
+        );
+        assert_eq!(card_link_reveal_note(&wrapped_link), note);
     }
 }
