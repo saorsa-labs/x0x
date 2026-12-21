@@ -64,7 +64,14 @@ Because a successful headless wake acknowledges the message in `rider_inbox` (so
   x0x harness wakes
   x0x harness wakes --limit 20 --json
   ```
-- **macOS desktop notifications:** On macOS GUI sessions, `x0xd` displays a native notification (`x0x` — `<sender> woke <target>: '<preview>'`) when a headless wake child spawns. Disable with `X0X_WAKE_NOTIFICATIONS=0` or `[notify] wake_notifications = false` in `config.toml` (no-op on Linux, Windows, `CI`, or headless sessions).
+- **macOS desktop notifications:** On macOS GUI sessions, `x0xd` displays a native notification for:
+  - **Headless wakes:** `<sender> woke <target>: '<preview>'` when the wake child spawns.
+  - **New pending DM requests:** `<sender> wants to connect: '<preview>'`. Review them with `x0x direct requests list`.
+  - **Completed file transfers:** `<sender> sent you <filename> (<size>)` when an inbound file is saved, and `<peer> received <filename>` when an outbound transfer completes, at most once per transfer.
+
+  When `claude` is enrolled and `~/.claude/settings.json` has an `x0x` message hook, the first `claude` wake notification also says `Restart Claude Code once so its x0x message hook loads.` It is shown once, recorded in `<data_dir>/wake-notify-restart-reminder-shown`.
+
+  Disable all of these with `X0X_WAKE_NOTIFICATIONS=0` or `[notify] wake_notifications = false` in `config.toml` (no-op on Linux, Windows, `CI`, or headless sessions).
 
 Note that `x0x profile set --display-name <NAME>` names the `x0x` daemon shown to peers, while enrolled harnesses keep their own labels (`claude`, `gemini`, etc.); letting another user wake a harness requires `--harness <LABEL>` on `x0x grant dm`.
 
