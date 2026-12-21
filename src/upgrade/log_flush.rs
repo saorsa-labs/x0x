@@ -785,23 +785,22 @@ pub(crate) fn flush_before_exit(captured: Option<&FlushCallback>) {
 /// Build the fallback `EnvFilter` directive for a config `log_level` when
 /// `RUST_LOG` is unset or invalid.
 ///
-/// For `warn` and `info`, clamps `ant_quic::connection` to `error` to silence
-/// the per-poll NAT traversal validation `WARN` flood while keeping `ant_quic`
-/// errors and all `x0x` warnings (#2654). Shared with the daemon binary, which
-/// includes this file by path.
+/// The directive is the normalized `log_level` itself (`trace`, `debug`,
+/// `info`, `warn` or `error`); unknown values fall back to the
+/// privacy-preserving `warn` default (#85). Shared with the daemon binary,
+/// which includes this file by path.
 ///
-/// Directives match by target prefix, so the clamp also covers
-/// `ant_quic::connection::*` (including its NAT-traversal security warnings),
-/// `ant_quic::connection_router` and `ant_quic::connection_strategy` at these
-/// levels. Set `RUST_LOG` (for example `ant_quic=warn`) to see them. This is an
-/// interim mitigation until ant-quic stops warning on every poll.
+/// Earlier releases clamped `ant_quic::connection` to `error` at `warn` and
+/// `info` as an interim mitigation for the per-poll NAT traversal validation
+/// `WARN` flood (#2654). That flood is fixed in ant-quic 0.37.4 (ant-quic
+/// #454), which x0x pins, so the clamp is removed and ant-quic connection
+/// warnings are visible again at the configured level.
 pub(crate) fn default_filter_directive(level: &str) -> String {
     let normalized = level.trim().to_ascii_lowercase();
     match normalized.as_str() {
-        "warn" | "info" => format!("{normalized},ant_quic::connection=error"),
-        "trace" | "debug" | "error" => normalized,
+        "trace" | "debug" | "info" | "warn" | "error" => normalized,
         // Unknown values fall back to the privacy-preserving default (#85).
-        _ => "warn,ant_quic::connection=error".to_owned(),
+        _ => "warn".to_owned(),
     }
 }
 
@@ -997,15 +996,31 @@ mod filter_tests {
     }
 
     #[test]
-    fn default_filter_directive_silences_ant_quic_connection_for_warn_and_info() {
+    fn default_filter_directive_keeps_warn_and_info_unclamped() {
         for (input, expected) in [
-            ("warn", "warn,ant_quic::connection=error"),
-            ("WARN", "warn,ant_quic::connection=error"),
-            ("info", "info,ant_quic::connection=error"),
-            ("Info", "info,ant_quic::connection=error"),
+            ("warn", "warn"),
+            ("WARN", "warn"),
+            ("info", "info"),
+            ("Info", "info"),
         ] {
             let directive = default_filter_directive(input);
             assert_eq!(directive, expected, "input={input:?}");
+            parses(&directive);
+        }
+    }
+
+    /// #2654: the interim ant-quic connection clamp is gone, so ant-quic
+    /// connection warnings reach the default log at every level.
+    #[test]
+    fn issue_2654_default_filter_never_clamps_ant_quic_connection() {
+        for input in [
+            "trace", "debug", "info", "warn", "error", "", "   ", "verbose", "bogus",
+        ] {
+            let directive = default_filter_directive(input);
+            assert!(
+                !directive.contains("ant_quic"),
+                "input={input:?} still clamps ant-quic: {directive:?}"
+            );
             parses(&directive);
         }
     }
@@ -1027,13 +1042,10 @@ mod filter_tests {
     }
 
     #[test]
-    fn default_filter_directive_unknown_level_falls_back_to_warn_directive() {
+    fn default_filter_directive_unknown_level_falls_back_to_warn() {
         for input in ["", "   ", "verbose", "bogus", "warn,foo=debug"] {
             let directive = default_filter_directive(input);
-            assert_eq!(
-                directive, "warn,ant_quic::connection=error",
-                "input={input:?}"
-            );
+            assert_eq!(directive, "warn", "input={input:?}");
             parses(&directive);
         }
     }
