@@ -3,7 +3,7 @@
 use std::path::Path;
 #[cfg(any(test, target_os = "macos"))]
 use std::path::PathBuf;
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(all(unix, any(test, target_os = "linux", target_os = "macos")))]
 use std::time::Duration;
 
 #[cfg(any(test, target_os = "linux"))]
