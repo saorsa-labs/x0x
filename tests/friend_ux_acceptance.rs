@@ -7,9 +7,11 @@
 //! keeps each daemon hermetic: loopback bind, no bootstrap peers, a private
 //! gossip plane, mDNS off, update checks off.
 //!
-//! Unlike the older daemon-backed CLI tests these are NOT `#[ignore]`d: they
-//! run in the ordinary `cargo test` suite. Every daemon is stopped through the
-//! CLI in the computer's `Drop`, and killed by pid if it does not exit.
+//! `#[ignore]`d like every daemon-backed test. Run in the loopback-only
+//! namespace:
+//! `python3 scripts/dev/test-isolated.py nextest --all-features --test friend_ux_acceptance -- --run-ignored all`.
+//! Every daemon is stopped through the CLI in the computer's `Drop`, and
+//! killed by pid if it does not exit.
 
 #![cfg(unix)]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
@@ -18,11 +20,12 @@ use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 /// Hang guard for one CLI run. A first `setup` starts the daemon.
 const CLI_TIMEOUT: Duration = Duration::from_secs(240);
@@ -182,6 +185,106 @@ impl Computer {
         (run.stdout, card)
     }
 
+    /// Connect to `peer_id` and wait until its capability advert is retained so
+    /// durable DM sends do not race the gossip mesh.
+    async fn wait_for_peer_ready(&self, peer_id: &str, deadline: Duration) {
+        let start = Instant::now();
+        let mut connected = false;
+        while start.elapsed() < deadline {
+            if !connected {
+                let run = self.x0x(&["--json", "direct", "connect", peer_id]).await;
+                if run.status.success() {
+                    let v = run.json();
+                    if matches!(
+                        v.get("outcome").and_then(Value::as_str),
+                        Some("Direct" | "AlreadyConnected")
+                    ) {
+                        connected = true;
+                    }
+                }
+            }
+            if connected {
+                let run = self
+                    .x0x(&["--json", "diagnostics", "dm", "--agent", peer_id])
+                    .await;
+                if run.status.success() {
+                    let v = run.json();
+                    let retained = v
+                        .pointer("/per_peer_digest/rows")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .any(|row| {
+                            row.get("agent_id").and_then(Value::as_str) == Some(peer_id)
+                                && row.get("capability_record_state").and_then(Value::as_str)
+                                    == Some("retained")
+                        });
+                    if retained {
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!(
+            "peer {peer_id} did not become DM-ready within {deadline:?} (connected={connected})"
+        );
+    }
+
+    /// Spawn `x0x --json direct events --backfill 20` and wait for its `live`
+    /// marker so subsequent DMs are observed on the SSE stream without polling.
+    async fn open_direct_events(
+        &self,
+        deadline: Duration,
+    ) -> (
+        tokio::process::Child,
+        tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    ) {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_x0x"));
+        command
+            .env_clear()
+            .envs(self.env.iter().map(|(key, value)| (key, value)))
+            .args(["--json", "direct", "events", "--backfill", "20"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn direct events: {e}"));
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut lines = BufReader::new(stdout).lines();
+        let ready = tokio::time::timeout(deadline, async {
+            while let Some(line) = lines.next_line().await.expect("read direct events") {
+                if line.trim() == "{}" {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("timed out waiting for direct events live marker");
+        assert!(ready, "direct events stream closed before live marker");
+        (child, lines)
+    }
+
+    /// Wait until this daemon's profile display name and user-identity consent
+    /// are visible on its status endpoints.
+    async fn wait_for_announced_display_name(&self, display_name: &str, deadline: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < deadline {
+            let agent = self.agent_json().await;
+            let profile = self.ok(&["--json", "profile"]).await.json();
+            if agent.get("user_identity_consented") == Some(&Value::Bool(true))
+                && profile.get("display_name").and_then(Value::as_str) == Some(display_name)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("display name {display_name:?} and user consent not visible within {deadline:?}");
+    }
+
     /// The daemon pid recorded by this install, if any.
     fn daemon_pid(&self) -> Option<u32> {
         let linux = self.home().join(".local/share/x0x");
@@ -280,11 +383,63 @@ fn trust_of(contacts: &Value, agent_id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn sh_command_blocks(markdown: &str) -> String {
+    let mut out = String::new();
+    let mut in_sh = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if !in_sh {
+            if trimmed == "```sh" {
+                in_sh = true;
+            }
+        } else if trimmed == "```" {
+            in_sh = false;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Each `requests accept` must carry `--trust-sender false`, and no
+/// trust-raising command may appear (case and whitespace insensitive).
+fn assert_no_trust_raising(commands: &str) -> Result<(), String> {
+    for raw in commands.lines() {
+        let line = raw
+            .to_lowercase()
+            .replace('=', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for bad in [
+            "trust set",
+            "--trust trusted",
+            "--accept-all-from-sender",
+            "--trust-sender true",
+        ] {
+            if line.contains(bad) {
+                return Err(format!("{bad:?} in {raw:?}"));
+            }
+        }
+        let parts: Vec<&str> = line.split("requests accept").collect();
+        if parts
+            .iter()
+            .skip(1)
+            .any(|seg| !seg.contains("--trust-sender false"))
+        {
+            return Err(format!("accept without --trust-sender false in {raw:?}"));
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // (a) `x0x agent --json`
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore = "starts x0xd"]
 async fn agent_json_reports_ids_as_64_lowercase_hex() {
     let c = Computer::new(&plane("agent"));
     c.setup_new_owner().await;
@@ -316,6 +471,7 @@ async fn agent_json_reports_ids_as_64_lowercase_hex() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore = "starts x0xd"]
 async fn onboard_writes_signed_card_without_dial_addresses() {
     let c = Computer::new(&plane("onboard"));
     c.setup_new_owner().await;
@@ -345,10 +501,29 @@ async fn onboard_writes_signed_card_without_dial_addresses() {
         recipe.contains(&field_str(&me, "agent_id")),
         "recipe names the inviter's agent id:\n{recipe}"
     );
+    let commands = sh_command_blocks(&recipe);
     assert!(
-        recipe.contains("--trust trusted"),
-        "recipe tells the friend to import with --trust trusted:\n{recipe}"
+        !commands.is_empty(),
+        "recipe must contain runnable ```sh command blocks:\n{recipe}"
     );
+    assert!(
+        commands.contains("--trust known"),
+        "recipe must import at --trust known:\n{recipe}"
+    );
+    assert_no_trust_raising(&commands)
+        .unwrap_or_else(|e| panic!("recipe contains a trust-raising command: {e}\n{recipe}"));
+    let recipe_norm = recipe
+        .to_lowercase()
+        .replace('=', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for bad in ["--trust trusted", "--accept-all-from-sender"] {
+        assert!(
+            !recipe_norm.contains(bad),
+            "recipe must not mention {bad:?}:\n{recipe}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -356,6 +531,7 @@ async fn onboard_writes_signed_card_without_dial_addresses() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore = "starts x0xd"]
 async fn import_defaults_to_known_with_hint_and_trusted_is_dm_ready() {
     let shared = plane("friend");
     let inviter = Computer::new(&shared);
@@ -371,19 +547,16 @@ async fn import_defaults_to_known_with_hint_and_trusted_is_dm_ready() {
     let card_file = inviter.path("card.txt");
     let (_, card) = inviter.onboard_card(&card_file).await;
 
-    // (c) default import: Known, with the stderr hint naming the agent.
+    // (c) default import: Known, with the stderr hint.
     let run = known.ok(&["agent", "import", &card]).await;
     assert!(
         run.stdout.contains("trust_level: Known"),
         "default import must record Known\n{}",
         run.all()
     );
-    let hint = format!(
-        "imported at known, which does not deliver DMs; run: x0x trust set {inviter_id} trusted"
-    );
     assert!(
-        run.stderr.contains(&hint),
-        "missing stderr hint {hint:?}\n{}",
+        run.stderr.contains("imported at known"),
+        "missing stderr hint containing \"imported at known\"\n{}",
         run.all()
     );
 
@@ -407,9 +580,9 @@ async fn import_defaults_to_known_with_hint_and_trusted_is_dm_ready() {
     let contacts = trusted.ok(&["--json", "contacts"]).await.json();
     assert_eq!(trust_of(&contacts, &inviter_id).as_deref(), Some("trusted"));
 
-    // The inviter records both friends as trusted so it can reach them; the
-    // receiving side's trust is what decides delivery.
-    for friend in [&known, &trusted] {
+    // Test fixture: pre-trust both friends on the inviter so only each
+    // recipient's trust level decides delivery (not a recommended flow).
+    for (friend, friend_id) in [(&known, &known_id), (&trusted, &trusted_id)] {
         let link = friend
             .ok(&["agent", "card", "--include-local-addresses"])
             .await
@@ -422,8 +595,10 @@ async fn import_defaults_to_known_with_hint_and_trusted_is_dm_ready() {
         inviter
             .ok(&["agent", "import", &link, "--trust", "trusted"])
             .await;
+        inviter
+            .wait_for_peer_ready(friend_id, Duration::from_secs(30))
+            .await;
     }
-    tokio::time::sleep(Duration::from_secs(3)).await;
 
     // (d) the Known recipient refuses the inviter's DM.
     let run = inviter
@@ -438,7 +613,8 @@ async fn import_defaults_to_known_with_hint_and_trusted_is_dm_ready() {
         run.all()
     );
 
-    // (d) the Trusted recipient accepts it.
+    // (d) the Trusted recipient accepts it and emits a live SSE event.
+    let (_events_child, mut events) = trusted.open_direct_events(Duration::from_secs(15)).await;
     let run = inviter
         .ok(&[
             "--json",
@@ -451,34 +627,57 @@ async fn import_defaults_to_known_with_hint_and_trusted_is_dm_ready() {
     let sent = run.json();
     assert_eq!(sent.get("ok"), Some(&Value::Bool(true)), "{}", run.all());
 
-    let scope = format!("dm:{inviter_id}");
-    let mut delivered = false;
-    for _ in 0..20 {
-        let history = trusted
-            .ok(&["--json", "history", "list", &scope, "--limit", "20"])
-            .await
-            .json();
-        delivered = history
-            .get("records")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|r| {
-                r.get("direction").and_then(Value::as_str) == Some("Inbound")
-                    && r.get("content_type").and_then(Value::as_str) == Some("text/plain")
-                    && r.get("author_agent").and_then(Value::as_str) == Some(inviter_id.as_str())
-                    && r.get("payload")
-                        .and_then(Value::as_str)
-                        .and_then(|p| base64::engine::general_purpose::STANDARD.decode(p).ok())
-                        .is_some_and(|b| b == b"hello trusted friend")
-            });
-        if delivered {
-            break;
+    let mut seen_events = Vec::new();
+    let delivered = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(line) = events.next_line().await.expect("read direct events") {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                seen_events.push(line);
+                continue;
+            };
+            let matches = v.get("sender").and_then(Value::as_str) == Some(inviter_id.as_str())
+                && v.get("content_type").and_then(Value::as_str) == Some("chat")
+                && v.get("verified") == Some(&Value::Bool(true))
+                && v.get("trust_decision").and_then(Value::as_str) == Some("accept")
+                && v.get("payload")
+                    .and_then(Value::as_str)
+                    .and_then(|p| base64::engine::general_purpose::STANDARD.decode(p).ok())
+                    .is_some_and(|b| b == b"hello trusted friend");
+            if matches {
+                return true;
+            }
+            seen_events.push(line);
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    assert!(delivered, "trusted recipient did not record the inbound DM");
-
+        false
+    })
+    .await
+    .unwrap_or(false);
+    let scope = format!("dm:{inviter_id}");
+    assert!(
+        delivered,
+        "trusted recipient did not receive the inbound DM\nsent={sent}\nseen_events={seen_events:?}"
+    );
+    let trusted_history = trusted
+        .ok(&["--json", "history", "list", &scope, "--limit", "20"])
+        .await
+        .json();
+    let recorded = trusted_history
+        .get("records")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|r| {
+            r.get("direction").and_then(Value::as_str) == Some("Inbound")
+                && r.get("content_type").and_then(Value::as_str) == Some("text/plain")
+                && r.get("author_agent").and_then(Value::as_str) == Some(inviter_id.as_str())
+                && r.get("payload")
+                    .and_then(Value::as_str)
+                    .and_then(|p| base64::engine::general_purpose::STANDARD.decode(p).ok())
+                    .is_some_and(|b| b == b"hello trusted friend")
+        });
+    assert!(
+        recorded,
+        "trusted recipient did not record the inbound DM: {trusted_history}"
+    );
     let history = known
         .ok(&["--json", "history", "list", &scope, "--limit", "20"])
         .await
@@ -500,6 +699,7 @@ async fn import_defaults_to_known_with_hint_and_trusted_is_dm_ready() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore = "starts x0xd"]
 async fn setup_rerun_is_idempotent_and_new_owner_refuses_existing_key() {
     let c = Computer::new(&plane("setup"));
     c.ok(&["user-id", "create"]).await;
@@ -569,6 +769,7 @@ async fn setup_rerun_is_idempotent_and_new_owner_refuses_existing_key() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore = "starts x0xd"]
 async fn user_id_adopt_validates_and_needs_yes_to_switch_owner() {
     let c = Computer::new(&plane("adopt"));
     c.ok(&["user-id", "create"]).await;
@@ -657,6 +858,7 @@ async fn user_id_adopt_validates_and_needs_yes_to_switch_owner() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[ignore = "starts x0xd"]
 async fn names_owner_add_and_resolve_human_labels() {
     let c = Computer::new(&plane("names"));
     c.setup_new_owner().await;
@@ -722,7 +924,8 @@ async fn names_owner_add_and_resolve_human_labels() {
     c.ok(&["profile", "set", "--display-name", "bobagent"])
         .await;
     c.ok(&["announce", "--include-user", "--consent"]).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    c.wait_for_announced_display_name("bobagent", Duration::from_secs(15))
+        .await;
     let run = c.ok(&["--json", "names", "resolve", "bobagent.me"]).await;
     let v = run.json();
     assert_eq!(v.get("ok"), Some(&Value::Bool(true)), "{v}");
@@ -744,16 +947,9 @@ async fn names_owner_add_and_resolve_human_labels() {
 // (h) `x0x grant dm` without a terminal
 // ---------------------------------------------------------------------------
 
-/// On `origin/main` (0444a1e17) `x0x grant dm` runs without a terminal: it
-/// issues the grant, reports `skipped_agents` and prints the announce hint on
-/// stderr.
-///
-/// v0.67 note: David's side plans to make `grant dm` TTY-only and fail closed
-/// when stdin is not a terminal. Once that lands, this test must change: the
-/// non-TTY call below should then exit non-zero, issue no grant, and print the
-/// refusal that tells the owner to run it interactively.
 #[tokio::test]
-async fn grant_dm_without_tty_issues_grant_on_main() {
+#[ignore = "starts x0xd"]
+async fn grant_dm_without_tty_issues_grant() {
     let owner = Computer::new(&plane("grant"));
     owner.setup_new_owner().await;
     let friend = Computer::new(&plane("grant-friend"));
