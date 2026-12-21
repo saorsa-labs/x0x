@@ -2509,7 +2509,7 @@ pub(crate) fn classify_launchd_job(plist: &serde_json::Value) -> RepairVerdict {
 /// instance, `Some(Some(name))` for `--name name`, `None` when the job is
 /// not an x0xd job this can read.
 #[cfg(any(test, target_os = "macos"))]
-fn launchd_job_instance(job: &serde_json::Value) -> Option<Option<String>> {
+pub(crate) fn launchd_job_instance(job: &serde_json::Value) -> Option<Option<String>> {
     let arguments = launchd_job_argv(job)?;
     let daemon = crate::upgrade::restart::launchd_job_daemon(
         job.get("Program").and_then(|p| p.as_str()),
@@ -2600,7 +2600,7 @@ struct OtherLaunchdConflict {
 }
 
 #[cfg(any(test, target_os = "macos"))]
-fn label_matches_x0xd_instance(label: &str, name: Option<&str>) -> bool {
+pub(crate) fn label_matches_x0xd_instance(label: &str, name: Option<&str>) -> bool {
     match name {
         None => label == "x0xd" || label.ends_with(".x0xd"),
         Some(n) => {
