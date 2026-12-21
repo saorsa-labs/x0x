@@ -1510,7 +1510,7 @@ fn apply_mcp(
 
 pub(crate) const CLAUDE_DESKTOP_RESTART_NOTICE: &str = "Claude Desktop is running. Quit and reopen Claude Desktop once to load the new x0x skill/MCP configuration.";
 
-pub(crate) const CLAUDE_DESKTOP_INTEGRATE_HINT: &str = "Claude Desktop is running, and Claude integration was not fully installed in this plan-only run. Run `x0x setup --integrate claude --yes`, or `x0x setup` in an interactive terminal, then quit and reopen Claude Desktop once to load it.";
+pub(crate) const CLAUDE_DESKTOP_INTEGRATE_HINT: &str = "Claude Desktop is running, and Claude integration was not fully installed in this plan-only run. Installing it needs the owner: ask them to run `x0x setup` in their own terminal, or run `x0x setup --integrate claude --yes` only if the owner asked for the Claude integration; then quit and reopen Claude Desktop once to load it.";
 
 /// Only the app bundle path identifies Claude Desktop: the Claude Code CLI uses
 /// the same executable names.
@@ -1588,7 +1588,7 @@ fn apply_inner(
                         .is_some_and(|a| a.state == S::SkippedNoConsent))
         });
         let mut next_steps = Vec::new();
-        if claude_skipped && claude_desktop_running() {
+        if env.hookable && claude_skipped && claude_desktop_running() {
             next_steps.push(CLAUDE_DESKTOP_INTEGRATE_HINT.to_string());
         }
         return Ok(ApplyOutcome {
@@ -2890,7 +2890,9 @@ mod tests {
     fn claude_desktop_notice_tracks_actual_install_and_plan_only_hint() {
         assert!(CLAUDE_DESKTOP_RESTART_NOTICE.contains("skill/MCP configuration"));
         assert!(!CLAUDE_DESKTOP_RESTART_NOTICE.contains("hook"));
-        assert!(CLAUDE_DESKTOP_INTEGRATE_HINT.contains("`x0x setup --integrate claude --yes`"));
+        assert!(CLAUDE_DESKTOP_INTEGRATE_HINT.contains(
+            "Installing it needs the owner: ask them to run `x0x setup` in their own terminal, or run `x0x setup --integrate claude --yes` only if the owner asked for the Claude integration"
+        ));
 
         let has_restart = |o: &ApplyOutcome| {
             o.next_steps
@@ -2949,6 +2951,14 @@ mod tests {
             let plan = rig.run(&yes, false, &mut FakePrompter::default());
             assert!(!has_restart(&plan), "next_steps: {:?}", plan.next_steps);
             assert!(!has_hint(&plan), "next_steps: {:?}", plan.next_steps);
+        }
+
+        let mut rig_named = Rig::new(&["claude"]);
+        rig_named.env.hookable = false;
+        {
+            let _g = set_claude_desktop(true);
+            let out = rig_named.run(&yes, false, &mut FakePrompter::default());
+            assert!(!has_hint(&out), "next_steps: {:?}", out.next_steps);
         }
 
         let rig_off = Rig::new(&["claude"]);
