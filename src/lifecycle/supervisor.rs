@@ -18,7 +18,7 @@ use crate::lifecycle::service::instance_of_data_dir;
 use crate::lifecycle::service::DoctorCheck;
 
 #[cfg(all(unix, any(test, target_os = "linux")))]
-const SYSTEMCTL_OUTPUT_CAP: usize = 16 * 1024;
+pub(crate) const SYSTEMCTL_OUTPUT_CAP: usize = 16 * 1024;
 
 /// Inspect the host service supervisor for the target `x0xd` instance.
 /// Never returns `Fail` so supervisor warnings preserve exit code `0`.
@@ -249,7 +249,7 @@ pub(crate) fn evaluate_systemd_supervisor(
 /// Kills and reaps the child on timeout or cap overflow and returns `None`
 /// on any failure so callers degrade cleanly without hanging or panicking.
 #[cfg(all(unix, any(test, target_os = "linux")))]
-fn run_command_bounded(
+pub(crate) fn run_command_bounded(
     mut cmd: std::process::Command,
     bound: Duration,
     cap: usize,
@@ -311,16 +311,32 @@ fn unit_instance_mismatch(instance_dir: &Path) -> Option<Option<String>> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_live_lock_holder_pid(instance_dir: &Path) -> Option<u32> {
+pub(crate) fn pid_is_live_x0xd(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if stat
+            .rfind(')')
+            .and_then(|idx| stat.get(idx + 1..))
+            .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+        {
+            return false;
+        }
+    }
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .is_some_and(|comm| comm.trim() == "x0xd")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn read_live_lock_holder_pid(instance_dir: &Path) -> Option<u32> {
     let pid: u32 = std::fs::read_to_string(instance_dir.join("instance.lock"))
         .ok()?
         .trim()
         .parse()
         .ok()?;
-    let comm = (pid != 0)
-        .then(|| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
-        .flatten()?;
-    (comm.trim() == "x0xd").then_some(pid)
+    pid_is_live_x0xd(pid).then_some(pid)
 }
 
 // ---------------------------------------------------------------------------
@@ -428,7 +444,7 @@ pub(crate) fn parse_launchctl_print(output: &str, success: bool) -> LaunchdJobSt
 
 /// Whether loaded job process `job_pid` is the live daemon or its parent.
 #[cfg(any(test, target_os = "macos"))]
-fn job_runs_daemon(job_pid: Option<u32>, daemon: LiveDaemon) -> bool {
+pub(crate) fn job_runs_daemon(job_pid: Option<u32>, daemon: LiveDaemon) -> bool {
     job_pid.is_some_and(|pid| pid == daemon.pid || daemon.ppid == Some(pid))
 }
 
@@ -618,8 +634,8 @@ pub(crate) fn evaluate_launchd_supervisor(
 }
 
 /// Plist files larger than this are not x0xd jobs worth parsing.
-#[cfg(target_os = "macos")]
-const LAUNCHD_PLIST_CAP: u64 = 1024 * 1024;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) const LAUNCHD_PLIST_CAP: u64 = 1024 * 1024;
 
 #[cfg(target_os = "macos")]
 const LAUNCHCTL_OUTPUT_CAP: usize = 64 * 1024;
@@ -638,15 +654,15 @@ fn read_capped(mut pipe: impl std::io::Read, cap: usize) -> Vec<u8> {
     buf
 }
 
-/// Run read-only `launchctl print <domain>/<uid>/<label>` with a wall-clock
-/// bound, returning its combined stdout and stderr and whether it exited
-/// `0`. `None` when `launchctl` cannot run, times out, or exceeds the
-/// output cap.
+/// Run a read-only `launchctl print` command with a wall-clock bound,
+/// returning its combined stdout and stderr and whether it exited `0`.
+/// `None` when `launchctl` cannot run, times out, or exceeds the output cap.
 #[cfg(target_os = "macos")]
-fn launchctl_print_bounded(domain: &str, uid: u32, label: &str) -> Option<(String, bool)> {
+pub(crate) fn run_launchctl_print_bounded(
+    mut cmd: std::process::Command,
+) -> Option<(String, bool)> {
     use std::process::Stdio;
-    let mut child = std::process::Command::new("launchctl")
-        .args(["print", &format!("{domain}/{uid}/{label}")])
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -690,6 +706,17 @@ fn launchctl_print_bounded(domain: &str, uid: u32, label: &str) -> Option<(Strin
     ))
 }
 
+/// Run read-only `launchctl print <domain>/<uid>/<label>` with a wall-clock
+/// bound, returning its combined stdout and stderr and whether it exited
+/// `0`. `None` when `launchctl` cannot run, times out, or exceeds the
+/// output cap.
+#[cfg(target_os = "macos")]
+fn launchctl_print_bounded(domain: &str, uid: u32, label: &str) -> Option<(String, bool)> {
+    let mut cmd = std::process::Command::new("launchctl");
+    cmd.args(["print", &format!("{domain}/{uid}/{label}")]);
+    run_launchctl_print_bounded(cmd)
+}
+
 #[cfg(target_os = "macos")]
 fn launchd_job_state(uid: u32, label: &str) -> LaunchdJobState {
     let mut unknown = false;
@@ -710,15 +737,15 @@ fn launchd_job_state(uid: u32, label: &str) -> LaunchdJobState {
     }
 }
 
-/// The launchd jobs in `~/Library/LaunchAgents` that manage `x0xd` for the
-/// instance, sorted by label.
-#[cfg(target_os = "macos")]
-fn installed_launchd_jobs(want: Option<&str>) -> Vec<LaunchdPlistJob> {
-    use crate::cli::commands::purge::read_plist_as_json;
-    let Some(dir) = dirs::home_dir().map(|home| home.join("Library/LaunchAgents")) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+/// The launchd jobs in `dir` that manage `x0xd` for instance `want`, sorted
+/// by label.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn installed_launchd_jobs_in(
+    dir: &Path,
+    want: Option<&str>,
+    parse_plist: &dyn Fn(&Path) -> Option<serde_json::Value>,
+) -> Vec<LaunchdPlistJob> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut jobs = Vec::new();
@@ -733,7 +760,7 @@ fn installed_launchd_jobs(want: Option<&str>) -> Vec<LaunchdPlistJob> {
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > LAUNCHD_PLIST_CAP) {
             continue;
         }
-        let job = read_plist_as_json(&path).ok().flatten();
+        let job = parse_plist(&path);
         let label = job
             .as_ref()
             .and_then(|job| job.get("Label"))
@@ -748,16 +775,19 @@ fn installed_launchd_jobs(want: Option<&str>) -> Vec<LaunchdPlistJob> {
     jobs
 }
 
-/// The live `x0xd` recorded in the instance's `instance.lock`, when that
-/// process is alive and is `x0xd`.
+/// The launchd jobs in `~/Library/LaunchAgents` that manage `x0xd` for the
+/// instance, sorted by label.
 #[cfg(target_os = "macos")]
-fn read_live_daemon(instance_dir: &Path) -> Option<LiveDaemon> {
-    let pid: u32 = std::fs::read_to_string(instance_dir.join("instance.lock"))
-        .ok()?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()?;
+fn installed_launchd_jobs(want: Option<&str>) -> Vec<LaunchdPlistJob> {
+    use crate::cli::commands::purge::read_plist_as_json;
+    let Some(dir) = dirs::home_dir().map(|home| home.join("Library/LaunchAgents")) else {
+        return Vec::new();
+    };
+    installed_launchd_jobs_in(&dir, want, &|path| read_plist_as_json(path).ok().flatten())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn live_daemon_for_pid(pid: u32) -> Option<LiveDaemon> {
     let raw_pid = libc::pid_t::try_from(pid).ok().filter(|&pid| pid > 0)?;
     // SAFETY: proc_bsdinfo holds integers and fixed byte arrays; zero is a
     // valid value for each field.
@@ -790,6 +820,19 @@ fn read_live_daemon(instance_dir: &Path) -> Option<LiveDaemon> {
         pid,
         ppid: Some(info.pbi_ppid),
     })
+}
+
+/// The live `x0xd` recorded in the instance's `instance.lock`, when that
+/// process is alive and is `x0xd`.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_live_daemon(instance_dir: &Path) -> Option<LiveDaemon> {
+    let pid: u32 = std::fs::read_to_string(instance_dir.join("instance.lock"))
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    live_daemon_for_pid(pid)
 }
 
 /// The instance a doctor's data directory belongs to: `Some(None)` for the

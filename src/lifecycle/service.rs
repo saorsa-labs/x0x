@@ -216,6 +216,25 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
     // Find x0xd binary: same directory as x0x, then PATH.
     let x0xd_path = find_x0xd()?;
 
+    if !foreground && config.is_none() {
+        let instance_dir = crate::cli::commands::user_id::port_file_path(name)
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        match handover_to_installed_supervisor(name, instance_dir.as_deref()).await? {
+            SupervisorHandover::NotInstalled => {}
+            SupervisorHandover::AlreadyRunning => {
+                if let Some(base_url) = reachable_base_url(name).await? {
+                    println!("Daemon already running at {base_url}");
+                    return Ok(());
+                }
+                return wait_for_supervised_reachable(name).await;
+            }
+            SupervisorHandover::Started => {
+                return wait_for_supervised_reachable(name).await;
+            }
+        }
+    }
+
     if let Some(base_url) = reachable_base_url(name).await? {
         println!("Daemon already running at {base_url}");
         return Ok(());
@@ -272,13 +291,661 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
     Ok(())
 }
 
+async fn wait_for_supervised_reachable(name: Option<&str>) -> Result<()> {
+    for _ in 0..150 {
+        if let Some(base_url) = reachable_base_url(name).await? {
+            println!("Daemon started at {base_url}");
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let fallback_url =
+        discovered_base_url(name)?.unwrap_or_else(|| String::from("http://127.0.0.1:12700"));
+    println!("Daemon spawned but not yet reachable at {fallback_url}");
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SupervisorHandover {
+    NotInstalled,
+    AlreadyRunning,
+    Started,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LaunchdSupervisorStart {
+    Kickstart {
+        label: String,
+        service_target: String,
+    },
+    Bootstrap {
+        label: String,
+        domain: String,
+        plist: std::path::PathBuf,
+        service_target: String,
+    },
+}
+
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MacosSupervisorDecision {
+    NotInstalled,
+    AlreadySupervised {
+        label: String,
+        service_target: String,
+        daemon_pid: u32,
+    },
+    Handover {
+        unsupervised_pid: Option<u32>,
+        start: LaunchdSupervisorStart,
+    },
+}
+
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn decide_macos_supervisor(
+    jobs: &[crate::lifecycle::supervisor::LaunchdPlistJob],
+    states: &[(Option<&str>, crate::lifecycle::supervisor::LaunchdJobState)],
+    daemon: Option<crate::lifecycle::supervisor::LiveDaemon>,
+    uid: u32,
+    gui_domain: &str,
+) -> MacosSupervisorDecision {
+    use crate::lifecycle::supervisor::{job_runs_daemon, LaunchdJobState};
+
+    if jobs.is_empty() {
+        return MacosSupervisorDecision::NotInstalled;
+    }
+
+    let domain_for = |dom: Option<&str>| match dom {
+        Some("gui") | None => gui_domain.to_string(),
+        Some(other) => format!("{other}/{uid}"),
+    };
+
+    if let Some(d) = daemon {
+        if let Some((job, dom)) =
+            jobs.iter()
+                .enumerate()
+                .find_map(|(idx, job)| match states.get(idx) {
+                    Some((dom, LaunchdJobState::Loaded { pid, .. }))
+                        if job_runs_daemon(*pid, d) =>
+                    {
+                        Some((job, *dom))
+                    }
+                    _ => None,
+                })
+        {
+            let dom_str = domain_for(dom);
+            return MacosSupervisorDecision::AlreadySupervised {
+                label: job.label.clone(),
+                service_target: format!("{dom_str}/{}", job.label),
+                daemon_pid: d.pid,
+            };
+        }
+    }
+
+    let unsupervised_pid = daemon.map(|d| d.pid);
+    let mut paired: Vec<_> = jobs
+        .iter()
+        .enumerate()
+        .map(|(idx, job)| {
+            let (dom, state) = states
+                .get(idx)
+                .map(|(d, s)| (*d, s))
+                .unwrap_or((None, &LaunchdJobState::Unknown));
+            (job, dom, state)
+        })
+        .collect();
+    paired.sort_by_key(|(job, _, _)| job.label != AUTOSTART_LAUNCHD_LABEL);
+
+    if let Some((job, dom, _)) = paired
+        .iter()
+        .find(|(_, _, state)| matches!(state, LaunchdJobState::Loaded { .. }))
+    {
+        let dom_str = domain_for(*dom);
+        return MacosSupervisorDecision::Handover {
+            unsupervised_pid,
+            start: LaunchdSupervisorStart::Kickstart {
+                label: job.label.clone(),
+                service_target: format!("{dom_str}/{}", job.label),
+            },
+        };
+    }
+
+    if let Some((job, _, _)) = paired
+        .iter()
+        .find(|(_, _, state)| matches!(state, LaunchdJobState::NotLoaded))
+    {
+        return MacosSupervisorDecision::Handover {
+            unsupervised_pid,
+            start: LaunchdSupervisorStart::Bootstrap {
+                label: job.label.clone(),
+                domain: gui_domain.to_string(),
+                plist: job.path.clone(),
+                service_target: format!("{gui_domain}/{}", job.label),
+            },
+        };
+    }
+
+    let (job, _, _) = paired[0];
+    MacosSupervisorDecision::Handover {
+        unsupervised_pid,
+        start: LaunchdSupervisorStart::Kickstart {
+            label: job.label.clone(),
+            service_target: format!("{gui_domain}/{}", job.label),
+        },
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn probe_macos_supervisor_with(
+    host: &dyn AutostartHost,
+    want: Option<&str>,
+    daemon: Option<crate::lifecycle::supervisor::LiveDaemon>,
+) -> MacosSupervisorDecision {
+    use crate::lifecycle::supervisor::{
+        installed_launchd_jobs_in, parse_launchctl_print, LaunchdJobState,
+    };
+
+    let Ok(home) = host.home_dir() else {
+        return MacosSupervisorDecision::NotInstalled;
+    };
+    let jobs = installed_launchd_jobs_in(&home.join("Library/LaunchAgents"), want, &|path| {
+        host.read_plist_json(path)
+    });
+    if jobs.is_empty() {
+        return MacosSupervisorDecision::NotInstalled;
+    }
+    let uid = host.uid();
+    let gui_domain = host.gui_domain();
+    let states: Vec<(Option<&str>, LaunchdJobState)> = jobs
+        .iter()
+        .map(|job| {
+            let mut unknown = false;
+            for domain in ["gui", "user"] {
+                let target = format!("{domain}/{uid}/{}", job.label);
+                match host.run_captured("launchctl", &["print", &target]) {
+                    Ok(out) => {
+                        let combined = format!("{}{}", out.stdout, out.stderr);
+                        match parse_launchctl_print(&combined, out.success) {
+                            LaunchdJobState::NotLoaded => {}
+                            LaunchdJobState::Unknown => unknown = true,
+                            loaded => return (Some(domain), loaded),
+                        }
+                    }
+                    Err(_) => unknown = true,
+                }
+            }
+            (
+                None,
+                if unknown {
+                    LaunchdJobState::Unknown
+                } else {
+                    LaunchdJobState::NotLoaded
+                },
+            )
+        })
+        .collect();
+    decide_macos_supervisor(&jobs, &states, daemon, uid, &gui_domain)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn execute_macos_supervisor_start(
+    host: &dyn AutostartHost,
+    start: &LaunchdSupervisorStart,
+) -> Result<()> {
+    use crate::lifecycle::supervisor::{parse_launchctl_print, LaunchdJobState};
+
+    let print_state = |target: &str| -> LaunchdJobState {
+        match host.run_captured("launchctl", &["print", target]) {
+            Ok(out) => parse_launchctl_print(&format!("{}{}", out.stdout, out.stderr), out.success),
+            Err(_) => LaunchdJobState::Unknown,
+        }
+    };
+
+    match start {
+        LaunchdSupervisorStart::Kickstart { service_target, .. } => {
+            let out = host.run("launchctl", &["kickstart", service_target])?;
+            if !out.success
+                && !matches!(
+                    print_state(service_target),
+                    LaunchdJobState::Loaded { pid: Some(_), .. }
+                )
+            {
+                anyhow::bail!(
+                    "launchctl kickstart {service_target} failed: {}",
+                    out.stderr.trim()
+                );
+            }
+            Ok(())
+        }
+        LaunchdSupervisorStart::Bootstrap {
+            domain,
+            plist,
+            service_target,
+            ..
+        } => {
+            host.check_plist_safe(plist)?;
+            let plist_str = plist
+                .to_str()
+                .context("launchd plist path is not valid UTF-8")?;
+            let boot = host.run("launchctl", &["bootstrap", domain, plist_str])?;
+            if !boot.success
+                && !matches!(print_state(service_target), LaunchdJobState::Loaded { .. })
+            {
+                anyhow::bail!(
+                    "launchctl bootstrap {domain} {} failed: {}",
+                    plist.display(),
+                    boot.stderr.trim()
+                );
+            }
+            // Without -k, kickstart starts jobs lacking RunAtLoad without killing one bootstrap started.
+            let _ = host.run("launchctl", &["kickstart", service_target]);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SystemdSupervisorStart {
+    Start { reset_failed: bool },
+    Restart { reset_failed: bool },
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinuxSupervisorDecision {
+    NotInstalled,
+    AlreadySupervised {
+        main_pid: u32,
+    },
+    Handover {
+        unsupervised_pid: Option<u32>,
+        start: SystemdSupervisorStart,
+    },
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn decide_linux_supervisor(
+    unit_text: Option<&str>,
+    want: Option<&str>,
+    status: Option<&crate::lifecycle::supervisor::SystemdUnitStatus>,
+    lock_pid: Option<u32>,
+) -> LinuxSupervisorDecision {
+    let Some(text) = unit_text else {
+        return LinuxSupervisorDecision::NotInstalled;
+    };
+    let Some(unit_instance) = crate::lifecycle::supervisor::systemd_unit_instance(text) else {
+        return LinuxSupervisorDecision::NotInstalled;
+    };
+    if unit_instance.as_deref() != want {
+        return LinuxSupervisorDecision::NotInstalled;
+    }
+    let Some(s) = status else {
+        return LinuxSupervisorDecision::NotInstalled;
+    };
+    let absent = s.unit_file_state.is_empty()
+        && matches!(s.active_state.as_str(), "" | "inactive")
+        && matches!(s.sub_state.as_str(), "" | "dead")
+        && s.n_restarts == 0
+        && s.main_pid == 0;
+    if absent || matches!(s.unit_file_state.as_str(), "masked" | "masked-runtime") {
+        return LinuxSupervisorDecision::NotInstalled;
+    }
+    let actively_looping = s.active_state == "activating" || s.sub_state == "auto-restart";
+    if s.unit_file_state == "disabled" && s.active_state != "active" && !actively_looping {
+        return LinuxSupervisorDecision::NotInstalled;
+    }
+    if s.active_state == "active"
+        && s.sub_state == "running"
+        && s.main_pid != 0
+        && (lock_pid == Some(s.main_pid) || lock_pid.is_none())
+    {
+        return LinuxSupervisorDecision::AlreadySupervised {
+            main_pid: s.main_pid,
+        };
+    }
+
+    let unsupervised_pid = lock_pid.filter(|&pid| pid != s.main_pid || s.active_state != "active");
+    let reset_failed = s.active_state == "failed" || s.n_restarts > 0;
+    let start = if s.active_state == "active" {
+        SystemdSupervisorStart::Restart { reset_failed }
+    } else {
+        SystemdSupervisorStart::Start { reset_failed }
+    };
+    LinuxSupervisorDecision::Handover {
+        unsupervised_pid,
+        start,
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn probe_linux_supervisor_with(
+    host: &dyn AutostartHost,
+    want: Option<&str>,
+    lock_pid: Option<u32>,
+) -> LinuxSupervisorDecision {
+    let unit_text = host
+        .config_dir()
+        .ok()
+        .and_then(|c| std::fs::read_to_string(c.join("systemd/user/x0xd.service")).ok());
+    let Some(ref text) = unit_text else {
+        return LinuxSupervisorDecision::NotInstalled;
+    };
+    if crate::lifecycle::supervisor::systemd_unit_instance(text)
+        .as_ref()
+        .map(|n| n.as_deref())
+        != Some(want)
+    {
+        return LinuxSupervisorDecision::NotInstalled;
+    }
+    let status = host
+        .run_captured(
+            "systemctl",
+            &[
+                "--user",
+                "show",
+                "x0xd",
+                "-p",
+                "ActiveState",
+                "-p",
+                "SubState",
+                "-p",
+                "NRestarts",
+                "-p",
+                "MainPID",
+                "-p",
+                "UnitFileState",
+            ],
+        )
+        .ok()
+        .filter(|out| out.success)
+        .map(|out| crate::lifecycle::supervisor::parse_systemd_show(&out.stdout));
+    decide_linux_supervisor(unit_text.as_deref(), want, status.as_ref(), lock_pid)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn execute_linux_supervisor_start(
+    host: &dyn AutostartHost,
+    start: &SystemdSupervisorStart,
+) -> Result<()> {
+    match start {
+        SystemdSupervisorStart::Start { reset_failed } => {
+            if *reset_failed {
+                let _ = host.run("systemctl", &["--user", "reset-failed", "x0xd"]);
+            }
+            let out = host.run("systemctl", &["--user", "start", "x0xd"])?;
+            if !out.success {
+                let _ = host.run("systemctl", &["--user", "reset-failed", "x0xd"]);
+                let retry = host.run("systemctl", &["--user", "start", "x0xd"])?;
+                if !retry.success {
+                    anyhow::bail!(
+                        "systemctl --user start x0xd failed: {}",
+                        retry.stderr.trim()
+                    );
+                }
+            }
+            Ok(())
+        }
+        SystemdSupervisorStart::Restart { reset_failed } => {
+            if *reset_failed {
+                let _ = host.run("systemctl", &["--user", "reset-failed", "x0xd"]);
+            }
+            let out = host.run("systemctl", &["--user", "restart", "x0xd"])?;
+            if !out.success {
+                anyhow::bail!(
+                    "systemctl --user restart x0xd failed: {}",
+                    out.stderr.trim()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn live_instance_x0xd_pid(instance_dir: &Path) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::lifecycle::supervisor::read_live_daemon(instance_dir).map(|d| d.pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::lifecycle::supervisor::read_live_lock_holder_pid(instance_dir)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = instance_dir;
+        None
+    }
+}
+
+pub(crate) fn pid_is_live_x0xd(pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::lifecycle::supervisor::live_daemon_for_pid(pid).is_some()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::lifecycle::supervisor::pid_is_live_x0xd(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+pub(crate) async fn wait_for_x0xd_pid_exit(pid: Option<u32>, timeout: Duration) -> Result<()> {
+    let Some(pid) = pid else {
+        return Ok(());
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    while pid_is_live_x0xd(pid) {
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "x0xd (pid {pid}) did not stop within {} seconds",
+                timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+pub(crate) fn has_installed_supervisor(name: Option<&str>, instance_dir: Option<&Path>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let live = instance_dir.and_then(crate::lifecycle::supervisor::read_live_daemon);
+        !matches!(
+            probe_macos_supervisor_with(&RealAutostartHost, name, live),
+            MacosSupervisorDecision::NotInstalled
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let lock_pid =
+            instance_dir.and_then(crate::lifecycle::supervisor::read_live_lock_holder_pid);
+        !matches!(
+            probe_linux_supervisor_with(&RealAutostartHost, name, lock_pid),
+            LinuxSupervisorDecision::NotInstalled
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (name, instance_dir);
+        false
+    }
+}
+
+pub(crate) fn start_installed_supervisor_after_stop(
+    name: Option<&str>,
+    instance_dir: Option<&Path>,
+) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let live = instance_dir.and_then(crate::lifecycle::supervisor::read_live_daemon);
+        if let MacosSupervisorDecision::Handover { start, .. } =
+            probe_macos_supervisor_with(&RealAutostartHost, name, live)
+        {
+            execute_macos_supervisor_start(&RealAutostartHost, &start)?;
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let lock_pid =
+            instance_dir.and_then(crate::lifecycle::supervisor::read_live_lock_holder_pid);
+        if let LinuxSupervisorDecision::Handover { start, .. } =
+            probe_linux_supervisor_with(&RealAutostartHost, name, lock_pid)
+        {
+            execute_linux_supervisor_start(&RealAutostartHost, &start)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (name, instance_dir);
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn stop_unsupervised_instance(
+    name: Option<&str>,
+    unsupervised_pid: Option<u32>,
+) -> Result<()> {
+    const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+    let mut requested_http_stop = false;
+    let mut uptime_before = None;
+    let mut old_client = None;
+
+    if let Some(base_url) = reachable_base_url(name).await? {
+        if let Ok(client) = DaemonClient::new(name, Some(&base_url), OutputFormat::Text) {
+            uptime_before = client
+                .get("/health")
+                .await
+                .ok()
+                .and_then(|v| v["uptime_secs"].as_u64());
+            if crate::cli::commands::lifecycle::request_shutdown(&client)
+                .await
+                .is_ok()
+            {
+                requested_http_stop = true;
+                old_client = Some(client);
+            }
+        }
+    }
+
+    if !requested_http_stop {
+        if let Some(pid) = unsupervised_pid.filter(|&p| pid_is_live_x0xd(p)) {
+            if let Some(raw_pid) = libc::pid_t::try_from(pid).ok().filter(|&p| p > 0) {
+                // SAFETY: `pid` was just verified to be a live `x0xd` process;
+                // SIGTERM triggers x0xd's graceful shutdown handler.
+                let _ = unsafe { libc::kill(raw_pid, libc::SIGTERM) };
+            }
+        }
+    }
+
+    if unsupervised_pid.is_some() {
+        return wait_for_x0xd_pid_exit(unsupervised_pid, STOP_TIMEOUT).await;
+    }
+
+    if let Some(client) = old_client {
+        let asked = std::time::Instant::now();
+        let mut misses = 0;
+        loop {
+            if client.ensure_running().await.is_err() {
+                misses += 1;
+                if misses >= 2 {
+                    return Ok(());
+                }
+            } else {
+                misses = 0;
+                let now_uptime = client
+                    .get("/health")
+                    .await
+                    .ok()
+                    .and_then(|v| v["uptime_secs"].as_u64());
+                if let (Some(before), Some(now)) = (uptime_before, now_uptime) {
+                    if now + 3 < before + asked.elapsed().as_secs() {
+                        return Ok(());
+                    }
+                }
+            }
+            if asked.elapsed() >= STOP_TIMEOUT {
+                anyhow::bail!("unsupervised x0xd did not stop within 15 seconds");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) async fn handover_to_installed_supervisor(
+    name: Option<&str>,
+    instance_dir: Option<&Path>,
+) -> Result<SupervisorHandover> {
+    #[cfg(target_os = "macos")]
+    {
+        let live = instance_dir.and_then(crate::lifecycle::supervisor::read_live_daemon);
+        match probe_macos_supervisor_with(&RealAutostartHost, name, live) {
+            MacosSupervisorDecision::NotInstalled => Ok(SupervisorHandover::NotInstalled),
+            MacosSupervisorDecision::AlreadySupervised { .. } => {
+                Ok(SupervisorHandover::AlreadyRunning)
+            }
+            MacosSupervisorDecision::Handover {
+                unsupervised_pid, ..
+            } => {
+                stop_unsupervised_instance(name, unsupervised_pid).await?;
+                start_installed_supervisor_after_stop(name, instance_dir)?;
+                Ok(SupervisorHandover::Started)
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let lock_pid =
+            instance_dir.and_then(crate::lifecycle::supervisor::read_live_lock_holder_pid);
+        match probe_linux_supervisor_with(&RealAutostartHost, name, lock_pid) {
+            LinuxSupervisorDecision::NotInstalled => Ok(SupervisorHandover::NotInstalled),
+            LinuxSupervisorDecision::AlreadySupervised { .. } => {
+                Ok(SupervisorHandover::AlreadyRunning)
+            }
+            LinuxSupervisorDecision::Handover {
+                unsupervised_pid, ..
+            } => {
+                stop_unsupervised_instance(name, unsupervised_pid).await?;
+                start_installed_supervisor_after_stop(name, instance_dir)?;
+                Ok(SupervisorHandover::Started)
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (name, instance_dir);
+        Ok(SupervisorHandover::NotInstalled)
+    }
+}
+
 /// Whether a service manager starts this instance's daemon again after it
 /// exits. `None` means that this cannot be told: the daemon recorded no
 /// process id, or the platform has no check.
 pub(crate) fn respawns_after_exit(instance_dir: &Path) -> Option<bool> {
+    #[cfg(not(test))]
+    if let Some(want) = instance_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(instance_of_data_dir)
+    {
+        if has_installed_supervisor(want, Some(instance_dir)) {
+            return Some(true);
+        }
+    }
     let pid = std::fs::read_to_string(instance_dir.join("instance.lock"))
         .ok()?
-        .trim()
+        .split_whitespace()
+        .next()?
         .parse::<u32>()
         .ok()?;
     process_respawns_after_exit(pid)
@@ -321,13 +988,18 @@ fn environ_value<'a>(environ: &'a [u8], name: &str) -> Option<&'a [u8]> {
 
 #[cfg(target_os = "macos")]
 fn process_respawns_after_exit(pid: u32) -> Option<bool> {
-    let out = std::process::Command::new("launchctl")
-        .arg("list")
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| launchctl_list_has_pid(&String::from_utf8_lossy(&out.stdout), pid))
+    let out = system_command("launchctl").arg("list").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let list = String::from_utf8_lossy(&out.stdout);
+    let ppid = crate::lifecycle::supervisor::live_daemon_for_pid(pid)
+        .and_then(|d| d.ppid)
+        .filter(|&ppid| ppid > 1);
+    Some(
+        launchctl_list_has_pid(&list, pid)
+            || ppid.is_some_and(|ppid| launchctl_list_has_pid(&list, ppid)),
+    )
 }
 
 // The Windows wrapper restarts x0xd only on exit status 100 or 75. A
@@ -3553,19 +4225,59 @@ struct CommandOutcome {
     stderr: String,
 }
 
-/// Host environment seam for autostart removal operations.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+struct CapturedCommand {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+/// Host environment seam for autostart operations.
 trait AutostartHost {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     fn home_dir(&self) -> Result<std::path::PathBuf>;
 
-    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, target_os = "linux", target_os = "windows")),
+        allow(dead_code)
+    )]
     fn config_dir(&self) -> Result<std::path::PathBuf>;
 
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
+        not(any(test, target_os = "linux", target_os = "macos", target_os = "windows")),
         allow(dead_code)
     )]
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutcome>;
+
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    fn run_captured(&self, program: &str, args: &[&str]) -> Result<CapturedCommand> {
+        let out = self.run(program, args)?;
+        Ok(CapturedCommand {
+            success: out.success,
+            stdout: String::new(),
+            stderr: out.stderr,
+        })
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn read_plist_json(&self, _path: &Path) -> Option<serde_json::Value> {
+        None
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn check_plist_safe(&self, _path: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn uid(&self) -> u32 {
+        501
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn gui_domain(&self) -> String {
+        format!("gui/{}", self.uid())
+    }
 }
 
 /// Production [`AutostartHost`] backed by user directories and [`system_command`].
@@ -3589,6 +4301,99 @@ impl AutostartHost for RealAutostartHost {
             success: out.status.success(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
+    }
+
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    fn run_captured(&self, program: &str, args: &[&str]) -> Result<CapturedCommand> {
+        #[cfg(target_os = "macos")]
+        if program == "launchctl" && args.first().copied() == Some("print") {
+            let mut cmd = system_command(program);
+            cmd.args(args);
+            let (stdout, success) = crate::lifecycle::supervisor::run_launchctl_print_bounded(cmd)
+                .context("launchctl print timed out or failed")?;
+            return Ok(CapturedCommand {
+                success,
+                stdout,
+                stderr: String::new(),
+            });
+        }
+        #[cfg(target_os = "linux")]
+        if program == "systemctl" && args.contains(&"show") {
+            let mut cmd = system_command(program);
+            cmd.args(args);
+            let stdout = crate::lifecycle::supervisor::run_command_bounded(
+                cmd,
+                DOCTOR_HEALTH_TIMEOUT,
+                crate::lifecycle::supervisor::SYSTEMCTL_OUTPUT_CAP,
+            )
+            .context("systemctl show timed out or failed")?;
+            return Ok(CapturedCommand {
+                success: true,
+                stdout,
+                stderr: String::new(),
+            });
+        }
+        let out = system_command(program)
+            .args(args)
+            .output()
+            .with_context(|| format!("failed to run {program}"))?;
+        Ok(CapturedCommand {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn read_plist_json(&self, path: &Path) -> Option<serde_json::Value> {
+        #[cfg(target_os = "macos")]
+        {
+            read_plist_as_json(path).ok().flatten()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn check_plist_safe(&self, path: &Path) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            refuse_privileged_caller()?;
+            check_plist_file_owner(path)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = path;
+            Ok(())
+        }
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn uid(&self) -> u32 {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: getuid has no preconditions and cannot fail.
+            unsafe { libc::getuid() }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            501
+        }
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn gui_domain(&self) -> String {
+        #[cfg(target_os = "macos")]
+        {
+            launchd_gui_domain()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            format!("gui/{}", self.uid())
+        }
     }
 }
 
@@ -7156,6 +7961,475 @@ mod tests {
         let msg = early_exit_startup_error(status);
         assert!(msg.contains("x0xd exited during startup"), "got: {msg}");
         assert!(msg.contains("x0x start --foreground"), "got: {msg}");
+    }
+
+    type FakeCapturedResponder = Box<dyn Fn(&str, &[&str]) -> CapturedCommand>;
+
+    struct FakeSupervisorHost {
+        home: std::path::PathBuf,
+        config: std::path::PathBuf,
+        uid: u32,
+        plist_safe: bool,
+        calls: std::sync::Mutex<Vec<String>>,
+        respond: FakeCapturedResponder,
+    }
+
+    impl FakeSupervisorHost {
+        fn new(root: &Path, respond: impl Fn(&str, &[&str]) -> CapturedCommand + 'static) -> Self {
+            Self {
+                home: root.join("home"),
+                config: root.join("config"),
+                uid: 501,
+                plist_safe: true,
+                calls: std::sync::Mutex::new(Vec::new()),
+                respond: Box::new(respond),
+            }
+        }
+
+        fn recorded_calls(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl AutostartHost for FakeSupervisorHost {
+        fn home_dir(&self) -> Result<std::path::PathBuf> {
+            Ok(self.home.clone())
+        }
+
+        fn config_dir(&self) -> Result<std::path::PathBuf> {
+            Ok(self.config.clone())
+        }
+
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutcome> {
+            let cap = self.run_captured(program, args)?;
+            Ok(CommandOutcome {
+                success: cap.success,
+                stderr: cap.stderr,
+            })
+        }
+
+        fn run_captured(&self, program: &str, args: &[&str]) -> Result<CapturedCommand> {
+            let line = if args.is_empty() {
+                program.to_string()
+            } else {
+                format!("{program} {}", args.join(" "))
+            };
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line);
+            Ok((self.respond)(program, args))
+        }
+
+        fn read_plist_json(&self, path: &Path) -> Option<serde_json::Value> {
+            let bytes = std::fs::read(path).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        }
+
+        fn check_plist_safe(&self, path: &Path) -> Result<()> {
+            if self.plist_safe {
+                Ok(())
+            } else {
+                anyhow::bail!("{} is writable by group or others", path.display())
+            }
+        }
+
+        fn uid(&self) -> u32 {
+            self.uid
+        }
+    }
+
+    #[test]
+    fn macos_supervisor_decision_covers_unsupervised_lock_fight_and_supervised_cases() {
+        use crate::lifecycle::supervisor::{LaunchdJobState, LaunchdPlistJob, LiveDaemon};
+
+        let plist_path =
+            std::path::PathBuf::from("/Users/u/Library/LaunchAgents/com.saorsalabs.x0xd.plist");
+        let job = LaunchdPlistJob {
+            label: AUTOSTART_LAUNCHD_LABEL.to_string(),
+            path: plist_path.clone(),
+        };
+
+        assert_eq!(
+            decide_macos_supervisor(&[], &[], None, 501, "gui/501"),
+            MacosSupervisorDecision::NotInstalled
+        );
+
+        // Supervised directly by launchd.
+        assert_eq!(
+            decide_macos_supervisor(
+                std::slice::from_ref(&job),
+                &[(
+                    Some("gui"),
+                    LaunchdJobState::Loaded {
+                        pid: Some(5128),
+                        state: "running".to_string(),
+                    }
+                )],
+                Some(LiveDaemon {
+                    pid: 5128,
+                    ppid: Some(1),
+                }),
+                501,
+                "gui/501",
+            ),
+            MacosSupervisorDecision::AlreadySupervised {
+                label: AUTOSTART_LAUNCHD_LABEL.to_string(),
+                service_target: "gui/501/com.saorsalabs.x0xd".to_string(),
+                daemon_pid: 5128,
+            }
+        );
+
+        // Supervised through x0x-launcher (ppid matches loaded job pid).
+        assert_eq!(
+            decide_macos_supervisor(
+                std::slice::from_ref(&job),
+                &[(
+                    Some("user"),
+                    LaunchdJobState::Loaded {
+                        pid: Some(900),
+                        state: "running".to_string(),
+                    }
+                )],
+                Some(LiveDaemon {
+                    pid: 950,
+                    ppid: Some(900),
+                }),
+                501,
+                "gui/501",
+            ),
+            MacosSupervisorDecision::AlreadySupervised {
+                label: AUTOSTART_LAUNCHD_LABEL.to_string(),
+                service_target: "user/501/com.saorsalabs.x0xd".to_string(),
+                daemon_pid: 950,
+            }
+        );
+
+        // Lock-fight: loaded LaunchAgent throttled ("not running", pid None) while
+        // an unsupervised nohup x0xd (pid 700, ppid 1) holds instance.lock.
+        assert_eq!(
+            decide_macos_supervisor(
+                std::slice::from_ref(&job),
+                &[(
+                    Some("gui"),
+                    LaunchdJobState::Loaded {
+                        pid: None,
+                        state: "not running".to_string(),
+                    }
+                )],
+                Some(LiveDaemon {
+                    pid: 700,
+                    ppid: Some(1),
+                }),
+                501,
+                "gui/501",
+            ),
+            MacosSupervisorDecision::Handover {
+                unsupervised_pid: Some(700),
+                start: LaunchdSupervisorStart::Kickstart {
+                    label: AUTOSTART_LAUNCHD_LABEL.to_string(),
+                    service_target: "gui/501/com.saorsalabs.x0xd".to_string(),
+                },
+            }
+        );
+
+        // Unloaded plist on disk with an unsupervised daemon running.
+        assert_eq!(
+            decide_macos_supervisor(
+                std::slice::from_ref(&job),
+                &[(None, LaunchdJobState::NotLoaded)],
+                Some(LiveDaemon {
+                    pid: 700,
+                    ppid: Some(1),
+                }),
+                501,
+                "gui/501",
+            ),
+            MacosSupervisorDecision::Handover {
+                unsupervised_pid: Some(700),
+                start: LaunchdSupervisorStart::Bootstrap {
+                    label: AUTOSTART_LAUNCHD_LABEL.to_string(),
+                    domain: "gui/501".to_string(),
+                    plist: plist_path,
+                    service_target: "gui/501/com.saorsalabs.x0xd".to_string(),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn macos_supervisor_probe_and_execute_respect_instance_and_plist_safety() -> Result<()> {
+        use crate::lifecycle::supervisor::LiveDaemon;
+
+        let dir = tempfile::tempdir()?;
+        let host = FakeSupervisorHost::new(dir.path(), |_, args| match args {
+            ["print", "gui/501/com.saorsalabs.x0xd"] => CapturedCommand {
+                success: true,
+                stdout: "gui/501/com.saorsalabs.x0xd = {\n\tstate = not running\n\truns = 111\n}\n"
+                    .to_string(),
+                stderr: String::new(),
+            },
+            ["kickstart", "gui/501/com.saorsalabs.x0xd"] => CapturedCommand {
+                success: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            _ => CapturedCommand {
+                success: false,
+                stdout: String::new(),
+                stderr: "Could not find service".to_string(),
+            },
+        });
+
+        let launch_agents = host.home.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&launch_agents)?;
+        let plist_path = launch_agents.join("com.saorsalabs.x0xd.plist");
+        std::fs::write(
+            &plist_path,
+            serde_json::to_vec(&serde_json::json!({
+                "Label": "com.saorsalabs.x0xd",
+                "ProgramArguments": ["/Users/u/.local/bin/x0xd"],
+                "RunAtLoad": true,
+                "KeepAlive": true,
+            }))?,
+        )?;
+
+        // Named instance `alice` must not match a default-instance LaunchAgent,
+        // and must not invoke launchctl at all.
+        assert_eq!(
+            probe_macos_supervisor_with(&host, Some("alice"), None),
+            MacosSupervisorDecision::NotInstalled
+        );
+        assert!(host.recorded_calls().is_empty());
+
+        // Default instance detects the loaded, throttled LaunchAgent and plans handover.
+        let decision = probe_macos_supervisor_with(
+            &host,
+            None,
+            Some(LiveDaemon {
+                pid: 4242,
+                ppid: Some(1),
+            }),
+        );
+        let MacosSupervisorDecision::Handover {
+            unsupervised_pid,
+            start,
+        } = decision
+        else {
+            anyhow::bail!("expected Handover, got {decision:?}");
+        };
+        assert_eq!(unsupervised_pid, Some(4242));
+        execute_macos_supervisor_start(&host, &start)?;
+        assert_eq!(
+            host.recorded_calls(),
+            vec![
+                "launchctl print gui/501/com.saorsalabs.x0xd",
+                "launchctl kickstart gui/501/com.saorsalabs.x0xd",
+            ]
+        );
+
+        // Unloaded plist bootstraps then kickstarts, and refuses an unsafe plist file.
+        let dir_unloaded = tempfile::tempdir()?;
+        let mut unsafe_host =
+            FakeSupervisorHost::new(dir_unloaded.path(), |_, _| CapturedCommand {
+                success: false,
+                stdout: String::new(),
+                stderr: "Could not find service".to_string(),
+            });
+        unsafe_host.plist_safe = false;
+        let bad_plist = dir_unloaded
+            .path()
+            .join("home/Library/LaunchAgents/com.saorsalabs.x0xd.plist");
+        let bootstrap_action = LaunchdSupervisorStart::Bootstrap {
+            label: AUTOSTART_LAUNCHD_LABEL.to_string(),
+            domain: "gui/501".to_string(),
+            plist: bad_plist.clone(),
+            service_target: "gui/501/com.saorsalabs.x0xd".to_string(),
+        };
+        assert!(execute_macos_supervisor_start(&unsafe_host, &bootstrap_action).is_err());
+        assert!(
+            unsafe_host.recorded_calls().is_empty(),
+            "unsafe plist must be refused before calling launchctl bootstrap"
+        );
+
+        let dir_boot = tempfile::tempdir()?;
+        let boot_host = FakeSupervisorHost::new(dir_boot.path(), |_, args| match args.first() {
+            Some(&"bootstrap") | Some(&"kickstart") => CapturedCommand {
+                success: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            _ => CapturedCommand {
+                success: false,
+                stdout: String::new(),
+                stderr: "Could not find service".to_string(),
+            },
+        });
+        let boot_plist = dir_boot
+            .path()
+            .join("home/Library/LaunchAgents/com.saorsalabs.x0xd.plist");
+        let ok_bootstrap = LaunchdSupervisorStart::Bootstrap {
+            label: AUTOSTART_LAUNCHD_LABEL.to_string(),
+            domain: "gui/501".to_string(),
+            plist: boot_plist.clone(),
+            service_target: "gui/501/com.saorsalabs.x0xd".to_string(),
+        };
+        execute_macos_supervisor_start(&boot_host, &ok_bootstrap)?;
+        assert_eq!(
+            boot_host.recorded_calls(),
+            vec![
+                format!("launchctl bootstrap gui/501 {}", boot_plist.display()),
+                "launchctl kickstart gui/501/com.saorsalabs.x0xd".to_string(),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn linux_supervisor_decision_and_execution_cover_lock_fight_and_instance_scoping() -> Result<()>
+    {
+        use crate::lifecycle::supervisor::parse_systemd_show;
+
+        let default_unit = "[Service]\nExecStart=/home/u/.local/bin/x0xd\nRestart=always\n";
+        let alice_unit =
+            "[Service]\nExecStart=\"/home/u/.local/bin/x0xd\" \"--name\" \"alice\"\nRestart=always\n";
+
+        // Absent, mismatched instance, systemd unavailable, masked, or disabled+idle -> NotInstalled.
+        let enabled_running = parse_systemd_show(
+            "ActiveState=active\nSubState=running\nNRestarts=0\nMainPID=5128\nUnitFileState=enabled\n",
+        );
+        assert_eq!(
+            decide_linux_supervisor(None, None, Some(&enabled_running), Some(5128)),
+            LinuxSupervisorDecision::NotInstalled
+        );
+        assert_eq!(
+            decide_linux_supervisor(Some(alice_unit), None, Some(&enabled_running), Some(5128)),
+            LinuxSupervisorDecision::NotInstalled
+        );
+        assert_eq!(
+            decide_linux_supervisor(
+                Some(default_unit),
+                Some("alice"),
+                Some(&enabled_running),
+                Some(5128)
+            ),
+            LinuxSupervisorDecision::NotInstalled
+        );
+        assert_eq!(
+            decide_linux_supervisor(Some(default_unit), None, None, Some(5128)),
+            LinuxSupervisorDecision::NotInstalled
+        );
+        for state in ["masked", "masked-runtime", "disabled"] {
+            let status = parse_systemd_show(&format!(
+                "ActiveState=inactive\nSubState=dead\nNRestarts=0\nMainPID=0\nUnitFileState={state}\n"
+            ));
+            assert_eq!(
+                decide_linux_supervisor(Some(default_unit), None, Some(&status), Some(5198)),
+                LinuxSupervisorDecision::NotInstalled,
+                "{state}"
+            );
+        }
+
+        // Healthy supervised daemon.
+        assert_eq!(
+            decide_linux_supervisor(Some(default_unit), None, Some(&enabled_running), Some(5128)),
+            LinuxSupervisorDecision::AlreadySupervised { main_pid: 5128 }
+        );
+
+        // Lock-fight hit start-limit-hit (failed, NRestarts=5) while unsupervised PID 5198 runs.
+        let failed_limit = parse_systemd_show(
+            "ActiveState=failed\nSubState=start-limit-hit\nNRestarts=5\nMainPID=0\nUnitFileState=enabled\n",
+        );
+        assert_eq!(
+            decide_linux_supervisor(Some(default_unit), None, Some(&failed_limit), Some(5198)),
+            LinuxSupervisorDecision::Handover {
+                unsupervised_pid: Some(5198),
+                start: SystemdSupervisorStart::Start { reset_failed: true },
+            }
+        );
+
+        // Actively looping (activating/auto-restart) while unsupervised PID 6001 runs.
+        let looping = parse_systemd_show(
+            "ActiveState=activating\nSubState=auto-restart\nNRestarts=3\nMainPID=0\nUnitFileState=enabled\n",
+        );
+        assert_eq!(
+            decide_linux_supervisor(Some(alice_unit), Some("alice"), Some(&looping), Some(6001)),
+            LinuxSupervisorDecision::Handover {
+                unsupervised_pid: Some(6001),
+                start: SystemdSupervisorStart::Start { reset_failed: true },
+            }
+        );
+
+        // Active unit whose MainPID differs from the lock holder -> Restart.
+        assert_eq!(
+            decide_linux_supervisor(Some(default_unit), None, Some(&enabled_running), Some(9999)),
+            LinuxSupervisorDecision::Handover {
+                unsupervised_pid: Some(9999),
+                start: SystemdSupervisorStart::Restart {
+                    reset_failed: false
+                },
+            }
+        );
+
+        // Probe skips systemctl completely when unit file is absent or targets another instance.
+        let dir = tempfile::tempdir()?;
+        let host = FakeSupervisorHost::new(dir.path(), |_, args| {
+            match args {
+            ["--user", "show", "x0xd", ..] => CapturedCommand {
+                success: true,
+                stdout: "ActiveState=failed\nSubState=start-limit-hit\nNRestarts=5\nMainPID=0\nUnitFileState=enabled\n"
+                    .to_string(),
+                stderr: String::new(),
+            },
+            ["--user", "reset-failed", "x0xd"] | ["--user", "start", "x0xd"] => CapturedCommand {
+                success: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            _ => CapturedCommand {
+                success: false,
+                stdout: String::new(),
+                stderr: "unexpected".to_string(),
+            },
+        }
+        });
+        assert_eq!(
+            probe_linux_supervisor_with(&host, None, Some(5198)),
+            LinuxSupervisorDecision::NotInstalled
+        );
+        assert!(host.recorded_calls().is_empty());
+
+        let unit_dir = host.config.join("systemd/user");
+        std::fs::create_dir_all(&unit_dir)?;
+        std::fs::write(unit_dir.join("x0xd.service"), default_unit)?;
+        assert_eq!(
+            probe_linux_supervisor_with(&host, Some("alice"), Some(5198)),
+            LinuxSupervisorDecision::NotInstalled
+        );
+        assert!(host.recorded_calls().is_empty());
+
+        let decision = probe_linux_supervisor_with(&host, None, Some(5198));
+        let LinuxSupervisorDecision::Handover {
+            unsupervised_pid,
+            start,
+        } = decision
+        else {
+            anyhow::bail!("expected Handover, got {decision:?}");
+        };
+        assert_eq!(unsupervised_pid, Some(5198));
+        execute_linux_supervisor_start(&host, &start)?;
+        assert_eq!(
+            host.recorded_calls(),
+            vec![
+                "systemctl --user show x0xd -p ActiveState -p SubState -p NRestarts -p MainPID -p UnitFileState",
+                "systemctl --user reset-failed x0xd",
+                "systemctl --user start x0xd",
+            ]
+        );
+        Ok(())
     }
 }
 

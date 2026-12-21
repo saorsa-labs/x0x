@@ -186,6 +186,9 @@ class InstallShellAutostartTests(unittest.TestCase):
             data_home = tmp / "data"
             calls = tmp / "x0x-calls.log"
             daemon_calls = tmp / "x0xd-calls.log"
+            systemctl_calls = tmp / "systemctl-calls.log"
+            nohup_calls = tmp / "nohup-calls.log"
+            unit_args_file = tmp / "unit-name.txt"
             archive = tmp / f"x0x-{PLATFORM}.tar.gz"
 
             fake_bin.mkdir()
@@ -193,6 +196,33 @@ class InstallShellAutostartTests(unittest.TestCase):
             home.mkdir()
 
             fake_uname(fake_bin)
+
+            write_executable(
+                fake_bin / "nohup",
+                f"""#!/usr/bin/env sh
+printf '%s\\n' "$*" >> "{nohup_calls}"
+exit 99
+""",
+            )
+
+            write_executable(
+                fake_bin / "systemctl",
+                f"""#!/usr/bin/env sh
+printf '%s\\n' "$*" >> "{systemctl_calls}"
+case "$*" in
+    "--user start x0xd")
+        UNIT_NAME=$(cat "{unit_args_file}" 2>/dev/null || true)
+        if [ -n "$UNIT_NAME" ]; then
+            "$HOME/.local/bin/x0xd" --name "$UNIT_NAME"
+        else
+            "$HOME/.local/bin/x0xd"
+        fi
+        exit 0
+        ;;
+esac
+exit 1
+""",
+            )
 
             write_executable(
                 archive_dir / "x0xd",
@@ -217,11 +247,24 @@ else
     DIR="${XDG_DATA_HOME:-$HOME/.local/share}/x0x"
 fi
 mkdir -p "$DIR"
+printf '%s' "7331" > "$DIR/instance.lock"
 printf '%s\\n' "127.0.0.1:65535" > "$DIR/api.port"
 """,
             )
 
-            fake_x0x(archive_dir / "x0x")
+            write_executable(
+                archive_dir / "x0x",
+                f"""#!/usr/bin/env sh
+if [ "$1" = "--verify-release-manifest" ]; then
+    exit 0
+fi
+printf '%s\\n' "$*" >> "$XOX_CALLS"
+if [ "$1" = "--name" ] && [ "$3" = "autostart" ]; then
+    printf '%s' "$2" > "{unit_args_file}"
+fi
+exit 0
+""",
+            )
 
             with tarfile.open(archive, "w:gz") as tar:
                 tar.add(archive_dir / "x0xd", arcname=f"x0x-{PLATFORM}/x0xd")
@@ -268,14 +311,20 @@ esac
             )
 
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertFalse(nohup_calls.exists(), "nohup must not run when autostart succeeds")
             self.assertEqual(
                 calls.read_text(encoding="utf-8").splitlines(),
                 ["--name alice autostart"],
             )
             self.assertEqual(
+                systemctl_calls.read_text(encoding="utf-8").splitlines(),
+                ["--user start x0xd"],
+            )
+            self.assertEqual(
                 daemon_calls.read_text(encoding="utf-8").splitlines(),
                 [str(home / ".local" / "bin" / "x0xd"), "2", "--name", "alice"],
             )
+            self.assertIn("  PID:      7331\n", result.stdout)
 
     def test_invalid_name_with_option_text_is_rejected_before_launch(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2336,6 +2385,409 @@ esac
                 self.assertIn("will not start on boot", result.stderr)
                 self.assertIn("Try:", result.stdout)
                 self.assertIn("x0x is not on your PATH yet.", result.stdout)
+
+
+class InstallShellSupervisorHandoverTests(unittest.TestCase):
+    """Regression tests ensuring --autostart never spawns a competing nohup
+    x0xd when launchd/systemd succeeds, hands over cleanly from an existing
+    unsupervised daemon, preserves an existing supervised daemon, falls back
+    to nohup when autostart fails, and leaves plain install unchanged."""
+
+    def _stub_macos_codesign(self, fake_bin: Path) -> None:
+        write_executable(
+            fake_bin / "codesign",
+            f"""#!/usr/bin/env sh
+for arg in "$@"; do
+    case "$arg" in
+        -dvv|-dv|-d)
+            printf '%s\\n' "Authority=Developer ID Application: Saorsa Labs Ltd ({TRUSTED_APPLE_TEAM_ID})" >&2
+            printf '%s\\n' "TeamIdentifier={TRUSTED_APPLE_TEAM_ID}" >&2
+            ;;
+    esac
+done
+exit 0
+""",
+        )
+
+    def _prepare_fixture(
+        self,
+        tmp: Path,
+        *,
+        os_name: str,
+        autostart_rc: int = 0,
+        write_lock_pid: str | None = "4242",
+        fail_first_systemctl_start: bool = False,
+        supervised_pid: int | None = None,
+        stop_kills_pid: int | None = None,
+    ) -> dict[str, Path]:
+        is_macos = os_name == "Darwin"
+        platform = MACOS_PLATFORM if is_macos else PLATFORM
+        target_triple = MACOS_TARGET_TRIPLE if is_macos else TARGET_TRIPLE
+        arch = "arm64" if is_macos else "x86_64"
+
+        fake_bin = tmp / "fake-bin"
+        archive_dir = tmp / "archive" / f"x0x-{platform}"
+        home = tmp / "home"
+        data_home = tmp / "data"
+        files_dir = tmp / "files"
+        archive = tmp / f"x0x-{platform}.tar.gz"
+        events = tmp / "events.log"
+        nohup_calls = tmp / "nohup.log"
+
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        home.mkdir(parents=True, exist_ok=True)
+        files_dir.mkdir(parents=True, exist_ok=True)
+
+        fake_uname(fake_bin, os_name=os_name, arch=arch)
+        write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\npython3 -c 'import time; time.sleep(0.02)'\n")
+        write_executable(fake_bin / "id", "#!/usr/bin/env sh\necho 501\n")
+
+        if is_macos:
+            self._stub_macos_codesign(fake_bin)
+            data_dir_expr = '$HOME/Library/Application Support/x0x${NAME:+-$NAME}'
+        else:
+            data_dir_expr = '${XDG_DATA_HOME:-$HOME/.local/share}/x0x${NAME:+-$NAME}'
+
+        write_executable(
+            fake_bin / "nohup",
+            f"""#!/usr/bin/env sh
+printf 'nohup:%s\\n' "$*" >> "{events}"
+printf '%s\\n' "$*" >> "{nohup_calls}"
+"$@"
+""",
+        )
+
+        lock_write = (
+            f'printf "%s" "{write_lock_pid}" > "$DIR/instance.lock"\n'
+            if write_lock_pid is not None
+            else ""
+        )
+        write_executable(
+            archive_dir / "x0xd",
+            f"""#!/usr/bin/env sh
+printf 'x0xd:%s\\n' "$*" >> "{events}"
+NAME=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --name) shift; NAME="$1" ;;
+    esac
+    shift
+done
+DIR="{data_dir_expr}"
+mkdir -p "$DIR"
+{lock_write}printf '%s\\n' "127.0.0.1:65535" > "$DIR/api.port"
+printf '%s' "test-token" > "$DIR/api-token"
+""",
+        )
+
+        stop_kill_cmd = f"kill {stop_kills_pid} 2>/dev/null || true" if stop_kills_pid else ":"
+        write_executable(
+            archive_dir / "x0x",
+            f"""#!/usr/bin/env sh
+if [ "$1" = "--verify-release-manifest" ]; then
+    exit 0
+fi
+printf 'x0x:%s\\n' "$*" >> "{events}"
+LAST=""
+for arg do
+    LAST="$arg"
+done
+case "$LAST" in
+    stop)
+        {stop_kill_cmd}
+        exit 0
+        ;;
+    autostart)
+        if [ {autostart_rc} -ne 0 ]; then
+            echo "autostart failed" >&2
+            exit {autostart_rc}
+        fi
+        exit 0
+        ;;
+esac
+exit 0
+""",
+        )
+
+        if is_macos:
+            list_row = (
+                f"{supervised_pid}\\t0\\tcom.saorsalabs.x0xd"
+                if supervised_pid is not None
+                else "-\\t0\\tcom.saorsalabs.x0xd"
+            )
+            write_executable(
+                fake_bin / "launchctl",
+                f"""#!/usr/bin/env sh
+printf 'launchctl:%s\\n' "$*" >> "{events}"
+case "$1" in
+    list)
+        printf 'PID\\tStatus\\tLabel\\n{list_row}\\n'
+        exit 0
+        ;;
+    kickstart)
+        "$HOME/.local/bin/x0xd"
+        exit 0
+        ;;
+esac
+exit 0
+""",
+            )
+        else:
+            active_state = "active" if supervised_pid is not None else "inactive"
+            main_pid = supervised_pid if supervised_pid is not None else 0
+            fail_marker = tmp / "systemctl-failed-once"
+            first_fail_block = (
+                f"""if [ ! -f "{fail_marker}" ]; then
+            : > "{fail_marker}"
+            echo "Job for x0xd.service failed (start-limit-hit)" >&2
+            exit 1
+        fi"""
+                if fail_first_systemctl_start
+                else ""
+            )
+            write_executable(
+                fake_bin / "systemctl",
+                f"""#!/usr/bin/env sh
+printf 'systemctl:%s\\n' "$*" >> "{events}"
+case "$*" in
+    "--user show x0xd"*)
+        printf 'ActiveState={active_state}\\nMainPID={main_pid}\\n'
+        exit 0
+        ;;
+    "--user reset-failed x0xd")
+        exit 0
+        ;;
+    "--user start x0xd"|"--user restart x0xd")
+        {first_fail_block}
+        "$HOME/.local/bin/x0xd"
+        exit 0
+        ;;
+esac
+exit 1
+""",
+            )
+
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(archive_dir / "x0xd", arcname=f"x0x-{platform}/x0xd")
+            tar.add(archive_dir / "x0x", arcname=f"x0x-{platform}/x0x")
+
+        for name, data in signed_release_files(archive, target_triple=target_triple).items():
+            (files_dir / name).write_bytes(data)
+
+        write_executable(
+            fake_bin / "curl",
+            fake_curl_script(
+                files_dir,
+                archive,
+                f"""case "$URL" in
+    */health) printf '%s\\n' '{HEALTH_JSON}' ;;
+    */introduction) printf '%s\\n' '{INTRO_JSON}' ;;
+    */agent) printf '%s\\n' '{AGENT_JSON}' ;;
+    *) exit 1 ;;
+esac
+""",
+            ),
+        )
+
+        return {
+            "fake_bin": fake_bin,
+            "home": home,
+            "data_home": data_home,
+            "events": events,
+            "nohup_calls": nohup_calls,
+        }
+
+    def _run_installer(
+        self, tmp: Path, paths: dict[str, Path], args: list[str]
+    ) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env.update(
+            {
+                "HOME": str(paths["home"]),
+                "XDG_DATA_HOME": str(paths["data_home"]),
+                "PATH": f"{paths['fake_bin']}{os.pathsep}{installer_tools(tmp)}",
+                "TMPDIR": str(tmp),
+                "SHELL": "/bin/zsh",
+            }
+        )
+        return subprocess.run(
+            ["sh", str(INSTALL_SH), *args],
+            cwd=ROOT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+
+    def test_macos_autostart_uses_launchd_without_nohup_and_reads_or_omits_pid(self) -> None:
+        for lock_pid in ("4242", None):
+            with self.subTest(lock_pid=lock_pid), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                paths = self._prepare_fixture(tmp, os_name="Darwin", write_lock_pid=lock_pid)
+                result = self._run_installer(tmp, paths, ["--autostart"])
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertFalse(paths["nohup_calls"].exists(), "nohup must never run")
+                events = paths["events"].read_text(encoding="utf-8").splitlines()
+                self.assertEqual(
+                    events,
+                    [
+                        "x0x:autostart",
+                        "launchctl:kickstart gui/501/com.saorsalabs.x0xd",
+                        "x0xd:",
+                    ],
+                )
+                if lock_pid is not None:
+                    self.assertIn(f"  PID:      {lock_pid}\n", result.stdout)
+                else:
+                    self.assertNotIn("  PID:", result.stdout)
+
+    def test_linux_autostart_retries_with_reset_failed_after_lock_fight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            paths = self._prepare_fixture(
+                tmp,
+                os_name="Linux",
+                write_lock_pid="5150",
+                fail_first_systemctl_start=True,
+            )
+            result = self._run_installer(tmp, paths, ["--autostart"])
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertFalse(paths["nohup_calls"].exists())
+            events = paths["events"].read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                events,
+                [
+                    "x0x:autostart",
+                    "systemctl:--user start x0xd",
+                    "systemctl:--user reset-failed x0xd",
+                    "systemctl:--user start x0xd",
+                    "x0xd:",
+                ],
+            )
+            self.assertIn("  PID:      5150\n", result.stdout)
+
+    def test_autostart_hands_over_from_preexisting_unsupervised_daemon(self) -> None:
+        for os_name in ("Darwin", "Linux"):
+            with self.subTest(os_name=os_name), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                sleeper = subprocess.Popen(["sleep", "60"])
+                try:
+                    paths = self._prepare_fixture(
+                        tmp,
+                        os_name=os_name,
+                        write_lock_pid="8181",
+                        supervised_pid=None,
+                        stop_kills_pid=sleeper.pid,
+                    )
+                    instance_dir = (
+                        paths["home"] / "Library" / "Application Support" / "x0x"
+                        if os_name == "Darwin"
+                        else paths["data_home"] / "x0x"
+                    )
+                    instance_dir.mkdir(parents=True, exist_ok=True)
+                    (instance_dir / "instance.lock").write_text(
+                        str(sleeper.pid), encoding="utf-8"
+                    )
+                    result = self._run_installer(tmp, paths, ["--autostart"])
+                    sleeper.wait(timeout=5)
+                finally:
+                    if sleeper.poll() is None:
+                        sleeper.kill()
+                        sleeper.wait(timeout=5)
+
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertFalse(paths["nohup_calls"].exists())
+                events = paths["events"].read_text(encoding="utf-8").splitlines()
+                self.assertIn("x0x:stop", events)
+                self.assertIn("x0x:autostart", events)
+                self.assertLess(
+                    events.index("x0x:stop"),
+                    events.index("x0x:autostart"),
+                    f"unsupervised daemon must be stopped before autostart: {events}",
+                )
+                self.assertIn("  PID:      8181\n", result.stdout)
+
+    def test_autostart_does_not_stop_preexisting_supervised_daemon(self) -> None:
+        for os_name in ("Darwin", "Linux"):
+            with self.subTest(os_name=os_name), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                sleeper = subprocess.Popen(["sleep", "60"])
+                try:
+                    paths = self._prepare_fixture(
+                        tmp,
+                        os_name=os_name,
+                        write_lock_pid="9191",
+                        supervised_pid=sleeper.pid,
+                    )
+                    instance_dir = (
+                        paths["home"] / "Library" / "Application Support" / "x0x"
+                        if os_name == "Darwin"
+                        else paths["data_home"] / "x0x"
+                    )
+                    instance_dir.mkdir(parents=True, exist_ok=True)
+                    (instance_dir / "instance.lock").write_text(
+                        str(sleeper.pid), encoding="utf-8"
+                    )
+                    result = self._run_installer(tmp, paths, ["--autostart"])
+                    self.assertIsNone(
+                        sleeper.poll(),
+                        "installer must not kill a supervised daemon directly",
+                    )
+                finally:
+                    sleeper.kill()
+                    sleeper.wait(timeout=5)
+
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertFalse(paths["nohup_calls"].exists())
+                events = paths["events"].read_text(encoding="utf-8").splitlines()
+                self.assertNotIn("x0x:stop", events)
+                self.assertIn("x0x:autostart", events)
+                if os_name == "Linux":
+                    self.assertIn("systemctl:--user restart x0xd", events)
+
+    def test_autostart_fallback_starts_nohup_when_autostart_fails(self) -> None:
+        for os_name in ("Darwin", "Linux"):
+            with self.subTest(os_name=os_name), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                paths = self._prepare_fixture(
+                    tmp,
+                    os_name=os_name,
+                    autostart_rc=1,
+                    write_lock_pid="6161",
+                )
+                result = self._run_installer(tmp, paths, ["--autostart"])
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertTrue(
+                    paths["nohup_calls"].exists(),
+                    "fallback must start x0xd via nohup when autostart fails",
+                )
+                self.assertIn(
+                    "Warning: could not configure autostart on boot (exit 1).",
+                    result.stderr,
+                )
+                self.assertIn("x0x is running", result.stdout)
+
+    def test_plain_install_uses_nohup_and_never_calls_supervisor(self) -> None:
+        for os_name in ("Darwin", "Linux"):
+            with self.subTest(os_name=os_name), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                paths = self._prepare_fixture(tmp, os_name=os_name)
+                result = self._run_installer(tmp, paths, [])
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertTrue(paths["nohup_calls"].exists())
+                events = paths["events"].read_text(encoding="utf-8").splitlines()
+                self.assertNotIn("x0x:autostart", events)
+                for event in events:
+                    self.assertFalse(event.startswith("launchctl:"), event)
+                    self.assertFalse(event.startswith("systemctl:"), event)
 
 
 if __name__ == "__main__":

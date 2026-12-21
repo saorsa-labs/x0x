@@ -12,6 +12,10 @@ All notable changes to this project will be documented in this file.
 
 - **Windows installer starts the daemon by default (#2431):** `scripts/install.ps1` now starts `x0xd` after installing, like `install.sh`, unless `-NoStart` is passed. `-Start` is still accepted for compatibility. Passing both `-Start` and `-NoStart`, or any unexpected positional argument, stops the installer with exit 2 before it downloads anything. The warning printed when an `x0xd` is already running no longer names `-Start`. The Windows installer-smoke job passes `-NoStart` so it still never starts a daemon.
 
+### Fixed
+
+- **Installer `--autostart`, `x0x start`, and `x0x setup` no longer leave an unsupervised `nohup` `x0xd` fighting `launchd` or `systemd` for `instance.lock`:** `scripts/install.sh --autostart` now skips the unsupervised `nohup` pre-spawn, gracefully stops any pre-existing unsupervised copy while leaving an already-supervised daemon to the service manager, registers autostart via `x0x autostart`, starts or kickstarts through the supervisor (`launchctl kickstart gui/<uid>/com.saorsalabs.x0xd` on macOS, `systemctl --user start`/`restart x0xd` on Linux), and reads the summary PID from `instance.lock` (falling back to `nohup` with the existing warning when `x0x autostart` fails). `x0x start` (`x0xd service start`) and `x0x setup` now detect an installed LaunchAgent (macOS) or systemd user unit (Linux) for the target instance even when the running PID is unsupervised, stop any unsupervised lock-holder cleanly, and start or restart through the supervisor instead of `spawn_background`. Plain installs without `--autostart`, `--no-start`, `x0x stop`, and Windows are unchanged; no wire or API change.
+
 ## [0.65.0] - 2026-12-20
 
 ### Breaking and behaviour changes
