@@ -485,7 +485,7 @@ PRUNE.
 ## Legacy DM bus delivery lanes (#2467)
 
 `GET /diagnostics/dm` includes a top-level `legacy_bus_delivery` object
-(0.64, measure only). For each logical DM addressed to this node it records
+(measure only — from the 0.64 measurement plan). For each logical DM addressed to this node it records
 whether a payload copy arrived on the per-recipient gossip inbox, on the
 legacy bus `x0x/dm/v1/bus`, or both, and which lane carried the copy that
 completed it.

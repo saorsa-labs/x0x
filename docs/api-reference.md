@@ -5660,7 +5660,7 @@ A node with `skip_legacy_dm_bus = true` never publishes DMs or ACKs on the
 bus and does not count them; it also drops inbound bus frames instead of
 delivering or forwarding them (#2487). All fields default to 0 when absent.
 
-**Legacy DM bus delivery-lane counters (#2467, 0.64 measure only).**
+**Legacy DM bus delivery-lane counters (#2467, measure only — from the 0.64 measurement plan).**
 `GET /diagnostics/dm` adds a top-level `legacy_bus_delivery` object.
 It records, per logical DM (sender plus request id), which lanes carried a
 payload copy addressed to this node, the recipient's per-recipient gossip

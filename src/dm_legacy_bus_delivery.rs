@@ -29,7 +29,7 @@
 
 use crate::dm::DedupeKey;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -85,6 +85,15 @@ impl DmLaneEntry {
     fn pending_bus_only(&self) -> bool {
         self.completed && self.completed_on_bus && !self.seen_inbox && !self.settled
     }
+
+    fn lru_key(&self, key: DedupeKey) -> (bool, u64, [u8; 32], [u8; 16]) {
+        (
+            self.pending_bus_only(),
+            self.last_touch,
+            key.sender_agent_id,
+            key.request_id,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -115,7 +124,9 @@ struct Counters {
 #[derive(Debug, Default)]
 struct Inner {
     entries: HashMap<DedupeKey, DmLaneEntry>,
+    entry_lru: BTreeSet<(bool, u64, [u8; 32], [u8; 16])>,
     senders: HashMap<[u8; 32], SenderLaneEntry>,
+    sender_lru: BTreeSet<(u64, [u8; 32])>,
     pending_settle: VecDeque<(Instant, DedupeKey)>,
     /// Bus-completed DMs counted in bus_and_inbox because an inbox copy was
     /// seen (bounded by the entry table).
@@ -137,8 +148,12 @@ impl Inner {
             if !entry.pending_bus_only() {
                 continue;
             }
+            let old_lru = entry.lru_key(key);
             entry.settled = true;
+            let new_lru = entry.lru_key(key);
             let sender = entry.sender;
+            self.entry_lru.remove(&old_lru);
+            self.entry_lru.insert(new_lru);
             self.count_settled(sender);
         }
     }
@@ -172,26 +187,34 @@ impl Inner {
         protocol_version: u16,
         clock: u64,
     ) {
-        if !self.senders.contains_key(&sender)
-            && self.senders.len() >= LEGACY_BUS_TRACKED_SENDER_CAP
-        {
-            if let Some(victim) = self
-                .senders
-                .iter()
-                .min_by_key(|(_, row)| row.last_touch)
-                .map(|(id, _)| *id)
-            {
+        if let Some(row) = self.senders.get_mut(&sender) {
+            self.sender_lru.remove(&(row.last_touch, sender));
+            row.last_touch = clock;
+            row.max_protocol_version = row.max_protocol_version.max(protocol_version);
+            match lane {
+                DmArrivalLane::Inbox => row.inbox_payloads = row.inbox_payloads.saturating_add(1),
+                DmArrivalLane::Bus => row.bus_payloads = row.bus_payloads.saturating_add(1),
+            }
+            self.sender_lru.insert((clock, sender));
+            return;
+        }
+        if self.senders.len() >= LEGACY_BUS_TRACKED_SENDER_CAP {
+            if let Some((_, victim)) = self.sender_lru.pop_first() {
                 self.senders.remove(&victim);
                 self.counters.senders_evicted = self.counters.senders_evicted.saturating_add(1);
             }
         }
-        let row = self.senders.entry(sender).or_default();
-        row.last_touch = clock;
-        row.max_protocol_version = row.max_protocol_version.max(protocol_version);
+        let mut row = SenderLaneEntry {
+            max_protocol_version: protocol_version,
+            last_touch: clock,
+            ..SenderLaneEntry::default()
+        };
         match lane {
-            DmArrivalLane::Inbox => row.inbox_payloads = row.inbox_payloads.saturating_add(1),
-            DmArrivalLane::Bus => row.bus_payloads = row.bus_payloads.saturating_add(1),
+            DmArrivalLane::Inbox => row.inbox_payloads = 1,
+            DmArrivalLane::Bus => row.bus_payloads = 1,
         }
+        self.senders.insert(sender, row);
+        self.sender_lru.insert((clock, sender));
     }
 
     /// Finalise and drop one entry: a pending bus-only DM is settled first
@@ -200,6 +223,7 @@ impl Inner {
         let Some(entry) = self.entries.remove(key) else {
             return;
         };
+        self.entry_lru.remove(&entry.lru_key(*key));
         self.bus_and_inbox_counted.remove(key);
         self.counters.entries_evicted = self.counters.entries_evicted.saturating_add(1);
         if entry.pending_bus_only() {
@@ -219,16 +243,13 @@ impl Inner {
         if self.entries.len() < LEGACY_BUS_TRACKED_DM_CAP {
             return;
         }
-        // Prefer dropping entries that are not pending bus-only results,
-        // stalest first; otherwise drop the stalest pending entry.
-        let victim = self
-            .entries
-            .iter()
-            .filter(|(_, e)| !e.pending_bus_only())
-            .min_by_key(|(_, e)| e.last_touch)
-            .or_else(|| self.entries.iter().min_by_key(|(_, e)| e.last_touch))
-            .map(|(k, _)| *k);
-        if let Some(key) = victim {
+        // `entry_lru` orders non-pending entries before pending bus-only
+        // entries, stalest first within each class.
+        if let Some((_, _, sender_agent_id, request_id)) = self.entry_lru.first().copied() {
+            let key = DedupeKey {
+                sender_agent_id,
+                request_id,
+            };
             self.evict(&key);
         }
     }
@@ -369,12 +390,15 @@ impl LegacyBusDeliveryTracker {
 
         if !inner.entries.contains_key(&key) {
             inner.make_room_for_entry(now, window);
-            inner
-                .entries
-                .insert(key, DmLaneEntry::new(key.sender_agent_id, clock));
+            let entry = DmLaneEntry::new(key.sender_agent_id, clock);
+            let lru = entry.lru_key(key);
+            inner.entries.insert(key, entry);
+            inner.entry_lru.insert(lru);
         }
         let mut newly_both_lanes = false;
+        let mut lru_update = None;
         if let Some(entry) = inner.entries.get_mut(&key) {
+            let old_lru = entry.lru_key(key);
             entry.last_touch = clock;
             match lane {
                 DmArrivalLane::Bus => {
@@ -389,10 +413,19 @@ impl LegacyBusDeliveryTracker {
                 DmArrivalLane::Inbox => {
                     if !entry.seen_inbox {
                         entry.seen_inbox = true;
-                        newly_both_lanes = entry.completed && entry.completed_on_bus;
+                        newly_both_lanes =
+                            entry.completed && entry.completed_on_bus && !entry.settled;
                     }
                 }
             }
+            let new_lru = entry.lru_key(key);
+            if new_lru != old_lru {
+                lru_update = Some((old_lru, new_lru));
+            }
+        }
+        if let Some((old_lru, new_lru)) = lru_update {
+            inner.entry_lru.remove(&old_lru);
+            inner.entry_lru.insert(new_lru);
         }
         if newly_both_lanes && !inner.bus_and_inbox_counted.contains(&key) {
             inner.bus_and_inbox_counted.insert(key);
@@ -416,45 +449,59 @@ impl LegacyBusDeliveryTracker {
             let mut entry = DmLaneEntry::new(key.sender_agent_id, clock);
             entry.seen_inbox = lane == DmArrivalLane::Inbox;
             entry.seen_bus = lane == DmArrivalLane::Bus;
+            let lru = entry.lru_key(key);
             inner.entries.insert(key, entry);
+            inner.entry_lru.insert(lru);
         }
-        let Some(entry) = inner.entries.get_mut(&key) else {
+        let (old_lru, new_lru, first_completion) = {
+            let Some(entry) = inner.entries.get_mut(&key) else {
+                return;
+            };
+            let old_lru = entry.lru_key(key);
+            entry.last_touch = clock;
+            let first = if entry.completed {
+                None
+            } else {
+                entry.completed = true;
+                match lane {
+                    DmArrivalLane::Inbox => {
+                        entry.seen_inbox = true;
+                        Some((false, entry.seen_bus, entry.sender))
+                    }
+                    DmArrivalLane::Bus => {
+                        entry.seen_bus = true;
+                        entry.completed_on_bus = true;
+                        Some((true, entry.seen_inbox, entry.sender))
+                    }
+                }
+            };
+            (old_lru, entry.lru_key(key), first)
+        };
+        if new_lru != old_lru {
+            inner.entry_lru.remove(&old_lru);
+            inner.entry_lru.insert(new_lru);
+        }
+        let Some((on_bus, other_lane_seen, sender)) = first_completion else {
             return;
         };
-        entry.last_touch = clock;
-        if entry.completed {
-            return;
-        }
-        entry.completed = true;
-        match lane {
-            DmArrivalLane::Inbox => {
-                entry.seen_inbox = true;
-                let seen_bus = entry.seen_bus;
-                inner.counters.completed_on_inbox =
-                    inner.counters.completed_on_inbox.saturating_add(1);
-                if seen_bus && !inner.bus_and_inbox_counted.contains(&key) {
+        if !on_bus {
+            inner.counters.completed_on_inbox = inner.counters.completed_on_inbox.saturating_add(1);
+            if other_lane_seen && !inner.bus_and_inbox_counted.contains(&key) {
+                inner.bus_and_inbox_counted.insert(key);
+                inner.counters.bus_and_inbox = inner.counters.bus_and_inbox.saturating_add(1);
+            }
+        } else {
+            inner.counters.completed_on_bus = inner.counters.completed_on_bus.saturating_add(1);
+            if let Some(row) = inner.senders.get_mut(&sender) {
+                row.bus_completed = row.bus_completed.saturating_add(1);
+            }
+            if other_lane_seen {
+                if !inner.bus_and_inbox_counted.contains(&key) {
                     inner.bus_and_inbox_counted.insert(key);
                     inner.counters.bus_and_inbox = inner.counters.bus_and_inbox.saturating_add(1);
                 }
-            }
-            DmArrivalLane::Bus => {
-                entry.seen_bus = true;
-                entry.completed_on_bus = true;
-                let seen_inbox = entry.seen_inbox;
-                let sender = entry.sender;
-                inner.counters.completed_on_bus = inner.counters.completed_on_bus.saturating_add(1);
-                if let Some(row) = inner.senders.get_mut(&sender) {
-                    row.bus_completed = row.bus_completed.saturating_add(1);
-                }
-                if seen_inbox {
-                    if !inner.bus_and_inbox_counted.contains(&key) {
-                        inner.bus_and_inbox_counted.insert(key);
-                        inner.counters.bus_and_inbox =
-                            inner.counters.bus_and_inbox.saturating_add(1);
-                    }
-                } else {
-                    inner.pending_settle.push_back((now, key));
-                }
+            } else {
+                inner.pending_settle.push_back((now, key));
             }
         }
     }
@@ -666,6 +713,104 @@ mod tests {
         // and stays pending until its settle window elapses.
         assert_eq!(s.bus_completed_evicted_unsettled, 0, "{s:?}");
         assert_eq!(s.bus_completed_unsettled, 1, "{s:?}");
+    }
+
+    #[test]
+    fn post_settle_inbox_copy_does_not_double_count_bus_and_inbox() {
+        let t = tracker(ZERO);
+        t.observe_payload(key(1, 1), DmArrivalLane::Bus, 1);
+        t.record_completion(key(1, 1), DmArrivalLane::Bus);
+        let settled = t.snapshot();
+        assert_eq!(settled.bus_only_settled, 1, "{settled:?}");
+        assert_eq!(settled.bus_and_inbox, 0, "{settled:?}");
+
+        t.observe_payload(key(1, 1), DmArrivalLane::Inbox, 2);
+        let after = t.snapshot();
+        assert_eq!(after.bus_only_settled, 1, "{after:?}");
+        assert_eq!(after.bus_and_inbox, 0, "{after:?}");
+        assert_eq!(after.payload_copies_inbox, 1, "{after:?}");
+        assert_eq!(after.bus_completed_unsettled, 0, "{after:?}");
+
+        // Without an intermediate snapshot, observe_payload settles due
+        // entries before applying the late inbox copy.
+        t.observe_payload(key(2, 1), DmArrivalLane::Bus, 1);
+        t.record_completion(key(2, 1), DmArrivalLane::Bus);
+        t.observe_payload(key(2, 1), DmArrivalLane::Inbox, 2);
+        let direct = t.snapshot();
+        assert_eq!(direct.bus_only_settled, 2, "{direct:?}");
+        assert_eq!(direct.bus_and_inbox, 0, "{direct:?}");
+    }
+
+    #[test]
+    fn sender_table_lru_evicts_stalest_sender_at_cap() {
+        let t = tracker(LONG);
+        let sender_id = |i: usize| -> [u8; 32] {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            id
+        };
+        for i in 0..LEGACY_BUS_TRACKED_SENDER_CAP {
+            let k = DedupeKey {
+                sender_agent_id: sender_id(i),
+                request_id: [1; 16],
+            };
+            t.observe_payload(k, DmArrivalLane::Bus, 1);
+        }
+        // Refresh sender 0 so sender 1 becomes the least recently used.
+        t.observe_payload(
+            DedupeKey {
+                sender_agent_id: sender_id(0),
+                request_id: [2; 16],
+            },
+            DmArrivalLane::Bus,
+            1,
+        );
+        t.observe_payload(
+            DedupeKey {
+                sender_agent_id: sender_id(LEGACY_BUS_TRACKED_SENDER_CAP),
+                request_id: [1; 16],
+            },
+            DmArrivalLane::Bus,
+            1,
+        );
+        let s = t.snapshot();
+        assert_eq!(s.senders_evicted, 1, "{s:?}");
+        assert_eq!(s.tracked_senders, LEGACY_BUS_TRACKED_SENDER_CAP, "{s:?}");
+        let inner = t.lock();
+        assert!(inner.senders.contains_key(&sender_id(0)));
+        assert!(!inner.senders.contains_key(&sender_id(1)));
+        assert!(inner
+            .senders
+            .contains_key(&sender_id(LEGACY_BUS_TRACKED_SENDER_CAP)));
+        assert_eq!(inner.sender_lru.len(), inner.senders.len());
+    }
+
+    #[test]
+    fn entry_table_lru_evicts_stalest_pending_when_all_pending() {
+        let t = tracker(LONG);
+        let dm_key = |i: usize| DedupeKey {
+            sender_agent_id: [5; 32],
+            request_id: (i as u128).to_be_bytes(),
+        };
+        for i in 0..LEGACY_BUS_TRACKED_DM_CAP {
+            let k = dm_key(i);
+            t.observe_payload(k, DmArrivalLane::Bus, 1);
+            t.record_completion(k, DmArrivalLane::Bus);
+        }
+        // Touch entry 0 so entry 1 is the stalest pending entry.
+        t.observe_payload(dm_key(0), DmArrivalLane::Bus, 1);
+        let overflow = dm_key(LEGACY_BUS_TRACKED_DM_CAP);
+        t.observe_payload(overflow, DmArrivalLane::Inbox, 2);
+
+        let s = t.snapshot();
+        assert_eq!(s.entries_evicted, 1, "{s:?}");
+        assert_eq!(s.bus_completed_evicted_unsettled, 1, "{s:?}");
+        assert_eq!(s.bus_only_settled, 1, "{s:?}");
+        assert_eq!(s.tracked_dms, LEGACY_BUS_TRACKED_DM_CAP, "{s:?}");
+        let inner = t.lock();
+        assert!(inner.entries.contains_key(&dm_key(0)));
+        assert!(!inner.entries.contains_key(&dm_key(1)));
+        assert_eq!(inner.entry_lru.len(), inner.entries.len());
     }
 
     #[test]
