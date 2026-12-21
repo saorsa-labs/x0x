@@ -1546,11 +1546,20 @@ fn direct_receipt_body(
 }
 
 /// #1109: overlay the durable outbox's answer (`queued`, `expired`,
-/// `failed` with `error`) on a receipt body.
-fn apply_queued_receipt(body: &mut serde_json::Value, receipt: DirectSendReceipt) {
+/// `failed` with `error` and optional policy `reason` / `hint`) on a receipt body.
+pub(super) fn apply_queued_receipt(body: &mut serde_json::Value, receipt: DirectSendReceipt) {
     body["status"] = serde_json::json!(receipt.status);
+    let is_recipient_rejected = receipt.error.as_deref() == Some("recipient_rejected");
     if let Some(error) = receipt.error {
         body["error"] = serde_json::json!(error);
+    }
+    if let Some(reason) = receipt.reason {
+        if is_recipient_rejected {
+            if let Some(hint) = recipient_rejected_hint(&reason) {
+                body["hint"] = serde_json::json!(hint);
+            }
+        }
+        body["reason"] = serde_json::json!(reason);
     }
     if let Some(digest) = receipt.payload_digest {
         body["payload_digest"] = serde_json::json!(hex::encode(digest));

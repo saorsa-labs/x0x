@@ -281,6 +281,17 @@ impl CapabilityRegistry {
     /// Bit 28, the next free bit.
     pub const OWNER_RIDER_DM_V1: u64 = 1 << 28;
 
+    /// #2477 (David's ruling of 21 Dec 2026: capability bit 29): understands
+    /// the private per-peer certificate disclosure
+    /// (`x0x-cert-disclosure-v1\0`,
+    /// [`x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX`]). An old
+    /// receiver would show the payload as an ordinary DM, so a sender must
+    /// see this bit before sending. Bit 29, the next free bit. ROUTE-GATED:
+    /// [`Self::current`] leaves it out, and [`Self::advertised`] adds it
+    /// only when the disclosure route is registered, so a daemon that does
+    /// not yet consume disclosures never invites one.
+    pub const CERT_DISCLOSURE_V1: u64 = 1 << 29;
+
     /// The routes supported by every receiver of this release.
     /// Route-gated bits (`grant_revocation_push_v1`,
     /// `join_request_outcome_v1`, `join_request_head_v1`, `data_read_v1`,
@@ -350,6 +361,8 @@ impl CapabilityRegistry {
                 has_leaf_filter = true;
             } else if prefix == crate::leaf_protocol::LEAF_LIGHTPUSH_PREFIX {
                 has_leaf_lightpush = true;
+            } else if prefix == x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX {
+                registry.bits |= Self::CERT_DISCLOSURE_V1;
             }
         }
         if has_v4_envelope && has_v4_batch {
@@ -421,6 +434,8 @@ impl CapabilityRegistry {
             Some((Self::DATA_WRITE_V1, "data_write_v1"))
         } else if payload.starts_with(OWNER_RIDER_DM_PREFIX) {
             Some((Self::OWNER_RIDER_DM_V1, OWNER_RIDER_DM_CAPABILITY_NAME))
+        } else if payload.starts_with(x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX) {
+            Some((Self::CERT_DISCLOSURE_V1, "cert_disclosure_v1"))
         } else {
             None
         }
@@ -5541,5 +5556,57 @@ mod tests {
         let v1_caps = DmCapabilities::v1_gossip_ready(vec![1; 1184]);
         assert_eq!(v1_caps.max_protocol_version, DM_PROTOCOL_V1);
         assert!(!v1_caps.supports_durable_app_ack());
+    }
+}
+
+#[cfg(test)]
+mod cert_disclosure_capability_tests {
+    use super::*;
+    use x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX;
+
+    /// #2477: bit 29 is route-gated. It is not in `current()`, and
+    /// `advertised()` sets it only when the disclosure route is registered.
+    #[test]
+    fn cert_disclosure_bit_29_is_route_gated() {
+        assert_eq!(CapabilityRegistry::CERT_DISCLOSURE_V1, 1 << 29);
+        assert!(!CapabilityRegistry::current().supports(CapabilityRegistry::CERT_DISCLOSURE_V1));
+        let no_routes: [&[u8]; 0] = [];
+        assert!(!CapabilityRegistry::advertised(no_routes)
+            .supports(CapabilityRegistry::CERT_DISCLOSURE_V1));
+        assert!(!CapabilityRegistry::advertised([OWNER_RIDER_DM_PREFIX])
+            .supports(CapabilityRegistry::CERT_DISCLOSURE_V1));
+        let with_route = CapabilityRegistry::advertised([CERT_DISCLOSURE_V1_PREFIX]);
+        assert!(with_route.supports(CapabilityRegistry::CERT_DISCLOSURE_V1));
+        // The route gate adds only bit 29 on top of `current()`.
+        assert_eq!(
+            with_route.bits,
+            CapabilityRegistry::current().bits | CapabilityRegistry::CERT_DISCLOSURE_V1
+        );
+        // Other route-gated bits do not turn bit 29 on.
+        assert!(!CapabilityRegistry::advertised([
+            crate::revocation_push::GRANT_REVOCATION_PUSH_PREFIX
+        ])
+        .supports(CapabilityRegistry::CERT_DISCLOSURE_V1));
+    }
+
+    /// #2477: a disclosure payload requires `cert_disclosure_v1`.
+    #[test]
+    fn cert_disclosure_payload_requires_bit_29() {
+        let payload = [CERT_DISCLOSURE_V1_PREFIX, &[0u8; 8]].concat();
+        assert_eq!(
+            CapabilityRegistry::required_for_payload(&payload),
+            Some((CapabilityRegistry::CERT_DISCLOSURE_V1, "cert_disclosure_v1"))
+        );
+        assert!(matches!(
+            CapabilityRegistry::current().require_payload(&payload),
+            Err(DmError::RecipientUpgradeRequired {
+                capability: "cert_disclosure_v1"
+            })
+        ));
+        CapabilityRegistry::advertised([CERT_DISCLOSURE_V1_PREFIX])
+            .require_payload(&payload)
+            .expect("a receiver with the disclosure route accepts the payload");
+        // An ordinary DM is unaffected.
+        assert_eq!(CapabilityRegistry::required_for_payload(b"hello"), None);
     }
 }

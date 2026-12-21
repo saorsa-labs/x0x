@@ -489,7 +489,7 @@ fn doctor_fallback_without_x0xd() {
         port_file.display()
     );
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn assert_supervisor_json(supervisor: &serde_json::Value) {
         assert_eq!(
             supervisor,
@@ -519,7 +519,7 @@ fn doctor_fallback_without_x0xd() {
         );
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn assert_supervisor_text_line(line: &str) {
         assert!(
             !line.contains('\n'),
@@ -541,6 +541,33 @@ fn doctor_fallback_without_x0xd() {
         assert!(
             !suffix.is_empty(),
             "supervisor detail must be non-empty: {line:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_supervisor_json(supervisor: &serde_json::Value) {
+        assert_eq!(supervisor["status"], "ok", "{supervisor}");
+        let detail = supervisor["detail"].as_str().unwrap_or("");
+        assert!(
+            detail == "no x0xd LaunchAgent installed"
+                || detail.starts_with("no x0xd LaunchAgent installed;")
+                || detail.starts_with("skipped:"),
+            "unexpected macOS supervisor detail: {supervisor}"
+        );
+        assert!(supervisor["evidence"].is_object() || supervisor["evidence"].is_null());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_supervisor_text_line(line: &str) {
+        assert!(
+            !line.contains('\n'),
+            "unexpected multiline supervisor: {line:?}"
+        );
+        assert!(
+            line == "Supervisor: OK — no x0xd LaunchAgent installed"
+                || line.starts_with("Supervisor: OK — no x0xd LaunchAgent installed;")
+                || line.starts_with("Supervisor: OK — skipped:"),
+            "unexpected macOS supervisor line: {line:?}"
         );
     }
 

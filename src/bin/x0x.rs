@@ -734,6 +734,10 @@ enum Commands {
     Status,
     /// Show agent identity.
     Agent {
+        /// Include full public key material (ML-DSA and ML-KEM keys) in text
+        /// output (`--json` always includes all keys).
+        #[arg(long)]
+        keys: bool,
         #[command(subcommand)]
         sub: Option<AgentSub>,
     },
@@ -1083,7 +1087,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
         /// Omit your agent card (the recipe then looks you up by agent id).
-        #[arg(long, conflicts_with_all = ["inline_card", "card_file"])]
+        #[arg(long, conflicts_with_all = ["inline_card", "card_file", "web", "web_url"])]
         no_card: bool,
         /// Embed the (~20 KB) signed card link in the recipe instead of
         /// writing it to a file.
@@ -1092,6 +1096,14 @@ enum Commands {
         /// Where to write the signed card link (default: <data_dir>/x0x-invite-card.txt).
         #[arg(long, value_name = "PATH")]
         card_file: Option<PathBuf>,
+        /// Also print a web onboarding link (`<web-url>#<payload>`) carrying
+        /// your agent id and signed card in the URL fragment.
+        #[arg(long)]
+        web: bool,
+        /// Base URL for `--web` (overrides `X0X_ONBOARD_WEB_URL`; must be
+        /// `https://`, `http://localhost`, or `http://127.0.0.1` with no `#`).
+        #[arg(long, value_name = "URL", requires = "web")]
+        web_url: Option<String>,
     },
     /// Manage connect/exec ACL entries over the TOML floor (ADR-0070;
     /// durable API token only).
@@ -4368,62 +4380,72 @@ async fn run(
         },
         Commands::Health => commands::network::health(&client).await,
         Commands::Status => commands::network::status(&client).await,
-        Commands::Agent { sub } => match sub {
-            None => commands::identity::agent(&client).await,
-            Some(AgentSub::UserId) => commands::identity::user_id(&client).await,
-            Some(AgentSub::Card {
-                display_name,
-                include_groups,
-                include_local_addresses,
-                include_stores,
-                no_addresses,
-                verbose,
-            }) => {
-                commands::identity::card(
-                    &client,
-                    display_name.as_deref(),
+        Commands::Agent { keys, sub } => {
+            if sub.is_some() && keys {
+                anyhow::bail!("--keys applies only to `x0x agent`, not subcommands");
+            }
+            match sub {
+                None => commands::identity::agent(&client, keys).await,
+                Some(AgentSub::UserId) => commands::identity::user_id(&client).await,
+                Some(AgentSub::Card {
+                    display_name,
                     include_groups,
                     include_local_addresses,
                     include_stores,
                     no_addresses,
                     verbose,
-                )
-                .await
-            }
-            Some(AgentSub::Introduction { peer }) => {
-                commands::identity::introduction(&client, peer.as_deref()).await
-            }
-            Some(AgentSub::Import { card, trust }) => {
-                commands::identity::import_card(&client, &card, Some(trust.as_str())).await
-            }
-            Some(AgentSub::Sign {
-                file,
-                payload_b64,
-                context,
-            }) => {
-                commands::identity::sign(&client, file.as_deref(), payload_b64.as_deref(), &context)
+                }) => {
+                    commands::identity::card(
+                        &client,
+                        display_name.as_deref(),
+                        include_groups,
+                        include_local_addresses,
+                        include_stores,
+                        no_addresses,
+                        verbose,
+                    )
                     .await
+                }
+                Some(AgentSub::Introduction { peer }) => {
+                    commands::identity::introduction(&client, peer.as_deref()).await
+                }
+                Some(AgentSub::Import { card, trust }) => {
+                    commands::identity::import_card(&client, &card, Some(trust.as_str())).await
+                }
+                Some(AgentSub::Sign {
+                    file,
+                    payload_b64,
+                    context,
+                }) => {
+                    commands::identity::sign(
+                        &client,
+                        file.as_deref(),
+                        payload_b64.as_deref(),
+                        &context,
+                    )
+                    .await
+                }
+                Some(AgentSub::Verify {
+                    file,
+                    payload_b64,
+                    signature_b64,
+                    public_key_b64,
+                    context,
+                    algorithm,
+                }) => {
+                    commands::identity::verify(
+                        &client,
+                        file.as_deref(),
+                        payload_b64.as_deref(),
+                        &signature_b64,
+                        &public_key_b64,
+                        &context,
+                        algorithm.as_deref(),
+                    )
+                    .await
+                }
             }
-            Some(AgentSub::Verify {
-                file,
-                payload_b64,
-                signature_b64,
-                public_key_b64,
-                context,
-                algorithm,
-            }) => {
-                commands::identity::verify(
-                    &client,
-                    file.as_deref(),
-                    payload_b64.as_deref(),
-                    &signature_b64,
-                    &public_key_b64,
-                    &context,
-                    algorithm.as_deref(),
-                )
-                .await
-            }
-        },
+        }
         Commands::Announce {
             include_user,
             consent,
@@ -5507,6 +5529,8 @@ async fn run(
             no_card,
             inline_card,
             card_file,
+            web,
+            web_url,
         } => {
             let card = if no_card {
                 commands::onboard::CardDelivery::Lookup
@@ -5515,7 +5539,8 @@ async fn run(
             } else {
                 commands::onboard::CardDelivery::File(card_file)
             };
-            commands::onboard::run(&client, json, card).await
+            let web_opts = web.then_some(commands::onboard::WebOptions { web_url });
+            commands::onboard::run_with_options(&client, json, card, web_opts).await
         }
         Commands::Harness { sub } => match sub {
             HarnessSub::Enrol(args) => {
@@ -7434,6 +7459,47 @@ mod tests {
     }
 
     #[test]
+    fn agent_command_parses_keys_json_and_card_subcommand() -> anyhow::Result<()> {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| -> anyhow::Result<()> {
+                let cli = Cli::try_parse_from(["x0x", "agent"])?;
+                let Commands::Agent { keys, sub } = cli.command else {
+                    anyhow::bail!("expected agent");
+                };
+                assert!(!keys);
+                assert!(sub.is_none());
+                assert!(!cli.json);
+
+                let cli = Cli::try_parse_from(["x0x", "agent", "--keys"])?;
+                let Commands::Agent { keys, sub } = cli.command else {
+                    anyhow::bail!("expected agent");
+                };
+                assert!(keys);
+                assert!(sub.is_none());
+
+                let cli = Cli::try_parse_from(["x0x", "agent", "--json"])?;
+                let Commands::Agent { keys, sub } = cli.command else {
+                    anyhow::bail!("expected agent");
+                };
+                assert!(!keys);
+                assert!(sub.is_none());
+                assert!(cli.json);
+
+                let cli = Cli::try_parse_from(["x0x", "agent", "card"])?;
+                let Commands::Agent { keys, sub } = cli.command else {
+                    anyhow::bail!("expected agent");
+                };
+                assert!(!keys);
+                assert!(matches!(sub, Some(AgentSub::Card { .. })));
+                Ok(())
+            })
+            .map_err(|e| anyhow::anyhow!("spawn test thread: {e}"))?
+            .join()
+            .map_err(|_| anyhow::anyhow!("test thread panicked"))?
+    }
+
+    #[test]
     fn bare_ws_alias_parses_without_nested_subcommand() -> anyhow::Result<()> {
         let cli = Cli::try_parse_from(["x0x", "ws"])?;
         match cli.command {
@@ -8306,5 +8372,69 @@ mod tests {
             missing_daemon.is_err(),
             "daemon_agent_id must remain required when --to-rider is set"
         );
+    }
+
+    #[test]
+    fn onboard_parses_web_flags_and_rejects_invalid_combinations() {
+        with_cli_stack(|| {
+            let plain = Cli::try_parse_from(["x0x", "onboard"]).expect("plain onboard");
+            match plain.command {
+                Commands::Onboard {
+                    web: false,
+                    web_url: None,
+                    ..
+                } => {}
+                _ => panic!("expected plain Commands::Onboard"),
+            }
+
+            let with_web = Cli::try_parse_from(["x0x", "onboard", "--web"]).expect("onboard --web");
+            match with_web.command {
+                Commands::Onboard {
+                    web: true,
+                    web_url: None,
+                    ..
+                } => {}
+                _ => panic!("expected Commands::Onboard with web=true"),
+            }
+
+            let with_url = Cli::try_parse_from([
+                "x0x",
+                "onboard",
+                "--web",
+                "--web-url",
+                "https://example.com/onboard",
+                "--json",
+            ])
+            .expect("onboard --web --web-url --json");
+            match with_url.command {
+                Commands::Onboard {
+                    json: true,
+                    web: true,
+                    web_url: Some(url),
+                    ..
+                } => assert_eq!(url, "https://example.com/onboard"),
+                _ => panic!("expected Commands::Onboard with web_url and json"),
+            }
+
+            match Cli::try_parse_from([
+                "x0x",
+                "onboard",
+                "--web-url",
+                "https://example.com/onboard",
+            ]) {
+                Err(e) => assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument),
+                Ok(_) => panic!("--web-url without --web must be refused"),
+            }
+
+            match Cli::try_parse_from(["x0x", "onboard", "--web", "--no-card"]) {
+                Err(e) => assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict),
+                Ok(_) => panic!("--web with --no-card must be refused"),
+            }
+
+            assert!(
+                Cli::try_parse_from(["x0x", "group", "invite", "g1", "--web"]).is_err(),
+                "`x0x group invite` must not accept --web"
+            );
+        });
     }
 }

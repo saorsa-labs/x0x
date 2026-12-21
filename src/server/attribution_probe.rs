@@ -376,7 +376,8 @@ mod tests {
         use axum::Json;
 
         let (state, _dir) = secure_endpoint_test_state().await.expect("state");
-        let target = AgentKeypair::generate().expect("target").agent_id();
+        let target_kp = AgentKeypair::generate().expect("target");
+        let target = target_kp.agent_id();
         let machine = crate::identity::MachineId([0x11; 32]);
         state
             .contacts
@@ -396,11 +397,12 @@ mod tests {
             1,
         )
         .await;
-        let card = crate::groups::card::AgentCard::new(
+        let mut card = crate::groups::card::AgentCard::new(
             "Ada".to_string(),
             &target,
             &hex::encode([0x11u8; 32]),
         );
+        card.sign(&target_kp).expect("sign card");
         let req: ImportCardRequest = serde_json::from_value(serde_json::json!({
             "card": card.to_link(),
             "trust_level": "trusted"
