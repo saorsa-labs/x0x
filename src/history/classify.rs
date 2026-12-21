@@ -304,6 +304,14 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
             DmPayloadClass::Ephemeral,
         );
     }
+    // #2477: a private per-peer certificate disclosure is identity control
+    // traffic consumed by its typed route, never a user DM.
+    if x0x_identity::cert_disclosure::decode_disclosure(payload).is_ok() {
+        return (
+            DmContentClassification::protocol("protocol/cert_disclosure"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
 
     if crate::dm::decode_owner_rider_dm_envelope(payload).is_ok() {
         return (
@@ -1252,6 +1260,16 @@ mod tests {
         }
         .encode()
         .expect("encode leaf lightpush");
+        let cert_disclosure = x0x_identity::cert_disclosure::encode_disclosure(
+            &x0x_identity::cert_disclosure::CertDisclosureV1 {
+                user_id: [1; 32],
+                certificate: vec![2; 64],
+                audience: [3; 32],
+                disclosed_at_ms: 1,
+                agent_signature: vec![4; x0x_identity::cert_disclosure::CERT_DISCLOSURE_SIG_BYTES],
+            },
+        )
+        .expect("encode cert disclosure");
 
         let mut gui_req = crate::gui::remote::SHOW_REQUEST_PREFIX.to_vec();
         gui_req.extend_from_slice(&[1, 2, 3]);
@@ -1363,6 +1381,12 @@ mod tests {
             ),
             (LEAF_FILTER_PREFIX, leaf_filter, "protocol/leaf", true),
             (LEAF_LIGHTPUSH_PREFIX, leaf_lightpush, "protocol/leaf", true),
+            (
+                x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX,
+                cert_disclosure,
+                "protocol/cert_disclosure",
+                true,
+            ),
         ];
 
         for prefix in PRODUCTION_TYPED_DM_PREFIXES {
