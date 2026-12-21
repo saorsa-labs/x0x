@@ -112,6 +112,10 @@ pub async fn run(
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
     }
+    // #2666: every progress and summary line is written before setup
+    // returns, whatever stdout is (console, pipe, or SSH channel).
+    std::io::stdout().flush()?;
+    std::io::stderr().flush()?;
     Ok(())
 }
 

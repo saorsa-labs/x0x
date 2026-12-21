@@ -1,0 +1,22 @@
+# #2665: link the Microsoft C runtime statically into Windows MSVC builds.
+#
+# By default the MSVC targets link the C runtime dynamically, so x0x.exe and
+# x0xd.exe import VCRUNTIME140.dll. That DLL comes from the Visual C++
+# redistributable, which a fresh Windows install does not always have, and
+# without it the exe exits with 0xC0000135 (STATUS_DLL_NOT_FOUND) and prints
+# nothing. With crt-static the runtime is linked in, so the released exes run
+# on a clean Windows machine.
+#
+# The C dependencies (aws-lc-sys, libsqlite3-sys, and the cc crate used by
+# ring, blake3 and others) read this target feature and compile their C code
+# with the static runtime (/MT) too, so the runtimes are not mixed.
+#
+# Note: a RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS environment variable replaces
+# these flags. The Windows CI job and the release and build workflows check
+# the import tables of the built exes, so such an override fails the build
+# instead of shipping binaries that need the redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
