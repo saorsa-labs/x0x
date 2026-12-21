@@ -308,16 +308,18 @@ pub struct PubSubStats {
     pub incoming_withheld: AtomicU64,
     /// Messages successfully handed to a local subscriber channel.
     pub delivered_to_subscriber: AtomicU64,
-    /// Subscriber channel was full and got dropped to isolate the dispatcher
-    /// from a slow local consumer (for example a stuck SSE client path).
+    /// Messages dropped because a subscriber channel was full (the subscriber
+    /// itself is kept), isolating the dispatcher from a slow local consumer.
     pub slow_subscriber_dropped: AtomicU64,
-    /// A **decoded message** could not be handed to its subscriber: the channel
-    /// was closed, or the message was discarded by slow-consumer isolation.
+    slow_subscriber_logged_at_ms: AtomicU64,
+    /// A **decoded message** could not be handed to its subscriber because the
+    /// channel was closed (`TrySendError::Closed`).
     ///
     /// Every increment here is paired with an `incoming_decoded` increment,
     /// which is what makes it valid to subtract from `incoming_decoded` in
-    /// `decode_to_delivery_drops`. Ending a subscription is NOT counted here —
-    /// that is `subscriber_task_ended`.
+    /// `decode_to_delivery_drops`. Full-channel drops are excluded so they
+    /// surface in `decode_to_delivery_drops`, and ending a subscription is
+    /// counted in `subscriber_task_ended`.
     pub subscriber_channel_closed: AtomicU64,
     /// Subscription forwarding tasks that ended because the receiver was
     /// dropped while no message was in flight (the `tx.closed()` arm).
@@ -1350,17 +1352,18 @@ fn deliver_copied_notification(
                 index += 1;
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
-                stats
+                let dropped = stats
                     .slow_subscriber_dropped
-                    .fetch_add(1, Ordering::Relaxed);
-                stats
-                    .subscriber_channel_closed
-                    .fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
-                    topic = %sub_topic,
-                    "[4/6 pubsub] subscriber channel full — dropping slow subscriber"
-                );
-                senders.remove(index);
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if sender_refusal_log_due(&stats.slow_subscriber_logged_at_ms) {
+                    tracing::warn!(
+                        topic = %sub_topic,
+                        slow_subscriber_dropped = dropped,
+                        "[4/6 pubsub] subscriber channel full — dropping message, keeping subscriber"
+                    );
+                }
+                index += 1;
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 stats
@@ -11250,6 +11253,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_subscriber_channel_drops_message_keeps_subscriber_and_removes_closed() {
+        let stats = Arc::new(PubSubStats::default());
+        let slot = TopicDelivery::new(Arc::clone(&stats));
+        let (lagging_tx, mut lagging_rx) = mpsc::channel(2);
+        let (lagging_id, _) = slot.insert(lagging_tx, false);
+
+        let make_notification = |payload: &'static [u8]| {
+            PubSubNotification::bare(PubSubMessage {
+                topic: "lagging-topic".to_string(),
+                payload: Bytes::from_static(payload),
+                sender: Some(AgentId([7u8; 32])),
+                sender_public_key: None,
+                verified: true,
+                trust_level: None,
+                raw_envelope: None,
+            })
+        };
+
+        for payload in [&b"m1"[..], &b"m2"[..]] {
+            let recipients = established_recipient_ids(&slot);
+            let delivered = deliver_copied_notification(
+                &slot,
+                &stats,
+                "lagging-topic",
+                &make_notification(payload),
+                &recipients,
+            );
+            assert_eq!(delivered, 1);
+        }
+
+        let recipients = established_recipient_ids(&slot);
+        let delivered = deliver_copied_notification(
+            &slot,
+            &stats,
+            "lagging-topic",
+            &make_notification(b"m3-dropped"),
+            &recipients,
+        );
+        assert_eq!(delivered, 0);
+        assert_eq!(established_recipient_ids(&slot), vec![lagging_id]);
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.incoming_decoded, 3);
+        assert_eq!(snap.delivered_to_subscriber, 2);
+        assert_eq!(snap.slow_subscriber_dropped, 1);
+        assert_eq!(snap.subscriber_channel_closed, 0);
+        assert_eq!(snap.decode_to_delivery_drops, 1);
+
+        assert_eq!(
+            lagging_rx.recv().await.expect("m1").message.payload,
+            Bytes::from_static(b"m1")
+        );
+        assert_eq!(
+            lagging_rx.recv().await.expect("m2").message.payload,
+            Bytes::from_static(b"m2")
+        );
+        assert!(matches!(
+            lagging_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let recipients = established_recipient_ids(&slot);
+        let delivered = deliver_copied_notification(
+            &slot,
+            &stats,
+            "lagging-topic",
+            &make_notification(b"m4-after-drain"),
+            &recipients,
+        );
+        assert_eq!(delivered, 1);
+        assert_eq!(
+            lagging_rx.recv().await.expect("m4").message.payload,
+            Bytes::from_static(b"m4-after-drain")
+        );
+
+        let (closed_tx, closed_rx) = mpsc::channel(2);
+        let (closed_id, _) = slot.insert(closed_tx, false);
+        drop(closed_rx);
+        assert_eq!(
+            established_recipient_ids(&slot),
+            vec![lagging_id, closed_id]
+        );
+
+        let recipients = established_recipient_ids(&slot);
+        let delivered = deliver_copied_notification(
+            &slot,
+            &stats,
+            "lagging-topic",
+            &make_notification(b"m5-mixed"),
+            &recipients,
+        );
+        assert_eq!(delivered, 1);
+        assert_eq!(established_recipient_ids(&slot), vec![lagging_id]);
+        assert_eq!(
+            lagging_rx.recv().await.expect("m5").message.payload,
+            Bytes::from_static(b"m5-mixed")
+        );
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.incoming_decoded, 6);
+        assert_eq!(snap.delivered_to_subscriber, 4);
+        assert_eq!(snap.slow_subscriber_dropped, 1);
+        assert_eq!(snap.subscriber_channel_closed, 1);
+        assert_eq!(snap.decode_to_delivery_drops, 1);
+    }
+
+    #[tokio::test]
     #[ignore = "stress: publishes 100k messages to prove slow-subscriber isolation"]
     async fn test_slow_subscriber_isolated_at_100k_messages() {
         use tokio::time::{timeout, Duration};
@@ -11307,11 +11417,15 @@ mod tests {
         );
         assert!(
             stats.slow_subscriber_dropped >= 1,
-            "slow subscriber should be dropped once its 10k buffer fills"
+            "messages for slow subscriber should be dropped once its 10k buffer fills"
         );
-        assert!(
-            stats.subscriber_channel_closed >= 1,
-            "slow subscriber drop should be accounted as closed for delivery deltas"
+        assert_eq!(
+            stats.subscriber_channel_closed, 0,
+            "slow subscriber must not be closed or removed when its buffer fills"
+        );
+        assert_eq!(
+            stats.decode_to_delivery_drops, stats.slow_subscriber_dropped as i64,
+            "full-channel message drops must surface in decode_to_delivery_drops"
         );
         assert_eq!(
             fast_received, MESSAGES,
