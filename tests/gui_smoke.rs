@@ -2181,3 +2181,242 @@ function makeEl(id=''){
 "#,
     );
 }
+
+/// Issue #2443: the GUI must use x0x / mootstone.com naming, not the old
+/// 'x0x communitas' title or the 'showcase application' self-description.
+#[test]
+fn gui_issue2443_branding_uses_x0x_naming() {
+    let html = x0x_gui::INDEX_HTML;
+    assert!(html.contains("<title>x0x</title>"), "document title is x0x");
+    assert!(
+        html.contains(r#"<div class="sb-logo">x0x<span>mootstone.com</span></div>"#),
+        "sidebar logo reads x0x mootstone.com"
+    );
+    let lower = html.to_lowercase();
+    assert!(
+        !lower.contains("communitas"),
+        "no 'communitas' wording left in the GUI"
+    );
+    assert!(
+        !lower.contains("showcase application"),
+        "no 'showcase application' wording left in the GUI"
+    );
+    assert!(
+        html.contains("textContent='x0x '+(h.version||'')"),
+        "status bar shows x0x plus the daemon version"
+    );
+}
+
+/// Issue #2443: newcomers get a dismissible first-run panel on the dashboard.
+#[test]
+fn gui_issue2443_first_run_panel_hooks_exist() {
+    let html = x0x_gui::INDEX_HTML;
+    for needle in [
+        "function renderFirstRunPanel()",
+        "function shouldShowFirstRun()",
+        "function dismissFirstRun()",
+        "function saveFirstRunName()",
+        "${renderFirstRunPanel()}<div id=\"h-upgrade-banner\"",
+        "id=\"first-run-panel\"",
+        "id=\"first-run-step-name\"",
+        "id=\"first-run-step-connect\"",
+        "id=\"first-run-step-message\"",
+        "id=\"first-run-dismiss\"",
+        "https://mootstone.com",
+        "const FIRST_RUN_DISMISSED_KEY='first_run_dismissed'",
+    ] {
+        assert!(
+            html.contains(needle),
+            "first-run panel hook missing: {needle}"
+        );
+    }
+}
+
+/// Issue #2443: first-run panel visibility, dismissal persistence, and the
+/// inline display-name save, exercised offline in Node.
+#[test]
+fn gui_issue2443_first_run_panel_behavior() {
+    run_gui_node_behavior(
+        "issue 2443 first-run panel check",
+        r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeClassList(){
+  const s=new Set();
+  return {add(...a){a.forEach(x=>s.add(x))},remove(...a){a.forEach(x=>s.delete(x))},
+    toggle(){return false},contains(x){return s.has(x)}};
+}
+function makeEl(id=''){
+  return {
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],classList:makeClassList(),
+    appendChild(c){this.children.push(c);return c},remove(){this.removed=true},focus(){this.focused=true},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){},scrollTop:0,scrollHeight:0,
+  };
+}
+function boot(seed){
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const store=new Map(Object.entries(seed||{}));
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const ctx=vm.createContext({
+    console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  return {ctx,els,store,getEl};
+}
+
+// 1. Fresh browser, no display name: the dashboard leads with the panel.
+{
+  const {ctx,getEl}=boot();
+  assert.equal(ctx.shouldShowFirstRun(),true,'panel offered to a newcomer');
+  const home=ctx.renderHome();
+  assert(home.startsWith('<section class="first-run" id="first-run-panel"'),'dashboard starts with the first-run panel');
+  for(const id of ['first-run-step-name','first-run-step-connect','first-run-step-message','first-run-dismiss','first-run-skip']){
+    assert(home.includes('id="'+id+'"'),'panel contains '+id);
+  }
+  assert(home.includes('https://mootstone.com'),'panel links to mootstone.com');
+  // Dismiss removes the panel and remembers it in localStorage.
+  const panel=getEl('first-run-panel');
+  ctx.dismissFirstRun();
+  assert.equal(panel.removed,true,'dismiss removes the panel element');
+  assert.equal(ctx.shouldShowFirstRun(),false,'dismissed panel stays hidden');
+  assert(!ctx.renderHome().includes('first-run-panel'),'dashboard omits a dismissed panel');
+}
+
+// 2. Dismissal survives a reload (same localStorage contents).
+{
+  const {ctx}=boot({x0x_v2_first_run_dismissed:'true'});
+  assert.equal(ctx.shouldShowFirstRun(),false,'dismissal persisted in localStorage');
+  assert(!ctx.renderHome().includes('first-run-panel'),'no panel after reload once dismissed');
+}
+
+// 3. A saved display name means the newcomer has already started: no panel.
+{
+  const {ctx}=boot({x0x_v2_display_name:'"Robin"'});
+  assert.equal(ctx.shouldShowFirstRun(),false,'named profile hides the panel');
+  const home=ctx.renderHome();
+  assert(!home.includes('first-run-panel'),'no panel for a named profile');
+  assert(home.includes('<h2>Dashboard</h2>'),'dashboard still renders');
+}
+
+// 4. Inline name save stores the trimmed name, updates the sidebar, hides the panel.
+{
+  const {ctx,getEl,store}=boot();
+  const input=getEl('first-run-name');
+  input.value='   ';
+  ctx.saveFirstRunName();
+  assert.equal(store.has('x0x_v2_display_name'),false,'blank name is not saved');
+  assert.equal(input.focused,true,'blank save refocuses the input');
+  input.value='  Robin ';
+  const panel=getEl('first-run-panel');
+  ctx.saveFirstRunName();
+  assert.equal(store.get('x0x_v2_display_name'),'"Robin"','trimmed display name saved');
+  assert.equal(getEl('sb-name').textContent,'Robin','sidebar shows the new name');
+  assert.equal(panel.removed,true,'panel closes once a name is saved');
+  assert.equal(ctx.shouldShowFirstRun(),false,'panel stays hidden after naming');
+}
+
+console.log('PASS gui_issue2443_first_run_panel_behavior');
+"#,
+    );
+}
+
+/// Issue #2443: both About-page variants (parked features shown or hidden)
+/// describe the x0x app, and neither calls it a showcase application.
+#[test]
+fn gui_issue2443_about_variants_use_x0x_naming() {
+    run_gui_node_behavior(
+        "issue 2443 About variants check",
+        r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeEl(id=''){
+  return {id,innerHTML:'',textContent:'',value:'',style:{},children:[],
+    classList:{add(){},remove(){},toggle(){return false},contains(){return false}},
+    appendChild(c){this.children.push(c);return c},remove(){},focus(){},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){}};
+}
+const els=new Map();
+const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+const store=new Map();
+const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+const ctx=vm.createContext({
+  console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+  setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+  location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+  history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+  navigator:{clipboard:{writeText:async()=>{}}},
+  matchMedia:()=>({matches:false,addEventListener(){}}),
+  document:{body:makeEl('body'),getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+    createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible'},
+  confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+  btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+});
+ctx.window=ctx;ctx.globalThis=ctx;
+vm.runInContext(script,ctx);
+for(const parked of [false,true]){
+  ctx.setShowParked(parked);
+  assert.equal(ctx.isShowParked(),parked);
+  const about=ctx.renderAbout();
+  assert(about.includes('<h1>x0x</h1>'),'About heading is x0x (parked='+parked+')');
+  assert(about.includes('This is the <strong>x0x</strong> app'),'About intro names the x0x app (parked='+parked+')');
+  assert(!about.toLowerCase().includes('showcase application'),'no showcase wording (parked='+parked+')');
+  assert(!about.toLowerCase().includes('communitas'),'no communitas wording (parked='+parked+')');
+}
+console.log('PASS gui_issue2443_about_variants_use_x0x_naming');
+"#,
+    );
+}
+
+/// Issue #2438: the sign-in overlay offers six-digit pairing, and the
+/// wording no longer calls the machine key hardware-pinned.
+#[test]
+fn gui_issue2438_pairing_overlay_and_wording() {
+    let html = x0x_gui::INDEX_HTML;
+    for needle in [
+        r#"id="pair-box""#,
+        r#"id="pair-code""#,
+        "async function startPairing()",
+        "async function pollPairing(",
+        "'/auth/pair'",
+        "'/auth/pair/claim'",
+        "x0x approve <span id=\"pair-code-cmd\">",
+        "async function recoverSessionAfter401(",
+    ] {
+        assert!(html.contains(needle), "pairing hook missing: {needle}");
+    }
+    let root = env!("CARGO_MANIFEST_DIR");
+    for file in [
+        "README.md",
+        "SKILL.md",
+        "docs/ecosystem.md",
+        "docs/identity-architecture.md",
+        "src/revocation.rs",
+        "crates/x0x-identity/src/identity.rs",
+    ] {
+        let text = std::fs::read_to_string(std::path::Path::new(root).join(file))
+            .unwrap_or_else(|e| panic!("read {file}: {e}"));
+        assert!(
+            !text.to_lowercase().contains("hardware-pinned"),
+            "{file} still calls the machine key hardware-pinned"
+        );
+        assert!(
+            text.to_lowercase().contains("per-machine key"),
+            "{file} should say per-machine key"
+        );
+    }
+}

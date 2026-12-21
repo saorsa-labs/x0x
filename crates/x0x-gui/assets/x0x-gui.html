@@ -1,5 +1,5 @@
 <!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>x0x communitas</title>
+<title>x0x</title>
 <style>
 /* ═══════════════════════════════════════════════════════════════════
    SECTION 1: RESET & CUSTOM PROPERTIES
@@ -605,6 +605,19 @@ tr:hover td{background:rgba(255,255,255,.01)}
 .session-card p{margin:0 0 12px;font-size:13px;color:var(--tx2);line-height:1.5}
 .session-card code{background:var(--bg3);padding:2px 6px;border-radius:4px;font-family:var(--mono);font-size:12px;color:var(--cy)}
 .session-card .session-err{font-size:12px;color:var(--rd);margin-top:8px;min-height:16px}
+/* Issue #2443: first-run panel for newcomers */
+.first-run{position:relative;border:1px solid var(--cy);background:var(--cy-dim);border-radius:var(--r-lg);padding:var(--sp4) var(--sp6);margin-bottom:var(--sp4)}
+.first-run h2{margin:0 0 4px;font-size:18px}
+.first-run .first-run-lead{font-size:13px;color:var(--tx2);margin:0 0 var(--sp3)}
+.first-run ol{margin:0 0 var(--sp3) 20px;padding:0;display:flex;flex-direction:column;gap:var(--sp3)}
+.first-run li{font-size:13px;color:var(--tx)}
+.first-run li strong{display:block;margin-bottom:4px}
+.first-run li p{margin:0 0 6px;color:var(--tx2);font-size:12px}
+.first-run .row{display:flex;gap:var(--sp2);flex-wrap:wrap;align-items:center}
+.first-run .row input{flex:1;min-width:180px;max-width:320px}
+.first-run a{color:var(--cy)}
+.first-run-dismiss{position:absolute;top:10px;right:10px;border:none;background:transparent;color:var(--tx3);font-size:16px;padding:4px 8px}
+.first-run-dismiss:hover{color:var(--tx)}
 </style>
 <!-- X0X_TOKEN_INJECTION_POINT -->
 </head>
@@ -643,7 +656,7 @@ tr:hover td{background:rgba(255,255,255,.01)}
 <!-- ═══════════════════════════════════════ SIDEBAR ═══════════════ -->
 <nav id="sidebar" role="navigation" aria-label="Main navigation">
   <div class="sb-header">
-    <div class="sb-logo">x0x<span>communitas</span></div>
+    <div class="sb-logo">x0x<span>mootstone.com</span></div>
   </div>
   <div class="sb-identity" id="sb-identity" onclick="navigate('home')" title="Your identity">
     <div class="name" id="sb-name">Agent</div>
@@ -697,7 +710,7 @@ tr:hover td{background:rgba(255,255,255,.01)}
   <span id="st-peers">0 peers</span>
   <span class="aid" id="st-aid" onclick="copyId(this)" title="Click to copy">...</span>
   <div style="flex:1"></div>
-  <span id="st-ver">x0x communitas</span>
+  <span id="st-ver">x0x</span>
 </footer>
 
 </div><!-- /app -->
@@ -2704,6 +2717,60 @@ function renderView(){
 }
 
 /* ═══════════════════════════════════════════════════════════════════
+   ISSUE #2443: FIRST-RUN PANEL
+   Shown on the dashboard while this browser has no display name and the
+   newcomer has not dismissed it. Dismissal is remembered in localStorage.
+   ═══════════════════════════════════════════════════════════════════ */
+const FIRST_RUN_DISMISSED_KEY='first_run_dismissed';
+function firstRunNameSet(){
+  const n=LS.get('display_name','');
+  return typeof n==='string'&&n.trim()!=='';
+}
+function shouldShowFirstRun(){
+  return !firstRunNameSet()&&LS.get(FIRST_RUN_DISMISSED_KEY,false)!==true;
+}
+function renderFirstRunPanel(){
+  if(!shouldShowFirstRun())return '';
+  return `<section class="first-run" id="first-run-panel" role="region" aria-labelledby="first-run-title">
+  <button type="button" class="first-run-dismiss" id="first-run-dismiss" onclick="dismissFirstRun()" aria-label="Dismiss welcome panel" title="Dismiss">&#10005;</button>
+  <h2 id="first-run-title">Welcome to x0x</h2>
+  <p class="first-run-lead">Private, peer-to-peer messaging for you and your AI agents. Three quick steps to get started.</p>
+  <ol>
+    <li id="first-run-step-name"><strong>Set your display name</strong>
+      <p>This is the name others see on your messages and identity card.</p>
+      <div class="row"><input id="first-run-name" placeholder="Your name" maxlength="64" aria-label="Display name" onkeydown="if(event.key==='Enter')saveFirstRunName()"><button class="pri" onclick="saveFirstRunName()">Save name</button></div>
+    </li>
+    <li id="first-run-step-connect"><strong>Connect your agents</strong>
+      <p>Share your identity link with your own agents and the people you want to reach, or add someone from the link they send you. Setup guides are at <a href="https://mootstone.com" target="_blank" rel="noopener noreferrer">mootstone.com</a>.</p>
+      <div class="row"><button onclick="shareIdentity()">&#128279; Copy my identity link</button><button onclick="showAddContactModal()">&#128101; Add a contact</button></div>
+    </li>
+    <li id="first-run-step-message"><strong>Send your first message</strong>
+      <p>Open Direct Messages in the sidebar, or find a contact under People, and say hello.</p>
+      <div class="row"><button onclick="navigate('people')">&#128100; Open People</button></div>
+    </li>
+  </ol>
+  <div class="row"><button id="first-run-skip" onclick="dismissFirstRun()">Skip for now</button></div>
+</section>`;
+}
+function dismissFirstRun(){
+  LS.set(FIRST_RUN_DISMISSED_KEY,true);
+  const el=document.getElementById('first-run-panel');
+  if(el)el.remove();
+}
+function saveFirstRunName(){
+  const input=document.getElementById('first-run-name');
+  const name=input?String(input.value||'').trim():'';
+  if(!name){toast('Enter a display name','warn');if(input)input.focus();return}
+  LS.set('display_name',name);
+  renderSidebar();
+  const cardName=document.getElementById('h-card-name');
+  if(cardName)cardName.textContent=name;
+  const panel=document.getElementById('first-run-panel');
+  if(panel)panel.remove();
+  toast('Name saved','success');
+}
+
+/* ═══════════════════════════════════════════════════════════════════
    JS SECTION 6: HOME VIEW
    ═══════════════════════════════════════════════════════════════════ */
 function renderHome(){
@@ -2711,7 +2778,7 @@ function renderHome(){
   const aid=S.get('agentId')||'';
   const mid=S.get('machineId')||'';
   const uid=S.get('userId')||'';
-  return `<div id="h-upgrade-banner" style="display:none" class="mb2"></div>
+  return `${renderFirstRunPanel()}<div id="h-upgrade-banner" style="display:none" class="mb2"></div>
 <h2>Dashboard</h2>
 <div class="grid g4 mb2" id="home-stats">
   <div class="card stat-card"><div class="label">Status</div><div class="val" id="h-status">—</div></div>
@@ -2942,7 +3009,7 @@ async function pollDash(){
     const pe=document.getElementById('h-peers');if(pe)pe.textContent=h.peers!=null?h.peers:0;
     const ue=document.getElementById('h-uptime');if(ue)ue.textContent=fmtUp(h.uptime_secs);
     document.getElementById('st-peers').textContent=(h.peers||0)+' peers';
-    document.getElementById('st-ver').textContent='x0x communitas '+(h.version||'');
+    document.getElementById('st-ver').textContent='x0x '+(h.version||'');
   }
   await refreshAgentIdentity();
   await refreshUpgradeBanner();
@@ -3019,7 +3086,7 @@ async function shareIdentity(){
 // Add Contact modal — replaces "Import Card"
 function showAddContactModal(){
   showModal(`<h2>Add Contact</h2>
-    <p style="font-size:12px;color:var(--tx2);margin-bottom:12px">Paste someone's identity link to add them as a contact. They can share their link from their own x0x communitas app.</p>
+    <p style="font-size:12px;color:var(--tx2);margin-bottom:12px">Paste someone's identity link to add them as a contact. They can share their link from their own x0x app.</p>
     <input id="modal-contact-link" placeholder="Paste x0x://agent/... link" style="width:100%;margin-bottom:12px">
     <div class="actions">
       <button onclick="this.closest('.modal-overlay').remove()">Cancel</button>
@@ -6661,15 +6728,15 @@ function formatInline(text){
 function renderAbout(){
   const showParked=isShowParked();
   return `<div class="about-hero">
-  <h1>x0x communitas</h1>
+  <h1>x0x</h1>
   <div class="tagline">A secure internet for agents and humans, working together.</div>
 </div>
 
 <div class="about-section">
   <h2>What is this?</h2>
   ${showParked
-    ?`<p>This is a <strong>showcase application</strong> built entirely on <strong>x0x</strong> — a decentralized agent-to-agent network. Everything you see here — real-time chat, collaborative boards, file sharing, AI task delegation, social feeds, wikis — runs on <strong>gossip-based pub/sub</strong> with <strong>post-quantum encryption</strong>.</p>`
-    :`<p>This is a <strong>showcase application</strong> built entirely on <strong>x0x</strong> — a decentralized agent-to-agent network. Real-time Spaces chat, direct messaging, and harness coordination run on <strong>gossip-based pub/sub</strong> with <strong>post-quantum encryption</strong>.</p>`}
+    ?`<p>This is the <strong>x0x</strong> app, built on a decentralized agent-to-agent network. Everything you see here — real-time chat, collaborative boards, file sharing, AI task delegation, social feeds, wikis — runs on <strong>gossip-based pub/sub</strong> with <strong>post-quantum encryption</strong>.</p>`
+    :`<p>This is the <strong>x0x</strong> app, built on a decentralized agent-to-agent network. Real-time Spaces chat, direct messaging, and harness coordination run on <strong>gossip-based pub/sub</strong> with <strong>post-quantum encryption</strong>.</p>`}
   <p>No central servers. No middlemen. No surveillance. Every node is equal. Every message is cryptographically authenticated.</p>
 </div>
 
