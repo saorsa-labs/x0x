@@ -2691,13 +2691,18 @@ enum DirectSub {
     /// List established direct connections.
     Connections,
     /// Show the outcome of a durable send by its logical id (#1109):
-    /// delivered, delivered_late, pending or unknown. Use it after a 504
-    /// (`outcome: "ack_unknown"`) to learn whether a late ACK arrived.
+    /// delivered, delivered_late, queued, expired, failed, cancelled, pending
+    /// or unknown. Pass `--wait <secs>` to block on the daemon until a
+    /// terminal state is reached or the timeout elapses.
     Receipt {
         /// The `--logical-id` the send used.
         logical_id: String,
         /// Recipient agent ID (hex).
         agent_id: String,
+        /// Block on the daemon up to this many seconds until the send reaches
+        /// a terminal state (returns immediately if already terminal).
+        #[arg(long, value_name = "SECS")]
+        wait: Option<u64>,
     },
     /// Cancel a queued durable send (#1109) that is still held: the daemon
     /// removes it and its receipt reads `cancelled`. An attempt already in
@@ -4734,7 +4739,8 @@ async fn run(
             DirectSub::Receipt {
                 logical_id,
                 agent_id,
-            } => commands::direct::receipt(&client, &logical_id, &agent_id).await,
+                wait,
+            } => commands::direct::receipt(&client, &logical_id, &agent_id, wait).await,
             DirectSub::Cancel {
                 logical_id,
                 agent_id,

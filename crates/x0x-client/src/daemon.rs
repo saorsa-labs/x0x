@@ -550,6 +550,31 @@ impl DaemonClient {
         self.handle_response(resp).await
     }
 
+    /// Send a GET request with query parameters and a per-request timeout.
+    pub async fn get_query_with_timeout(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        if self.dump {
+            let body = serde_json::Map::from_iter(
+                query.iter().map(|(k, v)| ((*k).to_string(), json_str(v))),
+            );
+            return self.emit_dump("GET", path, Some(serde_json::Value::Object(body)));
+        }
+        let resp = self
+            .client
+            .get(format!("{}{}", self.base_url, path))
+            .headers(self.auth_headers())
+            .timeout(timeout)
+            .query(query)
+            .send()
+            .await
+            .context("request failed")?;
+        self.handle_response(resp).await
+    }
+
     /// Send a DELETE request with query parameters.
     pub async fn delete_query(
         &self,

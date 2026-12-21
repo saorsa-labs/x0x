@@ -2324,6 +2324,12 @@
             "in": "query",
             "name": "agent_id",
             "required": true
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "wait",
+            "required": false
           }
         ],
         "kind": "fields"

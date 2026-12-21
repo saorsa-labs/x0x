@@ -3074,6 +3074,7 @@ pub struct InFlightAcks {
     /// (for example a late ACK after a restart). A durable outbox that
     /// holds the request can settle it. See [`Self::subscribe_orphan_acks`].
     orphan_acks: tokio::sync::broadcast::Sender<OrphanDurableAck>,
+    late_acks: tokio::sync::broadcast::Sender<OrphanDurableAck>,
     /// #2454: told the request id when a late ACK turns a tombstone into
     /// `delivered_late`. Set once by the agent; it must not block.
     late_delivery: Arc<std::sync::OnceLock<LateDeliveryHook>>,
@@ -3104,6 +3105,7 @@ impl Default for InFlightAcks {
             inner: Arc::default(),
             receipts: Arc::default(),
             orphan_acks: tokio::sync::broadcast::channel(ORPHAN_ACK_SIGNAL_CAPACITY).0,
+            late_acks: tokio::sync::broadcast::channel(ORPHAN_ACK_SIGNAL_CAPACITY).0,
             late_delivery: Arc::default(),
         }
     }
@@ -3307,6 +3309,7 @@ impl Clone for InFlightAcks {
             inner: Arc::clone(&self.inner),
             receipts: Arc::clone(&self.receipts),
             orphan_acks: self.orphan_acks.clone(),
+            late_acks: self.late_acks.clone(),
             late_delivery: Arc::clone(&self.late_delivery),
         }
     }
@@ -3582,6 +3585,11 @@ impl InFlightAcks {
         if let Some(hook) = self.late_delivery.get() {
             hook(*request_id);
         }
+        let _ = self.late_acks.send(OrphanDurableAck {
+            request_id: *request_id,
+            sender: ack_sender,
+            machine: ack_machine,
+        });
         true
     }
 
@@ -3723,6 +3731,10 @@ impl InFlightAcks {
     #[must_use]
     pub fn subscribe_orphan_acks(&self) -> tokio::sync::broadcast::Receiver<OrphanDurableAck> {
         self.orphan_acks.subscribe()
+    }
+
+    pub fn subscribe_late_acks(&self) -> tokio::sync::broadcast::Receiver<OrphanDurableAck> {
+        self.late_acks.subscribe()
     }
 
     /// Diagnostic count of remembered durable request outcomes.

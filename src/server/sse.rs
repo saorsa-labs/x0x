@@ -465,6 +465,15 @@ pub(super) struct DirectEventsParams {
     include_protocol: bool,
 }
 
+fn is_direct_broadcast_event(event_type: &str) -> bool {
+    super::routes::direct_outbox::is_direct_send_event(event_type)
+        || matches!(
+            event_type,
+            super::routes::DIRECT_REQUEST_ACCEPTED_EVENT
+                | super::routes::DIRECT_REQUEST_DROPPED_EVENT
+        )
+}
+
 /// GET /direct/events — SSE stream of incoming direct messages and pending DM requests.
 pub(super) async fn direct_events_sse(
     State(state): State<Arc<AppState>>,
@@ -474,6 +483,7 @@ pub(super) async fn direct_events_sse(
     // Live taps FIRST (ADR-0023 seam rule), then the stored backfill.
     let mut rx = state.agent.subscribe_direct();
     let mut dm_req_rx = state.dm_requests.subscribe();
+    let mut bcast_rx = state.broadcast_tx.subscribe();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
 
     // Stored rows are fetched up-front so the live tap above is already
@@ -535,6 +545,7 @@ pub(super) async fn direct_events_sse(
         let mut seen_dm_request_ids: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut dm_req_open = true;
+        let mut bcast_open = true;
 
         if let Some(records) = backfill_records {
             for record in records {
@@ -620,6 +631,24 @@ pub(super) async fn direct_events_sse(
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             dm_req_open = false;
+                        }
+                    }
+                }
+                result = bcast_rx.recv(), if bcast_open => {
+                    match result {
+                        Ok(event) => {
+                            if !is_direct_broadcast_event(&event.event_type) {
+                                continue;
+                            }
+                            let data = serde_json::to_string(&event).unwrap_or_default();
+                            yield Ok(Event::default().event(event.event_type).data(data));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "[6/6 x0xd] direct SSE client lagged behind broadcast stream");
+                            yield Ok(resync_sse_event("direct_send"));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            bcast_open = false;
                         }
                     }
                 }

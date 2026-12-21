@@ -56,7 +56,7 @@ fn queued_after_timeout_notice(resp: &serde_json::Value) -> Option<String> {
     };
     Some(format!(
         "QUEUED, not delivered: {cause}; the daemon keeps retrying{until}.\n  \
-         receipt: x0x direct receipt {logical_id} {agent_id}"
+         await receipt: x0x direct receipt {logical_id} {agent_id} --wait 60 (or stream `x0x direct events` for `direct_send.*`)"
     ))
 }
 
@@ -199,9 +199,6 @@ fn send_outcome_line(
 ) -> String {
     let str_field = |key: &str| resp.get(key).and_then(|v| v.as_str());
     let logical_id = str_field("logical_id").or(logical_id);
-    let receipt = logical_id
-        .map(|id| format!("\ncheck with: x0x direct receipt {id} {agent_id}"))
-        .unwrap_or_default();
     if str_field("outcome") == Some("queued") {
         let after = str_field("queued_after")
             .filter(|s| !s.is_empty())
@@ -212,8 +209,18 @@ fn send_outcome_line(
             .and_then(|v| v.as_u64())
             .map(|ms| format!(" until {ms} (unix ms)"))
             .unwrap_or_default();
-        return format!("pending: queued{after}; the daemon keeps retrying{until}{receipt}");
+        let wait_hint = logical_id
+            .map(|id| {
+                format!(
+                    "\nawait with: x0x direct receipt {id} {agent_id} --wait 60 (or stream `x0x direct events`)"
+                )
+            })
+            .unwrap_or_default();
+        return format!("pending: queued{after}; the daemon keeps retrying{until}{wait_hint}");
     }
+    let receipt = logical_id
+        .map(|id| format!("\ncheck with: x0x direct receipt {id} {agent_id}"))
+        .unwrap_or_default();
     let path = str_field("path").unwrap_or("unknown");
     let retries = resp
         .get("retries_used")
@@ -248,9 +255,27 @@ pub async fn connections(client: &DaemonClient) -> Result<()> {
 /// `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or
 /// `unknown`. A logical id uses only `[a-z0-9-_.:]`, so it needs no escaping
 /// in the path.
-pub async fn receipt(client: &DaemonClient, logical_id: &str, agent_id: &str) -> Result<()> {
+pub async fn receipt(
+    client: &DaemonClient,
+    logical_id: &str,
+    agent_id: &str,
+    wait: Option<u64>,
+) -> Result<()> {
     let path = format!("/direct/receipts/{logical_id}");
-    let resp = client.get_query(&path, &[("agent_id", agent_id)]).await?;
+    let resp = match wait {
+        Some(secs) => {
+            let wait_str = secs.to_string();
+            let timeout = std::time::Duration::from_secs(secs.min(86_400).saturating_add(10));
+            client
+                .get_query_with_timeout(
+                    &path,
+                    &[("agent_id", agent_id), ("wait", &wait_str)],
+                    timeout,
+                )
+                .await?
+        }
+        None => client.get_query(&path, &[("agent_id", agent_id)]).await?,
+    };
     print_value(client.format(), &resp);
     Ok(())
 }
@@ -529,7 +554,7 @@ mod tests {
             format!(
                 "ok: true\n\
                  pending: queued; the daemon keeps retrying until 1796940000000 (unix ms)\n\
-                 check with: x0x direct receipt order-42 {PEER}"
+                 await with: x0x direct receipt order-42 {PEER} --wait 60 (or stream `x0x direct events`)"
             )
         );
     }
@@ -1101,7 +1126,7 @@ mod tests {
             format!(
                 "ok: true\n\
                  pending: queued (after ack_timeout); the daemon keeps retrying until 1800000900000 (unix ms)\n\
-                 check with: x0x direct receipt auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10 {PEER}"
+                 await with: x0x direct receipt auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10 {PEER} --wait 60 (or stream `x0x direct events`)"
             )
         );
         assert!(!out.contains("delivered"), "{out}");
@@ -1435,5 +1460,81 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn receipt_with_wait_sends_wait_query_and_returns_on_delivery_or_timeout() {
+        let dump_client = DaemonClient::new(None, Some("http://127.0.0.1:9"), OutputFormat::Json)
+            .unwrap()
+            .dump_requests(true);
+        assert!(receipt(&dump_client, "order-7", PEER, Some(15))
+            .await
+            .is_ok());
+        assert!(receipt(&dump_client, "order-7", PEER, None).await.is_ok());
+
+        let captured_uris: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_clone = std::sync::Arc::clone(&captured_uris);
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap = std::sync::Arc::clone(&cap_clone);
+            let uri = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.to_string())
+                .unwrap_or_default();
+            cap.lock().unwrap().push(uri);
+            async move {
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "ok": true,
+                    "logical_id": "order-7",
+                    "agent_id": PEER,
+                    "status": "delivered",
+                }))
+                .unwrap();
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    let _ = stop_rx.await;
+                })
+                .await
+                .ok();
+        });
+        let url_deliv = format!("http://{addr}");
+        let client_deliv = DaemonClient::new(None, Some(&url_deliv), OutputFormat::Json).unwrap();
+        assert!(receipt(&client_deliv, "order-7", PEER, Some(15))
+            .await
+            .is_ok());
+        let seen_paths = captured_uris.lock().unwrap().clone();
+        assert!(
+            seen_paths
+                .iter()
+                .any(|p| p.starts_with("/direct/receipts/order-7?") && p.contains("wait=15")),
+            "expected wait=15 in query, got {seen_paths:?}"
+        );
+        let _ = stop_tx.send(());
+
+        let (url_timeout, _s2) = start_mock_server(serde_json::json!({
+            "ok": true,
+            "logical_id": "order-8",
+            "agent_id": PEER,
+            "status": "queued",
+            "timed_out": true,
+        }))
+        .await;
+        let client_timeout =
+            DaemonClient::new(None, Some(&url_timeout), OutputFormat::Text).unwrap();
+        assert!(receipt(&client_timeout, "order-8", PEER, Some(1))
+            .await
+            .is_ok());
     }
 }

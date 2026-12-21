@@ -1291,6 +1291,34 @@ fn verified_rider_dm(
     verify_rider_dm_classified(row, target_sub_agent_id).ok()
 }
 
+pub(in crate::server) fn verified_outbound_rider_sub_agent_id(
+    payload: &[u8],
+    local_daemon_hex: &str,
+    at_secs: u64,
+) -> Option<String> {
+    let env: RiderDmEnvelope = serde_json::from_slice(payload).ok()?;
+    if env.version != RIDER_DM_ENVELOPE_VERSION || env.content_type != RIDER_DM_CONTENT_TYPE {
+        return None;
+    }
+    let expected_scope = format!("dm:{}", env.target_sub_agent_id.to_ascii_lowercase());
+    if !env
+        .rider_provenance
+        .scope
+        .eq_ignore_ascii_case(&expected_scope)
+    {
+        return None;
+    }
+    x0x::groups::verify_rider_provenance(
+        &env.rider_provenance,
+        local_daemon_hex,
+        &expected_scope,
+        false,
+        at_secs,
+    )
+    .ok()
+    .map(|sub| sub.to_ascii_lowercase())
+}
+
 async fn latest_visible_id_for_rider(
     state: &AppState,
     record: &RiderTokenRecord,
@@ -2033,12 +2061,14 @@ pub(in crate::server) async fn rider_events_sse(
     let mut shutdown_rx = state.shutdown_notify.subscribe();
     let mut wake_rx = state.rider_wake_tx.subscribe();
     let mut cert_rx = state.agent.subscribe_verified_certificates();
+    let mut bcast_rx = state.broadcast_tx.subscribe();
     let state_clone = Arc::clone(&state);
 
     let stream = async_stream::stream! {
         let _guard = slot_guard;
         let mut pending_unverified: BTreeMap<u64, PendingUnverifiedRow> = BTreeMap::new();
         let mut cert_rx_open = true;
+        let mut bcast_open = true;
         // Bounded initial replay strictly within granted scopes.
         if let Ok((rows, _, batch_max_id, _, deferred)) = visible_rows_for_rider_with_deferred(
             &state_clone,
@@ -2088,6 +2118,7 @@ pub(in crate::server) async fn rider_events_sse(
             let mut scan_history = false;
             let mut recheck_pending = false;
             let mut cert_author_filter: Option<String> = None;
+            let mut pending_bcast_event: Option<crate::server::sse::SseEvent> = None;
 
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
@@ -2102,6 +2133,29 @@ pub(in crate::server) async fn rider_events_sse(
                 }
                 _ = wake_rx.recv() => {
                     scan_history = true;
+                }
+                bcast = bcast_rx.recv(), if bcast_open => {
+                    match bcast {
+                        Ok(ev) => {
+                            if !super::direct_outbox::is_direct_send_event(&ev.event_type) {
+                                continue;
+                            }
+                            let matches_rider = ev
+                                .data
+                                .get("sub_agent_id")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.eq_ignore_ascii_case(&sub_agent_id));
+                            if !matches_rider {
+                                continue;
+                            }
+                            pending_bcast_event = Some(ev);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            bcast_open = false;
+                            continue;
+                        }
+                    }
                 }
                 cert = cert_rx.recv(), if cert_rx_open => {
                     match cert {
@@ -2139,6 +2193,12 @@ pub(in crate::server) async fn rider_events_sse(
             let Ok(live_record) = resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await else {
                 break;
             };
+            if let Some(ev) = pending_bcast_event {
+                if scopes_allow_dm_send(&live_record.scopes) {
+                    let data = serde_json::to_string(&ev).unwrap_or_default();
+                    yield Ok::<Event, Infallible>(Event::default().event(ev.event_type).data(data));
+                }
+            }
             let mut to_emit = if recheck_pending {
                 reevaluate_pending_unverified(
                     &state_clone,

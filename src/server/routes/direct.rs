@@ -22,6 +22,9 @@ use super::direct_outbox::{
     DirectSendOutbox, DirectSendReceipt, EnqueueOutcome, LedgerReceipt, DIRECT_SEND_MAX_HORIZON_MS,
 };
 
+pub(in crate::server) const DIRECT_REQUEST_ACCEPTED_EVENT: &str = "direct.request.accepted";
+pub(in crate::server) const DIRECT_REQUEST_DROPPED_EVENT: &str = "direct.request.dropped";
+
 pub(in crate::server) fn direct_message_send_config() -> x0x::dm::DmSendConfig {
     // Generic daemon/UI DMs should only return success after the inbox path
     // observes the recipient ACK. Callers that intentionally want
@@ -1427,12 +1430,47 @@ fn attach_ack_timeout_detail(
     body["path"] = serde_json::json!("gossip_inbox");
 }
 
-/// Query string of `GET /direct/receipts/{logical_id}`.
+/// Query string of `DELETE /direct/receipts/{logical_id}`.
 #[derive(Debug, Deserialize)]
 pub(in crate::server) struct DirectReceiptQuery {
     /// Recipient agent id (64 hex). A logical id is scoped to one directed
     /// pair, so the recipient is part of the key.
     pub(in crate::server) agent_id: String,
+}
+
+/// Query string of `GET /direct/receipts/{logical_id}`.
+#[derive(Debug, Deserialize)]
+pub(in crate::server) struct DirectReceiptGetQuery {
+    /// Recipient agent id (64 hex). A logical id is scoped to one directed
+    /// pair, so the recipient is part of the key.
+    pub(in crate::server) agent_id: String,
+    /// Optional server-side wait budget in seconds until the send reaches a
+    /// terminal status (`delivered`, `delivered_late`, `expired`, `failed`,
+    /// or `cancelled`).
+    #[serde(default)]
+    pub(in crate::server) wait: Option<u64>,
+}
+
+fn is_terminal_receipt_status(status: &str) -> bool {
+    matches!(
+        status,
+        "delivered" | "delivered_late" | "expired" | "failed" | "cancelled"
+    )
+}
+
+async fn resolve_receipt_body(
+    state: &AppState,
+    logical_id: &str,
+    agent_id: &str,
+    acks: &x0x::dm::InFlightAcks,
+) -> Result<(serde_json::Value, [u8; 16]), DirectSendRequestRejection> {
+    let mut lookup = direct_receipt_body(logical_id, agent_id, state.agent.agent_id(), acks)?;
+    let receipt = state
+        .direct_send_outbox
+        .receipt(&lookup.recipient, &lookup.request_id, lookup.ledger)
+        .await;
+    apply_queued_receipt(&mut lookup.body, receipt);
+    Ok((lookup.body, lookup.request_id))
 }
 
 /// #1109: one receipt lookup: the response body, its keys, and the DM
@@ -1504,19 +1542,100 @@ fn apply_queued_receipt(body: &mut serde_json::Value, receipt: DirectSendReceipt
 pub(in crate::server) async fn direct_receipt(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(logical_id): axum::extract::Path<String>,
-    axum::extract::Query(query): axum::extract::Query<DirectReceiptQuery>,
+    axum::extract::Query(query): axum::extract::Query<DirectReceiptGetQuery>,
 ) -> impl IntoResponse {
     let acks = state.agent.dm_inflight_acks();
-    match direct_receipt_body(&logical_id, &query.agent_id, state.agent.agent_id(), &acks) {
-        Ok(mut lookup) => {
-            let receipt = state
-                .direct_send_outbox
-                .receipt(&lookup.recipient, &lookup.request_id, lookup.ledger)
-                .await;
-            apply_queued_receipt(&mut lookup.body, receipt);
-            (StatusCode::OK, Json(lookup.body))
+    let Some(wait_secs) = query.wait.filter(|&s| s > 0) else {
+        return match resolve_receipt_body(&state, &logical_id, &query.agent_id, &acks).await {
+            Ok((body, _)) => (StatusCode::OK, Json(body)),
+            Err(rejection) => rejection.into_response(),
+        };
+    };
+
+    let mut bcast_rx = state.broadcast_tx.subscribe();
+    let mut late_rx = acks.subscribe_late_acks();
+    let mut orphan_rx = acks.subscribe_orphan_acks();
+    let mut shutdown_rx = state.shutdown_notify.subscribe();
+
+    let (mut body, target_rid) =
+        match resolve_receipt_body(&state, &logical_id, &query.agent_id, &acks).await {
+            Ok(v) => v,
+            Err(rejection) => return rejection.into_response(),
+        };
+    if body["status"]
+        .as_str()
+        .is_some_and(is_terminal_receipt_status)
+    {
+        return (StatusCode::OK, Json(body));
+    }
+
+    let target_rid_hex = hex::encode(target_rid);
+    let sleep = tokio::time::sleep(Duration::from_secs(wait_secs.min(86_400)));
+    tokio::pin!(sleep);
+    let mut bcast_open = true;
+    let mut late_open = true;
+    let mut orphan_open = true;
+
+    loop {
+        let mut timed_out = false;
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                timed_out = true;
+            }
+            () = &mut sleep => {
+                timed_out = true;
+            }
+            res = bcast_rx.recv(), if bcast_open => match res {
+                Ok(ev) => {
+                    if !super::direct_outbox::is_direct_send_event(&ev.event_type) {
+                        continue;
+                    }
+                    if ev.data.get("request_id").and_then(|v| v.as_str()) != Some(target_rid_hex.as_str()) {
+                        continue;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    bcast_open = false;
+                    continue;
+                }
+            },
+            res = late_rx.recv(), if late_open => match res {
+                Ok(ack) if ack.request_id == target_rid => {}
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    late_open = false;
+                    continue;
+                }
+            },
+            res = orphan_rx.recv(), if orphan_open => match res {
+                Ok(ack) if ack.request_id == target_rid => {}
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    orphan_open = false;
+                    continue;
+                }
+            },
         }
-        Err(rejection) => rejection.into_response(),
+
+        if let Ok((latest, _)) =
+            resolve_receipt_body(&state, &logical_id, &query.agent_id, &acks).await
+        {
+            body = latest;
+        }
+        if body["status"]
+            .as_str()
+            .is_some_and(is_terminal_receipt_status)
+        {
+            return (StatusCode::OK, Json(body));
+        }
+        if timed_out {
+            body["timed_out"] = serde_json::json!(true);
+            return (StatusCode::OK, Json(body));
+        }
     }
 }
 
@@ -2419,6 +2538,19 @@ pub(in crate::server) async fn direct_requests_accept(
     let outcome =
         accept_claimed_requests(&state, entries, trust_sender.then_some(sender_agent_id)).await;
 
+    if !outcome.accepted_ids.is_empty() {
+        let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
+            event_type: DIRECT_REQUEST_ACCEPTED_EVENT.to_string(),
+            data: serde_json::json!({
+                "id": id,
+                "accepted_ids": outcome.accepted_ids,
+                "accepted_count": outcome.accepted_ids.len(),
+                "sender_agent_id": target.sender_agent_id,
+                "trusted_sender": outcome.promoted_sender,
+            }),
+        });
+    }
+
     if !outcome.failed_entries.is_empty() {
         let (status, error_msg) = if outcome.had_storage_failure {
             (
@@ -2528,6 +2660,16 @@ pub(in crate::server) async fn direct_requests_drop(
             }
         }
     }
+
+    let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
+        event_type: DIRECT_REQUEST_DROPPED_EVENT.to_string(),
+        data: serde_json::json!({
+            "id": deleted.id,
+            "dropped_id": deleted.id,
+            "sender_agent_id": deleted.sender_agent_id,
+            "blocked_sender": req.block_sender,
+        }),
+    });
 
     (
         StatusCode::OK,
@@ -6667,7 +6809,10 @@ mod tests {
         let receipt_resp = direct_receipt(
             State(Arc::clone(&state)),
             axum::extract::Path(lid.to_string()),
-            axum::extract::Query(DirectReceiptQuery { agent_id: peer_hex }),
+            axum::extract::Query(DirectReceiptGetQuery {
+                agent_id: peer_hex,
+                wait: None,
+            }),
         )
         .await
         .into_response();
@@ -7470,5 +7615,171 @@ mod tests {
         )
         .await
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn direct_receipt_wait_returns_immediately_when_terminal_wakes_on_delivery_and_times_out_cleanly(
+    ) {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        state
+            .direct_send_outbox
+            .emit_events_to(state.broadcast_tx.clone());
+
+        let peer = x0x::identity::AgentId([0x6c; 32]);
+        let peer_hex = hex::encode(peer.as_bytes());
+        let self_id = state.agent.agent_id();
+        let now_ms = now_unix_ms();
+        let empty_ledger = LedgerReceipt {
+            status: x0x::dm::DmReceiptStatus::Unknown,
+            digest: None,
+            machine: None,
+        };
+
+        struct OkTransport;
+        impl super::super::direct_outbox::DirectSendTransport for OkTransport {
+            fn recipient_blocked(
+                &self,
+                _recipient: x0x::identity::AgentId,
+            ) -> super::super::direct_outbox::TransportFuture<'_, bool> {
+                Box::pin(async { false })
+            }
+            fn send(
+                &self,
+                _recipient: x0x::identity::AgentId,
+                _payload: Vec<u8>,
+                _config: x0x::dm::DmSendConfig,
+                _budget: Duration,
+            ) -> super::super::direct_outbox::TransportFuture<'_, Result<(), x0x::dm::DmError>>
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let mk_ob = |lid: &str| {
+            let rid = x0x::dm::DmLogicalId::parse(lid)
+                .expect("logical id")
+                .request_id(self_id, peer);
+            queued_obligation(
+                lid,
+                DirectSendOptions::default(),
+                peer,
+                format!("payload-{lid}").into_bytes(),
+                (now_ms + 60_000, rid),
+                now_ms,
+            )
+        };
+
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(mk_ob("wait-already"), empty_ledger)
+                .await,
+            EnqueueOutcome::Queued
+        );
+        state
+            .direct_send_outbox
+            .step(
+                super::super::direct_outbox::DirectSendNow {
+                    wall_ms: now_ms,
+                    mono_ms: 0,
+                },
+                &|_| empty_ledger,
+                &OkTransport,
+            )
+            .await;
+
+        let t0 = std::time::Instant::now();
+        let resp = direct_receipt(
+            State(Arc::clone(&state)),
+            axum::extract::Path("wait-already".to_string()),
+            axum::extract::Query(DirectReceiptGetQuery {
+                agent_id: peer_hex.clone(),
+                wait: Some(5),
+            }),
+        )
+        .await
+        .into_response();
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(json["status"], "delivered");
+        assert!(json.get("timed_out").is_none());
+
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(mk_ob("wait-reactive"), empty_ledger)
+                .await,
+            EnqueueOutcome::Queued
+        );
+        let settle_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            settle_state
+                .direct_send_outbox
+                .step(
+                    super::super::direct_outbox::DirectSendNow {
+                        wall_ms: now_ms + 100,
+                        mono_ms: 100,
+                    },
+                    &|_| empty_ledger,
+                    &OkTransport,
+                )
+                .await;
+        });
+
+        let t1 = std::time::Instant::now();
+        let resp = direct_receipt(
+            State(Arc::clone(&state)),
+            axum::extract::Path("wait-reactive".to_string()),
+            axum::extract::Query(DirectReceiptGetQuery {
+                agent_id: peer_hex.clone(),
+                wait: Some(5),
+            }),
+        )
+        .await
+        .into_response();
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "reactive wait took too long: {:?}",
+            t1.elapsed()
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(json["status"], "delivered");
+        assert!(json.get("timed_out").is_none());
+
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(mk_ob("wait-timeout"), empty_ledger)
+                .await,
+            EnqueueOutcome::Queued
+        );
+        let resp = direct_receipt(
+            State(Arc::clone(&state)),
+            axum::extract::Path("wait-timeout".to_string()),
+            axum::extract::Query(DirectReceiptGetQuery {
+                agent_id: peer_hex,
+                wait: Some(1),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(json["status"], "queued");
+        assert_eq!(json["timed_out"], true);
     }
 }

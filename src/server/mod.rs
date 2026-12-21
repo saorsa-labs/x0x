@@ -1888,6 +1888,12 @@ async fn serve_with_options_inner(
     });
 
     install_revocation_snapshot_authority(&state).await;
+    state
+        .direct_send_outbox
+        .emit_events_to(state.broadcast_tx.clone());
+    state
+        .direct_send_outbox
+        .set_local_agent_id(hex::encode(state.agent.agent_id().as_bytes()));
 
     if routes::history::ReaperQuarantinePins::install(&state) {
         tracing::debug!("[history] fork-quarantine pin source installed (ADR-0068 D1)");
@@ -3696,25 +3702,30 @@ async fn serve_with_options_inner(
         let (wake_tx, wake_rx) = tokio::sync::mpsc::channel::<DirectSendWake>(256);
         let acks = state.agent.dm_inflight_acks();
         let mut orphan_acks = acks.subscribe_orphan_acks();
+        let mut late_acks = acks.subscribe_late_acks();
         let ack_tx = wake_tx.clone();
         let orphan_shutdown = state.shutdown_started.clone();
         bg_tasks.push((
             "direct_send_orphan_acks",
             spawn_built(move || async move {
-                loop {
+                let mut orphan_open = true;
+                let mut late_open = true;
+                while orphan_open || late_open {
                     let recv = tokio::select! {
                         biased;
                         () = orphan_shutdown.cancelled() => break,
-                        recv = orphan_acks.recv() => recv,
+                        recv = orphan_acks.recv(), if orphan_open => (true, recv),
+                        recv = late_acks.recv(), if late_open => (false, recv),
                     };
                     match recv {
-                        Ok(ack) => {
+                        (_, Ok(ack)) => {
                             if ack_tx.send(DirectSendWake::LateAck(ack)).await.is_err() {
                                 break;
                             }
                         }
-                        Err(RecvError::Lagged(_)) => {}
-                        Err(RecvError::Closed) => break,
+                        (_, Err(RecvError::Lagged(_))) => {}
+                        (true, Err(RecvError::Closed)) => orphan_open = false,
+                        (false, Err(RecvError::Closed)) => late_open = false,
                     }
                 }
             }),
