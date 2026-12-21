@@ -206,6 +206,9 @@ pub mod dm_capability_service;
 /// [`direct::DirectMessaging`].
 pub mod dm_inbox;
 
+/// #2467: legacy DM bus delivery-lane diagnostics (measure only).
+pub mod dm_legacy_bus_delivery;
+
 mod dm_evidence;
 /// Sender-side gossip DM path — envelope construction, publish + retry,
 /// and `InFlightAcks` wait.
@@ -11498,6 +11501,15 @@ impl Agent {
         self.gossip_runtime
             .as_ref()
             .map(|rt| rt.pubsub().wave2_stats())
+    }
+
+    /// Active peer sessions with confirmed Wave 2 capability negotiation
+    /// (#2468). `None` without a gossip runtime.
+    #[must_use]
+    pub fn gossip_confirmed_wave2_session_count(&self) -> Option<usize> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().confirmed_wave2_session_count())
     }
 
     /// #674 C2/C3 relay fan-out snapshot (`topics` / `forward_msgs` /

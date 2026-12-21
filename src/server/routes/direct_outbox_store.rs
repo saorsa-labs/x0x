@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS terminal_outcomes (
     error TEXT,
     payload_digest BLOB NOT NULL,
     recorded_at_ms INTEGER NOT NULL,
-    seq INTEGER NOT NULL
+    seq INTEGER NOT NULL,
+    reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_terminal_outcomes_seq
     ON terminal_outcomes (seq);
@@ -696,24 +697,8 @@ fn open_and_init(db_path: &Path, busy_timeout_ms: i64) -> Result<Connection, Sto
                     )));
                 }
             }
-            let has_logical_id: bool = conn
-                .prepare("PRAGMA table_info(attempt_records)")
-                .and_then(|mut stmt| {
-                    let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-                    let mut found = false;
-                    for col in cols {
-                        if col? == "logical_id" {
-                            found = true;
-                            break;
-                        }
-                    }
-                    Ok(found)
-                })
-                .map_err(|e| classify_sqlite_error("inspect attempt_records columns", e))?;
-            if !has_logical_id {
-                conn.execute("ALTER TABLE attempt_records ADD COLUMN logical_id TEXT", [])
-                    .map_err(|e| classify_sqlite_error("migrate attempt_records.logical_id", e))?;
-            }
+            ensure_attempt_records_logical_id_column(&mut conn, db_path)?;
+            ensure_terminal_outcomes_reason_column(&mut conn, db_path)?;
         }
         other => {
             return Err(StoreOpenError::corrupt(format!(
@@ -725,6 +710,84 @@ fn open_and_init(db_path: &Path, busy_timeout_ms: i64) -> Result<Connection, Sto
         sync_parent_dir(db_path).map_err(StoreOpenError::transient)?;
     }
     Ok(conn)
+}
+
+fn ensure_attempt_records_logical_id_column(
+    conn: &mut Connection,
+    db_path: &Path,
+) -> Result<(), StoreOpenError> {
+    let has_logical_id = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(attempt_records)")
+            .map_err(|e| classify_sqlite_error("inspect attempt_records columns", e))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| classify_sqlite_error("query attempt_records columns", e))?;
+        let mut found = false;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| classify_sqlite_error("step attempt_records columns", e))?
+        {
+            let name: String = row
+                .get(1)
+                .map_err(|e| classify_sqlite_error("read attempt_records column name", e))?;
+            if name == "logical_id" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_logical_id {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| classify_sqlite_error("begin add attempt_records.logical_id tx", e))?;
+        tx.execute("ALTER TABLE attempt_records ADD COLUMN logical_id TEXT", [])
+            .map_err(|e| classify_sqlite_error("add attempt_records.logical_id", e))?;
+        tx.commit()
+            .map_err(|e| classify_sqlite_error("commit add attempt_records.logical_id", e))?;
+        enforce_wal_permissions(db_path);
+    }
+    Ok(())
+}
+
+fn ensure_terminal_outcomes_reason_column(
+    conn: &mut Connection,
+    db_path: &Path,
+) -> Result<(), StoreOpenError> {
+    let has_reason = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(terminal_outcomes)")
+            .map_err(|e| classify_sqlite_error("inspect terminal_outcomes columns", e))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| classify_sqlite_error("query terminal_outcomes columns", e))?;
+        let mut found = false;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| classify_sqlite_error("step terminal_outcomes columns", e))?
+        {
+            let name: String = row
+                .get(1)
+                .map_err(|e| classify_sqlite_error("read terminal_outcomes column name", e))?;
+            if name == "reason" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_reason {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| classify_sqlite_error("begin add terminal_outcomes.reason tx", e))?;
+        tx.execute("ALTER TABLE terminal_outcomes ADD COLUMN reason TEXT", [])
+            .map_err(|e| classify_sqlite_error("add terminal_outcomes.reason", e))?;
+        tx.commit()
+            .map_err(|e| classify_sqlite_error("commit add terminal_outcomes.reason", e))?;
+        enforce_wal_permissions(db_path);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1197,6 +1260,7 @@ fn decode_outcome_row(row: &rusqlite::Row<'_>) -> Result<OutcomeRow, String> {
     let digest_blob: Vec<u8> = row.get(3).map_err(|e| format!("payload_digest: {e}"))?;
     let recorded_raw: i64 = row.get(4).map_err(|e| format!("recorded_at_ms: {e}"))?;
     let seq_raw: i64 = row.get(5).map_err(|e| format!("seq: {e}"))?;
+    let reason: Option<String> = row.get(6).map_err(|e| format!("reason: {e}"))?;
 
     let request_id: [u8; 16] = rid_blob
         .try_into()
@@ -1204,7 +1268,7 @@ fn decode_outcome_row(row: &rusqlite::Row<'_>) -> Result<OutcomeRow, String> {
     let digest: [u8; 32] = digest_blob
         .try_into()
         .map_err(|_| "invalid terminal_outcomes payload_digest length".to_string())?;
-    let outcome = DirectSendTerminal::from_wire(&status, error)
+    let outcome = DirectSendTerminal::from_wire(&status, error, reason)
         .ok_or_else(|| format!("invalid terminal_outcomes status {status}"))?;
     let recorded_at_ms = i64_to_u64(recorded_raw, "recorded_at_ms")?;
     let seq = i64_to_u64(seq_raw, "seq")?;
@@ -1354,7 +1418,7 @@ fn read_and_validate_db(
     {
         let mut stmt = conn
             .prepare(
-                "SELECT request_id, status, error, payload_digest, recorded_at_ms, seq
+                "SELECT request_id, status, error, payload_digest, recorded_at_ms, seq, reason
                  FROM terminal_outcomes
                  ORDER BY seq DESC",
             )
@@ -1535,11 +1599,11 @@ fn insert_ignore_obligation_tx(
 }
 
 fn upsert_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<(), String> {
-    let (status, error) = row.outcome.wire();
+    let (status, error, reason) = row.outcome.wire();
     tx.execute(
         "INSERT OR REPLACE INTO terminal_outcomes (
-             request_id, status, error, payload_digest, recorded_at_ms, seq
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             request_id, status, error, payload_digest, recorded_at_ms, seq, reason
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             row.request_id.as_slice(),
             status,
@@ -1547,6 +1611,7 @@ fn upsert_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<(), Strin
             row.digest.as_slice(),
             u64_to_i64(row.recorded_at_ms),
             u64_to_i64(row.seq),
+            reason.as_deref(),
         ],
     )
     .map_err(|e| format!("upsert terminal_outcomes: {e}"))?;
@@ -1554,11 +1619,11 @@ fn upsert_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<(), Strin
 }
 
 fn insert_ignore_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<(), String> {
-    let (status, error) = row.outcome.wire();
+    let (status, error, reason) = row.outcome.wire();
     tx.execute(
         "INSERT OR IGNORE INTO terminal_outcomes (
-             request_id, status, error, payload_digest, recorded_at_ms, seq
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             request_id, status, error, payload_digest, recorded_at_ms, seq, reason
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             row.request_id.as_slice(),
             status,
@@ -1566,6 +1631,7 @@ fn insert_ignore_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<()
             row.digest.as_slice(),
             u64_to_i64(row.recorded_at_ms),
             u64_to_i64(row.seq),
+            reason.as_deref(),
         ],
     )
     .map_err(|e| format!("migrate terminal_outcomes: {e}"))?;
@@ -1634,7 +1700,7 @@ fn prune_and_cap_ledger_tx(tx: &Transaction<'_>, wall_now_ms: u64) -> Result<(),
         let cutoff = u64_to_i64(wall_now_ms - DIRECT_SEND_OUTCOMES_KEEP_MS);
         tx.execute(
             "DELETE FROM terminal_outcomes
-             WHERE NOT (status = 'pending' AND error = ?2)
+             WHERE NOT (status = 'pending' AND error IS NULL AND reason IS ?2)
                AND recorded_at_ms <= ?1",
             params![cutoff, pending_reason],
         )
@@ -1644,7 +1710,7 @@ fn prune_and_cap_ledger_tx(tx: &Transaction<'_>, wall_now_ms: u64) -> Result<(),
         let pending_cutoff = u64_to_i64(wall_now_ms - DIRECT_SEND_PENDING_APPROVAL_KEEP_MS);
         tx.execute(
             "DELETE FROM terminal_outcomes
-             WHERE status = 'pending' AND error = ?2
+             WHERE status = 'pending' AND error IS NULL AND reason IS ?2
                AND recorded_at_ms <= ?1",
             params![pending_cutoff, pending_reason],
         )
@@ -1657,7 +1723,7 @@ fn prune_and_cap_ledger_tx(tx: &Transaction<'_>, wall_now_ms: u64) -> Result<(),
              WHERE last_ms <= ?1
                AND request_id NOT IN (
                    SELECT request_id FROM terminal_outcomes
-                   WHERE status = 'pending' AND error = ?2
+                   WHERE status = 'pending' AND error IS NULL AND reason IS ?2
                )",
             params![cutoff, pending_reason],
         )

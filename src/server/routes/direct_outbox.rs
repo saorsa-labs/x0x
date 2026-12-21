@@ -383,8 +383,11 @@ pub(in crate::server) enum DirectSendTerminal {
     /// The deadline passed before a delivery.
     Expired,
     /// A send failed with an error a retry cannot repair, or the recipient
-    /// is blocked (route code).
-    Failed(String),
+    /// is blocked (route code, plus optional recipient policy reason).
+    Failed {
+        code: String,
+        reason: Option<String>,
+    },
     /// The caller cancelled the queued send.
     Cancelled,
     /// The recipient queued the DM in `dm_requests.db` pending owner approval.
@@ -395,32 +398,50 @@ pub(in crate::server) enum DirectSendTerminal {
 }
 
 impl DirectSendTerminal {
-    fn wire(&self) -> (&'static str, Option<String>) {
-        match self {
-            Self::Delivered => ("delivered", None),
-            Self::Expired => ("expired", None),
-            Self::Failed(code) => ("failed", Some(code.clone())),
-            Self::Cancelled => ("cancelled", None),
-            Self::PendingApproval => (
-                "pending",
-                Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string()),
-            ),
-            Self::DeliveredLate => ("delivered_late", None),
+    pub(in crate::server) fn failed(code: impl Into<String>) -> Self {
+        Self::Failed {
+            code: code.into(),
+            reason: None,
         }
     }
 
-    fn from_wire(status: &str, error: Option<String>) -> Option<Self> {
-        match (status, error) {
-            ("delivered", None) => Some(Self::Delivered),
-            ("expired", None) => Some(Self::Expired),
-            ("cancelled", None) => Some(Self::Cancelled),
-            ("delivered_late", None) => Some(Self::DeliveredLate),
-            ("pending", Some(reason))
+    pub(in crate::server) fn failed_with_reason(
+        code: impl Into<String>,
+        reason: Option<String>,
+    ) -> Self {
+        Self::Failed {
+            code: code.into(),
+            reason,
+        }
+    }
+
+    fn wire(&self) -> (&'static str, Option<String>, Option<String>) {
+        match self {
+            Self::Delivered => ("delivered", None, None),
+            Self::Expired => ("expired", None, None),
+            Self::Failed { code, reason } => ("failed", Some(code.clone()), reason.clone()),
+            Self::Cancelled => ("cancelled", None, None),
+            Self::PendingApproval => (
+                "pending",
+                None,
+                Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string()),
+            ),
+            Self::DeliveredLate => ("delivered_late", None, None),
+        }
+    }
+
+    fn from_wire(status: &str, error: Option<String>, reason: Option<String>) -> Option<Self> {
+        match (status, error, reason) {
+            ("delivered", None, None) => Some(Self::Delivered),
+            ("expired", None, None) => Some(Self::Expired),
+            ("cancelled", None, None) => Some(Self::Cancelled),
+            ("delivered_late", None, None) => Some(Self::DeliveredLate),
+            ("pending", None, Some(reason))
                 if reason == crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL =>
             {
                 Some(Self::PendingApproval)
             }
-            ("failed", Some(code)) => Some(Self::Failed(code)),
+            ("failed", Some(code), reason) => Some(Self::Failed { code, reason }),
             _ => None,
         }
     }
@@ -437,28 +458,18 @@ impl DirectSendTerminal {
             Self::Delivered | Self::DeliveredLate => DmDeliveryState::Delivered,
             Self::PendingApproval => DmDeliveryState::Pending,
             Self::Expired => DmDeliveryState::Expired,
-            Self::Failed(_) | Self::Cancelled => DmDeliveryState::Failed,
+            Self::Failed { .. } | Self::Cancelled => DmDeliveryState::Failed,
         }
     }
 
     /// The receipt this outcome reads as.
     fn receipt(self, payload_digest: [u8; 32]) -> DirectSendReceipt {
-        match self {
-            Self::PendingApproval => DirectSendReceipt {
-                status: "pending",
-                error: None,
-                reason: Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string()),
-                payload_digest: Some(payload_digest),
-            },
-            other => {
-                let (status, error) = other.wire();
-                DirectSendReceipt {
-                    status,
-                    error,
-                    reason: None,
-                    payload_digest: Some(payload_digest),
-                }
-            }
+        let (status, error, reason) = self.wire();
+        DirectSendReceipt {
+            status,
+            error,
+            reason,
+            payload_digest: Some(payload_digest),
         }
     }
 }
@@ -530,6 +541,8 @@ struct OutcomeRecord {
     status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     payload_digest: String,
     recorded_at_ms: u64,
 }
@@ -867,11 +880,12 @@ impl TerminalLedger {
             .iter()
             .filter_map(|(id, seq)| {
                 let entry = self.entries.get(id).filter(|e| e.seq == *seq)?;
-                let (status, error) = entry.outcome.wire();
+                let (status, error, reason) = entry.outcome.wire();
                 Some(OutcomeRecord {
                     request_id: hex::encode(id),
                     status: status.to_string(),
                     error,
+                    reason,
                     payload_digest: hex::encode(entry.digest),
                     recorded_at_ms: entry.recorded_at_ms,
                 })
@@ -923,9 +937,10 @@ impl TerminalLedger {
             let digest = decode_hex_array::<32>(&record.payload_digest)
                 .ok_or_else(|| format!("invalid payload_digest on {}", record.request_id))?;
             let outcome =
-                DirectSendTerminal::from_wire(&record.status, record.error).ok_or_else(|| {
-                    format!("invalid status {} on {}", record.status, record.request_id)
-                })?;
+                DirectSendTerminal::from_wire(&record.status, record.error, record.reason)
+                    .ok_or_else(|| {
+                        format!("invalid status {} on {}", record.status, record.request_id)
+                    })?;
             if kept_outcome(&outcome, record.recorded_at_ms, now_ms) {
                 // Keep the file's order; `record` stamps the original time.
                 ledger.record(request_id, outcome, digest, record.recorded_at_ms);
@@ -1594,7 +1609,7 @@ impl DirectSendOutboxInner {
                 o.request_id_bytes().map(|id| {
                     (
                         id,
-                        DirectSendTerminal::Failed(code.clone()),
+                        DirectSendTerminal::failed(code.clone()),
                         o.payload_digest(),
                     )
                 })
@@ -2518,7 +2533,7 @@ impl DirectSendOutbox {
                         request_id = %obligation.request_id,
                         "#1109: queued direct send dropped: the recipient is blocked"
                     );
-                    let failed = DirectSendTerminal::Failed(RECIPIENT_BLOCKED.to_string());
+                    let failed = DirectSendTerminal::failed(RECIPIENT_BLOCKED);
                     ending.push((obligation, (request_id, failed, digest)));
                     continue;
                 }
@@ -2697,7 +2712,7 @@ impl DirectSendOutbox {
             match result {
                 Err(_) if blocked.is_some() => {
                     let code = blocked.unwrap_or_default();
-                    let failed = DirectSendTerminal::Failed(code);
+                    let failed = DirectSendTerminal::failed(code);
                     ending.push((obligation, (request_id, failed, digest)));
                 }
                 Ok(()) => {
@@ -2733,7 +2748,11 @@ impl DirectSendOutbox {
                             request_id = %obligation.request_id,
                             "#1109: queued direct send failed ({code}): {error}"
                         );
-                        let failed = DirectSendTerminal::Failed(code.to_string());
+                        let reason = match &error {
+                            DmError::RecipientRejected { reason } => Some(reason.clone()),
+                            _ => None,
+                        };
+                        let failed = DirectSendTerminal::failed_with_reason(code, reason);
                         ending.push((obligation, (request_id, failed, digest)));
                     }
                 }
