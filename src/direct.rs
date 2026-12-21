@@ -1339,6 +1339,9 @@ pub struct DirectMessaging {
     /// Per-peer direct-message diagnostics state.
     peer_diagnostics: Arc<Mutex<HashMap<AgentId, DirectPeerDiagnosticsState>>>,
 
+    /// #2467: legacy DM bus delivery-lane diagnostics (measure only).
+    legacy_bus_delivery: crate::dm_legacy_bus_delivery::LegacyBusDeliveryTracker,
+
     /// Hot peer lifecycle table keyed by MachineId.
     lifecycle: Arc<Mutex<HashMap<MachineId, DirectLifecycleState>>>,
 
@@ -1427,6 +1430,7 @@ impl DirectMessaging {
             subscriber_capacity,
             diagnostics: Arc::new(DirectDiagnosticsCounters::default()),
             peer_diagnostics: Arc::new(Mutex::new(HashMap::new())),
+            legacy_bus_delivery: crate::dm_legacy_bus_delivery::LegacyBusDeliveryTracker::default(),
             lifecycle: Arc::new(Mutex::new(HashMap::new())),
             lifecycle_replaced_tx,
             raw_quic_ack_race_test_hook: Arc::new(Mutex::new(None)),
@@ -1959,6 +1963,42 @@ impl DirectMessaging {
         let idx = kind as usize;
         self.diagnostics.dm_bus_received_msgs[idx].fetch_add(1, Ordering::Relaxed);
         self.diagnostics.dm_bus_received_bytes[idx].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// #2467: record a payload copy addressed to this node on the inbox or
+    /// legacy bus lane.
+    pub(crate) fn observe_legacy_bus_lane_payload(
+        &self,
+        key: crate::dm::DedupeKey,
+        lane: crate::dm_legacy_bus_delivery::DmArrivalLane,
+        protocol_version: u16,
+    ) {
+        self.legacy_bus_delivery
+            .observe_payload(key, lane, protocol_version);
+    }
+
+    /// #2467: record that the copy on lane completed this logical DM.
+    pub(crate) fn record_legacy_bus_lane_completion(
+        &self,
+        key: crate::dm::DedupeKey,
+        lane: crate::dm_legacy_bus_delivery::DmArrivalLane,
+    ) {
+        self.legacy_bus_delivery.record_completion(key, lane);
+    }
+
+    /// #2467: legacy DM bus delivery diagnostics for GET /diagnostics/dm.
+    #[must_use]
+    pub fn legacy_bus_delivery_snapshot(
+        &self,
+    ) -> crate::dm_legacy_bus_delivery::LegacyBusDeliverySnapshot {
+        self.legacy_bus_delivery.snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn legacy_bus_delivery_tracker(
+        &self,
+    ) -> &crate::dm_legacy_bus_delivery::LegacyBusDeliveryTracker {
+        &self.legacy_bus_delivery
     }
 
     #[must_use]

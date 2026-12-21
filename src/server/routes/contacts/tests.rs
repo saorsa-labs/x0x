@@ -1147,11 +1147,12 @@ async fn add_contact_update_contact_and_card_import_release_queued_dms_for_owner
     // 3. POST /agent/card/import: session keeps queue, owner drains, blocked ignores trust and keeps queue.
     let card_sender = AgentKeypair::generate().unwrap();
     let card_machine = machine_id();
-    let card = crate::groups::card::AgentCard::new(
+    let mut card = crate::groups::card::AgentCard::new(
         "CardSender".to_string(),
         &card_sender.agent_id(),
         &hex::encode(card_machine.0),
     );
+    card.sign(&card_sender).unwrap();
     enqueue_queued_dm(
         &daemon,
         &card_sender,
@@ -1200,11 +1201,12 @@ async fn add_contact_update_contact_and_card_import_release_queued_dms_for_owner
         .write()
         .await
         .set_trust(&blocked_sender.agent_id(), TrustLevel::Blocked);
-    let blocked_card = crate::groups::card::AgentCard::new(
+    let mut blocked_card = crate::groups::card::AgentCard::new(
         "Blocked".to_string(),
         &blocked_sender.agent_id(),
         &hex::encode(blocked_machine.0),
     );
+    blocked_card.sign(&blocked_sender).unwrap();
     enqueue_queued_dm(
         &daemon,
         &blocked_sender,
