@@ -172,7 +172,7 @@ saorsa-pqc ◄── saorsa-mls
 | Depends on | saorsa-pqc, saorsa-mls, ant-quic, all 11 saorsa-gossip crates |
 
 **What it provides**:
-- **Identity**: Three layers — MachineId (hardware-pinned), AgentId (portable), UserId (opt-in human)
+- **Identity**: Three layers — MachineId (per-machine key), AgentId (portable), UserId (opt-in human)
 - **Messaging**: Gossip pub/sub (epidemic broadcast) + direct QUIC (point-to-point)
 - **Discovery**: ant-quic-owned zero-config LAN discovery, presence beacons, FOAF friend-of-a-friend walk, rendezvous shards
 - **Collaboration**: CRDT task lists (OR-Set + LWW-Register), KV store with access control

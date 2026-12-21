@@ -16,7 +16,7 @@ MachineId = SHA-256(ML-DSA-65 public key bytes)
 
 The key pair is stored in `~/.x0x/machine.key` (bincode format). It is auto-generated on first run and should not leave the machine during normal operation. The `MachineId` is used as the QUIC transport identity — the same key pair is passed to `ant-quic::NodeConfig` so that the QUIC `PeerId` equals the `MachineId`.
 
-**Purpose**: Hardware-pinned identity for NAT traversal and transport authentication.
+**Purpose**: Per-machine key identity for NAT traversal and transport authentication.
 
 ## Layer 1: Agent Identity
 
