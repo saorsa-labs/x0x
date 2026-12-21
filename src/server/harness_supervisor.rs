@@ -44,7 +44,13 @@ pub(super) const HARNESSES_FILE: &str = "harnesses.json";
 pub(super) const WAKE_STATE_FILE: &str = "wake-state.json";
 const DEFAULT_WAKE_DELAY_SECS: u64 = 5;
 const LEGACY_DEFAULT_WAKE_DELAY_SECS: u64 = 30;
-const HARNESS_REGISTRY_SCHEMA_VERSION: u32 = 2;
+const LEGACY_DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
+const LEGACY_DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
+const LEGACY_DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR: usize = 2;
+const LEGACY_DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY: usize = 10;
+const FOREIGN_SENDER_BURST_MAX_WAKES: usize = 4;
+const FOREIGN_SENDER_BURST_WINDOW_SECS: u64 = 300;
+const HARNESS_REGISTRY_SCHEMA_VERSION: u32 = 3;
 const WAKE_TIMEOUT_SECS: u64 = 600;
 const AUTO_REPLY_SEND_TIMEOUT_SECS: u64 = 300;
 const IN_FLIGHT_RECORD_MAX_AGE_SECS: u64 = WAKE_TIMEOUT_SECS + AUTO_REPLY_SEND_TIMEOUT_SECS;
@@ -628,7 +634,9 @@ where
 }
 
 fn is_rate_limited_audit_outcome(outcome: &str) -> bool {
-    outcome.starts_with("refused_") || outcome.starts_with("rate_limited")
+    outcome.starts_with("refused_")
+        || outcome.starts_with("rate_limited")
+        || outcome.starts_with("burst_limited")
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -840,6 +848,7 @@ impl WakeFailureKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RateLimitKind {
+    Burst,
     Hourly,
     Daily,
 }
@@ -896,6 +905,12 @@ fn format_rate_limit_detail(exceeded: RateLimitExceeded) -> String {
         RateLimitScope::SenderUser => "per-sender user ",
     };
     match exceeded.kind {
+        RateLimitKind::Burst => {
+            format!(
+                "{scope_prefix}burst limit ({}/5m) reached, retry in {wait}",
+                exceeded.limit
+            )
+        }
         RateLimitKind::Hourly => {
             format!(
                 "{scope_prefix}hourly limit ({}/hour) reached, retry in {wait}",
@@ -1924,7 +1939,7 @@ impl HarnessRegistry {
         };
         let mut needs_persist = false;
         if let Some(ref mut file) = parsed {
-            if file.schema_version < HARNESS_REGISTRY_SCHEMA_VERSION {
+            if file.schema_version < 2 {
                 for entry in file.harnesses.values_mut() {
                     if entry.wake_delay_secs == LEGACY_DEFAULT_WAKE_DELAY_SECS {
                         entry.wake_delay_secs = DEFAULT_WAKE_DELAY_SECS;
@@ -1938,6 +1953,48 @@ impl HarnessRegistry {
                         );
                     }
                 }
+            }
+            if file.schema_version < 3 {
+                for entry in file.harnesses.values_mut() {
+                    if entry.max_wakes_per_hour == LEGACY_DEFAULT_MAX_WAKES_PER_HOUR
+                        && entry.max_wakes_per_day == LEGACY_DEFAULT_MAX_WAKES_PER_DAY
+                    {
+                        entry.max_wakes_per_hour = DEFAULT_MAX_WAKES_PER_HOUR;
+                        entry.max_wakes_per_day = DEFAULT_MAX_WAKES_PER_DAY;
+                        tracing::info!(
+                            harness = %entry.label,
+                            from_hour = LEGACY_DEFAULT_MAX_WAKES_PER_HOUR,
+                            from_day = LEGACY_DEFAULT_MAX_WAKES_PER_DAY,
+                            to_hour = DEFAULT_MAX_WAKES_PER_HOUR,
+                            to_day = DEFAULT_MAX_WAKES_PER_DAY,
+                            schema_version = HARNESS_REGISTRY_SCHEMA_VERSION,
+                            path = %path.display(),
+                            "migrated legacy default harness wake caps"
+                        );
+                    }
+                    if entry.max_foreign_wakes_per_sender_hour
+                        == LEGACY_DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR
+                        && entry.max_foreign_wakes_per_sender_day
+                            == LEGACY_DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY
+                    {
+                        entry.max_foreign_wakes_per_sender_hour =
+                            DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR;
+                        entry.max_foreign_wakes_per_sender_day =
+                            DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY;
+                        tracing::info!(
+                            harness = %entry.label,
+                            from_hour = LEGACY_DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+                            from_day = LEGACY_DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
+                            to_hour = DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
+                            to_day = DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
+                            schema_version = HARNESS_REGISTRY_SCHEMA_VERSION,
+                            path = %path.display(),
+                            "migrated legacy default per-sender foreign wake caps"
+                        );
+                    }
+                }
+            }
+            if file.schema_version < HARNESS_REGISTRY_SCHEMA_VERSION {
                 needs_persist = true;
             }
         }
@@ -2254,6 +2311,7 @@ impl HarnessRegistry {
             RateLimitScope::Harness,
             entry.max_wakes_per_hour,
             entry.max_wakes_per_day,
+            None,
         ) {
             return WakeAcquireOutcome::RateLimited(exceeded);
         }
@@ -2278,6 +2336,7 @@ impl HarnessRegistry {
                 RateLimitScope::SenderAgent,
                 sender_max_hour,
                 sender_max_day,
+                Some(FOREIGN_SENDER_BURST_MAX_WAKES),
             ) {
                 return WakeAcquireOutcome::RateLimited(exceeded);
             }
@@ -2300,6 +2359,7 @@ impl HarnessRegistry {
                     RateLimitScope::SenderUser,
                     sender_max_hour,
                     sender_max_day,
+                    Some(FOREIGN_SENDER_BURST_MAX_WAKES),
                 ) {
                     return WakeAcquireOutcome::RateLimited(exceeded);
                 }
@@ -2435,6 +2495,7 @@ impl HarnessRegistry {
             RateLimitScope::SenderAgent,
             sender_max_hour,
             sender_max_day,
+            Some(FOREIGN_SENDER_BURST_MAX_WAKES),
         )?;
         if let Some(uk) = sender
             .sender_user_id
@@ -2456,12 +2517,14 @@ impl HarnessRegistry {
                 RateLimitScope::SenderUser,
                 sender_max_hour,
                 sender_max_day,
+                Some(FOREIGN_SENDER_BURST_MAX_WAKES),
             )?;
         }
         Ok(())
     }
 }
 
+#[derive(Clone, Copy)]
 struct ForeignSenderBudgetKey<'a> {
     sender_agent_id: &'a str,
     sender_sub_agent_id: Option<&'a str>,
@@ -2478,11 +2541,15 @@ fn check_window_limit_readonly(
     scope: RateLimitScope,
     max_hour: usize,
     max_day: usize,
+    max_burst: Option<usize>,
 ) -> Result<(), RateLimitExceeded> {
+    let cutoff_burst = now_unix.saturating_sub(FOREIGN_SENDER_BURST_WINDOW_SECS);
     let mut day_count = 0usize;
     let mut day_oldest: Option<u64> = None;
     let mut hour_count = 0usize;
     let mut hour_oldest: Option<u64> = None;
+    let mut burst_count = 0usize;
+    let mut burst_oldest: Option<u64> = None;
     for &ts in hist {
         if ts >= cutoff_day {
             day_count += 1;
@@ -2490,6 +2557,10 @@ fn check_window_limit_readonly(
             if ts >= cutoff_hour {
                 hour_count += 1;
                 hour_oldest = Some(hour_oldest.map_or(ts, |m| m.min(ts)));
+                if max_burst.is_some() && ts >= cutoff_burst {
+                    burst_count += 1;
+                    burst_oldest = Some(burst_oldest.map_or(ts, |m| m.min(ts)));
+                }
             }
         }
     }
@@ -2520,9 +2591,28 @@ fn check_window_limit_readonly(
             retry_after_secs,
         });
     }
+    if let Some(burst_limit) = max_burst {
+        if burst_count.saturating_add(extra_pending) >= burst_limit {
+            let retry_after_secs = burst_oldest
+                .map(|oldest| {
+                    oldest
+                        .saturating_add(FOREIGN_SENDER_BURST_WINDOW_SECS)
+                        .saturating_sub(now_unix)
+                        .max(1)
+                })
+                .unwrap_or(FOREIGN_SENDER_BURST_WINDOW_SECS);
+            return Err(RateLimitExceeded {
+                scope,
+                kind: RateLimitKind::Burst,
+                limit: burst_limit,
+                retry_after_secs,
+            });
+        }
+    }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_window_limit(
     hist: &mut Vec<u64>,
     now_unix: u64,
@@ -2531,6 +2621,7 @@ fn check_window_limit(
     scope: RateLimitScope,
     max_hour: usize,
     max_day: usize,
+    max_burst: Option<usize>,
 ) -> Result<(), RateLimitExceeded> {
     hist.retain(|&ts| ts >= cutoff_day);
     check_window_limit_readonly(
@@ -2542,6 +2633,7 @@ fn check_window_limit(
         scope,
         max_hour,
         max_day,
+        max_burst,
     )
 }
 
@@ -5086,7 +5178,7 @@ async fn run_harness_worker(
                 WakeAcquireOutcome::RateLimited(exceeded) => {
                     let detail = format_rate_limit_detail(exceeded);
                     if !job.sender.same_owner {
-                        let reason = rate_limit_audit_reason(exceeded.scope);
+                        let reason = rate_limit_audit_reason(exceeded);
                         emit_foreign_wake_audit_with_meta(
                             &registry,
                             ForeignWakeAuditMeta {
@@ -5179,8 +5271,11 @@ async fn run_harness_worker(
     }
 }
 
-fn rate_limit_audit_reason(scope: RateLimitScope) -> &'static str {
-    match scope {
+fn rate_limit_audit_reason(exceeded: RateLimitExceeded) -> &'static str {
+    if exceeded.kind == RateLimitKind::Burst {
+        return "burst_limited_sender";
+    }
+    match exceeded.scope {
         RateLimitScope::Harness => "rate_limited_harness",
         RateLimitScope::SenderAgent => "rate_limited_sender_agent",
         RateLimitScope::SenderUser => "rate_limited_sender_user",
@@ -5583,10 +5678,16 @@ async fn recover_in_flight_wakes(
                                         channel: rec.reply_channel.audit_channel(),
                                         auth_source: &auth_source,
                                     },
-                                    rate_limit_audit_reason(exceeded.scope),
+                                    rate_limit_audit_reason(exceeded),
                                     now_unix,
                                 )
                                 .await;
+                                tracing::warn!(
+                                    harness = %entry.label,
+                                    sender = %sender.full_id(),
+                                    detail = %format_rate_limit_detail(exceeded),
+                                    "dropped recovered foreign wake due to per-sender wake budget"
+                                );
                                 let _ = clear_in_flight_unlocked(
                                     &ctx.registry,
                                     rec.row_id,
@@ -6436,7 +6537,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                         channel,
                         auth_source: &ForeignWakeAuthSource::Unknown,
                     },
-                    rate_limit_audit_reason(exceeded.scope),
+                    rate_limit_audit_reason(exceeded),
                     now_unix,
                 )
                 .await;
@@ -6538,7 +6639,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                         channel,
                         auth_source: &foreign_auth_source,
                     },
-                    rate_limit_audit_reason(exceeded.scope),
+                    rate_limit_audit_reason(exceeded),
                     now_unix,
                 )
                 .await;
@@ -9905,8 +10006,8 @@ mod tests {
                 ForeignWakeProfile::Off
             },
             wake_delay_secs: DEFAULT_WAKE_DELAY_SECS,
-            max_wakes_per_hour: 6,
-            max_wakes_per_day: 40,
+            max_wakes_per_hour: DEFAULT_MAX_WAKES_PER_HOUR,
+            max_wakes_per_day: DEFAULT_MAX_WAKES_PER_DAY,
             max_foreign_wakes_per_sender_hour: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
             max_foreign_wakes_per_sender_day: DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
             foreign_sender_overrides: Vec::new(),
@@ -16002,8 +16103,10 @@ mod tests {
         });
         let entry: LocalHarnessEntry = serde_json::from_value(minimal).unwrap();
         assert_eq!(entry.wake_delay_secs, 5);
-        assert_eq!(entry.max_wakes_per_hour, 6);
-        assert_eq!(entry.max_wakes_per_day, 40);
+        assert_eq!(entry.max_wakes_per_hour, 40);
+        assert_eq!(entry.max_wakes_per_day, 200);
+        assert_eq!(entry.max_foreign_wakes_per_sender_hour, 20);
+        assert_eq!(entry.max_foreign_wakes_per_sender_day, 100);
         assert!(entry.auto_wake);
         assert!(!entry.allow_foreign_wake);
         assert_eq!(entry.foreign_wake_profile, ForeignWakeProfile::Off);
@@ -16062,8 +16165,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(reg_body["ok"], true);
         assert_eq!(reg_body["harness"]["wake_delay_secs"], 5);
-        assert_eq!(reg_body["harness"]["max_wakes_per_hour"], 6);
-        assert_eq!(reg_body["harness"]["max_wakes_per_day"], 40);
+        assert_eq!(reg_body["harness"]["max_wakes_per_hour"], 40);
+        assert_eq!(reg_body["harness"]["max_wakes_per_day"], 200);
+        assert_eq!(reg_body["harness"]["max_foreign_wakes_per_sender_hour"], 20);
+        assert_eq!(reg_body["harness"]["max_foreign_wakes_per_sender_day"], 100);
 
         let (list_status, Json(list_body)) = owner_harnesses_list(
             State(Arc::clone(&state)),
@@ -16560,8 +16665,8 @@ mod tests {
         });
         let entry: LocalHarnessEntry = serde_json::from_value(minimal).unwrap();
         assert_eq!(entry.wake_delay_secs, 5);
-        assert_eq!(entry.max_wakes_per_hour, 6);
-        assert_eq!(entry.max_wakes_per_day, 40);
+        assert_eq!(entry.max_wakes_per_hour, 40);
+        assert_eq!(entry.max_wakes_per_day, 200);
 
         let dir = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -16571,7 +16676,7 @@ mod tests {
         let mut reg = rt.block_on(HarnessRegistry::load(dir.path().join(HARNESSES_FILE)));
 
         let base = 1_000_000u64;
-        for i in 0..6u64 {
+        for i in 0..40u64 {
             assert_eq!(
                 reg.try_acquire_wake(&entry, base + i * 10),
                 WakeAcquireOutcome::Acquired
@@ -16579,20 +16684,20 @@ mod tests {
             reg.release_wake("claude");
         }
         assert_eq!(
-            reg.try_acquire_wake(&entry, base + 60),
+            reg.try_acquire_wake(&entry, base + 400),
             WakeAcquireOutcome::RateLimited(RateLimitExceeded {
                 scope: RateLimitScope::Harness,
                 kind: RateLimitKind::Hourly,
-                limit: 6,
-                retry_after_secs: 3_540,
+                limit: 40,
+                retry_after_secs: 3_200,
             })
         );
 
-        let mut total = 6usize;
-        for hour in 1..7u64 {
+        let mut total = 40usize;
+        for hour in 1..5u64 {
             let hour_base = base + hour * 3_601;
-            for j in 0..6u64 {
-                if total == 40 {
+            for j in 0..40u64 {
+                if total == 200 {
                     break;
                 }
                 assert_eq!(
@@ -16603,14 +16708,14 @@ mod tests {
                 total += 1;
             }
         }
-        assert_eq!(total, 40);
+        assert_eq!(total, 200);
         assert_eq!(
-            reg.try_acquire_wake(&entry, base + 7 * 3_601),
+            reg.try_acquire_wake(&entry, base + 5 * 3_601),
             WakeAcquireOutcome::RateLimited(RateLimitExceeded {
                 scope: RateLimitScope::Harness,
                 kind: RateLimitKind::Daily,
-                limit: 40,
-                retry_after_secs: 86_400 - 7 * 3_601,
+                limit: 200,
+                retry_after_secs: 86_400 - 5 * 3_601,
             })
         );
 
@@ -16666,13 +16771,15 @@ mod tests {
         let mut reg = HarnessRegistry::load(path.clone()).await;
         assert_eq!(reg.get("claude").unwrap().wake_delay_secs, 5);
         assert!(!reg.get("claude").unwrap().allow_foreign_wake);
+        assert_eq!(reg.get("claude").unwrap().max_wakes_per_hour, 40);
+        assert_eq!(reg.get("claude").unwrap().max_wakes_per_day, 200);
         assert_eq!(
             reg.get("claude").unwrap().max_foreign_wakes_per_sender_hour,
-            2
+            20
         );
         assert_eq!(
             reg.get("claude").unwrap().max_foreign_wakes_per_sender_day,
-            10
+            100
         );
         assert_eq!(reg.get("gemini").unwrap().wake_delay_secs, 15);
         assert_eq!(reg.get("grok").unwrap().wake_delay_secs, 0);
@@ -16681,6 +16788,16 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(disk["schema_version"], HARNESS_REGISTRY_SCHEMA_VERSION);
         assert_eq!(disk["harnesses"]["claude"]["wake_delay_secs"], 5);
+        assert_eq!(disk["harnesses"]["claude"]["max_wakes_per_hour"], 40);
+        assert_eq!(disk["harnesses"]["claude"]["max_wakes_per_day"], 200);
+        assert_eq!(
+            disk["harnesses"]["claude"]["max_foreign_wakes_per_sender_hour"],
+            20
+        );
+        assert_eq!(
+            disk["harnesses"]["claude"]["max_foreign_wakes_per_sender_day"],
+            100
+        );
         assert_eq!(disk["harnesses"]["gemini"]["wake_delay_secs"], 15);
         assert_eq!(disk["harnesses"]["grok"]["wake_delay_secs"], 0);
 
