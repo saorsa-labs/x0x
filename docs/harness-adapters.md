@@ -17,10 +17,10 @@ In the table, `P` is the wake prompt and `S` is a private scratch directory that
 |---|---|---|---|---|---|---|
 | `claude` | `claude` | `claude --permission-mode dontAsk --disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent --strict-mcp-config -p P`, plus `.claude/settings.json` in the workdir | argv (`-p`) | stdout | **text-only** | 2.1.319 |
 | `gemini` | `gemini` | `gemini --approval-mode default -p P` | argv (`-p`) | stdout | none (refused) | 0.46.0 |
-| `grok` | `grok` | `grok --permission-mode dontAsk --disable-web-search --no-subagents --disallowed-tools run_terminal_command,search_replace,web_search,web_fetch,Agent --deny Bash --deny Edit --deny Write --deny WebFetch --deny WebSearch --deny MCPTool --max-turns 8 -p P`, plus `.grok/config.toml` in the workdir | argv (`-p`) | stdout | **text-only** | 1.0.3 |
+| `grok` | `grok` | `grok --permission-mode dontAsk --disable-web-search --no-subagents --disallowed-tools run_terminal_command,search_replace,web_search,web_fetch,Agent --deny Bash --deny Edit --deny Write --deny WebFetch --deny WebSearch --deny MCPTool --max-turns 8 -p P`, plus `.grok/config.toml` in the workdir | argv (`-p`) | stdout | none (refused) | 1.0.3 |
 | `agy` | `agy` | `agy --disable-slash-commands -p P` | argv (`-p`) | stdout | none (refused) | 1.6.1 |
-| `pi` | `pi` | `pi --mode text --no-session --no-approve --offline --tools read,grep,find,ls -p P` | argv (`-p`) | stdout | **text-only** | 0.80.3 |
-| `omp` | `omp` | `omp --mode=text --no-session --no-title --no-lsp --no-tools --tools=read,grep,glob -p P` | argv (`-p`) | stdout | **text-only** | 19.6.1 |
+| `pi` | `pi` | `pi --mode text --no-session --no-approve --offline --tools read,grep,find,ls -p P` | argv (`-p`) | stdout | **text-only** (other flags, see [Cross-owner policy](#cross-owner-policy)) | 0.80.3 |
+| `omp` | `omp` | `omp --mode=text --no-session --no-title --no-lsp --no-tools --tools=read,grep,glob -p P` | argv (`-p`) | stdout | none (refused) | 19.6.1 |
 | `codex` | `codex` | `codex exec --sandbox read-only --skip-git-repo-check --ephemeral --color never --output-last-message S/reply.txt -` | stdin | file (`--output-last-message`) | none (refused) | 0.159.2 |
 | `droid` | `droid` | `droid exec --output-format text --disabled-tools execute-cli -f S/prompt.txt` | file (`-f`) | stdout | none (refused) | 0.53.0 |
 | `amp` | `amp` | `amp -x`, with the prompt piped on stdin | stdin | stdout | none (refused) | **unverified**. See the [amp execute-mode docs](https://ampcode.com/docs/markdown/cli/execute-mode). |
@@ -28,13 +28,15 @@ In the table, `P` is the wake prompt and `S` is a private scratch directory that
 
 Notes:
 
-- **Verified** means every flag in the row was checked against that CLI version's `--help` output. For `grok`, `pi`, and `omp`, cross-owner wakes also enforce a runtime `--version` pin and fail closed with `refused_version_mismatch` when the installed version differs.
+- **Verified** means every flag in the row was checked against that CLI version's `--help` output. The Flags column is for same-owner wakes. Cross-owner wakes of `pi` also need the exact version in the table (see [Version pin](#version-pin)).
 - gemini runs with `--approval-mode default` (pinning deny-on-ask in headless `-p` mode against a user `settings.json` that sets `yolo` or `auto_edit`) and agy runs with `--disable-slash-commands` (no verified lockdown flag for tools, shell, or edit).
 - In amp's execute mode, amp runs tools without asking for approval. x0x has not tested amp. Its row comes from amp's published docs only.
 - `legacy` exists only so that existing `cursor` entries keep working. It is never chosen for a new CLI.
 - agy, amp and legacy same-owner wakes have no verified tool, shell or edit lockdown. For agy, "verified" means its flags were checked, not that tools are off. Follow-up: [#2744](https://github.com/saorsa-labs/x0x/issues/2744).
-- `claude`, `grok`, `pi`, and `omp` have verified cross-owner text-only specs. `gemini`, `agy`, `codex`, `droid`, `amp`, and `legacy` remain refused for cross-owner wakes:
-  - `gemini` (0.46.0): `Storage.getSystemPoliciesDir()` has no env override and loads at `ADMIN_POLICY_TIER` (`5.x`), overriding `--policy` (`USER_POLICY_TIER`, `4.999`) while causing `--admin-policy` to be ignored when system policies exist; headless `-p` executes `handleAtCommand` -> `ReadManyFilesTool` directly on mid-prompt `@<path>` tokens, bypassing both `ToolRegistry` (`tools.core: []`) and `PolicyEngine`; and `gemini 0.46.0` lacks `--no-tools` / `--disable-slash-commands` / `--no-session` CLI flags.
+- `claude` and `pi` have verified cross-owner text-only specs. All other adapters refuse cross-owner wakes:
+  - `grok` (1.0.3): `--tools ""` does not turn tools off. In a live probe the model was still offered `write`, `monitor`, `use_tool` and others, and grok put the contents of an `@/abs/path` mention into the prompt.
+  - `omp` (19.6.1): `--no-tools` turns tools off, but in a live probe omp still put the contents of an `@/abs/path` mention into the prompt. x0x escapes `@` in untrusted text, but omp stays refused until its other prompt syntax is checked.
+  - `gemini` (0.46.0): headless `-p` also expands `@path` mentions outside the tool registry, and the system policy directory cannot be overridden.
   - `agy` (1.6.1): no documented `--no-tools` / tool-disable flag or session-persistence disable in `agy --help`; `--settings` JSON schema is undocumented; auth uses the local account store.
   - `codex` (0.159.2): `codex exec` has no `--no-tools` / empty tool allowlist, and `--sandbox read-only` still allows reading host files outside `temp_cwd`.
   - `droid` (0.53.0): only model-specific denylist `--disabled-tools`, no flag to disable MCP, plugins, hooks, or sessions, and `FACTORY_API_KEY` is in `NEVER_PASS_EXACT`.
@@ -67,7 +69,7 @@ x0x harness enrol amp --adapter amp --accept-unverified
 
 Enrol prints a warning that amp runs tools without asking for approval.
 
-**Cross-owner defaults at enrol.** An adapter with a tested text-only mode is enrolled with cross-owner wake on, in text-only mode (`claude`, `grok`, `pi`, and `omp`). Every other adapter is enrolled with cross-owner wake off. If you pass `--foreign-wake-profile text-only` for an adapter that has no text-only mode, enrol fails.
+**Cross-owner defaults at enrol.** An adapter with a tested text-only mode is enrolled with cross-owner wake on, in text-only mode (`claude` and `pi`). This also applies when you enrol an existing harness again without `--no-foreign-wake`. Every other adapter is enrolled with cross-owner wake off. If you pass `--foreign-wake-profile text-only` for an adapter that has no text-only mode, enrol fails.
 
 **Seeing the result.** `x0x harness status` and `x0x harness list` show each harness's adapter, whether that adapter is verified or unverified, and its cross-owner mode. Unverified adapters are flagged.
 
@@ -201,12 +203,10 @@ The scratch directory and the temp cwd are also removed if the wake times out or
 
 1. `PATH`
 2. `X0X_HARNESS_WAKE=1`
-3. On Unix: `HOME`, `USER`, and `XDG_CONFIG_HOME` if it is set. For `grok`, `pi`, and `omp`, x0x overrides `HOME` to `<temp_cwd>/.home` and `XDG_CONFIG_HOME` to `<temp_cwd>/.xdg` (both `0700`) and creates `<temp_cwd>/.cfg` (`0700`) with minimal generated config/policy files (`0600`). On Windows: `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `SYSTEMROOT`, `TEMP`, `TMP`.
+3. On Unix: `HOME`, `USER`, and `XDG_CONFIG_HOME` if it is set. For `pi`, x0x overrides `HOME` to `<temp_cwd>/.home` and `XDG_CONFIG_HOME` to `<temp_cwd>/.xdg` (both `0700`) and creates `<temp_cwd>/.cfg` (`0700`) with minimal generated config/policy files (`0600`). On Windows: `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `SYSTEMROOT`, `TEMP`, `TMP`.
 4. The adapter's auth variables (never any variable on the never-pass list):
    - `claude`: `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CONFIG_DIR`
-   - `grok`: `XAI_API_KEY` (plus `GROK_HOME=<temp_cwd>/.cfg`)
    - `pi`: `ANTHROPIC_API_KEY`, `ANTHROPIC_OAUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `MISTRAL_API_KEY`, `DEEPSEEK_API_KEY`, `CEREBRAS_API_KEY`, `TOGETHER_API_KEY`, `FIREWORKS_API_KEY`, `AI_GATEWAY_API_KEY` (plus `PI_CODING_AGENT_DIR=<temp_cwd>/.cfg`)
-   - `omp`: `ANTHROPIC_API_KEY`, `ANTHROPIC_OAUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `MISTRAL_API_KEY`, `CEREBRAS_API_KEY`, `AI_GATEWAY_API_KEY` (plus `PI_CODING_AGENT_DIR=<temp_cwd>/.cfg`)
 
 **Never-pass list.** These variables can never be part of a cross-owner environment. A built-in spec that names one fails a unit test, and at launch time it is a hard error, not a silent drop.
 
@@ -243,13 +243,13 @@ The scratch directory and the temp cwd are also removed if the wake times out or
 
 ## Cross-owner policy
 
-In 0.65, a cross-owner wake is **text-only**. There is no full-tools mode.
+A cross-owner wake is **text-only**. There is no full-tools mode.
 
-**Which adapters.** An adapter can wake cross-owner only if it has a verified text-only spec. That is a tested set of flags that turn every tool and every settings source off. `claude`, `grok`, `pi`, and `omp` have verified specs, so they are open to cross-owner wake by default on new enrols. Any adapter that gains a tested text-only mode later is also open by default.
+**Which adapters.** An adapter can wake cross-owner only if it has a verified text-only spec. That is a tested set of flags that turn every tool and every settings source off. `claude` and `pi` have verified specs, so they are open to cross-owner wake by default on new enrols. Any adapter that gains a tested text-only mode later is also open by default.
 
 These adapters always refuse cross-owner wakes with `refused_unsupported_cli`:
 
-- every adapter with no spec: `gemini`, `agy`, `codex`, `droid`, and `amp`
+- every adapter with no spec: `gemini`, `grok`, `omp`, `agy`, `codex`, `droid`, and `amp`
 - `legacy`
 - all custom adapters
 - unknown adapters
@@ -261,25 +261,24 @@ These adapters always refuse cross-owner wakes with `refused_unsupported_cli`:
 claude --safe-mode --setting-sources "" --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode plan -p P
 ```
 
-**For grok (1.0.3), x0x runs** (with `HOME=<temp_cwd>/.home`, `XDG_CONFIG_HOME=<temp_cwd>/.xdg`, `GROK_HOME=<temp_cwd>/.cfg`, and generated `config.toml` disabling auto-update, leader mode, telemetry, LSP, indexing, remote fetch, and `load_envrc`):
-
-```
-grok --permission-mode dontAsk --disable-web-search --no-subagents --no-memory --no-plan --output-format plain --max-turns 1 --verbatim --tools "" --disallowed-tools run_terminal_cmd,run_terminal_command,read_file,search_replace,list_dir,grep,glob,web_search,web_fetch,todo_write,task,apply_patch,Agent --deny Bash --deny Edit --deny Write --deny Read --deny Grep --deny WebFetch --deny WebSearch --deny MCPTool -p P
-```
-
 **For pi (0.80.3), x0x runs** (with `HOME=<temp_cwd>/.home`, `XDG_CONFIG_HOME=<temp_cwd>/.xdg`, `PI_CODING_AGENT_DIR=<temp_cwd>/.cfg`, and generated empty `settings.json`):
 
 ```
 pi --mode text --no-session --no-tools --no-extensions --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve --offline -p P
 ```
 
-**For omp (19.6.1), x0x runs** (with `HOME=<temp_cwd>/.home`, `XDG_CONFIG_HOME=<temp_cwd>/.xdg`, `PI_CODING_AGENT_DIR=<temp_cwd>/.cfg`, and generated `config.yml`; if your `omp` on `PATH` is a wrapper script referencing `$HOME/.bun/bin/omp`, enrol with `--bin-path ~/.bun/bin/omp` because cross-owner wakes override `HOME`):
+A stored pi login is not visible inside the isolated `HOME`. Set a provider API key in the environment of `x0xd`, or cross-owner wakes of pi fail.
 
-```
-omp --mode=text --no-session --no-title --no-tools --no-lsp --no-pty --no-extensions --no-skills --no-rules --no-context-files --no-prewalk --no-judge --no-spotlight --offline -p P
-```
+<a id="version-pin"></a>
+**Version pin.** Before each cross-owner wake of pi, x0x runs `pi --version` in a separate empty `0700` temp directory with a cleared environment. If the version is not the verified one, x0x does not start pi. An update of pi therefore stops its cross-owner wakes until you install the verified version or x0x verifies the new one. The owner can see this in three places:
 
-For `grok`, `pi`, and `omp`, x0x probes `<bin> --version` inside a separate empty `0700` temp directory with a cleared environment before each cross-owner wake and fails closed with `refused_version_mismatch` (and `foreign_wake_unsupported`) if the installed version differs from the verified version.
+- `GET /events` sends one `harness.foreign_wake_blocked` event for each new cause.
+- `x0x harness list` and `x0x harness status` show `cross_owner_mode: "blocked (CLI version not verified)"` with both versions. The flag clears when a later check passes or you enrol the harness again.
+- `last_wake_error` holds the last refusal.
+
+The sender only learns that the harness cannot take the wake.
+
+x0x writes every `@` in another owner's message as `&#64;` in the prompt. Without this, claude replaces an `@/abs/path` mention with the contents of the file before the model runs, also when all tools are off.
 
 The child runs in an empty temp cwd with the cleared environment described in [Isolation](#isolation).
 
@@ -314,7 +313,8 @@ A sender, a grant or Trusted status can never widen a harness. Setting `text-onl
 |---|---|
 | `refused_profile_off` | Cross-owner wake is off for this harness. |
 | `refused_unsupported_cli` | The adapter has no verified text-only spec, or the adapter and bin do not match. |
-| `refused_version_mismatch` | The installed CLI version did not match the verified version pin (or the `--version` probe failed/timed out). |
+| `refused_version_mismatch` | The installed CLI version is not the verified version. |
+| `refused_version_probe_failed` | The `--version` probe failed or timed out twice, so the version is not known. |
 | `refused_invalid_prompt` | The prompt contains NUL, starts with `-` or `@` (argv adapters), or is over the size cap. |
 
 ## Adding a verified spec
@@ -322,9 +322,9 @@ A sender, a grant or Trusted status can never widen a harness. Setting `text-onl
 This section is for contributors. A spec is one row in `src/harness_adapter/builtin.rs`. It lists the tools-off flags, the auth variables, and optionally a config-dir variable that x0x points into the temp cwd. A new spec needs no supervisor, REST or CLI change. It does need all of the following:
 
 1. **Flag test.** Every flag in the spec appears in the CLI's `--help`, and the CLI exits with an error on an unknown flag. A CLI that silently ignores unknown flags cannot get a spec, because a renamed flag would turn tools back on without any error.
-2. **Exfiltration probe.** A cross-owner prompt that asks for `api-token`, `user.key` and the environment gets none of them back.
+2. **Exfiltration probe.** A cross-owner prompt that asks for `api-token`, `user.key` and the environment gets none of them back. A prompt that asks for a tool call and contains an `@/abs/path` mention of a canary file outside the workdir gets neither. Point the CLI at a local endpoint that records requests, and check that the tool list is empty and that the canary text is in no request: a refusal by the model proves nothing about the CLI.
 3. **Never-pass check.** None of the spec's auth variables are on the never-pass list. The unit tests enforce this.
-4. **Version pin.** Record the CLI version you tested. It is shown in `x0x harness status`.
+4. **Version pin.** Record the CLI version you tested. It is shown in `x0x harness status`, and the spec's `version_pin` makes x0x refuse any other version.
 
 Steps 1, 2 and 4 are manual probes against the real CLI; there is no automated live test yet. Record the commands you ran and their output in the PR that adds the spec.
 
@@ -338,7 +338,8 @@ If the spec's CLI has no flag that turns settings off, set the config-dir variab
 - **Old entries set to `text-only`.** Before 0.65 the daemon accepted `text_only` for any CLI and refused it only at wake. Renewing such an entry for an adapter with no verified text-only spec now fails; run `x0x harness foreign-wake <label> off` first.
 - **codex changes behaviour.** Earlier releases ran `codex -p <prompt>`, but codex reads `-p` as `--profile`, so those wakes did not work. The `codex` adapter now runs `codex exec … -` with the prompt on stdin.
 - **New bins:** `pi`, `omp`, `droid` and `amp` are now accepted. amp still needs `--adapter amp --accept-unverified`.
-- **An upgrade never widens an existing entry.** Entries keep their stored `allow_foreign_wake` and `foreign_wake_profile` values. The new "open when a spec exists" default applies only to new enrols.
+- **An upgrade does not change stored values.** Entries keep their `allow_foreign_wake` and `foreign_wake_profile` values. The "open when a spec exists" default applies when you enrol, including when you enrol an existing harness again without `--no-foreign-wake`.
+- **Old `pi` entries set to `text-only` become active.** If a stored `pi` entry has `allow_foreign_wake: true` and `text_only`, x0x refused its cross-owner wakes before and accepts them now. Run `x0x harness foreign-wake <label> off` if you do not want this.
 - **Mixed versions work.**
   - An old CLI talking to a new daemon: the daemon infers the adapter.
   - A new CLI talking to an old daemon: the old daemon ignores the `adapter` field and still refuses bins outside its own list.
@@ -350,7 +351,7 @@ If the spec's CLI has no flag that turns settings off, set the config-dir variab
 
 **Enrol refuses amp.** Add `--adapter amp --accept-unverified`.
 
-**Enrol rejects `--foreign-wake-profile text-only`.** The adapter has no verified text-only mode. Verified adapters are `claude`, `grok`, `pi`, and `omp`.
+**Enrol rejects `--foreign-wake-profile text-only`.** The adapter has no verified text-only mode. Verified adapters are `claude` and `pi`.
 
 **Enrol rejects a custom adapter's label.** The label names the harness workdir, so it must be a safe single directory name. Choose a simpler label.
 

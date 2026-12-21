@@ -213,6 +213,40 @@ pub(crate) fn same_owner_env(child_path: Option<&OsStr>, extra_markers: &[String
     EnvPlan::Inherit { set, remove }
 }
 
+/// Base variables for a child whose home and config directories are redirected to `home` and `xdg`.
+pub(crate) fn isolated_base_env(
+    home: &Path,
+    xdg: &Path,
+    lookup_env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<Vec<(&'static str, OsString)>, PlanError> {
+    #[cfg(windows)]
+    let (redirected, inherited): (&[(&'static str, &Path)], &[&'static str]) = (
+        &[
+            ("USERPROFILE", home),
+            ("APPDATA", xdg),
+            ("LOCALAPPDATA", xdg),
+        ],
+        &["SYSTEMROOT", "TEMP", "TMP"],
+    );
+    #[cfg(not(windows))]
+    let (redirected, inherited): (&[(&'static str, &Path)], &[&'static str]) =
+        (&[("HOME", home), ("XDG_CONFIG_HOME", xdg)], &["USER"]);
+
+    let mut vars: Vec<(&'static str, OsString)> = redirected
+        .iter()
+        .map(|&(key, dir)| (key, dir.as_os_str().to_os_string()))
+        .collect();
+    for &key in inherited {
+        if is_never_pass_env(key) {
+            return Err(PlanError::DeniedEnv(key.to_string()));
+        }
+        if let Some(val) = lookup_env(key) {
+            vars.push((key, val));
+        }
+    }
+    Ok(vars)
+}
+
 /// Builds the cross-owner [`EnvPlan`] (`Cleared`), matching #2638 `build_foreign_scrubbed_env`
 /// plus optional `config_dir_env` isolation and hard-failing with [`PlanError::DeniedEnv`] on
 /// any collision with the never-pass list.
@@ -244,47 +278,10 @@ pub(crate) fn cross_owner_env(
     push_unique(&mut vars, X0X_HARNESS_WAKE_ENV, OsString::from("1"));
 
     if spec.isolate_home {
-        #[cfg(unix)]
+        for (key, val) in
+            isolated_base_env(&temp_cwd.join(".home"), &temp_cwd.join(".xdg"), lookup_env)?
         {
-            push_unique(&mut vars, "HOME", temp_cwd.join(".home").into_os_string());
-            if !is_never_pass_env("USER") {
-                if let Some(val) = lookup_env("USER") {
-                    push_unique(&mut vars, "USER", val);
-                }
-            }
-            push_unique(
-                &mut vars,
-                "XDG_CONFIG_HOME",
-                temp_cwd.join(".xdg").into_os_string(),
-            );
-        }
-        #[cfg(windows)]
-        {
-            push_unique(
-                &mut vars,
-                "USERPROFILE",
-                temp_cwd.join(".home").into_os_string(),
-            );
-            let xdg = temp_cwd.join(".xdg").into_os_string();
-            push_unique(&mut vars, "APPDATA", xdg.clone());
-            push_unique(&mut vars, "LOCALAPPDATA", xdg);
-            for &key in &["SYSTEMROOT", "TEMP", "TMP"] {
-                if is_never_pass_env(key) {
-                    return Err(PlanError::DeniedEnv(key.to_string()));
-                }
-                if let Some(val) = lookup_env(key) {
-                    push_unique(&mut vars, key, val);
-                }
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            push_unique(&mut vars, "HOME", temp_cwd.join(".home").into_os_string());
-            push_unique(
-                &mut vars,
-                "XDG_CONFIG_HOME",
-                temp_cwd.join(".xdg").into_os_string(),
-            );
+            push_unique(&mut vars, key, val);
         }
     } else {
         #[cfg(unix)]

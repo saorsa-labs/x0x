@@ -873,6 +873,12 @@ pub(crate) async fn enrol_rider(
     if let Some(warning) = bin_warning {
         warn(warning);
     }
+    if foreign_wake_profile == ForeignWakeProfile::TextOnly && resolved_adapter.name == "pi" {
+        warn(
+            "note: cross-owner wakes of pi cannot see a stored pi login; set a provider API key in x0xd's environment or they will fail"
+                .to_string(),
+        );
+    }
     let daemon_info = client.get("/agent").await?;
     let daemon_agent_id = daemon_info["agent_id"]
         .as_str()
@@ -3256,7 +3262,7 @@ mod enrol_owner_tests {
 
     #[test]
     fn resolve_enrol_foreign_wake_defaults_and_validation() {
-        for name in ["claude", "grok", "pi", "omp"] {
+        for name in ["claude", "pi"] {
             assert_eq!(
                 resolve_enrol_foreign_wake(name, false, false, None).unwrap(),
                 (true, ForeignWakeProfile::TextOnly),
@@ -3269,7 +3275,7 @@ mod enrol_owner_tests {
             );
         }
         for name in [
-            "gemini", "agy", "codex", "droid", "amp", "legacy", "cursor", "mycli",
+            "gemini", "grok", "omp", "agy", "codex", "droid", "amp", "legacy", "cursor", "mycli",
         ] {
             assert_eq!(
                 resolve_enrol_foreign_wake(name, false, false, None).unwrap(),
@@ -3282,6 +3288,46 @@ mod enrol_owner_tests {
             );
         }
         assert!(resolve_enrol_foreign_wake("claude", false, false, Some("full")).is_err());
+    }
+
+    #[test]
+    fn harness_list_flags_blocked_cross_owner_wake() {
+        let entry = |blocked: serde_json::Value| {
+            serde_json::json!({
+                "label": "pi",
+                "bin": "pi",
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "text_only",
+                "foreign_wake_blocked": blocked,
+            })
+        };
+        let mut payload = serde_json::json!({ "harnesses": [
+            entry(serde_json::json!({
+                "reason": "version_mismatch",
+                "expected_version": "0.80.3",
+                "installed_version": "0.81.0",
+            })),
+            entry(serde_json::json!({
+                "reason": "version_probe_failed",
+                "expected_version": "0.80.3",
+            })),
+            entry(serde_json::Value::Null),
+        ]});
+        enrich_harness_list_response(&mut payload, None);
+        let rows = payload["harnesses"].as_array().unwrap();
+        for (row, detail) in [(&rows[0], "\"0.81.0\""), (&rows[1], "could not be read")] {
+            assert_eq!(
+                row["cross_owner_mode"],
+                "blocked (CLI version not verified)"
+            );
+            let warning = row["adapter_warning"].as_str().unwrap();
+            assert!(
+                warning.contains(detail) && warning.contains("install 0.80.3"),
+                "{warning}"
+            );
+        }
+        assert_eq!(rows[2]["cross_owner_mode"], "text_only");
+        assert!(rows[2].get("adapter_warning").is_none());
     }
 
     #[test]
@@ -3837,6 +3883,7 @@ async fn foreign_wake_with_warning(
     if let Some(obj) = entry.as_object_mut() {
         obj.remove("last_wake_error");
         obj.remove("foreign_wake_supported");
+        obj.remove("foreign_wake_blocked");
         obj.insert(
             "foreign_wake_profile".to_string(),
             serde_json::to_value(profile)?,
@@ -3861,6 +3908,18 @@ pub async fn foreign_wake(
     }
     crate::cli::print_value(client.format(), &resp);
     Ok(())
+}
+
+/// Owner-facing text for the daemon's `foreign_wake_blocked` field.
+fn foreign_wake_blocked_warning(blocked: &serde_json::Value) -> Option<String> {
+    let expected = blocked.get("expected_version")?.as_str()?;
+    let found = match blocked.get("installed_version").and_then(|v| v.as_str()) {
+        Some(installed) => format!("the installed CLI reports {installed:?}"),
+        None => "the installed CLI version could not be read".to_string(),
+    };
+    Some(format!(
+        "cross-owner wakes are refused: {found}, but the text-only mode is verified for {expected} only; install {expected} or update x0x"
+    ))
 }
 
 fn enrich_harness_list_response(resp: &mut serde_json::Value, data_dir: Option<&Path>) {
@@ -3999,11 +4058,19 @@ fn enrich_harness_list_response(resp: &mut serde_json::Value, data_dir: Option<&
             ));
         }
 
+        let blocked = obj
+            .get("foreign_wake_blocked")
+            .and_then(foreign_wake_blocked_warning);
         let cross_owner_mode = if allow_foreign_wake
             && foreign_wake_profile == ForeignWakeProfile::TextOnly
             && has_verified_spec
         {
-            "text_only"
+            if blocked.is_some() {
+                warning = blocked;
+                "blocked (CLI version not verified)"
+            } else {
+                "text_only"
+            }
         } else if allow_foreign_wake && foreign_wake_profile == ForeignWakeProfile::TextOnly {
             "off (unsupported)"
         } else {

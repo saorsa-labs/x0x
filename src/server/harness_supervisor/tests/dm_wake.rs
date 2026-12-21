@@ -1337,11 +1337,13 @@ fn stale_dm_older_than_max_age_stays_inbox_only_and_audits_stale_dm() {
 
 #[cfg(unix)]
 #[test]
-fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() {
+fn foreign_unsupported_adapters_refused_and_dm_failure_notices_never_post_to_group() {
     use std::os::unix::fs::PermissionsExt;
     use tracing_subscriber::prelude::*;
 
-    for bin in ["gemini", "agy", "codex", "droid", "cursor", "custom"] {
+    for bin in [
+        "gemini", "grok", "omp", "agy", "codex", "droid", "cursor", "custom",
+    ] {
         let mut e = test_entry(bin, &"44".repeat(32), DM_TEST_GROUP, true);
         e.bin = bin.to_string();
         assert_eq!(
@@ -1354,7 +1356,7 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
         );
     }
     let claude_ok = test_entry("claude", &"44".repeat(32), DM_TEST_GROUP, true);
-    for bin in ["claude", "grok", "pi", "omp"] {
+    for bin in ["claude", "pi"] {
         let mut e = test_entry(bin, &"44".repeat(32), DM_TEST_GROUP, true);
         e.bin = bin.to_string();
         assert!(

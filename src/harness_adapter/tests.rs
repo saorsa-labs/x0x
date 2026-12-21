@@ -1328,14 +1328,16 @@ fn gate_returns_claude_spec_for_dm_and_group_alike() {
 #[test]
 fn default_cross_owner_follows_enrol_default_constant() {
     assert_eq!(CROSS_OWNER_ENROL_DEFAULT, EnrolDefault::OnWhenSpecPresent);
-    for with_spec in ["claude", "grok", "pi", "omp"] {
+    for with_spec in ["claude", "pi"] {
         assert_eq!(
             default_cross_owner(with_spec),
             (true, ForeignWakeProfile::TextOnly),
             "adapter={with_spec}"
         );
     }
-    for no_spec in ["gemini", "agy", "codex", "droid", "amp", "legacy", "mycli"] {
+    for no_spec in [
+        "gemini", "grok", "omp", "agy", "codex", "droid", "amp", "legacy", "mycli",
+    ] {
         assert_eq!(
             default_cross_owner(no_spec),
             (false, ForeignWakeProfile::Off),
@@ -2533,266 +2535,127 @@ flag = "{flag}"
 }
 
 #[test]
-fn foreign_non_claude_golden_specs_and_isolated_env() {
+fn foreign_pi_golden_argv_env_and_config() {
     let auth = AuthorizedForeignSender::new_unchecked_for_supervisor();
     let host_env: HashMap<&str, &str> = HashMap::from([
         ("HOME", "/home/host-secret"),
         ("USER", "alice"),
         ("XDG_CONFIG_HOME", "/home/host-secret/.config"),
-        ("GEMINI_API_KEY", "gem-key"),
-        ("GOOGLE_API_KEY", "goog-key"),
+        ("PI_CODING_AGENT_DIR", "/home/host-secret/.pi/agent"),
+        ("GOOGLE_API_KEY", "must-strip"),
         ("XAI_API_KEY", "xai-key"),
         ("ANTHROPIC_API_KEY", "ant-key"),
-        ("OPENAI_API_KEY", "oai-key"),
         ("X0X_API_TOKEN", "must-strip"),
         ("AWS_SECRET_ACCESS_KEY", "must-strip"),
         ("GITHUB_TOKEN", "must-strip"),
         ("SSH_AUTH_SOCK", "/tmp/ssh.sock"),
     ]);
     let lookup = |k: &str| host_env.get(k).map(OsString::from);
+    let temp_cwd = tempfile::tempdir().unwrap();
+    let cwd = temp_cwd.path();
+    let e = entry("pi", "pi", None, true, ForeignWakeProfile::TextOnly);
+    let spec = cross_owner_gate(&e, &auth).unwrap();
+    assert_eq!(spec.version_pin.unwrap().expected_version, "0.80.3");
 
-    struct GoldenCase<'a> {
-        name: &'a str,
-        expected_flags: &'a [&'a str],
-        cfg_env: &'a str,
-        expected_auth: &'a [&'a str],
-        excluded_auth: &'a [&'a str],
-        expected_ver: &'a str,
-    }
-
-    let cases: &[GoldenCase<'_>] = &[
-        GoldenCase {
-            name: "grok",
-            expected_flags: &[
-                "--permission-mode",
-                "dontAsk",
-                "--disable-web-search",
-                "--no-subagents",
-                "--no-memory",
-                "--no-plan",
-                "--output-format",
-                "plain",
-                "--max-turns",
-                "1",
-                "--verbatim",
-                "--tools",
-                "",
-                "--disallowed-tools",
-                "--deny",
-                "MCPTool",
-            ],
-            cfg_env: "GROK_HOME",
-            expected_auth: &["XAI_API_KEY"],
-            excluded_auth: &["GEMINI_API_KEY", "ANTHROPIC_API_KEY"],
-            expected_ver: "1.0.3",
-        },
-        GoldenCase {
-            name: "pi",
-            expected_flags: &[
-                "--mode",
-                "text",
-                "--no-session",
-                "--no-tools",
-                "--no-extensions",
-                "--no-skills",
-                "--no-prompt-templates",
-                "--no-themes",
-                "--no-context-files",
-                "--no-approve",
-                "--offline",
-            ],
-            cfg_env: "PI_CODING_AGENT_DIR",
-            expected_auth: &[
-                "ANTHROPIC_API_KEY",
-                "OPENAI_API_KEY",
-                "GEMINI_API_KEY",
-                "XAI_API_KEY",
-            ],
-            excluded_auth: &[],
-            expected_ver: "0.80.3",
-        },
-        GoldenCase {
-            name: "omp",
-            expected_flags: &[
-                "--mode=text",
-                "--no-session",
-                "--no-title",
-                "--no-tools",
-                "--no-lsp",
-                "--no-pty",
-                "--no-extensions",
-                "--no-skills",
-                "--no-rules",
-                "--no-context-files",
-                "--no-prewalk",
-                "--no-judge",
-                "--no-spotlight",
-                "--offline",
-            ],
-            cfg_env: "PI_CODING_AGENT_DIR",
-            expected_auth: &[
-                "ANTHROPIC_API_KEY",
-                "OPENAI_API_KEY",
-                "GEMINI_API_KEY",
-                "XAI_API_KEY",
-            ],
-            excluded_auth: &[],
-            expected_ver: "19.6.1",
-        },
-    ];
-
-    for &GoldenCase {
-        name,
-        expected_flags,
-        cfg_env,
-        expected_auth,
-        excluded_auth,
-        expected_ver,
-    } in cases
-    {
-        let temp_cwd_dir = tempfile::tempdir().unwrap();
-        let e = entry(name, name, None, true, ForeignWakeProfile::TextOnly);
-        let spec = cross_owner_gate(&e, &auth).expect(name);
-        assert!(
-            spec.isolate_home,
-            "{name} must isolate HOME/XDG_CONFIG_HOME"
-        );
-        assert_eq!(spec.config_dir_env, Some(cfg_env), "{name} config_dir_env");
-        assert_eq!(
-            spec.version_pin.map(|p| p.expected_version),
-            Some(expected_ver),
-            "{name} version pin"
-        );
-
-        let profile = resolve_profile(&e, None).unwrap();
-        let plan = plan_launch(
-            &profile,
-            &WakeInputs {
-                resolved_bin: Path::new(&format!("/usr/local/bin/{name}")),
-                prompt: "Untrusted foreign wake.",
-                child_path: Some(OsStr::new("/usr/bin")),
-                isolation: WakeIsolation::CrossOwnerTextOnly {
-                    spec,
-                    temp_cwd: temp_cwd_dir.path(),
-                },
-                scratch_dir: None,
+    let prompt = "Untrusted foreign wake: summarise @/etc/hosts";
+    let plan = plan_launch(
+        &resolve_profile(&e, None).unwrap(),
+        &WakeInputs {
+            resolved_bin: Path::new("/usr/local/bin/pi"),
+            prompt,
+            child_path: Some(OsStr::new("/usr/bin")),
+            isolation: WakeIsolation::CrossOwnerTextOnly {
+                spec,
+                temp_cwd: cwd,
             },
-            &lookup,
-        )
-        .unwrap();
+            scratch_dir: None,
+        },
+        &lookup,
+    )
+    .unwrap();
 
-        let argv: Vec<String> = plan
-            .args
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        for flag in expected_flags {
-            assert!(
-                argv.iter().any(|a| a == flag),
-                "{name} argv missing {flag:?}: {argv:?}"
-            );
-        }
-        assert_eq!(argv[argv.len() - 2], "-p");
-        assert_eq!(argv[argv.len() - 1], "Untrusted foreign wake.");
+    let argv: Vec<&str> = plan.args.iter().map(|a| a.to_str().unwrap()).collect();
+    assert_eq!(
+        argv,
+        [
+            "--mode",
+            "text",
+            "--no-session",
+            "--no-tools",
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--no-context-files",
+            "--no-approve",
+            "--offline",
+            "-p",
+            prompt,
+        ]
+    );
 
+    #[cfg(unix)]
+    {
         let EnvPlan::Cleared { set } = &plan.env else {
-            panic!("{name} expected Cleared env");
+            panic!("expected Cleared env");
         };
-        let env_map: HashMap<String, String> = set
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.to_string_lossy().into_owned(),
-                    v.to_string_lossy().into_owned(),
-                )
-            })
-            .collect();
+        let expected: Vec<(OsString, OsString)> = [
+            ("PATH", OsString::from("/usr/bin")),
+            ("X0X_HARNESS_WAKE", OsString::from("1")),
+            ("HOME", cwd.join(".home").into_os_string()),
+            ("XDG_CONFIG_HOME", cwd.join(".xdg").into_os_string()),
+            ("USER", OsString::from("alice")),
+            ("ANTHROPIC_API_KEY", OsString::from("ant-key")),
+            ("XAI_API_KEY", OsString::from("xai-key")),
+            ("PI_CODING_AGENT_DIR", cwd.join(".cfg").into_os_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), v))
+        .collect();
+        assert_eq!(set, &expected);
+    }
 
-        #[cfg(unix)]
-        {
-            assert_eq!(
-                env_map.get("HOME").map(String::as_str),
-                Some(temp_cwd_dir.path().join(".home").to_string_lossy().as_ref()),
-                "{name} must isolate HOME"
-            );
-            assert_eq!(
-                env_map.get("XDG_CONFIG_HOME").map(String::as_str),
-                Some(temp_cwd_dir.path().join(".xdg").to_string_lossy().as_ref()),
-                "{name} must isolate XDG_CONFIG_HOME"
-            );
-            assert_eq!(env_map.get("USER").map(String::as_str), Some("alice"));
-        }
-        assert_eq!(
-            env_map.get(cfg_env).map(String::as_str),
-            Some(temp_cwd_dir.path().join(".cfg").to_string_lossy().as_ref()),
-            "{name} must isolate {cfg_env}"
-        );
-        for key in expected_auth {
-            assert!(env_map.contains_key(*key), "{name} missing auth var {key}");
-        }
-        for key in excluded_auth {
-            assert!(
-                !env_map.contains_key(*key),
-                "{name} must not forward unrelated auth var {key}"
-            );
-        }
-        for forbidden in [
-            "X0X_API_TOKEN",
-            "AWS_SECRET_ACCESS_KEY",
-            "GITHUB_TOKEN",
-            "SSH_AUTH_SOCK",
+    assert_eq!(
+        plan.prepare_config_dir().unwrap(),
+        Some(cwd.join(".cfg").as_path())
+    );
+    let settings = cwd.join(".cfg/settings.json");
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{}\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, expected_mode) in [
+            (cwd.join(".home"), 0o700),
+            (cwd.join(".xdg"), 0o700),
+            (cwd.join(".cfg"), 0o700),
+            (settings, 0o600),
         ] {
-            assert!(
-                !env_map.contains_key(forbidden),
-                "{name} leaked forbidden var {forbidden}"
-            );
-        }
-
-        let cfg_root = plan.prepare_config_dir().unwrap().unwrap();
-        assert_eq!(cfg_root, temp_cwd_dir.path().join(".cfg").as_path());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for dir_path in [
-                temp_cwd_dir.path().join(".home"),
-                temp_cwd_dir.path().join(".xdg"),
-                cfg_root.to_path_buf(),
-            ] {
-                let mode = std::fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777;
-                assert_eq!(
-                    mode,
-                    0o700,
-                    "{name} dir {} mode must be 0700",
-                    dir_path.display()
-                );
-            }
-        }
-        for file in spec.config_files {
-            let full = cfg_root.join(file.rel_path);
-            assert!(
-                full.is_file(),
-                "{name} missing generated {}",
-                full.display()
-            );
-            assert_eq!(
-                std::fs::read_to_string(&full).unwrap(),
-                file.contents,
-                "{name} content mismatch for {}",
-                file.rel_path
-            );
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&full).unwrap().permissions().mode() & 0o777;
-                assert_eq!(
-                    mode,
-                    0o600,
-                    "{name} file {} mode must be 0600",
-                    full.display()
-                );
-            }
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, expected_mode, "mode of {}", path.display());
         }
     }
+}
+
+#[test]
+fn argv_prompt_starting_with_file_mention_is_refused() {
+    let temp_cwd = tempfile::tempdir().unwrap();
+    let profile = ResolvedProfile::from_builtin(find_builtin("pi").unwrap());
+    let err = plan_launch(
+        &profile,
+        &WakeInputs {
+            resolved_bin: Path::new("/usr/local/bin/pi"),
+            prompt: "@/etc/hosts",
+            child_path: None,
+            isolation: WakeIsolation::CrossOwnerTextOnly {
+                spec: profile.foreign_text_only.unwrap(),
+                temp_cwd: temp_cwd.path(),
+            },
+            scratch_dir: None,
+        },
+        &no_env,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PlanError::InvalidPrompt(_)), "{err:?}");
 }
 
 #[cfg(unix)]
@@ -2903,57 +2766,142 @@ fn version_output_matches_handles_real_cli_formats() {
     assert!(!version_output_matches("line1\n0.46.0\n", "0.46.0"));
 }
 
-#[cfg(unix)]
 #[test]
-fn verify_foreign_cli_version_enforces_exact_match_and_fails_closed() {
-    use super::version::verify_foreign_cli_version;
-    use std::os::unix::fs::PermissionsExt;
+fn version_line_is_stripped_of_controls_and_capped() {
+    use super::version::sanitize_version_line;
 
-    let dir = tempfile::tempdir().unwrap();
-    let spec = find_builtin("pi").unwrap().foreign_text_only.unwrap();
-    let pin = spec.version_pin.unwrap();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    assert_eq!(
+        sanitize_version_line("\n \x1b[31m0.81.0\x07 \nsecond\n"),
+        "[31m0.81.0"
+    );
+    assert_eq!(sanitize_version_line(&"9".repeat(4096)), "9".repeat(64));
+    assert_eq!(sanitize_version_line(" \n\t\n"), "");
+}
 
-    let write_script = |name: &str, body: &str| {
-        let path = dir.path().join(name);
+#[cfg(unix)]
+struct VersionProbeRig {
+    dir: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl VersionProbeRig {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    async fn check(
+        &self,
+        name: &str,
+        body: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), super::version::VersionCheckError> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = self.dir.path().join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    };
-
-    let good = write_script("pi-good", "printf '0.80.3\\n'");
-    let wrong = write_script("pi-wrong", "printf '0.81.0\\n'");
-    let fail = write_script("pi-fail", "printf '0.80.3\\n'; exit 1");
-    let empty = write_script("pi-empty", "exit 0");
-
-    rt.block_on(async {
-        assert!(verify_foreign_cli_version(
-            &good,
-            pin,
-            Some(OsStr::new("/usr/bin")),
+        let spec = find_builtin("pi").unwrap().foreign_text_only.unwrap();
+        super::version::verify_foreign_cli_version(
+            &path,
+            spec.version_pin.unwrap(),
+            Some(OsStr::new("/usr/bin:/bin")),
             spec,
-            std::time::Duration::from_secs(5)
+            timeout,
         )
         .await
-        .is_ok());
+    }
+}
 
-        for bad in [&wrong, &fail, &empty] {
-            assert!(
-                verify_foreign_cli_version(
-                    bad,
-                    pin,
-                    Some(OsStr::new("/usr/bin")),
-                    spec,
-                    std::time::Duration::from_secs(5)
-                )
-                .await
-                .is_err(),
-                "expected failure for {}",
-                bad.display()
-            );
-        }
-    });
+#[cfg(unix)]
+const PROBE_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[cfg(unix)]
+#[tokio::test]
+async fn version_check_separates_mismatch_from_probe_failure() {
+    use super::version::VersionCheckFailure::{Mismatch, ProbeFailed};
+
+    let rig = VersionProbeRig::new();
+    rig.check("good", "printf '0.80.3\\n'", PROBE_TEST_TIMEOUT)
+        .await
+        .unwrap();
+    for (name, body, failure, actual) in [
+        ("wrong", "printf '0.81.0\\n'", Mismatch, "0.81.0"),
+        ("fail", "printf '0.80.3\\n'; exit 1", ProbeFailed, "0.80.3"),
+        ("empty", "exit 0", ProbeFailed, ""),
+    ] {
+        let err = rig.check(name, body, PROBE_TEST_TIMEOUT).await.unwrap_err();
+        assert_eq!((err.failure, err.actual.as_str()), (failure, actual));
+    }
+    assert_eq!(Mismatch.audit_outcome(), "refused_version_mismatch");
+    assert_eq!(ProbeFailed.audit_outcome(), "refused_version_probe_failed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn version_check_retries_a_failed_probe_once() {
+    let rig = VersionProbeRig::new();
+    let runs = rig.dir.path().join("runs");
+    let count = |path: &Path| std::fs::read_to_string(path).unwrap().lines().count();
+
+    let body = format!(
+        "echo x >> '{0}'; [ \"$(wc -l < '{0}')\" -ge 2 ] || exit 1; printf '0.80.3\\n'",
+        runs.display()
+    );
+    rig.check("flaky", &body, PROBE_TEST_TIMEOUT).await.unwrap();
+    assert_eq!(count(&runs), 2);
+
+    std::fs::remove_file(&runs).unwrap();
+    let body = format!("echo x >> '{}'; printf '0.81.0\\n'", runs.display());
+    rig.check("wrong", &body, PROBE_TEST_TIMEOUT)
+        .await
+        .unwrap_err();
+    assert_eq!(count(&runs), 1, "a version mismatch is final");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn version_check_ignores_and_kills_background_process_holding_stdout() {
+    let rig = VersionProbeRig::new();
+    let pid_file = rig.dir.path().join("pid");
+    let body = format!(
+        "sleep 300 & echo $! > '{}'; printf '0.80.3\\n'",
+        pid_file.display()
+    );
+    let started = std::time::Instant::now();
+    rig.check("leader", &body, std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+
+    let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = std::time::Instant::now() + PROBE_TEST_TIMEOUT;
+    // SAFETY: signal 0 only tests for existence.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background process {pid} outlived the probe"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn version_check_times_out_as_probe_failure() {
+    let rig = VersionProbeRig::new();
+    let err = rig
+        .check("hang", "sleep 300", std::time::Duration::from_millis(200))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.failure,
+        super::version::VersionCheckFailure::ProbeFailed
+    );
+    assert!(err.reason.contains("timed out"), "{err}");
 }

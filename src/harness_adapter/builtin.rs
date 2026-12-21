@@ -198,11 +198,8 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         }),
     },
     // Same-owner: gemini.help:19 (-p), 25 (--approval-mode default).
-    // Cross-owner fails closed: Storage.getSystemPoliciesDir() has no env override and loads at
-    // ADMIN_POLICY_TIER (5.x), overriding --policy (USER_POLICY_TIER, 4.999) while ignoring
-    // --admin-policy when system policies exist; headless -p runs handleAtCommand ->
-    // ReadManyFilesTool directly, bypassing ToolRegistry (tools.core: []) and PolicyEngine; and
-    // gemini 0.46.0 has no --no-tools / --disable-slash-commands / --no-session CLI flags.
+    // Cross-owner refused: headless -p expands `@path` mentions outside the tool registry, and the
+    // system policy directory cannot be overridden.
     BuiltinProfile {
         name: "gemini",
         bin: "gemini",
@@ -218,17 +215,18 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         session_marker_env: &[],
         foreign_text_only: None,
     },
-    // Same-owner: grok.help:34,37,40,67,82,99,102-105; plus workdir .grok/config.toml.
-    // Cross-owner: adds --no-memory (76), --no-plan (79), --output-format plain (88),
-    // --max-turns 1 (67), --tools "" (138), --verbatim (144), full tool denylist + --deny rules,
-    // and isolated HOME/GROK_HOME with minimal config.toml disabling leader/updates/telemetry/envrc.
+    // Lockdown: grok.help:102-105 (--permission-mode dontAsk), grok.help:37 (--disable-web-search),
+    // grok.help:82 (--no-subagents), grok.help:40 (--disallowed-tools), grok.help:34 (--deny),
+    // grok.help:67 (--max-turns), grok.help:99 (-p); plus workdir .grok/config.toml.
+    // Cross-owner refused: a live probe of 1.0.3 with `--tools ""` still offered the model `write`,
+    // `monitor`, `use_tool` and others, and expanded an `@/abs/path` mention into the prompt.
     BuiltinProfile {
         name: "grok",
         bin: "grok",
         infer_from_bin: true,
         verification: Verification::Verified {
             version: "1.0.3",
-            help_citation: "grok.help:34,37,40,67,76,79,82,88-99,102-105,138,144",
+            help_citation: "grok.help:34,37,40,67,82,88-99,102-105",
         },
         pre_args: &[],
         same_owner_args: &[
@@ -256,59 +254,10 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         prompt: StaticPromptInput::Argv { flag: "-p" },
         reply: StaticReplySource::Stdout,
         session_marker_env: &["GROK_HOOK_EVENT"],
-        foreign_text_only: Some(ForeignTextOnlySpec {
-            tools_off_flags: &[
-                "--permission-mode",
-                "dontAsk",
-                "--disable-web-search",
-                "--no-subagents",
-                "--no-memory",
-                "--no-plan",
-                "--output-format",
-                "plain",
-                "--max-turns",
-                "1",
-                "--verbatim",
-                "--tools",
-                "",
-                "--disallowed-tools",
-                "run_terminal_cmd,run_terminal_command,read_file,search_replace,list_dir,grep,glob,web_search,web_fetch,todo_write,task,apply_patch,Agent",
-                "--deny",
-                "Bash",
-                "--deny",
-                "Edit",
-                "--deny",
-                "Write",
-                "--deny",
-                "Read",
-                "--deny",
-                "Grep",
-                "--deny",
-                "WebFetch",
-                "--deny",
-                "WebSearch",
-                "--deny",
-                "MCPTool",
-            ],
-            auth_env_vars: &["XAI_API_KEY"],
-            config_dir_env: Some("GROK_HOME"),
-            isolate_home: true,
-            config_files: &[StaticConfigFile {
-                rel_path: "config.toml",
-                contents: "[cli]\nauto_update = false\nuse_leader = false\n\n[features]\ntelemetry = false\nlsp_tools = false\ncodebase_indexing = false\nremote_fetch = false\n\n[session]\nload_envrc = false\n\n[permission]\ndeny = [\"Bash\", \"Edit\", \"Write\", \"Read\", \"Grep\", \"WebFetch\", \"WebSearch\", \"MCPTool\"]\n",
-            }],
-            config_path_flags: &[],
-            config_file_env: &[],
-            version_pin: Some(ForeignVersionPin {
-                expected_version: "1.0.3",
-                version_flag: "--version",
-            }),
-        }),
+        foreign_text_only: None,
     },
     // Lockdown: agy.help:8 (--disable-slash-commands), agy.help:21-25 (-p/--print/--prompt).
-    // Fails closed for cross-owner wakes: agy 1.6.1 exposes no documented --no-tools / tool-disable
-    // flag or session-persistence disable, --settings schema is undocumented, and auth uses the
-    // local account store.
+    // Cross-owner refused: no documented flag turns tools off.
     BuiltinProfile {
         name: "agy",
         bin: "agy",
@@ -390,15 +339,18 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
             }),
         }),
     },
-    // Same-owner: omp.help:31,34,43,45,49,51,68 (read-only allowlist).
-    // Cross-owner: omp.help:17,31,34,43,45 (--no-tools without --tools),46-50,60-61,65-66,68,241.
+    // Lockdown: omp.help:31 (--mode=text), omp.help:43 (--no-session), omp.help:68 (--no-title),
+    // omp.help:49 (--no-lsp), omp.help:45 (--no-tools -> only --tools, no MCP/LSP/extensions),
+    // omp.help:51,250-256 (--tools=read,grep,glob read-only allowlist), omp.help:34 (-p).
+    // Cross-owner refused: a live probe of 19.6.1 with `--no-tools` expanded an `@/abs/path` mention
+    // into the prompt.
     BuiltinProfile {
         name: "omp",
         bin: "omp",
         infer_from_bin: true,
         verification: Verification::Verified {
             version: "19.6.1",
-            help_citation: "omp.help:17,31,34,43,45-50,60-61,65-66,68,241",
+            help_citation: "omp.help:7,31,34,43,45,49,51,68,250-256",
         },
         pre_args: &[],
         same_owner_args: &[
@@ -412,55 +364,13 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         prompt: StaticPromptInput::Argv { flag: "-p" },
         reply: StaticReplySource::Stdout,
         session_marker_env: &[],
-        foreign_text_only: Some(ForeignTextOnlySpec {
-            tools_off_flags: &[
-                "--mode=text",
-                "--no-session",
-                "--no-title",
-                "--no-tools",
-                "--no-lsp",
-                "--no-pty",
-                "--no-extensions",
-                "--no-skills",
-                "--no-rules",
-                "--no-context-files",
-                "--no-prewalk",
-                "--no-judge",
-                "--no-spotlight",
-                "--offline",
-            ],
-            auth_env_vars: &[
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_OAUTH_TOKEN",
-                "OPENAI_API_KEY",
-                "GEMINI_API_KEY",
-                "XAI_API_KEY",
-                "GROQ_API_KEY",
-                "OPENROUTER_API_KEY",
-                "MISTRAL_API_KEY",
-                "CEREBRAS_API_KEY",
-                "AI_GATEWAY_API_KEY",
-            ],
-            config_dir_env: Some("PI_CODING_AGENT_DIR"),
-            isolate_home: true,
-            config_files: &[StaticConfigFile {
-                rel_path: "config.yml",
-                contents: "# x0x isolated foreign text-only config\n",
-            }],
-            config_path_flags: &[],
-            config_file_env: &[],
-            version_pin: Some(ForeignVersionPin {
-                expected_version: "19.6.1",
-                version_flag: "--version",
-            }),
-        }),
+        foreign_text_only: None,
     },
     // Lockdown: codex.help:10 (exec), codex-exec.help:53-56 (--sandbox read-only),
     // codex-exec.help:81 (--skip-git-repo-check), codex-exec.help:84 (--ephemeral),
     // codex-exec.help:96-100 (--color never), codex-exec.help:105 (--output-last-message),
     // codex-exec.help:13-16 (stdin '-').
-    // Fails closed for cross-owner wakes: codex exec 0.159.2 has no --no-tools / empty tool
-    // allowlist, and --sandbox read-only permits reading host files outside temp_cwd.
+    // Cross-owner refused: no flag turns tools off, and --sandbox read-only can read host files.
     BuiltinProfile {
         name: "codex",
         bin: "codex",
@@ -490,8 +400,7 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
     // Lockdown: droid.help:11 (exec), droid-exec.help:24-35 (default is read-only mode),
     // droid-exec.help:9 (--output-format text), droid-exec.help:18,128 (--disabled-tools execute-cli),
     // droid-exec.help:11 (-f).
-    // Fails closed for cross-owner wakes: only model-specific denylist --disabled-tools, no flag to
-    // disable MCP/plugins/hooks/sessions, and FACTORY_API_KEY is in NEVER_PASS_EXACT.
+    // Cross-owner refused: tools can only be denylisted, and MCP, plugins and hooks stay on.
     BuiltinProfile {
         name: "droid",
         bin: "droid",

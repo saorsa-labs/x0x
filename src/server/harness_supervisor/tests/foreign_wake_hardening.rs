@@ -1027,7 +1027,7 @@ async fn per_sender_agent_and_user_budgets_isolate_exhaustion_and_persist() {
 }
 
 #[tokio::test]
-async fn upgrade_preserves_existing_harnesses_json_and_rest_defaults_claude_only() {
+async fn upgrade_preserves_existing_harnesses_json_and_rest_defaults_verified_specs_only() {
     let dir = tempfile::tempdir().unwrap();
     let harnesses_path = dir.path().join(HARNESSES_FILE);
     let legacy_or_rc1 = serde_json::json!({
@@ -1167,7 +1167,16 @@ async fn upgrade_preserves_existing_harnesses_json_and_rest_defaults_claude_only
     );
 
     // Verified cross-owner specs default ON; unsupported bins default OFF.
-    for bin in ["grok", "pi", "omp"] {
+    for (bin, allow, profile) in [
+        ("pi", true, "text_only"),
+        ("gemini", false, "off"),
+        ("grok", false, "off"),
+        ("omp", false, "off"),
+        ("agy", false, "off"),
+        ("codex", false, "off"),
+        ("droid", false, "off"),
+        ("cursor", false, "off"),
+    ] {
         let (st, Json(b)) = owner_harnesses_register(
             State(Arc::clone(&rig.state)),
             axum::extract::Extension(durable_actor.clone()),
@@ -1183,27 +1192,8 @@ async fn upgrade_preserves_existing_harnesses_json_and_rest_defaults_claude_only
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(b["harness"]["allow_foreign_wake"], true, "{bin}");
-        assert_eq!(b["harness"]["foreign_wake_profile"], "text_only", "{bin}");
-    }
-    for bin in ["gemini", "agy", "codex", "droid", "cursor"] {
-        let (st, Json(b)) = owner_harnesses_register(
-            State(Arc::clone(&rig.state)),
-            axum::extract::Extension(durable_actor.clone()),
-            Json(
-                serde_json::from_value(serde_json::json!({
-                    "label": bin,
-                    "sub_agent_id": rig.other_sub_hex,
-                    "group_id": GROUP,
-                    "bin": bin
-                }))
-                .unwrap(),
-            ),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(b["harness"]["allow_foreign_wake"], false, "{bin}");
-        assert_eq!(b["harness"]["foreign_wake_profile"], "off", "{bin}");
+        assert_eq!(b["harness"]["allow_foreign_wake"], allow, "{bin}");
+        assert_eq!(b["harness"]["foreign_wake_profile"], profile, "{bin}");
     }
 
     // Invalid bin rejected with 400.

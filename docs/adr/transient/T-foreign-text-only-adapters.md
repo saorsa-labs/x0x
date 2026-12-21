@@ -23,18 +23,17 @@ In `BUILTIN_PROFILES` (`src/harness_adapter/builtin.rs`), only `claude` previous
 ## Decision
 
 1. Extend `ForeignTextOnlySpec` (local-only Rust struct) with `isolate_home`, `config_files`, `config_path_flags`, `config_file_env`, and `version_pin`.
-2. Add verified, version-pinned cross-owner text-only specs for:
-   - `grok` (`1.0.3`): isolated `HOME`/`XDG_CONFIG_HOME`/`GROK_HOME`, generated `config.toml` disabling auto-update, leader mode, telemetry, LSP, indexing, remote fetch, and `load_envrc`, plus `--permission-mode dontAsk --disable-web-search --no-subagents --no-memory --no-plan --output-format plain --max-turns 1 --verbatim --tools ""`, explicit `--disallowed-tools`, and `--deny` rules.
-   - `pi` (`0.80.3`): isolated `HOME`/`XDG_CONFIG_HOME`/`PI_CODING_AGENT_DIR`, generated empty `settings.json`, plus `--mode text --no-session --no-tools --no-extensions --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve --offline`.
-   - `omp` (`19.6.1`): isolated `HOME`/`XDG_CONFIG_HOME`/`PI_CODING_AGENT_DIR`, generated minimal `config.yml`, plus `--mode=text --no-session --no-title --no-tools --no-lsp --no-pty --no-extensions --no-skills --no-rules --no-context-files --no-prewalk --no-judge --no-spotlight --offline`.
-3. Leave `claude` unchanged (no `HOME` override, no version pin, identical flags/auth env).
-4. Keep `gemini` (`0.46.0`), `agy` (verified version updated `1.5.32 -> 1.6.1`), `codex` (`0.159.2`), `droid` (`0.53.0`), `amp` (unverified), and `legacy` (`cursor`, frozen) at `foreign_text_only: None` because none provides a verified way to disable all tools/settings/sessions with allowed env-based auth:
+2. Add a verified, version-pinned cross-owner text-only spec for `pi` (`0.80.3`): isolated `HOME`/`XDG_CONFIG_HOME`/`PI_CODING_AGENT_DIR`, generated empty `settings.json`, plus `--mode text --no-session --no-tools --no-extensions --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve --offline`.
+3. Leave the `claude` spec unchanged (no `HOME` override, no version pin, identical flags/auth env). Write every `@` in an untrusted body as `&#64;` for all adapters: a live probe of `claude` 2.1.354 with the shipped locked-down flags put the contents of an `@/abs/path` mention into the model request, although the tool list was empty. With the escape, neither `claude` nor `pi` sends the file contents.
+4. Keep `grok` (`1.0.3`), `omp` (`19.6.1`), `gemini` (`0.46.0`), `agy` (verified version updated `1.5.32 -> 1.6.1`), `codex` (`0.159.2`), `droid` (`0.53.0`), `amp` (unverified), and `legacy` (`cursor`, frozen) at `foreign_text_only: None` because none provides a verified way to disable all tools/settings/sessions with allowed env-based auth:
+   - `grok`: in a live probe of the locked-down invocation, `--tools ""` still offered the model 15 tools (`write`, `monitor`, `use_tool` and others), and an `@/abs/path` mention in the message put the file contents into the prompt.
+   - `omp`: in a live probe, `--no-tools` offered no tools, but an `@/abs/path` mention still put the file contents into the prompt.
    - `gemini`: `Storage.getSystemPoliciesDir()` has no env override and loads at `ADMIN_POLICY_TIER` (`5.x`), overriding `--policy` (`USER_POLICY_TIER`, `4.999`) while causing `--admin-policy` to be ignored when system policies exist; headless `-p` executes `handleAtCommand` -> `ReadManyFilesTool` directly on mid-prompt `@<path>` tokens, bypassing both `ToolRegistry` (`tools.core: []`) and `PolicyEngine`; and `gemini 0.46.0` lacks `--no-tools` / `--disable-slash-commands` / `--no-session` CLI flags.
    - `agy`: no documented `--no-tools` or session-persistence disable flag; `--settings` schema undocumented; local account store auth.
    - `codex`: `codex exec` lacks `--no-tools` / empty tool allowlist; `--sandbox read-only` allows reading host files outside `temp_cwd`.
    - `droid`: model-specific denylist only (`--disabled-tools`), no flag to disable MCP/plugins/hooks/sessions, and `FACTORY_API_KEY` is in `NEVER_PASS_EXACT`.
-5. Run a runtime `<bin> --version` probe inside a separate empty `0700` temp directory with a cleared environment before spawning any version-pinned cross-owner wake; fail closed with audit outcome `refused_version_mismatch` and `foreign_wake_unsupported` on error, timeout, non-zero exit, or version mismatch.
-6. Update `x0x_api::harness::FOREIGN_TEXT_ONLY_ADAPTERS` and `FOREIGN_WAKE_SUPPORTED_BINS` to `["claude", "grok", "pi", "omp"]`. Existing persisted `harnesses.json` entries keep their stored `allow_foreign_wake` / `foreign_wake_profile` values and are never widened on upgrade.
+5. Run a runtime `<bin> --version` probe inside a separate empty `0700` temp directory with a cleared environment before spawning any version-pinned cross-owner wake; fail closed with `foreign_wake_unsupported` and audit outcome `refused_version_mismatch`, or `refused_version_probe_failed` when two probes give no version. Each new cause pushes one `harness.foreign_wake_blocked` event on `GET /events` and sets `foreign_wake_blocked` in `GET /owner/harnesses` until a check passes.
+6. Update `x0x_api::harness::FOREIGN_TEXT_ONLY_ADAPTERS` and `FOREIGN_WAKE_SUPPORTED_BINS` to `["claude", "pi"]`. Existing persisted `harnesses.json` entries keep their stored `allow_foreign_wake` / `foreign_wake_profile` values.
 
 ## Wire Format & Compatibility Analysis
 
@@ -42,16 +41,15 @@ In `BUILTIN_PROFILES` (`src/harness_adapter/builtin.rs`), only `claude` previous
 - **Protocol version change:** None.
 - **Capability bits used:** None (bit 30 remains reserved and untouched).
 - **Backward compatibility (old <-> new peers):** Fully compatible in both directions because no wire envelope, DM payload, sync message, or capability advertisement changes.
-- **Upgrade compatibility (local state):** Existing `harnesses.json` entries retain their stored `allow_foreign_wake` / `foreign_wake_profile` values. Only new enrols apply the default-ON `text_only` policy for `grok`, `pi`, and `omp`.
+- **Upgrade compatibility (local state):** Existing `harnesses.json` entries retain their stored `allow_foreign_wake` / `foreign_wake_profile` values. The default-ON `text_only` policy for `pi` applies to a new enrol, and to an existing entry that is enrolled or registered again without explicit cross-owner fields. A stored `pi` entry that already has `allow_foreign_wake: true` and `text_only` (accepted before 0.65, refused at wake) starts to accept cross-owner wakes on upgrade.
 
 ## Consequences
 
-- Cross-owner push/wake works out of the box for newly enrolled `claude`, `grok`, `pi`, and `omp` harnesses running the verified CLI versions.
+- Cross-owner push/wake works for newly enrolled `claude` harnesses, and for `pi` at the verified version when the daemon environment holds a provider API key. A stored `pi` login is not visible to the isolated child.
 - Upgrading a pinned CLI version causes cross-owner wakes to fail closed until its flags and `--help` output are re-verified.
-- Users whose `omp` on `PATH` is a wrapper referencing `$HOME/.bun/bin/omp` must enrol with `--bin-path ~/.bun/bin/omp` so the isolated `HOME` does not break wrapper exec.
 
 ## Validation
 
-- Unit tests: golden argv/env/config materialization vectors for `grok`, `pi`, `omp`; `claude` golden vector unchanged; `never_pass_list` checks `auth_env_vars`, `config_dir_env`, and `config_file_env`; symlink/existing-file refusal in `prepare_config_dir`; `version_output_matches` and `verify_foreign_cli_version` unit tests.
-- Supervisor tests: matching version pin succeeds with isolated `HOME`/`XDG_CONFIG_HOME`/config dir and tools-off flags; mismatched version pin fails closed without spawning and emits `refused_version_mismatch`.
-- Real `--help` / `--version` captures and unknown-flag fail-closed checks recorded in `~/x0x-review/v067-wire/12b-help/`.
+- Unit tests: exact argv, environment and config golden vector for `pi`; `claude` golden vector unchanged; never-pass checks for `auth_env_vars`, `config_dir_env` and `config_file_env`; symlink and existing-file refusal in `prepare_config_dir`; version check mismatch, probe failure, retry, timeout and leftover background process.
+- Supervisor tests: an end-to-end `pi` wake with daemon secrets set leaks none of them and passes an `@/abs/path` body as escaped text; repeated version refusals never spawn the CLI, push one event per cause, and clear when the version is right again.
+- Live probes of `claude`, `pi`, `grok` and `omp` with the exact argv, including an `@/abs/path` canary, are recorded in the pull request.
