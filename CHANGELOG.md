@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- **Connect ACL load warnings (0.68):** `x0xd` now logs a warning, and lists it in the new `acl_warnings` field of `GET /diagnostics/connect`, when an owner port range covers more than 1,024 ports, when any target includes the daemon's own REST API or SOCKS port, and on Unix when the ACL file is group- or world-writable or is reached through a symlink owned by another user (not root). Warnings only: every ACL accepted before is still accepted. `acl_summary.loaded_from` in the same response now shows the home directory as `~`.
 - **Agent card imports fail closed on unsigned cards (0.66, friend-invite Phase 2):** `POST /agent/card/import` now rejects a card with no signature with 400 `agent card is unsigned; only signed cards can be imported`, and still rejects any card whose signature fails. `GET /agent/card` and `GET /onboard` return 500 instead of handing out an unsigned card if signing fails. `AgentCard::from_link` (and the CLI card-link decoder) strip all ASCII whitespace, so a card link wrapped by email imports. A regression test checks that the `GET /onboard` card link carries no store topics by default.
 
 ### Changed

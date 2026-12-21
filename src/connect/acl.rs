@@ -35,6 +35,8 @@ use crate::exec::acl::{parse_principal, AclPrincipal, LoadMode};
 use crate::identity::{AgentId, MachineId};
 use crate::server::InstanceName;
 
+pub(crate) mod warnings;
+
 // ---------------------------------------------------------------------------
 // Path
 // ---------------------------------------------------------------------------

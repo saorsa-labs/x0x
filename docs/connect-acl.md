@@ -118,6 +118,17 @@ Every target is validated at **load time** — a bad target is a hard error that
 4. **IPv4-mapped IPv6** (`[::ffff:127.0.0.1]:22`) is rejected with an actionable message: write it as `127.0.0.1:PORT`.
 5. **Pair and grant targets stay exact host:port.** `principal = "owner"` may use an inclusive loopback port range (`127.0.0.1:8000-8999` or `[::1]:8000-8999`). No CIDR anywhere. Use multiple entries for multiple exact targets.
 
+## Load-time warnings
+
+These findings never refuse a policy. `x0xd` logs each one, and lists it in `acl_warnings` in `GET /diagnostics/connect`, at startup, on reload and after an API edit:
+
+- An owner port range covers more than 1,024 ports.
+- A target or range, in any entry, includes this daemon's own REST API or SOCKS port. The match is on the port number only, whatever the loopback address.
+- On Unix, the ACL file is group- or world-writable.
+- On Unix, the ACL file is reached through a symlink, at any path component, owned by a user other than root or the daemon's user.
+
+`x0xd --check` does not report them.
+
 ## Security model
 
 - The gate evaluates checks in this order: unverified sender → trust rejected → connect disabled → target not loopback (runtime defense-in-depth) → pair not in ACL → target not in entry. An unverified or untrusted peer learns nothing about whether connect is enabled or which targets exist.
@@ -197,6 +208,7 @@ Returns the [`ConnectDiagnosticsSnapshot`](../src/connect/diagnostics.rs):
     "target_entry_count": 0,
     "disabled_reason": "acl_missing"
   },
+  "acl_warnings": [],
   "reconnect": {
     "attempts": 0,
     "successes": 0,
@@ -218,6 +230,8 @@ Returns the [`ConnectDiagnosticsSnapshot`](../src/connect/diagnostics.rs):
   }
 }
 ```
+
+`acl_summary.loaded_from` shows the daemon user's home directory as `~`. `acl_warnings` lists the [load-time warnings](#load-time-warnings) for the ACL in force.
 
 When connect is enabled, `acl_summary.enabled` is `true`, the entry counts are populated, and `disabled_reason` is absent. The `streams_allowed` / `streams_denied` counters increment on each authorized or denied forward.
 
