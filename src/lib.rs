@@ -47708,12 +47708,20 @@ mod tests {
         assert!(matches!(err, dm::DmError::AckSemanticsUnavailable(_)));
 
         let protocol_peer = identity::AgentId([0x47; 32]);
+        // Must be a real decodable KV delta frame: direct::is_user_dm_payload
+        // classifies plain UTF-8 text that merely starts with the prefix as a
+        // user DM.
+        let mut kv_delta = history::classify::KV_STORE_DELTA_DM_PREFIX.to_vec();
+        kv_delta.extend_from_slice(
+            &bincode::serialize(&kv::KvStoreDirectDelta {
+                store_id: "s".to_string(),
+                peer_id: saorsa_gossip_types::PeerId::new([1; 32]),
+                delta: kv::KvStoreDelta::new(1),
+            })
+            .expect("encode kv delta"),
+        );
         let err = agent
-            .send_direct_with_config(
-                &protocol_peer,
-                b"X0X-KV-DELTA-V1\nbody".to_vec(),
-                strict.clone(),
-            )
+            .send_direct_with_config(&protocol_peer, kv_delta, strict.clone())
             .await
             .expect_err("strict protocol send to unknown peer must refuse");
         assert!(matches!(err, dm::DmError::RecipientKeyUnavailable(_)));
