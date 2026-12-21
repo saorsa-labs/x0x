@@ -186,6 +186,7 @@ fn direct_send_options(req: &DirectSendRequest) -> DirectSendOptions {
         raw_quic_receive_ack_ms: req.raw_quic_receive_ack_ms,
         stop_fallback_on_raw_error: req.stop_fallback_on_raw_error,
         require_gossip: req.require_gossip,
+        rider_dm: false,
     }
 }
 
@@ -195,6 +196,10 @@ pub(super) fn send_config_from_options(
     require_durable_app_ack: bool,
 ) -> x0x::dm::DmSendConfig {
     let mut config = direct_message_send_config();
+    if options.rider_dm {
+        config.prefer_raw_quic_if_connected = false;
+        config.dial_for_raw_quic = false;
+    }
     if let Some(prefer_raw_quic_if_connected) = options.prefer_raw_quic_if_connected {
         config.prefer_raw_quic_if_connected = prefer_raw_quic_if_connected;
     }
@@ -260,7 +265,7 @@ fn deliver_until_for_request(
 
 /// #1109: the obligation a validated queued send stores. `deadline` is
 /// `(deliver_until_ms, request_id)` from [`deliver_until_for_request`].
-fn queued_obligation(
+pub(in crate::server::routes) fn queued_obligation(
     logical_id: &str,
     options: DirectSendOptions,
     recipient: x0x::identity::AgentId,
@@ -370,7 +375,7 @@ async fn queue_direct_send(
 /// row is committed before the obligation is stored, so the worker cannot
 /// settle the send before its row exists; a row this call created for a
 /// send the queue refused is removed.
-async fn queue_direct_send_with_history(
+pub(in crate::server::routes) async fn queue_direct_send_with_history(
     agent: &x0x::Agent,
     outbox: &DirectSendOutbox,
     recipient: x0x::identity::AgentId,
@@ -547,11 +552,11 @@ fn effective_queue_on_ack_timeout_horizon_ms(
 
 /// #2378: what a queued-on-failure send keeps to enqueue itself after a
 /// retryable failure.
-struct QueueOnAckTimeout {
-    horizon_ms: u64,
-    payload: Vec<u8>,
-    options: DirectSendOptions,
-    makes_contact: bool,
+pub(in crate::server::routes) struct QueueOnAckTimeout {
+    pub(in crate::server::routes) horizon_ms: u64,
+    pub(in crate::server::routes) payload: Vec<u8>,
+    pub(in crate::server::routes) options: DirectSendOptions,
+    pub(in crate::server::routes) makes_contact: bool,
 }
 
 /// #2378: queue a durable send that failed with a retryable error under the
@@ -560,7 +565,7 @@ struct QueueOnAckTimeout {
 /// the route's error code for other retryable errors). `None` keeps the
 /// original error response: queueing was disabled/inapplicable, `e` is not
 /// retryable, or the outbox refused.
-async fn queue_after_ack_timeout(
+pub(in crate::server::routes) async fn queue_after_ack_timeout(
     state: &AppState,
     e: &x0x::dm::DmError,
     queue: Option<QueueOnAckTimeout>,
@@ -1045,24 +1050,55 @@ pub(in crate::server) async fn direct_send(
         }
         let owner_user_id = hex::encode(owner_user.as_bytes());
         let daemon_agent_id = hex::encode(state.agent.agent_id().as_bytes());
-        let envelope = x0x::dm::OwnerRiderDmEnvelope {
-            v: x0x::dm::OWNER_RIDER_DM_VERSION,
-            target_sub_agent_id: target_sub,
-            body_b64: Some(base64::engine::general_purpose::STANDARD.encode(&payload)),
-            body: None,
-            owner_provenance: x0x::dm::OwnerRiderDmProvenance {
-                cert_b64: base64::engine::general_purpose::STANDARD.encode(cert_bytes),
-                owner_user_id,
-                daemon_agent_id,
-            },
+        let body_b64 = base64::engine::general_purpose::STANDARD.encode(&payload);
+        let reused_payload = match (req.logical_id.as_ref(), logical_request_id) {
+            (Some(_), Some(rid)) => {
+                let candidate = match state
+                    .direct_send_outbox
+                    .held_obligation(&agent_id, &rid)
+                    .await
+                {
+                    Some(held) => Some(held.payload),
+                    None => state.agent.lookup_outbound_dm_payload(&agent_id, rid).await,
+                };
+                candidate.filter(|existing| {
+                    x0x::dm::decode_owner_rider_dm_envelope(existing)
+                        .ok()
+                        .is_some_and(|(env, existing_b64)| {
+                            env.target_sub_agent_id == target_sub
+                                && existing_b64 == body_b64
+                                && env.owner_provenance.owner_user_id == owner_user_id
+                                && env.owner_provenance.daemon_agent_id == daemon_agent_id
+                        })
+                })
+            }
+            _ => None,
         };
-        match x0x::dm::encode_owner_rider_dm_envelope(&envelope) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("encode owner-rider DM envelope: {e}"),
-                );
+        if let Some(existing) = reused_payload {
+            existing
+        } else {
+            let envelope = x0x::dm::OwnerRiderDmEnvelope {
+                v: x0x::dm::OWNER_RIDER_DM_VERSION,
+                target_sub_agent_id: target_sub,
+                body_b64: Some(body_b64),
+                body: None,
+                owner_provenance: x0x::dm::OwnerRiderDmProvenance {
+                    cert_b64: base64::engine::general_purpose::STANDARD.encode(cert_bytes),
+                    owner_user_id,
+                    daemon_agent_id,
+                },
+                sent_at_ms: state
+                    .agent
+                    .rider_dm_sent_at_stamp(req.logical_id.is_some(), now_ms),
+            };
+            match x0x::dm::encode_owner_rider_dm_envelope(&envelope) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("encode owner-rider DM envelope: {e}"),
+                    );
+                }
             }
         }
     } else {
@@ -1945,6 +1981,14 @@ async fn accept_claimed_requests(
         }
         if let Some(history) = state.agent.history() {
             if !history.policy().suppresses_ordinary_dms() {
+                let seen_at_ms = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
+                let received_at_ms = i64::try_from(entry.received_at_ms).unwrap_or(i64::MAX);
+                let sent_at_ms = x0x::dm::effective_dm_history_sent_at_ms(
+                    &entry.payload,
+                    false,
+                    received_at_ms,
+                    received_at_ms.min(seen_at_ms),
+                );
                 let record = x0x::history::HistoryRecord {
                     msg_id: x0x::history::HistoryRecord::compute_inbound_request_msg_id(
                         &entry.sender_agent_id,
@@ -1956,8 +2000,8 @@ async fn accept_claimed_requests(
                     author_machine: Some(entry.sender_machine_id.clone()),
                     author_pubkey: (!entry.sender_pubkey.is_empty())
                         .then_some(entry.sender_pubkey.clone()),
-                    sent_at_ms: i64::try_from(entry.received_at_ms).unwrap_or(i64::MAX),
-                    seen_at_ms: i64::try_from(now_unix_ms()).unwrap_or(i64::MAX),
+                    sent_at_ms,
+                    seen_at_ms,
                     direction: x0x::history::Direction::Inbound,
                     content_type: entry.content_type.clone(),
                     payload: entry.payload.clone(),

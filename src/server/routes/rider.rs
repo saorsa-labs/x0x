@@ -35,8 +35,8 @@ pub(in crate::server) const MAX_RIDER_SSE_PER_TOKEN: usize = 4;
 const MAX_PENDING_UNVERIFIED_ROWS: usize = 256;
 const PENDING_UNVERIFIED_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const PENDING_UNVERIFIED_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
-pub(in crate::server) const RIDER_DM_CONTENT_TYPE: &str = "application/x0x-rider-dm+json";
-pub(in crate::server) const RIDER_DM_ENVELOPE_VERSION: u8 = 1;
+pub(crate) const RIDER_DM_CONTENT_TYPE: &str = "application/x0x-rider-dm+json";
+pub(crate) const RIDER_DM_ENVELOPE_VERSION: u8 = 1;
 const ALLOWED_VETO_REASONS: [&str; 4] = [
     "anomalous_behavior",
     "unexpected_scope",
@@ -45,12 +45,18 @@ const ALLOWED_VETO_REASONS: [&str; 4] = [
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(in crate::server) struct RiderDmEnvelope {
+pub(crate) struct RiderDmEnvelope {
     pub version: u8,
     pub content_type: String,
     pub target_sub_agent_id: String,
     pub body: String,
     pub rider_provenance: x0x::groups::RiderProvenance,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "x0x::dm::deserialize_optional_sent_at_ms"
+    )]
+    pub sent_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,15 +114,26 @@ pub(in crate::server) struct RiderVetoRequest {
     reason: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(in crate::server) struct RiderDmSendRequest {
     /// Destination daemon agent id (64-hex) hosting the target rider.
-    daemon_agent_id: String,
+    pub(in crate::server) daemon_agent_id: String,
     /// Target rider sub-agent id (64-hex) so the receiving daemon routes this
     /// strictly to that rider's inbox rather than exposing owner DMs.
-    target_sub_agent_id: String,
+    pub(in crate::server) target_sub_agent_id: String,
     /// UTF-8 message body.
-    body: String,
+    pub(in crate::server) body: String,
+    /// Optional caller-supplied idempotency key (`ADR 0030 §4`).
+    #[serde(default)]
+    pub(in crate::server) logical_id: Option<String>,
+    /// Optional unix-ms deadline (up to 24 h ahead; requires `logical_id`) to
+    /// enqueue immediately into `DirectSendOutbox` (`202 queued`).
+    #[serde(default)]
+    pub(in crate::server) deliver_until_ms: Option<u64>,
+    /// Optional queue horizon (ms, clamped to 24 h) after a retryable failure;
+    /// omitted defaults to 24 h (`DIRECT_SEND_MAX_HORIZON_MS`), `0` opts out.
+    #[serde(default)]
+    pub(in crate::server) queue_on_ack_timeout_ms: Option<u64>,
 }
 
 /// Extracted from `ActorContext::Rider` for `/rider/*` routes that refuse owner
@@ -3197,6 +3214,33 @@ async fn require_owner_allows_dm_with_policy(
     Err(api_error_with_reason(StatusCode::FORBIDDEN, detail, reason).into_response())
 }
 
+pub(in crate::server::routes) enum RiderOutboundPolicyError {
+    Busy,
+    Denied(String),
+}
+
+pub(in crate::server::routes) async fn check_rider_dm_outbound_policy(
+    state: &AppState,
+    target: &x0x::identity::AgentId,
+    target_sub_agent: Option<&x0x::identity::AgentId>,
+) -> Result<Option<x0x::identity::MachineId>, RiderOutboundPolicyError> {
+    match require_owner_allows_dm(state, target, target_sub_agent).await {
+        Ok(machine) => Ok(machine),
+        Err(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
+            Err(RiderOutboundPolicyError::Busy)
+        }
+        Err(resp) => {
+            let reason = axum::body::to_bytes(resp.into_body(), 4096)
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(str::to_string))
+                .unwrap_or_else(|| "target_not_allowed".to_string());
+            Err(RiderOutboundPolicyError::Denied(reason))
+        }
+    }
+}
+
 fn rider_dm_send_config() -> x0x::dm::DmSendConfig {
     // Rider DMs carry no per-message nonce in RiderDmEnvelope, so raw-QUIC
     // history rows (keyed by msg_id = BLAKE3(payload) with UNIQUE(msg_id))
@@ -3206,8 +3250,49 @@ fn rider_dm_send_config() -> x0x::dm::DmSendConfig {
     x0x::dm::DmSendConfig {
         prefer_raw_quic_if_connected: false,
         dial_for_raw_quic: false,
+        require_durable_app_ack: true,
         ..direct_message_send_config()
     }
+}
+
+fn rider_dm_outbox_options() -> super::direct_outbox::DirectSendOptions {
+    super::direct_outbox::DirectSendOptions {
+        prefer_raw_quic_if_connected: Some(false),
+        rider_dm: true,
+        ..Default::default()
+    }
+}
+
+fn rider_dm_payload_matches(
+    bytes: &[u8],
+    target_sub_agent_id: &str,
+    body: &str,
+    sender_sub_agent_id: &str,
+) -> bool {
+    serde_json::from_slice::<RiderDmEnvelope>(bytes)
+        .ok()
+        .is_some_and(|env| {
+            env.version == RIDER_DM_ENVELOPE_VERSION
+                && env.content_type == RIDER_DM_CONTENT_TYPE
+                && env.target_sub_agent_id == target_sub_agent_id
+                && env.body == body
+                && env.rider_provenance.sub_agent_id == sender_sub_agent_id
+        })
+}
+
+fn attach_rider_dm_queued_fields(
+    body: &mut serde_json::Value,
+    logical_id: &str,
+    daemon_agent_id: &str,
+    from_sub_agent_id: &str,
+    target_sub_agent_id: &str,
+) {
+    body["daemon_agent_id"] = serde_json::json!(daemon_agent_id);
+    body["from_sub_agent_id"] = serde_json::json!(from_sub_agent_id);
+    body["target_sub_agent_id"] = serde_json::json!(target_sub_agent_id);
+    body["receipt_path"] = serde_json::json!(format!(
+        "/direct/receipts/{logical_id}?agent_id={daemon_agent_id}"
+    ));
 }
 
 /// `POST /rider/dm/send` — scoped rider direct message carrying verified
@@ -3251,6 +3336,75 @@ pub(in crate::server) async fn rider_dm_send(
         )
         .into_response();
     }
+    let now_ms = super::direct_outbox::now_unix_ms();
+    if req.deliver_until_ms.is_some() && req.queue_on_ack_timeout_ms.filter(|ms| *ms > 0).is_some()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "queue_on_ack_timeout_with_deliver_until",
+                "detail": "deliver_until_ms already queues the send; drop queue_on_ack_timeout_ms",
+            })),
+        )
+            .into_response();
+    }
+    let explicit_logical_id = match req.logical_id.as_deref() {
+        Some(raw) => match x0x::dm::DmLogicalId::parse(raw) {
+            Ok(parsed) => Some(parsed),
+            Err(detail) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "invalid_logical_id",
+                        "detail": detail,
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    if let Some(deliver_until_ms) = req.deliver_until_ms {
+        if explicit_logical_id.is_none() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "deliver_until_requires_logical_id",
+                    "detail": "deliver_until_ms needs a logical_id",
+                })),
+            )
+                .into_response();
+        }
+        if deliver_until_ms <= now_ms {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "deliver_until_passed",
+                    "detail": format!("deliver_until_ms {deliver_until_ms} is not after now ({now_ms})"),
+                })),
+            )
+                .into_response();
+        }
+        if deliver_until_ms - now_ms > super::direct_outbox::DIRECT_SEND_MAX_HORIZON_MS {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "deliver_until_too_far",
+                    "detail": format!(
+                        "deliver_until_ms is more than {} ms (24 h) after now",
+                        super::direct_outbox::DIRECT_SEND_MAX_HORIZON_MS
+                    ),
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let daemon_agent_id = hex::encode(target_daemon.as_bytes());
     let target_sub_agent_id = hex::encode(target_sub_agent.as_bytes());
     let record = match resolve_live_rider_record(&state, token_id, &sub_agent_id).await {
@@ -3295,25 +3449,191 @@ pub(in crate::server) async fn rider_dm_send(
                 return refusal;
             }
         };
-    let envelope = RiderDmEnvelope {
-        version: RIDER_DM_ENVELOPE_VERSION,
-        content_type: RIDER_DM_CONTENT_TYPE.to_string(),
-        target_sub_agent_id: target_sub_agent_id.clone(),
-        body: req.body,
-        rider_provenance: provenance,
+
+    let (logical_id, parsed_lid) = match explicit_logical_id {
+        Some(parsed) => (parsed.as_str().to_string(), parsed),
+        None => {
+            let generated = format!("auto:{}", uuid::Uuid::new_v4());
+            let Ok(parsed) = x0x::dm::DmLogicalId::parse(&generated) else {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to generate logical_id",
+                )
+                .into_response();
+            };
+            (generated, parsed)
+        }
     };
-    let payload = match serde_json::to_vec(&envelope) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("serialize rider dm: {e}"),
-            )
-            .into_response();
+    let request_id = parsed_lid.request_id(state.agent.agent_id(), target_daemon);
+    let request_id_hex = hex::encode(request_id);
+
+    let mut reused_payload = None;
+    if req.logical_id.is_some() {
+        if let Some(held) = state
+            .direct_send_outbox
+            .held_obligation(&target_daemon, &request_id)
+            .await
+        {
+            if rider_dm_payload_matches(
+                &held.payload,
+                &target_sub_agent_id,
+                &req.body,
+                &sub_agent_id,
+            ) {
+                if req.deliver_until_ms.is_none() {
+                    let _ = state
+                        .direct_send_outbox
+                        .nudge_recipient(
+                            &target_daemon,
+                            super::direct_outbox::DirectSendNow::current(),
+                        )
+                        .await;
+                    let mut body = serde_json::json!({
+                        "ok": true,
+                        "outcome": "queued",
+                        "logical_id": logical_id,
+                        "agent_id": daemon_agent_id,
+                        "request_id": request_id_hex,
+                        "deliver_until_ms": held.deliver_until_ms,
+                    });
+                    attach_rider_dm_queued_fields(
+                        &mut body,
+                        &logical_id,
+                        &daemon_agent_id,
+                        &sub_agent_id,
+                        &target_sub_agent_id,
+                    );
+                    return (StatusCode::ACCEPTED, Json(body)).into_response();
+                }
+                reused_payload = Some(held.payload);
+            } else {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "idempotency_conflict",
+                        "detail": format!(
+                            "logical_id {logical_id} is already queued or delivered to this recipient with different bytes"
+                        ),
+                    })),
+                )
+                    .into_response();
+            }
+        } else if let Some(prev) = state
+            .agent
+            .lookup_outbound_dm_payload(&target_daemon, request_id)
+            .await
+        {
+            if rider_dm_payload_matches(&prev, &target_sub_agent_id, &req.body, &sub_agent_id) {
+                reused_payload = Some(prev);
+            } else {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "idempotency_conflict",
+                        "detail": format!(
+                            "logical_id {logical_id} is already queued or delivered to this recipient with different bytes"
+                        ),
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let payload = match reused_payload {
+        Some(bytes) => bytes,
+        None => {
+            let envelope = RiderDmEnvelope {
+                version: RIDER_DM_ENVELOPE_VERSION,
+                content_type: RIDER_DM_CONTENT_TYPE.to_string(),
+                target_sub_agent_id: target_sub_agent_id.clone(),
+                body: req.body,
+                rider_provenance: provenance,
+                sent_at_ms: state
+                    .agent
+                    .rider_dm_sent_at_stamp(req.logical_id.is_some(), now_ms),
+            };
+            match serde_json::to_vec(&envelope) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("serialize rider dm: {e}"),
+                    )
+                    .into_response();
+                }
+            }
         }
     };
 
-    let config = rider_dm_send_config();
+    let ledger =
+        super::direct_outbox::LedgerReceipt::of(&state.agent.dm_inflight_acks(), &request_id);
+    let payload_digest: [u8; 32] = blake3::hash(&payload).into();
+    if ledger.delivered_other_bytes(&payload_digest) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "idempotency_conflict",
+                "detail": format!(
+                    "logical_id {logical_id} is already queued or delivered to this recipient with different bytes"
+                ),
+            })),
+        )
+            .into_response();
+    }
+
+    let outbox_options = rider_dm_outbox_options();
+    if let Some(deliver_until_ms) = req.deliver_until_ms {
+        let obligation = super::direct::queued_obligation(
+            &logical_id,
+            outbox_options,
+            target_daemon,
+            payload,
+            (deliver_until_ms, request_id),
+            now_ms,
+        );
+        let (status, Json(mut body)) = super::direct::queue_direct_send_with_history(
+            &state.agent,
+            &state.direct_send_outbox,
+            target_daemon,
+            request_id,
+            obligation,
+            ledger,
+        )
+        .await;
+        if status.is_success() {
+            super::contacts::note_dm_interaction(&state, target_daemon).await;
+        }
+        if status == StatusCode::ACCEPTED {
+            attach_rider_dm_queued_fields(
+                &mut body,
+                &logical_id,
+                &daemon_agent_id,
+                &sub_agent_id,
+                &target_sub_agent_id,
+            );
+            state.agent.wake_online_reconnector();
+        }
+        return (status, Json(body)).into_response();
+    }
+
+    let queue_horizon_ms = match req.queue_on_ack_timeout_ms {
+        Some(0) => None,
+        Some(ms) => Some(ms.min(super::direct_outbox::DIRECT_SEND_MAX_HORIZON_MS)),
+        None => Some(super::direct_outbox::DIRECT_SEND_MAX_HORIZON_MS),
+    };
+    let queue_on_failure = queue_horizon_ms.map(|horizon_ms| super::direct::QueueOnAckTimeout {
+        horizon_ms,
+        payload: payload.clone(),
+        options: outbox_options,
+        makes_contact: true,
+    });
+
+    let mut config = rider_dm_send_config();
+    config.logical_request_id = Some(request_id);
     let send_res = match admitted_machine {
         Some(machine) => {
             state
@@ -3328,27 +3648,97 @@ pub(in crate::server) async fn rider_dm_send(
                 .await
         }
     };
+    state
+        .agent
+        .direct_messaging()
+        .set_durable_send_logical_id(&request_id, &logical_id);
+
     match send_res {
         Ok(receipt) => {
             if receipt.path == x0x::dm::DmPath::Loopback {
                 let _ = state.rider_wake_tx.send(());
             }
+            super::contacts::note_dm_interaction(&state, target_daemon).await;
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "ok": true,
+                    "outcome": "delivered",
                     "from_sub_agent_id": sub_agent_id,
                     "daemon_agent_id": daemon_agent_id,
+                    "agent_id": daemon_agent_id,
                     "target_sub_agent_id": target_sub_agent_id,
+                    "logical_id": logical_id,
+                    "request_id": request_id_hex,
+                    "receipt_path": format!("/direct/receipts/{logical_id}?agent_id={daemon_agent_id}"),
                 })),
             )
                 .into_response()
         }
-        Err(e) => api_error(
-            StatusCode::BAD_GATEWAY,
-            format!("rider DM delivery failed: {e}"),
-        )
-        .into_response(),
+        Err(e) => {
+            if let Some((status, Json(mut body))) = super::direct::queue_after_ack_timeout(
+                &state,
+                &e,
+                queue_on_failure,
+                Some(&logical_id),
+                Some(request_id),
+                target_daemon,
+            )
+            .await
+            {
+                attach_rider_dm_queued_fields(
+                    &mut body,
+                    &logical_id,
+                    &daemon_agent_id,
+                    &sub_agent_id,
+                    &target_sub_agent_id,
+                );
+                return (status, Json(body)).into_response();
+            }
+            match &e {
+                x0x::dm::DmError::RecipientRejected { reason } => api_error_with_reason(
+                    StatusCode::FORBIDDEN,
+                    format!("rider DM delivery rejected: {e}"),
+                    reason,
+                )
+                .into_response(),
+                x0x::dm::DmError::RecipientPairingDenied { .. } => api_error_with_reason(
+                    StatusCode::FORBIDDEN,
+                    format!("rider DM delivery denied: {e}"),
+                    "recipient_pairing_denied",
+                )
+                .into_response(),
+                x0x::dm::DmError::RecipientMachineRevoked { .. } => api_error_with_reason(
+                    StatusCode::FORBIDDEN,
+                    format!("rider DM delivery denied: {e}"),
+                    "recipient_machine_revoked",
+                )
+                .into_response(),
+                x0x::dm::DmError::IdempotencyConflict(detail) => (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "idempotency_conflict",
+                        "detail": detail,
+                    })),
+                )
+                    .into_response(),
+                x0x::dm::DmError::PayloadTooLarge { .. } => (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "payload_too_large",
+                        "detail": e.to_string(),
+                    })),
+                )
+                    .into_response(),
+                _ => api_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("rider DM delivery failed: {e}"),
+                )
+                .into_response(),
+            }
+        }
     }
 }
 
@@ -3499,6 +3889,7 @@ mod tests {
                     signature,
                 },
             },
+            sent_at_ms: None,
         };
         let bytes = serde_json::to_vec(&env).unwrap();
 
@@ -3554,6 +3945,13 @@ mod tests {
     async fn owner_certified_test_state(
         owner_kp: &x0x::identity::UserKeypair,
     ) -> anyhow::Result<(Arc<AppState>, tempfile::TempDir)> {
+        owner_certified_test_state_recording(owner_kp, x0x::history::DmRecording::Inherit).await
+    }
+
+    async fn owner_certified_test_state_recording(
+        owner_kp: &x0x::identity::UserKeypair,
+        dm_recording: x0x::history::DmRecording,
+    ) -> anyhow::Result<(Arc<AppState>, tempfile::TempDir)> {
         let dir = tempfile::tempdir()?;
         let data_dir = dir.path();
         let (pk, sk) = owner_kp.to_bytes();
@@ -3569,6 +3967,7 @@ mod tests {
                 .with_history(x0x::history::HistoryConfig {
                     enabled: true,
                     db_path: Some(data_dir.join("history.db")),
+                    dm_recording,
                     ..x0x::history::HistoryConfig::default()
                 })
                 .build()
@@ -4567,6 +4966,130 @@ mod tests {
             queued[0].payload.starts_with(b"x0x-owner-rider-dm-v1\0"),
             "outbox payload must carry the owner-rider envelope"
         );
+        let (decoded_owner_env, _) =
+            x0x::dm::decode_owner_rider_dm_envelope(&queued[0].payload).unwrap();
+        assert!(
+            decoded_owner_env.sent_at_ms.is_some_and(|ms| ms >= now_ms),
+            "queued owner-rider DM must stamp sent_at_ms"
+        );
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let retry_req: crate::server::routes::direct::DirectSendRequest =
+            serde_json::from_value(serde_json::json!({
+                "agent_id": hex::encode(remote_peer.as_bytes()),
+                "payload": BASE64.encode(b"queued to rider"),
+                "logical_id": "owner-rider-queued-1",
+                "deliver_until_ms": now_ms + 60_000,
+                "target_sub_agent_id": sub_hex,
+            }))
+            .unwrap();
+        let retry_resp = crate::server::routes::direct::direct_send(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            Json(retry_req),
+        )
+        .await
+        .into_response();
+        let (retry_status, retry_body) = read_json_response(retry_resp).await;
+        assert_eq!(retry_status, StatusCode::ACCEPTED, "{retry_body}");
+        let queued_after_retry = state.direct_send_outbox.snapshot().await;
+        assert_eq!(queued_after_retry.len(), 1);
+        assert_eq!(queued_after_retry[0].payload, queued[0].payload);
+    }
+
+    async fn send_owner_rider_dm(
+        state: &Arc<AppState>,
+        recipient: &str,
+        sub_hex: &str,
+        body: &[u8],
+        logical_id: &str,
+        deliver_until_ms: Option<u64>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = serde_json::json!({
+            "agent_id": recipient,
+            "payload": BASE64.encode(body),
+            "logical_id": logical_id,
+            "target_sub_agent_id": sub_hex,
+        });
+        if let Some(until) = deliver_until_ms {
+            req["deliver_until_ms"] = serde_json::json!(until);
+        }
+        let resp = crate::server::routes::direct::direct_send(
+            State(Arc::clone(state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            Json(serde_json::from_value(req).unwrap()),
+        )
+        .await
+        .into_response();
+        read_json_response(resp).await
+    }
+
+    #[tokio::test]
+    async fn owner_rider_dm_logical_id_reuse_replays_same_body_and_refuses_another() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let sub_hex = "55".repeat(32);
+        let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let remote = x0x::identity::AgentKeypair::generate().unwrap().agent_id();
+        let remote_hex = hex::encode(remote.as_bytes());
+        let until = Some(x0x::dm::now_unix_ms() + 60_000);
+
+        for (recipient, deadline, accepted) in [
+            (&local_hex, None, StatusCode::OK),
+            (&remote_hex, until, StatusCode::ACCEPTED),
+        ] {
+            for _ in 0..2 {
+                let (status, body) =
+                    send_owner_rider_dm(&state, recipient, &sub_hex, b"first", "reuse-1", deadline)
+                        .await;
+                assert_eq!(status, accepted, "{body}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (status, body) =
+                send_owner_rider_dm(&state, recipient, &sub_hex, b"other", "reuse-1", deadline)
+                    .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"], "idempotency_conflict", "{body}");
+        }
+        assert_eq!(state.direct_send_outbox.snapshot().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn owner_rider_dm_replay_without_dm_history_repeats_the_same_bytes() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) =
+            owner_certified_test_state_recording(&owner_kp, x0x::history::DmRecording::Ephemeral)
+                .await
+                .unwrap();
+        let remote = x0x::identity::AgentKeypair::generate().unwrap().agent_id();
+        let remote_hex = hex::encode(remote.as_bytes());
+        let request_id = x0x::dm::DmLogicalId::parse("ephemeral-1")
+            .unwrap()
+            .request_id(state.agent.agent_id(), remote);
+        let until = Some(x0x::dm::now_unix_ms() + 60_000);
+
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            let (status, body) = send_owner_rider_dm(
+                &state,
+                &remote_hex,
+                &"55".repeat(32),
+                b"hello",
+                "ephemeral-1",
+                until,
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let held = state
+                .direct_send_outbox
+                .held_obligation(&remote, &request_id)
+                .await
+                .unwrap();
+            sent.push(held.payload);
+            state.direct_send_outbox.cancel(&remote, &request_id).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(sent[0], sent[1]);
     }
 
     #[test]
@@ -4575,7 +5098,7 @@ mod tests {
         let shared = direct_message_send_config();
         assert!(!config.prefer_raw_quic_if_connected);
         assert!(!config.dial_for_raw_quic);
-        assert!(!config.require_durable_app_ack);
+        assert!(config.require_durable_app_ack);
         assert!(config.require_gossip_ack);
         assert_eq!(config.timeout_per_attempt, shared.timeout_per_attempt);
         assert_eq!(
@@ -4812,5 +5335,191 @@ mod tests {
         let (final_status, final_body) = read_json_response(final_resp).await;
         assert_eq!(final_status, StatusCode::OK, "{final_body}");
         assert_eq!(final_body["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn rider_and_owner_rider_dm_envelopes_preserve_two_way_v065_wire_compatibility() {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        struct LegacyRiderDmEnvelope {
+            version: u8,
+            content_type: String,
+            target_sub_agent_id: String,
+            body: String,
+            rider_provenance: x0x::groups::RiderProvenance,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct LegacyOwnerRiderDmEnvelope {
+            v: u8,
+            target_sub_agent_id: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            body_b64: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            body: Option<String>,
+            owner_provenance: x0x::dm::OwnerRiderDmProvenance,
+        }
+
+        let owner = x0x::identity::UserKeypair::generate().unwrap();
+        let sender_sub = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_daemon = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_sub_hex = hex::encode(sender_sub.agent_id().as_bytes());
+        let sender_daemon_hex = hex::encode(sender_daemon.agent_id().as_bytes());
+        let owner_hex = hex::encode(owner.user_id().as_bytes());
+        let target_sub_hex = "ab".repeat(32);
+        let now = unix_now_secs();
+
+        let sub_cert = x0x::identity::AgentCertificate::issue(&owner, &sender_sub).unwrap();
+        let daemon_cert = x0x::identity::AgentCertificate::issue(&owner, &sender_daemon).unwrap();
+        let (payload_b64, signature) = x0x::groups::sign_rider_delegation_v2(
+            &sender_sub,
+            &sender_daemon_hex,
+            &[],
+            &["inbox:read".to_string(), "dm:send".to_string()],
+            1,
+            0,
+            0,
+            now + 3_600,
+        )
+        .unwrap();
+        let provenance = x0x::groups::RiderProvenance {
+            sub_agent_id: sender_sub_hex,
+            rider_token_id: 1,
+            rider_token_hash: "dd".repeat(32),
+            scope: format!("dm:{target_sub_hex}"),
+            delegation: x0x::groups::RiderDelegation {
+                cert_b64: BASE64.encode(sub_cert.to_storage_bytes().unwrap()),
+                payload_b64,
+                signature,
+            },
+        };
+        let owner_prov = x0x::dm::OwnerRiderDmProvenance {
+            cert_b64: BASE64.encode(daemon_cert.to_storage_bytes().unwrap()),
+            owner_user_id: owner_hex.clone(),
+            daemon_agent_id: sender_daemon_hex.clone(),
+        };
+
+        let legacy_rider = LegacyRiderDmEnvelope {
+            version: RIDER_DM_ENVELOPE_VERSION,
+            content_type: RIDER_DM_CONTENT_TYPE.to_string(),
+            target_sub_agent_id: target_sub_hex.clone(),
+            body: "from-v065-rider".to_string(),
+            rider_provenance: provenance.clone(),
+        };
+        let legacy_rider_bytes = serde_json::to_vec(&legacy_rider).unwrap();
+        let decoded_rider: RiderDmEnvelope = serde_json::from_slice(&legacy_rider_bytes).unwrap();
+        assert_eq!(decoded_rider.sent_at_ms, None);
+        assert_eq!(decoded_rider.body, "from-v065-rider");
+        assert_eq!(
+            x0x::dm::effective_dm_history_sent_at_ms(&legacy_rider_bytes, false, 1_500, 2_000),
+            1_500
+        );
+
+        let legacy_owner = LegacyOwnerRiderDmEnvelope {
+            v: x0x::dm::OWNER_RIDER_DM_VERSION,
+            target_sub_agent_id: target_sub_hex.clone(),
+            body_b64: Some(BASE64.encode(b"from-v065-owner")),
+            body: None,
+            owner_provenance: owner_prov.clone(),
+        };
+        let mut legacy_owner_bytes = x0x::dm::OWNER_RIDER_DM_PREFIX.to_vec();
+        legacy_owner_bytes.extend_from_slice(&serde_json::to_vec(&legacy_owner).unwrap());
+        let (decoded_owner, _) =
+            x0x::dm::decode_owner_rider_dm_envelope(&legacy_owner_bytes).unwrap();
+        assert_eq!(decoded_owner.sent_at_ms, None);
+        assert!(x0x::dm::verify_owner_rider_dm_envelope_classified(
+            &legacy_owner_bytes,
+            &target_sub_hex,
+            &sender_daemon_hex,
+            &owner_hex,
+            now,
+        )
+        .is_ok());
+
+        let new_rider = RiderDmEnvelope {
+            version: RIDER_DM_ENVELOPE_VERSION,
+            content_type: RIDER_DM_CONTENT_TYPE.to_string(),
+            target_sub_agent_id: target_sub_hex.clone(),
+            body: "from-v067-rider".to_string(),
+            rider_provenance: provenance.clone(),
+            sent_at_ms: Some(1_700_000_123_456),
+        };
+        let new_rider_bytes = serde_json::to_vec(&new_rider).unwrap();
+        let old_rx_rider: LegacyRiderDmEnvelope = serde_json::from_slice(&new_rider_bytes).unwrap();
+        assert_eq!(old_rx_rider.body, "from-v067-rider");
+        assert_eq!(old_rx_rider.target_sub_agent_id, target_sub_hex);
+
+        let none_rider = RiderDmEnvelope {
+            sent_at_ms: None,
+            ..new_rider.clone()
+        };
+        let none_json = serde_json::to_string(&none_rider).unwrap();
+        assert!(
+            !none_json.contains("sent_at_ms"),
+            "sent_at_ms: None must be omitted from JSON: {none_json}"
+        );
+
+        let new_owner = x0x::dm::OwnerRiderDmEnvelope {
+            v: x0x::dm::OWNER_RIDER_DM_VERSION,
+            target_sub_agent_id: target_sub_hex.clone(),
+            body_b64: Some(BASE64.encode(b"from-v067-owner")),
+            body: None,
+            owner_provenance: owner_prov,
+            sent_at_ms: Some(1_700_000_654_321),
+        };
+        let new_owner_bytes = x0x::dm::encode_owner_rider_dm_envelope(&new_owner).unwrap();
+        let old_rx_owner: LegacyOwnerRiderDmEnvelope = serde_json::from_slice(
+            new_owner_bytes
+                .strip_prefix(x0x::dm::OWNER_RIDER_DM_PREFIX)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(old_rx_owner.target_sub_agent_id, target_sub_hex);
+
+        let seen_ms: i64 = 1_700_001_000_000;
+        let outer_ms: i64 = 1_700_000_999_000;
+        assert_eq!(
+            x0x::dm::effective_dm_history_sent_at_ms(&new_rider_bytes, false, outer_ms, seen_ms),
+            1_700_000_123_456
+        );
+        let future_bytes = serde_json::to_vec(&RiderDmEnvelope {
+            sent_at_ms: Some(u64::try_from(seen_ms).unwrap() + 3_600_000),
+            ..new_rider.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            x0x::dm::effective_dm_history_sent_at_ms(&future_bytes, false, outer_ms, seen_ms),
+            seen_ms,
+            "future-skewed sent_at_ms must clamp to local seen_at_ms"
+        );
+        let zero_bytes = serde_json::to_vec(&RiderDmEnvelope {
+            sent_at_ms: Some(0),
+            ..new_rider.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            x0x::dm::effective_dm_history_sent_at_ms(&zero_bytes, false, outer_ms, seen_ms),
+            outer_ms,
+            "sent_at_ms == 0 must be ignored"
+        );
+        let overflow_bytes = serde_json::to_vec(&RiderDmEnvelope {
+            sent_at_ms: Some(u64::MAX),
+            ..new_rider
+        })
+        .unwrap();
+        assert_eq!(
+            x0x::dm::effective_dm_history_sent_at_ms(&overflow_bytes, false, outer_ms, seen_ms),
+            outer_ms,
+            "overflow sent_at_ms > i64::MAX must be ignored"
+        );
+        let mut malformed_val: serde_json::Value =
+            serde_json::from_slice(&new_rider_bytes).unwrap();
+        malformed_val["sent_at_ms"] = serde_json::json!(-42);
+        let neg_bytes = serde_json::to_vec(&malformed_val).unwrap();
+        let neg_decoded: RiderDmEnvelope = serde_json::from_slice(&neg_bytes).unwrap();
+        assert_eq!(neg_decoded.sent_at_ms, None);
+        assert_eq!(
+            x0x::dm::effective_dm_history_sent_at_ms(&neg_bytes, false, outer_ms, seen_ms),
+            outer_ms
+        );
     }
 }

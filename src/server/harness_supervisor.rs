@@ -3594,20 +3594,19 @@ fn is_within_catchup_age(record: &HistoryRecord, cutoff_ms: i64) -> bool {
 ///   after cert-race deferral or restart recovery) cannot bypass the cap.
 /// - Rows with `sent_at_ms <= 0` fall back to `seen_at_ms`.
 ///
-/// Timestamp sources across DM ingest paths (no wire changes):
+/// Timestamp sources across DM ingest paths:
 /// - Inbound v2 DMs (`dm_inbox::inbound_dm_history_record`):
-///   `sent_at_ms = envelope.created_at_unix_ms`, `seen_at_ms = local ingest time`.
+///   `sent_at_ms = min(inner_envelope.sent_at_ms, seen_at_ms)` when a
+///   `RiderDmEnvelope` or `OwnerRiderDmEnvelope` carries a valid positive
+///   `sent_at_ms`, otherwise `envelope.created_at_unix_ms`;
+///   `seen_at_ms = local ingest time`.
 /// - Grant-released queued DMs (`routes::direct::accept_claimed_requests`):
-///   `sent_at_ms = entry.received_at_ms` (initial receipt time),
+///   `sent_at_ms = min(inner_envelope.sent_at_ms, entry.received_at_ms)` when
+///   present, otherwise `entry.received_at_ms` (initial receipt time);
 ///   `seen_at_ms = grant-release commit time`.
 /// - Loopback outbound DMs (`Agent::outbound_dm_record`):
-///   `sent_at_ms = seen_at_ms = local send time`.
-///
-/// Known non-wire limit: `RiderDmEnvelope` and `OwnerRiderDmEnvelope` do not
-/// carry an inner sender-authored timestamp field (adding one is a post-launch
-/// wire change). If store-and-forward (#2657) re-stamps the outer
-/// `DmEnvelope::created_at_unix_ms` on a retry, `sent_at_ms` reflects the
-/// retry timestamp rather than original authoring time.
+///   `sent_at_ms = min(inner_envelope.sent_at_ms, now)` when present,
+///   otherwise `now`; `seen_at_ms = local send time`.
 pub(super) fn is_dm_within_wake_max_age(record: &HistoryRecord, now_ms: i64) -> bool {
     let max_age_ms = i64::try_from(DM_WAKE_MAX_AGE_MS).unwrap_or(i64::MAX);
     let cutoff_ms = now_ms.saturating_sub(max_age_ms);

@@ -204,7 +204,7 @@ impl LedgerReceipt {
     }
 
     /// The ledger proves delivery of other bytes than `digest`.
-    fn delivered_other_bytes(&self, digest: &[u8; 32]) -> bool {
+    pub(in crate::server) fn delivered_other_bytes(&self, digest: &[u8; 32]) -> bool {
         self.delivered() && self.digest.is_some_and(|d| d != *digest)
     }
 }
@@ -221,6 +221,8 @@ pub(in crate::server) struct DirectSendOptions {
     pub(in crate::server) stop_fallback_on_raw_error: bool,
     #[serde(default)]
     pub(in crate::server) require_gossip: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(in crate::server) rider_dm: bool,
 }
 
 /// One durable send obligation.
@@ -908,6 +910,17 @@ pub(in crate::server) trait DirectSendTransport: Send + Sync {
         config: DmSendConfig,
         budget: Duration,
     ) -> TransportFuture<'_, Result<(), DmError>>;
+
+    fn send_with_options(
+        &self,
+        recipient: AgentId,
+        payload: Vec<u8>,
+        config: DmSendConfig,
+        _options: &DirectSendOptions,
+        budget: Duration,
+    ) -> TransportFuture<'_, Result<(), DmError>> {
+        self.send(recipient, payload, config, budget)
+    }
 }
 
 /// The production transport: the daemon's contact store and the agent's
@@ -1009,6 +1022,96 @@ impl DirectSendTransport for AgentDirectSendTransport<'_> {
             }
         })
     }
+
+    fn send_with_options(
+        &self,
+        recipient: AgentId,
+        payload: Vec<u8>,
+        config: DmSendConfig,
+        options: &DirectSendOptions,
+        budget: Duration,
+    ) -> TransportFuture<'_, Result<(), DmError>> {
+        if !options.rider_dm {
+            return self.send(recipient, payload, config, budget);
+        }
+        Box::pin(async move {
+            let env: super::rider::RiderDmEnvelope = serde_json::from_slice(&payload)
+                .map_err(|e| DmError::EnvelopeConstruction(format!("decode rider dm: {e}")))?;
+            let sender_sub_hex = env.rider_provenance.sub_agent_id.clone();
+            let sender_sub = crate::server::parse_agent_id_hex(&sender_sub_hex).map_err(|_| {
+                DmError::RecipientRejected {
+                    reason: "invalid_sender_sub_agent".to_string(),
+                }
+            })?;
+            {
+                let revoked = self.0.agent.revocation_set();
+                let r = revoked.read().await;
+                if r.revocation_resync_required() {
+                    return Err(DmError::LocalGossipUnavailable(
+                        "revocation resync required".to_string(),
+                    ));
+                }
+                if r.is_agent_revoked(&sender_sub) {
+                    return Err(DmError::RecipientRejected {
+                        reason: "sender_revoked".to_string(),
+                    });
+                }
+            }
+            if self.0.agent.revocation_records().await.iter().any(|rec| {
+                rec.subject_kind() == "agent"
+                    && rec.subject_hex().eq_ignore_ascii_case(&sender_sub_hex)
+            }) {
+                return Err(DmError::RecipientRejected {
+                    reason: "sender_revoked".to_string(),
+                });
+            }
+            let target_sub =
+                crate::server::parse_agent_id_hex(&env.target_sub_agent_id).map_err(|_| {
+                    DmError::RecipientRejected {
+                        reason: "invalid_target_sub_agent".to_string(),
+                    }
+                })?;
+            let admitted_machine = match super::rider::check_rider_dm_outbound_policy(
+                self.0,
+                &recipient,
+                Some(&target_sub),
+            )
+            .await
+            {
+                Ok(machine) => machine,
+                Err(super::rider::RiderOutboundPolicyError::Busy) => {
+                    return Err(DmError::LocalGossipUnavailable(
+                        "owner trust evidence is busy".to_string(),
+                    ));
+                }
+                Err(super::rider::RiderOutboundPolicyError::Denied(reason)) => {
+                    return Err(DmError::RecipientRejected {
+                        reason: reason.to_string(),
+                    });
+                }
+            };
+            match tokio::time::timeout(
+                budget,
+                self.0.agent.send_direct_queued_attempt_bound(
+                    &recipient,
+                    admitted_machine,
+                    payload,
+                    config,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(DmError::Timeout {
+                    retries: 0,
+                    elapsed: budget,
+                    reason: crate::dm::TimeoutReason::Deadline,
+                    stages: None,
+                }),
+            }
+        })
+    }
 }
 
 /// The terminal code of an obligation whose recipient is blocked.
@@ -1017,8 +1120,19 @@ pub(in crate::server) const RECIPIENT_BLOCKED: &str = "recipient_blocked";
 /// The terminal code of an obligation whose harness recipient was removed.
 pub(in crate::server) const RECIPIENT_REMOVED: &str = "recipient_removed";
 
+pub(in crate::server) fn is_bound_machine_mismatch(error: &DmError) -> bool {
+    matches!(
+        error,
+        DmError::RecipientUndiscovered(msg)
+            if msg.contains("selected machine changed before the show send")
+    )
+}
+
 /// Errors after which the worker keeps the obligation and tries again.
 pub(in crate::server) fn is_retryable(error: &DmError) -> bool {
+    if is_bound_machine_mismatch(error) {
+        return false;
+    }
     matches!(
         error,
         DmError::Timeout { .. }
@@ -2139,6 +2253,22 @@ impl DirectSendOutbox {
             .map(DirectSendObligation::payload_digest)
     }
 
+    pub(in crate::server) async fn held_obligation(
+        &self,
+        recipient: &AgentId,
+        request_id: &[u8; 16],
+    ) -> Option<DirectSendObligation> {
+        let recipient_hex = hex::encode(recipient.as_bytes());
+        let request_id_hex = hex::encode(request_id);
+        self.inner
+            .entries
+            .read()
+            .await
+            .get(&recipient_hex)
+            .and_then(|list| list.iter().find(|o| o.request_id == request_id_hex))
+            .cloned()
+    }
+
     /// The receipt status of `request_id` to `recipient`. A recorded
     /// outcome for the held bytes wins (its removal is pending); then a
     /// held obligation reads `queued`, unless the DM ledger already proves
@@ -2444,8 +2574,11 @@ impl DirectSendOutbox {
                 config.timeout_per_attempt = budget;
                 config.max_retries = 0;
                 let payload = obligation.payload.clone();
+                let options = obligation.options.clone();
                 async move {
-                    let result = transport.send(recipient, payload, config, budget).await;
+                    let result = transport
+                        .send_with_options(recipient, payload, config, &options, budget)
+                        .await;
                     (obligation, request_id, result)
                 }
             });

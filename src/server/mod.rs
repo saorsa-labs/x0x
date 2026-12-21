@@ -148,6 +148,7 @@ use routes::{
     GROUP_PREDECESSOR_RELAY_DM_PREFIX, GROUP_PUBLIC_MESSAGE_DM_PREFIX, HOME_SUITE_GROUPS_FILE,
     KV_STORE_DELTA_DM_PREFIX,
 };
+pub(crate) use routes::{RiderDmEnvelope, RIDER_DM_CONTENT_TYPE, RIDER_DM_ENVELOPE_VERSION};
 use sse::{direct_events_sse, events_sse, peer_events_handler, presence_events, SseEvent};
 #[cfg(test)]
 pub(crate) use state::resolve_daemon_data_dir_in;

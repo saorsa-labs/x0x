@@ -8769,13 +8769,15 @@ fn raw_dm_history_record(
     let history::classify::DmPayloadClass::Durable(content_type) = class else {
         return None;
     };
+    let sent_at_ms =
+        dm::effective_dm_history_sent_at_ms(payload, rejected_typed_prefix, now_ms, now_ms);
     Some(history::HistoryRecord {
         msg_id: history::HistoryRecord::compute_msg_id(None, payload),
         scope: history::Scope::Dm(hex::encode(sender.as_bytes())),
         author_agent: Some(hex::encode(sender.as_bytes())),
         author_machine: Some(hex::encode(machine_id.as_bytes())),
         author_pubkey: None,
-        sent_at_ms: now_ms,
+        sent_at_ms,
         seen_at_ms: now_ms,
         direction: history::Direction::Inbound,
         content_type: content_type.to_string(),
@@ -14339,15 +14341,19 @@ impl Agent {
                     OutboundHistoryOutcome::Mirror => history::OutboundDmWrite::Attempt,
                     OutboundHistoryOutcome::Outbox => history::OutboundDmWrite::Queue,
                 };
-                if *to == self.identity.agent_id()
-                    && matches!(outcome, OutboundHistoryOutcome::Mirror)
-                    && payload.starts_with(dm::OWNER_RIDER_DM_PREFIX)
+                if matches!(outcome, OutboundHistoryOutcome::Mirror)
+                    && (*to == self.identity.agent_id() || config.logical_request_id.is_some())
+                    && dm::is_rider_or_owner_rider_dm_payload(&payload)
                 {
-                    // Loopback owner->rider DMs wake `/rider/events` right after send returns;
-                    // await SQLite commit so the woken reader immediately sees the row.
-                    let _ = history_handle
+                    let committed = history_handle
                         .record_outbound_dm_committed(record, request_id, write)
                         .await;
+                    if matches!(committed, Ok(Some(history::OutboundDmInsert::Conflict))) {
+                        return Err(dm::DmError::IdempotencyConflict(
+                            "logical_id was already used for this recipient with different bytes"
+                                .to_string(),
+                        ));
+                    }
                 } else {
                     history_handle.record_outbound_dm(record, request_id, write);
                 }
@@ -14402,16 +14408,54 @@ impl Agent {
         payload: Vec<u8>,
         config: dm::DmSendConfig,
     ) -> Result<dm::DmReceipt, dm::DmError> {
+        self.send_direct_queued_attempt_bound(to, None, payload, config)
+            .await
+    }
+
+    pub(crate) async fn send_direct_queued_attempt_bound(
+        &self,
+        to: &identity::AgentId,
+        bound_machine: Option<identity::MachineId>,
+        payload: Vec<u8>,
+        config: dm::DmSendConfig,
+    ) -> Result<dm::DmReceipt, dm::DmError> {
         self.send_direct_with_history(
             to,
             payload,
             config,
             None,
-            None,
+            bound_machine,
             OutboundHistoryOutcome::Outbox,
         )
         .await
         .map(|(receipt, _ingress)| receipt)
+    }
+
+    /// The `sent_at_ms` a new rider or owner-rider envelope may carry. A replay
+    /// under a caller's `logical_id` must repeat the first bytes; without DM
+    /// history those bytes cannot be recovered, so the stamp is omitted.
+    pub(crate) fn rider_dm_sent_at_stamp(
+        &self,
+        explicit_logical_id: bool,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let retained = self
+            .history_handle
+            .as_ref()
+            .is_some_and(|h| !h.policy().suppresses_ordinary_dms());
+        (retained || !explicit_logical_id).then_some(now_ms)
+    }
+
+    pub(crate) async fn lookup_outbound_dm_payload(
+        &self,
+        to: &identity::AgentId,
+        request_id: [u8; 16],
+    ) -> Option<Vec<u8>> {
+        let history_handle = self.history_handle.as_ref()?;
+        let recipient_hex = hex::encode(to.as_bytes());
+        history_handle
+            .lookup_outbound_dm_payload(request_id, &recipient_hex)
+            .await
     }
 
     /// The durable outbound DM row for `payload` to `to` under the request
@@ -14436,13 +14480,14 @@ impl Agent {
         };
         let request_id = request_id();
         let now = i64::try_from(dm::now_unix_ms()).unwrap_or(i64::MAX);
+        let sent_at_ms = dm::effective_dm_history_sent_at_ms(payload, false, now, now);
         let record = history::HistoryRecord {
             msg_id: history::HistoryRecord::compute_local_send_msg_id(&request_id, payload),
             scope: history::Scope::Dm(hex::encode(to.as_bytes())),
             author_agent: Some(hex::encode(self.identity.agent_id().as_bytes())),
             author_machine: Some(hex::encode(self.identity.machine_id().as_bytes())),
             author_pubkey: None,
-            sent_at_ms: now,
+            sent_at_ms,
             seen_at_ms: now,
             direction: history::Direction::Outbound,
             content_type: content_type.to_string(),

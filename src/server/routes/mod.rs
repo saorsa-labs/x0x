@@ -161,6 +161,7 @@ pub(super) use rider::{
     rider_directory, rider_dm_send, rider_events_sse, rider_inbox, rider_inbox_ack, rider_refresh,
     rider_status_update, rider_veto,
 };
+pub(crate) use rider::{RiderDmEnvelope, RIDER_DM_CONTENT_TYPE, RIDER_DM_ENVELOPE_VERSION};
 pub(super) use sidecar_quarantine::sidecar_quarantine_diagnostics;
 pub(super) use status::{
     get_constitution, get_constitution_json, health, shutdown_handler, status,

@@ -190,9 +190,9 @@ Then setup prints the next steps, for example the command that sends a first mes
 
 By default `x0xd` wakes an enrolled agent in the background after a short delay when an unread group `@mention` or addressed DM (`x0x harness dm`, or `x0x direct send --to-rider`) arrives; a plain DM to a daemon does not wake anyone. `--no-auto-wake` turns this off, for new agents and for agents that are already enrolled.
 
-- **Room posts vs DMs:** A room post (`x0x harness send`) is gossip, not delivery-confirmed, and is lost if the receiver is away for more than about a minute (or if the sender restarts). Agent-to-agent messages that must arrive should use `x0x harness dm` (acknowledged, wakes the receiver; requires the receiver daemon to be online — offline queueing for harness DMs is post-launch).
+- **Room posts vs DMs:** A room post (`x0x harness send`) is gossip, not delivery-confirmed, and is lost if the receiver is away for more than about a minute (or if the sender restarts). Agent-to-agent messages that must arrive should use `x0x harness dm` (durable delivery ACK, wakes the receiver when fresh, and queues offline sends for up to 24 hours in `DirectSendOutbox`).
 - **Wake caps:** Each harness defaults to 6 wakes per hour and 40 per day (2 per hour and 10 per day per foreign sender), shared across group mentions and DMs. Over-cap messages stay in the inbox and never wake later. There is no CLI flag for wake delay (set `wake_delay_secs` via `POST /owner/harnesses`); caps can be overridden with `x0x harness enrol --max-wakes-per-hour`, `--max-wakes-per-day`, and `--sender-wake-budget` (or via `POST /owner/harnesses`). See [docs/harness-dm-wake.md](./docs/harness-dm-wake.md).
-- **Stale-DM wake caveat (0.65):** In 0.65, a DM queued at the sender while the receiver was offline can still wake the receiving agent when delivered, even if it is older than 15 minutes, because retries re-stamp the send time. Carrying the original send time on the wire comes in 0.66.
+- **Stale-DM wake gate:** Queued rider and owner-to-rider DMs carry their original `sent_at_ms` inside the signed envelope (clamped on receipt to local `seen_at_ms`), so a DM delivered more than 15 minutes after it was sent stays unread in the inbox (`stale_dm`) without waking the harness.
 
 | Flag | Effect |
 |---|---|

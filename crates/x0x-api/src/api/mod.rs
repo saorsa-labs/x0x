@@ -720,7 +720,14 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness dm",
         description: "Attributed rider direct message with verified RiderProvenance (dm:send)",
         category: "identity",
-        request: RequestSpec::Fields(&[RequestField::body("daemon_agent_id", true), RequestField::body("target_sub_agent_id", true), RequestField::body_derived("body", true)]),
+        request: RequestSpec::Fields(&[
+            RequestField::body("daemon_agent_id", true),
+            RequestField::body("target_sub_agent_id", true),
+            RequestField::body_derived("body", true),
+            RequestField::body("logical_id", false),
+            RequestField::body("deliver_until_ms", false),
+            RequestField::body_as("queue_on_ack_timeout_ms", false, "--queue-on-timeout"),
+        ]),
     },
     EndpointDef {
         method: Method::Post,

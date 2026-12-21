@@ -1738,6 +1738,13 @@ pub struct OwnerRiderDmEnvelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     pub owner_provenance: OwnerRiderDmProvenance,
+    /// Optional sender-authored unix timestamp in milliseconds.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_sent_at_ms"
+    )]
+    pub sent_at_ms: Option<u64>,
 }
 
 /// Verified #2469 owner->rider DM summary after certificate and binding checks.
@@ -1748,6 +1755,139 @@ pub struct VerifiedOwnerRiderDm {
     pub owner_user_id: String,
     pub daemon_agent_id: String,
     pub same_owner: bool,
+    pub sent_at_ms: Option<u64>,
+}
+
+pub(crate) fn deserialize_optional_sent_at_ms<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct SentAtVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for SentAtVisitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional unix millisecond timestamp")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, d: D2) -> std::result::Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            d.deserialize_any(SentAtVisitor)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _v: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _v: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, _v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(SentAtVisitor)
+}
+
+pub(crate) fn is_rider_or_owner_rider_dm_payload(payload: &[u8]) -> bool {
+    if payload.starts_with(OWNER_RIDER_DM_PREFIX) {
+        return decode_owner_rider_dm_envelope(payload).is_ok();
+    }
+    if payload.first() != Some(&b'{') {
+        return false;
+    }
+    serde_json::from_slice::<crate::server::RiderDmEnvelope>(payload)
+        .ok()
+        .is_some_and(|env| {
+            env.version == crate::server::RIDER_DM_ENVELOPE_VERSION
+                && env.content_type == crate::server::RIDER_DM_CONTENT_TYPE
+        })
+}
+
+/// Extract a valid positive sender-authored `sent_at_ms` (`1..=i64::MAX as u64`)
+/// from a `RiderDmEnvelope` or `OwnerRiderDmEnvelope` payload.
+pub(crate) fn extract_rider_dm_sent_at_ms(payload: &[u8]) -> Option<i64> {
+    let raw = if payload.starts_with(OWNER_RIDER_DM_PREFIX) {
+        decode_owner_rider_dm_envelope(payload)
+            .ok()
+            .and_then(|(env, _)| env.sent_at_ms)?
+    } else {
+        if payload.first() != Some(&b'{') {
+            return None;
+        }
+        let env: crate::server::RiderDmEnvelope = serde_json::from_slice(payload).ok()?;
+        if env.version != crate::server::RIDER_DM_ENVELOPE_VERSION
+            || env.content_type != crate::server::RIDER_DM_CONTENT_TYPE
+        {
+            return None;
+        }
+        env.sent_at_ms?
+    };
+    if raw == 0 {
+        return None;
+    }
+    i64::try_from(raw).ok().filter(|&ms| ms > 0)
+}
+
+/// Effective history `sent_at_ms`: clamps a valid inner rider/owner-rider
+/// `sent_at_ms` to `clamp_ceiling_ms` so future-skewed sender clocks cannot
+/// extend `DM_WAKE_MAX_AGE_MS` beyond local ingest time.
+pub(crate) fn effective_dm_history_sent_at_ms(
+    payload: &[u8],
+    rejected_typed_prefix: bool,
+    fallback_sent_at_ms: i64,
+    clamp_ceiling_ms: i64,
+) -> i64 {
+    if rejected_typed_prefix {
+        return fallback_sent_at_ms;
+    }
+    match extract_rider_dm_sent_at_ms(payload) {
+        Some(inner_ms) if clamp_ceiling_ms > 0 => inner_ms.min(clamp_ceiling_ms),
+        Some(inner_ms) => inner_ms,
+        None => fallback_sent_at_ms,
+    }
 }
 
 /// Encode an [`OwnerRiderDmEnvelope`] with the fixed [`OWNER_RIDER_DM_PREFIX`].
@@ -1911,6 +2051,7 @@ pub fn verify_owner_rider_dm_envelope_classified(
         owner_user_id: cert_user_hex,
         daemon_agent_id: cert_agent_hex,
         same_owner: true,
+        sent_at_ms: env.sent_at_ms,
     })
 }
 
