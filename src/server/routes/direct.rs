@@ -898,6 +898,69 @@ async fn check_owner_rider_same_owner(
     Ok(())
 }
 
+/// #2658: `probe_peer` errors that mean "there is no direct QUIC connection to
+/// probe" rather than "the peer is unhealthy". A peer reachable only through
+/// the gossip inbox never has a live QUIC connection, so `PeerNotFound` (and
+/// `NotSupported`, where the transport cannot carry probe frames) says nothing
+/// about whether the DM itself arrived.
+fn probe_error_means_no_direct_connection(error: &ant_quic::NodeError) -> bool {
+    matches!(
+        error,
+        ant_quic::NodeError::Endpoint(
+            ant_quic::EndpointError::PeerNotFound(_) | ant_quic::EndpointError::NotSupported
+        )
+    )
+}
+
+/// #2658: shape the `require_ack` object when the post-send probe could not
+/// run because the peer has no direct connection.
+///
+/// A durable send only returns `Ok` once the recipient's durable ACK arrived,
+/// so that ACK is itself proof the peer is live: report `ok: true` with the
+/// send-to-ACK round trip (`source: "durable_ack"`). Otherwise answer with the
+/// machine-readable `no_direct_connection` error and the path the send took,
+/// instead of an opaque `probe failed: ... Peer not found`.
+fn require_ack_without_direct_connection(
+    durable_ack_rtt: Option<std::time::Duration>,
+    path: &str,
+) -> serde_json::Value {
+    match durable_ack_rtt {
+        Some(rtt) => serde_json::json!({
+            "ok": true,
+            "rtt_ms": rtt.as_millis() as u64,
+            "source": "durable_ack",
+            "path": path,
+        }),
+        None => serde_json::json!({
+            "ok": false,
+            "error": "no_direct_connection",
+            "path": path,
+        }),
+    }
+}
+
+/// #2659: `require_ack` for a successful post-send probe.
+///
+/// ant-quic answers `Ok(Duration::ZERO)` without sending a probe when recent
+/// inbound or ACK activity already proves the peer is live. That zero is a
+/// sentinel, not a measurement, so report `rtt_ms: null` with
+/// `source: "recent_activity"` instead of a misleading `rtt_ms: 0`.
+fn require_ack_probe_success(rtt: std::time::Duration) -> serde_json::Value {
+    if rtt.is_zero() {
+        serde_json::json!({
+            "ok": true,
+            "rtt_ms": null,
+            "source": "recent_activity",
+        })
+    } else {
+        serde_json::json!({
+            "ok": true,
+            "rtt_ms": rtt.as_millis() as u64,
+            "source": "probe",
+        })
+    }
+}
+
 /// POST /direct/send — send a direct message to a connected agent.
 pub(in crate::server) async fn direct_send(
     State(state): State<Arc<AppState>>,
@@ -1107,6 +1170,10 @@ pub(in crate::server) async fn direct_send(
                 makes_contact,
             },
         );
+    // #2658: start of the send, so a durable ACK can be reported as a
+    // send-to-ACK round trip (`DmReceipt::accepted_at` is stamped when the
+    // ACK arrives, not when the send began).
+    let send_started = std::time::Instant::now();
     let result = state
         .agent
         .send_direct_with_config_with_provenance(&agent_id, payload, send_config)
@@ -1152,10 +1219,18 @@ pub(in crate::server) async fn direct_send(
                     if let Some(rec) = discovered {
                         let peer_id = ant_quic::PeerId(rec.machine_id.0);
                         match network.probe_peer(peer_id, ack_timeout).await {
-                            Some(Ok(rtt)) => Some(serde_json::json!({
-                                "ok": true,
-                                "rtt_ms": rtt.as_millis() as u64,
-                            })),
+                            Some(Ok(rtt)) => Some(require_ack_probe_success(rtt)),
+                            Some(Err(e)) if probe_error_means_no_direct_connection(&e) => {
+                                // #2658: gossip-only peers have no direct QUIC
+                                // connection, so the probe can never succeed.
+                                let durable_ack_rtt = durable.then(|| {
+                                    receipt.accepted_at.saturating_duration_since(send_started)
+                                });
+                                Some(require_ack_without_direct_connection(
+                                    durable_ack_rtt,
+                                    path_str,
+                                ))
+                            }
                             Some(Err(e)) => Some(serde_json::json!({
                                 "ok": false,
                                 "error": format!("probe failed: {e}"),
@@ -7479,5 +7554,66 @@ mod tests {
         )
         .await
         .is_ok());
+    }
+    /// #2658: only "no direct connection" probe errors are reclassified.
+    #[test]
+    fn issue2658_only_no_direct_connection_probe_errors_are_reclassified() {
+        let peer = ant_quic::PeerId([7; 32]);
+        assert!(super::probe_error_means_no_direct_connection(
+            &ant_quic::NodeError::Endpoint(ant_quic::EndpointError::PeerNotFound(peer))
+        ));
+        assert!(super::probe_error_means_no_direct_connection(
+            &ant_quic::NodeError::Endpoint(ant_quic::EndpointError::NotSupported)
+        ));
+        assert!(!super::probe_error_means_no_direct_connection(
+            &ant_quic::NodeError::Endpoint(ant_quic::EndpointError::ProbeTimeout)
+        ));
+        assert!(!super::probe_error_means_no_direct_connection(
+            &ant_quic::NodeError::Endpoint(ant_quic::EndpointError::ProbeOverBudget)
+        ));
+    }
+
+    /// #2658: a gossip-only peer whose durable send was acked gets the durable
+    /// ACK counted as liveness, with the send-to-ACK RTT.
+    #[test]
+    fn issue2658_durable_ack_counts_as_liveness_without_direct_connection() {
+        let v = super::require_ack_without_direct_connection(
+            Some(std::time::Duration::from_millis(412)),
+            "gossip_inbox",
+        );
+        assert_eq!(v["ok"], serde_json::json!(true));
+        assert_eq!(v["rtt_ms"], serde_json::json!(412));
+        assert_eq!(v["source"], serde_json::json!("durable_ack"));
+        assert_eq!(v["path"], serde_json::json!("gossip_inbox"));
+        assert!(v.get("error").is_none());
+    }
+
+    /// #2658: without a durable ACK, the answer is a machine-readable
+    /// `no_direct_connection` rather than `probe failed: ... Peer not found`.
+    #[test]
+    fn issue2658_non_durable_send_reports_no_direct_connection() {
+        let v = super::require_ack_without_direct_connection(None, "gossip_inbox");
+        assert_eq!(v["ok"], serde_json::json!(false));
+        assert_eq!(v["error"], serde_json::json!("no_direct_connection"));
+        assert_eq!(v["path"], serde_json::json!("gossip_inbox"));
+        assert!(v.get("rtt_ms").is_none());
+    }
+    /// #2659: a probe answered from recent activity (Duration::ZERO) must not
+    /// be reported as a 0 ms round trip.
+    #[test]
+    fn issue2659_recent_activity_probe_reports_null_rtt() {
+        let v = super::require_ack_probe_success(std::time::Duration::ZERO);
+        assert_eq!(v["ok"], serde_json::json!(true));
+        assert!(v["rtt_ms"].is_null());
+        assert_eq!(v["source"], serde_json::json!("recent_activity"));
+    }
+
+    /// #2659: a measured probe RTT is still reported as a number.
+    #[test]
+    fn issue2659_measured_probe_reports_rtt() {
+        let v = super::require_ack_probe_success(std::time::Duration::from_millis(37));
+        assert_eq!(v["ok"], serde_json::json!(true));
+        assert_eq!(v["rtt_ms"], serde_json::json!(37));
+        assert_eq!(v["source"], serde_json::json!("probe"));
     }
 }
