@@ -8,6 +8,7 @@
 //! Ephemeral (signaling is control traffic, not conversation history).
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -61,10 +62,17 @@ impl FromStr for VoicePeerId {
 /// queue that [`SignalingTransport::receive_message`] drains. Non-voice
 /// DMs are ignored (other subscribers receive their own clones — the DM
 /// fan-out is per-subscriber).
+///
+/// The DM layer delivers unverified and untrusted messages with flags
+/// rather than dropping them, so each frame must clear the inbound call
+/// gate (verified sender, revocation, expiry, trust or a `Call` grant,
+/// connect ACL) before it is queued. Refused frames are counted in
+/// [`Self::unauthorized_frames_dropped`].
 pub struct X0xSignaling {
     agent: Arc<Agent>,
     inbound: Mutex<mpsc::Receiver<(VoicePeerId, SignalingMessage)>>,
     reader: tokio::task::JoinHandle<()>,
+    unauthorized_dropped: Arc<AtomicU64>,
 }
 
 impl X0xSignaling {
@@ -73,6 +81,9 @@ impl X0xSignaling {
     pub fn new(agent: Arc<Agent>) -> Self {
         let (tx, rx) = mpsc::channel(SIGNALING_QUEUE_DEPTH);
         let mut direct = agent.subscribe_direct();
+        let unauthorized_dropped = Arc::new(AtomicU64::new(0));
+        let gate_agent = Arc::clone(&agent);
+        let dropped = Arc::clone(&unauthorized_dropped);
         let reader = tokio::spawn(async move {
             while let Some(msg) = direct.recv().await {
                 let Some(body) = msg.payload.strip_prefix(VOICE_SIGNALING_DM_PREFIX) else {
@@ -84,6 +95,19 @@ impl X0xSignaling {
                 // subscriber — skip them silently here instead of logging
                 // a decode warning per frame.
                 if is_x0x_extension_frame(body) {
+                    continue;
+                }
+                if let Err(refusal) = gate_agent
+                    .call_gate_inbound(&msg.sender, &msg.machine_id, msg.verified)
+                    .await
+                {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(
+                        target: "voice",
+                        sender = %hex::encode(msg.sender.as_bytes()),
+                        reason = ?refusal,
+                        "voice signaling frame refused at gate; dropped"
+                    );
                     continue;
                 }
                 match serde_json::from_slice::<SignalingMessage>(body) {
@@ -109,7 +133,15 @@ impl X0xSignaling {
             agent,
             inbound: Mutex::new(rx),
             reader,
+            unauthorized_dropped,
         }
+    }
+
+    /// Signaling frames dropped because the sender did not clear the
+    /// inbound call gate (observability).
+    #[must_use]
+    pub fn unauthorized_frames_dropped(&self) -> u64 {
+        self.unauthorized_dropped.load(Ordering::Relaxed)
     }
 
     /// The local agent identity in voice-peer form.
@@ -187,6 +219,9 @@ fn is_x0x_extension_frame(body: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::MachineId;
+    use crate::revocation::{RevocationRecord, RevokedSubject};
+    use crate::trust::TrustDecision;
 
     #[test]
     fn voice_peer_id_round_trips() {
@@ -319,5 +354,149 @@ mod tests {
         // The wire prefix is protocol surface — changing it breaks live
         // calls between versions. Bump deliberately, never accidentally.
         assert_eq!(VOICE_SIGNALING_DM_PREFIX, b"x0x-voice-sig-v1\n");
+    }
+
+    async fn offline_agent(dir: &tempfile::TempDir) -> Arc<Agent> {
+        Arc::new(
+            Agent::builder()
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key_path(dir.path().join("agent.key"))
+                .with_contact_store_path(dir.path().join("contacts.json"))
+                .with_peer_cache_disabled()
+                .build()
+                .await
+                .expect("agent without a network"),
+        )
+    }
+
+    async fn bind_agent(agent: &Agent, peer: AgentId, machine: MachineId) {
+        agent
+            .insert_discovered_agent_for_testing(crate::DiscoveredAgent {
+                self_name: None,
+                cert_digest: None,
+                agent_id: peer,
+                machine_id: machine,
+                user_id: None,
+                addresses: Vec::new(),
+                announced_at: 1,
+                last_seen: 1,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: None,
+                agent_certificate: None,
+                agent_public_key: Vec::new(),
+            })
+            .await;
+    }
+
+    async fn deliver(
+        agent: &Agent,
+        sender: AgentId,
+        machine: MachineId,
+        verified: bool,
+        session_id: &str,
+    ) {
+        let mut payload = VOICE_SIGNALING_DM_PREFIX.to_vec();
+        payload.extend_from_slice(
+            &serde_json::to_vec(&SignalingMessage::ConnectionReady {
+                session_id: session_id.to_owned(),
+            })
+            .expect("handshake encodes"),
+        );
+        agent
+            .direct_messaging()
+            .handle_incoming(
+                machine,
+                sender,
+                payload,
+                verified,
+                Some(TrustDecision::Accept),
+                None,
+            )
+            .await;
+    }
+
+    /// The reader is sequential, so an admitted frame arriving next proves
+    /// that everything delivered before it was dropped.
+    async fn assert_next_is(signaling: &X0xSignaling, peer: AgentId, session: &str, dropped: u64) {
+        let (from, message) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            signaling.receive_message(),
+        )
+        .await
+        .expect("a trusted frame is delivered")
+        .expect("reader is alive");
+        assert_eq!(from, VoicePeerId(peer));
+        assert_eq!(
+            message,
+            SignalingMessage::ConnectionReady {
+                session_id: session.to_owned()
+            }
+        );
+        assert_eq!(signaling.unauthorized_frames_dropped(), dropped);
+    }
+
+    // WHY: saorsa-webrtc trusts the PeerId this transport yields, and
+    // `DirectMessage.sender` is self-asserted. A frame from an unverified,
+    // unknown, untrusted or wrong-machine sender must never surface.
+    #[tokio::test]
+    async fn only_verified_trusted_senders_reach_receive_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = offline_agent(&dir).await;
+        let (trusted, trusted_machine) = (AgentId([1; 32]), MachineId([11; 32]));
+        let (stranger, stranger_machine) = (AgentId([2; 32]), MachineId([12; 32]));
+        bind_agent(&agent, trusted, trusted_machine).await;
+        bind_agent(&agent, stranger, stranger_machine).await;
+        agent.set_contact_trusted_for_testing(trusted).await;
+        let signaling = X0xSignaling::new(Arc::clone(&agent));
+
+        deliver(&agent, trusted, trusted_machine, false, "unverified").await;
+        deliver(&agent, stranger, stranger_machine, true, "untrusted").await;
+        deliver(&agent, trusted, stranger_machine, true, "wrong-machine").await;
+        deliver(&agent, trusted, MachineId([99; 32]), true, "no-binding").await;
+        deliver(&agent, trusted, trusted_machine, true, "good").await;
+
+        assert_next_is(&signaling, trusted, "good", 4).await;
+    }
+
+    // WHY: the gate reads live state, so a peer revoked after the transport
+    // attached is refused even though its DM still says verified + Accept.
+    #[tokio::test]
+    async fn revoked_sender_is_dropped_mid_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = offline_agent(&dir).await;
+        let alice_keys = crate::identity::AgentKeypair::generate().expect("alice keys");
+        let (alice, alice_machine) = (alice_keys.agent_id(), MachineId([11; 32]));
+        let (bob, bob_machine) = (AgentId([2; 32]), MachineId([12; 32]));
+        for (peer, machine) in [(alice, alice_machine), (bob, bob_machine)] {
+            bind_agent(&agent, peer, machine).await;
+            agent.set_contact_trusted_for_testing(peer).await;
+        }
+        let signaling = X0xSignaling::new(Arc::clone(&agent));
+        deliver(&agent, alice, alice_machine, true, "before").await;
+        assert_next_is(&signaling, alice, "before", 0).await;
+
+        let record = RevocationRecord::sign(
+            RevokedSubject::Agent(alice),
+            alice_keys.public_key(),
+            alice_keys.secret_key(),
+            2,
+            None,
+        )
+        .expect("self-revocation signs");
+        agent
+            .revocation_set()
+            .write()
+            .await
+            .verify_and_insert(record, None)
+            .expect("self-revocation is valid");
+        deliver(&agent, alice, alice_machine, true, "after").await;
+        deliver(&agent, bob, bob_machine, true, "bob").await;
+        assert_next_is(&signaling, bob, "bob", 1).await;
     }
 }

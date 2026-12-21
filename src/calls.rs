@@ -24,7 +24,8 @@
 //! hit: the identity gate (`streams::stream_gate` — not revoked, not
 //! expired, trust `Accept`) and, when the connect ACL is Enabled, the
 //! `stream_acl_gate` pair check. Anything else is refused without
-//! ringing, counted, and surfaced locally as `call.state{ended: refused}`.
+//! ringing, counted, and surfaced locally as `call.state{ended: refused}`
+//! (at most one event per peer per minute; the counters see every refusal).
 //! [`crate::calls::CallRegistry::on_invite`] is the single enforcement point that turns
 //! a gate verdict into "ring" or "refuse".
 //!
@@ -49,6 +50,21 @@ pub const INVITE_TIMEOUT_MS: u64 = 30_000;
 /// invite flood from gate-passing peers; excess invites are dropped and
 /// counted, excess outgoing calls are refused with [`CallError::TooManyCalls`].
 pub const MAX_LIVE_CALLS: usize = 8;
+
+/// Maximum incoming calls one peer may have ringing at once, so a single
+/// peer cannot hold every [`MAX_LIVE_CALLS`] slot. Excess invites are
+/// dropped and counted.
+pub const MAX_RINGING_PER_PEER: usize = 2;
+
+/// Minimum spacing of local `refused` events for one peer. Refusals in
+/// between are counted but not broadcast.
+pub const REFUSED_EVENT_INTERVAL_MS: u64 = 60_000;
+
+/// Peers tracked for [`REFUSED_EVENT_INTERVAL_MS`]. An unverified caller's
+/// agent id is self-asserted, so a flood can use a fresh id per invite;
+/// once this many peers are inside the interval, refusals from further
+/// peers are only counted.
+const MAX_REFUSED_EVENT_PEERS: usize = 64;
 
 /// Ended calls retained for `GET /calls` (oldest pruned first).
 pub const MAX_ENDED_RETAINED: usize = 32;
@@ -322,6 +338,12 @@ pub struct CallStats {
     pub refused_not_in_connect_acl: u64,
     /// Invites dropped because [`MAX_LIVE_CALLS`] were live.
     pub invites_dropped_capacity: u64,
+    /// Invites dropped because the caller already had
+    /// [`MAX_RINGING_PER_PEER`] calls ringing.
+    pub invites_dropped_peer_limit: u64,
+    /// Refusals that raised no local event (see
+    /// [`REFUSED_EVENT_INTERVAL_MS`]); each is also in `invites_refused`.
+    pub refused_events_suppressed: u64,
     /// Duplicate or colliding invites ignored.
     pub invites_ignored: u64,
     /// Calls that ended as missed.
@@ -354,6 +376,8 @@ pub struct FrameOutcome {
 pub struct CallRegistry {
     calls: HashMap<String, CallRecord>,
     stats: CallStats,
+    /// When each peer last raised a local `refused` event (unix ms).
+    refused_event_at: HashMap<AgentId, u64>,
 }
 
 impl CallRegistry {
@@ -394,6 +418,33 @@ impl CallRegistry {
             .count()
     }
 
+    fn ringing_from(&self, peer: &AgentId) -> usize {
+        self.calls
+            .values()
+            .filter(|r| {
+                r.peer == *peer
+                    && r.direction == CallDirection::Incoming
+                    && r.state == CallState::Ringing
+            })
+            .count()
+    }
+
+    /// Whether a refusal of `caller` may raise a local event now, recording
+    /// it if so.
+    fn admit_refused_event(&mut self, caller: AgentId, now_ms: u64) -> bool {
+        // `now_ms` is wall-clock: `abs_diff` lets an entry lapse after a
+        // backwards clock step instead of muting the peer until it catches up.
+        self.refused_event_at
+            .retain(|_, at| now_ms.abs_diff(*at) < REFUSED_EVENT_INTERVAL_MS);
+        if self.refused_event_at.contains_key(&caller)
+            || self.refused_event_at.len() >= MAX_REFUSED_EVENT_PEERS
+        {
+            return false;
+        }
+        self.refused_event_at.insert(caller, now_ms);
+        true
+    }
+
     /// Place an outgoing call. The caller has already cleared the
     /// outbound gate and sends the returned invite frame.
     ///
@@ -430,8 +481,9 @@ impl CallRegistry {
     /// access-control verdict is `gate` (computed by the daemon from the
     /// real identity + connect-ACL gates). A refused caller never rings:
     /// no `call.incoming` is produced, the refusal is counted, and only a
-    /// local `call.state{ended: refused}` event is returned. Nothing is
-    /// sent back to a refused caller (no trust-state leak).
+    /// local `call.state{ended: refused}` event is returned, at most once
+    /// per peer per [`REFUSED_EVENT_INTERVAL_MS`]. Nothing is sent back to a
+    /// refused caller (no trust-state leak).
     pub fn on_invite(
         &mut self,
         caller: AgentId,
@@ -443,6 +495,11 @@ impl CallRegistry {
         self.stats.invites_received = self.stats.invites_received.saturating_add(1);
         if let Err(refusal) = gate {
             self.count_refusal(refusal);
+            if !self.admit_refused_event(caller, now_ms) {
+                self.stats.refused_events_suppressed =
+                    self.stats.refused_events_suppressed.saturating_add(1);
+                return Vec::new();
+            }
             return vec![CallEvent::State(CallSnapshot {
                 call_id: call_id.to_owned(),
                 peer: hex::encode(caller.0),
@@ -458,6 +515,11 @@ impl CallRegistry {
         if !is_valid_call_id(call_id) || self.calls.contains_key(call_id) {
             // Duplicate (retransmit) or colliding id: never re-ring.
             self.stats.invites_ignored = self.stats.invites_ignored.saturating_add(1);
+            return Vec::new();
+        }
+        if self.ringing_from(&caller) >= MAX_RINGING_PER_PEER {
+            self.stats.invites_dropped_peer_limit =
+                self.stats.invites_dropped_peer_limit.saturating_add(1);
             return Vec::new();
         }
         if self.live_count() >= MAX_LIVE_CALLS {
@@ -1300,7 +1362,7 @@ mod tests {
     fn live_calls_are_bounded() {
         let mut reg = CallRegistry::new();
         for i in 0..MAX_LIVE_CALLS {
-            reg.on_invite(agent(1), Ok(()), &id(i as u8), AV, T0);
+            reg.on_invite(agent(10 + i as u8), Ok(()), &id(i as u8), AV, T0);
         }
         assert_eq!(
             reg.start_outgoing(agent(2), AV, T0).map(|_| ()),
@@ -1308,6 +1370,125 @@ mod tests {
         );
         assert!(reg.on_invite(agent(1), Ok(()), &id(200), AV, T0).is_empty());
         assert_eq!(reg.stats().invites_dropped_capacity, 1);
+    }
+
+    // WHY: one trusted peer must not hold every call slot by ringing with
+    // fresh ids; everyone else's calls would be dropped for 30 s at a time.
+    #[test]
+    fn one_peer_cannot_occupy_every_call_slot() {
+        let (flooder, friend) = (agent(1), agent(2));
+        let mut reg = CallRegistry::new();
+        for i in 0..MAX_LIVE_CALLS {
+            let events = reg.on_invite(flooder, Ok(()), &id(i as u8), AV, T0);
+            assert_eq!(has_incoming(&events), i < MAX_RINGING_PER_PEER);
+        }
+        let dropped = (MAX_LIVE_CALLS - MAX_RINGING_PER_PEER) as u64;
+        assert_eq!(reg.stats().invites_dropped_peer_limit, dropped);
+        assert_eq!(reg.stats().invites_dropped_capacity, 0);
+        assert_eq!(reg.stats().invites_rang, MAX_RINGING_PER_PEER as u64);
+        assert!(has_incoming(&reg.on_invite(
+            friend,
+            Ok(()),
+            &id(100),
+            AV,
+            T0
+        )));
+        assert!(reg.start_outgoing(flooder, AV, T0).is_ok());
+    }
+
+    // WHY: the limit is on calls ringing now. Answering, ending or timing
+    // out a call frees the peer's slot, and calls we place do not use it.
+    #[test]
+    fn peer_ring_limit_frees_up_and_ignores_outgoing_calls() {
+        let peer = agent(1);
+        let mut reg = CallRegistry::new();
+        for _ in 0..MAX_RINGING_PER_PEER {
+            reg.start_outgoing(peer, AV, T0).expect("outgoing");
+        }
+        assert!(has_incoming(&reg.on_invite(peer, Ok(()), &id(1), AV, T0)));
+        assert!(has_incoming(&reg.on_invite(peer, Ok(()), &id(2), AV, T0)));
+        assert!(reg.on_invite(peer, Ok(()), &id(3), AV, T0).is_empty());
+
+        reg.accept(&id(1), T0).expect("accept");
+        assert!(has_incoming(&reg.on_invite(peer, Ok(()), &id(4), AV, T0)));
+        reg.reject(&id(2), T0).expect("reject");
+        assert!(has_incoming(&reg.on_invite(peer, Ok(()), &id(5), AV, T0)));
+        assert!(reg.on_invite(peer, Ok(()), &id(6), AV, T0).is_empty());
+
+        let later = T0 + INVITE_TIMEOUT_MS;
+        reg.expire(later);
+        assert!(has_incoming(&reg.on_invite(
+            peer,
+            Ok(()),
+            &id(7),
+            AV,
+            later
+        )));
+    }
+
+    // WHY: refused invites reach every local SSE/WS subscriber, so an
+    // untrusted peer could flood the UI. The counters must stay exact.
+    #[test]
+    fn refused_events_are_limited_per_peer_but_always_counted() {
+        let (spammer, other) = (agent(1), agent(2));
+        let refused = Err(CallRefusal::Untrusted);
+        let mut reg = CallRegistry::new();
+        assert_eq!(reg.on_invite(spammer, refused, &id(0), AV, T0).len(), 1);
+        for i in 1..=9 {
+            assert!(reg
+                .on_invite(spammer, refused, &id(i), AV, T0 + u64::from(i))
+                .is_empty());
+        }
+        assert_eq!(reg.on_invite(other, refused, &id(10), AV, T0).len(), 1);
+        let edge = T0 + REFUSED_EVENT_INTERVAL_MS;
+        assert!(reg
+            .on_invite(spammer, refused, &id(11), AV, edge - 1)
+            .is_empty());
+        assert_eq!(reg.on_invite(spammer, refused, &id(12), AV, edge).len(), 1);
+
+        let stats = reg.stats();
+        assert_eq!(stats.invites_received, 13);
+        assert_eq!(stats.invites_refused, 13);
+        assert_eq!(stats.refused_untrusted, 13);
+        assert_eq!(stats.refused_events_suppressed, 10);
+        // A peer that becomes trusted rings at once.
+        assert!(has_incoming(&reg.on_invite(
+            spammer,
+            Ok(()),
+            &id(13),
+            AV,
+            edge
+        )));
+    }
+
+    // WHY: an unverified caller picks its own agent id, so a fresh id per
+    // invite must not bypass the limit or grow the table without bound.
+    #[test]
+    fn refused_events_are_bounded_across_forged_peers() {
+        let refused = Err(CallRefusal::NotVerified);
+        let mut reg = CallRegistry::new();
+        let events: usize = (0..200u8)
+            .map(|b| reg.on_invite(agent(b), refused, &id(b), AV, T0).len())
+            .sum();
+        assert_eq!(events, MAX_REFUSED_EVENT_PEERS);
+        assert_eq!(reg.refused_event_at.len(), MAX_REFUSED_EVENT_PEERS);
+        assert_eq!(reg.stats().refused_not_verified, 200);
+
+        let later = T0 + REFUSED_EVENT_INTERVAL_MS;
+        assert_eq!(
+            reg.on_invite(agent(250), refused, &id(1), AV, later).len(),
+            1
+        );
+        assert_eq!(reg.refused_event_at.len(), 1, "lapsed entries are pruned");
+    }
+
+    #[test]
+    fn a_backwards_clock_step_does_not_mute_refused_events() {
+        let refused = Err(CallRefusal::Untrusted);
+        let late = T0 + 10 * REFUSED_EVENT_INTERVAL_MS;
+        let mut reg = CallRegistry::new();
+        assert_eq!(reg.on_invite(agent(1), refused, &id(1), AV, late).len(), 1);
+        assert_eq!(reg.on_invite(agent(1), refused, &id(2), AV, T0).len(), 1);
     }
 
     // WHY: REST/event JSON shapes are protocol surface for the GUI and
@@ -1349,6 +1530,8 @@ mod tests {
             "refused_untrusted",
             "refused_not_in_connect_acl",
             "invites_dropped_capacity",
+            "invites_dropped_peer_limit",
+            "refused_events_suppressed",
             "invites_ignored",
             "missed",
         ] {
