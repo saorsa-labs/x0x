@@ -592,6 +592,40 @@ mod tests {
     }
 
     #[test]
+    fn test_from_link_strips_crlf_line_wraps_and_spaces() {
+        let kp = AgentKeypair::generate().expect("kp");
+        let mut card = AgentCard::new(
+            "Wrapped".to_string(),
+            &kp.agent_id(),
+            &hex::encode([7u8; 32]),
+        );
+        card.addresses = vec!["198.51.100.10:5483".to_string()];
+        card.sign(&kp).expect("sign");
+
+        let link = card.to_link();
+        let body = link.strip_prefix("x0x://agent/").expect("prefix");
+        let chunks: Vec<&str> = body
+            .as_bytes()
+            .chunks(76)
+            .map(|c| std::str::from_utf8(c).expect("ascii"))
+            .collect();
+        let crlf_wrapped = format!("  x0x://agent/{}\r\n ", chunks.join("\r\n  \t"));
+        let restored = AgentCard::from_link(&crlf_wrapped).expect("parse CRLF-wrapped link");
+        assert_eq!(restored.agent_id, card.agent_id);
+        assert_eq!(restored.display_name, "Wrapped");
+        restored
+            .verify_signature()
+            .expect("signature verifies after stripping whitespace");
+
+        let raw_spaced = chunks.join(" \n\t\r\n ");
+        let restored_raw = AgentCard::from_link(&raw_spaced).expect("parse wrapped raw base64");
+        assert_eq!(restored_raw.agent_id, card.agent_id);
+        restored_raw
+            .verify_signature()
+            .expect("raw wrapped signature verifies");
+    }
+
+    #[test]
     fn test_from_link_invalid() {
         assert!(AgentCard::from_link("garbage!!!").is_err());
     }

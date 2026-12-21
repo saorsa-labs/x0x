@@ -67992,17 +67992,14 @@ pub(in crate::server) mod tests {
     // streams identity gate that requires unflagged `Accept` (Trusted →
     // Accept, Known → AcceptWithFlag).
 
-    fn make_signed_card_link(
-        display_name: &str,
-        keypair: &crate::identity::AgentKeypair,
-    ) -> String {
+    fn make_signed_card_link(display_name: &str, kp: &crate::identity::AgentKeypair) -> String {
         let machine_id = hex::encode([0x11u8; 32]);
         let mut card = x0x::groups::card::AgentCard::new(
             display_name.to_string(),
-            &keypair.agent_id(),
+            &kp.agent_id(),
             &machine_id,
         );
-        card.sign(keypair).expect("sign card");
+        card.sign(kp).expect("sign card");
         card.to_link()
     }
 

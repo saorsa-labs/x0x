@@ -882,17 +882,21 @@ pub(in crate::server) async fn get_agent_card(
     let link =
         match finish_signed_card(&state, &mut card, query.include_stores, query.compact).await {
             Ok(link) => link,
-            Err(e) => return bad_request(format!("failed to encode agent card: {e}")),
+            Err(e) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to sign agent card: {e}"),
+                )
+                .into_response();
+            }
         };
 
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "ok": true,
-            "card": card,
-            "link": link,
-        })),
-    )
+    Json(serde_json::json!({
+        "ok": true,
+        "card": card,
+        "link": link,
+    }))
+    .into_response()
 }
 
 /// Build the base identity card every card surface shares: identity ids,
@@ -944,17 +948,51 @@ pub(in crate::server) async fn build_base_card(
     card
 }
 
+#[cfg(test)]
+fn fail_card_sign_set(
+) -> &'static std::sync::Mutex<std::collections::HashSet<x0x::identity::AgentId>> {
+    static SET: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<x0x::identity::AgentId>>,
+    > = std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(test)]
+pub(in crate::server) struct FailCardSignGuard(x0x::identity::AgentId);
+
+#[cfg(test)]
+impl Drop for FailCardSignGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = fail_card_sign_set().lock() {
+            guard.remove(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::server) fn arm_fail_card_sign_for_testing(
+    agent_id: x0x::identity::AgentId,
+) -> FailCardSignGuard {
+    if let Ok(mut guard) = fail_card_sign_set().lock() {
+        guard.insert(agent_id);
+    }
+    FailCardSignGuard(agent_id)
+}
+
 /// Optionally attach plain-store topics (group-store topics are never
 /// included), sign the card (ADR-0017) so its reachability hints and
 /// capability advertisements are tamper-evident in transit, and return the
-/// link encoding. Signing should not fail for a valid keypair; degrade to an
-/// unsigned card with a warning rather than failing the request.
+/// link encoding.
+///
+/// # Errors
+///
+/// Returns an error if signing fails; an unsigned card is never returned.
 pub(in crate::server) async fn finish_signed_card(
     state: &Arc<AppState>,
     card: &mut x0x::groups::card::AgentCard,
     include_stores: bool,
     compact: bool,
-) -> Result<String, String> {
+) -> Result<String, x0x::error::IdentityError> {
     if include_stores {
         let stores: Vec<(String, x0x::KvStoreHandle)> = {
             let guard = state.kv_stores.read().await;
@@ -979,12 +1017,22 @@ pub(in crate::server) async fn finish_signed_card(
         }
     }
 
-    if let Err(e) = card.sign(state.agent.identity().agent_keypair()) {
-        tracing::warn!("failed to sign agent card: {e}");
+    #[cfg(test)]
+    if fail_card_sign_set()
+        .lock()
+        .is_ok_and(|set| set.contains(&state.agent.agent_id()))
+    {
+        return Err(x0x::error::IdentityError::CertificateVerification(
+            "injected card sign failure".to_string(),
+        ));
     }
+
+    card.sign(state.agent.identity().agent_keypair())
+        .inspect_err(|e| tracing::error!("failed to sign agent card: {e}"))?;
 
     if compact {
         card.to_link_v3()
+            .map_err(x0x::error::IdentityError::Serialization)
     } else {
         Ok(card.to_link())
     }
@@ -1065,8 +1113,12 @@ pub(in crate::server) async fn import_agent_card(
         }
     };
 
-    // Fail closed on unsigned, tampered, or mismatched-key cards across all
-    // encodings (legacy JSON and compact v3).
+    // ADR-0017: fail closed on unsigned or tampered cards across all encodings
+    // (legacy JSON and compact v3). Every imported card must carry a valid
+    // signature whose embedded key hashes to agent_id.
+    if card.signature.is_none() {
+        return bad_request("agent card is unsigned; only signed cards can be imported");
+    }
     if let Err(e) = card.verify_signature() {
         return bad_request(format!("agent card signature invalid: {e}"));
     }
@@ -1215,12 +1267,11 @@ pub(in crate::server) async fn import_agent_card(
             .await;
     }
 
-    // ADR-0023 §4: agent cards are Replaceable — latest per agent id. Every
-    // imported card has already passed `verify_signature()` above.
+    // ADR-0023 §4: agent cards are Replaceable — latest per agent id,
+    // verified above.
     if let Some(history) = state.agent.history() {
         if let Ok(card_json) = serde_json::to_vec(&card) {
             let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
-            let provenance = x0x::history::Provenance::VerifiedEnvelope;
             history.record(x0x::history::HistoryRecord {
                 msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &card_json),
                 scope: x0x::history::Scope::Dm(card.agent_id.clone()),
@@ -1238,7 +1289,7 @@ pub(in crate::server) async fn import_agent_card(
                 signed_artifact: None,
                 signature: None,
                 sig_context: None,
-                provenance,
+                provenance: x0x::history::Provenance::VerifiedEnvelope,
                 replace_key: Some(format!("agent-card:{}", card.agent_id)),
                 thread_root: None,
                 thread_parent: None,

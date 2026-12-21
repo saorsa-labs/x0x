@@ -88,11 +88,11 @@ pub(in crate::server) async fn get_onboard(
         let link = match finish_signed_card(&state, &mut card, false, query.compact).await {
             Ok(link) => link,
             Err(e) => {
-                return (
+                return super::super::api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e })),
+                    format!("failed to sign agent card: {e}"),
                 )
-                    .into_response();
+                .into_response();
             }
         };
         if let Err(e) = x0x::onboard::validate_card_link(&link) {

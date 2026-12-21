@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **Agent card imports fail closed on unsigned cards (0.66, friend-invite Phase 2):** `POST /agent/card/import` now rejects a card with no signature with 400 `agent card is unsigned; only signed cards can be imported`, and still rejects any card whose signature fails. `GET /agent/card` and `GET /onboard` return 500 instead of handing out an unsigned card if signing fails. `AgentCard::from_link` (and the CLI card-link decoder) strip all ASCII whitespace, so a card link wrapped by email imports. A regression test checks that the `GET /onboard` card link carries no store topics by default.
+
+### Changed
+
+- **Onboarding recipe Step 4 note (0.66):** the "DM me back" note no longer mentions the stale 409 `recipient_ack_semantics_unavailable` retry advice. It says a plain `x0x direct send` queues durably for up to 24 h, and that a 403 `recipient_rejected` DM can be approved from `x0x direct requests list` / `x0x direct requests accept <id>`, or allowed with `x0x grant dm --agent <agent_id>` or `x0x trust set <agent_id> trusted`. The import steps keep `--trust trusted`.
+- **Outbox receipts keep the recipient's rejection reason (0.66):** when a queued outbox send is refused with 403 `recipient_rejected`, the terminal receipt now also carries the recipient's `reason` (for example `queued_pending_approval`) and the matching `hint`, so a held message is not mistaken for a lost one. The status stays `failed`. The outbox database adds a nullable `reason` column to `terminal_outcomes` on open; older daemons ignore it.
+
 ### Added
 
 - **Compact binary AgentCard v3 links (0.66, friend-invite Phase 2):** `x0x agent card --compact` and `x0x onboard --compact` (API: `GET /agent/card?compact=true`, `GET /onboard?compact=true`) mint `x0x://agent/<base64url>` links whose payload is a version byte `0x03` followed by a dedicated positional `postcard` struct with raw ids and keys (about 8.8 KB instead of about 20.9 KB). Decoders accept both legacy JSON links and v3 links, reject unknown version bytes, trailing bytes and oversized payloads, and the signature stays over the existing v1/v2 signable bytes. `POST /agent/card/import` verifies the signature on every format and rejects unsigned cards. JSON stays the default mint format in 0.66.
@@ -16,6 +25,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **`x0x onboard` uses `--trust known` and `docs/agent-install-prompt.md` polish:** the `x0x onboard` / `GET /onboard` recipe now imports or adds the inviter at `--trust known` instead of `--trust trusted`, notes that `known` does not by itself deliver incoming DMs, and adds a human-approval step covering `x0x trust set <agent_id> trusted`, `x0x direct requests list` / `x0x direct requests accept <id>`, and `x0x grant dm --agent <agent_id>` (or `--user <user_id>`). `docs/agent-install-prompt.md` (and `docs/agent-install-reference.md`) now makes the `x0x setup` owner flag explicit (`--new-owner --no-recovery-phrase` on a fresh first computer, `--recover` for an existing owner, omitted when `user.key` already exists), notes that `gpg` is optional on macOS because Apple Developer ID `codesign` verifies the binaries, and reminds Claude Desktop Code tab users to quit and reopen Claude Desktop so `~/.claude/settings.json` hooks load. No wire, route, or JSON schema change.
 - **Windows installer starts the daemon by default (#2431):** `scripts/install.ps1` now starts `x0xd` after installing, like `install.sh`, unless `-NoStart` is passed. `-Start` is still accepted for compatibility. Passing both `-Start` and `-NoStart`, or any unexpected positional argument, stops the installer with exit 2 before it downloads anything. The warning printed when an `x0xd` is already running no longer names `-Start`. The Windows installer-smoke job passes `-NoStart` so it still never starts a daemon.
 
 ## [0.65.0] - 2026-12-20

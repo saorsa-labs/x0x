@@ -1563,6 +1563,18 @@ mod tests {
             fallback.contains("x0x agent card --no-addresses"),
             "{fallback}"
         );
+
+        let chunks: Vec<&str> = encoded_with_addrs
+            .as_bytes()
+            .chunks(24)
+            .map(|c| std::str::from_utf8(c).expect("ascii"))
+            .collect();
+        let wrapped_link = format!(" \r\nx0x://agent/{}\r\n ", chunks.join("\r\n  \t"));
+        assert!(
+            decode_card_link_json(&wrapped_link).is_some(),
+            "wrapped card link should decode"
+        );
+        assert_eq!(card_link_reveal_note(&wrapped_link), note);
     }
 
     #[test]
