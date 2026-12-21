@@ -14,13 +14,13 @@ use ant_quic::crypto::raw_public_keys::pqc::{
 };
 use ant_quic::MlDsaPublicKey;
 use serde::{Deserialize, Serialize};
+pub use x0x_identity::card_wire::{
+    decode_card_link_json, AgentCardWireV3, CardGroupWireV3, CardStoreWireV3, DmCapabilitiesWireV3,
+    AGENT_CARD_LINK_PREFIX, AGENT_CARD_WIRE_V3, MAX_AGENT_CARD_DECODED_BYTES,
+};
 use x0x_identity::card_wire::{
     decode_card_link_payload, decode_lower_hex_32, decode_lower_hex_vec, decode_v3_bytes,
     encode_v3_bytes, encode_v3_link, DecodedCardPayload,
-};
-pub use x0x_identity::card_wire::{
-    AgentCardWireV3, CardGroupWireV3, CardStoreWireV3, DmCapabilitiesWireV3,
-    AGENT_CARD_LINK_PREFIX, AGENT_CARD_WIRE_V3, MAX_AGENT_CARD_DECODED_BYTES,
 };
 
 /// FROZEN: v1 bytes are exactly the pre-0036 encoding — see
