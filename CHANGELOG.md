@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- **Forward tunnels have time bounds and fairer slot accounting (0.68, forward audit F1/F2):** a bridged forward or SOCKS tunnel is now reset after 15 minutes with no bytes in either direction, and after 24 hours in any case. An SSH or database session that can sit idle through a forward needs a keepalive under 15 minutes. An inbound stream takes an admission slot only after its header is read and the connect gate allows it; a separate cap of 32 per peer bounds streams that have not cleared the gate. Inbound and outbound streams to one peer are now counted separately (32 each), so neither direction can use up the other's quota. Writing the connect response to a peer is bounded at 10 s. No wire, route, CLI or JSON change.
 - **Agent card imports fail closed on unsigned cards (0.66, friend-invite Phase 2):** `POST /agent/card/import` now rejects a card with no signature with 400 `agent card is unsigned; only signed cards can be imported`, and still rejects any card whose signature fails. `GET /agent/card` and `GET /onboard` return 500 instead of handing out an unsigned card if signing fails. `AgentCard::from_link` (and the CLI card-link decoder) strip all ASCII whitespace, so a card link wrapped by email imports. A regression test checks that the `GET /onboard` card link carries no store topics by default.
 
 ### Changed
