@@ -2623,7 +2623,7 @@ fn is_auto_header_token(tok: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
 }
 
-fn is_auto_reply_body(body: &str) -> bool {
+pub(crate) fn is_auto_reply_body(body: &str) -> bool {
     body.lines().next().is_some_and(|line| {
         let trimmed = line.trim_start();
         if trimmed == "[auto]"

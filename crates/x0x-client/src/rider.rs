@@ -412,6 +412,7 @@ impl RiderClient {
             .http
             .get(url)
             .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(86_400))
             .send()
             .await
             .context("GET /rider/events failed")?;

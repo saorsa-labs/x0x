@@ -35,6 +35,7 @@ pub(in crate::server) const MAX_RIDER_SSE_PER_TOKEN: usize = 4;
 const MAX_PENDING_UNVERIFIED_ROWS: usize = 256;
 const PENDING_UNVERIFIED_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const PENDING_UNVERIFIED_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+const HELD_ROW_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
 pub(in crate::server) const RIDER_DM_CONTENT_TYPE: &str = "application/x0x-rider-dm+json";
 pub(in crate::server) const RIDER_DM_ENVELOPE_VERSION: u8 = 1;
 const ALLOWED_VETO_REASONS: [&str; 4] = [
@@ -672,6 +673,39 @@ async fn filter_visible_rows_for_rider_with_deferred(
     (filtered, batch_max_id, deferred_unverified)
 }
 
+struct RiderVisibleScan {
+    rows: Vec<StoredRecord>,
+    oldest_seen: Option<u64>,
+    batch_max_id: u64,
+    all_visible_max_id: u64,
+    deferred: Vec<PendingUnverifiedRow>,
+    held_back: bool,
+}
+
+async fn scan_visible_rows_for_rider(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    after_id: u64,
+    limit: usize,
+    scope_filter: Option<&str>,
+) -> Result<RiderVisibleScan, String> {
+    let (raw_rows, oldest_seen, raw_batch_max_id, all_visible_max_id) =
+        collect_candidate_rows_for_rider(state, record, after_id, Some(limit), scope_filter)
+            .await?;
+    let (rows, batch_max_id, deferred) =
+        filter_visible_rows_for_rider_with_deferred(state, record, raw_rows, raw_batch_max_id)
+            .await;
+    let held_back = batch_max_id < raw_batch_max_id;
+    Ok(RiderVisibleScan {
+        rows,
+        oldest_seen,
+        batch_max_id,
+        all_visible_max_id,
+        deferred,
+        held_back,
+    })
+}
+
 async fn visible_rows_for_rider(
     state: &AppState,
     record: &RiderTokenRecord,
@@ -679,11 +713,16 @@ async fn visible_rows_for_rider(
     limit: usize,
     scope_filter: Option<&str>,
 ) -> Result<(Vec<StoredRecord>, Option<u64>, u64, u64), String> {
-    let (filtered, oldest_seen, batch_max_id, all_visible_max_id, _) =
-        visible_rows_for_rider_with_deferred(state, record, after_id, limit, scope_filter).await?;
-    Ok((filtered, oldest_seen, batch_max_id, all_visible_max_id))
+    let scan = scan_visible_rows_for_rider(state, record, after_id, limit, scope_filter).await?;
+    Ok((
+        scan.rows,
+        scan.oldest_seen,
+        scan.batch_max_id,
+        scan.all_visible_max_id,
+    ))
 }
 
+#[cfg(test)]
 async fn visible_rows_for_rider_with_deferred(
     state: &AppState,
     record: &RiderTokenRecord,
@@ -700,17 +739,13 @@ async fn visible_rows_for_rider_with_deferred(
     ),
     String,
 > {
-    let (raw_rows, oldest_seen, batch_max_id, all_visible_max_id) =
-        collect_candidate_rows_for_rider(state, record, after_id, Some(limit), scope_filter)
-            .await?;
-    let (filtered, batch_max_id, deferred) =
-        filter_visible_rows_for_rider_with_deferred(state, record, raw_rows, batch_max_id).await;
+    let scan = scan_visible_rows_for_rider(state, record, after_id, limit, scope_filter).await?;
     Ok((
-        filtered,
-        oldest_seen,
-        batch_max_id,
-        all_visible_max_id,
-        deferred,
+        scan.rows,
+        scan.oldest_seen,
+        scan.batch_max_id,
+        scan.all_visible_max_id,
+        scan.deferred,
     ))
 }
 
@@ -2032,23 +2067,35 @@ pub(in crate::server) async fn rider_events_sse(
     let mut token_changes = state.rider_tokens.lock().await.subscribe_changes();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
     let mut wake_rx = state.rider_wake_tx.subscribe();
+    // Subscribe before initial replay so rows committed during or just after
+    // the replay query still wake the live select loop.
+    let mut commit_rx = state
+        .agent
+        .history()
+        .map(|h| h.store().subscribe_wake_commits());
     let mut cert_rx = state.agent.subscribe_verified_certificates();
     let state_clone = Arc::clone(&state);
 
     let stream = async_stream::stream! {
         let _guard = slot_guard;
         let mut pending_unverified: BTreeMap<u64, PendingUnverifiedRow> = BTreeMap::new();
+        let mut wake_rx_open = true;
+        let mut commit_rx_open = commit_rx.is_some();
         let mut cert_rx_open = true;
+        let mut held_back = false;
+        let mut more_pages_pending = false;
         // Bounded initial replay strictly within granted scopes.
-        if let Ok((rows, _, batch_max_id, _, deferred)) = visible_rows_for_rider_with_deferred(
+        if let Ok(scan) = scan_visible_rows_for_rider(
             &state_clone,
             &initial_record,
             high_water,
             RIDER_HISTORY_MAX_LIMIT,
             None,
         ).await {
-            insert_pending_unverified(&mut pending_unverified, deferred);
-            let acked = match (rows.first(), rows.last()) {
+            let prev_high_water = high_water;
+            held_back = scan.held_back;
+            insert_pending_unverified(&mut pending_unverified, scan.deferred);
+            let acked = match (scan.rows.first(), scan.rows.last()) {
                 (Some(first), Some(last)) => {
                     let inbox = Arc::clone(&state_clone.rider_inbox);
                     let sub = sub_agent_id.clone();
@@ -2062,8 +2109,10 @@ pub(in crate::server) async fn rider_events_sse(
                 }
                 _ => HashSet::new(),
             };
-            high_water = high_water.max(batch_max_id);
-            for row in rows {
+            high_water = high_water.max(scan.batch_max_id);
+            more_pages_pending =
+                !held_back && high_water > prev_high_water && scan.all_visible_max_id > high_water;
+            for row in scan.rows {
                 let payload = serialize_inbox_row(
                     &state_clone,
                     &row,
@@ -2076,63 +2125,100 @@ pub(in crate::server) async fn rider_events_sse(
             }
         }
 
-        let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
-        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_recheck_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + PENDING_UNVERIFIED_RECHECK_INTERVAL,
             PENDING_UNVERIFIED_RECHECK_INTERVAL,
         );
         pending_recheck_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut held_recheck_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + HELD_ROW_RECHECK_INTERVAL,
+            HELD_ROW_RECHECK_INTERVAL,
+        );
+        held_recheck_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             let mut scan_history = false;
             let mut recheck_pending = false;
             let mut cert_author_filter: Option<String> = None;
 
-            tokio::select! {
-                _ = shutdown_rx.changed() => break,
-                changed = token_changes.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    if resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await.is_err() {
-                        break;
-                    }
-                    scan_history = true;
+            if more_pages_pending {
+                if *shutdown_rx.borrow() {
+                    break;
                 }
-                _ = wake_rx.recv() => {
-                    scan_history = true;
-                }
-                cert = cert_rx.recv(), if cert_rx_open => {
-                    match cert {
-                        Ok(verified) => {
-                            if pending_unverified.is_empty() {
+                more_pages_pending = false;
+                scan_history = true;
+            } else {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    changed = token_changes.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        if resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await.is_err() {
+                            break;
+                        }
+                        scan_history = true;
+                    }
+                    wake = wake_rx.recv(), if wake_rx_open => {
+                        match wake {
+                            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                scan_history = true;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                wake_rx_open = false;
                                 continue;
                             }
-                            let author_hex = hex::encode(verified.agent_id.as_bytes());
-                            if !pending_has_author(&pending_unverified, &author_hex) {
-                                continue;
-                            }
-                            recheck_pending = true;
-                            cert_author_filter = Some(author_hex);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if pending_unverified.is_empty() {
-                                continue;
-                            }
-                            recheck_pending = true;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            cert_rx_open = false;
-                            continue;
                         }
                     }
-                }
-                _ = poll_tick.tick() => {
-                    scan_history = true;
-                }
-                _ = pending_recheck_tick.tick(), if !pending_unverified.is_empty() => {
-                    recheck_pending = true;
+                    committed = async {
+                        match commit_rx.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if commit_rx_open => {
+                        match committed {
+                            Ok(()) => {
+                                scan_history = true;
+                            }
+                            Err(_) => {
+                                commit_rx_open = false;
+                                continue;
+                            }
+                        }
+                    }
+                    cert = cert_rx.recv(), if cert_rx_open => {
+                        match cert {
+                            Ok(verified) => {
+                                if pending_unverified.is_empty() {
+                                    continue;
+                                }
+                                let author_hex = hex::encode(verified.agent_id.as_bytes());
+                                if !pending_has_author(&pending_unverified, &author_hex) {
+                                    continue;
+                                }
+                                recheck_pending = true;
+                                cert_author_filter = Some(author_hex);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if pending_unverified.is_empty() {
+                                    continue;
+                                }
+                                recheck_pending = true;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                cert_rx_open = false;
+                                continue;
+                            }
+                        }
+                    }
+                    // Active only while a row sits behind a temporary Busy or
+                    // revocation_resync_required hold, neither of which writes history.db.
+                    _ = held_recheck_tick.tick(), if held_back => {
+                        scan_history = true;
+                    }
+                    _ = pending_recheck_tick.tick(), if !pending_unverified.is_empty() => {
+                        recheck_pending = true;
+                    }
                 }
             }
 
@@ -2151,16 +2237,22 @@ pub(in crate::server) async fn rider_events_sse(
                 Vec::new()
             };
             if scan_history {
-                if let Ok((mut rows, _, batch_max_id, _, deferred)) = visible_rows_for_rider_with_deferred(
+                if let Ok(mut scan) = scan_visible_rows_for_rider(
                     &state_clone,
                     &live_record,
                     high_water,
                     RIDER_HISTORY_MAX_LIMIT,
                     None,
                 ).await {
-                    high_water = high_water.max(batch_max_id);
+                    let prev_high_water = high_water;
+                    held_back = scan.held_back;
+                    high_water = high_water.max(scan.batch_max_id);
+                    more_pages_pending = !held_back
+                        && high_water > prev_high_water
+                        && scan.all_visible_max_id > high_water;
                     if !pending_unverified.is_empty() {
-                        let matching_authors: HashSet<String> = rows
+                        let matching_authors: HashSet<String> = scan
+                            .rows
                             .iter()
                             .filter(|r| matches!(r.record.scope, Scope::Dm(_)))
                             .filter_map(|r| r.record.author_agent.as_deref())
@@ -2179,8 +2271,8 @@ pub(in crate::server) async fn rider_events_sse(
                             );
                         }
                     }
-                    insert_pending_unverified(&mut pending_unverified, deferred);
-                    to_emit.append(&mut rows);
+                    insert_pending_unverified(&mut pending_unverified, scan.deferred);
+                    to_emit.append(&mut scan.rows);
                 }
             }
             if !to_emit.is_empty() {

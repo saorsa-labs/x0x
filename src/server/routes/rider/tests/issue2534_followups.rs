@@ -2083,3 +2083,314 @@ async fn rider_dm_ack_by_msg_id_keeps_earlier_unread_dm_visible() {
     let after = local.inbox(&rider).await;
     assert_eq!(bodies(&after), vec!["earlier-dm".to_string()]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rider_events_sse_streams_commits_and_auto_replies_immediately_without_poll_tick() {
+    use futures::StreamExt as _;
+
+    let local = Local::new().await;
+    let group_id = "g-reactive-auto".to_string();
+    let rider = local.rider_with_groups(vec![group_id.clone()]).await;
+    let own = local.same_owner_daemon().await;
+
+    let resp = rider_events_sse(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Query(RiderEventsParams { after_id: None }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+
+    // 1. Rider DM [auto] reply committed to history.db without signalling rider_wake_tx
+    //    must stream immediately via subscribe_wake_commits() (well under the old 2 s poll).
+    let (dm_auto_payload, _) = rider_dm_from(
+        &own,
+        &local.owner,
+        &rider.sub_hex,
+        "gemini [auto]: dm reply payload",
+    );
+    let t0 = tokio::time::Instant::now();
+    local.deliver(&own, dm_auto_payload).await;
+
+    let dm_chunk = tokio::time::timeout(Duration::from_millis(500), stream.next())
+        .await
+        .expect("DM [auto] reply must arrive promptly via subscribe_wake_commits without 2s poll")
+        .unwrap()
+        .unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "expected sub-500ms reactive push, took {:?}",
+        t0.elapsed()
+    );
+    let dm_text = String::from_utf8_lossy(&dm_chunk);
+    assert!(dm_text.contains("event: inbox"), "{dm_text}");
+    assert!(
+        dm_text.contains(&BASE64.encode(b"gemini [auto]: dm reply payload")),
+        "DM [auto] reply missing from /rider/events frame: {dm_text}"
+    );
+    assert!(dm_text.contains("\"addressed_to_me\":true"), "{dm_text}");
+    assert!(dm_text.contains("\"is_self\":false"), "{dm_text}");
+
+    // 2. Group [auto] reply committed to history.db without signalling rider_wake_tx
+    //    must also stream immediately on /rider/events.
+    let group_auto_body = "gemini → @claude [auto]: group reply payload".to_string();
+    let group_msg = x0x::groups::GroupPublicMessage::sign_with_attribution(
+        group_id.clone(),
+        "state".to_string(),
+        1,
+        &own.daemon,
+        None,
+        x0x::groups::GroupPublicMessageKind::Chat,
+        group_auto_body.clone(),
+        x0x::dm::now_unix_ms(),
+        None,
+        None,
+        vec![rider.sub_hex.clone()],
+        None,
+        None,
+    )
+    .unwrap();
+    let artifact = serde_json::to_vec(&group_msg).unwrap();
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let t1 = tokio::time::Instant::now();
+    local
+        .state
+        .agent
+        .history()
+        .unwrap()
+        .record_committed(x0x::history::HistoryRecord {
+            msg_id: x0x::history::HistoryRecord::compute_msg_id(
+                Some(&artifact),
+                group_msg.body.as_bytes(),
+            ),
+            scope: Scope::Group(group_id),
+            author_agent: Some(own.hex()),
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: now_ms,
+            seen_at_ms: now_ms,
+            direction: x0x::history::Direction::Inbound,
+            content_type: "text/plain".to_string(),
+            payload: group_msg.body.as_bytes().to_vec(),
+            signed_artifact: Some(artifact),
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        })
+        .await
+        .unwrap();
+
+    let group_chunk = tokio::time::timeout(Duration::from_millis(500), stream.next())
+        .await
+        .expect("group [auto] reply must arrive promptly on /rider/events")
+        .unwrap()
+        .unwrap();
+    assert!(
+        t1.elapsed() < Duration::from_millis(500),
+        "expected sub-500ms reactive group push, took {:?}",
+        t1.elapsed()
+    );
+    let group_text = String::from_utf8_lossy(&group_chunk);
+    assert!(
+        group_text.contains(&BASE64.encode(group_auto_body.as_bytes())),
+        "group [auto] reply missing from /rider/events frame: {group_text}"
+    );
+    assert!(
+        group_text.contains("\"addressed_to_me\":true"),
+        "{group_text}"
+    );
+    assert!(group_text.contains("\"is_self\":false"), "{group_text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_to_end_real_daemon_rider_events_pushes_to_mcp_and_unblocks_inbox_wait() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use x0x_client::rider::{save_local_state, save_rider_token, HarnessLocalState, RiderClient};
+
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let own = local.same_owner_daemon().await;
+
+    let app = axum::Router::new()
+        .route("/rider/events", axum::routing::get(rider_events_sse))
+        .route("/rider/inbox", axum::routing::get(rider_inbox))
+        .route("/rider/inbox/ack", axum::routing::post(rider_inbox_ack))
+        .layer(axum::extract::Extension(rider.actor.clone()))
+        .with_state(Arc::clone(&local.state));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let base_url = format!("http://{addr}");
+    let client_dir = tempfile::tempdir().unwrap();
+    save_local_state(
+        client_dir.path(),
+        &HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: rider.sub_hex.clone(),
+            daemon_agent_id: local.hex(),
+            group_id: "g1".to_string(),
+            token_id: rider.record.token_id,
+            family_id: rider.record.family_id,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["g1".to_string()],
+            scopes: rider.record.scopes.clone(),
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        },
+    )
+    .unwrap();
+    save_rider_token(client_dir.path(), "claude", "real-rider-token").unwrap();
+
+    // Part A: Connect `x0x mcp` to the real `rider_events_sse` endpoint, complete handshake,
+    // then inject a signed rider DM `[auto]` reply into SQLite (without poking rider_wake_tx)
+    // and assert MCP pushes notifications to stdout with zero client requests.
+    let (mut mcp_in, server_in) = tokio::io::duplex(16 * 1024);
+    let (server_out, mcp_out) = tokio::io::duplex(16 * 1024);
+    let mut mcp_lines = BufReader::new(mcp_out).lines();
+    let mcp_dir = client_dir.path().to_path_buf();
+    let mcp_url = base_url.clone();
+
+    let mcp_task = tokio::spawn(async move {
+        crate::cli::commands::mcp::run_mcp_over_io(
+            mcp_dir,
+            mcp_url,
+            "claude",
+            BufReader::new(server_in),
+            server_out,
+        )
+        .await
+    });
+
+    mcp_in
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    mcp_in.flush().await.unwrap();
+    let init_line = tokio::time::timeout(Duration::from_secs(2), mcp_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let init_val: serde_json::Value = serde_json::from_str(&init_line).unwrap();
+    assert_eq!(init_val["id"], 1);
+
+    mcp_in
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    mcp_in.flush().await.unwrap();
+
+    let (auto_dm, _) = rider_dm_from(
+        &own,
+        &local.owner,
+        &rider.sub_hex,
+        "gemini [auto]: end-to-end real history commit",
+    );
+    local.deliver(&own, auto_dm).await;
+
+    let pushed1: serde_json::Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(2), mcp_lines.next_line())
+            .await
+            .expect("MCP must push resources/updated from real rider_events_sse")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let pushed2: serde_json::Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(2), mcp_lines.next_line())
+            .await
+            .expect("MCP must push notifications/message from real rider_events_sse")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pushed1["method"], "notifications/resources/updated");
+    assert_eq!(pushed1["params"]["uri"], "x0x://inbox/claude");
+    assert_eq!(pushed2["method"], "notifications/message");
+    assert_eq!(pushed2["params"]["data"]["kind"], "auto_reply");
+
+    drop(mcp_in);
+    mcp_task.await.unwrap().unwrap();
+
+    // Drain & ack the first message via `inbox_with_client_wait` (already pending -> immediate).
+    let mut rc =
+        RiderClient::open_in(client_dir.path().to_path_buf(), base_url.clone(), "claude").unwrap();
+    let mut immediate_out = Vec::new();
+    crate::cli::commands::harness::inbox_with_client_wait(
+        &mut rc,
+        "claude",
+        Some(5),
+        false,
+        false,
+        50,
+        "plain",
+        None,
+        crate::cli::OutputFormat::Text,
+        &mut immediate_out,
+    )
+    .await
+    .unwrap();
+    assert!(String::from_utf8(immediate_out)
+        .unwrap()
+        .contains("gemini [auto]: end-to-end real history commit"));
+
+    // Part B: Now inbox is empty; `inbox --wait 5` blocks on real `rider_events_sse` and
+    // returns promptly when a second message commits to SQLite.
+    let (second_dm, _) = rider_dm_from(
+        &own,
+        &local.owner,
+        &rider.sub_hex,
+        "gemini [auto]: second live arrival",
+    );
+    let deliver_handle = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        local.deliver(&own, second_dm).await;
+        local
+    });
+
+    let mut waited_out = Vec::new();
+    let t_wait = tokio::time::Instant::now();
+    crate::cli::commands::harness::inbox_with_client_wait(
+        &mut rc,
+        "claude",
+        Some(5),
+        false,
+        false,
+        50,
+        "plain",
+        None,
+        crate::cli::OutputFormat::Text,
+        &mut waited_out,
+    )
+    .await
+    .unwrap();
+    assert!(
+        t_wait.elapsed() < Duration::from_secs(2),
+        "inbox --wait should wake immediately on real commit, took {:?}",
+        t_wait.elapsed()
+    );
+    assert!(String::from_utf8(waited_out)
+        .unwrap()
+        .contains("gemini [auto]: second live arrival"));
+
+    let _local = deliver_handle.await.unwrap();
+    let _ = shutdown_tx.send(());
+}

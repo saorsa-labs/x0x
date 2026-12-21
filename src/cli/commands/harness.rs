@@ -5182,12 +5182,177 @@ pub fn format_inbox_output_for_event(
     }
 }
 
-/// `x0x harness inbox --as <label> [--peek] [--defer-ack] [--limit N] [--mode plain|claude|gemini|agy|grok] [--event EVENT]`
+const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SseFrame {
+    pub(crate) id: Option<String>,
+    pub(crate) event: String,
+    pub(crate) data: String,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SseFrameParser {
+    buf: Vec<u8>,
+    last_id: Option<String>,
+    event_name: Option<String>,
+    data_lines: Vec<String>,
+    total_data_bytes: usize,
+}
+
+impl SseFrameParser {
+    pub(crate) fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>> {
+        self.buf.extend_from_slice(chunk);
+        let mut frames = Vec::new();
+        while let Some(nl_pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut raw_line: Vec<u8> = self.buf.drain(..=nl_pos).collect();
+            if raw_line.last() == Some(&b'\n') {
+                raw_line.pop();
+            }
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
+            }
+            let line = String::from_utf8_lossy(&raw_line);
+            if line.is_empty() {
+                let event = self
+                    .event_name
+                    .take()
+                    .unwrap_or_else(|| "message".to_string());
+                self.total_data_bytes = 0;
+                if !self.data_lines.is_empty() {
+                    let data = std::mem::take(&mut self.data_lines).join("\n");
+                    frames.push(SseFrame {
+                        id: self.last_id.clone(),
+                        event,
+                        data,
+                    });
+                }
+                continue;
+            }
+            if line.starts_with(':') {
+                continue;
+            }
+            let (field, raw_val) = match line.split_once(':') {
+                Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+                None => (line.as_ref(), ""),
+            };
+            match field {
+                "event" => {
+                    self.event_name = Some(raw_val.to_string());
+                }
+                "data" => {
+                    self.total_data_bytes = self.total_data_bytes.saturating_add(raw_val.len());
+                    if self.total_data_bytes > MAX_SSE_BUFFER_BYTES {
+                        bail!("SSE event exceeded {MAX_SSE_BUFFER_BYTES} byte limit");
+                    }
+                    self.data_lines.push(raw_val.to_string());
+                }
+                "id" if !raw_val.contains('\0') => {
+                    self.last_id = Some(raw_val.to_string());
+                }
+                _ => {}
+            }
+        }
+        if self.buf.len() > MAX_SSE_BUFFER_BYTES {
+            bail!("SSE line exceeded {MAX_SSE_BUFFER_BYTES} byte limit");
+        }
+        Ok(frames)
+    }
+}
+
+pub(crate) fn is_inbound_unacked_inbox_item(item: &serde_json::Value) -> bool {
+    item["is_self"].as_bool() != Some(true) && item["acked"].as_bool() != Some(true)
+}
+
+pub(crate) fn resolve_default_harness_label(data_dir: &Path) -> Result<String> {
+    let entries = local_state_harness_entries(data_dir);
+    match entries.as_slice() {
+        [only] => Ok(only.label.clone()),
+        [] => bail!(
+            "no enrolled harness found; enrol one with `x0x harness enrol <label>` or pass `--as <label>`"
+        ),
+        many => {
+            let names: Vec<&str> = many.iter().map(|s| s.label.as_str()).collect();
+            bail!(
+                "multiple harnesses enrolled ({}); pass `--as <label>` to choose one",
+                names.join(", ")
+            )
+        }
+    }
+}
+
+fn inbox_wait_timeout_err(wait_secs: u64, label: &str) -> anyhow::Error {
+    anyhow::anyhow!("timed out after {wait_secs}s waiting for unread inbox messages for {label:?}")
+}
+
+async fn wait_for_inbound_inbox_via_sse(
+    rc: &mut RiderClient,
+    label: &str,
+    inbox_path: &str,
+    wait_secs: u64,
+    deadline: tokio::time::Instant,
+) -> Result<serde_json::Value> {
+    let mut backoff = std::time::Duration::from_millis(100);
+    let max_backoff = std::time::Duration::from_secs(2);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(inbox_wait_timeout_err(wait_secs, label));
+        }
+        let mut stream_resp =
+            match tokio::time::timeout_at(deadline, rc.get_events_stream(None)).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err(inbox_wait_timeout_err(wait_secs, label)),
+            };
+        let mut parser = SseFrameParser::default();
+        loop {
+            match tokio::time::timeout_at(deadline, stream_resp.chunk()).await {
+                Ok(Ok(Some(bytes))) => {
+                    for frame in parser.push_chunk(&bytes)? {
+                        if frame.event == "inbox" {
+                            if let Ok(item) = serde_json::from_str::<serde_json::Value>(&frame.data)
+                            {
+                                if is_inbound_unacked_inbox_item(&item) {
+                                    drop(stream_resp);
+                                    return rc.get_json(inbox_path).await;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Ok(None)) | Ok(Err(_)) => {
+                    drop(stream_resp);
+                    if let Ok(Ok(fresh)) =
+                        tokio::time::timeout_at(deadline, rc.get_json(inbox_path)).await
+                    {
+                        if fresh["items"]
+                            .as_array()
+                            .is_some_and(|arr| arr.iter().any(is_inbound_unacked_inbox_item))
+                        {
+                            return Ok(fresh);
+                        }
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(inbox_wait_timeout_err(wait_secs, label));
+                    }
+                    tokio::time::sleep(backoff.min(remaining)).await;
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                    break;
+                }
+                Err(_) => return Err(inbox_wait_timeout_err(wait_secs, label)),
+            }
+        }
+    }
+}
+
+/// `x0x harness inbox [--as <label>] [--wait <secs>] [--peek] [--defer-ack] [--limit N] [--mode plain|claude|gemini|agy|grok] [--event EVENT]`
 #[allow(clippy::too_many_arguments)]
 pub async fn inbox(
     instance: Option<&str>,
     api_override: Option<&str>,
-    label: &str,
+    label: Option<&str>,
+    wait_secs: Option<u64>,
     peek: bool,
     defer_ack: bool,
     limit: usize,
@@ -5204,11 +5369,20 @@ pub async fn inbox(
         return Ok(());
     }
 
-    let mut rc = RiderClient::open(instance, api_override, label)?;
+    let resolved_label = match label {
+        Some(lbl) => lbl.to_string(),
+        None => {
+            let data_dir = resolve_data_dir(instance)?;
+            resolve_default_harness_label(&data_dir)?
+        }
+    };
+
+    let mut rc = RiderClient::open(instance, api_override, &resolved_label)?;
     let mut stdout = std::io::stdout();
-    inbox_with_client(
+    inbox_with_client_wait(
         &mut rc,
-        label,
+        &resolved_label,
+        wait_secs,
         peek,
         defer_ack,
         limit,
@@ -5220,10 +5394,39 @@ pub async fn inbox(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn inbox_with_client<W: std::io::Write>(
     rc: &mut RiderClient,
     label: &str,
+    peek: bool,
+    defer_ack: bool,
+    limit: usize,
+    hook_format: &str,
+    hook_event: Option<&str>,
+    output_format: OutputFormat,
+    writer: &mut W,
+) -> Result<()> {
+    inbox_with_client_wait(
+        rc,
+        label,
+        None,
+        peek,
+        defer_ack,
+        limit,
+        hook_format,
+        hook_event,
+        output_format,
+        writer,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn inbox_with_client_wait<W: std::io::Write>(
+    rc: &mut RiderClient,
+    label: &str,
+    wait_secs: Option<u64>,
     peek: bool,
     defer_ack: bool,
     limit: usize,
@@ -5243,13 +5446,22 @@ async fn inbox_with_client<W: std::io::Write>(
         }
     }
 
-    let resp = rc
-        .get_json(&format!(
-            "/rider/inbox?limit={}",
-            limit.clamp(1, RIDER_INBOX_MAX_LIMIT)
-        ))
-        .await?;
-    let items = resp["items"].as_array().cloned().unwrap_or_default();
+    let inbox_path = format!(
+        "/rider/inbox?limit={}",
+        limit.clamp(1, RIDER_INBOX_MAX_LIMIT)
+    );
+    let mut resp = rc.get_json(&inbox_path).await?;
+    let mut items = resp["items"].as_array().cloned().unwrap_or_default();
+    if let Some(secs) = wait_secs {
+        if !items.iter().any(is_inbound_unacked_inbox_item) {
+            if secs == 0 {
+                bail!("timed out after 0s waiting for unread inbox messages for {label:?}");
+            }
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+            resp = wait_for_inbound_inbox_via_sse(rc, label, &inbox_path, secs, deadline).await?;
+            items = resp["items"].as_array().cloned().unwrap_or_default();
+        }
+    }
     let max_id = items.iter().filter_map(|it| it["id"].as_u64()).max();
 
     if matches!(output_format, OutputFormat::Json) && hook_format == "plain" {
@@ -7505,5 +7717,285 @@ mod tests {
         );
         assert_eq!(format_dm_body("", "hello", true), "[auto]: hello");
         assert_eq!(format_dm_body("claude", "hello", false), "hello");
+    }
+
+    #[test]
+    fn sse_frame_parser_handles_split_utf8_comments_and_multiple_frames() {
+        let mut parser = SseFrameParser::default();
+        let raw = b": keep-alive\n\nid: 7\r\nevent: inbox\r\ndata: {\"text\":\"gemini \xe2\x86\x92 @claude\"}\r\n\r\nid: 8\nevent: inbox\ndata: {\"ok\":true}\n\n";
+        let mut collected = Vec::new();
+        // Feed 3 bytes at a time to split multi-byte UTF-8 (`→`) and `\r\n` across chunks.
+        for chunk in raw.chunks(3) {
+            collected.extend(parser.push_chunk(chunk).unwrap());
+        }
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0].id.as_deref(), Some("7"));
+        assert_eq!(collected[0].event, "inbox");
+        assert_eq!(collected[0].data, "{\"text\":\"gemini → @claude\"}");
+        assert_eq!(collected[1].id.as_deref(), Some("8"));
+        assert_eq!(collected[1].data, "{\"ok\":true}");
+    }
+
+    #[test]
+    fn resolve_default_harness_label_handles_zero_one_and_multiple_harnesses() {
+        let dir = tempfile::tempdir().unwrap();
+        let err_empty = resolve_default_harness_label(dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_empty.contains("no enrolled harness found"),
+            "{err_empty}"
+        );
+
+        let mk_state = |label: &str| HarnessLocalState {
+            label: label.to_string(),
+            sub_agent_id: "aa".repeat(32),
+            daemon_agent_id: "bb".repeat(32),
+            group_id: "g1".to_string(),
+            token_id: 1,
+            family_id: 1,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["g1".to_string()],
+            scopes: vec!["inbox:read".to_string()],
+            bin: label.to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(dir.path(), &mk_state("claude")).unwrap();
+        assert_eq!(resolve_default_harness_label(dir.path()).unwrap(), "claude");
+
+        save_local_state(dir.path(), &mk_state("gemini")).unwrap();
+        let err_multi = resolve_default_harness_label(dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_multi.contains("multiple harnesses enrolled")
+                && err_multi.contains("claude")
+                && err_multi.contains("gemini"),
+            "{err_multi}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inbox_wait_returns_at_once_when_pending_wakes_on_arrival_and_times_out_cleanly() {
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let items: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let acked_up_to: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let inbox_gets = Arc::new(AtomicUsize::new(0));
+        let sse_gets = Arc::new(AtomicUsize::new(0));
+        let (sse_bcast_tx, _) = tokio::sync::broadcast::channel::<String>(16);
+
+        let items_inbox = Arc::clone(&items);
+        let inbox_gets_route = Arc::clone(&inbox_gets);
+        let acked_route = Arc::clone(&acked_up_to);
+        let sse_gets_route = Arc::clone(&sse_gets);
+        let sse_tx_route = sse_bcast_tx.clone();
+
+        let app = axum::Router::new()
+            .route(
+                "/rider/inbox",
+                axum::routing::get(move || {
+                    inbox_gets_route.fetch_add(1, Ordering::SeqCst);
+                    let cur = items_inbox.lock().unwrap().clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "cursor": 0,
+                            "count": cur.len(),
+                            "items": cur,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/rider/inbox/ack",
+                axum::routing::post(
+                    move |axum::Json(body): axum::Json<serde_json::Value>| {
+                        if let Some(id) = body["up_to_id"].as_u64() {
+                            acked_route.lock().unwrap().push(id);
+                        }
+                        async move {
+                            axum::Json(serde_json::json!({ "ok": true, "cursor": body["up_to_id"] }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/rider/events",
+                axum::routing::get(move || {
+                    sse_gets_route.fetch_add(1, Ordering::SeqCst);
+                    let mut rx = sse_tx_route.subscribe();
+                    async move {
+                        let stream = async_stream::stream! {
+                            while let Ok(frame) = rx.recv().await {
+                                yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(frame));
+                            }
+                        };
+                        axum::response::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::from_stream(stream))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: "aa".repeat(32),
+            daemon_agent_id: "00".repeat(32),
+            group_id: "g1".to_string(),
+            token_id: 1,
+            family_id: 1,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["g1".to_string()],
+            scopes: vec!["inbox:read".to_string()],
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(dir.path(), &state).unwrap();
+        save_rider_token(dir.path(), "claude", "tok").unwrap();
+        let mut rc =
+            RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "claude")
+                .unwrap();
+
+        // Case 1: Already-pending inbound row returns at once without opening /rider/events.
+        items.lock().unwrap().push(serde_json::json!({
+            "id": 5,
+            "msg_id": "m5",
+            "is_self": false,
+            "same_owner": true,
+            "acked": false,
+            "body_b64": BASE64.encode("already waiting"),
+            "rider_provenance": { "sub_agent_id": "bb".repeat(32) },
+        }));
+        let mut out1 = Vec::new();
+        let t_pending = tokio::time::Instant::now();
+        inbox_with_client_wait(
+            &mut rc,
+            "claude",
+            Some(5),
+            false,
+            false,
+            50,
+            "plain",
+            None,
+            OutputFormat::Text,
+            &mut out1,
+        )
+        .await
+        .unwrap();
+        assert!(t_pending.elapsed() < std::time::Duration::from_millis(500));
+        assert_eq!(sse_gets.load(Ordering::SeqCst), 0);
+        assert!(String::from_utf8(out1).unwrap().contains("already waiting"));
+        assert_eq!(*acked_up_to.lock().unwrap(), vec![5]);
+
+        // Case 2: Only a self-echo is present initially; `--wait` blocks on /rider/events
+        // (zero client polling!) and returns promptly when an `[auto]` reply arrives.
+        *items.lock().unwrap() = vec![serde_json::json!({
+            "id": 6,
+            "msg_id": "m6-self",
+            "is_self": true,
+            "same_owner": true,
+            "acked": false,
+            "body_b64": BASE64.encode("claude → @gemini: ping"),
+            "rider_provenance": { "sub_agent_id": "aa".repeat(32) },
+        })];
+        inbox_gets.store(0, Ordering::SeqCst);
+
+        let items_writer = Arc::clone(&items);
+        let sse_sender = sse_bcast_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let auto_item = serde_json::json!({
+                "id": 7,
+                "msg_id": "m7-auto",
+                "is_self": false,
+                "same_owner": true,
+                "acked": false,
+                "body_b64": BASE64.encode("gemini [auto]: pong ready"),
+                "rider_provenance": { "sub_agent_id": "bb".repeat(32) },
+            });
+            items_writer.lock().unwrap().push(auto_item.clone());
+            let _ = sse_sender.send(format!("id: 7\nevent: inbox\ndata: {auto_item}\n\n"));
+        });
+
+        let mut out2 = Vec::new();
+        let t_arrive = tokio::time::Instant::now();
+        inbox_with_client_wait(
+            &mut rc,
+            "claude",
+            Some(5),
+            false,
+            false,
+            50,
+            "plain",
+            None,
+            OutputFormat::Text,
+            &mut out2,
+        )
+        .await
+        .unwrap();
+        assert!(
+            t_arrive.elapsed() < std::time::Duration::from_secs(2),
+            "should unblock promptly on SSE event, took {:?}",
+            t_arrive.elapsed()
+        );
+        assert_eq!(sse_gets.load(Ordering::SeqCst), 1);
+        // Exactly 2 GET /rider/inbox calls: initial check + single post-wake read (no polling loop!).
+        assert_eq!(inbox_gets.load(Ordering::SeqCst), 2);
+        let rendered2 = String::from_utf8(out2).unwrap();
+        assert!(
+            rendered2.contains("gemini [auto]: pong ready"),
+            "{rendered2}"
+        );
+        assert_eq!(*acked_up_to.lock().unwrap(), vec![5, 7]);
+
+        // Case 3: Empty inbox with no arrival times out cleanly with a clear error message.
+        items.lock().unwrap().clear();
+        let mut out3 = Vec::new();
+        let err = inbox_with_client_wait(
+            &mut rc,
+            "claude",
+            Some(1),
+            false,
+            false,
+            50,
+            "plain",
+            None,
+            OutputFormat::Text,
+            &mut out3,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("timed out after 1s waiting for unread inbox messages")
+                && err.contains("claude"),
+            "{err}"
+        );
+        assert!(out3.is_empty());
+
+        let _ = shutdown_tx.send(());
     }
 }
