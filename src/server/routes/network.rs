@@ -691,6 +691,81 @@ fn insert_group_info_topic_names(
     }
 }
 
+/// #2468: Wave 2 negotiation summary for GET /diagnostics/gossip.
+///
+/// `confirmed_wave2_sessions` is saorsa-gossip's count of active peer
+/// sessions with confirmed two-phase Wave 2 (Control::Capabilities)
+/// negotiation. `confirmed_share` is that count over the transport's
+/// connected-peer count, or null when there are no connected peers or
+/// either count is unavailable. `per_peer_available` is false because
+/// saorsa-gossip 0.7.12 exposes no per-peer negotiation outcome.
+fn wave2_negotiation_diagnostics(
+    confirmed: Option<usize>,
+    connected_peers: Option<usize>,
+) -> serde_json::Value {
+    let share = match (confirmed, connected_peers) {
+        (Some(confirmed), Some(peers)) if peers > 0 => {
+            serde_json::json!(confirmed as f64 / peers as f64)
+        }
+        _ => serde_json::Value::Null,
+    };
+    serde_json::json!({
+        "confirmed_wave2_sessions": confirmed,
+        "connected_peers": connected_peers,
+        "confirmed_share": share,
+        "per_peer_available": false,
+    })
+}
+
+/// Topic names in the `caps` inbound class (#2468 churn view).
+const CAPS_CHURN_TOPICS: [&str; 4] = [
+    crate::dm_capability::DM_CAPABILITY_TOPIC,
+    crate::dm_capability::DM_CAPABILITY_TARGETED_REQUEST_TOPIC,
+    crate::dm_capability::DM_CAPABILITY_TARGETED_RESPONSE_TOPIC,
+    crate::dm_capability::DM_CAPABILITY_DIGEST_TOPIC,
+];
+
+/// #2468: `x0x/caps/v1*` message churn in one place.
+///
+/// Inbound reuses the `caps` class of `inbound_by_topic` (per kind).
+/// Outbound picks the `outbound_by_topic_named` rows whose names include one
+/// of the caps topics, keyed by topic name (one entry per row).
+fn caps_churn_diagnostics(
+    inbound_by_topic: &serde_json::Value,
+    outbound_by_topic_named: &serde_json::Value,
+) -> serde_json::Value {
+    let mut outbound = serde_json::Map::new();
+    if let Some(rows) = outbound_by_topic_named.as_array() {
+        for row in rows {
+            let names: Vec<&str> = row["names"]
+                .as_array()
+                .map(|names| names.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            // Fall back to the row's name when names is empty, and list each
+            // row once even if it carries several caps names.
+            let matched = if names.is_empty() {
+                row["name"]
+                    .as_str()
+                    .filter(|name| CAPS_CHURN_TOPICS.contains(name))
+            } else {
+                names
+                    .iter()
+                    .copied()
+                    .find(|name| CAPS_CHURN_TOPICS.contains(name))
+            };
+            if let Some(name) = matched {
+                outbound
+                    .entry(name.to_string())
+                    .or_insert_with(|| row["outbound"].clone());
+            }
+        }
+    }
+    serde_json::json!({
+        "inbound": inbound_by_topic.get("caps").cloned().unwrap_or_else(|| serde_json::json!({})),
+        "outbound": outbound,
+    })
+}
+
 /// GET /diagnostics/gossip — PubSub drop-detection counters.
 ///
 /// The delta between stages proves per-daemon 100% delivery (or surfaces
@@ -730,6 +805,11 @@ pub(in crate::server) async fn gossip_diagnostics(
                 .unwrap_or_default();
             let (agents, machines, users) = state.agent.discovery_cache_entry_counts().await;
             let identity_authority = state.agent.identity_authority_diagnostics().await;
+            // #2468: connected transport peers, denominator of the Wave 2 share.
+            let connected_peer_count = match state.agent.peers().await {
+                Ok(peers) => Some(peers.len()),
+                Err(_) => None,
+            };
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -789,6 +869,19 @@ pub(in crate::server) async fn gossip_diagnostics(
                     .gossip_inbound_hop_local_control()
                     .unwrap_or_default(),
                 "wave2": state.agent.gossip_wave2_stats().unwrap_or_default(),
+                // #2468: share of peers with confirmed Wave 2 negotiation.
+                "wave2_negotiation": wave2_negotiation_diagnostics(
+                    state.agent.gossip_confirmed_wave2_session_count(),
+                    connected_peer_count,
+                ),
+                // #2468: `x0x/caps/v1*` churn, inbound and outbound.
+                "caps_churn": caps_churn_diagnostics(
+                    &serde_json::to_value(
+                        state.agent.gossip_inbound_by_topic().unwrap_or_default(),
+                    )
+                    .unwrap_or_else(|_| serde_json::json!({})),
+                    &egress["outbound_by_topic_named"],
+                ),
                 "relay_fanout": state.agent.gossip_relay_fanout().unwrap_or_default(),
                 "dispatcher": state.agent.gossip_dispatch_stats(),
                 "inner_envelope_verify": x0x::gossip::inner_verify_stats(),
@@ -1172,6 +1265,23 @@ mod participation_diagnostics_tests {
             let hop_local = &body["inbound_hop_local_control"];
             assert!(hop_local["frames"].is_u64(), "hop-local frames is u64");
             assert!(hop_local["bytes"].is_u64(), "hop-local bytes is u64");
+            // #2468: Wave 2 negotiation share and caps churn.
+            let negotiation = &body["wave2_negotiation"];
+            assert_eq!(negotiation["confirmed_wave2_sessions"], 0, "{negotiation}");
+            assert!(negotiation["connected_peers"].is_u64(), "{negotiation}");
+            if negotiation["connected_peers"] == 0 {
+                assert!(negotiation["confirmed_share"].is_null(), "{negotiation}");
+            } else {
+                assert_eq!(negotiation["confirmed_share"], 0.0, "{negotiation}");
+            }
+            assert_eq!(negotiation["per_peer_available"], false);
+            let caps_churn = &body["caps_churn"];
+            let expected_inbound = body["inbound_by_topic"]
+                .get("caps")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            assert_eq!(caps_churn["inbound"], expected_inbound, "{caps_churn}");
+            assert!(caps_churn["outbound"].is_object(), "{caps_churn}");
             // #288 soak: cumulative counters are integrals, so the same
             // response must carry the daemon clock, the inner-envelope verify
             // cost (verify/s replaces co-tenant %CPU, #656) and the sub-second
@@ -1595,6 +1705,144 @@ mod participation_diagnostics_tests {
 
         agent.shutdown().await;
     }
+
+    #[test]
+    fn wave2_negotiation_reports_share_and_null_without_peers() {
+        // #2468: share of connected peers with confirmed Wave 2 negotiation.
+        let v = wave2_negotiation_diagnostics(Some(3), Some(4));
+        assert_eq!(v["confirmed_wave2_sessions"], 3);
+        assert_eq!(v["connected_peers"], 4);
+        assert_eq!(v["confirmed_share"], 0.75);
+        assert_eq!(v["per_peer_available"], false);
+
+        let none = wave2_negotiation_diagnostics(Some(0), Some(0));
+        assert!(none["confirmed_share"].is_null(), "{none}");
+        let unknown = wave2_negotiation_diagnostics(None, Some(2));
+        assert!(unknown["confirmed_wave2_sessions"].is_null(), "{unknown}");
+        assert!(unknown["confirmed_share"].is_null(), "{unknown}");
+        let no_network = wave2_negotiation_diagnostics(Some(1), None);
+        assert!(no_network["connected_peers"].is_null(), "{no_network}");
+        assert!(no_network["confirmed_share"].is_null(), "{no_network}");
+        let zero_confirmed = wave2_negotiation_diagnostics(Some(0), Some(3));
+        assert_eq!(zero_confirmed["confirmed_share"], 0.0, "{zero_confirmed}");
+    }
+
+    #[tokio::test]
+    async fn dm_diagnostics_exports_legacy_bus_delivery_counters() {
+        // #2467: GET /diagnostics/dm carries the additive legacy_bus_delivery object.
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(
+            x0x::Agent::builder()
+                .with_identity_dir(dir.path().join("identity"))
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key(x0x::identity::AgentKeypair::generate().unwrap())
+                .with_agent_cert_path(dir.path().join("agent.cert"))
+                .with_contact_store_path(dir.path().join("contacts.json"))
+                .with_peer_cache_disabled()
+                .with_network_config(x0x::network::NetworkConfig {
+                    bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                    bootstrap_nodes: Vec::new(),
+                    mdns_enabled: false,
+                    port_mapping_enabled: false,
+                    ..Default::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            dir.path(),
+            Arc::clone(&agent),
+        )
+        .await
+        .unwrap();
+        let key = x0x::dm::DedupeKey {
+            sender_agent_id: [0x46; 32],
+            request_id: [0x67; 16],
+        };
+        let dm = agent.direct_messaging();
+        dm.observe_legacy_bus_lane_payload(key, x0x::dm_legacy_bus_delivery::DmArrivalLane::Bus, 1);
+        dm.record_legacy_bus_lane_completion(key, x0x::dm_legacy_bus_delivery::DmArrivalLane::Bus);
+
+        let response = dm_diagnostics(
+            State(Arc::clone(&state)),
+            axum::extract::Query(Default::default()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let legacy = &body["legacy_bus_delivery"];
+        assert_eq!(legacy["payload_copies_bus"], 1, "{body}");
+        assert_eq!(legacy["completed_on_bus"], 1, "{body}");
+        assert_eq!(legacy["bus_completed_unsettled"], 1, "{body}");
+        assert_eq!(legacy["settle_window_ms"], 30_000, "{body}");
+        assert_eq!(legacy["per_peer"][0]["sender"], hex::encode([0x46u8; 32]));
+        assert_eq!(legacy["per_peer"][0]["no_inbox_observed"], true, "{body}");
+        assert_eq!(legacy["sender_fallback_publish_no_ack"], 0, "{body}");
+        assert_eq!(
+            legacy["sender_fallback_publish_primary_failed"], 0,
+            "{body}"
+        );
+        // Existing fields are unchanged.
+        assert_eq!(body["ok"], true);
+        assert!(body["stats"].is_object(), "{body}");
+        agent.shutdown().await;
+    }
+
+    #[test]
+    fn caps_churn_topics_match_the_documented_names() {
+        // #2468: the collector and the docs name the same four caps topics.
+        assert_eq!(
+            CAPS_CHURN_TOPICS,
+            [
+                "x0x/caps/v1",
+                "x0x/caps/v1/request/targeted-v2",
+                "x0x/caps/v1/response/targeted-v2",
+                "x0x/caps/v2/digest",
+            ]
+        );
+    }
+
+    #[test]
+    fn caps_churn_collects_inbound_caps_class_and_outbound_caps_topics() {
+        // #2468: x0x/caps/v1* churn gathered from the existing counters.
+        let inbound = serde_json::json!({
+            "caps": { "eager": { "frames": 7, "bytes": 700 }, "ihave": { "frames": 9, "bytes": 90 } },
+            "presence": { "eager": { "frames": 1, "bytes": 10 } },
+        });
+        let outbound = serde_json::json!([
+            { "name": "x0x/caps/v1", "names": ["x0x/caps/v1"], "outbound": { "ihave": { "msgs": 5 } } },
+            { "name": "x0x/caps/v1/request/targeted-v2", "names": ["x0x/caps/v1/request/targeted-v2"], "outbound": { "eager": { "msgs": 2 } } },
+            { "name": "x0x/caps/v2/digest", "names": ["x0x/caps/v2/digest", "x0x/caps/v1"], "outbound": { "ihave": { "msgs": 3 } } },
+            { "name": "x0x/caps/v1/response/targeted-v2", "names": [], "outbound": { "eager": { "msgs": 6 } } },
+            { "name": "x0x/dm/v1/bus", "names": ["x0x/dm/v1/bus"], "outbound": { "eager": { "msgs": 4 } } },
+            { "name": "unknown-hex", "names": [], "outbound": { "eager": { "msgs": 1 } } },
+        ]);
+        let v = caps_churn_diagnostics(&inbound, &outbound);
+        assert_eq!(v["inbound"], inbound["caps"]);
+        let out = v["outbound"].as_object().unwrap();
+        assert_eq!(out.len(), 4, "{v}");
+        // A multi-name row is listed once, under its first caps name.
+        assert_eq!(v["outbound"]["x0x/caps/v2/digest"]["ihave"]["msgs"], 3);
+        assert_eq!(v["outbound"]["x0x/caps/v1"]["ihave"]["msgs"], 5);
+        // An empty names list falls back to the row's name.
+        assert_eq!(
+            v["outbound"]["x0x/caps/v1/response/targeted-v2"]["eager"]["msgs"],
+            6
+        );
+        assert_eq!(v["outbound"]["x0x/caps/v1"]["ihave"]["msgs"], 5);
+        assert_eq!(
+            v["outbound"]["x0x/caps/v1/request/targeted-v2"]["eager"]["msgs"],
+            2
+        );
+
+        let empty = caps_churn_diagnostics(&serde_json::json!({}), &serde_json::Value::Null);
+        assert_eq!(empty, serde_json::json!({ "inbound": {}, "outbound": {} }));
+    }
 }
 
 /// GET /diagnostics/transport — transport-layer connection accounting (#368).
@@ -1775,6 +2023,26 @@ pub(in crate::server) async fn dm_diagnostics(
     if let Some(record) = last_durable_send {
         body["last_durable_send"] = record.to_export_json();
     }
+    // #2467 (0.64, measure only): legacy DM bus delivery-lane counters.
+    // Sender-side fallback publishes are the existing #1964 stats counters.
+    let mut legacy_bus_delivery = serde_json::to_value(
+        state
+            .agent
+            .direct_messaging()
+            .legacy_bus_delivery_snapshot(),
+    )
+    .unwrap_or(serde_json::Value::Null);
+    if let Some(object) = legacy_bus_delivery.as_object_mut() {
+        object.insert(
+            "sender_fallback_publish_no_ack".to_string(),
+            serde_json::json!(stats.bus_fallback_publish_no_ack),
+        );
+        object.insert(
+            "sender_fallback_publish_primary_failed".to_string(),
+            serde_json::json!(stats.bus_fallback_publish_primary_failed),
+        );
+    }
+    body["legacy_bus_delivery"] = legacy_bus_delivery;
     // C5c: Tester captures these on every durable result (504 and 200).
     // Always present so absence is not confused with "ACK never scheduled".
     body["last_ack_publish_ms"] = serde_json::json!(last_ack_publish_ms);
