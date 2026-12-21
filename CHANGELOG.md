@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Documentation
+
+- **Encrypted Spaces: document the web app vs CLI/MCP two-channel split (#2466):** `README.md` and `SKILL.md` now say that an encrypted Space (`private_secure`, `public_request_secure`) has two chat channels that do not see each other: the web app (`x0x gui`) encrypts with `POST /groups/:id/secure/encrypt` and publishes on the Space chat topic, while `x0x group send`, `x0x harness send` and `x0x mcp` use `POST /groups/:id/secure/send` and `GET /history`. Teams should pick one channel per encrypted Space. This matches the note already in `docs/api-reference.md` and `docs/primers/groups.md`. Docs only; moving the web app onto the secure channel is a separate decision.
+
 ## [0.65.0] - 2026-12-20
 
 ### Breaking and behaviour changes
