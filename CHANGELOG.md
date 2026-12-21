@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **Agent card imports fail closed on unsigned cards (0.66, friend-invite Phase 2):** `POST /agent/card/import` now rejects a card with no signature with 400 `agent card is unsigned; only signed cards can be imported`, and still rejects any card whose signature fails. `GET /agent/card` and `GET /onboard` return 500 instead of handing out an unsigned card if signing fails. `AgentCard::from_link` (and the CLI card-link decoder) strip all ASCII whitespace, so a card link wrapped by email imports. A regression test checks that the `GET /onboard` card link carries no store topics by default.
+
+### Changed
+
+- **Onboarding recipe Step 4 note (0.66):** the "DM me back" note no longer mentions the stale 409 `recipient_ack_semantics_unavailable` retry advice. It says a plain `x0x direct send` queues durably for up to 24 h, and that a 403 `recipient_rejected` DM can be approved from `x0x direct requests list` / `x0x direct requests accept <id>`, or allowed with `x0x grant dm --agent <agent_id>` or `x0x trust set <agent_id> trusted`. The import steps keep `--trust trusted`.
+- **Outbox receipts keep the recipient's rejection reason (0.66):** when a queued outbox send is refused with 403 `recipient_rejected`, the terminal receipt now also carries the recipient's `reason` (for example `queued_pending_approval`) and the matching `hint`, so a held message is not mistaken for a lost one. The status stays `failed`. The outbox database adds a nullable `reason` column to `terminal_outcomes` on open; older daemons ignore it.
+
 ### Documentation
 
 - **Encrypted Spaces: document the web app vs CLI/MCP two-channel split (#2466):** `README.md` and `SKILL.md` now say that an encrypted Space (`private_secure`, `public_request_secure`) has two chat channels that do not see each other: the web app (`x0x gui`) encrypts with `POST /groups/:id/secure/encrypt` and publishes on the Space chat topic, while `x0x group send`, `x0x harness send` and `x0x mcp` use `POST /groups/:id/secure/send` and `GET /history`. Teams should pick one channel per encrypted Space. This matches the note already in `docs/api-reference.md` and `docs/primers/groups.md`. Docs only; moving the web app onto the secure channel is a separate decision.
