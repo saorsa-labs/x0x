@@ -20,12 +20,12 @@ use std::time::Duration;
 
 use crate::dm_inbox::{DmTypedPayload, DmTypedPayloadCompletion};
 use crate::groups::eviction::WaitingCause;
-use crate::identity::AgentId;
+use crate::identity::{AgentId, MachineId};
 use crate::share_grant::data_read::{
-    DataReadEntry, DataReadKey, DataReadOp, DataReadReply, DataReadRequest, DataReadStatus,
-    DataWriteOp, DataWriteRefusal, DataWriteRequest, DATA_READ_REPLY_DM_PREFIX,
-    DATA_READ_REQUEST_DM_PREFIX, DATA_WRITE_REQUEST_DM_PREFIX, MAX_DATA_READ_CONTENT_TYPE_BYTES,
-    MAX_DATA_READ_VALUE_BYTES, MAX_DATA_WRITE_VALUE_BYTES,
+    DataChangedKind, DataChangedNotice, DataReadEntry, DataReadKey, DataReadOp, DataReadReply,
+    DataReadRequest, DataReadStatus, DataWriteOp, DataWriteRefusal, DataWriteRequest,
+    DATA_READ_REPLY_DM_PREFIX, DATA_READ_REQUEST_DM_PREFIX, DATA_WRITE_REQUEST_DM_PREFIX,
+    MAX_DATA_READ_CONTENT_TYPE_BYTES, MAX_DATA_READ_VALUE_BYTES, MAX_DATA_WRITE_VALUE_BYTES,
 };
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -70,6 +70,146 @@ pub(super) type DataReadServeCounts = HashMap<AgentId, (u64, u32)>;
 pub(super) struct DataReadServeLimits {
     grantees: DataReadServeCounts,
     strangers: DataReadServeCounts,
+}
+
+/// Local event name emitted on `/events`, `/ws`, scoped `/rider/events`, and webhooks.
+pub(in crate::server) const GRANT_DATA_CHANGED_EVENT: &str = "grant.data_changed";
+
+const MAX_DATA_WATCHED_STORES: usize = 256;
+const MAX_DATA_WATCHERS_PER_STORE: usize = 64;
+const MAX_GRANTS_PER_NOTICE_FANOUT: usize = 2;
+const MAX_RETAINED_DATA_CHANGES: usize = 256;
+const DATA_CHANGED_INBOUND_PER_WINDOW: u32 = 60;
+const DATA_CHANGED_INBOUND_WINDOW_MS: u64 = 10_000;
+const DATA_CHANGED_INBOUND_SENDERS_CAP: usize = 256;
+
+#[derive(Debug)]
+struct WatchedStoreEntry {
+    group: String,
+    store: String,
+    revision: u64,
+    last_touch: u64,
+    watchers: HashMap<(AgentId, MachineId), u64>,
+}
+
+/// Granted-agent side registry of opted-in active `ShareCap::Data` watchers.
+#[derive(Debug, Default)]
+pub(super) struct DataWatchRegistry {
+    next_touch: u64,
+    stores: HashMap<String, WatchedStoreEntry>,
+}
+
+impl DataWatchRegistry {
+    pub(super) fn register(
+        &mut self,
+        group: &str,
+        store: &str,
+        agent: AgentId,
+        machine: MachineId,
+    ) {
+        let (_, topic) = crate::kv::encrypted::group_store_identity(group, store);
+        self.next_touch = self.next_touch.saturating_add(1);
+        let touch = self.next_touch;
+        if !self.stores.contains_key(&topic) && self.stores.len() >= MAX_DATA_WATCHED_STORES {
+            if let Some(evict_topic) = self
+                .stores
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_touch)
+                .map(|(t, _)| t.clone())
+            {
+                self.stores.remove(&evict_topic);
+            }
+        }
+        let entry = self
+            .stores
+            .entry(topic)
+            .or_insert_with(|| WatchedStoreEntry {
+                group: group.to_string(),
+                store: store.to_string(),
+                revision: 0,
+                last_touch: touch,
+                watchers: HashMap::new(),
+            });
+        entry.last_touch = touch;
+        if !entry.watchers.contains_key(&(agent, machine))
+            && entry.watchers.len() >= MAX_DATA_WATCHERS_PER_STORE
+        {
+            if let Some(evict_peer) = entry
+                .watchers
+                .iter()
+                .min_by_key(|(_, t)| **t)
+                .map(|(peer, _)| *peer)
+            {
+                entry.watchers.remove(&evict_peer);
+            }
+        }
+        entry.watchers.insert((agent, machine), touch);
+    }
+
+    pub(in crate::server) fn is_topic_watched(&self, topic: &str) -> bool {
+        self.stores
+            .get(topic)
+            .is_some_and(|entry| !entry.watchers.is_empty())
+    }
+
+    pub(in crate::server) fn watched_topics(&self) -> Vec<String> {
+        self.stores
+            .iter()
+            .filter(|(_, entry)| !entry.watchers.is_empty())
+            .map(|(topic, _)| topic.clone())
+            .collect()
+    }
+}
+
+/// Verified invalidation event broadcast locally and retained for `?backfill`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(in crate::server) struct GrantDataChangedEvent {
+    pub grant_id: String,
+    pub agent_id: String,
+    pub group_id: String,
+    pub store_id: String,
+    pub revision: u64,
+    pub received_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(in crate::server) struct GrantDataChangeKey {
+    pub grant_id: String,
+    pub agent_id: String,
+    pub group_id: String,
+    pub store_id: String,
+}
+
+impl GrantDataChangedEvent {
+    pub(in crate::server) fn key(&self) -> GrantDataChangeKey {
+        GrantDataChangeKey {
+            grant_id: self.grant_id.clone(),
+            agent_id: self.agent_id.clone(),
+            group_id: self.group_id.clone(),
+            store_id: self.store_id.clone(),
+        }
+    }
+}
+
+pub(in crate::server) fn grant_data_change_key_and_rev(
+    data: &serde_json::Value,
+) -> Option<(GrantDataChangeKey, u64)> {
+    let key = GrantDataChangeKey {
+        grant_id: data.get("grant_id")?.as_str()?.to_string(),
+        agent_id: data.get("agent_id")?.as_str()?.to_string(),
+        group_id: data.get("group_id")?.as_str()?.to_string(),
+        store_id: data.get("store_id")?.as_str()?.to_string(),
+    };
+    let rev = data.get("revision")?.as_u64()?;
+    Some((key, rev))
+}
+
+/// Grantee-side tracker of verified `grant.data_changed` notices.
+#[derive(Debug, Default)]
+pub(super) struct DataChangedTracker {
+    next_seq: u64,
+    entries: HashMap<GrantDataChangeKey, (u64, GrantDataChangedEvent)>,
+    inbound_limits: DataReadServeCounts,
 }
 
 fn now_ms() -> u64 {
@@ -138,6 +278,13 @@ pub(super) fn handle_data_read_typed(
     } else if typed.payload.starts_with(DATA_READ_REPLY_DM_PREFIX) && typed.verified {
         if let Some(reply) = DataReadReply::decode(&typed.payload) {
             complete_waiter(state, &typed.sender, reply);
+        } else if let Some(notice) = DataChangedNotice::decode(&typed.payload) {
+            let task_state = Arc::clone(state);
+            let sender = typed.sender;
+            let machine_id = typed.machine_id;
+            let _ = state.spawn_detached(async move {
+                handle_data_changed_notice(&task_state, sender, machine_id, notice).await;
+            });
         }
     }
 }
@@ -185,22 +332,48 @@ pub(super) async fn serve_data_read(
     if !admit_sender(state, &typed.sender, !access.data.is_empty(), now_ms()) {
         return None;
     }
+    let watch_registered = if !access.allows_data_read(&request.group, &request.store) {
+        None
+    } else if request.watch == Some(true) {
+        register_data_watcher(
+            state,
+            &request.group,
+            &request.store,
+            typed.sender,
+            typed.machine_id,
+        );
+        Some(true)
+    } else {
+        None
+    };
     let reply = if !access.allows_data_read(&request.group, &request.store) {
         DataReadReply::status(&request.request_id, DataReadStatus::Forbidden).encode()
     } else {
-        read_local_store(state, &request).await
+        read_local_store(state, &request, watch_registered).await
     };
     let reply = reply.or_else(|| {
-        DataReadReply::status(&request.request_id, DataReadStatus::Unavailable).encode()
+        DataReadReply {
+            watch_registered,
+            ..DataReadReply::status(&request.request_id, DataReadStatus::Unavailable)
+        }
+        .encode()
     })?;
     Some((typed.sender, reply))
 }
 
 /// The reply bytes for an admitted request; `None` when this daemon cannot
 /// serve it (the caller then sends `unavailable`).
-async fn read_local_store(state: &AppState, request: &DataReadRequest) -> Option<Vec<u8>> {
+async fn read_local_store(
+    state: &AppState,
+    request: &DataReadRequest,
+    watch_registered: Option<bool>,
+) -> Option<Vec<u8>> {
     let (_, topic) = crate::kv::encrypted::group_store_identity(&request.group, &request.store);
     let handle = state.kv_stores.read().await.get(&topic).cloned()?;
+    let with_watch = |status| DataReadReply {
+        watch_registered,
+        ..DataReadReply::status(&request.request_id, status)
+    };
     match &request.op {
         DataReadOp::Keys => {
             let entries = handle.keys().await.ok()?;
@@ -213,15 +386,14 @@ async fn read_local_store(state: &AppState, request: &DataReadRequest) -> Option
                     updated_at: e.updated_at,
                 })
                 .collect();
-            DataReadReply::keys_fitting(&request.request_id, keys)
+            DataReadReply::keys_fitting_watched(&request.request_id, keys, watch_registered)
         }
         DataReadOp::Get { key } => match handle.get(key).await {
             Ok(Some(entry)) if entry.content_type.len() > MAX_DATA_READ_CONTENT_TYPE_BYTES => {
-                DataReadReply::status(&request.request_id, DataReadStatus::ContentTypeTooLong)
-                    .encode()
+                with_watch(DataReadStatus::ContentTypeTooLong).encode()
             }
             Ok(Some(entry)) if entry.value.len() > MAX_DATA_READ_VALUE_BYTES => {
-                DataReadReply::status(&request.request_id, DataReadStatus::TooLarge).encode()
+                with_watch(DataReadStatus::TooLarge).encode()
             }
             Ok(Some(entry)) => DataReadReply {
                 entry: Some(DataReadEntry {
@@ -230,14 +402,11 @@ async fn read_local_store(state: &AppState, request: &DataReadRequest) -> Option
                     content_type: entry.content_type.clone(),
                     updated_at: entry.updated_at,
                 }),
+                watch_registered,
                 ..DataReadReply::status(&request.request_id, DataReadStatus::Ok)
             }
-            // Within the bounds above the reply always fits (const-checked
-            // in `share_grant::data_read`); `None` would answer unavailable.
             .encode(),
-            Ok(None) => {
-                DataReadReply::status(&request.request_id, DataReadStatus::NotFound).encode()
-            }
+            Ok(None) => with_watch(DataReadStatus::NotFound).encode(),
             Err(_) => None,
         },
     }
@@ -263,13 +432,32 @@ pub(super) async fn serve_data_write(
     if !admit_sender(state, &typed.sender, !access.data.is_empty(), now_ms()) {
         return None;
     }
-    let reply = if access.allows_data_write(&request.group, &request.store) {
+    let watch_registered = if access.allows_data_write(&request.group, &request.store)
+        && request.watch == Some(true)
+    {
+        register_data_watcher(
+            state,
+            &request.group,
+            &request.store,
+            typed.sender,
+            typed.machine_id,
+        );
+        Some(true)
+    } else {
+        None
+    };
+    let mut reply = if access.allows_data_write(&request.group, &request.store) {
         write_local_store(state, &request).await
     } else {
         DataReadReply::status(&request.request_id, DataReadStatus::Forbidden)
     };
+    reply.watch_registered = watch_registered;
     let reply = reply.encode().or_else(|| {
-        DataReadReply::status(&request.request_id, DataReadStatus::Unavailable).encode()
+        DataReadReply {
+            watch_registered,
+            ..DataReadReply::status(&request.request_id, DataReadStatus::Unavailable)
+        }
+        .encode()
     })?;
     Some((typed.sender, reply))
 }
@@ -377,6 +565,342 @@ pub(super) fn complete_waiter(state: &AppState, from: &AgentId, reply: DataReadR
     }
 }
 
+fn register_data_watcher(
+    state: &AppState,
+    group: &str,
+    store: &str,
+    agent: AgentId,
+    machine: MachineId,
+) {
+    state
+        .data_watch_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .register(group, store, agent, machine);
+}
+
+/// Granted-agent side: push one coalesced `DataChangedNotice` to each active,
+/// non-revoked opted-in grantee watching `topic`, pruning expired/revoked
+/// watchers immediately. Returns `true` when any watcher evaluation returned
+/// `Busy` so the coalescer can retry after `min_interval` without pruning.
+pub(in crate::server) async fn flush_watched_store_invalidation(
+    state: &AppState,
+    topic: &str,
+) -> bool {
+    let snapshot = {
+        let registry = state
+            .data_watch_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.stores.get(topic).map(|entry| {
+            (
+                entry.group.clone(),
+                entry.store.clone(),
+                entry.watchers.keys().copied().collect::<Vec<_>>(),
+            )
+        })
+    };
+    let Some((group, store, watchers)) = snapshot else {
+        return false;
+    };
+    if watchers.is_empty() {
+        return false;
+    }
+
+    let key = (group.clone(), store.clone());
+    let mut stale = Vec::new();
+    let mut any_busy = false;
+    let mut active_by_agent: HashMap<AgentId, std::collections::BTreeSet<[u8; 32]>> =
+        HashMap::new();
+    for (grantee_agent, grantee_machine) in watchers {
+        match state
+            .agent
+            .share_grant_access_nonblocking(&grantee_agent, &grantee_machine)
+            .await
+        {
+            crate::owner_trust::NonblockingEval::Busy => {
+                any_busy = true;
+            }
+            crate::owner_trust::NonblockingEval::Done(eval) => {
+                match eval.data_grant_ids.get(&key) {
+                    Some(ids) if !ids.is_empty() => {
+                        let slot = active_by_agent.entry(grantee_agent).or_default();
+                        for id in ids {
+                            if slot.len() >= MAX_GRANTS_PER_NOTICE_FANOUT {
+                                break;
+                            }
+                            slot.insert(*id);
+                        }
+                    }
+                    _ => stale.push((grantee_agent, grantee_machine)),
+                }
+            }
+        }
+    }
+
+    let revision = {
+        let mut registry = state
+            .data_watch_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = registry.stores.get_mut(topic) else {
+            return false;
+        };
+        for peer in stale {
+            entry.watchers.remove(&peer);
+        }
+        if entry.watchers.is_empty() {
+            registry.stores.remove(topic);
+            return false;
+        }
+        if active_by_agent.is_empty() {
+            return any_busy;
+        }
+        entry.revision = entry.revision.saturating_add(1);
+        entry.revision
+    };
+
+    for (grantee_agent, grant_ids) in active_by_agent {
+        for grant_id in grant_ids {
+            let notice = DataChangedNotice {
+                kind: DataChangedKind::DataChanged,
+                grant_id: hex::encode(grant_id),
+                group_id: group.clone(),
+                store_id: store.clone(),
+                revision,
+            };
+            if let Some(payload) = notice.encode() {
+                send_payload(state, grantee_agent, payload);
+            }
+        }
+    }
+    any_busy
+}
+
+fn admit_inbound_notice(state: &AppState, sender: &AgentId, now: u64) -> bool {
+    let mut tracker = state
+        .data_changed_tracker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tracker
+        .inbound_limits
+        .retain(|_, (start, _)| now.saturating_sub(*start) < DATA_CHANGED_INBOUND_WINDOW_MS);
+    if !tracker.inbound_limits.contains_key(sender)
+        && tracker.inbound_limits.len() >= DATA_CHANGED_INBOUND_SENDERS_CAP
+    {
+        return false;
+    }
+    let (_, count) = tracker.inbound_limits.entry(*sender).or_insert((now, 0));
+    if *count >= DATA_CHANGED_INBOUND_PER_WINDOW {
+        return false;
+    }
+    *count += 1;
+    true
+}
+
+async fn received_grant_allows_notice(
+    state: &AppState,
+    grant_id: &[u8; 32],
+    sender: &AgentId,
+    machine_id: Option<&MachineId>,
+    group_id: &str,
+    store_id: &str,
+) -> bool {
+    let Some(store) = state.agent.share_grant_store() else {
+        return false;
+    };
+    let Some(grant) = store.received_grant(grant_id) else {
+        return false;
+    };
+    let now_unix = state.agent.owner_trust().now_unix_secs();
+    if now_unix == 0 || !grant.is_active_at(now_unix) {
+        return false;
+    }
+    if !grant.agents.contains(sender) {
+        return false;
+    }
+    let covers_store = grant.caps.iter().any(|cap| {
+        matches!(
+            cap,
+            crate::share_grant::ShareCap::Data { group, store, .. }
+                if group == group_id && store == store_id
+        )
+    });
+    if !covers_store {
+        return false;
+    }
+    {
+        let contacts = state.contacts.read().await;
+        if let Some(machine) = machine_id {
+            let decision = crate::trust::TrustEvaluator::new(&contacts).evaluate(
+                &crate::trust::TrustContext {
+                    agent_id: sender,
+                    machine_id: machine,
+                },
+            );
+            if matches!(
+                decision,
+                crate::trust::TrustDecision::RejectBlocked
+                    | crate::trust::TrustDecision::RejectMachineMismatch
+            ) {
+                return false;
+            }
+        } else if contacts
+            .get(sender)
+            .is_some_and(|c| c.trust_level == crate::contacts::TrustLevel::Blocked)
+        {
+            return false;
+        }
+    }
+    let revoked_arc = state.agent.revocation_set();
+    let revoked = revoked_arc.read().await;
+    if revoked.revocation_resync_required()
+        || revoked.is_share_grant_revoked(&grant.grant_id, &grant.owner)
+        || revoked.is_agent_revoked(sender)
+    {
+        return false;
+    }
+    if let Some(machine) = machine_id {
+        if revoked.is_machine_revoked(machine) || revoked.is_binding_revoked(sender, machine) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Grantee side: verify that `notice` was sent by an active, non-revoked
+/// grantor bound to `notice.grant_id` covering `(group_id, store_id)`, retain
+/// the latest revision for `?backfill`, and emit `grant.data_changed`.
+pub(super) async fn handle_data_changed_notice(
+    state: &AppState,
+    sender: AgentId,
+    machine_id: MachineId,
+    notice: DataChangedNotice,
+) {
+    let Some(grant_id_bytes) = notice.grant_id_bytes() else {
+        return;
+    };
+    let received_at = now_ms();
+    if !admit_inbound_notice(state, &sender, received_at) {
+        return;
+    }
+    if !received_grant_allows_notice(
+        state,
+        &grant_id_bytes,
+        &sender,
+        Some(&machine_id),
+        &notice.group_id,
+        &notice.store_id,
+    )
+    .await
+    {
+        return;
+    }
+    let event = GrantDataChangedEvent {
+        grant_id: notice.grant_id,
+        agent_id: hex::encode(sender.as_bytes()),
+        group_id: notice.group_id,
+        store_id: notice.store_id,
+        revision: notice.revision,
+        received_at,
+    };
+    let accepted = {
+        let mut tracker = state
+            .data_changed_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = event.key();
+        if tracker
+            .entries
+            .get(&key)
+            .is_some_and(|(_, prev)| prev.revision >= event.revision)
+        {
+            false
+        } else {
+            if !tracker.entries.contains_key(&key)
+                && tracker.entries.len() >= MAX_RETAINED_DATA_CHANGES
+            {
+                if let Some(evict_key) = tracker
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (seq, _))| *seq)
+                    .map(|(k, _)| k.clone())
+                {
+                    tracker.entries.remove(&evict_key);
+                }
+            }
+            tracker.next_seq = tracker.next_seq.saturating_add(1);
+            let seq = tracker.next_seq;
+            tracker.entries.insert(key, (seq, event.clone()));
+            true
+        }
+    };
+    if !accepted {
+        return;
+    }
+    let _ = state.broadcast_tx.send(super::sse::SseEvent {
+        event_type: GRANT_DATA_CHANGED_EVENT.to_string(),
+        data: serde_json::to_value(&event).unwrap_or_default(),
+    });
+}
+
+/// Snapshot up to `limit` active, non-revoked retained `grant.data_changed`
+/// events in oldest-to-newest arrival order for `?backfill` consumers.
+pub(in crate::server) async fn active_grant_data_changes_for_backfill(
+    state: &AppState,
+    limit: usize,
+) -> Vec<GrantDataChangedEvent> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut snapshot: Vec<(u64, GrantDataChangeKey, GrantDataChangedEvent)> = {
+        let tracker = state
+            .data_changed_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker
+            .entries
+            .iter()
+            .map(|(k, (seq, ev))| (*seq, k.clone(), ev.clone()))
+            .collect()
+    };
+    snapshot.sort_by_key(|(seq, _, _)| *seq);
+
+    let mut stale_keys = Vec::new();
+    let mut active = Vec::new();
+    for (_, key, ev) in snapshot {
+        let mut grant_id = [0u8; 32];
+        let Ok(sender) = parse_agent_id_hex(&ev.agent_id) else {
+            stale_keys.push(key);
+            continue;
+        };
+        if hex::decode_to_slice(&ev.grant_id, &mut grant_id).is_err() {
+            stale_keys.push(key);
+            continue;
+        };
+        if received_grant_allows_notice(state, &grant_id, &sender, None, &ev.group_id, &ev.store_id)
+            .await
+        {
+            active.push(ev);
+        } else {
+            stale_keys.push(key);
+        }
+    }
+    if !stale_keys.is_empty() {
+        let mut tracker = state
+            .data_changed_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in stale_keys {
+            tracker.entries.remove(&key);
+        }
+    }
+    if active.len() > limit {
+        active.drain(0..(active.len() - limit));
+    }
+    active
+}
+
 /// Removes its waiter on drop (timeout, send failure, or a dropped call).
 struct WaiterGuard<'a> {
     state: &'a AppState,
@@ -479,6 +1003,7 @@ pub(super) async fn read_granted_store(
             group,
             store,
             op,
+            watch: Some(true),
         }
         .encode()
     };
@@ -503,6 +1028,7 @@ pub(super) async fn write_granted_store(
             group,
             store,
             op,
+            watch: Some(true),
         }
         .encode()
     };

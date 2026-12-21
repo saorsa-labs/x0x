@@ -73,10 +73,12 @@ pub(in crate::server) struct RiderAckRequest {
     msg_ids: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(in crate::server) struct RiderEventsParams {
     #[serde(default)]
-    after_id: Option<u64>,
+    pub(in crate::server) after_id: Option<u64>,
+    #[serde(default)]
+    pub(in crate::server) backfill: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1944,6 +1946,27 @@ struct RiderSseSlotGuard {
     token_id: u64,
 }
 
+async fn rider_allows_grant_data_change(
+    state: &AppState,
+    record: &crate::server::rider_auth::RiderTokenRecord,
+    ev: &crate::server::data_read::GrantDataChangedEvent,
+) -> bool {
+    if !crate::server::rider_auth::scopes_allow_scratch(&record.scopes, false) {
+        return false;
+    }
+    if ev.store_id != crate::server::rider_auth::SCRATCH_STORE_NAME {
+        return false;
+    }
+    if record.groups.iter().any(|g| g == &ev.group_id) {
+        return true;
+    }
+    let groups = state.named_groups.read().await;
+    record.groups.iter().any(|g| {
+        crate::server::resolve_group_entry_locked(&groups, g)
+            .is_some_and(|(_, info)| info.stable_group_id() == ev.group_id)
+    })
+}
+
 impl Drop for RiderSseSlotGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.counts.lock() {
@@ -2029,6 +2052,8 @@ pub(in crate::server) async fn rider_events_sse(
             .unwrap_or(0)
     };
     let mut high_water = params.after_id.unwrap_or(initial_cursor);
+    let backfill_limit = params.backfill;
+    let mut broadcast_rx = state.broadcast_tx.subscribe();
     let mut token_changes = state.rider_tokens.lock().await.subscribe_changes();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
     let mut wake_rx = state.rider_wake_tx.subscribe();
@@ -2038,7 +2063,12 @@ pub(in crate::server) async fn rider_events_sse(
     let stream = async_stream::stream! {
         let _guard = slot_guard;
         let mut pending_unverified: BTreeMap<u64, PendingUnverifiedRow> = BTreeMap::new();
+        let mut seen_grant_data_changes: std::collections::HashMap<
+            crate::server::data_read::GrantDataChangeKey,
+            u64,
+        > = std::collections::HashMap::new();
         let mut cert_rx_open = true;
+        let mut broadcast_rx_open = true;
         // Bounded initial replay strictly within granted scopes.
         if let Ok((rows, _, batch_max_id, _, deferred)) = visible_rows_for_rider_with_deferred(
             &state_clone,
@@ -2075,6 +2105,37 @@ pub(in crate::server) async fn rider_events_sse(
                 yield Ok::<Event, Infallible>(Event::default().id(row.id.to_string()).event("inbox").data(data));
             }
         }
+        if let Some(limit) = backfill_limit {
+            if limit > 0 {
+                let changes = crate::server::data_read::active_grant_data_changes_for_backfill(
+                    &state_clone,
+                    limit,
+                )
+                .await;
+                for ev in changes {
+                    if !rider_allows_grant_data_change(&state_clone, &initial_record, &ev).await {
+                        continue;
+                    }
+                    seen_grant_data_changes.insert(ev.key(), ev.revision);
+                    let sse_ev = crate::server::sse::SseEvent {
+                        event_type: crate::server::data_read::GRANT_DATA_CHANGED_EVENT.to_string(),
+                        data: serde_json::to_value(&ev).unwrap_or_default(),
+                    };
+                    let data = serde_json::to_string(&sse_ev).unwrap_or_default();
+                    yield Ok::<Event, Infallible>(
+                        Event::default()
+                            .event(crate::server::data_read::GRANT_DATA_CHANGED_EVENT)
+                            .data(data),
+                    );
+                }
+            }
+            let live_ev = crate::server::sse::SseEvent {
+                event_type: "live".to_string(),
+                data: serde_json::json!({}),
+            };
+            let data = serde_json::to_string(&live_ev).unwrap_or_default();
+            yield Ok::<Event, Infallible>(Event::default().event("live").data(data));
+        }
 
         let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2088,6 +2149,8 @@ pub(in crate::server) async fn rider_events_sse(
             let mut scan_history = false;
             let mut recheck_pending = false;
             let mut cert_author_filter: Option<String> = None;
+            let mut incoming_bcast: Option<crate::server::sse::SseEvent> = None;
+            let mut broadcast_lagged = false;
 
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
@@ -2102,6 +2165,23 @@ pub(in crate::server) async fn rider_events_sse(
                 }
                 _ = wake_rx.recv() => {
                     scan_history = true;
+                }
+                bcast = broadcast_rx.recv(), if broadcast_rx_open => {
+                    match bcast {
+                        Ok(ev) => {
+                            if ev.event_type != crate::server::data_read::GRANT_DATA_CHANGED_EVENT {
+                                continue;
+                            }
+                            incoming_bcast = Some(ev);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            broadcast_lagged = true;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            broadcast_rx_open = false;
+                            continue;
+                        }
+                    }
                 }
                 cert = cert_rx.recv(), if cert_rx_open => {
                     match cert {
@@ -2139,6 +2219,46 @@ pub(in crate::server) async fn rider_events_sse(
             let Ok(live_record) = resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await else {
                 break;
             };
+            if broadcast_lagged && crate::server::rider_auth::scopes_allow_scratch(&live_record.scopes, false) {
+                let resync = crate::server::sse::SseEvent {
+                    event_type: "resync".to_string(),
+                    data: serde_json::json!({
+                        "stream": crate::server::data_read::GRANT_DATA_CHANGED_EVENT,
+                    }),
+                };
+                let data = serde_json::to_string(&resync).unwrap_or_default();
+                yield Ok::<Event, Infallible>(Event::default().event("resync").data(data));
+            }
+            if let Some(sse_ev) = incoming_bcast {
+                if let Ok(ev) = serde_json::from_value::<crate::server::data_read::GrantDataChangedEvent>(
+                    sse_ev.data.clone(),
+                ) {
+                    if rider_allows_grant_data_change(&state_clone, &live_record, &ev).await {
+                        let key = ev.key();
+                        let duplicate = if let Some(&backfilled_rev) = seen_grant_data_changes.get(&key) {
+                            if ev.revision <= backfilled_rev {
+                                if ev.revision == backfilled_rev {
+                                    seen_grant_data_changes.remove(&key);
+                                }
+                                true
+                            } else {
+                                seen_grant_data_changes.remove(&key);
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !duplicate {
+                            let data = serde_json::to_string(&sse_ev).unwrap_or_default();
+                            yield Ok::<Event, Infallible>(
+                                Event::default()
+                                    .event(crate::server::data_read::GRANT_DATA_CHANGED_EVENT)
+                                    .data(data),
+                            );
+                        }
+                    }
+                }
+            }
             let mut to_emit = if recheck_pending {
                 reevaluate_pending_unverified(
                     &state_clone,

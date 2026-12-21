@@ -2069,6 +2069,10 @@ pub(super) struct AppState {
     pub(super) data_read_waiters: StdMutex<crate::server::data_read::DataReadWaiters>,
     /// Issue #1094 D1: granted-agent side, per-sender serve counters.
     pub(super) data_read_serve_limits: StdMutex<crate::server::data_read::DataReadServeLimits>,
+    /// Granted-agent side: opted-in active `ShareCap::Data` invalidation watchers.
+    pub(super) data_watch_registry: StdMutex<crate::server::data_read::DataWatchRegistry>,
+    /// Grantee side: verified `grant.data_changed` tracker for dedupe and `?backfill`.
+    pub(super) data_changed_tracker: StdMutex<crate::server::data_read::DataChangedTracker>,
     /// Per-group serialization for authoritative membership mutations. The
     /// owner-side `MemberJoined`→`MemberAdded` add (and every other membership
     /// apply) is a read-modify-write that loads `info`, mutates a clone, mutates

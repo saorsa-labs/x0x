@@ -204,6 +204,7 @@ fn ephemeral_family_payloads() -> Vec<(&'static str, Vec<u8>)> {
         group: "g".into(),
         store: "s".into(),
         op: x0x::share_grant::data_read::DataReadOp::Keys,
+        watch: None,
     }
     .encode()
     .expect("encode data read request");
@@ -218,9 +219,19 @@ fn ephemeral_family_payloads() -> Vec<(&'static str, Vec<u8>)> {
         group: "g".into(),
         store: "s".into(),
         op: x0x::share_grant::data_read::DataWriteOp::Delete { key: "k".into() },
+        watch: None,
     }
     .encode()
     .expect("encode data write request");
+    let data_changed_notice = x0x::share_grant::data_read::DataChangedNotice {
+        kind: x0x::share_grant::data_read::DataChangedKind::DataChanged,
+        grant_id: "11".repeat(32),
+        group_id: "g".into(),
+        store_id: "s".into(),
+        revision: 1,
+    }
+    .encode()
+    .expect("encode data changed notice");
 
     let wire_v4_envelope =
         x0x::wire_v4::V4Envelope::seal(&keypair, [0x44; 32], 1_700_000_000, b"v4 payload")
@@ -384,6 +395,7 @@ fn ephemeral_family_payloads() -> Vec<(&'static str, Vec<u8>)> {
         ("data-read-request", data_read_request),
         ("data-read-reply", data_read_reply),
         ("data-write-request", data_write_request),
+        ("data-changed-notice", data_changed_notice),
         ("wire-v4-envelope", wire_v4_envelope),
         ("wire-v4-batch", wire_v4_batch),
         ("negentropy-sync-request", negentropy_sync_request),

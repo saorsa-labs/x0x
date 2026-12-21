@@ -17,7 +17,7 @@
 //! event with a `null` id and `"lagged": true`: the client must re-read
 //! every store or list it shows.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +31,9 @@ use crate::kv::{KvChangeOrigin, KvStoreChanged};
 
 /// The merge window for change notices.
 const CHANGE_COALESCE: Duration = Duration::from_millis(200);
+
+/// Minimum interval between outbound `ShareCap::Data` invalidation pushes per store.
+const DATA_INVALIDATION_MIN_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// A change notice the forwarder can merge.
 trait ChangeNotice: Clone + Send + 'static {
@@ -62,23 +65,200 @@ impl ChangeNotice for TaskListChanged {
 type Pending = BTreeMap<String, BTreeSet<KvChangeOrigin>>;
 
 /// Start the forwarders for the daemon's agent.
-pub(super) fn spawn(state: Arc<AppState>) -> [tokio::task::JoinHandle<()>; 2] {
+pub(super) fn spawn(state: Arc<AppState>) -> [tokio::task::JoinHandle<()>; 3] {
     let tx = state.broadcast_tx.clone();
     let shutdown = state.shutdown_started.clone();
+    let kv_rx = state.agent.subscribe_kv_changes();
+    let grant_kv_rx = state.agent.subscribe_kv_changes();
+    let task_rx = state.agent.subscribe_task_changes();
     [
         tokio::spawn(forward(
-            state.agent.subscribe_kv_changes(),
+            kv_rx,
             tx.clone(),
             CHANGE_COALESCE,
             shutdown.clone(),
         )),
-        tokio::spawn(forward(
-            state.agent.subscribe_task_changes(),
-            tx,
+        tokio::spawn(forward(task_rx, tx, CHANGE_COALESCE, shutdown.clone())),
+        tokio::spawn(forward_grant_data_invalidations(
+            state,
+            grant_kv_rx,
             CHANGE_COALESCE,
+            DATA_INVALIDATION_MIN_INTERVAL,
             shutdown,
         )),
     ]
+}
+
+fn mark_watched_topic_dirty(
+    state: &AppState,
+    topic: String,
+    now: tokio::time::Instant,
+    coalesce_window: Duration,
+    min_interval: Duration,
+    dirty: &mut HashMap<String, tokio::time::Instant>,
+    last_sent: &HashMap<String, tokio::time::Instant>,
+) {
+    if dirty.contains_key(&topic) {
+        return;
+    }
+    let watched = state
+        .data_watch_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_topic_watched(&topic);
+    if !watched {
+        return;
+    }
+    let earliest = now + coalesce_window;
+    let ready_at = last_sent
+        .get(&topic)
+        .map_or(earliest, |prev| (*prev + min_interval).max(earliest));
+    dirty.insert(topic, ready_at);
+}
+
+fn mark_all_watched_topics_dirty(
+    state: &AppState,
+    now: tokio::time::Instant,
+    coalesce_window: Duration,
+    min_interval: Duration,
+    dirty: &mut HashMap<String, tokio::time::Instant>,
+    last_sent: &HashMap<String, tokio::time::Instant>,
+) {
+    let watched = state
+        .data_watch_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .watched_topics();
+    for topic in watched {
+        mark_watched_topic_dirty(
+            state,
+            topic,
+            now,
+            coalesce_window,
+            min_interval,
+            dirty,
+            last_sent,
+        );
+    }
+}
+
+/// Event-driven coalescer for `ShareCap::Data` invalidation pushes: merges
+/// store mutation bursts within `coalesce_window` and caps outbound pushes
+/// per store to at most one per `min_interval`.
+pub(in crate::server) async fn forward_grant_data_invalidations(
+    state: Arc<AppState>,
+    mut rx: broadcast::Receiver<KvStoreChanged>,
+    coalesce_window: Duration,
+    min_interval: Duration,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let mut dirty: HashMap<String, tokio::time::Instant> = HashMap::new();
+    let mut last_sent: HashMap<String, tokio::time::Instant> = HashMap::new();
+
+    loop {
+        if dirty.is_empty() {
+            let received = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                res = rx.recv() => res,
+            };
+            let now = tokio::time::Instant::now();
+            match received {
+                Ok(change) => {
+                    mark_watched_topic_dirty(
+                        &state,
+                        change.topic,
+                        now,
+                        coalesce_window,
+                        min_interval,
+                        &mut dirty,
+                        &last_sent,
+                    );
+                }
+                Err(RecvError::Lagged(_)) => {
+                    mark_all_watched_topics_dirty(
+                        &state,
+                        now,
+                        coalesce_window,
+                        min_interval,
+                        &mut dirty,
+                        &last_sent,
+                    );
+                }
+                Err(RecvError::Closed) => return,
+            }
+            continue;
+        }
+
+        let Some(&next_deadline) = dirty.values().min() else {
+            continue;
+        };
+        let outcome = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            res = tokio::time::timeout_at(next_deadline, rx.recv()) => res,
+        };
+        match outcome {
+            Ok(Ok(change)) => {
+                let now = tokio::time::Instant::now();
+                mark_watched_topic_dirty(
+                    &state,
+                    change.topic,
+                    now,
+                    coalesce_window,
+                    min_interval,
+                    &mut dirty,
+                    &last_sent,
+                );
+            }
+            Ok(Err(RecvError::Lagged(_))) => {
+                let now = tokio::time::Instant::now();
+                mark_all_watched_topics_dirty(
+                    &state,
+                    now,
+                    coalesce_window,
+                    min_interval,
+                    &mut dirty,
+                    &last_sent,
+                );
+            }
+            Ok(Err(RecvError::Closed)) => {
+                let mut topics: Vec<String> = dirty.into_keys().collect();
+                topics.sort();
+                for topic in topics {
+                    let _ =
+                        super::data_read::flush_watched_store_invalidation(&state, &topic).await;
+                }
+                return;
+            }
+            Err(_elapsed) => {
+                let now = tokio::time::Instant::now();
+                let mut ready: Vec<String> = dirty
+                    .iter()
+                    .filter(|(_, deadline)| **deadline <= now)
+                    .map(|(topic, _)| topic.clone())
+                    .collect();
+                ready.sort();
+                let prune_horizon = min_interval.saturating_mul(4);
+                last_sent.retain(|_, ts| now.saturating_duration_since(*ts) < prune_horizon);
+                for topic in ready {
+                    dirty.remove(&topic);
+                    last_sent.insert(topic.clone(), now);
+                    if super::data_read::flush_watched_store_invalidation(&state, &topic).await {
+                        mark_watched_topic_dirty(
+                            &state,
+                            topic,
+                            now,
+                            coalesce_window,
+                            min_interval,
+                            &mut dirty,
+                            &last_sent,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Forward notices from `rx` to `tx` as merged events, until `rx` closes

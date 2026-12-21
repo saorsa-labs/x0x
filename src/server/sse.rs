@@ -162,6 +162,7 @@ pub(super) async fn events_sse(
     let emit_marker = params.backfill.is_some();
     let mut backfill_dm_requests = Vec::new();
     let mut backfill_join_requests = Vec::new();
+    let mut backfill_grant_data_changes = Vec::new();
     if let Some(limit) = params.backfill {
         if limit > 0 {
             let store = Arc::clone(&state.dm_requests);
@@ -181,6 +182,8 @@ pub(super) async fn events_sse(
             }
             backfill_join_requests =
                 pending_group_join_requests_for_actor(&state, durable_owner, None, limit).await;
+            backfill_grant_data_changes =
+                super::data_read::active_grant_data_changes_for_backfill(&state, limit).await;
         }
     }
 
@@ -189,6 +192,10 @@ pub(super) async fn events_sse(
             std::collections::HashSet::new();
         let mut seen_join_requests: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
+        let mut seen_grant_data_changes: std::collections::HashMap<
+            super::data_read::GrantDataChangeKey,
+            u64,
+        > = std::collections::HashMap::new();
         let mut dm_req_open = true;
 
         for summary in backfill_dm_requests {
@@ -208,6 +215,17 @@ pub(super) async fn events_sse(
             };
             let data = serde_json::to_string(&event).unwrap_or_default();
             yield Ok(Event::default().event(GROUP_JOIN_REQUEST_EVENT).data(data));
+        }
+        for ev in backfill_grant_data_changes {
+            seen_grant_data_changes.insert(ev.key(), ev.revision);
+            let event = SseEvent {
+                event_type: super::data_read::GRANT_DATA_CHANGED_EVENT.to_string(),
+                data: serde_json::to_value(&ev).unwrap_or_default(),
+            };
+            let data = serde_json::to_string(&event).unwrap_or_default();
+            yield Ok(Event::default()
+                .event(super::data_read::GRANT_DATA_CHANGED_EVENT)
+                .data(data));
         }
         if emit_marker {
             let live_event = SseEvent {
@@ -239,6 +257,20 @@ pub(super) async fn events_sse(
                                 {
                                     continue;
                                 }
+                            } else if event.event_type == super::data_read::GRANT_DATA_CHANGED_EVENT {
+                                if let Some((key, rev)) =
+                                    super::data_read::grant_data_change_key_and_rev(&event.data)
+                                {
+                                    if let Some(&backfilled_rev) = seen_grant_data_changes.get(&key) {
+                                        if rev <= backfilled_rev {
+                                            if rev == backfilled_rev {
+                                                seen_grant_data_changes.remove(&key);
+                                            }
+                                            continue;
+                                        }
+                                        seen_grant_data_changes.remove(&key);
+                                    }
+                                }
                             }
                             tracing::info!(
                                 event_type = %event.event_type,
@@ -250,6 +282,7 @@ pub(super) async fn events_sse(
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] SSE client lagged behind broadcast stream");
                             yield Ok(resync_sse_event(GROUP_JOIN_REQUEST_EVENT));
+                            yield Ok(resync_sse_event(super::data_read::GRANT_DATA_CHANGED_EVENT));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }

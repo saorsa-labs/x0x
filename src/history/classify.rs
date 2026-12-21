@@ -278,10 +278,11 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
             DmPayloadClass::Ephemeral,
         );
     }
-    // Share-grant data read/reply/write RPC frames belong to KV/data access.
+    // Share-grant data read/reply/write/invalidation RPC frames belong to KV/data access.
     if crate::share_grant::data_read::DataReadRequest::decode(payload).is_some()
         || crate::share_grant::data_read::DataReadReply::decode(payload).is_some()
         || crate::share_grant::data_read::DataWriteRequest::decode(payload).is_some()
+        || crate::share_grant::data_read::DataChangedNotice::decode(payload).is_some()
     {
         return (
             DmContentClassification::protocol("protocol/data_access"),
@@ -1201,6 +1202,7 @@ mod tests {
             group: "g".to_string(),
             store: "s".to_string(),
             op: DataReadOp::Keys,
+            watch: None,
         }
         .encode()
         .expect("encode data read request");
@@ -1214,6 +1216,7 @@ mod tests {
             op: DataWriteOp::Delete {
                 key: "k".to_string(),
             },
+            watch: None,
         }
         .encode()
         .expect("encode data write request");

@@ -433,6 +433,9 @@ enum WsOutbound {
     /// New pending group join request for a group this daemon administers.
     #[serde(rename = "group.join_request")]
     GroupJoinRequest { data: serde_json::Value },
+    /// Verified invalidation notice for a store shared via an active `ShareCap::Data` grant.
+    #[serde(rename = "grant.data_changed")]
+    GrantDataChanged { data: serde_json::Value },
     /// Lagged request-stream notification asking the client to reconcile via REST.
     #[serde(rename = "resync")]
     Resync { stream: String },
@@ -748,6 +751,18 @@ fn detach_ws_session(
     socket_tx
 }
 
+fn parse_ws_backfill_query(raw: Option<&str>) -> Option<usize> {
+    let raw = raw?;
+    for pair in raw.split('&') {
+        if let Some(val) = pair.strip_prefix("backfill=") {
+            if let Ok(limit) = val.parse::<usize>() {
+                return Some(limit);
+            }
+        }
+    }
+    None
+}
+
 /// GET /ws — upgrade to WebSocket (general purpose).
 pub(super) async fn ws_handler(
     ws: axum::extract::WebSocketUpgrade,
@@ -759,10 +774,11 @@ pub(super) async fn ws_handler(
     session: Option<axum::extract::Extension<crate::server::auth::SessionLink>>,
 ) -> impl IntoResponse {
     let (visible_gui, session_token) = crate::gui::parse_gui_ws_query(raw.as_deref());
+    let ws_backfill = parse_ws_backfill_query(raw.as_deref());
     let socket_tx = detach_ws_session(
         state,
         false,
-        None,
+        ws_backfill,
         false,
         actor.is_durable_owner(),
         visible_gui,
@@ -890,6 +906,7 @@ fn slow_consumer_close_message() -> axum::extract::ws::Message {
 enum ResyncStream {
     DirectRequest,
     GroupJoinRequest,
+    GrantDataChanged,
 }
 
 impl ResyncStream {
@@ -897,6 +914,7 @@ impl ResyncStream {
         match self {
             Self::DirectRequest => super::sse::DIRECT_REQUEST_EVENT,
             Self::GroupJoinRequest => super::sse::GROUP_JOIN_REQUEST_EVENT,
+            Self::GrantDataChanged => super::data_read::GRANT_DATA_CHANGED_EVENT,
         }
     }
 }
@@ -905,8 +923,10 @@ impl ResyncStream {
 struct WsPendingResync {
     direct_request_pending: AtomicBool,
     group_join_request_pending: AtomicBool,
+    grant_data_changed_pending: AtomicBool,
     direct_request_drops: AtomicU64,
     group_join_request_drops: AtomicU64,
+    grant_data_changed_drops: AtomicU64,
     notify: tokio::sync::Notify,
 }
 
@@ -923,6 +943,12 @@ impl WsPendingResync {
                 self.group_join_request_pending
                     .store(true, Ordering::Release);
             }
+            ResyncStream::GrantDataChanged => {
+                self.grant_data_changed_drops
+                    .fetch_add(1, Ordering::Relaxed);
+                self.grant_data_changed_pending
+                    .store(true, Ordering::Release);
+            }
         }
         self.notify.notify_one();
     }
@@ -936,6 +962,10 @@ impl WsPendingResync {
                 self.group_join_request_pending
                     .store(true, Ordering::Release);
             }
+            ResyncStream::GrantDataChanged => {
+                self.grant_data_changed_pending
+                    .store(true, Ordering::Release);
+            }
         }
         self.notify.notify_one();
     }
@@ -943,6 +973,7 @@ impl WsPendingResync {
     fn has_pending(&self) -> bool {
         self.direct_request_pending.load(Ordering::Acquire)
             || self.group_join_request_pending.load(Ordering::Acquire)
+            || self.grant_data_changed_pending.load(Ordering::Acquire)
     }
 
     fn take_next(&self) -> Option<ResyncStream> {
@@ -953,6 +984,11 @@ impl WsPendingResync {
             .swap(false, Ordering::AcqRel)
         {
             Some(ResyncStream::GroupJoinRequest)
+        } else if self
+            .grant_data_changed_pending
+            .swap(false, Ordering::AcqRel)
+        {
+            Some(ResyncStream::GrantDataChanged)
         } else {
             None
         }
@@ -969,6 +1005,9 @@ impl WsPendingResync {
             ResyncStream::GroupJoinRequest => {
                 self.group_join_request_pending.load(Ordering::Acquire)
             }
+            ResyncStream::GrantDataChanged => {
+                self.grant_data_changed_pending.load(Ordering::Acquire)
+            }
         }
     }
 
@@ -977,6 +1016,7 @@ impl WsPendingResync {
         match stream {
             ResyncStream::DirectRequest => self.direct_request_drops.load(Ordering::Relaxed),
             ResyncStream::GroupJoinRequest => self.group_join_request_drops.load(Ordering::Relaxed),
+            ResyncStream::GrantDataChanged => self.grant_data_changed_drops.load(Ordering::Relaxed),
         }
     }
 }
@@ -1455,6 +1495,10 @@ fn subscribe_navigation(state: &AppState) -> broadcast::Receiver<super::sse::Sse
 /// Deduplication set for `(group_id, request_id)` join requests across WS backfill and live broadcast.
 type SeenJoinRequests = Arc<std::sync::Mutex<HashSet<(String, String)>>>;
 
+/// Deduplication map for `grant.data_changed` across WS backfill and live broadcast.
+type SeenGrantDataChanges =
+    Arc<std::sync::Mutex<HashMap<super::data_read::GrantDataChangeKey, u64>>>;
+
 async fn recv_optional_dm_req(
     rx: &mut Option<broadcast::Receiver<crate::dm_requests::DmRequestSummary>>,
 ) -> Result<crate::dm_requests::DmRequestSummary, broadcast::error::RecvError> {
@@ -1482,6 +1526,7 @@ fn spawn_navigation_forwarder(
     show_visible: Arc<AtomicBool>,
     durable_owner: bool,
     seen_join_requests: SeenJoinRequests,
+    seen_grant_data_changes: SeenGrantDataChanges,
     pending_resync: Arc<WsPendingResync>,
 ) -> Option<tokio::task::AbortHandle> {
     let fwd_state = Arc::clone(state);
@@ -1498,6 +1543,7 @@ fn spawn_navigation_forwarder(
                                 "[6/6 x0xd] WS navigation forwarder lagged behind broadcast stream"
                             );
                             pending_resync.mark_lagged(ResyncStream::GroupJoinRequest);
+                            pending_resync.mark_lagged(ResyncStream::GrantDataChanged);
                             if call_tx.is_closed() {
                                 break;
                             }
@@ -1551,6 +1597,24 @@ fn spawn_navigation_forwarder(
                                 }
                             }
                             WsOutbound::GroupJoinRequest { data: event.data }
+                        }
+                        super::data_read::GRANT_DATA_CHANGED_EVENT => {
+                            if let Some((key, rev)) =
+                                super::data_read::grant_data_change_key_and_rev(&event.data)
+                            {
+                                if let Ok(mut guard) = seen_grant_data_changes.lock() {
+                                    if let Some(&backfilled_rev) = guard.get(&key) {
+                                        if rev <= backfilled_rev {
+                                            if rev == backfilled_rev {
+                                                guard.remove(&key);
+                                            }
+                                            continue;
+                                        }
+                                        guard.remove(&key);
+                                    }
+                                }
+                            }
+                            WsOutbound::GrantDataChanged { data: event.data }
                         }
                         "gui.show" => {
                             // `POST /gui/show` does not use this broadcast. It
@@ -1606,16 +1670,32 @@ fn spawn_navigation_forwarder(
                         }
                         _ => continue,
                     };
-                    let kept = if matches!(out, WsOutbound::GroupJoinRequest { .. }) {
-                        feed_request_droppable(
+                    let kept = match &out {
+                        WsOutbound::GroupJoinRequest { .. } => {
+                            feed_request_droppable(
+                                &call_tx,
+                                out,
+                                &call_stats,
+                                &pending_resync,
+                                ResyncStream::GroupJoinRequest,
+                            ) != FeedOutcome::Closed
+                        }
+                        WsOutbound::GrantDataChanged { .. } => {
+                            feed_request_droppable(
+                                &call_tx,
+                                out,
+                                &call_stats,
+                                &pending_resync,
+                                ResyncStream::GrantDataChanged,
+                            ) != FeedOutcome::Closed
+                        }
+                        _ => feed_critical(
                             &call_tx,
                             out,
                             &call_stats,
-                            &pending_resync,
-                            ResyncStream::GroupJoinRequest,
-                        ) != FeedOutcome::Closed
-                    } else {
-                        feed_critical(&call_tx, out, &call_stats, &call_slow_close, &call_counted)
+                            &call_slow_close,
+                            &call_counted,
+                        ),
                     };
                     if !kept {
                         break;
@@ -1763,6 +1843,7 @@ async fn arm_navigation_and_advertise_session(
     slow_close_counted: &Arc<AtomicBool>,
 ) -> Option<ArmedNavigation> {
     let seen_join_requests = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let seen_grant_data_changes = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let pending_resync = Arc::new(WsPendingResync::default());
     arm_navigation_and_advertise_session_with_auth(
         state,
@@ -1773,6 +1854,7 @@ async fn arm_navigation_and_advertise_session(
         slow_close_counted,
         true,
         seen_join_requests,
+        seen_grant_data_changes,
         pending_resync,
     )
     .await
@@ -1788,6 +1870,7 @@ async fn arm_navigation_and_advertise_session_with_auth(
     slow_close_counted: &Arc<AtomicBool>,
     durable_owner: bool,
     seen_join_requests: SeenJoinRequests,
+    seen_grant_data_changes: SeenGrantDataChanges,
     pending_resync: Arc<WsPendingResync>,
 ) -> Option<ArmedNavigation> {
     let call_rx = subscribe_navigation(state);
@@ -1806,6 +1889,7 @@ async fn arm_navigation_and_advertise_session_with_auth(
         show_visible,
         durable_owner,
         seen_join_requests,
+        seen_grant_data_changes,
         pending_resync,
     )?;
     // The route confirms this queue before it reports `navigated`. The
@@ -1893,6 +1977,7 @@ async fn handle_ws_connection(
         show_outbound: None,
     };
     let seen_join_requests = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let seen_grant_data_changes = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let Some(armed) = arm_navigation_and_advertise_session_with_auth(
         &state,
         session,
@@ -1902,6 +1987,7 @@ async fn handle_ws_connection(
         &slow_close_counted,
         durable_owner,
         Arc::clone(&seen_join_requests),
+        Arc::clone(&seen_grant_data_changes),
         Arc::clone(&pending_resync),
     )
     .await
@@ -1934,6 +2020,48 @@ async fn handle_ws_connection(
         },
         &stats,
     );
+
+    if !direct_mode {
+        if let Some(limit) = direct_backfill {
+            if limit > 0 {
+                let changes =
+                    super::data_read::active_grant_data_changes_for_backfill(&state, limit).await;
+                for ev in changes {
+                    let key = ev.key();
+                    let rev = ev.revision;
+                    if let Ok(mut guard) = seen_grant_data_changes.lock() {
+                        guard.insert(key.clone(), rev);
+                    }
+                    let out = WsOutbound::GrantDataChanged {
+                        data: serde_json::to_value(&ev).unwrap_or_default(),
+                    };
+                    let outcome = feed_request_droppable(
+                        &outbound_tx,
+                        out,
+                        &stats,
+                        &pending_resync,
+                        ResyncStream::GrantDataChanged,
+                    );
+                    if outcome != FeedOutcome::Sent {
+                        if let Ok(mut guard) = seen_grant_data_changes.lock() {
+                            guard.remove(&key);
+                        }
+                    }
+                    if outcome == FeedOutcome::Closed {
+                        break;
+                    }
+                }
+            }
+            feed_droppable(
+                &outbound_tx,
+                WsOutbound::Live {
+                    topic: "events".to_string(),
+                    quarantine: None,
+                },
+                &stats,
+            );
+        }
+    }
 
     // Spawn writer task: outbound_rx → ws_tx. Races BOTH the frame arrival and
     // each socket send against the slow-consumer token — the writer may be
@@ -7086,6 +7214,7 @@ mod tests {
         let counted = Arc::new(AtomicBool::new(false));
         let show_visible = Arc::new(AtomicBool::new(false));
         let seen_join = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let seen_grant = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let pending_resync = Arc::new(WsPendingResync::default());
 
         let forwarder = spawn_navigation_forwarder(
@@ -7099,6 +7228,7 @@ mod tests {
             show_visible,
             true,
             seen_join,
+            seen_grant,
             Arc::clone(&pending_resync),
         )
         .expect("spawn navigation forwarder");
@@ -7435,6 +7565,7 @@ mod tests {
             show_visible,
             true,
             seen_join,
+            Arc::new(std::sync::Mutex::new(HashMap::new())),
             Arc::clone(&pending_resync),
         )
         .expect("spawn navigation forwarder");

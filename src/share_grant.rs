@@ -928,6 +928,12 @@ impl ShareGrantStore {
         }
     }
 
+    /// Look up one received grant by id.
+    #[must_use]
+    pub fn received_grant(&self, grant_id: &[u8; 32]) -> Option<ShareGrant> {
+        self.read_state().received.get(grant_id).cloned()
+    }
+
     /// Current relationship membership from already verified held grants.
     ///
     /// Only **issued** grants (signed by this install's owner) raise
@@ -1488,6 +1494,7 @@ pub(crate) struct GrantAccessEval {
     pub access: GrantAccess,
     pub connect_grant_ids: BTreeSet<[u8; 32]>,
     pub dm_grant_ids: BTreeSet<[u8; 32]>,
+    pub data_grant_ids: BTreeMap<(String, String), BTreeSet<[u8; 32]>>,
 }
 
 impl std::ops::Deref for GrantAccessEval {
@@ -1553,6 +1560,14 @@ impl GrantAccessEval {
             .iter()
             .any(|cap| matches!(cap, ShareCap::Connect { .. }));
         let conferred_dm = caps.contains(&ShareCap::Dm);
+        for cap in caps {
+            if let ShareCap::Data { group, store, .. } = cap {
+                self.data_grant_ids
+                    .entry((group.clone(), store.clone()))
+                    .or_default()
+                    .insert(grant_id);
+            }
+        }
         self.access.absorb(caps);
         if conferred_connect {
             self.connect_grant_ids.insert(grant_id);
@@ -2238,8 +2253,36 @@ impl crate::Agent {
         agent_id: &AgentId,
         machine_id: &MachineId,
     ) -> GrantAccess {
+        self.share_grant_access_eval(agent_id, machine_id, true)
+            .await
+            .access
+    }
+
+    pub(crate) async fn share_grant_access_eval(
+        &self,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+        allow_evidence_lookup: bool,
+    ) -> GrantAccessEval {
         self.owner_trust()
-            .grant_access(
+            .grant_access_at(
+                &self.contact_store,
+                &self.identity_discovery_cache,
+                &self.revocation_set,
+                agent_id,
+                machine_id,
+                allow_evidence_lookup,
+            )
+            .await
+    }
+
+    pub(crate) async fn share_grant_access_nonblocking(
+        &self,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+    ) -> crate::owner_trust::NonblockingEval<GrantAccessEval> {
+        self.owner_trust()
+            .grant_access_nonblocking(
                 &self.contact_store,
                 &self.identity_discovery_cache,
                 &self.revocation_set,
