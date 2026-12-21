@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! KM1: a key file that exists but cannot be loaded refuses the build and is
 //! never overwritten; only a missing file leads to a new key.
 
