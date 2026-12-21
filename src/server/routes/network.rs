@@ -1727,6 +1727,72 @@ mod participation_diagnostics_tests {
         assert_eq!(zero_confirmed["confirmed_share"], 0.0, "{zero_confirmed}");
     }
 
+    #[tokio::test]
+    async fn dm_diagnostics_exports_legacy_bus_delivery_counters() {
+        // #2467: GET /diagnostics/dm carries the additive legacy_bus_delivery object.
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(
+            x0x::Agent::builder()
+                .with_identity_dir(dir.path().join("identity"))
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key(x0x::identity::AgentKeypair::generate().unwrap())
+                .with_agent_cert_path(dir.path().join("agent.cert"))
+                .with_contact_store_path(dir.path().join("contacts.json"))
+                .with_peer_cache_disabled()
+                .with_network_config(x0x::network::NetworkConfig {
+                    bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                    bootstrap_nodes: Vec::new(),
+                    mdns_enabled: false,
+                    port_mapping_enabled: false,
+                    ..Default::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            dir.path(),
+            Arc::clone(&agent),
+        )
+        .await
+        .unwrap();
+        let key = x0x::dm::DedupeKey {
+            sender_agent_id: [0x46; 32],
+            request_id: [0x67; 16],
+        };
+        let dm = agent.direct_messaging();
+        dm.observe_legacy_bus_lane_payload(key, x0x::dm_legacy_bus_delivery::DmArrivalLane::Bus, 1);
+        dm.record_legacy_bus_lane_completion(key, x0x::dm_legacy_bus_delivery::DmArrivalLane::Bus);
+
+        let response = dm_diagnostics(
+            State(Arc::clone(&state)),
+            axum::extract::Query(Default::default()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let legacy = &body["legacy_bus_delivery"];
+        assert_eq!(legacy["payload_copies_bus"], 1, "{body}");
+        assert_eq!(legacy["completed_on_bus"], 1, "{body}");
+        assert_eq!(legacy["bus_completed_unsettled"], 1, "{body}");
+        assert_eq!(legacy["settle_window_ms"], 30_000, "{body}");
+        assert_eq!(legacy["per_peer"][0]["sender"], hex::encode([0x46u8; 32]));
+        assert_eq!(legacy["per_peer"][0]["no_inbox_observed"], true, "{body}");
+        assert_eq!(legacy["sender_fallback_publish_no_ack"], 0, "{body}");
+        assert_eq!(
+            legacy["sender_fallback_publish_primary_failed"], 0,
+            "{body}"
+        );
+        // Existing fields are unchanged.
+        assert_eq!(body["ok"], true);
+        assert!(body["stats"].is_object(), "{body}");
+        agent.shutdown().await;
+    }
+
     #[test]
     fn caps_churn_topics_match_the_documented_names() {
         // #2468: the collector and the docs name the same four caps topics.
@@ -1957,6 +2023,26 @@ pub(in crate::server) async fn dm_diagnostics(
     if let Some(record) = last_durable_send {
         body["last_durable_send"] = record.to_export_json();
     }
+    // #2467 (0.64, measure only): legacy DM bus delivery-lane counters.
+    // Sender-side fallback publishes are the existing #1964 stats counters.
+    let mut legacy_bus_delivery = serde_json::to_value(
+        state
+            .agent
+            .direct_messaging()
+            .legacy_bus_delivery_snapshot(),
+    )
+    .unwrap_or(serde_json::Value::Null);
+    if let Some(object) = legacy_bus_delivery.as_object_mut() {
+        object.insert(
+            "sender_fallback_publish_no_ack".to_string(),
+            serde_json::json!(stats.bus_fallback_publish_no_ack),
+        );
+        object.insert(
+            "sender_fallback_publish_primary_failed".to_string(),
+            serde_json::json!(stats.bus_fallback_publish_primary_failed),
+        );
+    }
+    body["legacy_bus_delivery"] = legacy_bus_delivery;
     // C5c: Tester captures these on every durable result (504 and 200).
     // Always present so absence is not confused with "ACK never scheduled".
     body["last_ack_publish_ms"] = serde_json::json!(last_ack_publish_ms);

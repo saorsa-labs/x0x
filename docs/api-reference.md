@@ -5660,6 +5660,34 @@ A node with `skip_legacy_dm_bus = true` never publishes DMs or ACKs on the
 bus and does not count them; it also drops inbound bus frames instead of
 delivering or forwarding them (#2487). All fields default to 0 when absent.
 
+**Legacy DM bus delivery-lane counters (#2467, 0.64 measure only).**
+`GET /diagnostics/dm` adds a top-level `legacy_bus_delivery` object.
+It records, per logical DM (sender plus request id), which lanes carried a
+payload copy addressed to this node, the recipient's per-recipient gossip
+inbox or the legacy bus `x0x/dm/v1/bus`, and which lane carried the copy
+that completed it. It answers how many DMs were delivered only via the bus,
+without changing delivery, ACK or wire behaviour, and without changing
+`skip_legacy_dm_bus`.
+
+| Field | Meaning |
+|---|---|
+| `settle_window_ms` | Time after a bus-lane completion during which a late inbox copy still counts (30000). |
+| `payload_copies_inbox`, `payload_copies_bus` | Payload copies observed on each lane, duplicates included. |
+| `completed_on_inbox`, `completed_on_bus` | Logical DMs whose completing copy arrived on each lane. |
+| `bus_and_inbox` | Completed DMs for which both lanes carried a copy. |
+| `bus_only_settled` | DMs completed on the bus with no inbox copy observed within the settle window. |
+| `bus_only_sender_inbox_observed` | Split of `bus_only_settled`: this node has seen some payload from that sender on the inbox lane. |
+| `bus_only_sender_no_inbox_observed` | Split of `bus_only_settled`: no inbox-lane payload from that sender has been seen (a proxy for a pre-inbox or legacy sender; a first-contact fallback rescue also lands here). |
+| `bus_completed_unsettled` | Bus-completed DMs still inside the settle window with no inbox copy. |
+| `tracked_dms`, `tracked_dm_capacity`, `entries_evicted` | DM entries held, the cap (10000), and entries dropped to stay within it. |
+| `bus_completed_evicted_unsettled` | Pending bus-only entries dropped before settling; counted as settled at eviction. |
+| `tracked_senders`, `senders_evicted` | Sender rows held (cap 4096) and dropped. |
+| `per_peer` | Up to 256 sender rows: `sender`, `inbox_payloads`, `bus_payloads`, `max_protocol_version`, `bus_completed`, `bus_only_settled`, `no_inbox_observed`. |
+| `sender_fallback_publish_no_ack`, `sender_fallback_publish_primary_failed` | The existing #1964 sender-side `stats` counters, repeated here. |
+
+Counters are cumulative since the daemon started and settle lazily when the
+tracker is read or touched.
+
 The inbound DM stranger gate adds three `stats` counters (all default to 0 when absent):
 
 | Field | Counts |

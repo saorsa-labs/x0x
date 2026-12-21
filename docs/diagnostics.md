@@ -481,3 +481,36 @@ The sender can still send lazy `IHAVE`, which the node drops and counts in
 `dropped`. On a Full node with `skip_legacy_dm_bus = false`, both counters
 stay `0`. No wire change: the PRUNE is the existing Wave 2 wire
 PRUNE.
+
+## Legacy DM bus delivery lanes (#2467)
+
+`GET /diagnostics/dm` includes a top-level `legacy_bus_delivery` object
+(0.64, measure only). For each logical DM addressed to this node it records
+whether a payload copy arrived on the per-recipient gossip inbox, on the
+legacy bus `x0x/dm/v1/bus`, or both, and which lane carried the copy that
+completed it.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:12700/diagnostics/dm
+# "legacy_bus_delivery": {
+#   "settle_window_ms": 30000,
+#   "completed_on_inbox": 120, "completed_on_bus": 4,
+#   "bus_and_inbox": 3, "bus_only_settled": 1,
+#   "bus_only_sender_inbox_observed": 0,
+#   "bus_only_sender_no_inbox_observed": 1,
+#   ...
+# }
+```
+
+`bus_only_settled` counts DMs completed on the bus for which no inbox copy
+was observed within 30 s of the bus completion. It is split into
+`bus_only_sender_inbox_observed` and
+`bus_only_sender_no_inbox_observed`; the latter is a proxy for a pre-inbox
+or legacy sender, although a first-contact fallback rescue from an
+inbox-capable sender also lands there. `per_peer` lists up to 256 senders
+with their lane counts and `no_inbox_observed`. The sender-side fallback
+publish counters `sender_fallback_publish_no_ack` and
+`sender_fallback_publish_primary_failed` repeat the #1964 `stats` fields.
+Tracking is bounded (10000 DMs, 4096 senders). Nothing here changes
+delivery or `skip_legacy_dm_bus`. See
+[`GET /diagnostics/dm`](api-reference.md#get-diagnosticsdm) for every field.

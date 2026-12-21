@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Legacy DM bus delivery-lane counters on `GET /diagnostics/dm` (#2467, 0.64 measure only):** adds a top-level `legacy_bus_delivery` object recording, per logical DM addressed to this node, which lanes carried a payload copy (the per-recipient gossip inbox or the legacy bus `x0x/dm/v1/bus`) and which lane completed it. `bus_only_settled` counts DMs completed on the bus with no inbox copy seen within 30 s, split into `bus_only_sender_inbox_observed` and `bus_only_sender_no_inbox_observed` (a proxy for pre-inbox or legacy senders), with up to 256 per-sender rows in `per_peer`. The sender-side #1964 fallback publish counters are repeated as `sender_fallback_publish_no_ack` and `sender_fallback_publish_primary_failed`. Tracking is bounded. Diagnostics only: no delivery, ACK, wire or config change, and `skip_legacy_dm_bus` is unchanged.
+
 ## [0.65.0] - 2026-12-20
 
 ### Breaking and behaviour changes

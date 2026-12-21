@@ -205,6 +205,9 @@ pub mod dm_capability_service;
 /// [`direct::DirectMessaging`].
 pub mod dm_inbox;
 
+/// #2467: legacy DM bus delivery-lane diagnostics (measure only).
+pub mod dm_legacy_bus_delivery;
+
 mod dm_evidence;
 /// Sender-side gossip DM path — envelope construction, publish + retry,
 /// and `InFlightAcks` wait.
