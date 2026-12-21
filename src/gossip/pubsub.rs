@@ -360,8 +360,11 @@ pub struct PubSubStatsSnapshot {
     /// `incoming_decoded - delivered_to_subscriber - subscriber_channel_closed`
     /// — messages decoded but never handed off (drop signal).
     ///
-    /// Every term is per-message, so this cannot go negative: subscription
-    /// lifecycle events land in `subscriber_task_ended` and are excluded here.
+    /// Includes full-channel drops for a lagging (kept) subscriber
+    /// (`slow_subscriber_dropped`), so a non-zero value can mean a slow local
+    /// consumer. Every term is per-message, so this cannot go negative:
+    /// subscription lifecycle events land in `subscriber_task_ended` and are
+    /// excluded here.
     pub decode_to_delivery_drops: i64,
 }
 
@@ -5223,8 +5226,9 @@ impl DeliveryVerdict {
     }
 }
 
-/// One debug line per 30s for revoked and Blocked drops. A per-frame line
-/// looks like a decode storm and hides a real corrupt payload.
+/// One log line per 30s per counter for revoked/Blocked sender drops and
+/// full-channel slow-subscriber warnings. A per-frame line looks like a decode
+/// storm and hides a real corrupt payload.
 fn sender_refusal_log_due(last_ms: &AtomicU64) -> bool {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -11328,12 +11332,26 @@ mod tests {
             Bytes::from_static(b"m4-after-drain")
         );
 
+        for payload in [&b"m5-fill-1"[..], &b"m6-fill-2"[..]] {
+            let recipients = established_recipient_ids(&slot);
+            let delivered = deliver_copied_notification(
+                &slot,
+                &stats,
+                "lagging-topic",
+                &make_notification(payload),
+                &recipients,
+            );
+            assert_eq!(delivered, 1);
+        }
+
         let (closed_tx, closed_rx) = mpsc::channel(2);
         let (closed_id, _) = slot.insert(closed_tx, false);
         drop(closed_rx);
+        let (healthy_tx, mut healthy_rx) = mpsc::channel(2);
+        let (healthy_id, _) = slot.insert(healthy_tx, false);
         assert_eq!(
             established_recipient_ids(&slot),
-            vec![lagging_id, closed_id]
+            vec![lagging_id, closed_id, healthy_id]
         );
 
         let recipients = established_recipient_ids(&slot);
@@ -11341,22 +11359,37 @@ mod tests {
             &slot,
             &stats,
             "lagging-topic",
-            &make_notification(b"m5-mixed"),
+            &make_notification(b"m7-mixed"),
             &recipients,
         );
         assert_eq!(delivered, 1);
-        assert_eq!(established_recipient_ids(&slot), vec![lagging_id]);
+        assert_eq!(
+            established_recipient_ids(&slot),
+            vec![lagging_id, healthy_id]
+        );
+        assert_eq!(
+            healthy_rx.recv().await.expect("m7").message.payload,
+            Bytes::from_static(b"m7-mixed")
+        );
         assert_eq!(
             lagging_rx.recv().await.expect("m5").message.payload,
-            Bytes::from_static(b"m5-mixed")
+            Bytes::from_static(b"m5-fill-1")
         );
+        assert_eq!(
+            lagging_rx.recv().await.expect("m6").message.payload,
+            Bytes::from_static(b"m6-fill-2")
+        );
+        assert!(matches!(
+            lagging_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
 
         let snap = stats.snapshot();
-        assert_eq!(snap.incoming_decoded, 6);
-        assert_eq!(snap.delivered_to_subscriber, 4);
-        assert_eq!(snap.slow_subscriber_dropped, 1);
+        assert_eq!(snap.incoming_decoded, 9);
+        assert_eq!(snap.delivered_to_subscriber, 6);
+        assert_eq!(snap.slow_subscriber_dropped, 2);
         assert_eq!(snap.subscriber_channel_closed, 1);
-        assert_eq!(snap.decode_to_delivery_drops, 1);
+        assert_eq!(snap.decode_to_delivery_drops, 2);
     }
 
     #[tokio::test]
