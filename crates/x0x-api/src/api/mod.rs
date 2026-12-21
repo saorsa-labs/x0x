@@ -349,6 +349,30 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::None,
     },
+    EndpointDef {
+        method: Method::Post,
+        path: "/auth/pair",
+        cli_name: "auth pair",
+        description: "Start a six-digit browser pairing for a web app tab (no token; this computer only)",
+        category: "status",
+        request: RequestSpec::None,
+    },
+    EndpointDef {
+        method: Method::Post,
+        path: "/auth/pair/claim",
+        cli_name: "auth pair-claim",
+        description: "Collect the browser session token for an approved pairing (no token; this computer only)",
+        category: "status",
+        request: RequestSpec::Fields(&[RequestField::body("pairing_id", true)]),
+    },
+    EndpointDef {
+        method: Method::Post,
+        path: "/auth/pair/approve",
+        cli_name: "approve",
+        description: "Approve the six-digit pairing code shown in a web app tab (durable API token only)",
+        category: "status",
+        request: RequestSpec::Fields(&[RequestField::body("code", true)]),
+    },
     // ── Identity ────────────────────────────────────────────────────────
     EndpointDef {
         method: Method::Get,

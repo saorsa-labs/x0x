@@ -877,7 +877,7 @@ impl AgentCertificate {
 /// ```text
 /// User (human, long-lived, owns many agents)
 ///   └─ Agent (portable, runs on many machines)
-///        └─ Machine (hardware-pinned)
+///        └─ Machine (per-machine key)
 /// ```
 pub struct Identity {
     machine_keypair: MachineKeypair,

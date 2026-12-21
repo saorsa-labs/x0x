@@ -615,11 +615,19 @@ tr:hover td{background:rgba(255,255,255,.01)}
     <h2 id="session-overlay-title">Connect to x0x</h2>
     <p id="session-overlay-msg">This tab does not have an active browser session.</p>
     <p><strong>Recommended:</strong> run <code>x0x gui</code> in your terminal to open an authenticated tab automatically.</p>
-    <p style="margin-bottom:8px"><strong>Or paste a browser session token</strong> from <code>x0x auth session</code> (not your durable <code>api-token</code>):</p>
-    <div class="row" style="gap:8px">
-      <input id="session-token-input" type="password" placeholder="Paste session_token…" autocomplete="off" style="flex:1" onkeydown="if(event.key==='Enter')submitSessionToken()">
-      <button class="pri" id="session-token-btn" onclick="submitSessionToken()">Connect</button>
+    <div id="pair-box" style="margin:12px 0">
+      <p style="margin-bottom:8px"><strong>Or pair this tab:</strong> on this computer, run <code>x0x approve <span id="pair-code-cmd">the code</span></code> in your terminal.</p>
+      <div id="pair-code" aria-live="polite" style="font-family:var(--mono);font-size:32px;letter-spacing:8px;text-align:center;padding:8px 0">------</div>
+      <p id="pair-status" style="text-align:center;margin-bottom:4px">Getting a pairing code…</p>
     </div>
+    <details style="margin-bottom:8px">
+      <summary style="cursor:pointer;font-size:13px">Paste a browser session token instead</summary>
+      <p style="margin:8px 0"><strong>Paste a browser session token</strong> from <code>x0x auth session</code> (not your durable <code>api-token</code>):</p>
+      <div class="row" style="gap:8px">
+        <input id="session-token-input" type="password" placeholder="Paste session_token…" autocomplete="off" style="flex:1" onkeydown="if(event.key==='Enter')submitSessionToken()">
+        <button class="pri" id="session-token-btn" onclick="submitSessionToken()">Connect</button>
+      </div>
+    </details>
     <div id="session-overlay-err" class="session-err"></div>
   </div>
 </div>
@@ -902,6 +910,39 @@ function endSession(message,revoke){
   if(typeof closeActiveWs==='function')closeActiveWs();
   if(typeof showSessionOverlay==='function')showSessionOverlay(message);
 }
+// Try to swap a token that got 401. Returns true when a fresh token is in
+// use. A daemon that cannot be reached leaves the session alone.
+let sessionRecovering=null;
+async function recoverSessionAfter401(failedToken){
+  if(!SESSION_TOKEN||sessionExpired)return false;
+  if(SESSION_TOKEN!==failedToken)return true;
+  if(!sessionRecovering){
+    sessionRecovering=(async()=>{
+      if(sessionRefreshing){try{await sessionRefreshing}catch(e){}}
+      if(!SESSION_TOKEN||sessionExpired)return false;
+      if(SESSION_TOKEN!==failedToken)return true;
+      const idle=Math.max(0,Date.now()-lastUserActivity);
+      const r=await apiWith(failedToken,'/auth/session/refresh',{method:'POST',body:JSON.stringify({idle_ms:idle})});
+      if(r&&r._http_ok&&r.session_token){
+        if(sessionExpired){apiWith(r.session_token,'/auth/session/revoke',{method:'POST'});return false}
+        SESSION_TOKEN=r.session_token;
+        sessionIssuedAt=Date.now();
+        sessionClockKnown=true;
+        if(r.idle_timeout_secs>0)sessionIdleTimeoutMs=r.idle_timeout_secs*1000;
+        try{
+          sessionStorage.setItem('x0x_session_token',SESSION_TOKEN);
+          sessionStorage.setItem('x0x_session_issued_at',String(sessionIssuedAt));
+          sessionStorage.setItem('x0x_idle_timeout_ms',String(sessionIdleTimeoutMs));
+        }catch(e){}
+        return true;
+      }
+      if(!r)return false;
+      endSession('Session expired — reopen with `x0x gui`');
+      return false;
+    })().finally(()=>{sessionRecovering=null});
+  }
+  return sessionRecovering;
+}
 function maybeRefreshSession(){
   if(SESSION_TOKEN&&sessionIdleLapsed()){endSession('Session expired — reopen with `x0x gui`',true);return}
   if(document.visibilityState==='visible'&&Date.now()-sessionIssuedAt>=SESSION_REFRESH_MS)return refreshSession();
@@ -910,7 +951,10 @@ async function bootstrapGuiSession(){
   // The URL token's TTL started at mint, which can be minutes before this
   // document loaded. Refresh before the socket advertises a live tab, so
   // the replacement token's issue time is this refresh.
-  if(SESSION_TOKEN&&!sessionClockKnown)await refreshSession();
+  // #2438: sessions now survive a daemon restart, but the stored token may
+  // have passed its 10 min lifetime meanwhile. Refresh every stored token
+  // so a lapsed-but-idle-valid session is swapped instead of ending on 401.
+  if(SESSION_TOKEN)await refreshSession();
 }
 // Idle timeout. Only user input, focus and a reveal move
 // lastUserActivity, at most once per ACTIVITY_THROTTLE_MS and with no
@@ -987,7 +1031,7 @@ async function ownerApi(path,opt){
   }
   return r;
 }
-async function apiWith(bearer,path,opt){
+async function apiWith(bearer,path,opt,retried){
   try{
     const hdrs={'Content-Type':'application/json',...(opt||{}).headers};
     if(bearer)hdrs['Authorization']='Bearer '+bearer;
@@ -998,11 +1042,87 @@ async function apiWith(bearer,path,opt){
       data._http_status=r.status;
       if(!r.ok&&!data.error)data.error=r.statusText||('HTTP '+r.status);
     }
-    if(r.status===401&&bearer&&bearer===SESSION_TOKEN&&typeof sessionRefreshing!=='undefined'&&!sessionRefreshing&&typeof endSession==='function'&&path!=='/auth/session/refresh'&&path!=='/auth/session/revoke'){
-      endSession('Session expired or daemon restarted — reopen with `x0x gui`',false);
+    if(!retried&&r.status===401&&bearer&&bearer===SESSION_TOKEN&&typeof sessionRefreshing!=='undefined'&&!sessionRefreshing&&typeof endSession==='function'&&path!=='/auth/session/refresh'&&path!=='/auth/session/revoke'){
+      // #2438: a lapsed token can still belong to a live session (for
+      // example after a daemon restart). Try one refresh before ending it.
+      if(await recoverSessionAfter401(bearer))return apiWith(SESSION_TOKEN,path,opt,true);
+      if(!sessionExpired)endSession('Session expired or daemon restarted — reopen with `x0x gui`',false);
     }
     return data;
   }catch(e){return null}
+}
+// #2438: six-digit pairing. The tab starts a pairing, shows the code, and
+// polls until the owner approves it with x0x approve <code>.
+let pairPollTimer=null,pairGeneration=0;
+function stopPairing(){
+  pairGeneration++;
+  if(pairPollTimer){clearTimeout(pairPollTimer);pairPollTimer=null}
+}
+function pairText(id,text){const el=document.getElementById(id);if(el)el.textContent=text}
+async function pairPost(path,body){
+  try{
+    const r=await fetch(BASE+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+    const data=await r.json().catch(()=>({}));
+    data._http_ok=r.ok;
+    return data;
+  }catch(e){return null}
+}
+function acceptSessionToken(token,idleTimeoutSecs){
+  SESSION_TOKEN=token;
+  sessionIssuedAt=Date.now();
+  sessionClockKnown=true;
+  sessionExpired=false;
+  lastUserActivity=Date.now();
+  if(idleTimeoutSecs>0)sessionIdleTimeoutMs=idleTimeoutSecs*1000;
+  try{
+    sessionStorage.setItem('x0x_session_token',SESSION_TOKEN);
+    sessionStorage.setItem('x0x_session_issued_at',String(sessionIssuedAt));
+    sessionStorage.setItem('x0x_last_activity',String(lastUserActivity));
+    if(sessionIdleTimeoutMs>0)sessionStorage.setItem('x0x_idle_timeout_ms',String(sessionIdleTimeoutMs));
+  }catch(e){}
+  stopPairing();
+  hideSessionOverlay();
+  const t=document.getElementById('toasts');
+  if(t)t.innerHTML='';
+  closeActiveWs();
+  startGuiActive();
+}
+async function startPairing(){
+  stopPairing();
+  const gen=pairGeneration;
+  pairText('pair-code','------');
+  pairText('pair-code-cmd','the code');
+  pairText('pair-status','Getting a pairing code…');
+  const r=await pairPost('/auth/pair');
+  if(gen!==pairGeneration)return;
+  if(!r||!r._http_ok||!r.code||!r.pairing_id){
+    pairText('pair-status',!r?'Cannot reach x0xd. Is the daemon running?':(r.error||'Could not get a pairing code.'));
+    return;
+  }
+  pairText('pair-code',r.code);
+  pairText('pair-code-cmd',r.code);
+  pairText('pair-status','Waiting for approval…');
+  pollPairing(r.pairing_id,gen);
+}
+async function pollPairing(pairingId,gen){
+  if(gen!==pairGeneration)return;
+  const r=await pairPost('/auth/pair/claim',{pairing_id:pairingId});
+  if(gen!==pairGeneration)return;
+  if(r&&r.status==='approved'&&r.session_token){
+    acceptSessionToken(r.session_token,r.idle_timeout_secs||0);
+    return;
+  }
+  if(r&&!r._http_ok){
+    pairText('pair-status',r.error||'Pairing failed.');
+    pairPollTimer=setTimeout(()=>startPairing(),5000);
+    return;
+  }
+  if(r&&r.status==='unknown'){
+    pairText('pair-status','This code expired or was cancelled.');
+    pairPollTimer=setTimeout(()=>startPairing(),3000);
+    return;
+  }
+  pairPollTimer=setTimeout(()=>pollPairing(pairingId,gen),1500);
 }
 function showSessionOverlay(msg){
   const ov=document.getElementById('session-overlay');
@@ -1013,11 +1133,13 @@ function showSessionOverlay(msg){
   if(err)err.textContent='';
   ov.classList.add('open');
   const inp=document.getElementById('session-token-input');
-  if(inp){inp.value='';setTimeout(()=>inp.focus(),50)}
+  if(inp)inp.value='';
+  startPairing();
 }
 function hideSessionOverlay(){
   const ov=document.getElementById('session-overlay');
   if(ov)ov.classList.remove('open');
+  stopPairing();
 }
 async function submitSessionToken(){
   const inp=document.getElementById('session-token-input');
