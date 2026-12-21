@@ -1,4 +1,4 @@
-//! Per-human allow/block core (#2472), candidate module.
+//! Per-human allow/block core (#2472).
 //!
 //! This module implements the deterministic record rules of the #2472
 //! design ("allow or block a whole human, synced across the owner's
@@ -8,12 +8,11 @@
 //! clock, the 512 soft cap on active allows, and gate evaluation over
 //! verified certificate evidence.
 //!
-//! It is **not wired** into owner sync or the DM gate: `SyncKind` and
-//! `SyncValue` gain no variant, `SYNC_PROTOCOL_VERSION` stays 5, and no
-//! route, CLI or store file is added. #2472 depends on #2477, whose
-//! capability bit collides with an existing bit on `main` (see
-//! `x0x_identity::cert_disclosure`), and the owner-sync protocol bump is a
-//! wire change that needs David's go.
+//! Owner-sync carriage (#2472, David's ruling of 21 Dec 2026: owner-sync
+//! kind `0x08` and sync protocol `5 -> 6`): `SyncKind::UserTrust = 0x08` and
+//! `SyncValue::UserTrust` are carried only at protocol 6 and stored in
+//! `user_trust_records.json` (see `crate::owner_sync`). The DM gate, the
+//! `/trust/users` routes, the CLI and the web UI are not wired here.
 
 use std::collections::BTreeMap;
 

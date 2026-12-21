@@ -1,7 +1,9 @@
-//! Supervisor state check for `x0x doctor` (#2696).
+//! Supervisor state check for `x0x doctor` (#2696, macOS #2367).
 
 use std::path::Path;
-#[cfg(all(unix, any(test, target_os = "linux")))]
+#[cfg(any(test, target_os = "macos"))]
+use std::path::PathBuf;
+#[cfg(all(unix, any(test, target_os = "linux", target_os = "macos")))]
 use std::time::Duration;
 
 #[cfg(any(test, target_os = "linux"))]
@@ -9,6 +11,8 @@ use crate::cli::commands::purge::{
     daemon_name_argument, program_basename, systemd_directive, systemd_environment_words,
     systemd_service_lines, systemd_unquote,
 };
+#[cfg(any(test, target_os = "macos"))]
+use crate::cli::commands::purge::{wrapper_x0xd_instance, AUTOSTART_LAUNCHD_LABEL};
 #[cfg(target_os = "linux")]
 use crate::lifecycle::service::instance_of_data_dir;
 use crate::lifecycle::service::DoctorCheck;
@@ -23,7 +27,11 @@ pub(crate) fn supervisor_check(instance_dir: Option<&Path>) -> DoctorCheck {
     {
         probe_linux_supervisor(instance_dir)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        probe_macos_supervisor(instance_dir)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = instance_dir;
         DoctorCheck::ok_with(
@@ -44,7 +52,19 @@ pub(crate) async fn supervisor_check_async(instance_dir: Option<&Path>) -> Docto
             .await
             .unwrap_or_else(|_| skipped_no_unit())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let dir = instance_dir.map(Path::to_path_buf);
+        tokio::task::spawn_blocking(move || probe_macos_supervisor(dir.as_deref()))
+            .await
+            .unwrap_or_else(|_| {
+                DoctorCheck::ok_with(
+                    "skipped: could not read the launchd state of the x0xd LaunchAgent",
+                    serde_json::json!({ "checked": false, "platform": "macos" }),
+                )
+            })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         supervisor_check(instance_dir)
     }
@@ -303,6 +323,510 @@ fn read_live_lock_holder_pid(instance_dir: &Path) -> Option<u32> {
     (comm.trim() == "x0xd").then_some(pid)
 }
 
+// ---------------------------------------------------------------------------
+// macOS launchd LaunchAgent supervisor check (#2367)
+// ---------------------------------------------------------------------------
+
+/// One launchd job file in `~/Library/LaunchAgents` that manages `x0xd` for
+/// the instance under diagnosis: the `x0x autostart` job
+/// (`com.saorsalabs.x0xd`), a legacy job such as `com.saorsa.x0xd`, or a
+/// hand-written wrapper job.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaunchdPlistJob {
+    pub(crate) label: String,
+    pub(crate) path: PathBuf,
+}
+
+/// Loaded state of one launchd job, read from `launchctl print`.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LaunchdJobState {
+    /// Not loaded in the `gui/<uid>` or `user/<uid>` domain.
+    NotLoaded,
+    /// Loaded. `pid` is the job's running process (`None` while launchd is
+    /// not running it); for a job that runs `x0xd` through a wrapper or the
+    /// stable launcher, that process is the wrapper or launcher.
+    Loaded { pid: Option<u32>, state: String },
+    /// `launchctl` could not be run, timed out, or printed something that is
+    /// neither a job dump nor a "could not find service" error.
+    Unknown,
+}
+
+/// The live `x0xd` of the instance, from `instance.lock`.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveDaemon {
+    pub(crate) pid: u32,
+    /// Parent PID, when it could be read. A daemon started by the stable
+    /// launcher or a wrapper script is that job's child.
+    pub(crate) ppid: Option<u32>,
+}
+
+/// Whether a launchd job file (its label and parsed contents) manages
+/// `x0xd` for instance `want` (`None` is the default instance). Mirrors the
+/// `x0x autostart` conflict detection: a job that runs `x0xd` (directly or
+/// through the launcher) belongs to the instance its `--name` selects; a
+/// wrapper job belongs to the instance named in its arguments; otherwise
+/// the label decides, which also covers legacy guard-script jobs such as
+/// `com.saorsa.x0xd` and job files that cannot be parsed.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn launchd_plist_manages_instance(
+    label: &str,
+    job: Option<&serde_json::Value>,
+    want: Option<&str>,
+) -> bool {
+    use crate::lifecycle::service::{label_matches_x0xd_instance, launchd_job_instance};
+    if let Some(job) = job {
+        if let Some(instance) = launchd_job_instance(job) {
+            return instance.as_deref() == want;
+        }
+        if let Some(instance) = wrapper_x0xd_instance(job) {
+            return instance.as_deref() == want;
+        }
+    }
+    label_matches_x0xd_instance(label, want)
+}
+
+/// Classify combined `launchctl print <domain>/<uid>/<label>` output
+/// (stdout and stderr together) and whether `launchctl` exited `0`.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn parse_launchctl_print(output: &str, success: bool) -> LaunchdJobState {
+    if !success {
+        // A domain that does not exist (for example `gui/<uid>` in an SSH
+        // session) cannot hold the job either.
+        return if output.contains("Could not find service")
+            || output.contains("Could not find domain")
+        {
+            LaunchdJobState::NotLoaded
+        } else {
+            LaunchdJobState::Unknown
+        };
+    }
+    // Top-level keys of the job dump are indented by exactly one tab;
+    // nested blocks (coalitions, endpoints) are indented further.
+    let top_level = |key: &str| {
+        output.lines().find_map(|line| {
+            let rest = line.strip_prefix('\t')?;
+            if rest.starts_with(['\t', ' ']) {
+                return None;
+            }
+            rest.strip_prefix(key).map(str::trim)
+        })
+    };
+    let Some(state) = top_level("state = ") else {
+        return LaunchdJobState::Unknown;
+    };
+    let pid = top_level("pid = ")
+        .and_then(|pid| pid.parse::<u32>().ok())
+        .filter(|&pid| pid != 0);
+    LaunchdJobState::Loaded {
+        pid,
+        state: state.to_string(),
+    }
+}
+
+/// Whether loaded job process `job_pid` is the live daemon or its parent.
+#[cfg(any(test, target_os = "macos"))]
+fn job_runs_daemon(job_pid: Option<u32>, daemon: LiveDaemon) -> bool {
+    job_pid.is_some_and(|pid| pid == daemon.pid || daemon.ppid == Some(pid))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn launchd_bootstrap_hint(job: &LaunchdPlistJob) -> String {
+    if job.label == AUTOSTART_LAUNCHD_LABEL {
+        "x0x autostart".to_string()
+    } else {
+        format!("launchctl bootstrap gui/$(id -u) {}", job.path.display())
+    }
+}
+
+/// Jobs paired with their states, the `x0x autostart` job first, so the
+/// suggested fix names the standard job when several are installed.
+#[cfg(any(test, target_os = "macos"))]
+fn fix_order<'a>(
+    jobs: &'a [LaunchdPlistJob],
+    states: &'a [LaunchdJobState],
+) -> Vec<(&'a LaunchdPlistJob, &'a LaunchdJobState)> {
+    let mut pairs: Vec<_> = jobs.iter().zip(states).collect();
+    pairs.sort_by_key(|(job, _)| job.label != AUTOSTART_LAUNCHD_LABEL);
+    pairs
+}
+
+/// Evaluate the macOS supervisor state of one instance from the launchd
+/// job files on disk that manage it, each job's loaded state (same order),
+/// and the live daemon. Pure, so every state is unit-testable without
+/// touching launchd. Always returns `ok` or `warn` (never `fail`).
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn evaluate_launchd_supervisor(
+    jobs: &[LaunchdPlistJob],
+    states: &[LaunchdJobState],
+    daemon: Option<LiveDaemon>,
+) -> DoctorCheck {
+    let daemon_json = daemon.map(|d| d.pid);
+    if jobs.is_empty() {
+        let detail = match daemon {
+            Some(d) => format!(
+                "no x0xd LaunchAgent installed; x0xd (pid {}) is unsupervised and will not be \
+                 restarted if it exits",
+                d.pid
+            ),
+            None => "no x0xd LaunchAgent installed".to_string(),
+        };
+        return DoctorCheck::ok_with(
+            detail,
+            serde_json::json!({
+                "checked": true, "platform": "macos", "state": "not_installed",
+                "daemon_pid": daemon_json,
+            }),
+        );
+    }
+
+    let jobs_json: Vec<serde_json::Value> = jobs
+        .iter()
+        .enumerate()
+        .map(|(i, job)| {
+            let (loaded, pid, state) = match states.get(i) {
+                Some(LaunchdJobState::NotLoaded) => (serde_json::json!(false), None, None),
+                Some(LaunchdJobState::Loaded { pid, state }) => {
+                    (serde_json::json!(true), *pid, Some(state.clone()))
+                }
+                Some(LaunchdJobState::Unknown) | None => (serde_json::Value::Null, None, None),
+            };
+            serde_json::json!({
+                "label": job.label, "path": job.path.display().to_string(),
+                "loaded": loaded, "pid": pid, "state": state,
+            })
+        })
+        .collect();
+    let evidence = |state: &str| {
+        serde_json::json!({
+            "checked": true, "platform": "macos", "state": state,
+            "daemon_pid": daemon_json, "launchd_jobs": jobs_json,
+        })
+    };
+    let labels = jobs
+        .iter()
+        .map(|job| job.label.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    if let Some(d) = daemon {
+        if let Some((job, pid)) = jobs
+            .iter()
+            .zip(states)
+            .find_map(|(job, state)| match state {
+                LaunchdJobState::Loaded { pid, .. } if job_runs_daemon(*pid, d) => {
+                    Some((job, *pid))
+                }
+                _ => None,
+            })
+        {
+            let via = if pid == Some(d.pid) {
+                String::new()
+            } else {
+                format!(", via job process {}", pid.unwrap_or_default())
+            };
+            return DoctorCheck::ok_with(
+                format!(
+                    "supervised by launchd (LaunchAgent {}{}, x0xd pid {})",
+                    job.label, via, d.pid
+                ),
+                evidence("supervised"),
+            );
+        }
+    }
+
+    if states.len() < jobs.len() || states.contains(&LaunchdJobState::Unknown) {
+        return DoctorCheck::ok_with(
+            format!("skipped: could not read the launchd state of x0xd LaunchAgent {labels}"),
+            serde_json::json!({
+                "checked": false, "platform": "macos", "state": "unknown",
+                "daemon_pid": daemon_json, "launchd_jobs": jobs_json,
+            }),
+        );
+    }
+
+    let describe = |job: &LaunchdPlistJob, state: &LaunchdJobState| match state {
+        LaunchdJobState::NotLoaded => format!("{} is installed but not loaded", job.label),
+        LaunchdJobState::Loaded {
+            pid: Some(pid),
+            state,
+        } => format!(
+            "{} is loaded and {state} as pid {pid}, which is not this x0xd",
+            job.label
+        ),
+        LaunchdJobState::Loaded { pid: None, state } => {
+            format!("{} is loaded but {state}", job.label)
+        }
+        LaunchdJobState::Unknown => format!("{} has unknown launchd state", job.label),
+    };
+    let described = jobs
+        .iter()
+        .zip(states)
+        .map(|(job, state)| describe(job, state))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let fix = fix_order(jobs, states)
+        .into_iter()
+        .map(|(job, state)| match (state, daemon) {
+            (LaunchdJobState::NotLoaded, Some(_)) => {
+                format!("x0x stop && {}", launchd_bootstrap_hint(job))
+            }
+            (LaunchdJobState::NotLoaded, None) => launchd_bootstrap_hint(job),
+            (_, Some(_)) => format!(
+                "launchctl print gui/$(id -u)/{} and check why launchd is not running this x0xd",
+                job.label
+            ),
+            (_, None) => format!("launchctl kickstart gui/$(id -u)/{}", job.label),
+        })
+        .next()
+        .unwrap_or_default();
+
+    match daemon {
+        Some(d) => DoctorCheck::warn(
+            format!(
+                "x0xd (pid {}) is running unsupervised while an autostart LaunchAgent is \
+                 installed: {described}. Nothing restarts x0xd if it exits. Fix: {fix}",
+                d.pid
+            ),
+            Some(evidence("unsupervised")),
+        ),
+        None => {
+            let any_loaded = states
+                .iter()
+                .any(|s| matches!(s, LaunchdJobState::Loaded { .. }));
+            if any_loaded {
+                DoctorCheck::warn(
+                    format!(
+                        "x0xd is not running and its LaunchAgent is not running it: {described}. \
+                         Fix: {fix}"
+                    ),
+                    Some(evidence("daemon_not_running")),
+                )
+            } else {
+                DoctorCheck::warn(
+                    format!(
+                        "x0xd is not running and its autostart LaunchAgent is not loaded: \
+                         {described}. Nothing starts x0xd at login or restarts it. Fix: {fix}"
+                    ),
+                    Some(evidence("not_loaded")),
+                )
+            }
+        }
+    }
+}
+
+/// Plist files larger than this are not x0xd jobs worth parsing.
+#[cfg(target_os = "macos")]
+const LAUNCHD_PLIST_CAP: u64 = 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+const LAUNCHCTL_OUTPUT_CAP: usize = 64 * 1024;
+
+/// Bounded wait for one `launchctl print`. The budget covers both domains.
+#[cfg(target_os = "macos")]
+const LAUNCHCTL_PRINT_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "macos")]
+fn read_capped(mut pipe: impl std::io::Read, cap: usize) -> Vec<u8> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let _ = pipe.by_ref().take(cap as u64 + 1).read_to_end(&mut buf);
+    // Drain the rest so a chatty child never blocks on a full pipe.
+    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+    buf
+}
+
+/// Run read-only `launchctl print <domain>/<uid>/<label>` with a wall-clock
+/// bound, returning its combined stdout and stderr and whether it exited
+/// `0`. `None` when `launchctl` cannot run, times out, or exceeds the
+/// output cap.
+#[cfg(target_os = "macos")]
+fn launchctl_print_bounded(domain: &str, uid: u32, label: &str) -> Option<(String, bool)> {
+    use std::process::Stdio;
+    let mut child = std::process::Command::new("launchctl")
+        .args(["print", &format!("{domain}/{uid}/{label}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let out_reader = std::thread::spawn(move || read_capped(stdout, LAUNCHCTL_OUTPUT_CAP));
+    let err_reader = std::thread::spawn(move || read_capped(stderr, LAUNCHCTL_OUTPUT_CAP));
+    let deadline = std::time::Instant::now() + LAUNCHCTL_PRINT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                // Reap without an unbounded blocking wait.
+                let reap_deadline = std::time::Instant::now() + Duration::from_millis(500);
+                while matches!(child.try_wait(), Ok(None))
+                    && std::time::Instant::now() < reap_deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return None;
+            }
+        }
+    };
+    let mut text = out_reader.join().ok()?;
+    text.extend(err_reader.join().ok()?);
+    if text.len() > LAUNCHCTL_OUTPUT_CAP {
+        return None;
+    }
+    Some((
+        String::from_utf8_lossy(&text).into_owned(),
+        status.success(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_job_state(uid: u32, label: &str) -> LaunchdJobState {
+    let mut unknown = false;
+    for domain in ["gui", "user"] {
+        match launchctl_print_bounded(domain, uid, label) {
+            Some((text, success)) => match parse_launchctl_print(&text, success) {
+                LaunchdJobState::NotLoaded => {}
+                LaunchdJobState::Unknown => unknown = true,
+                loaded => return loaded,
+            },
+            None => unknown = true,
+        }
+    }
+    if unknown {
+        LaunchdJobState::Unknown
+    } else {
+        LaunchdJobState::NotLoaded
+    }
+}
+
+/// The launchd jobs in `~/Library/LaunchAgents` that manage `x0xd` for the
+/// instance, sorted by label.
+#[cfg(target_os = "macos")]
+fn installed_launchd_jobs(want: Option<&str>) -> Vec<LaunchdPlistJob> {
+    use crate::cli::commands::purge::read_plist_as_json;
+    let Some(dir) = dirs::home_dir().map(|home| home.join("Library/LaunchAgents")) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut jobs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("plist") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > LAUNCHD_PLIST_CAP) {
+            continue;
+        }
+        let job = read_plist_as_json(&path).ok().flatten();
+        let label = job
+            .as_ref()
+            .and_then(|job| job.get("Label"))
+            .and_then(|label| label.as_str())
+            .unwrap_or(stem)
+            .to_string();
+        if launchd_plist_manages_instance(&label, job.as_ref(), want) {
+            jobs.push(LaunchdPlistJob { label, path });
+        }
+    }
+    jobs.sort_by(|a, b| a.label.cmp(&b.label));
+    jobs
+}
+
+/// The live `x0xd` recorded in the instance's `instance.lock`, when that
+/// process is alive and is `x0xd`.
+#[cfg(target_os = "macos")]
+fn read_live_daemon(instance_dir: &Path) -> Option<LiveDaemon> {
+    let pid: u32 = std::fs::read_to_string(instance_dir.join("instance.lock"))
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let raw_pid = libc::pid_t::try_from(pid).ok().filter(|&pid| pid > 0)?;
+    // SAFETY: proc_bsdinfo holds integers and fixed byte arrays; zero is a
+    // valid value for each field.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of_val(&info)).ok()?;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into the owned,
+    // sized `info` buffer and reads only the arguments passed.
+    let received = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if received != size || info.pbi_pid != pid || info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    let comm: Vec<u8> = info
+        .pbi_comm
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    if comm != b"x0xd" {
+        return None;
+    }
+    Some(LiveDaemon {
+        pid,
+        ppid: Some(info.pbi_ppid),
+    })
+}
+
+/// The instance a doctor's data directory belongs to: `Some(None)` for the
+/// default `x0x` instance, `Some(Some(name))` for `x0x-<name>`, and `None`
+/// when there is no directory or it is not an x0x instance directory.
+///
+/// The outer `Option` must stay separate from the instance name:
+/// `instance_of_data_dir` returns `Some(None)` for the default instance, so
+/// flattening it (for example with `and_then`) would turn the default
+/// instance into "unknown" and skip the check (#2367).
+#[cfg(any(test, target_os = "macos"))]
+fn macos_supervisor_instance(instance_dir: Option<&Path>) -> Option<Option<&str>> {
+    let name = instance_dir?.file_name()?.to_str()?;
+    crate::lifecycle::service::instance_of_data_dir(name)
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_supervisor(instance_dir: Option<&Path>) -> DoctorCheck {
+    let Some(want) = macos_supervisor_instance(instance_dir) else {
+        return DoctorCheck::ok_with(
+            "skipped: cannot tell which x0xd instance to check",
+            serde_json::json!({ "checked": false, "platform": "macos" }),
+        );
+    };
+    let jobs = installed_launchd_jobs(want);
+    if jobs.is_empty() {
+        return evaluate_launchd_supervisor(&[], &[], instance_dir.and_then(read_live_daemon));
+    }
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let states: Vec<LaunchdJobState> = jobs
+        .iter()
+        .map(|job| launchd_job_state(uid, &job.label))
+        .collect();
+    evaluate_launchd_supervisor(&jobs, &states, instance_dir.and_then(read_live_daemon))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,7 +946,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn non_linux_supervisor_check_reports_not_checked_explicitly() {
         let c = supervisor_check(None);
@@ -560,5 +1084,389 @@ mod tests {
         );
         assert_eq!(missing_check.status, Ok);
         assert_eq!(missing_check.detail, "skipped: no x0xd systemd user unit");
+    }
+}
+
+#[cfg(test)]
+mod launchd_tests {
+    use super::*;
+    use crate::lifecycle::service::DoctorCheckStatus::{Ok, Warn};
+    use std::path::PathBuf;
+
+    fn job(label: &str) -> LaunchdPlistJob {
+        LaunchdPlistJob {
+            label: label.to_string(),
+            path: PathBuf::from(format!("/Users/u/Library/LaunchAgents/{label}.plist")),
+        }
+    }
+
+    fn loaded(pid: Option<u32>, state: &str) -> LaunchdJobState {
+        LaunchdJobState::Loaded {
+            pid,
+            state: state.to_string(),
+        }
+    }
+
+    fn daemon(pid: u32, ppid: u32) -> Option<LiveDaemon> {
+        Some(LiveDaemon {
+            pid,
+            ppid: Some(ppid),
+        })
+    }
+
+    fn state_of(c: &DoctorCheck) -> String {
+        c.evidence.as_ref().unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn issue2367_plist_installed_but_not_loaded_with_running_daemon_warns() {
+        // The #2367 shape: the legacy job file is on disk, launchd does not
+        // have it loaded, and x0xd runs as a manual detached process.
+        let c = evaluate_launchd_supervisor(
+            &[job("com.saorsa.x0xd")],
+            &[LaunchdJobState::NotLoaded],
+            daemon(4242, 1),
+        );
+        assert_eq!(c.status, Warn, "{c:?}");
+        for needle in [
+            "pid 4242",
+            "running unsupervised",
+            "com.saorsa.x0xd is installed but not loaded",
+            "x0x stop && launchctl bootstrap gui/$(id -u) /Users/u/Library/LaunchAgents/com.saorsa.x0xd.plist",
+        ] {
+            assert!(c.detail.contains(needle), "missing {needle:?} in {}", c.detail);
+        }
+        assert_eq!(state_of(&c), "unsupervised");
+        assert_eq!(
+            c.evidence.as_ref().unwrap()["launchd_jobs"][0]["loaded"],
+            false
+        );
+    }
+
+    #[test]
+    fn issue2367_standard_job_not_loaded_suggests_autostart() {
+        let c = evaluate_launchd_supervisor(
+            &[job("com.saorsalabs.x0xd")],
+            &[LaunchdJobState::NotLoaded],
+            daemon(77, 1),
+        );
+        assert_eq!(c.status, Warn);
+        assert!(
+            c.detail.contains("x0x stop && x0x autostart"),
+            "{}",
+            c.detail
+        );
+    }
+
+    #[test]
+    fn issue2367_loaded_job_running_the_daemon_is_supervised() {
+        let c = evaluate_launchd_supervisor(
+            &[job("com.saorsalabs.x0xd")],
+            &[loaded(Some(5128), "running")],
+            daemon(5128, 1),
+        );
+        assert_eq!(c.status, Ok, "{c:?}");
+        assert!(c.detail.contains("supervised by launchd"), "{}", c.detail);
+        assert!(c.detail.contains("com.saorsalabs.x0xd"), "{}", c.detail);
+        assert_eq!(state_of(&c), "supervised");
+    }
+
+    #[test]
+    fn issue2367_daemon_child_of_launcher_job_is_supervised() {
+        let c = evaluate_launchd_supervisor(
+            &[job("com.saorsalabs.x0xd")],
+            &[loaded(Some(900), "running")],
+            daemon(950, 900),
+        );
+        assert_eq!(c.status, Ok, "{c:?}");
+        assert!(c.detail.contains("via job process 900"), "{}", c.detail);
+    }
+
+    #[test]
+    fn issue2367_loaded_job_running_another_process_warns() {
+        let c = evaluate_launchd_supervisor(
+            &[job("com.saorsalabs.x0xd")],
+            &[loaded(Some(600), "running")],
+            daemon(700, 1),
+        );
+        assert_eq!(c.status, Warn, "{c:?}");
+        assert!(c.detail.contains("pid 700"), "{}", c.detail);
+        assert!(
+            c.detail.contains(
+                "com.saorsalabs.x0xd is loaded and running as pid 600, which is not this x0xd"
+            ),
+            "{}",
+            c.detail
+        );
+    }
+
+    #[test]
+    fn issue2367_loaded_but_not_running_job_with_manual_daemon_warns() {
+        let c = evaluate_launchd_supervisor(
+            &[job("com.saorsalabs.x0xd")],
+            &[loaded(None, "not running")],
+            daemon(700, 1),
+        );
+        assert_eq!(c.status, Warn, "{c:?}");
+        assert!(
+            c.detail
+                .contains("com.saorsalabs.x0xd is loaded but not running"),
+            "{}",
+            c.detail
+        );
+    }
+
+    #[test]
+    fn issue2367_no_plist_is_not_installed_ok() {
+        let running = evaluate_launchd_supervisor(&[], &[], daemon(321, 1));
+        assert_eq!(running.status, Ok);
+        assert!(running.detail.starts_with("no x0xd LaunchAgent installed"));
+        assert!(
+            running.detail.contains("unsupervised"),
+            "{}",
+            running.detail
+        );
+        assert_eq!(state_of(&running), "not_installed");
+        let stopped = evaluate_launchd_supervisor(&[], &[], None);
+        assert_eq!(stopped.status, Ok);
+        assert_eq!(stopped.detail, "no x0xd LaunchAgent installed");
+    }
+
+    #[test]
+    fn issue2367_unknown_launchd_state_is_skipped_not_warned() {
+        for states in [vec![LaunchdJobState::Unknown], vec![]] {
+            let c =
+                evaluate_launchd_supervisor(&[job("com.saorsalabs.x0xd")], &states, daemon(5, 1));
+            assert_eq!(c.status, Ok, "{c:?}");
+            assert!(c
+                .detail
+                .starts_with("skipped: could not read the launchd state"));
+            assert_eq!(state_of(&c), "unknown");
+        }
+    }
+
+    #[test]
+    fn issue2367_legacy_and_standard_jobs_supervised_by_either() {
+        let jobs = [job("com.saorsa.x0xd"), job("com.saorsalabs.x0xd")];
+        let c = evaluate_launchd_supervisor(
+            &jobs,
+            &[LaunchdJobState::NotLoaded, loaded(Some(42), "running")],
+            daemon(42, 1),
+        );
+        assert_eq!(c.status, Ok, "{c:?}");
+        let c = evaluate_launchd_supervisor(
+            &jobs,
+            &[LaunchdJobState::NotLoaded, LaunchdJobState::NotLoaded],
+            daemon(42, 1),
+        );
+        assert_eq!(c.status, Warn, "{c:?}");
+        assert!(c
+            .detail
+            .contains("com.saorsa.x0xd is installed but not loaded"));
+        assert!(c
+            .detail
+            .contains("com.saorsalabs.x0xd is installed but not loaded"));
+    }
+
+    #[test]
+    fn issue2367_daemon_down_states() {
+        let not_loaded = evaluate_launchd_supervisor(
+            &[job("com.saorsalabs.x0xd")],
+            &[LaunchdJobState::NotLoaded],
+            None,
+        );
+        assert_eq!(not_loaded.status, Warn);
+        assert!(
+            not_loaded.detail.contains("Fix: x0x autostart"),
+            "{}",
+            not_loaded.detail
+        );
+        assert_eq!(state_of(&not_loaded), "not_loaded");
+
+        let loaded_idle = evaluate_launchd_supervisor(
+            &[job("com.saorsalabs.x0xd")],
+            &[loaded(None, "not running")],
+            None,
+        );
+        assert_eq!(loaded_idle.status, Warn);
+        assert!(
+            loaded_idle.detail.contains("launchctl kickstart"),
+            "{}",
+            loaded_idle.detail
+        );
+    }
+
+    #[test]
+    fn issue2367_default_instance_directory_is_resolved_not_unknown() {
+        // Regression: the default instance directory `x0x` maps to
+        // `Some(None)`, which must not collapse into "unknown".
+        assert_eq!(
+            macos_supervisor_instance(Some(Path::new("/tmp/doctor/x0x"))),
+            Some(None)
+        );
+        assert_eq!(
+            macos_supervisor_instance(Some(Path::new("/tmp/doctor/x0x/"))),
+            Some(None)
+        );
+        assert_eq!(
+            macos_supervisor_instance(Some(Path::new("/tmp/doctor/x0x-alice"))),
+            Some(Some("alice"))
+        );
+        for unknown in ["/tmp/doctor/other", "/tmp/doctor/x0x-", "/tmp/doctor/.x0x"] {
+            assert_eq!(
+                macos_supervisor_instance(Some(Path::new(unknown))),
+                None,
+                "{unknown}"
+            );
+        }
+        assert_eq!(macos_supervisor_instance(None), None);
+    }
+
+    /// Live probe on a throwaway directory tree (never the real instance
+    /// directory): the default and a named instance must be diagnosed, and
+    /// only a non-instance directory or no directory may be skipped as
+    /// "cannot tell".
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn issue2367_probe_diagnoses_default_and_named_instances() {
+        let root = std::env::temp_dir().join(format!(
+            "x0x-2367-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let default_dir = root.join("x0x");
+        let named_dir = root.join("x0x-win2367");
+        let other_dir = root.join("not-an-instance");
+        for dir in [&default_dir, &named_dir, &other_dir] {
+            std::fs::create_dir_all(dir).expect("create temp instance dir");
+        }
+        const CANNOT_TELL: &str = "skipped: cannot tell which x0xd instance to check";
+        let default = probe_macos_supervisor(Some(&default_dir));
+        let named = probe_macos_supervisor(Some(&named_dir));
+        let other = probe_macos_supervisor(Some(&other_dir));
+        let none = probe_macos_supervisor(None);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_ne!(default.detail, CANNOT_TELL, "default instance: {default:?}");
+        // Whatever launchd reports on this machine, the probe must have
+        // resolved the instance rather than skipped it as unknown.
+        assert_eq!(
+            default
+                .evidence
+                .as_ref()
+                .and_then(|e| e["platform"].as_str()),
+            Some("macos"),
+            "default instance: {default:?}"
+        );
+        assert_ne!(named.detail, CANNOT_TELL, "named instance: {named:?}");
+        assert_eq!(other.detail, CANNOT_TELL, "{other:?}");
+        assert_eq!(none.detail, CANNOT_TELL, "{none:?}");
+    }
+
+    #[test]
+    fn issue2367_parse_launchctl_print_running_idle_missing_and_malformed() {
+        let running = "gui/501/com.saorsalabs.x0xd = {\n\tactive count = 1\n\tstate = running\n\n\tprogram = /x/x0xd\n\tpid = 78388\n\tresource coalition = {\n\t\tstate = active\n\t}\n}\n";
+        assert_eq!(
+            parse_launchctl_print(running, true),
+            loaded(Some(78388), "running")
+        );
+        let idle = "gui/501/x = {\n\tstate = not running\n\truns = 76\n\t\tstate = active\n}\n";
+        assert_eq!(
+            parse_launchctl_print(idle, true),
+            loaded(None, "not running")
+        );
+        let missing =
+            "Bad request.\nCould not find service \"com.saorsa.x0xd\" in domain for user gui: 501\n";
+        assert_eq!(
+            parse_launchctl_print(missing, false),
+            LaunchdJobState::NotLoaded
+        );
+        assert_eq!(parse_launchctl_print("", true), LaunchdJobState::Unknown);
+        assert_eq!(
+            parse_launchctl_print("garbage", true),
+            LaunchdJobState::Unknown
+        );
+        assert_eq!(
+            parse_launchctl_print("Could not find domain for user gui: 501", false),
+            LaunchdJobState::NotLoaded
+        );
+        assert_eq!(parse_launchctl_print("", false), LaunchdJobState::Unknown);
+        // A nested `pid` never stands in for the job's own.
+        let nested = "x = {\n\tstate = running\n\tblock = {\n\t\tpid = 5\n\t}\n}\n";
+        assert_eq!(parse_launchctl_print(nested, true), loaded(None, "running"));
+    }
+
+    #[test]
+    fn issue2367_plist_instance_matching_covers_standard_legacy_and_wrappers() {
+        let standard = serde_json::json!({
+            "Label": "com.saorsalabs.x0xd",
+            "ProgramArguments": ["/Users/u/.local/bin/x0xd"],
+        });
+        assert!(launchd_plist_manages_instance(
+            "com.saorsalabs.x0xd",
+            Some(&standard),
+            None
+        ));
+        assert!(!launchd_plist_manages_instance(
+            "com.saorsalabs.x0xd",
+            Some(&standard),
+            Some("alice")
+        ));
+
+        let named = serde_json::json!({
+            "Label": "com.saorsalabs.x0xd",
+            "ProgramArguments": ["/Users/u/.local/bin/x0xd", "--name", "alice"],
+        });
+        assert!(launchd_plist_manages_instance(
+            "com.saorsalabs.x0xd",
+            Some(&named),
+            Some("alice")
+        ));
+        assert!(!launchd_plist_manages_instance(
+            "com.saorsalabs.x0xd",
+            Some(&named),
+            None
+        ));
+
+        let legacy_guard = serde_json::json!({
+            "Label": "com.saorsa.x0xd",
+            "ProgramArguments": ["/Users/u/.local/bin/x0xd-launchagent-guard.sh"],
+            "KeepAlive": true,
+        });
+        assert!(launchd_plist_manages_instance(
+            "com.saorsa.x0xd",
+            Some(&legacy_guard),
+            None
+        ));
+        // Unparseable job file: the file name decides.
+        assert!(launchd_plist_manages_instance(
+            "com.saorsa.x0xd",
+            None,
+            None
+        ));
+
+        let logrotate = serde_json::json!({
+            "Label": "com.saorsa.x0xd-logrotate",
+            "ProgramArguments": ["/usr/sbin/newsyslog"],
+        });
+        assert!(!launchd_plist_manages_instance(
+            "com.saorsa.x0xd-logrotate",
+            Some(&logrotate),
+            None
+        ));
+        let other = serde_json::json!({
+            "Label": "com.example.other",
+            "ProgramArguments": ["/usr/bin/true"],
+        });
+        assert!(!launchd_plist_manages_instance(
+            "com.example.other",
+            Some(&other),
+            None
+        ));
     }
 }
