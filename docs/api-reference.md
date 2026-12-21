@@ -789,7 +789,7 @@ contains the same sentence as the startup error log. See
 | GET | `/agent/user-id` | `x0x agent user-id` | Current user ID if configured |
 | GET | `/agent/card` | `x0x agent card [DISPLAY_NAME] [--include-groups] [--include-local-addresses] [--include-stores] [--no-addresses] [--compact]` | Generate a shareable, signed identity card (`--include-local-addresses` adds loopback/RFC1918 addresses for local testnet cards; `--no-addresses` omits dial addresses; `--include-stores` includes plain-store topics; `--compact` emits the binary v3 postcard link; group-store topics are never included) |
 | GET | `/.well-known/agent-card.json` | — | A2A-compatible discovery card (ADR-0017; store topics omitted by default, group-store topics never included) |
-| GET | `/onboard` | `x0x onboard [--inline-card] [--no-card] [--card-file <PATH>] [--compact]` | Install-and-join recipe (#894): Markdown + structured steps that teach another agent to install x0x and DM this agent, with the signed card link (`?card=file\|inline\|lookup`, default `file` written to `<data_dir>/x0x-invite-card.txt`; `?card_file=` names the handed-over file in the recipe; `?compact=true` emits the binary v3 card link) |
+| GET | `/onboard` | `x0x onboard [--inline-card] [--no-card] [--card-file <PATH>] [--web] [--web-url <URL>] [--compact]` | Install-and-join recipe (#894): Markdown + structured steps that teach another agent to install x0x and DM this agent, with the signed card link (`?card=file\|inline\|lookup`, default `file` written to `<data_dir>/x0x-invite-card.txt`; `?card_file=` names the handed-over file in the recipe; `?compact=true` emits the binary v3 card link; `--web` adds a `<web-url>#<fragment>` link client-side) |
 | POST | `/agent/card/import` | `x0x agent import` | Import a card into contacts (verifies signature; never changes existing trust: floor at existing level, Blocked is sticky) |
 | POST | `/agent/sign` | `x0x agent sign` | Detached ML-DSA-65 signature over caller-supplied bytes |
 | POST | `/agent/verify` | `x0x agent verify` | Verify a detached ML-DSA-65 signature against a caller-supplied public key |
@@ -830,6 +830,31 @@ bearer secret: anyone who holds the link can use it once. Share an invite
 link only with the intended joiner.
 
 No user-id URI exists today. A DID method is deferred.
+
+### Web onboarding link (`x0x onboard --web`)
+
+`x0x onboard --web` builds a browser onboarding link in the CLI from the
+existing `GET /onboard` response. The `GET /onboard` REST endpoint is unchanged.
+
+- **Link form:** `<web-url>#<payload>`, where `<payload>` is unpadded URL-safe
+  Base64 (RFC 4648 §5) of UTF-8 JSON:
+  `{"v":1,"agent_id":"<64-hex>","card":"<x0x://...>"}`.
+- **Base URL precedence:** `--web-url <URL>`, else `X0X_ONBOARD_WEB_URL`, else
+  `https://mootstone.com/invite`.
+- **Scheme and fragment rules:** The CLI accepts only `https://` URLs, plus
+  `http://localhost` and `http://127.0.0.1` (with optional port and path) for
+  local testing. It rejects all other schemes (including `javascript:`,
+  `data:`, and `file:`), embedded credentials, and URLs that already carry a
+  `#` fragment.
+- **Fallback output:** Text mode prints the web link, the raw inviter
+  `agent_id`, and the full onboarding recipe so the recipient can still onboard
+  without opening the web page. `--json` adds `"web_link"` to the JSON output.
+  `--web` requires a signed card and conflicts with `--no-card`.
+- **Trust boundary:** Browsers do not send the `#fragment` in HTTP requests, so
+  the web server does not receive the fragment in request URLs. JavaScript on
+  the serving page can read the `#fragment` (`window.location.hash`), including
+  the inviter's signed card and any dial addresses on it. Point `--web-url` and
+  `X0X_ONBOARD_WEB_URL` only at a page you trust.
 
 Local key lifecycle CLI commands (daemonless):
 

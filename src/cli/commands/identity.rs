@@ -38,13 +38,57 @@ pub fn inject_identity_words(encoder: &IdentityEncoder, value: &mut serde_json::
     }
 }
 
+fn is_hidden_agent_key_field(key: &str) -> bool {
+    matches!(key, "agent_public_key" | "kem_public_key_b64") || key.contains("public_key")
+}
+
+/// Filter multi-KB public key fields out of `GET /agent` responses for compact
+/// human (`OutputFormat::Text`) output unless `show_keys` is true.
+pub(crate) fn format_agent_text_view(
+    resp: &serde_json::Value,
+    show_keys: bool,
+) -> (serde_json::Value, Option<String>) {
+    if show_keys {
+        return (resp.clone(), None);
+    }
+    let mut filtered = resp.clone();
+    let mut hid_any = false;
+    if let Some(obj) = filtered.as_object_mut() {
+        let keys_to_remove: Vec<String> = obj
+            .keys()
+            .filter(|k| is_hidden_agent_key_field(k))
+            .cloned()
+            .collect();
+        for key in keys_to_remove {
+            if let Some(val) = obj.remove(&key) {
+                if !val.is_null() {
+                    hid_any = true;
+                }
+            }
+        }
+    }
+    let hint = hid_any.then(|| "keys: hidden (use `x0x agent --keys` or `--json`)".to_string());
+    (filtered, hint)
+}
+
 /// `x0x agent` — GET /agent
-pub async fn agent(client: &DaemonClient) -> Result<()> {
+pub async fn agent(client: &DaemonClient, show_keys: bool) -> Result<()> {
     client.ensure_running().await?;
     let mut resp = client.get("/agent").await?;
     let encoder = IdentityEncoder::new();
     inject_identity_words(&encoder, &mut resp);
-    print_value(client.format(), &resp);
+    match client.format() {
+        OutputFormat::Json => print_value(OutputFormat::Json, &resp),
+        OutputFormat::Text => {
+            let (display, hint) = format_agent_text_view(&resp, show_keys);
+            print_value(OutputFormat::Text, &display);
+            if !client.dumping_requests() {
+                if let Some(hint) = hint {
+                    println!("{hint}");
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -993,8 +1037,76 @@ mod tests {
         });
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
-        let result = agent(&client).await;
+        let result = agent(&client, false).await;
         assert!(result.is_ok(), "agent should succeed: {:?}", result);
+    }
+
+    #[test]
+    fn format_agent_text_view_hides_keys_by_default_and_keeps_them_with_flag() {
+        let resp = serde_json::json!({
+            "ok": true,
+            "agent_id": "aa",
+            "identity_words": "one-two-three-four",
+            "machine_id": "mm",
+            "user_id": "uu",
+            "user_words": "five-six-seven-eight",
+            "display_name": "Klaus",
+            "human_name": "David",
+            "machine_name": "mac",
+            "user_identity_consented": true,
+            "agent_public_key": "ff".repeat(100),
+            "kem_public_key_b64": "AAAA",
+            "extra_public_key_hex": "11",
+        });
+
+        let (hidden, hint) = format_agent_text_view(&resp, false);
+        assert!(hidden.get("agent_public_key").is_none());
+        assert!(hidden.get("kem_public_key_b64").is_none());
+        assert!(hidden.get("extra_public_key_hex").is_none());
+        assert_eq!(hidden["ok"], true);
+        assert_eq!(hidden["agent_id"], "aa");
+        assert_eq!(hidden["identity_words"], "one-two-three-four");
+        assert_eq!(hidden["machine_id"], "mm");
+        assert_eq!(hidden["user_id"], "uu");
+        assert_eq!(hidden["user_words"], "five-six-seven-eight");
+        assert_eq!(hidden["display_name"], "Klaus");
+        assert_eq!(hidden["human_name"], "David");
+        assert_eq!(hidden["machine_name"], "mac");
+        assert_eq!(hidden["user_identity_consented"], true);
+        let hint = hint.expect("hint when keys hidden");
+        assert!(hint.contains("x0x agent --keys"), "{hint}");
+        assert!(hint.contains("--json"), "{hint}");
+
+        let (shown, no_hint) = format_agent_text_view(&resp, true);
+        assert_eq!(shown["agent_public_key"], resp["agent_public_key"]);
+        assert_eq!(shown["kem_public_key_b64"], "AAAA");
+        assert_eq!(shown["extra_public_key_hex"], "11");
+        assert!(no_hint.is_none());
+
+        let dump = serde_json::json!({ "ok": true });
+        let (dump_view, dump_hint) = format_agent_text_view(&dump, false);
+        assert_eq!(dump_view, dump);
+        assert!(dump_hint.is_none());
+    }
+
+    #[tokio::test]
+    async fn agent_runs_in_text_and_json_modes_with_and_without_keys() {
+        let mock_resp = serde_json::json!({
+            "ok": true,
+            "agent_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "machine_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "agent_public_key": "dd".repeat(16),
+            "kem_public_key_b64": "AAAA",
+        });
+        let (url, _shutdown) = start_mock_server(mock_resp).await;
+        for format in [OutputFormat::Text, OutputFormat::Json] {
+            for show_keys in [false, true] {
+                let client = DaemonClient::new(None, Some(&url), format).unwrap();
+                agent(&client, show_keys)
+                    .await
+                    .expect("agent call succeeds");
+            }
+        }
     }
 
     #[tokio::test]
