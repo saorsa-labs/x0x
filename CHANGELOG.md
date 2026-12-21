@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`x0x onboard --web` (0.66, friend-invite Phase 2):** prints a web onboarding link `<web-url>#<payload>` with the inviter's agent id and signed card in the URL fragment, followed by the raw inviter agent id and the normal recipe. The base URL comes from `--web-url`, else `X0X_ONBOARD_WEB_URL`, else `https://saorsalabs.com/x0x/onboard`; only `https://`, `http://localhost` and `http://127.0.0.1` without a fragment are accepted. `--json` adds `web_link`. The docs note that the serving page's JavaScript can read the fragment, so the page must be trusted.
+
 ### Documentation
 
 - **Encrypted Spaces: document the web app vs CLI/MCP two-channel split (#2466):** `README.md` and `SKILL.md` now say that an encrypted Space (`private_secure`, `public_request_secure`) has two chat channels that do not see each other: the web app (`x0x gui`) encrypts with `POST /groups/:id/secure/encrypt` and publishes on the Space chat topic, while `x0x group send`, `x0x harness send` and `x0x mcp` use `POST /groups/:id/secure/send` and `GET /history`. Teams should pick one channel per encrypted Space. This matches the note already in `docs/api-reference.md` and `docs/primers/groups.md`. Docs only; moving the web app onto the secure channel is a separate decision.

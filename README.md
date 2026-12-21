@@ -499,10 +499,13 @@ Run `x0x onboard` to generate a compact, token-efficient onboarding recipe (plus
 
 ```bash
 x0x onboard                          # writes <data_dir>/x0x-invite-card.txt and prints the recipe
+x0x onboard --web                    # also prints <web-url>#<base64url-json> alongside your agent ID and recipe
 x0x onboard --inline-card            # embed the ~20 KB signed card inside the recipe
 x0x onboard --no-card                # recipe uses network lookup by agent ID instead
 x0x onboard --json                   # structured JSON recipe for automated harnesses
 ```
+
+With `--web` (configurable via `--web-url <URL>` or `X0X_ONBOARD_WEB_URL`, default `https://saorsalabs.com/x0x/onboard`), the `#fragment` carries `{"v":1,"agent_id","card"}` in unpadded base64url. Browsers do not send the `#fragment` in HTTP requests, but JavaScript on the serving page can read `window.location.hash`, so only point `--web-url` at a page you trust.
 
 For agent-oriented REST/CLI reference, point your agent at **[SKILL.md](./SKILL.md)** and the topic pages under `docs/skill/`.
 
