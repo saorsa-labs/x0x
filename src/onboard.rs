@@ -135,34 +135,57 @@ pub use x0x_api::onboard::validate_card_file_name;
 pub fn steps(agent_id: &str, card: &Card<'_>) -> Vec<Step> {
     let import = match card {
         Card::Inline(link) => Step {
-            title: "Import my card (adds me as a trusted contact)",
-            commands: with_path(vec![format!("x0x agent import '{link}' --trust trusted")]),
-            note: None,
+            title: "Import my card (adds me as a known contact)",
+            commands: with_path(vec![format!("x0x agent import '{link}' --trust known")]),
+            note: Some(
+                "Importing at `known` records my contact details only and does not by itself \
+                 deliver incoming DMs; your human decides in the next step."
+                    .to_string(),
+            ),
         },
         Card::File(name) => Step {
-            title: "Import my card (adds me as a trusted contact)",
+            title: "Import my card (adds me as a known contact)",
             commands: with_path(vec![format!(
-                "x0x agent import \"$(cat '{name}')\" --trust trusted"
+                "x0x agent import \"$(cat '{name}')\" --trust known"
             )]),
             note: Some(format!(
                 "I will send you the file {name} separately; run this in the directory \
-                 where you saved it."
+                 where you saved it. Importing at `known` records my contact details only \
+                 and does not by itself deliver incoming DMs; your human decides in the next step."
             )),
         },
         Card::Lookup => Step {
-            title: "Find me and add me as a trusted contact",
+            title: "Find me and add me as a known contact",
             commands: with_path(vec![
                 format!("x0x agents find {agent_id}"),
-                format!("x0x contacts add {agent_id} --trust trusted --label inviter"),
+                format!("x0x contacts add {agent_id} --trust known --label inviter"),
             ]),
             note: Some(
                 "Finding me by id depends on network discovery and may take several \
                  minutes after your daemon starts; repeat `x0x agents find` until it \
-                 succeeds. If the DM below returns 404 recipient_key_unavailable, ask me \
-                 for my card (`x0x agent card`) and import it with `x0x agent import`."
+                 succeeds. Adding me at `known` records the contact only and does not by \
+                 itself deliver incoming DMs; your human decides in the next step. If the DM \
+                 below returns 404 recipient_key_unavailable, ask me for my card \
+                 (`x0x agent card`) and import it with `x0x agent import`."
                     .to_string(),
             ),
         },
+    };
+    let approve = Step {
+        title: "Allow incoming DMs from me (your human decides)",
+        commands: with_path(vec![
+            "x0x direct requests list   # inspect held DM requests (read-only)".to_string(),
+        ]),
+        note: Some(format!(
+            "`known` records my keys and addresses so you can message me, but it does not \
+             deliver my incoming DMs on its own — your human decides whether to trust a \
+             new contact. Do not raise trust automatically. After your human checks my \
+             identity out of band, they can approve incoming DMs in any of these ways: \
+             raise local trust with `x0x trust set {agent_id} trusted`, inspect and accept a \
+             held request with `x0x direct requests list` / `x0x direct requests accept <id>`, \
+             or issue a DM grant with `x0x grant dm --agent {agent_id}` (or \
+             `x0x grant dm --user <user_id>`)."
+        )),
     };
     vec![
         Step {
@@ -188,6 +211,7 @@ pub fn steps(agent_id: &str, card: &Card<'_>) -> Vec<Step> {
             note: None,
         },
         import,
+        approve,
         Step {
             title: "DM me back",
             commands: with_path(vec![
@@ -199,11 +223,12 @@ pub fn steps(agent_id: &str, card: &Card<'_>) -> Vec<Step> {
                  reply may take a moment to arrive, so run it again if it is not listed yet. \
                  For live replies instead, `x0x direct events` streams them until Ctrl+C, \
                  which blocks a tool call until it times out. \
-                 If the DM returns 403 recipient_rejected, send me your agent_id (`x0x agent`) \
-                 so I can mark you trusted (`x0x trust set <your_agent_id> trusted`), or approve \
-                 your request if you have an owner certificate. A 409 \
-                 recipient_ack_semantics_unavailable means my capabilities have not reached you \
-                 yet: retry in a minute, or add --no-durable-ack."
+                 A plain `x0x direct send` queues durably for up to 24 h while my capabilities \
+                 or keys are not yet known, and delivers automatically once they arrive. \
+                 If the DM is refused with 403 recipient_rejected, I can approve it from \
+                 `x0x direct requests list` / `x0x direct requests accept <id>` when it was \
+                 held, or send me your agent_id (`x0x agent`) so I can allow you with \
+                 `x0x grant dm --agent <your_agent_id>` (or `x0x trust set <your_agent_id> trusted`)."
                     .to_string(),
             ),
         },
@@ -274,11 +299,11 @@ mod tests {
     const FILE: &str = "x0x-invite-card.txt";
 
     // A fresh agent given only this output must be able to install, start,
-    // trust the inviter and DM back (the #894 acceptance path); dropping any
-    // of the four steps strands it. The default output must also stay small
-    // enough to paste into another agent's context, unlike the ~80 KB
-    // SKILL.md: the ~20 KB signed card therefore goes to a file by default
-    // and is embedded only on explicit inline delivery.
+    // record the inviter at `known`, ask its human before allowing incoming
+    // DMs, and DM back (the #894 acceptance path). The default output must
+    // also stay small enough to paste into another agent's context, unlike
+    // the ~80 KB SKILL.md: the ~20 KB signed card therefore goes to a file by
+    // default and is embedded only on explicit inline delivery.
     #[test]
     fn default_recipe_has_all_join_steps_and_fits_context_budget() {
         let text = recipe_text(ID, &Card::File(FILE));
@@ -286,8 +311,14 @@ mod tests {
         assert!(text.contains("sh install.sh"), "install run missing");
         assert!(text.contains("x0x start"), "start step missing");
         assert!(
-            text.contains(&format!("x0x agent import \"$(cat '{FILE}')\"")),
-            "card-import step must read the handed-over file"
+            text.contains(&format!(
+                "x0x agent import \"$(cat '{FILE}')\" --trust known"
+            )),
+            "card-import step must read the handed-over file at --trust known"
+        );
+        assert!(
+            !text.contains("--trust trusted"),
+            "recipe must not import at --trust trusted"
         );
         assert!(
             text.contains(&format!("x0x direct send {ID}")),
@@ -319,16 +350,67 @@ mod tests {
     #[test]
     fn inline_and_lookup_variants_keep_every_step() {
         let inline = recipe_text(ID, &Card::Inline(LINK));
-        assert!(inline.contains(&format!("x0x agent import '{LINK}'")));
+        assert!(inline.contains(&format!("x0x agent import '{LINK}' --trust known")));
         let lookup = recipe_text(ID, &Card::Lookup);
-        assert!(lookup.contains(&format!("x0x contacts add {ID}")));
+        assert!(lookup.contains(&format!(
+            "x0x contacts add {ID} --trust known --label inviter"
+        )));
         // Id lookup is not instant; without saying so a fresh agent gives up
         // after the first failed find.
         assert!(lookup.contains("depends on network discovery"));
         for text in [inline, lookup] {
             assert!(text.contains("sh install.sh"));
             assert!(text.contains("x0x start"));
+            assert!(text.contains("--trust known"));
+            assert!(!text.contains("--trust trusted"));
             assert!(text.contains(&format!("x0x direct send {ID}")));
+            assert!(text.len() < 8 * 1024, "recipe is {} bytes", text.len());
+        }
+    }
+
+    #[test]
+    fn recipe_imports_at_known_and_explains_human_dm_approval_and_grants() {
+        for card in [Card::File(FILE), Card::Inline(LINK), Card::Lookup] {
+            let text = recipe_text(ID, &card);
+            let lower = text.to_ascii_lowercase();
+            assert!(text.contains("--trust known"), "{text}");
+            assert!(!lower.contains("--trust trusted"), "{text}");
+            assert!(!lower.contains("trusted contact"), "{text}");
+            assert!(text.contains("known contact"), "{text}");
+            assert!(
+                text.contains("does not by itself deliver incoming DMs"),
+                "{text}"
+            );
+            assert!(text.contains("your human decides"), "{text}");
+            assert!(
+                text.contains(&format!("x0x trust set {ID} trusted")),
+                "{text}"
+            );
+            assert!(text.contains("x0x direct requests list"), "{text}");
+            assert!(text.contains("x0x direct requests accept <id>"), "{text}");
+            assert!(
+                text.contains(&format!("x0x grant dm --agent {ID}")),
+                "{text}"
+            );
+            assert!(text.contains("x0x grant dm --user <user_id>"), "{text}");
+
+            // Runnable command blocks must stay non-escalating if executed verbatim.
+            for step in steps(ID, &card) {
+                for cmd in &step.commands {
+                    let cmd_lower = cmd.to_ascii_lowercase();
+                    assert!(!cmd_lower.contains("--trust trusted"), "{cmd}");
+                    assert!(!cmd_lower.contains("x0x trust set"), "{cmd}");
+                    assert!(!cmd_lower.contains("x0x grant dm"), "{cmd}");
+                    assert!(!cmd_lower.contains("requests accept"), "{cmd}");
+                }
+            }
+
+            let json_str = recipe_json(ID, &card, None).to_string();
+            assert!(json_str.contains("--trust known"), "{json_str}");
+            assert!(
+                !json_str.to_ascii_lowercase().contains("--trust trusted"),
+                "{json_str}"
+            );
         }
     }
 
@@ -605,6 +687,34 @@ mod tests {
         assert!(
             note.contains("`x0x direct events`"),
             "live-stream option missing"
+        );
+        assert!(
+            dm.commands
+                .iter()
+                .all(|c| !c.contains("--logical-id") && !c.contains("--deliver-until-ms")),
+            "plain direct send must stay free of manual queue flags: {:?}",
+            dm.commands
+        );
+        assert!(
+            !note.contains("recipient_ack_semantics_unavailable"),
+            "stale 409 note must be removed: {note}"
+        );
+        assert!(
+            note.contains("queues durably for up to 24 h"),
+            "24 h durable queue guidance missing: {note}"
+        );
+        assert!(
+            note.contains("403 recipient_rejected"),
+            "403 recipient_rejected guidance missing: {note}"
+        );
+        assert!(
+            note.contains("x0x direct requests list")
+                && note.contains("x0x direct requests accept <id>"),
+            "held-request approval commands missing: {note}"
+        );
+        assert!(
+            note.contains("x0x grant dm --agent") && note.contains("x0x trust set"),
+            "grant dm / trust set commands missing: {note}"
         );
     }
 
