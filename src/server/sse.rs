@@ -34,7 +34,7 @@ fn direct_request_sse_data(summary: &crate::dm_requests::DmRequestSummary) -> St
     val.to_string()
 }
 
-fn resync_sse_event(stream: &str) -> Event {
+pub(in crate::server) fn resync_sse_event(stream: &str) -> Event {
     let payload = serde_json::json!({
         "type": RESYNC_EVENT,
         "stream": stream,
@@ -250,6 +250,7 @@ pub(super) async fn events_sse(
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] SSE client lagged behind broadcast stream");
                             yield Ok(resync_sse_event(GROUP_JOIN_REQUEST_EVENT));
+                            yield Ok(resync_sse_event("direct_send"));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }

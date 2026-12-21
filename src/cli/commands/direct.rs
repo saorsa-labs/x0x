@@ -249,34 +249,74 @@ pub async fn connections(client: &DaemonClient) -> Result<()> {
     client.run_get("/direct/connections").await
 }
 
+pub const MAX_RECEIPT_WAIT_SECS: u64 = 86_400;
+
+async fn fetch_receipt(
+    client: &DaemonClient,
+    logical_id: &str,
+    agent_id: &str,
+    wait: Option<u64>,
+) -> Result<(serde_json::Value, Option<String>)> {
+    let path = format!("/direct/receipts/{logical_id}");
+    match wait {
+        Some(secs) => {
+            let (effective, cap_notice) = if !client.dumping_requests()
+                && secs > MAX_RECEIPT_WAIT_SECS
+            {
+                (
+                        MAX_RECEIPT_WAIT_SECS,
+                        Some(format!(
+                            "note: --wait {secs} exceeds the {MAX_RECEIPT_WAIT_SECS} s (24 h) cap; clamping wait to {MAX_RECEIPT_WAIT_SECS} s"
+                        )),
+                    )
+            } else {
+                (secs, None)
+            };
+            let wait_str = effective.to_string();
+            let timeout = std::time::Duration::from_secs(
+                effective.min(MAX_RECEIPT_WAIT_SECS).saturating_add(10),
+            );
+            let resp = client
+                .get_query_with_timeout(
+                    &path,
+                    &[("agent_id", agent_id), ("wait", &wait_str)],
+                    timeout,
+                )
+                .await?;
+            Ok((resp, cap_notice))
+        }
+        None => {
+            let resp = client.get_query(&path, &[("agent_id", agent_id)]).await?;
+            Ok((resp, None))
+        }
+    }
+}
+
 /// `x0x direct receipt` — GET /direct/receipts/{logical_id}?agent_id=...
 ///
 /// #1109: reports what this daemon knows about a durable send made under
-/// `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or
-/// `unknown`. A logical id uses only `[a-z0-9-_.:]`, so it needs no escaping
-/// in the path.
+/// `logical_id` to `agent_id`: `delivered`, `delivered_late`, `queued`,
+/// `expired`, `failed`, `cancelled`, `pending`, or `unknown`. Optional
+/// `--wait <secs>` blocks on the daemon up to 86,400 s (24 h) and exits
+/// non-zero if the wait times out while still non-final.
 pub async fn receipt(
     client: &DaemonClient,
     logical_id: &str,
     agent_id: &str,
     wait: Option<u64>,
 ) -> Result<()> {
-    let path = format!("/direct/receipts/{logical_id}");
-    let resp = match wait {
-        Some(secs) => {
-            let wait_str = secs.to_string();
-            let timeout = std::time::Duration::from_secs(secs.min(86_400).saturating_add(10));
-            client
-                .get_query_with_timeout(
-                    &path,
-                    &[("agent_id", agent_id), ("wait", &wait_str)],
-                    timeout,
-                )
-                .await?
-        }
-        None => client.get_query(&path, &[("agent_id", agent_id)]).await?,
-    };
+    let (resp, cap_notice) = fetch_receipt(client, logical_id, agent_id, wait).await?;
+    if let Some(note) = cap_notice {
+        eprintln!("{note}");
+    }
     print_value(client.format(), &resp);
+    if !client.dumping_requests() && resp.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
+        let status = resp
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        anyhow::bail!("timed out waiting for receipt {logical_id} (status: {status})");
+    }
     Ok(())
 }
 
@@ -1511,15 +1551,36 @@ mod tests {
         });
         let url_deliv = format!("http://{addr}");
         let client_deliv = DaemonClient::new(None, Some(&url_deliv), OutputFormat::Json).unwrap();
+        let (deliv_body, deliv_note) = fetch_receipt(&client_deliv, "order-7", PEER, Some(15))
+            .await
+            .expect("delivered receipt");
+        assert_eq!(deliv_body["status"], "delivered");
+        assert_eq!(deliv_body["logical_id"], "order-7");
+        assert!(deliv_note.is_none());
         assert!(receipt(&client_deliv, "order-7", PEER, Some(15))
             .await
             .is_ok());
+
+        let (capped_body, capped_note) =
+            fetch_receipt(&client_deliv, "order-7", PEER, Some(100_000))
+                .await
+                .expect("capped receipt");
+        assert_eq!(capped_body["status"], "delivered");
+        let note = capped_note.expect("expected 86400 s cap notice");
+        assert!(note.contains("86400"), "unexpected cap notice: {note}");
+
         let seen_paths = captured_uris.lock().unwrap().clone();
         assert!(
             seen_paths
                 .iter()
                 .any(|p| p.starts_with("/direct/receipts/order-7?") && p.contains("wait=15")),
             "expected wait=15 in query, got {seen_paths:?}"
+        );
+        assert!(
+            seen_paths
+                .iter()
+                .any(|p| p.starts_with("/direct/receipts/order-7?") && p.contains("wait=86400")),
+            "expected wait=86400 clamped query, got {seen_paths:?}"
         );
         let _ = stop_tx.send(());
 
@@ -1533,8 +1594,18 @@ mod tests {
         .await;
         let client_timeout =
             DaemonClient::new(None, Some(&url_timeout), OutputFormat::Text).unwrap();
-        assert!(receipt(&client_timeout, "order-8", PEER, Some(1))
+        let (timeout_body, _) = fetch_receipt(&client_timeout, "order-8", PEER, Some(1))
             .await
-            .is_ok());
+            .expect("timed-out HTTP 200 payload");
+        assert_eq!(timeout_body["status"], "queued");
+        assert_eq!(timeout_body["timed_out"], true);
+        let err = receipt(&client_timeout, "order-8", PEER, Some(1))
+            .await
+            .expect_err("timed_out receipt must return non-zero CLI error");
+        assert!(
+            err.to_string()
+                .contains("timed out waiting for receipt order-8 (status: queued)"),
+            "unexpected timeout error: {err}"
+        );
     }
 }

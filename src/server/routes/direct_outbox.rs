@@ -548,7 +548,8 @@ struct TerminalLedger {
     next_seq: u64,
     attempts: HashMap<[u8; 16], AttemptEntry>,
     logical_ids: HashMap<[u8; 16], (String, u64)>,
-    rider_owners: HashMap<[u8; 16], (String, u64)>,
+    rider_owners: HashMap<[u8; 16], (Option<String>, u64)>,
+    emitted_sync_delivered: HashMap<[u8; 16], ([u8; 32], u64)>,
 }
 
 fn decode_hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
@@ -573,6 +574,8 @@ impl TerminalLedger {
         self.attempts.retain(|_, a| kept(a.last_ms, now_ms));
         self.logical_ids.retain(|_, (_, ts)| kept(*ts, now_ms));
         self.rider_owners.retain(|_, (_, ts)| kept(*ts, now_ms));
+        self.emitted_sync_delivered
+            .retain(|_, (_, ts)| kept(*ts, now_ms));
     }
 
     fn note_obligation_meta(
@@ -595,19 +598,17 @@ impl TerminalLedger {
             };
             self.logical_ids.remove(&oldest);
         }
-        if let Some(sub) = rider_owner {
-            self.rider_owners.insert(request_id, (sub, now_ms));
-            while self.rider_owners.len() > DIRECT_SEND_OUTCOMES_CAP {
-                let Some(oldest) = self
-                    .rider_owners
-                    .iter()
-                    .min_by_key(|(_, (_, ts))| *ts)
-                    .map(|(id, _)| *id)
-                else {
-                    break;
-                };
-                self.rider_owners.remove(&oldest);
-            }
+        self.rider_owners.insert(request_id, (rider_owner, now_ms));
+        while self.rider_owners.len() > DIRECT_SEND_OUTCOMES_CAP {
+            let Some(oldest) = self
+                .rider_owners
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            self.rider_owners.remove(&oldest);
         }
     }
 
@@ -618,11 +619,45 @@ impl TerminalLedger {
             .map(|(id, _)| id.clone())
     }
 
-    fn rider_owner_of(&self, request_id: &[u8; 16], now_ms: u64) -> Option<String> {
+    fn cached_rider_owner_of(&self, request_id: &[u8; 16], now_ms: u64) -> Option<Option<String>> {
         self.rider_owners
             .get(request_id)
             .filter(|(_, ts)| kept(*ts, now_ms))
             .map(|(sub, _)| sub.clone())
+    }
+
+    fn rider_owner_of(&self, request_id: &[u8; 16], now_ms: u64) -> Option<String> {
+        self.cached_rider_owner_of(request_id, now_ms).flatten()
+    }
+
+    fn note_sync_delivered(&mut self, request_id: [u8; 16], digest: [u8; 32], now_ms: u64) -> bool {
+        self.prune(now_ms);
+        if self.entries.get(&request_id).is_some_and(|e| {
+            kept(e.recorded_at_ms, now_ms) && e.outcome.delivered() && e.digest == digest
+        }) {
+            return false;
+        }
+        if self
+            .emitted_sync_delivered
+            .get(&request_id)
+            .is_some_and(|(d, ts)| kept(*ts, now_ms) && *d == digest)
+        {
+            return false;
+        }
+        self.emitted_sync_delivered
+            .insert(request_id, (digest, now_ms));
+        while self.emitted_sync_delivered.len() > DIRECT_SEND_OUTCOMES_CAP {
+            let Some(oldest) = self
+                .emitted_sync_delivered
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            self.emitted_sync_delivered.remove(&oldest);
+        }
+        true
     }
 
     fn record(
@@ -734,6 +769,7 @@ impl TerminalLedger {
         self.entries.remove(request_id);
         self.logical_ids.remove(request_id);
         self.rider_owners.remove(request_id);
+        self.emitted_sync_delivered.remove(request_id);
     }
 
     fn get(
@@ -1187,6 +1223,7 @@ struct TerminalEventMeta {
     last_error: Option<String>,
     sub_agent_id: Option<String>,
     expired_at_ms: Option<u64>,
+    late_ack: bool,
 }
 
 fn build_terminal_sse_event(
@@ -1205,7 +1242,7 @@ fn build_terminal_sse_event(
                 "logical_id": meta.logical_id,
                 "request_id": request_id_hex,
                 "agent_id": meta.agent_id,
-                "late": false,
+                "late": meta.late_ack,
                 "payload_digest": digest_hex,
                 "delivered_at_ms": now_ms,
             }),
@@ -1384,13 +1421,21 @@ impl DirectSendOutboxInner {
         obligation: &DirectSendObligation,
         expired_at_ms: Option<u64>,
     ) -> TerminalEventMeta {
+        let cached_rider = obligation
+            .request_id_bytes()
+            .and_then(|id| self.terminal().cached_rider_owner_of(&id, now_unix_ms()));
+        let sub_agent_id = match cached_rider {
+            Some(owner) => owner,
+            None => self.obligation_rider_owner(obligation),
+        };
         TerminalEventMeta {
             logical_id: Some(obligation.logical_id.clone()),
             agent_id: obligation.recipient.clone(),
             retry_count: obligation.retry_count,
             last_error: obligation.last_error.clone(),
-            sub_agent_id: self.obligation_rider_owner(obligation),
+            sub_agent_id,
             expired_at_ms,
+            late_ack: false,
         }
     }
 
@@ -1414,7 +1459,11 @@ impl DirectSendOutboxInner {
     ) -> Option<crate::server::sse::SseEvent> {
         let already_same = terminal.entries.get(&request_id).is_some_and(|e| {
             kept(e.recorded_at_ms, now_ms) && e.outcome == outcome && e.digest == digest
-        });
+        }) || (outcome.delivered()
+            && terminal
+                .emitted_sync_delivered
+                .get(&request_id)
+                .is_some_and(|(d, ts)| kept(*ts, now_ms) && *d == digest));
         if let Some(ref m) = meta {
             if let Some(ref lid) = m.logical_id {
                 terminal.note_obligation_meta(request_id, lid, m.sub_agent_id.clone(), now_ms);
@@ -1806,7 +1855,8 @@ impl DirectSendOutboxInner {
                 tracing::error!("#1109: failed to record a late ACK: {e}");
                 return false;
             }
-            let meta = self.meta_for_obligation(&held, None);
+            let mut meta = self.meta_for_obligation(&held, None);
+            meta.late_ack = true;
             let event = self.record_terminal(
                 &mut self.terminal(),
                 request_id,
@@ -1851,6 +1901,7 @@ impl DirectSendOutboxInner {
                                 last_error: None,
                                 sub_agent_id: terminal.rider_owner_of(&request_id, wall_now_ms),
                                 expired_at_ms: None,
+                                late_ack: true,
                             };
                             self.record_terminal(
                                 &mut terminal,
@@ -1917,6 +1968,53 @@ impl DirectSendOutbox {
 
     pub(in crate::server) fn set_local_agent_id(&self, agent_id_hex: String) {
         let _ = self.inner.local_agent_id.set(agent_id_hex);
+    }
+
+    pub(in crate::server) fn rider_owner_for_payload(
+        &self,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Option<String> {
+        let local_hex = self.inner.local_agent_id.get()?;
+        super::rider::verified_outbound_rider_sub_agent_id(payload, local_hex, now_ms / 1_000)
+    }
+
+    pub(in crate::server) fn emit_sync_delivered(
+        &self,
+        request_id: [u8; 16],
+        logical_id: Option<&str>,
+        recipient: AgentId,
+        payload_digest: [u8; 32],
+        sub_agent_id: Option<String>,
+        now_ms: u64,
+    ) {
+        if self.inner.events.get().is_none() {
+            return;
+        }
+        let should_emit =
+            self.inner
+                .terminal()
+                .note_sync_delivered(request_id, payload_digest, now_ms);
+        if !should_emit {
+            return;
+        }
+        let meta = TerminalEventMeta {
+            logical_id: logical_id.map(str::to_string),
+            agent_id: hex::encode(recipient.as_bytes()),
+            retry_count: 0,
+            last_error: None,
+            sub_agent_id,
+            expired_at_ms: None,
+            late_ack: false,
+        };
+        let event = build_terminal_sse_event(
+            request_id,
+            &DirectSendTerminal::Delivered,
+            payload_digest,
+            now_ms,
+            &meta,
+        );
+        self.inner.emit_sse_event(Some(event));
     }
 
     #[cfg(test)]
@@ -3031,6 +3129,37 @@ pub(in crate::server) enum DirectSendWake {
     AgentOnline(AgentId),
     /// Host sleep/wake or interface/NAT change: clear offline gates and nudge held recipients.
     SystemResume,
+}
+
+/// Forward `orphan_acks` and `late_acks` signals from [`crate::dm::InFlightAcks`]
+/// onto the outbox worker's `DirectSendWake::LateAck` channel until shutdown.
+pub(in crate::server) async fn forward_late_and_orphan_acks(
+    mut orphan_acks: tokio::sync::broadcast::Receiver<crate::dm::OrphanDurableAck>,
+    mut late_acks: tokio::sync::broadcast::Receiver<crate::dm::OrphanDurableAck>,
+    ack_tx: tokio::sync::mpsc::Sender<DirectSendWake>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut orphan_open = true;
+    let mut late_open = true;
+    while orphan_open || late_open {
+        let recv = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            recv = orphan_acks.recv(), if orphan_open => (true, recv),
+            recv = late_acks.recv(), if late_open => (false, recv),
+        };
+        match recv {
+            (_, Ok(ack)) => {
+                if ack_tx.send(DirectSendWake::LateAck(ack)).await.is_err() {
+                    break;
+                }
+            }
+            (_, Err(RecvError::Lagged(_))) => {}
+            (true, Err(RecvError::Closed)) => orphan_open = false,
+            (false, Err(RecvError::Closed)) => late_open = false,
+        }
+    }
 }
 
 /// #1109: the worker loop. One interval drives the passes: it is kept

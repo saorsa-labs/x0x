@@ -2314,7 +2314,7 @@
     {
       "category": "direct",
       "cli_name": "direct receipt",
-      "description": "Durable send outcome by logical_id (delivered, delivered_late, pending, unknown)",
+      "description": "Durable send outcome by logical_id (delivered, delivered_late, queued, expired, failed, cancelled, pending, unknown)",
       "method": "GET",
       "path": "/direct/receipts/:logical_id",
       "request": {

@@ -2334,4 +2334,33 @@ async fn rider_events_sse_delivers_only_owning_rider_direct_send_events_when_dm_
             .is_err(),
         "rider C without dm:send scope must not receive direct_send events"
     );
+
+    for seq in 0..300u16 {
+        let _ = local.state.broadcast_tx.send(crate::server::sse::SseEvent {
+            event_type: "test.noise".to_string(),
+            data: serde_json::json!({ "seq": seq }),
+        });
+    }
+    let mut saw_resync_a = false;
+    while !saw_resync_a {
+        let chunk = tokio::time::timeout(Duration::from_secs(3), stream_a.next())
+            .await
+            .expect("rider A lag resync timed out")
+            .expect("rider A stream ended")
+            .expect("rider A chunk");
+        raw_a.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = raw_a.find("\n\n") {
+            let frame = raw_a[..pos].to_string();
+            raw_a = raw_a[pos + 2..].to_string();
+            if frame.contains("event: resync") && frame.contains("\"stream\":\"direct_send\"") {
+                saw_resync_a = true;
+            }
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), stream_c.next())
+            .await
+            .is_err(),
+        "rider C without dm:send scope must not receive direct_send resync notices"
+    );
 }

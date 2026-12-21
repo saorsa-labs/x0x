@@ -1101,6 +1101,13 @@ pub(in crate::server) async fn direct_send(
         return queued;
     }
 
+    let sync_meta = (durable && !is_internal_protocol).then(|| {
+        let digest: [u8; 32] = blake3::hash(&payload).into();
+        let rider_owner = state
+            .direct_send_outbox
+            .rider_owner_for_payload(&payload, now_ms);
+        (digest, rider_owner)
+    });
     let queue_on_timeout =
         effective_queue_on_ack_timeout_horizon_ms(&req, durable, is_internal_protocol).map(
             |horizon_ms| QueueOnAckTimeout {
@@ -1122,6 +1129,24 @@ pub(in crate::server) async fn direct_send(
     }
     match result {
         Ok((receipt, observed_ack_ingress)) => {
+            if let Some((sync_payload_digest, sync_rider_owner)) = sync_meta {
+                if matches!(
+                    state
+                        .agent
+                        .dm_inflight_acks()
+                        .receipt_status(&receipt.request_id),
+                    x0x::dm::DmReceiptStatus::Delivered | x0x::dm::DmReceiptStatus::DeliveredLate
+                ) {
+                    state.direct_send_outbox.emit_sync_delivered(
+                        receipt.request_id,
+                        logical_id.as_deref(),
+                        agent_id,
+                        sync_payload_digest,
+                        sync_rider_owner,
+                        now_unix_ms(),
+                    );
+                }
+            }
             let path_str = match receipt.path {
                 x0x::dm::DmPath::Loopback => "loopback",
                 x0x::dm::DmPath::GossipInbox => "gossip_inbox",
@@ -1445,16 +1470,16 @@ pub(in crate::server) struct DirectReceiptGetQuery {
     /// pair, so the recipient is part of the key.
     pub(in crate::server) agent_id: String,
     /// Optional server-side wait budget in seconds until the send reaches a
-    /// terminal status (`delivered`, `delivered_late`, `expired`, `failed`,
-    /// or `cancelled`).
+    /// final status (`delivered`, `delivered_late`, `expired`, `failed`,
+    /// `cancelled`, or `unknown`).
     #[serde(default)]
     pub(in crate::server) wait: Option<u64>,
 }
 
-fn is_terminal_receipt_status(status: &str) -> bool {
+fn is_final_receipt_status(status: &str) -> bool {
     matches!(
         status,
-        "delivered" | "delivered_late" | "expired" | "failed" | "cancelled"
+        "delivered" | "delivered_late" | "expired" | "failed" | "cancelled" | "unknown"
     )
 }
 
@@ -1553,6 +1578,7 @@ pub(in crate::server) async fn direct_receipt(
     };
 
     let mut bcast_rx = state.broadcast_tx.subscribe();
+    let mut delivered_rx = acks.subscribe_delivered_acks();
     let mut late_rx = acks.subscribe_late_acks();
     let mut orphan_rx = acks.subscribe_orphan_acks();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
@@ -1562,10 +1588,7 @@ pub(in crate::server) async fn direct_receipt(
             Ok(v) => v,
             Err(rejection) => return rejection.into_response(),
         };
-    if body["status"]
-        .as_str()
-        .is_some_and(is_terminal_receipt_status)
-    {
+    if body["status"].as_str().is_some_and(is_final_receipt_status) {
         return (StatusCode::OK, Json(body));
     }
 
@@ -1573,6 +1596,7 @@ pub(in crate::server) async fn direct_receipt(
     let sleep = tokio::time::sleep(Duration::from_secs(wait_secs.min(86_400)));
     tokio::pin!(sleep);
     let mut bcast_open = true;
+    let mut delivered_open = true;
     let mut late_open = true;
     let mut orphan_open = true;
 
@@ -1601,6 +1625,15 @@ pub(in crate::server) async fn direct_receipt(
                     continue;
                 }
             },
+            res = delivered_rx.recv(), if delivered_open => match res {
+                Ok(ack) if ack.request_id == target_rid => {}
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    delivered_open = false;
+                    continue;
+                }
+            },
             res = late_rx.recv(), if late_open => match res {
                 Ok(ack) if ack.request_id == target_rid => {}
                 Ok(_) => continue,
@@ -1626,10 +1659,7 @@ pub(in crate::server) async fn direct_receipt(
         {
             body = latest;
         }
-        if body["status"]
-            .as_str()
-            .is_some_and(is_terminal_receipt_status)
-        {
+        if body["status"].as_str().is_some_and(is_final_receipt_status) {
             return (StatusCode::OK, Json(body));
         }
         if timed_out {
@@ -7768,7 +7798,7 @@ mod tests {
             State(Arc::clone(&state)),
             axum::extract::Path("wait-timeout".to_string()),
             axum::extract::Query(DirectReceiptGetQuery {
-                agent_id: peer_hex,
+                agent_id: peer_hex.clone(),
                 wait: Some(1),
             }),
         )
@@ -7781,5 +7811,334 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(json["status"], "queued");
         assert_eq!(json["timed_out"], true);
+
+        let t_unknown = std::time::Instant::now();
+        let resp_unknown = direct_receipt(
+            State(Arc::clone(&state)),
+            axum::extract::Path("wait-never-sent".to_string()),
+            axum::extract::Query(DirectReceiptGetQuery {
+                agent_id: peer_hex.clone(),
+                wait: Some(5),
+            }),
+        )
+        .await
+        .into_response();
+        assert!(
+            t_unknown.elapsed() < Duration::from_millis(500),
+            "unknown logical_id must return immediately without waiting: {:?}",
+            t_unknown.elapsed()
+        );
+        let bytes = axum::body::to_bytes(resp_unknown.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(json["status"], "unknown");
+        assert!(json.get("timed_out").is_none());
+
+        let inflight_rid = x0x::dm::DmLogicalId::parse("wait-inflight")
+            .expect("logical id")
+            .request_id(self_id, peer);
+        let peer_machine = x0x::identity::MachineId([0x6d; 32]);
+        let inflight_digest: [u8; 32] = blake3::hash(b"inflight-payload").into();
+        let acks = state.agent.dm_inflight_acks();
+        let _waiter_rx = acks.register_for_protocol(
+            inflight_rid,
+            x0x::dm::DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            Some(peer_machine),
+        );
+        acks.set_payload_digest(&inflight_rid, inflight_digest);
+        let mut sync_bcast_rx = state.broadcast_tx.subscribe();
+        let acks_for_task = acks.clone();
+        let state_for_sync = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(acks_for_task.resolve_for_protocol(
+                &inflight_rid,
+                x0x::dm::DM_PROTOCOL_DURABLE_ACK,
+                peer,
+                peer_machine,
+                x0x::dm::DmAckOutcome::Accepted,
+            ));
+            state_for_sync.direct_send_outbox.emit_sync_delivered(
+                inflight_rid,
+                Some("wait-inflight"),
+                peer,
+                inflight_digest,
+                None,
+                now_unix_ms(),
+            );
+        });
+        let t_inflight = std::time::Instant::now();
+        let resp_inflight = direct_receipt(
+            State(Arc::clone(&state)),
+            axum::extract::Path("wait-inflight".to_string()),
+            axum::extract::Query(DirectReceiptGetQuery {
+                agent_id: peer_hex,
+                wait: Some(5),
+            }),
+        )
+        .await
+        .into_response();
+        assert!(
+            t_inflight.elapsed() < Duration::from_secs(2),
+            "in-time ACK on in-flight send must wake ?wait promptly: {:?}",
+            t_inflight.elapsed()
+        );
+        let bytes = axum::body::to_bytes(resp_inflight.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(json["status"], "delivered");
+        assert_eq!(json["payload_digest"], hex::encode(inflight_digest));
+        assert!(json.get("timed_out").is_none());
+
+        let ev = tokio::time::timeout(Duration::from_secs(1), sync_bcast_rx.recv())
+            .await
+            .expect("sync delivered event timeout")
+            .expect("sync delivered event");
+        assert_eq!(ev.event_type, "direct_send.delivered");
+        assert_eq!(ev.data["logical_id"], "wait-inflight");
+        assert_eq!(ev.data["late"], false);
+        assert_eq!(ev.data["payload_digest"], hex::encode(inflight_digest));
+    }
+
+    #[tokio::test]
+    async fn late_ack_through_inflight_resolve_late_and_forwarder_settles_held_outbox_emits_once_and_wakes_wait(
+    ) {
+        use super::super::direct_outbox::{
+            forward_late_and_orphan_acks, run_direct_send_worker, DirectSendNow,
+            DirectSendTransport, DirectSendWake, TransportFuture,
+        };
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        state
+            .direct_send_outbox
+            .emit_events_to(state.broadcast_tx.clone());
+        state
+            .direct_send_outbox
+            .set_local_agent_id(hex::encode(state.agent.agent_id().as_bytes()));
+
+        let peer = x0x::identity::AgentId([0x7a; 32]);
+        let peer_hex = hex::encode(peer.as_bytes());
+        let peer_machine = x0x::identity::MachineId([0x7b; 32]);
+        let self_id = state.agent.agent_id();
+        let now_ms = now_unix_ms();
+
+        let lid = "late-e2e-42";
+        let rid = x0x::dm::DmLogicalId::parse(lid)
+            .expect("logical id")
+            .request_id(self_id, peer);
+        let payload = b"tombstoned-then-queued".to_vec();
+        let digest: [u8; 32] = blake3::hash(&payload).into();
+
+        let acks = state.agent.dm_inflight_acks();
+        let waiter_rx = acks.register_for_protocol(
+            rid,
+            x0x::dm::DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            Some(peer_machine),
+        );
+        acks.set_payload_digest(&rid, digest);
+        drop(waiter_rx);
+        acks.abandon(&rid);
+        assert_eq!(acks.receipt_status(&rid), x0x::dm::DmReceiptStatus::Pending);
+
+        let obligation = queued_obligation(
+            lid,
+            DirectSendOptions::default(),
+            peer,
+            payload,
+            (now_ms + 300_000, rid),
+            now_ms,
+        );
+        let ledger = LedgerReceipt::of(&acks, &rid);
+        assert_eq!(
+            state.direct_send_outbox.enqueue(obligation, ledger).await,
+            EnqueueOutcome::Queued
+        );
+        state
+            .direct_send_outbox
+            .note_attempts(vec![(rid, peer_hex.clone(), digest, peer_machine)])
+            .await
+            .expect("note attempt");
+        // enqueue resets next_retry_at_ms = 0; one timeout pass at mono_ms = 0
+        // schedules backoff >= 1600 ms so the worker's initial tick at mono_ms = 50
+        // keeps the obligation held until LateAck wakes settle_late_ack.
+        struct TimeoutOnceTransport;
+        impl DirectSendTransport for TimeoutOnceTransport {
+            fn recipient_blocked(
+                &self,
+                _recipient: x0x::identity::AgentId,
+            ) -> TransportFuture<'_, bool> {
+                Box::pin(async { false })
+            }
+            fn send(
+                &self,
+                _recipient: x0x::identity::AgentId,
+                _payload: Vec<u8>,
+                _config: x0x::dm::DmSendConfig,
+                _budget: Duration,
+            ) -> TransportFuture<'_, Result<(), x0x::dm::DmError>> {
+                Box::pin(async {
+                    Err(x0x::dm::DmError::Timeout {
+                        retries: 0,
+                        elapsed: Duration::from_millis(50),
+                        reason: x0x::dm::TimeoutReason::AckTimeout,
+                        stages: None,
+                    })
+                })
+            }
+        }
+        struct NoSendTransport;
+        impl DirectSendTransport for NoSendTransport {
+            fn recipient_blocked(
+                &self,
+                _recipient: x0x::identity::AgentId,
+            ) -> TransportFuture<'_, bool> {
+                Box::pin(async { false })
+            }
+            fn send(
+                &self,
+                _recipient: x0x::identity::AgentId,
+                _payload: Vec<u8>,
+                _config: x0x::dm::DmSendConfig,
+                _budget: Duration,
+            ) -> TransportFuture<'_, Result<(), x0x::dm::DmError>> {
+                panic!("worker must settle held obligation via LateAck without resending")
+            }
+        }
+        state
+            .direct_send_outbox
+            .step(
+                DirectSendNow {
+                    wall_ms: now_ms,
+                    mono_ms: 0,
+                },
+                &|r| LedgerReceipt::of(&acks, r),
+                &TimeoutOnceTransport,
+            )
+            .await;
+        assert_eq!(state.direct_send_outbox.snapshot().await.len(), 1);
+
+        let (wake_tx, wake_rx) = tokio::sync::mpsc::channel::<DirectSendWake>(16);
+        let worker_cancel = tokio_util::sync::CancellationToken::new();
+        let fwd_handle = tokio::spawn(forward_late_and_orphan_acks(
+            acks.subscribe_orphan_acks(),
+            acks.subscribe_late_acks(),
+            wake_tx,
+            worker_cancel.clone(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let worker_acks = acks.clone();
+        let worker_stop = worker_cancel.clone();
+        let worker_handle = tokio::spawn(async move {
+            run_direct_send_worker(
+                &worker_state.direct_send_outbox,
+                &|r| LedgerReceipt::of(&worker_acks, r),
+                &NoSendTransport,
+                &|| DirectSendNow {
+                    wall_ms: now_ms + 50,
+                    mono_ms: 50,
+                },
+                wake_rx,
+                async move { worker_stop.cancelled().await },
+            )
+            .await;
+        });
+
+        let mut bcast_rx = state.broadcast_tx.subscribe();
+
+        let wait_state = Arc::clone(&state);
+        let wait_peer_hex = peer_hex.clone();
+        let wait_task = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let resp = direct_receipt(
+                State(wait_state),
+                axum::extract::Path(lid.to_string()),
+                axum::extract::Query(DirectReceiptGetQuery {
+                    agent_id: wait_peer_hex,
+                    wait: Some(5),
+                }),
+            )
+            .await
+            .into_response();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("wait body");
+            let json: serde_json::Value = serde_json::from_slice(&bytes).expect("wait json");
+            (started.elapsed(), json)
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            state.direct_send_outbox.snapshot().await.len(),
+            1,
+            "obligation must still be held before late ACK arrives"
+        );
+        assert!(
+            !acks.resolve_for_protocol(
+                &rid,
+                x0x::dm::DM_PROTOCOL_DURABLE_ACK,
+                peer,
+                peer_machine,
+                x0x::dm::DmAckOutcome::Accepted,
+            ),
+            "resolve_for_protocol returns false when no live waiter exists, while resolve_late settles the tombstone"
+        );
+        assert_eq!(
+            acks.receipt_status(&rid),
+            x0x::dm::DmReceiptStatus::DeliveredLate
+        );
+
+        let (elapsed, wait_json) = tokio::time::timeout(Duration::from_secs(3), wait_task)
+            .await
+            .expect("?wait timed out")
+            .expect("?wait task panicked");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "late ACK must wake ?wait promptly: {elapsed:?}"
+        );
+        assert_eq!(wait_json["status"], "delivered_late");
+        assert_eq!(wait_json["payload_digest"], hex::encode(digest));
+        assert!(wait_json.get("timed_out").is_none());
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), bcast_rx.recv())
+            .await
+            .expect("expected direct_send.delivered event from held obligation settlement")
+            .expect("broadcast open");
+        assert_eq!(ev.event_type, "direct_send.delivered");
+        assert_eq!(ev.data["logical_id"], lid);
+        assert_eq!(ev.data["request_id"], hex::encode(rid));
+        assert_eq!(ev.data["agent_id"], peer_hex);
+        assert_eq!(ev.data["late"], true);
+        assert_eq!(ev.data["payload_digest"], hex::encode(digest));
+        assert!(ev.data.get("payload").is_none());
+
+        assert!(
+            state.direct_send_outbox.snapshot().await.is_empty(),
+            "held obligation must be removed once late ACK settles it"
+        );
+
+        let _ = acks.resolve_for_protocol(
+            &rid,
+            x0x::dm::DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            peer_machine,
+            x0x::dm::DmAckOutcome::Accepted,
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), bcast_rx.recv())
+                .await
+                .is_err(),
+            "no duplicate direct_send.delivered event may be emitted"
+        );
+
+        worker_cancel.cancel();
+        let _ = fwd_handle.await;
+        let _ = worker_handle.await;
     }
 }

@@ -2119,6 +2119,7 @@ pub(in crate::server) async fn rider_events_sse(
             let mut recheck_pending = false;
             let mut cert_author_filter: Option<String> = None;
             let mut pending_bcast_event: Option<crate::server::sse::SseEvent> = None;
+            let mut pending_bcast_resync = false;
 
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
@@ -2150,7 +2151,14 @@ pub(in crate::server) async fn rider_events_sse(
                             }
                             pending_bcast_event = Some(ev);
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                sub_agent_id = %sub_agent_id,
+                                "[6/6 x0xd] rider SSE client lagged behind broadcast stream"
+                            );
+                            pending_bcast_resync = true;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             bcast_open = false;
                             continue;
@@ -2193,6 +2201,9 @@ pub(in crate::server) async fn rider_events_sse(
             let Ok(live_record) = resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await else {
                 break;
             };
+            if pending_bcast_resync && scopes_allow_dm_send(&live_record.scopes) {
+                yield Ok::<Event, Infallible>(crate::server::sse::resync_sse_event("direct_send"));
+            }
             if let Some(ev) = pending_bcast_event {
                 if scopes_allow_dm_send(&live_record.scopes) {
                     let data = serde_json::to_string(&ev).unwrap_or_default();

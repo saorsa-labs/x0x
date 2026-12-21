@@ -3695,39 +3695,20 @@ async fn serve_with_options_inner(
 
     {
         use routes::direct_outbox::{
-            run_direct_send_worker, AgentDirectSendTransport, DirectSendNow, DirectSendWake,
-            LedgerReceipt,
+            forward_late_and_orphan_acks, run_direct_send_worker, AgentDirectSendTransport,
+            DirectSendNow, DirectSendWake, LedgerReceipt,
         };
         use tokio::sync::broadcast::error::RecvError;
         let (wake_tx, wake_rx) = tokio::sync::mpsc::channel::<DirectSendWake>(256);
         let acks = state.agent.dm_inflight_acks();
-        let mut orphan_acks = acks.subscribe_orphan_acks();
-        let mut late_acks = acks.subscribe_late_acks();
+        let orphan_acks = acks.subscribe_orphan_acks();
+        let late_acks = acks.subscribe_late_acks();
         let ack_tx = wake_tx.clone();
         let orphan_shutdown = state.shutdown_started.clone();
         bg_tasks.push((
             "direct_send_orphan_acks",
             spawn_built(move || async move {
-                let mut orphan_open = true;
-                let mut late_open = true;
-                while orphan_open || late_open {
-                    let recv = tokio::select! {
-                        biased;
-                        () = orphan_shutdown.cancelled() => break,
-                        recv = orphan_acks.recv(), if orphan_open => (true, recv),
-                        recv = late_acks.recv(), if late_open => (false, recv),
-                    };
-                    match recv {
-                        (_, Ok(ack)) => {
-                            if ack_tx.send(DirectSendWake::LateAck(ack)).await.is_err() {
-                                break;
-                            }
-                        }
-                        (_, Err(RecvError::Lagged(_))) => {}
-                        (true, Err(RecvError::Closed)) => orphan_open = false,
-                        (false, Err(RecvError::Closed)) => late_open = false,
-                    }
-                }
+                forward_late_and_orphan_acks(orphan_acks, late_acks, ack_tx, orphan_shutdown).await;
             }),
         ));
         let mut adverts = state.agent.capability_store().subscribe_durable_adverts();

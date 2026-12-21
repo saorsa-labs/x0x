@@ -2754,6 +2754,8 @@ async fn run_direct_send_source(
 ) {
     let mut rx = state.broadcast_tx.subscribe();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
+    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let mut lag_seq: u64 = 0;
 
     loop {
         tokio::select! {
@@ -2764,7 +2766,47 @@ async fn run_direct_send_source(
             res = rx.recv() => {
                 let event = match res {
                     Ok(ev) => ev,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            "webhook direct_send source lagged behind broadcast stream"
+                        );
+                        let now_ms = unix_now_ms();
+                        lag_seq = lag_seq.wrapping_add(1);
+                        let raw_text = serde_json::json!({
+                            "type": "resync",
+                            "stream": "direct_send",
+                            "skipped": skipped,
+                        })
+                        .to_string();
+                        let dedupe_key = format!("direct_send:resync:{now_ms}:{lag_seq}");
+                        for sub in &subscribers {
+                            let text = format_item_text(
+                                &raw_text,
+                                sub.config.body_mode,
+                                sub.config.max_text_chars,
+                            );
+                            let queued = QueuedWebhookItem {
+                                dedupe_key: dedupe_key.clone(),
+                                lane: Lane::Fast,
+                                enqueued_at_ms: now_ms,
+                                item: WebhookPayloadItem {
+                                    kind: "direct_send.resync".to_string(),
+                                    from: local_agent_hex.clone(),
+                                    from_name: None,
+                                    group_id: None,
+                                    topic: None,
+                                    ts: now_ms,
+                                    text,
+                                    msg_id: None,
+                                    request_id: None,
+                                    flags: vec!["resync".to_string()],
+                                },
+                            };
+                            try_enqueue_to_target(&sub.stats, &sub.tx, queued);
+                        }
+                        continue;
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
                 if !super::routes::direct_outbox::is_direct_send_event(&event.event_type) {

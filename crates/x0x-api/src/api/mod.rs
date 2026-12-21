@@ -1295,7 +1295,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         method: Method::Get,
         path: "/direct/receipts/:logical_id",
         cli_name: "direct receipt",
-        description: "Durable send outcome by logical_id (delivered, delivered_late, pending, unknown)",
+        description: "Durable send outcome by logical_id (delivered, delivered_late, queued, expired, failed, cancelled, pending, unknown)",
         category: "direct",
         request: RequestSpec::Fields(&[
             RequestField::query_as("agent_id", true, "AGENT_ID"),

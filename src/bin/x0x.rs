@@ -2692,15 +2692,16 @@ enum DirectSub {
     Connections,
     /// Show the outcome of a durable send by its logical id (#1109):
     /// delivered, delivered_late, queued, expired, failed, cancelled, pending
-    /// or unknown. Pass `--wait <secs>` to block on the daemon until a
-    /// terminal state is reached or the timeout elapses.
+    /// or unknown. Pass `--wait <secs>` (capped at 86400 s / 24 h) to block on
+    /// the daemon until a final state is reached or the timeout elapses.
     Receipt {
         /// The `--logical-id` the send used.
         logical_id: String,
         /// Recipient agent ID (hex).
         agent_id: String,
-        /// Block on the daemon up to this many seconds until the send reaches
-        /// a terminal state (returns immediately if already terminal).
+        /// Block on the daemon up to this many seconds (max 86400 s / 24 h;
+        /// larger values are capped at 86400) until the send reaches a final
+        /// state; returns immediately if already final.
         #[arg(long, value_name = "SECS")]
         wait: Option<u64>,
     },

@@ -1561,7 +1561,7 @@ fn dm_webhook_item_includes_ids_when_present_and_keeps_dedupe_key() {
     assert_eq!(v_with["msg_id"], msg_id);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn webhook_direct_send_selector_delivers_outbox_terminal_events() {
     let wh_check = WebhookConfig {
         name: "all-selectors".to_string(),
@@ -1706,6 +1706,30 @@ async fn webhook_direct_send_selector_delivers_outbox_terminal_events() {
             "direct_send.delivered".to_string(),
             "direct_send.expired".to_string(),
         ]
+    );
+
+    tokio::task::yield_now().await;
+    let noise = crate::server::sse::SseEvent {
+        event_type: "test.noise".to_string(),
+        data: serde_json::Value::Null,
+    };
+    for _ in 0..300u16 {
+        let _ = state.broadcast_tx.send(noise.clone());
+    }
+    let resync_post = tokio::time::timeout(Duration::from_secs(3), posts.recv())
+        .await
+        .expect("direct_send.resync webhook timeout")
+        .expect("direct_send.resync webhook post");
+    let resync_body: WebhookPostBody =
+        serde_json::from_slice(&resync_post.body).expect("resync webhook json");
+    assert!(
+        resync_body
+            .items
+            .iter()
+            .any(|item| item.kind == "direct_send.resync"
+                && item.flags.iter().any(|f| f == "resync")),
+        "expected direct_send.resync item on lag, got {:?}",
+        resync_body.items
     );
 
     drop(state);

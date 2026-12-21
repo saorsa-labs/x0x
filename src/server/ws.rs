@@ -900,6 +900,7 @@ fn slow_consumer_close_message() -> axum::extract::ws::Message {
 enum ResyncStream {
     DirectRequest,
     GroupJoinRequest,
+    DirectSend,
 }
 
 impl ResyncStream {
@@ -907,6 +908,7 @@ impl ResyncStream {
         match self {
             Self::DirectRequest => super::sse::DIRECT_REQUEST_EVENT,
             Self::GroupJoinRequest => super::sse::GROUP_JOIN_REQUEST_EVENT,
+            Self::DirectSend => "direct_send",
         }
     }
 }
@@ -915,8 +917,10 @@ impl ResyncStream {
 struct WsPendingResync {
     direct_request_pending: AtomicBool,
     group_join_request_pending: AtomicBool,
+    direct_send_pending: AtomicBool,
     direct_request_drops: AtomicU64,
     group_join_request_drops: AtomicU64,
+    direct_send_drops: AtomicU64,
     notify: tokio::sync::Notify,
 }
 
@@ -933,6 +937,10 @@ impl WsPendingResync {
                 self.group_join_request_pending
                     .store(true, Ordering::Release);
             }
+            ResyncStream::DirectSend => {
+                self.direct_send_drops.fetch_add(1, Ordering::Relaxed);
+                self.direct_send_pending.store(true, Ordering::Release);
+            }
         }
         self.notify.notify_one();
     }
@@ -946,6 +954,9 @@ impl WsPendingResync {
                 self.group_join_request_pending
                     .store(true, Ordering::Release);
             }
+            ResyncStream::DirectSend => {
+                self.direct_send_pending.store(true, Ordering::Release);
+            }
         }
         self.notify.notify_one();
     }
@@ -953,6 +964,7 @@ impl WsPendingResync {
     fn has_pending(&self) -> bool {
         self.direct_request_pending.load(Ordering::Acquire)
             || self.group_join_request_pending.load(Ordering::Acquire)
+            || self.direct_send_pending.load(Ordering::Acquire)
     }
 
     fn take_next(&self) -> Option<ResyncStream> {
@@ -963,6 +975,8 @@ impl WsPendingResync {
             .swap(false, Ordering::AcqRel)
         {
             Some(ResyncStream::GroupJoinRequest)
+        } else if self.direct_send_pending.swap(false, Ordering::AcqRel) {
+            Some(ResyncStream::DirectSend)
         } else {
             None
         }
@@ -979,6 +993,7 @@ impl WsPendingResync {
             ResyncStream::GroupJoinRequest => {
                 self.group_join_request_pending.load(Ordering::Acquire)
             }
+            ResyncStream::DirectSend => self.direct_send_pending.load(Ordering::Acquire),
         }
     }
 
@@ -987,6 +1002,7 @@ impl WsPendingResync {
         match stream {
             ResyncStream::DirectRequest => self.direct_request_drops.load(Ordering::Relaxed),
             ResyncStream::GroupJoinRequest => self.group_join_request_drops.load(Ordering::Relaxed),
+            ResyncStream::DirectSend => self.direct_send_drops.load(Ordering::Relaxed),
         }
     }
 }
@@ -1508,6 +1524,7 @@ fn spawn_navigation_forwarder(
                                 "[6/6 x0xd] WS navigation forwarder lagged behind broadcast stream"
                             );
                             pending_resync.mark_lagged(ResyncStream::GroupJoinRequest);
+                            pending_resync.mark_lagged(ResyncStream::DirectSend);
                             if call_tx.is_closed() {
                                 break;
                             }
@@ -1529,6 +1546,21 @@ fn spawn_navigation_forwarder(
                         }
                         super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT => {
                             WsOutbound::DirectSendExpired { data: event.data }
+                        }
+                        super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT => {
+                            WsOutbound::DirectSendDelivered { data: event.data }
+                        }
+                        super::routes::direct_outbox::DIRECT_SEND_FAILED_EVENT => {
+                            WsOutbound::DirectSendFailed { data: event.data }
+                        }
+                        super::routes::direct_outbox::DIRECT_SEND_CANCELLED_EVENT => {
+                            WsOutbound::DirectSendCancelled { data: event.data }
+                        }
+                        super::routes::DIRECT_REQUEST_ACCEPTED_EVENT => {
+                            WsOutbound::DirectRequestAccepted { data: event.data }
+                        }
+                        super::routes::DIRECT_REQUEST_DROPPED_EVENT => {
+                            WsOutbound::DirectRequestDropped { data: event.data }
                         }
                         super::system_events::NETWORK_RESUME_EVENT => {
                             WsOutbound::SystemNetworkResume { data: event.data }
@@ -1984,7 +2016,6 @@ async fn handle_ws_connection(
         // backfill, then the `live` marker, then the live forwarder.
         let mut direct_rx = state.agent.subscribe_direct();
         let mut dm_req_rx = state.dm_requests.subscribe();
-        let mut direct_bcast_rx = state.broadcast_tx.subscribe();
         let mut dm_backfill_hashes: Option<std::collections::HashSet<[u8; 32]>> = None;
         let mut seen_dm_request_ids: HashSet<String> = HashSet::new();
         if let Some(limit) = direct_backfill {
@@ -2097,7 +2128,6 @@ async fn handle_ws_connection(
             let mut dedupe = dm_backfill_hashes;
             let mut seen_req_ids = seen_dm_request_ids;
             let mut dm_req_open = true;
-            let mut direct_bcast_open = true;
             loop {
                 tokio::select! {
                     maybe_msg = direct_rx.recv() => {
@@ -2171,47 +2201,6 @@ async fn handle_ws_connection(
                             Err(broadcast::error::RecvError::Closed) => {
                                 dm_req_open = false;
                             }
-                        }
-                    }
-                    res = direct_bcast_rx.recv(), if direct_bcast_open => {
-                        let event = match res {
-                            Ok(event) => event,
-                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                tracing::warn!(
-                                    skipped,
-                                    session_id = %sid,
-                                    "[6/6 x0xd] direct WS forwarder lagged behind broadcast stream"
-                                );
-                                if tx.is_closed() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            Err(broadcast::error::RecvError::Closed) => {
-                                direct_bcast_open = false;
-                                continue;
-                            }
-                        };
-                        let out = match event.event_type.as_str() {
-                            super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT => {
-                                WsOutbound::DirectSendDelivered { data: event.data }
-                            }
-                            super::routes::direct_outbox::DIRECT_SEND_FAILED_EVENT => {
-                                WsOutbound::DirectSendFailed { data: event.data }
-                            }
-                            super::routes::direct_outbox::DIRECT_SEND_CANCELLED_EVENT => {
-                                WsOutbound::DirectSendCancelled { data: event.data }
-                            }
-                            super::routes::DIRECT_REQUEST_ACCEPTED_EVENT => {
-                                WsOutbound::DirectRequestAccepted { data: event.data }
-                            }
-                            super::routes::DIRECT_REQUEST_DROPPED_EVENT => {
-                                WsOutbound::DirectRequestDropped { data: event.data }
-                            }
-                            _ => continue,
-                        };
-                        if !feed_critical(&tx, out, &dm_stats, &dm_slow_close, &dm_counted) {
-                            break;
                         }
                     }
                 }
@@ -7086,7 +7075,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outbox_receipts_and_request_outcomes_push_once_on_events_direct_events_and_ws_direct(
+    async fn outbox_receipts_and_request_outcomes_push_once_on_events_direct_events_ws_and_ws_direct(
     ) -> anyhow::Result<()> {
         use axum::response::IntoResponse as _;
         use futures_util::StreamExt as _;
@@ -7100,6 +7089,9 @@ mod tests {
             .set_local_agent_id(hex::encode(state.agent.agent_id().as_bytes()));
 
         let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), true).await;
+        let (mut ws_general, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+        assert_eq!(next_ws_json(&mut ws_general).await["type"], "connected");
         let (mut ws_direct, _) =
             tokio_tungstenite::connect_async(format!("ws://{addr}/ws/direct")).await?;
         assert_eq!(next_ws_json(&mut ws_direct).await["type"], "connected");
@@ -7337,6 +7329,26 @@ mod tests {
             ("direct.request.dropped", None),
         ];
 
+        let mut ws_general_outcomes = Vec::new();
+        while ws_general_outcomes.len() < expected.len() {
+            let frame = next_ws_json(&mut ws_general).await;
+            let ty = frame["type"].as_str().unwrap_or_default().to_string();
+            if ty == "direct.request" || ty == "direct_message" {
+                continue;
+            }
+            let late = frame["data"].get("late").and_then(|v| v.as_bool());
+            ws_general_outcomes.push((ty, late, frame));
+        }
+        for (idx, (exp_ty, exp_late)) in expected.iter().enumerate() {
+            assert_eq!(ws_general_outcomes[idx].0, *exp_ty, "plain /ws frame {idx}");
+            assert_eq!(
+                ws_general_outcomes[idx].1, *exp_late,
+                "plain /ws late {idx}"
+            );
+        }
+        assert_eq!(ws_general_outcomes[5].2["data"]["id"], req_accept_id);
+        assert_eq!(ws_general_outcomes[6].2["data"]["dropped_id"], req_drop_id);
+
         let mut ws_outcomes = Vec::new();
         while ws_outcomes.len() < expected.len() {
             let frame = next_ws_json(&mut ws_direct).await;
@@ -7353,6 +7365,18 @@ mod tests {
         }
         assert_eq!(ws_outcomes[5].2["data"]["id"], req_accept_id);
         assert_eq!(ws_outcomes[6].2["data"]["dropped_id"], req_drop_id);
+
+        while let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_millis(120), ws_general.next()).await
+        {
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
+                let val: serde_json::Value = serde_json::from_str(&text)?;
+                if matches!(val["type"].as_str(), Some("pong" | "direct_message")) {
+                    continue;
+                }
+                anyhow::bail!("unexpected duplicate frame on plain /ws: {val}");
+            }
+        }
 
         while let Ok(Some(Ok(msg))) =
             tokio::time::timeout(Duration::from_millis(120), ws_direct.next()).await
@@ -8094,6 +8118,13 @@ mod tests {
             }
         };
         assert_eq!(resync_direct["stream"], "group.join_request");
+        let resync_direct_send = loop {
+            let val = next_ws_json(&mut ws_direct).await;
+            if val["type"] == "resync" {
+                break val;
+            }
+        };
+        assert_eq!(resync_direct_send["stream"], "direct_send");
 
         let resync_general = loop {
             let val = next_ws_json(&mut ws_general).await;
@@ -8102,6 +8133,13 @@ mod tests {
             }
         };
         assert_eq!(resync_general["stream"], "group.join_request");
+        let resync_general_send = loop {
+            let val = next_ws_json(&mut ws_general).await;
+            if val["type"] == "resync" {
+                break val;
+            }
+        };
+        assert_eq!(resync_general_send["stream"], "direct_send");
 
         let _ = shutdown.send(());
         Ok(())

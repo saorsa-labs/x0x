@@ -3075,6 +3075,7 @@ pub struct InFlightAcks {
     /// holds the request can settle it. See [`Self::subscribe_orphan_acks`].
     orphan_acks: tokio::sync::broadcast::Sender<OrphanDurableAck>,
     late_acks: tokio::sync::broadcast::Sender<OrphanDurableAck>,
+    delivered_acks: tokio::sync::broadcast::Sender<OrphanDurableAck>,
     /// #2454: told the request id when a late ACK turns a tombstone into
     /// `delivered_late`. Set once by the agent; it must not block.
     late_delivery: Arc<std::sync::OnceLock<LateDeliveryHook>>,
@@ -3106,6 +3107,7 @@ impl Default for InFlightAcks {
             receipts: Arc::default(),
             orphan_acks: tokio::sync::broadcast::channel(ORPHAN_ACK_SIGNAL_CAPACITY).0,
             late_acks: tokio::sync::broadcast::channel(ORPHAN_ACK_SIGNAL_CAPACITY).0,
+            delivered_acks: tokio::sync::broadcast::channel(ORPHAN_ACK_SIGNAL_CAPACITY).0,
             late_delivery: Arc::default(),
         }
     }
@@ -3310,6 +3312,7 @@ impl Clone for InFlightAcks {
             receipts: Arc::clone(&self.receipts),
             orphan_acks: self.orphan_acks.clone(),
             late_acks: self.late_acks.clone(),
+            delivered_acks: self.delivered_acks.clone(),
             late_delivery: Arc::clone(&self.late_delivery),
         }
     }
@@ -3501,6 +3504,11 @@ impl InFlightAcks {
                         waiter.binding(),
                         Instant::now(),
                     );
+                    let _ = self.delivered_acks.send(OrphanDurableAck {
+                        request_id: *request_id,
+                        sender: ack_sender,
+                        machine: ack_machine,
+                    });
                 }
                 // Stamp BEFORE send so the receiver observes it after recv.
                 let _ = waiter.reply.send(outcome);
@@ -3735,6 +3743,10 @@ impl InFlightAcks {
 
     pub fn subscribe_late_acks(&self) -> tokio::sync::broadcast::Receiver<OrphanDurableAck> {
         self.late_acks.subscribe()
+    }
+
+    pub fn subscribe_delivered_acks(&self) -> tokio::sync::broadcast::Receiver<OrphanDurableAck> {
+        self.delivered_acks.subscribe()
     }
 
     /// Diagnostic count of remembered durable request outcomes.
