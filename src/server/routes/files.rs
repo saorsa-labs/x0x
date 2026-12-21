@@ -1951,14 +1951,29 @@ async fn stream_file_chunks(
     }
 
     // Mark as complete on sender side
-    {
+    let completed_outbound = {
         let mut transfers = state.file_transfers.write().await;
         if let Some(t) = transfers.get_mut(transfer_id) {
+            let newly_completed = t.status != x0x::files::TransferStatus::Complete;
             t.status = x0x::files::TransferStatus::Complete;
             t.completed_at_unix_ms = Some(file_transfer_now().1);
+            newly_completed.then(|| (t.remote_agent_id.clone(), t.filename.clone(), t.total_size))
+        } else {
+            None
         }
-    }
+    };
     state.file_chunk_acks.write().await.remove(transfer_id);
+    if let Some((remote_agent_id, raw_filename, total_size)) = completed_outbound {
+        crate::server::harness_supervisor::notify_completed_file_transfer(
+            state,
+            x0x::files::TransferDirection::Sending,
+            transfer_id,
+            &remote_agent_id,
+            &raw_filename,
+            total_size,
+        )
+        .await;
+    }
     tracing::info!("File transfer complete (sender): {transfer_id}");
 }
 
@@ -2687,14 +2702,18 @@ async fn finalize_received_transfer(
         return;
     }
 
-    {
+    let completed_inbound = {
         let mut transfers = state.file_transfers.write().await;
         if let Some(t) = transfers.get_mut(transfer_id) {
+            let newly_completed = t.status != x0x::files::TransferStatus::Complete;
             t.status = x0x::files::TransferStatus::Complete;
             t.output_path = Some(final_path.to_string_lossy().to_string());
             t.completed_at_unix_ms = Some(file_transfer_now().1);
+            newly_completed.then(|| (t.remote_agent_id.clone(), t.filename.clone(), t.total_size))
+        } else {
+            None
         }
-    }
+    };
     state.pending_file_chunks.write().await.remove(transfer_id);
 
     let _ = state.broadcast_tx.send(SseEvent {
@@ -2706,6 +2725,18 @@ async fn finalize_received_transfer(
             "path": final_path.to_string_lossy(),
         }),
     });
+
+    if let Some((remote_agent_id, raw_filename, total_size)) = completed_inbound {
+        crate::server::harness_supervisor::notify_completed_file_transfer(
+            state,
+            x0x::files::TransferDirection::Receiving,
+            transfer_id,
+            &remote_agent_id,
+            &raw_filename,
+            total_size,
+        )
+        .await;
+    }
 
     tracing::info!(
         "File transfer complete (receiver): {} -> {}",
@@ -6168,5 +6199,303 @@ mod tests {
         )
         .await;
         assert_eq!(slot.last_acked.load(Ordering::SeqCst), 2);
+    }
+
+    #[derive(Default)]
+    struct RecordingFileNotifier {
+        calls: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl RecordingFileNotifier {
+        fn snapshot(&self) -> Vec<(String, String)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::server::harness_supervisor::WakeNotifier for RecordingFileNotifier {
+        fn notify_wake(&self, title: &str, body: &str) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((title.to_string(), body.to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_file_transfers_notify_both_directions_once_sanitize_filenames_and_respect_gating(
+    ) {
+        let _hook_lock = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let _guard = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            ..FileRouteTestHook::default()
+        });
+
+        let (sender_state, sender_dir) = route_state().await;
+        let (receiver_state, _receiver_dir) = route_state().await;
+        tokio::fs::create_dir_all(&receiver_state.transfers_dir)
+            .await
+            .expect("receiver transfers dir");
+        let sender_id = sender_state.agent.agent_id();
+        let receiver_id = receiver_state.agent.agent_id();
+        let sender_hex = hex::encode(sender_id.as_bytes());
+        let receiver_hex = hex::encode(receiver_id.as_bytes());
+
+        {
+            let mut contacts = sender_state.contacts.write().await;
+            contacts.add(x0x::contacts::Contact {
+                agent_id: receiver_id,
+                trust_level: x0x::contacts::TrustLevel::Trusted,
+                label: Some("Klaus".to_string()),
+                added_at: 1_000,
+                last_seen: Some(1_000),
+                identity_type: x0x::contacts::IdentityType::Anonymous,
+                machines: Vec::new(),
+                dm_capabilities: None,
+            });
+        }
+        {
+            let mut contacts = receiver_state.contacts.write().await;
+            contacts.add(x0x::contacts::Contact {
+                agent_id: sender_id,
+                trust_level: x0x::contacts::TrustLevel::Trusted,
+                label: Some("Winston".to_string()),
+                added_at: 1_000,
+                last_seen: Some(1_000),
+                identity_type: x0x::contacts::IdentityType::Anonymous,
+                machines: Vec::new(),
+                dm_capabilities: None,
+            });
+        }
+
+        let sender_notifier = Arc::new(RecordingFileNotifier::default());
+        {
+            let mut reg = sender_state.harness_registry.lock().await;
+            reg.set_wake_notifier_for_test(Arc::clone(&sender_notifier)
+                as Arc<dyn crate::server::harness_supervisor::WakeNotifier>);
+        }
+        let receiver_notifier = Arc::new(RecordingFileNotifier::default());
+        {
+            let mut reg = receiver_state.harness_registry.lock().await;
+            reg.set_wake_notifier_for_test(Arc::clone(&receiver_notifier)
+                as Arc<dyn crate::server::harness_supervisor::WakeNotifier>);
+        }
+
+        let payload = vec![b'x'; 2048];
+        let mut hasher = Sha256::new();
+        hasher.update(&payload);
+        let sha256 = hex::encode(hasher.finalize());
+        let raw_filename = "../dirty\n\x1b[31m\u{202E}archive.tar.gz";
+
+        let source_path = sender_dir.path().join("archive.tar.gz");
+        std::fs::write(&source_path, &payload).unwrap();
+        let source_path_str = source_path.to_string_lossy().to_string();
+
+        let tid = uuid::Uuid::new_v4().to_string();
+        sender_state.file_transfers.write().await.insert(
+            tid.clone(),
+            x0x::files::TransferState {
+                transfer_id: tid.clone(),
+                direction: x0x::files::TransferDirection::Sending,
+                remote_agent_id: receiver_hex.clone(),
+                filename: raw_filename.to_string(),
+                total_size: payload.len() as u64,
+                bytes_transferred: 0,
+                status: x0x::files::TransferStatus::InProgress,
+                sha256: sha256.clone(),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: Some(source_path_str.clone()),
+                output_path: None,
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+                accept_dispatched: false,
+                chunk_admit_held: false,
+            },
+        );
+        receiver_state.file_transfers.write().await.insert(
+            tid.clone(),
+            test_receiving_transfer(
+                &tid,
+                &sender_id,
+                raw_filename,
+                payload.len() as u64,
+                sha256.clone(),
+            ),
+        );
+
+        let task_sender = Arc::clone(&sender_state);
+        let task_tid = tid.clone();
+        let task_sha = sha256.clone();
+        let stream_task = tokio::spawn(async move {
+            stream_file_chunks(
+                &task_sender,
+                &task_tid,
+                &source_path_str,
+                &task_sha,
+                &receiver_id,
+            )
+            .await;
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while sender_state
+            .file_transfers
+            .read()
+            .await
+            .get(&tid)
+            .map(|t| t.bytes_transferred)
+            .unwrap_or(0)
+            < payload.len() as u64
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "sender did not stream chunk"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Receiver gets chunk -> completes and fires inbound notification once.
+        handle_file_chunk(
+            &receiver_state,
+            &sender_id,
+            x0x::files::FileChunk {
+                transfer_id: tid.clone(),
+                sequence: 0,
+                data: BASE64.encode(&payload),
+            },
+        )
+        .await;
+        assert_eq!(
+            receiver_notifier.snapshot(),
+            vec![(
+                "x0x".to_string(),
+                "Winston sent you dirty archive.tar.gz (2.0 KiB)".to_string(),
+            )]
+        );
+
+        // Duplicate chunk (re-ack), Complete frame, duplicate Complete frame, and direct re-call
+        // must not fire a second inbound notification.
+        handle_file_chunk(
+            &receiver_state,
+            &sender_id,
+            x0x::files::FileChunk {
+                transfer_id: tid.clone(),
+                sequence: 0,
+                data: BASE64.encode(&payload),
+            },
+        )
+        .await;
+        handle_file_complete(
+            &receiver_state,
+            &sender_id,
+            x0x::files::FileComplete {
+                transfer_id: tid.clone(),
+                sha256: sha256.clone(),
+            },
+        )
+        .await;
+        handle_file_complete(
+            &receiver_state,
+            &sender_id,
+            x0x::files::FileComplete {
+                transfer_id: tid.clone(),
+                sha256: sha256.clone(),
+            },
+        )
+        .await;
+        crate::server::harness_supervisor::notify_completed_file_transfer(
+            &receiver_state,
+            x0x::files::TransferDirection::Receiving,
+            &tid,
+            &sender_hex,
+            raw_filename,
+            payload.len() as u64,
+        )
+        .await;
+        assert_eq!(receiver_notifier.snapshot().len(), 1);
+
+        // Sender receives chunk ack -> finishes stream_file_chunks and fires outbound notification once.
+        handle_file_message(
+            &sender_state,
+            &receiver_id,
+            None,
+            x0x::files::FileMessage::ChunkAck {
+                transfer_id: tid.clone(),
+                sequence: 0,
+            },
+            Some(x0x::trust::TrustDecision::Accept),
+            false,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), stream_task)
+            .await
+            .expect("sender stream task timeout")
+            .expect("sender stream task join");
+
+        assert_eq!(
+            sender_notifier.snapshot(),
+            vec![(
+                "x0x".to_string(),
+                "Klaus received dirty archive.tar.gz".to_string(),
+            )]
+        );
+
+        // Duplicate ChunkAck, duplicate Accept, and direct re-call must not fire a second outbound notification.
+        handle_file_message(
+            &sender_state,
+            &receiver_id,
+            None,
+            x0x::files::FileMessage::ChunkAck {
+                transfer_id: tid.clone(),
+                sequence: 0,
+            },
+            Some(x0x::trust::TrustDecision::Accept),
+            false,
+        )
+        .await;
+        handle_file_message(
+            &sender_state,
+            &receiver_id,
+            None,
+            x0x::files::FileMessage::Accept {
+                transfer_id: tid.clone(),
+            },
+            Some(x0x::trust::TrustDecision::Accept),
+            false,
+        )
+        .await;
+        crate::server::harness_supervisor::notify_completed_file_transfer(
+            &sender_state,
+            x0x::files::TransferDirection::Sending,
+            &tid,
+            &receiver_hex,
+            raw_filename,
+            payload.len() as u64,
+        )
+        .await;
+        assert_eq!(sender_notifier.snapshot().len(), 1);
+
+        // Gating disabled via X0X_WAKE_NOTIFICATIONS=0 suppresses file completion notifications.
+        {
+            let mut reg = receiver_state.harness_registry.lock().await;
+            reg.set_wake_notification_env_for_test(
+                crate::server::harness_supervisor::WakeNotificationTestEnv {
+                    wake_env: Some("0".to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        crate::server::harness_supervisor::notify_completed_file_transfer(
+            &receiver_state,
+            x0x::files::TransferDirection::Receiving,
+            "gated-off-tid",
+            &sender_hex,
+            "quiet.txt",
+            64,
+        )
+        .await;
+        assert_eq!(receiver_notifier.snapshot().len(), 1);
     }
 }

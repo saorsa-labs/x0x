@@ -30,6 +30,9 @@ pub mod dm_hints;
 /// Shared harness binary allowlist and path validation helpers.
 pub mod harness;
 
+/// Shared local harness wake notification formatting, gating, and JSONL wake log helpers.
+pub mod harness_wakes;
+
 /// Per-harness locked-down working directories for headless wakes.
 pub mod harness_workdir;
 

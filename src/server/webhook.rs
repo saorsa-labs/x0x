@@ -61,12 +61,29 @@ const DEFAULT_MAX_PER_HOUR: u32 = 6;
 const DEFAULT_MAX_PER_DAY: u32 = 60;
 const DEFAULT_MAX_TEXT_CHARS: usize = 2_000;
 
-/// `[notify]` TOML section holding opt-in outbound notification sinks.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// `[notify]` TOML section holding opt-in outbound notification sinks and
+/// local desktop wake notification preferences.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotifyConfig {
+    /// Whether macOS desktop notifications are shown on headless harness wakes.
+    #[serde(default = "default_wake_notifications")]
+    pub wake_notifications: bool,
     /// Outbound signed HTTP webhook targets (`[[notify.webhook]]`).
     #[serde(default)]
     pub webhook: Vec<WebhookConfig>,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            wake_notifications: default_wake_notifications(),
+            webhook: Vec::new(),
+        }
+    }
+}
+
+const fn default_wake_notifications() -> bool {
+    true
 }
 
 /// Payload body verbosity mode for outbound webhook notifications.

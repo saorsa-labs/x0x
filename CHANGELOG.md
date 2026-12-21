@@ -4,12 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **macOS desktop notifications for direct requests, completed file transfers, and one-time Claude Code hook restart reminder:** `x0xd` now shows macOS desktop notifications for newly inserted pending direct message requests (`<sender> wants to connect: '<safe preview>'`, or `<sender> wants to connect` when no safe preview can be formed) and completed file transfers (`<sender> sent you <filename> (<size>)` on inbound save and `<peer> received <filename>` on outbound completion, sanitizing filenames and firing at most once per transfer). When `"claude"` is enrolled and `<home>/.claude/settings.json` has an `x0x` message hook, the first `"claude"` wake notification appends `"Restart Claude Code once so its x0x message hook loads."` and records `<data_dir>/wake-notify-restart-reminder-shown` (`0600`) so later wakes do not repeat it. All three reuse the `X0X_WAKE_NOTIFICATIONS` / `[notify] wake_notifications` / macOS GUI-session gate. Local-only; no wire, grant, or API changes.
+- **Visible macOS wake notifications and non-destructive `x0x harness wakes` log:** On macOS desktop sessions, `x0xd` now shows a native notification (`x0x` — `<sender> woke <target>: '<safe preview>'`, falling back to metadata-only text when no safe preview can be formed) whenever the bundled harness supervisor spawns a headless wake, firing via `/usr/bin/osascript` argv with a short timeout and defaulting to on (`X0X_WAKE_NOTIFICATIONS=0` or `[notify] wake_notifications = false` in daemon TOML disables; no-op on Linux/Windows, `CI`, or headless sessions). Every headless wake attempt (dispatched, failed, or refused) also appends one secret-redacted JSON line to `<data_dir>/harness-wakes.jsonl` (mode `0600`, capped at 1,000 entries), readable non-destructively even while `x0xd` is stopped via `x0x harness wakes [--limit N] [--json]`. Local-only; no wire or REST API changes.
+
 ### Documentation
 
 - **Encrypted Spaces: document the web app vs CLI/MCP two-channel split (#2466):** `README.md` and `SKILL.md` now say that an encrypted Space (`private_secure`, `public_request_secure`) has two chat channels that do not see each other: the web app (`x0x gui`) encrypts with `POST /groups/:id/secure/encrypt` and publishes on the Space chat topic, while `x0x group send`, `x0x harness send` and `x0x mcp` use `POST /groups/:id/secure/send` and `GET /history`. Teams should pick one channel per encrypted Space. This matches the note already in `docs/api-reference.md` and `docs/primers/groups.md`. Docs only; moving the web app onto the secure channel is a separate decision.
 
 ### Changed
 
+- **Clarify daemon display name vs enrolled harness labels in `x0x profile set` and `x0x setup`:** Human text output for `x0x profile set --display-name <NAME>` and `x0x setup` (when harnesses are enrolled) now prints a short note explaining that `--display-name` names the `x0x` daemon for peers while enrolled AI harnesses keep their own labels (such as `claude`), and that letting another user wake a harness requires `--harness <label>` on `x0x grant dm`. `--json` outputs are unchanged.
 - **Windows installer starts the daemon by default (#2431):** `scripts/install.ps1` now starts `x0xd` after installing, like `install.sh`, unless `-NoStart` is passed. `-Start` is still accepted for compatibility. Passing both `-Start` and `-NoStart`, or any unexpected positional argument, stops the installer with exit 2 before it downloads anything. The warning printed when an `x0xd` is already running no longer names `-Start`. The Windows installer-smoke job passes `-NoStart` so it still never starts a daemon.
 
 ## [0.65.0] - 2026-12-20
