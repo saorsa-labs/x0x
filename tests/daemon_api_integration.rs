@@ -3249,6 +3249,8 @@ async fn daemon_api_streams() {
         .unwrap();
     assert_eq!(r["active_streams"], 0);
     assert_eq!(r["connect_failed"], 0);
+    assert_eq!(r["socks_denied"], 0);
+    assert_eq!(r["socks_auth_failures"], 0);
     assert!(r["connect"].is_object(), "connect-ACL snapshot present");
 }
 

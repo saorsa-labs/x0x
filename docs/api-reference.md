@@ -5937,9 +5937,11 @@ Local `ssh -L`-style port forwarding over x0x byte-streams. The forwarder runs o
 | POST | `/forwards` | `x0x forward add [--ephemeral]` | Register a local loopback listener that tunnels to a peer's loopback service (persisted unless `--ephemeral`; **durable-owner** in every case) |
 | GET | `/forwards` | `x0x forward list` | List registered forwards, including persisted forwards that are down |
 | DELETE | `/forwards/:local_addr` | `x0x forward rm <local_addr>` | Tear down a forward by its local bind address and delete its persisted record (**durable-owner**) |
-| GET | `/streams` | `x0x streams` | Active forward-stream count, `connect_failed`, `machine_mismatch`, `socks_denied`, and the connect-ACL snapshot |
+| GET | `/streams` | `x0x streams` | Active forward-stream count, `connect_failed`, `machine_mismatch`, `socks_denied`, `socks_auth_failures`, and the connect-ACL snapshot |
 
 `socks_denied` counts SOCKS CONNECT replies of `0x02` (the peer connect gate denied the target). The field is `0` when the SOCKS listener is off.
+
+`socks_auth_failures` counts SOCKS sessions refused before CONNECT: a wrong or malformed RFC 1929 login, or a method offer without username/password (`0xFF`). Each failure also logs a warning. The field is `0` when the SOCKS listener is off.
 
 ### Loopback SOCKS5 listener
 
