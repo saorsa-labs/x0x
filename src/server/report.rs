@@ -813,7 +813,7 @@ pub(crate) fn report_logical_id_for_audience(secs: u64, audience: ReportAudience
 /// The durable direct-send obligation that carries a sent copy to
 /// `recipient` (#1354 slice 3): convenience wrapper for [`ReportAudience::Owner`].
 #[cfg(test)]
-pub(crate) fn report_obligation(
+pub(in crate::server) fn report_obligation(
     sender: crate::identity::AgentId,
     recipient: crate::identity::AgentId,
     created_unix: u64,
@@ -832,7 +832,7 @@ pub(crate) fn report_obligation(
 
 /// Audience-aware durable direct-send obligation for owner or opt-in
 /// maintainer report delivery (#2157).
-pub(crate) fn report_obligation_for_audience(
+pub(in crate::server) fn report_obligation_for_audience(
     sender: crate::identity::AgentId,
     recipient: crate::identity::AgentId,
     created_unix: u64,
@@ -1262,7 +1262,7 @@ pub(crate) struct QueueRefusal {
 
 /// Map an enqueue outcome to the `delivery` value or a [`QueueRefusal`].
 /// `delivery` describes the obligation as queued.
-pub(crate) fn queue_outcome(
+pub(in crate::server) fn queue_outcome(
     outcome: super::routes::direct_outbox::EnqueueOutcome,
     mut delivery: serde_json::Value,
 ) -> std::result::Result<serde_json::Value, QueueRefusal> {
@@ -2126,7 +2126,7 @@ async fn is_owner_report_sender(state: &Arc<AppState>, sender: &crate::identity:
 /// an authorized, non-blocked, non-revoked sender (within per-sender rate and
 /// quota bounds), persist it and emit [`REPORT_RECEIVED_EVENT`]. Returns `true`
 /// when recognized and stored (or already stored as a duplicate).
-pub(crate) async fn handle_inbound_report_dm(
+pub(in crate::server) async fn handle_inbound_report_dm(
     state: &Arc<AppState>,
     msg: &crate::direct::DirectMessage,
 ) -> bool {

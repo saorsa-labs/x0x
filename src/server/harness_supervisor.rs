@@ -1093,7 +1093,7 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &str, from: usize) -> Opt
     None
 }
 
-fn strip_pem_blocks(input: &str) -> String {
+pub(crate) fn strip_pem_blocks(input: &str) -> String {
     const BEGIN: &str = "-----BEGIN ";
     const END: &str = "-----END ";
     let mut out = String::with_capacity(input.len());
@@ -1178,7 +1178,7 @@ fn match_bearer_secret(rest: &str) -> Option<usize> {
     }
 }
 
-fn redact_inline_secret_patterns(line: &str) -> String {
+pub(crate) fn redact_inline_secret_patterns(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     let bytes = line.as_bytes();
@@ -1233,7 +1233,7 @@ fn is_secret_assignment_key(ident: &str, delim: u8) -> bool {
     delim == b'=' && (normalized == "key" || normalized.ends_with("_key"))
 }
 
-fn redact_line_assignments(line: &str) -> String {
+pub(crate) fn redact_line_assignments(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;

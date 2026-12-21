@@ -98,10 +98,56 @@ pub async fn send(
     verbose: bool,
     target_sub_agent_id: Option<&str>,
 ) -> Result<()> {
+    send_with_alias_dir(
+        client,
+        agent_id,
+        message,
+        require_ack_ms,
+        prefer_raw_quic_if_connected,
+        raw_quic_receive_ack_ms,
+        stop_fallback_on_raw_error,
+        require_gossip,
+        require_durable_app_ack,
+        logical_id,
+        deliver_until_ms,
+        ack_timeout_ms,
+        queue_on_ack_timeout_ms,
+        verbose,
+        target_sub_agent_id,
+        client.instance_dir(),
+    )
+    .await
+}
+
+/// Variant of [`send`] that resolves non-64-hex targets against `alias_dir/aliases.json`.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_with_alias_dir(
+    client: &DaemonClient,
+    agent_id: &str,
+    message: &str,
+    require_ack_ms: Option<u64>,
+    prefer_raw_quic_if_connected: Option<bool>,
+    raw_quic_receive_ack_ms: Option<u64>,
+    stop_fallback_on_raw_error: bool,
+    require_gossip: bool,
+    require_durable_app_ack: bool,
+    logical_id: Option<&str>,
+    deliver_until_ms: Option<u64>,
+    ack_timeout_ms: Option<u64>,
+    queue_on_ack_timeout_ms: Option<u64>,
+    verbose: bool,
+    target_sub_agent_id: Option<&str>,
+    alias_dir: Option<&std::path::Path>,
+) -> Result<()> {
     client.ensure_running().await?;
+    let (resolved_agent_id, resolved_from_alias) =
+        crate::cli::commands::alias::resolve_agent_target_in(alias_dir, agent_id)?;
+    let resolved_rider = target_sub_agent_id
+        .map(|raw| crate::cli::commands::alias::resolve_rider_target_in(alias_dir, raw))
+        .transpose()?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(message.as_bytes());
     let mut body = serde_json::json!({
-        "agent_id": agent_id,
+        "agent_id": resolved_agent_id,
         "payload": encoded,
         "require_durable_app_ack": require_durable_app_ack,
     });
@@ -134,19 +180,31 @@ pub async fn send(
     if let Some(ms) = queue_on_ack_timeout_ms {
         body["queue_on_ack_timeout_ms"] = serde_json::json!(ms);
     }
-    if let Some(target_sub_agent_id) = target_sub_agent_id {
+    if let Some(target_sub_agent_id) = resolved_rider.as_deref() {
         body["target_sub_agent_id"] = serde_json::json!(target_sub_agent_id);
     }
-    let resp = if ack_timeout_ms.is_some() {
+    let post_res = if ack_timeout_ms.is_some() {
         client
             .post_with_timeout(
                 "/direct/send",
                 &body,
                 x0x_client::direct_send_timeout_for(ack_timeout_ms),
             )
-            .await?
+            .await
     } else {
-        client.post("/direct/send", &body).await?
+        client.post("/direct/send", &body).await
+    };
+    let resp = match post_res {
+        Ok(resp) => resp,
+        Err(err) => {
+            if !resolved_from_alias && !crate::cli::commands::alias::is_hex64(agent_id) {
+                anyhow::bail!(
+                    "{err:#}\n{}",
+                    crate::cli::commands::alias::unknown_target_alias_hint(agent_id)
+                );
+            }
+            return Err(err);
+        }
     };
     if full_output(client, verbose) {
         print_value(client.format(), &resp);
@@ -158,7 +216,12 @@ pub async fn send(
     } else {
         println!(
             "{}",
-            send_outcome(&resp, agent_id, logical_id, require_durable_app_ack)
+            send_outcome(
+                &resp,
+                &resolved_agent_id,
+                logical_id,
+                require_durable_app_ack
+            )
         );
     }
     Ok(())
@@ -1435,5 +1498,129 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn send_resolves_local_alias_and_hints_on_unknown_non_hex() {
+        use crate::cli::commands::alias::AliasStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent_id = "11".repeat(32);
+        let sub_id = "22".repeat(32);
+        let mut store = AliasStore::default();
+        store.add("klaus@olga", &agent_id, Some(&sub_id)).unwrap();
+        store.save(dir.path()).unwrap();
+
+        let (url, _shutdown, captured) =
+            crate::cli::commands::test_support::start_capturing_mock_server(
+                serde_json::json!({"ok": true, "path": "gossip_inbox"}),
+            )
+            .await;
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+
+        send_with_alias_dir(
+            &client,
+            "klaus@olga",
+            "hello",
+            None,
+            None,
+            None,
+            false,
+            false,
+            true,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(dir.path()),
+        )
+        .await
+        .expect("send via alias");
+
+        send_with_alias_dir(
+            &client,
+            "klaus@olga",
+            "wake",
+            None,
+            None,
+            None,
+            false,
+            false,
+            true,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some("klaus@olga"),
+            Some(dir.path()),
+        )
+        .await
+        .expect("send via alias with --to-rider alias");
+
+        let requests: Vec<serde_json::Value> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "/direct/send")
+            .map(|(_, body)| body.clone())
+            .collect();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["agent_id"], agent_id);
+        assert!(
+            requests[0].get("target_sub_agent_id").is_none(),
+            "plain direct send must not implicitly inject target_sub_agent_id"
+        );
+        assert_eq!(requests[1]["agent_id"], agent_id);
+        assert_eq!(requests[1]["target_sub_agent_id"], sub_id);
+
+        // Unknown non-hex target keeps error and appends `x0x alias list` hint.
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"ok": true, "status": "ok"}))
+                }),
+            )
+            .route(
+                "/direct/send",
+                axum::routing::post(|| async {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({"ok": false, "error": "invalid agent_id"})),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let err_client = DaemonClient::new(None, Some(&err_url), OutputFormat::Text).unwrap();
+
+        let err = send_with_alias_dir(
+            &err_client,
+            "unknown@peer",
+            "hello",
+            None,
+            None,
+            None,
+            false,
+            false,
+            true,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(dir.path()),
+        )
+        .await
+        .expect_err("unknown alias should fail with daemon error");
+        server.abort();
+        let msg = err.to_string();
+        assert!(msg.contains("invalid agent_id"), "{msg}");
+        assert!(msg.contains("x0x alias list"), "{msg}");
     }
 }

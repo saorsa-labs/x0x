@@ -81,6 +81,11 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
                 CommandSurface::Launch,
             ),
             (
+                "feedback",
+                "Draft a sanitized local onboarding feedback Markdown file (never sends)",
+                CommandSurface::Launch,
+            ),
+            (
                 "upgrade",
                 "Check releases or ask the daemon to apply an update",
                 CommandSurface::Launch,
@@ -289,6 +294,11 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
                 CommandSurface::Launch,
             ),
             ("contacts", "Manage contacts", CommandSurface::Launch),
+            (
+                "alias",
+                "Manage local contact aliases (agent@owner)",
+                CommandSurface::Launch,
+            ),
             (
                 "machines",
                 "Manage machine records for contacts",
@@ -694,6 +704,17 @@ enum Commands {
         #[arg(long)]
         deliver_to_maintainer: bool,
     },
+    /// Generate a local sanitized feedback draft Markdown file for human review.
+    /// Never sends, uploads, or posts anything.
+    Feedback {
+        #[command(subcommand)]
+        sub: FeedbackSub,
+    },
+    /// Manage local-only contact aliases (`agent@owner` or bare alias -> agent id [+ harness id]).
+    Alias {
+        #[command(subcommand)]
+        sub: AliasSub,
+    },
     /// List running daemon instances. [dev]
     #[command(hide = true)]
     Instances,
@@ -1025,7 +1046,7 @@ enum Commands {
     },
     /// Send a file to an agent.
     SendFile {
-        /// Target agent ID (hex).
+        /// Target agent ID (hex) or local alias from `x0x alias list`.
         agent_id: String,
         /// Path to file to send.
         path: PathBuf,
@@ -1262,7 +1283,7 @@ enum HarnessSub {
         #[arg(required = true, num_args = 1..)]
         message: Vec<String>,
     },
-    /// Send an attributed rider direct message to a target harness (`<label>`, `<label>@<machine>`, or `<daemon_agent_id> <target_sub_agent_id>`).
+    /// Send an attributed rider direct message to a target harness (local alias from `x0x alias list`, `<label>`, `<label>@<machine>`, or `<daemon_agent_id> <target_sub_agent_id>`).
     ///
     /// Synchronous send answering HTTP 502 on failure (not queued). For
     /// offline-tolerant delivery, the owner should use `x0x direct send`
@@ -1274,9 +1295,9 @@ enum HarnessSub {
         /// Mark as an automated wake reply (`<label> [auto]: ` prefix loop guard).
         #[arg(long)]
         auto: bool,
-        /// Destination `<label>`, `<label>@<machine>`, or 64-hex daemon agent id.
+        /// Destination local alias, `<label>`, `<label>@<machine>`, or 64-hex daemon agent id.
         daemon_agent_id: String,
-        /// Message text when using `<label>` / `<label>@<machine>`, or 64-hex target rider sub_agent_id.
+        /// Message text when using a local alias with `harness_id` or `<label>` / `<label>@<machine>`, or 64-hex target rider sub_agent_id.
         target_sub_agent_id: String,
         /// Message text (required when passing `<daemon_agent_id> <target_sub_agent_id>`).
         message: Vec<String>,
@@ -1447,7 +1468,9 @@ enum GrantSub {
         no_names: bool,
     },
     /// Grant another user (or single agent) DM access to all of your
-    /// certified daemons, plus any local harnesses named via `--harness`.
+    /// certified daemons, plus any local harnesses named via `--harness`
+    /// (or all enrolled local harnesses with `--include-harnesses`; pass
+    /// `--no-harnesses` for messages only without prompting).
     Dm {
         /// Grantee owner user id (64 hex chars from `x0x agent user-id`).
         #[arg(
@@ -1475,6 +1498,18 @@ enum GrantSub {
         /// and DMs can wake it (resolved via `GET /owner/harnesses`); repeatable.
         #[arg(long = "harness", value_name = "LABEL")]
         harness: Vec<String>,
+        /// Include all currently enrolled local AI harnesses in the DM grant,
+        /// letting the grantee wake your enrolled AI harnesses (same effect as
+        /// passing `--harness <LABEL>` for each enrolled harness).
+        #[arg(long = "include-harnesses")]
+        include_harnesses: bool,
+        /// Messages only: explicitly exclude local AI harnesses from this DM
+        /// grant and never prompt interactively.
+        #[arg(
+            long = "no-harnesses",
+            conflicts_with_all = ["include_harnesses", "harness"]
+        )]
+        no_harnesses: bool,
         /// Announce user identity with explicit consent on this daemon before
         /// issuing the grant (`POST /announce`).
         #[arg(long)]
@@ -2597,7 +2632,7 @@ enum DirectSub {
     },
     /// Send a direct message to an agent.
     Send {
-        /// Agent ID (hex).
+        /// Agent ID (hex) or local alias from `x0x alias list`.
         agent_id: String,
         /// Message payload.
         message: String,
@@ -3500,6 +3535,41 @@ enum ReportSub {
     },
 }
 
+#[derive(Subcommand)]
+enum FeedbackSub {
+    /// Draft a sanitized Markdown debrief locally for human review (never sends).
+    Draft {
+        /// Output file path (`-` prints to stdout; default writes `./x0x-feedback-draft-<unix-secs>.md` without overwriting).
+        #[arg(long, short = 'o', value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AliasSub {
+    /// Add a local alias mapping `agent@owner` (or bare alias) to a 64-hex agent id and optional harness id.
+    Add {
+        /// Alias name (lowercase letters, digits, '-', '_', '.', at most one '@').
+        alias: String,
+        /// Target daemon agent id (64 hex chars).
+        agent_id: String,
+        /// Optional target harness sub-agent id (64 hex chars) as positional arg.
+        #[arg(value_name = "HARNESS_ID", conflicts_with = "harness_id")]
+        positional_harness_id: Option<String>,
+        /// Optional target harness sub-agent id (64 hex chars).
+        #[arg(long = "harness-id", value_name = "SUB_AGENT_ID")]
+        harness_id: Option<String>,
+    },
+    /// List local contact aliases stored in `<data_dir>/aliases.json`.
+    List,
+    /// Remove a local contact alias.
+    #[command(alias = "rm")]
+    Remove {
+        /// Alias name to remove.
+        alias: String,
+    },
+}
+
 // ── Main ────────────────────────────────────────────────────────────────
 
 /// #478: the Rust runtime starts with SIGPIPE ignored, so once an early-
@@ -3652,6 +3722,26 @@ async fn run(
     // Commands that don't need a running daemon.
     match &command {
         Commands::Routes { json } => return commands::routes(*json),
+        Commands::Feedback {
+            sub: FeedbackSub::Draft { output },
+        } => {
+            return commands::feedback::draft(name, api, output.as_deref(), format).await;
+        }
+        Commands::Alias { sub } => {
+            return match sub {
+                AliasSub::Add {
+                    alias,
+                    agent_id,
+                    positional_harness_id,
+                    harness_id,
+                } => {
+                    let sub_id = harness_id.as_deref().or(positional_harness_id.as_deref());
+                    commands::alias::add(name, alias, agent_id, sub_id, format)
+                }
+                AliasSub::List => commands::alias::list(name, format),
+                AliasSub::Remove { alias } => commands::alias::remove(name, alias, format),
+            };
+        }
         Commands::Tree(args) => {
             return print_command_tree(args.all || resolve_cli_show_parked(name))
         }
@@ -4711,7 +4801,8 @@ async fn run(
                 to_rider,
             } => {
                 let effective_queue_on_timeout = if no_queue { Some(0) } else { queue_on_timeout };
-                commands::direct::send(
+                let alias_dir = x0x_client::rider::resolve_data_dir(name).ok();
+                commands::direct::send_with_alias_dir(
                     &client,
                     &agent_id,
                     &message,
@@ -4727,6 +4818,7 @@ async fn run(
                     effective_queue_on_timeout,
                     verbose,
                     to_rider.as_deref(),
+                    alias_dir.as_deref(),
                 )
                 .await
             }
@@ -5317,11 +5409,21 @@ async fn run(
                 Some(ReportSub::Get { id }) => commands::report::get(&client, &id).await,
             }
         }
+        Commands::Feedback { .. } | Commands::Alias { .. } => {
+            anyhow::bail!("command dispatched earlier — dispatch table out of sync")
+        }
         Commands::Doctor { .. } => {
             anyhow::bail!("command dispatched earlier — dispatch table out of sync")
         }
         Commands::SendFile { agent_id, path } => {
-            commands::files::send_file(&client, &agent_id, &path).await
+            let alias_dir = x0x_client::rider::resolve_data_dir(name).ok();
+            commands::files::send_file_with_alias_dir(
+                &client,
+                &agent_id,
+                &path,
+                alias_dir.as_deref(),
+            )
+            .await
         }
         Commands::ReceiveFile {
             accept_from,
@@ -5414,10 +5516,12 @@ async fn run(
                 ttl_secs,
                 deliver_to,
                 harness,
+                include_harnesses,
+                no_harnesses,
                 announce,
                 no_names,
             } => {
-                commands::grant::dm(
+                commands::grant::dm_with_harness_flags(
                     &client,
                     user.as_deref(),
                     agent.as_deref(),
@@ -5426,6 +5530,8 @@ async fn run(
                     &harness,
                     announce,
                     no_names,
+                    include_harnesses,
+                    no_harnesses,
                 )
                 .await
             }
@@ -5693,6 +5799,10 @@ const TREE_SECTIONS: &[TreeSection] = &[
             },
             TreeNode {
                 surface: CommandSurface::Launch,
+                lines: &["feedback draft     Draft a sanitized local onboarding feedback file (never sends)"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
                 lines: &[
                     "upgrade            Check releases or ask the running daemon to apply",
                     "    +-- --check        Just check, don't apply",
@@ -5957,6 +6067,14 @@ const TREE_SECTIONS: &[TreeSection] = &[
                     "contacts revoke    Revoke a contact (with reason)",
                     "contacts revocations  List revocations",
                     "contacts prune     Count or remove unused Unknown contacts",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &[
+                    "alias add          Add or update a local contact alias (agent@owner)",
+                    "alias list         List local contact aliases",
+                    "alias remove       Remove a local contact alias",
                 ],
             },
             TreeNode {
@@ -7365,6 +7483,7 @@ mod tests {
                     "claude",
                     "--harness",
                     "codex",
+                    "--include-harnesses",
                     "--no-names",
                 ])?;
                 let Commands::Grant {
@@ -7375,6 +7494,8 @@ mod tests {
                             ttl_secs,
                             deliver_to,
                             harness,
+                            include_harnesses,
+                            no_harnesses,
                             announce,
                             no_names,
                         },
@@ -7387,6 +7508,8 @@ mod tests {
                 assert_eq!(ttl_secs, Some(3600));
                 assert_eq!(deliver_to, vec![extra]);
                 assert_eq!(harness, vec!["claude", "codex"]);
+                assert!(include_harnesses);
+                assert!(!no_harnesses);
                 assert!(announce);
                 assert!(no_names);
 
@@ -7399,6 +7522,8 @@ mod tests {
                             ttl_secs,
                             deliver_to,
                             harness,
+                            include_harnesses,
+                            no_harnesses,
                             announce,
                             no_names,
                         },
@@ -7411,8 +7536,90 @@ mod tests {
                 assert_eq!(ttl_secs, None);
                 assert!(deliver_to.is_empty());
                 assert!(harness.is_empty());
+                assert!(!include_harnesses);
+                assert!(!no_harnesses);
                 assert!(!announce);
                 assert!(!no_names);
+
+                let cli = Cli::try_parse_from([
+                    "x0x",
+                    "grant",
+                    "dm",
+                    "--user",
+                    &user_id,
+                    "--no-harnesses",
+                ])?;
+                let Commands::Grant {
+                    sub:
+                        GrantSub::Dm {
+                            include_harnesses,
+                            no_harnesses,
+                            harness,
+                            ..
+                        },
+                } = cli.command
+                else {
+                    anyhow::bail!("expected grant dm");
+                };
+                assert!(!include_harnesses);
+                assert!(no_harnesses);
+                assert!(harness.is_empty());
+
+                let cli = Cli::try_parse_from([
+                    "x0x",
+                    "grant",
+                    "dm",
+                    "--agent",
+                    &agent_id,
+                    "--no-harnesses",
+                ])?;
+                assert!(matches!(
+                    cli.command,
+                    Commands::Grant {
+                        sub: GrantSub::Dm {
+                            no_harnesses: true,
+                            ..
+                        }
+                    }
+                ));
+
+                assert!(Cli::try_parse_from([
+                    "x0x",
+                    "grant",
+                    "dm",
+                    "--user",
+                    &user_id,
+                    "--no-harnesses",
+                    "--include-harnesses",
+                ])
+                .is_err());
+                assert!(Cli::try_parse_from([
+                    "x0x",
+                    "grant",
+                    "dm",
+                    "--user",
+                    &user_id,
+                    "--no-harnesses",
+                    "--harness",
+                    "claude",
+                ])
+                .is_err());
+
+                let help = Cli::command()
+                    .find_subcommand("grant")
+                    .expect("grant")
+                    .find_subcommand("dm")
+                    .expect("dm")
+                    .clone()
+                    .render_help()
+                    .to_string();
+                assert!(help.contains("--include-harnesses"), "{help}");
+                assert!(help.contains("--no-harnesses"), "{help}");
+                assert!(
+                    help.to_ascii_lowercase().contains("wake")
+                        && help.to_ascii_lowercase().contains("enrolled"),
+                    "{help}"
+                );
 
                 assert!(Cli::try_parse_from([
                     "x0x", "grant", "dm", "--user", &user_id, "--agent", &agent_id
@@ -7587,6 +7794,120 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn alias_and_feedback_subcommands_parse() {
+        with_cli_stack(|| {
+            let a = "aa".repeat(32);
+            let b = "bb".repeat(32);
+
+            let cli =
+                Cli::try_parse_from(["x0x", "alias", "add", "klaus@olga", &a, "--harness-id", &b])
+                    .expect("alias add --harness-id");
+            match cli.command {
+                Commands::Alias {
+                    sub:
+                        AliasSub::Add {
+                            alias,
+                            agent_id,
+                            positional_harness_id,
+                            harness_id,
+                        },
+                } => {
+                    assert_eq!(alias, "klaus@olga");
+                    assert_eq!(agent_id, a);
+                    assert_eq!(positional_harness_id, None);
+                    assert_eq!(harness_id.as_deref(), Some(b.as_str()));
+                }
+                _ => panic!("expected alias add"),
+            }
+
+            let cli_pos = Cli::try_parse_from(["x0x", "alias", "add", "klaus@olga", &a, &b])
+                .expect("alias add positional harness");
+            match cli_pos.command {
+                Commands::Alias {
+                    sub:
+                        AliasSub::Add {
+                            alias,
+                            agent_id,
+                            positional_harness_id,
+                            harness_id,
+                        },
+                } => {
+                    assert_eq!(alias, "klaus@olga");
+                    assert_eq!(agent_id, a);
+                    assert_eq!(positional_harness_id.as_deref(), Some(b.as_str()));
+                    assert_eq!(harness_id, None);
+                }
+                _ => panic!("expected alias add"),
+            }
+
+            assert!(Cli::try_parse_from([
+                "x0x",
+                "alias",
+                "add",
+                "klaus@olga",
+                &a,
+                &b,
+                "--harness-id",
+                &b
+            ])
+            .is_err());
+
+            let cli_list =
+                Cli::try_parse_from(["x0x", "alias", "list", "--json"]).expect("alias list --json");
+            assert!(cli_list.json);
+            assert!(matches!(
+                cli_list.command,
+                Commands::Alias {
+                    sub: AliasSub::List
+                }
+            ));
+
+            let cli_rm =
+                Cli::try_parse_from(["x0x", "alias", "remove", "klaus@olga"]).expect("alias rm");
+            assert!(matches!(
+                cli_rm.command,
+                Commands::Alias {
+                    sub: AliasSub::Remove { ref alias }
+                } if alias == "klaus@olga"
+            ));
+
+            let fb_default = Cli::try_parse_from(["x0x", "feedback", "draft"]).expect("fb default");
+            assert!(matches!(
+                fb_default.command,
+                Commands::Feedback {
+                    sub: FeedbackSub::Draft { output: None }
+                }
+            ));
+
+            let fb_stdout = Cli::try_parse_from(["x0x", "feedback", "draft", "--output", "-"])
+                .expect("fb stdout");
+            assert!(matches!(
+                fb_stdout.command,
+                Commands::Feedback {
+                    sub: FeedbackSub::Draft { ref output }
+                } if output.as_deref() == Some(Path::new("-"))
+            ));
+
+            let fb_json = Cli::try_parse_from([
+                "x0x",
+                "feedback",
+                "draft",
+                "--output",
+                "/tmp/out.md",
+                "--json",
+            ])
+            .expect("fb json");
+            assert!(fb_json.json);
+            assert!(matches!(
+                fb_json.command,
+                Commands::Feedback {
+                    sub: FeedbackSub::Draft { ref output }
+                } if output.as_deref() == Some(Path::new("/tmp/out.md"))
+            ));
+        });
+    }
+
     fn with_cli_stack<F: FnOnce() + Send + 'static>(f: F) {
         if let Err(payload) = std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
@@ -7682,6 +8003,7 @@ mod tests {
                 "doctor",
                 "autostart",
                 "report",
+                "feedback",
                 "upgrade",
                 "agent",
                 "user-id",
@@ -7700,6 +8022,7 @@ mod tests {
                 "find",
                 "connect",
                 "contacts",
+                "alias",
                 "trust",
                 "setup",
                 "gui",

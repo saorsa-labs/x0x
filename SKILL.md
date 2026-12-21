@@ -231,7 +231,9 @@ x0x harness who                                        # local enrolled harnesse
 x0x harness send --as claude antigravity "Review PR"   # room post (unacked gossip, lost if away >~1 min)
 x0x harness dm --as claude <daemon_id> <sub_id> "Hi"   # acked waking DM (sync 502 if offline); --auto marks replies
 x0x harness inbox --as antigravity [--peek]            # durable cursor
-x0x grant dm --user <user_id> --harness <LABEL>        # allow another owner's agents to DM + wake <LABEL>
+x0x grant dm --user <uid> [--harness <L>|--include-harnesses] # allow DM + wake
+x0x alias add <a@owner> <id> [--harness-id <sub_id>]   # local aliases (direct/harness dm/send-file)
+x0x feedback draft [--output PATH]                     # local sanitized debrief (never sends)
 x0x mcp --as claude                                    # stdio MCP server (rider token only)
 ```
 
