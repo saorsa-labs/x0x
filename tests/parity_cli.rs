@@ -851,7 +851,8 @@ fn onboard_cli_web_emits_fragment_link_env_fallback_json_and_validates_urls() {
     assert_eq!(decoded.agent_id, agent_id);
     assert_eq!(decoded.card, card_link);
     assert!(stdout.contains(&format!("Inviter agent ID: {agent_id}")));
-    assert!(stdout.contains("--trust trusted"));
+    assert!(stdout.contains("--trust known"));
+    assert!(!stdout.contains("--trust trusted"));
     assert!(stdout.contains(&format!("x0x direct send {agent_id}")));
 
     let env_out = run_onboard(&["--web"], Some("http://localhost:4321/join"));
@@ -901,7 +902,10 @@ fn onboard_cli_web_emits_fragment_link_env_fallback_json_and_validates_urls() {
     assert_eq!(parsed["inviter_agent_id"].as_str(), Some(agent_id.as_str()));
     assert!(parsed["recipe"]
         .as_str()
-        .is_some_and(|r| r.contains("--trust trusted")));
+        .is_some_and(|r| r.contains("--trust known")));
+    assert!(parsed["recipe"]
+        .as_str()
+        .is_some_and(|r| !r.contains("--trust trusted")));
 
     for bad in [
         "javascript:alert(1)",
