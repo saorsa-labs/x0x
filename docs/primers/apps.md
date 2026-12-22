@@ -28,7 +28,7 @@ A local app can talk to the daemon for:
 - contacts, trust, and machine pinning
 - gossip publish/subscribe
 - direct messaging
-- named groups and MLS helpers
+- named groups and encrypted Spaces
 - task lists and stores
 - transfer records and transfer approval
 
