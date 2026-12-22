@@ -4773,6 +4773,7 @@ async fn owner_direct_dm_wake_failure_notice_states_dm_was_delivered() {
             &registry2,
             &entry,
             &owner_sender,
+            None,
             &ForeignWakeAuthSource::Unknown,
             None,
             101,

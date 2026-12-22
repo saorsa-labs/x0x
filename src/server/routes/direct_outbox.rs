@@ -549,6 +549,13 @@ impl DirectSendTerminal {
         match self {
             Self::Delivered | Self::DeliveredLate => DmDeliveryState::Delivered,
             Self::Expired => DmDeliveryState::Expired,
+            Self::Failed { code, reason }
+                if reason.as_deref()
+                    == Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+                    || code == crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL =>
+            {
+                DmDeliveryState::PendingApproval
+            }
             Self::Failed { .. } | Self::Cancelled => DmDeliveryState::Failed,
         }
     }
