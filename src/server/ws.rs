@@ -1910,6 +1910,18 @@ fn spawn_navigation_forwarder(
                                 request_id,
                             }
                         }
+                        event_type if super::sse::is_group_lifecycle_event(event_type) => {
+                            let Some(event) = super::sse::filter_group_lifecycle_event_for_actor(
+                                &fwd_state,
+                                event,
+                                durable_owner,
+                            )
+                            .await
+                            else {
+                                continue;
+                            };
+                            WsOutbound::Broadcast(event)
+                        }
                         event_type if is_ws_passthrough_broadcast_type(event_type) => {
                             if !passthrough_broadcast_visible_to_actor(
                                 &fwd_state,
@@ -9016,14 +9028,6 @@ mod tests {
                         (
                             "group.member_changed",
                             serde_json::json!({
-                                "group_id": home_gid,
-                                "agent_id": "66".repeat(32),
-                                "action": "added",
-                            }),
-                        ),
-                        (
-                            "group.member_changed",
-                            serde_json::json!({
                                 "group_id": "ff".repeat(32),
                                 "agent_id": "66".repeat(32),
                                 "action": "added",
@@ -9144,6 +9148,14 @@ mod tests {
                                 "store_id": "s1",
                                 "key": "k1",
                                 "evicted_keys": ["k0"],
+                            }),
+                        ),
+                        (
+                            "group.member_changed",
+                            serde_json::json!({
+                                "group_id": home_gid,
+                                "agent_id": "66".repeat(32),
+                                "action": "added",
                             }),
                         ),
                         (
@@ -9340,14 +9352,6 @@ mod tests {
                             }),
                         ),
                         (
-                            "group.member_changed",
-                            serde_json::json!({
-                                "group_id": home_gid,
-                                "agent_id": "bb".repeat(32),
-                                "action": "added",
-                            }),
-                        ),
-                        (
                             "kv:changed",
                             serde_json::json!({
                                 "store_id": format!("x0x/group/{home_gid}/kv/s1"),
@@ -9377,6 +9381,14 @@ mod tests {
                         (
                             "direct.request.accepted",
                             serde_json::json!({ "id": dm_id }),
+                        ),
+                        (
+                            "group.member_changed",
+                            serde_json::json!({
+                                "group_id": home_gid,
+                                "agent_id": "bb".repeat(32),
+                                "action": "added",
+                            }),
                         ),
                         (
                             "group.member_changed",
@@ -9444,6 +9456,214 @@ mod tests {
             .expect("spawn test thread")
             .join()
             .expect("join test thread")
+    }
+
+    #[tokio::test]
+    async fn ws_session_token_group_lifecycle_visibility_matches_events() -> anyhow::Result<()> {
+        use crate::groups::{GroupInfo, GroupMemberState, GroupRole};
+        use crate::mls::SecureGroupPlane;
+        use tower::ServiceExt as _;
+
+        type Frames = Vec<serde_json::Value>;
+
+        async fn ws_frames_until_status<S>(ws: &mut S) -> Frames
+        where
+            S: futures_util::Stream<
+                    Item = Result<
+                        tokio_tungstenite::tungstenite::Message,
+                        tokio_tungstenite::tungstenite::Error,
+                    >,
+                > + Unpin,
+        {
+            let mut frames = Vec::new();
+            loop {
+                let frame = next_ws_json(ws).await;
+                if frame["type"] == "status" {
+                    return frames;
+                }
+                frames.push(frame);
+            }
+        }
+
+        let (state, _dir) = isolated_ws_test_state().await;
+        let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let other_hex = "66".repeat(32);
+
+        let active_gid = "a1".repeat(32);
+        let awaiting_gid = "a2".repeat(32);
+        let pending_gid = "a3".repeat(32);
+        let home_gid = "a4".repeat(32);
+        let unknown_gid = "a5".repeat(32);
+        {
+            let mut groups = state.named_groups.write().await;
+            for gid in [&active_gid, &awaiting_gid, &pending_gid, &home_gid] {
+                let mut info = GroupInfo::new(
+                    "lifecycle".to_string(),
+                    String::new(),
+                    crate::identity::AgentId([0x99; 32]),
+                    gid.clone(),
+                );
+                info.add_member(local_hex.clone(), GroupRole::Member, None, None);
+                if *gid == awaiting_gid {
+                    info.secure_plane = SecureGroupPlane::TreeKem;
+                }
+                if *gid == pending_gid {
+                    info.members_v2
+                        .get_mut(&local_hex)
+                        .expect("local seat")
+                        .state = GroupMemberState::Pending;
+                }
+                if *gid == home_gid {
+                    info.home = Some(crate::groups::HomeMetadata {
+                        primary_agent: local_hex.clone(),
+                        placements: std::collections::BTreeMap::new(),
+                        provisioned_at_ms: 1,
+                    });
+                }
+                groups.insert(gid.clone(), info);
+            }
+        }
+
+        let member_changed = |gid: &str, agent: &str| {
+            serde_json::json!({
+                "type": "group.member_changed",
+                "data": {
+                    "group_id": gid,
+                    "agent_id": agent,
+                    "action": "added",
+                    "origin": "invite",
+                    "invite_id": "77".repeat(32),
+                    "inviter": "88".repeat(32),
+                },
+            })
+        };
+        let home_member_changed = |agent: &str| {
+            serde_json::json!({
+                "type": "group.member_changed",
+                "data": { "group_id": home_gid, "agent_id": agent, "action": "added" },
+            })
+        };
+        let plain = |event_type: &str, gid: &str| {
+            serde_json::json!({
+                "type": event_type,
+                "data": { "group_id": gid, "secure_plane": "gss" },
+            })
+        };
+
+        let mut sent: Frames = Vec::new();
+        for gid in [
+            &active_gid,
+            &awaiting_gid,
+            &pending_gid,
+            &home_gid,
+            &unknown_gid,
+        ] {
+            for event_type in [
+                "group.join_status",
+                "group.keys_ready",
+                "group.epoch_changed",
+                "group.join_request_outcome",
+                "group.updated",
+            ] {
+                sent.push(plain(event_type, gid));
+            }
+            sent.push(member_changed(gid, &other_hex));
+            sent.push(member_changed(gid, &local_hex));
+        }
+        for event_type in ["group.keys_ready", "group.epoch_changed"] {
+            sent.push(serde_json::json!({
+                "type": event_type,
+                "data": { "group_id": active_gid, "secure_plane": "mls" },
+            }));
+        }
+
+        let session_visible: Frames = vec![
+            plain("group.join_status", &active_gid),
+            plain("group.keys_ready", &active_gid),
+            plain("group.epoch_changed", &active_gid),
+            plain("group.join_request_outcome", &active_gid),
+            plain("group.updated", &active_gid),
+            member_changed(&active_gid, &other_hex),
+            member_changed(&active_gid, &local_hex),
+            plain("group.join_status", &awaiting_gid),
+            plain("group.keys_ready", &awaiting_gid),
+            plain("group.join_request_outcome", &awaiting_gid),
+            member_changed(&awaiting_gid, &local_hex),
+            plain("group.join_status", &pending_gid),
+            plain("group.join_request_outcome", &pending_gid),
+            member_changed(&pending_gid, &local_hex),
+            plain("group.join_status", &home_gid),
+            plain("group.keys_ready", &home_gid),
+            plain("group.epoch_changed", &home_gid),
+            plain("group.updated", &home_gid),
+            home_member_changed(&other_hex),
+            home_member_changed(&local_hex),
+            plain("group.join_status", &unknown_gid),
+            plain("group.join_request_outcome", &unknown_gid),
+            member_changed(&unknown_gid, &local_hex),
+        ];
+
+        for (durable, expected) in [(false, &session_visible), (true, &sent)] {
+            let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), durable).await;
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+            assert_eq!(next_ws_json(&mut ws).await["type"], "connected");
+            let (mut ws_direct, _) =
+                tokio_tungstenite::connect_async(format!("ws://{addr}/ws/direct")).await?;
+            assert_eq!(next_ws_json(&mut ws_direct).await["type"], "connected");
+
+            let events_app = axum::Router::new()
+                .route("/events", axum::routing::get(super::super::sse::events_sse))
+                .layer(axum::Extension(
+                    crate::server::rider_auth::ActorContext::Owner { durable },
+                ))
+                .with_state(Arc::clone(&state));
+            let response = events_app
+                .oneshot(axum::http::Request::get("/events").body(axum::body::Body::empty())?)
+                .await?;
+            let mut sse = response.into_body().into_data_stream();
+
+            let mut sse_frames: Frames = Vec::new();
+            let mut ws_frames: Frames = Vec::new();
+            let mut ws_direct_frames: Frames = Vec::new();
+            // Small batches stay under the fixture's broadcast channel capacity.
+            for batch in sent.chunks(7) {
+                for event in batch {
+                    state
+                        .broadcast_tx
+                        .send(super::super::sse::SseEvent {
+                            event_type: event["type"].as_str().expect("type").to_string(),
+                            data: event["data"].clone(),
+                        })
+                        .expect("broadcast receiver");
+                }
+                state
+                    .broadcast_tx
+                    .send(super::super::sse::SseEvent {
+                        event_type: "status".to_string(),
+                        data: serde_json::json!({}),
+                    })
+                    .expect("broadcast receiver");
+
+                let sse_text =
+                    super::super::sse::tests::read_sse_until(&mut sse, "event: status").await;
+                for line in sse_text.lines() {
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        let frame: serde_json::Value = serde_json::from_str(data)?;
+                        if frame["type"] != "status" {
+                            sse_frames.push(frame);
+                        }
+                    }
+                }
+                ws_frames.extend(ws_frames_until_status(&mut ws).await);
+                ws_direct_frames.extend(ws_frames_until_status(&mut ws_direct).await);
+            }
+
+            assert_eq!(&sse_frames, expected, "/events, durable={durable}");
+            assert_eq!(&ws_frames, expected, "/ws, durable={durable}");
+            assert_eq!(&ws_direct_frames, expected, "/ws/direct, durable={durable}");
+            let _ = shutdown.send(());
+        }
+        Ok(())
     }
 
     #[tokio::test]

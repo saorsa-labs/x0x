@@ -21,6 +21,13 @@ use super::state::AppState;
 
 pub(in crate::server) const DIRECT_REQUEST_EVENT: &str = "direct.request";
 pub(in crate::server) const GROUP_JOIN_REQUEST_EVENT: &str = "group.join_request";
+pub(in crate::server) const GROUP_JOIN_STATUS_EVENT: &str = "group.join_status";
+pub(in crate::server) const GROUP_KEYS_READY_EVENT: &str = "group.keys_ready";
+pub(in crate::server) const GROUP_EPOCH_CHANGED_EVENT: &str = "group.epoch_changed";
+pub(in crate::server) const GROUP_JOIN_REQUEST_OUTCOME_EVENT: &str = "group.join_request_outcome";
+pub(in crate::server) const GROUP_MEMBER_CHANGED_EVENT: &str = "group.member_changed";
+pub(in crate::server) const GROUP_UPDATED_EVENT: &str = "group.updated";
+pub(in crate::server) const GROUP_LIFECYCLE_STREAM: &str = "group.lifecycle";
 pub(in crate::server) const RESYNC_EVENT: &str = "resync";
 
 fn direct_request_sse_data(summary: &crate::dm_requests::DmRequestSummary) -> String {
@@ -93,6 +100,133 @@ pub(in crate::server) async fn group_join_request_visible_to_actor(
         return false;
     };
     !super::group_access::is_home_or_owner_certified(info)
+}
+
+pub(in crate::server) fn is_group_lifecycle_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        GROUP_JOIN_STATUS_EVENT
+            | GROUP_KEYS_READY_EVENT
+            | GROUP_EPOCH_CHANGED_EVENT
+            | GROUP_JOIN_REQUEST_OUTCOME_EVENT
+            | GROUP_MEMBER_CHANGED_EVENT
+            | GROUP_UPDATED_EVENT
+    )
+}
+
+/// Visibility and redaction of group lifecycle events, shared by `/events`,
+/// `/ws` and `/ws/direct`. Other event types pass through unchanged.
+pub(in crate::server) async fn filter_group_lifecycle_event_for_actor(
+    state: &AppState,
+    mut event: SseEvent,
+    durable_owner: bool,
+) -> Option<SseEvent> {
+    if durable_owner {
+        return Some(event);
+    }
+    let session_actor = super::rider_auth::ActorContext::Owner { durable: false };
+    match event.event_type.as_str() {
+        GROUP_JOIN_STATUS_EVENT => Some(event),
+        GROUP_KEYS_READY_EVENT | GROUP_EPOCH_CHANGED_EVENT => {
+            if event
+                .data
+                .get("secure_plane")
+                .and_then(|v| v.as_str())
+                .is_some_and(|p| p == "mls")
+            {
+                return None;
+            }
+            let gid = event.data.get("group_id").and_then(|v| v.as_str())?;
+            let resolved = {
+                let groups = state.named_groups.read().await;
+                super::resolve_group_entry_locked(&groups, gid)
+                    .map(|(k, info)| (k.to_string(), info.clone()))
+            }?;
+            let (_, _, admission) = super::group_access::admit_named_group_details_of_state(
+                state,
+                &resolved.0,
+                &resolved.1,
+                &session_actor,
+            )
+            .await;
+            match admission {
+                Ok(super::group_access::AccessLevel::Member(
+                    super::group_access::MemberState::Active,
+                )) => Some(event),
+                Ok(_) if event.event_type == GROUP_KEYS_READY_EVENT => Some(event),
+                _ => None,
+            }
+        }
+        GROUP_MEMBER_CHANGED_EVENT => {
+            let gid = event.data.get("group_id").and_then(|v| v.as_str())?;
+            let target = event
+                .data
+                .get("agent_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+            let info = {
+                let groups = state.named_groups.read().await;
+                super::resolve_group_entry_locked(&groups, gid).map(|(_, info)| info.clone())
+            };
+            let Some(info) = info else {
+                return if target.eq_ignore_ascii_case(&local_hex) {
+                    Some(event)
+                } else {
+                    None
+                };
+            };
+            let admitted = super::group_access::admit_named_group_members_of_state(
+                state,
+                &info,
+                &session_actor,
+            )
+            .await
+            .is_ok();
+            if !admitted && !target.eq_ignore_ascii_case(&local_hex) {
+                return None;
+            }
+            if super::group_access::is_home_or_owner_certified(&info) {
+                if let Some(obj) = event.data.as_object_mut() {
+                    obj.remove("origin");
+                    obj.remove("invite_id");
+                    obj.remove("inviter");
+                }
+            }
+            Some(event)
+        }
+        GROUP_JOIN_REQUEST_OUTCOME_EVENT => {
+            let gid = event.data.get("group_id").and_then(|v| v.as_str())?;
+            let info = {
+                let groups = state.named_groups.read().await;
+                super::resolve_group_entry_locked(&groups, gid).map(|(_, info)| info.clone())
+            };
+            if info
+                .as_ref()
+                .is_some_and(super::group_access::is_home_or_owner_certified)
+            {
+                None
+            } else {
+                Some(event)
+            }
+        }
+        GROUP_UPDATED_EVENT => {
+            let gid = event.data.get("group_id").and_then(|v| v.as_str())?;
+            let info = {
+                let groups = state.named_groups.read().await;
+                super::resolve_group_entry_locked(&groups, gid).map(|(_, info)| info.clone())
+            }?;
+            if super::group_access::admit_named_group_members_of_state(state, &info, &session_actor)
+                .await
+                .is_ok()
+            {
+                Some(event)
+            } else {
+                None
+            }
+        }
+        _ => Some(event),
+    }
 }
 
 pub(in crate::server) async fn pending_group_join_requests_for_actor(
@@ -257,6 +391,15 @@ pub(super) async fn events_sse(
                                     continue;
                                 }
                             }
+                            let Some(event) = filter_group_lifecycle_event_for_actor(
+                                &state,
+                                event,
+                                durable_owner,
+                            )
+                            .await
+                            else {
+                                continue;
+                            };
                             tracing::info!(
                                 event_type = %event.event_type,
                                 "[6/6 x0xd] SSE delivering event to client"
@@ -269,6 +412,7 @@ pub(super) async fn events_sse(
                             yield Ok(resync_sse_event(DIRECT_REQUEST_EVENT));
                             yield Ok(resync_sse_event(GROUP_JOIN_REQUEST_EVENT));
                             yield Ok(resync_sse_event("direct_send"));
+                            yield Ok(resync_sse_event(GROUP_LIFECYCLE_STREAM));
                             let (_, status) =
                                 super::push_bridges::current_revocation_status(&state).await;
                             if status != last_revocation_status {
@@ -966,7 +1110,10 @@ pub(super) mod tests {
         );
     }
 
-    async fn read_sse_until(stream: &mut axum::body::BodyDataStream, needle: &str) -> String {
+    pub(in crate::server) async fn read_sse_until(
+        stream: &mut axum::body::BodyDataStream,
+        needle: &str,
+    ) -> String {
         use futures::StreamExt as _;
         let mut buf = String::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -1496,7 +1643,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn sse_lagged_broadcast_emits_resync_for_every_broadcast_stream() {
+    fn sse_lagged_broadcast_emits_resync_for_every_broadcast_stream_and_group_lifecycle() {
         run_with_large_stack(async {
             let (state, _dir) = isolated_test_state().await;
 
@@ -1543,6 +1690,15 @@ pub(super) mod tests {
             assert!(
                 direct_text.contains("\"stream\":\"direct.request\""),
                 "/direct/events must resync direct.request: {direct_text}"
+            );
+            let lifecycle_text = if events_text.contains("group.lifecycle") {
+                events_text
+            } else {
+                read_sse_until(&mut events_stream, "group.lifecycle").await
+            };
+            assert!(
+                lifecycle_text.contains("\"stream\":\"group.lifecycle\""),
+                "{lifecycle_text}"
             );
         });
     }

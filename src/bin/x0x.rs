@@ -3017,16 +3017,26 @@ enum GroupSub {
         /// `owner_mismatch`). Only meaningful with `--home`.
         #[arg(long, value_name = "HEX", requires = "home")]
         owner: Option<String>,
-        /// #477: poll the join status until terminal (or this many
-        /// seconds) and print the typed refusal when one is recorded.
-        #[arg(long, value_name = "SECS")]
-        wait: Option<u64>,
+        /// Block until membership is active and encryption keys are ready,
+        /// or a terminal refusal/timeout lands on `/events` SSE.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait with `--wait` (default: 60).
+        #[arg(long, value_name = "SECS", requires = "wait")]
+        timeout: Option<u64>,
     },
     /// #477: show a group's join status (pending / typed terminal
     /// outcome).
     JoinStatus {
         /// Group ID.
         group_id: String,
+        /// Block until membership is active and encryption keys are ready,
+        /// or a terminal refusal/timeout lands on `/events` SSE.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait with `--wait` (default: 60).
+        #[arg(long, value_name = "SECS", requires = "wait")]
+        timeout: Option<u64>,
     },
     /// Set your display name in a group.
     SetName {
@@ -3149,6 +3159,13 @@ enum GroupSub {
         /// Optional message to the admins.
         #[arg(long)]
         message: Option<String>,
+        /// Block until the request is approved (with membership active and
+        /// encryption keys ready) or rejected/refused/timed out via `/events` SSE.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait with `--wait` (default: 60).
+        #[arg(long, value_name = "SECS", requires = "wait")]
+        timeout: Option<u64>,
     },
     /// Approve a pending join request (admin+).
     ApproveRequest {
@@ -3297,6 +3314,13 @@ enum GroupSub {
         /// Optional display name in this group.
         #[arg(long)]
         display_name: Option<String>,
+        /// Block until membership is active or a terminal refusal/timeout
+        /// lands on `/events` SSE.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait with `--wait` (default: 60).
+        #[arg(long, value_name = "SECS", requires = "wait")]
+        timeout: Option<u64>,
     },
     /// Inspect the state-commit chain for a group.
     State {
@@ -5057,6 +5081,7 @@ async fn run(
                 home,
                 owner,
                 wait,
+                timeout,
             }) => {
                 commands::group::join(
                     &client,
@@ -5065,12 +5090,15 @@ async fn run(
                     home,
                     owner.as_deref(),
                     wait,
+                    timeout,
                 )
                 .await
             }
-            Some(GroupSub::JoinStatus { group_id }) => {
-                commands::group::join_status(&client, &group_id).await
-            }
+            Some(GroupSub::JoinStatus {
+                group_id,
+                wait,
+                timeout,
+            }) => commands::group::join_status(&client, &group_id, wait, timeout).await,
             Some(GroupSub::SetName { group_id, name }) => {
                 commands::group::set_name(&client, &group_id, &name).await
             }
@@ -5145,8 +5173,20 @@ async fn run(
             Some(GroupSub::Requests { group_id }) => {
                 commands::group::requests(&client, &group_id).await
             }
-            Some(GroupSub::RequestAccess { group_id, message }) => {
-                commands::group::request_access(&client, &group_id, message.as_deref()).await
+            Some(GroupSub::RequestAccess {
+                group_id,
+                message,
+                wait,
+                timeout,
+            }) => {
+                commands::group::request_access(
+                    &client,
+                    &group_id,
+                    message.as_deref(),
+                    wait,
+                    timeout,
+                )
+                .await
             }
             Some(GroupSub::ApproveRequest {
                 group_id,
@@ -5243,7 +5283,18 @@ async fn run(
             Some(GroupSub::OpenJoin {
                 group_id,
                 display_name,
-            }) => commands::group::open_join(&client, &group_id, display_name.as_deref()).await,
+                wait,
+                timeout,
+            }) => {
+                commands::group::open_join(
+                    &client,
+                    &group_id,
+                    display_name.as_deref(),
+                    wait,
+                    timeout,
+                )
+                .await
+            }
             Some(GroupSub::Store {
                 sub: GroupStoreSub::Create { group_id, name },
             }) => commands::group::group_store_create(&client, &group_id, &name).await,
@@ -8801,6 +8852,72 @@ mod tests {
             } => assert_eq!(limit, 15),
             _ => panic!("expected HarnessSub::Wakes"),
         }
+    }
+
+    #[test]
+    fn group_join_commands_parse_wait_and_require_wait_for_timeout() -> anyhow::Result<()> {
+        for argv in [
+            &["x0x", "group", "join", "x0x://invite/tok", "--wait"][..],
+            &[
+                "x0x",
+                "group",
+                "join",
+                "x0x://invite/tok",
+                "--wait",
+                "--timeout",
+                "15",
+            ][..],
+            &[
+                "x0x",
+                "group",
+                "open-join",
+                "g1",
+                "--wait",
+                "--timeout",
+                "20",
+            ][..],
+            &[
+                "x0x",
+                "group",
+                "join-status",
+                "g1",
+                "--wait",
+                "--timeout",
+                "25",
+            ][..],
+            &[
+                "x0x",
+                "group",
+                "request-access",
+                "g1",
+                "--wait",
+                "--timeout",
+                "30",
+            ][..],
+        ] {
+            Cli::try_parse_from(argv)
+                .map_err(|e| anyhow::anyhow!("expected {argv:?} to parse: {e}"))?;
+        }
+
+        for invalid in [
+            &[
+                "x0x",
+                "group",
+                "join",
+                "x0x://invite/tok",
+                "--timeout",
+                "15",
+            ][..],
+            &["x0x", "group", "open-join", "g1", "--timeout", "15"][..],
+            &["x0x", "group", "join-status", "g1", "--timeout", "15"][..],
+            &["x0x", "group", "request-access", "g1", "--timeout", "15"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(invalid).is_err(),
+                "expected {invalid:?} without --wait to be rejected"
+            );
+        }
+        Ok(())
     }
 
     #[test]
