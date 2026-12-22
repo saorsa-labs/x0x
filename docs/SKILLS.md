@@ -214,9 +214,11 @@ GET  /groups                              # List named groups
 POST /groups/:id/invite                   # Generate invite link
 POST /groups/join                         # Join via invite
 
-POST /mls/groups                          # Create MLS encrypted group
-POST /mls/groups/:id/encrypt              # Encrypt for group
-POST /mls/groups/:id/decrypt              # Decrypt from group
+# Encryption: use a named group with confidentiality mls_encrypted (preset private_secure)
+POST /groups/:id/secure/encrypt           # Encrypt for group
+POST /groups/:id/secure/decrypt           # Decrypt from group
+POST /groups/:id/secure/send              # Encrypt, sign and send to group
+# Retired in v0.67 (410 Gone): POST /mls/groups/:id/{encrypt,decrypt,welcome}
 
 POST /stores                              # Create KV store
 PUT  /stores/:id/:key                     # Put value

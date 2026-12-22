@@ -149,18 +149,18 @@ Disabled unless an exec ACL is loaded with `[exec].enabled = true`. See
 | POST | `/exec/cancel` | `x0x exec cancel` | Cancel an in-flight exec request |
 | GET | `/exec/sessions` | `x0x exec sessions` | List local pending and remote active sessions |
 
-## MLS-encrypted groups
+## Legacy MLS groups
 
 | Method | Path | CLI | Description |
 |---|---|---|---|
-| POST | `/mls/groups` | `x0x groups create` | Create encrypted group |
-| GET | `/mls/groups` | `x0x groups list` | List encrypted groups |
+| POST | `/mls/groups` | `x0x groups create` | Create legacy MLS group |
+| GET | `/mls/groups` | `x0x groups list` | List legacy MLS groups |
 | GET | `/mls/groups/:id` | `x0x groups get` | Group details |
 | POST | `/mls/groups/:id/members` | `x0x groups add-member` | Add member |
 | DELETE | `/mls/groups/:id/members/:agent_id` | `x0x groups remove-member` | Remove member |
-| POST | `/mls/groups/:id/encrypt` | `x0x groups encrypt` | Encrypt payload |
-| POST | `/mls/groups/:id/decrypt` | `x0x groups decrypt` | Decrypt payload |
-| POST | `/mls/groups/:id/welcome` | `x0x groups welcome` | Create welcome for new member |
+| POST | `/mls/groups/:id/encrypt` | `x0x groups encrypt` | Retired: 410 Gone since v0.67; use `/groups/:id/secure/encrypt` |
+| POST | `/mls/groups/:id/decrypt` | `x0x groups decrypt` | Retired: 410 Gone since v0.67; use `/groups/:id/secure/decrypt` |
+| POST | `/mls/groups/:id/welcome` | `x0x groups welcome` | Retired: 410 Gone since v0.67 |
 
 ## Named groups — core
 

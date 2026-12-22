@@ -375,7 +375,7 @@ Status: **GA** = working as specified · **caveat #N** = open issue, see [Operat
 | Named groups + policy + discovery | `/groups*` | `x0x group ...` | GA |
 | Public messages + threads | `/groups/:id/send` `/messages` (`thread_root`/`thread_parent`) | `x0x group send --thread-root/--reply-to` | GA |
 | Structured mentions | `/groups/:id/send` `mentions:[...]` | `x0x group send --mentions <hex>... [--delegation-digest <hex>]` | GA |
-| MLS/TreeKEM encryption | `/mls/groups*`, `/groups/:id/secure/*` | `x0x groups`, `group secure-*` | GA · cards #450 |
+| MLS/TreeKEM encryption | `/groups/:id/secure/*` (legacy `/mls/groups/:id/{encrypt,decrypt,welcome}` stubs: 410 Gone since v0.67) | `x0x group secure-*` | GA · cards #450 |
 | Delegation (send-as / task-execute) | `/groups/:id/delegate(+/delegations)` | `x0x group delegate` | GA |
 | Task lists (CRDT) | `/task-lists*` | `x0x tasks ...` | GA |
 | KV stores (CRDT) | `/stores*` | `x0x store ...` | GA |
