@@ -9,6 +9,8 @@ states that contract. Decision: D3 of the crate-split plan (9 Dec 2026).
 | CLI command | `x0xd` argv |
 |---|---|
 | `x0x [--name N] start [--config P] [--foreground]` | `x0xd service start [--name=N] [--config=P] [--foreground]` |
+| `x0x [--name N] [--json] stop [--for-good]` | `x0xd service stop [--name=N] [--for-good] [--json]` |
+| `x0x [--name N] restart` | `x0xd service restart [--name=N]` |
 | `x0x [--name N] autostart [--launcher]` | `x0xd service autostart [--name=N] [--launcher] [--cli=X]` |
 | `x0x autostart --repair [--launcher] [--dry-run]` | `x0xd service autostart-repair [--launcher] [--dry-run] [--cli=X]` |
 | `x0x autostart --remove` | `x0xd service autostart-remove` |
@@ -24,9 +26,11 @@ states that contract. Decision: D3 of the crate-split plan (9 Dec 2026).
   fails if it needs one.
 - `--json` is sent when the CLI got `--json` or `--format json`.
   `--dump-request` is sent when the CLI got `--dump-request`.
-- `x0x stop` is not part of this contract. It stays in the CLI and sends
-  `POST /shutdown` (it returns before `x0xd` exits; wait for the process to
-  exit before starting or replacing the binary).
+- `x0x stop` with `--api` or `--dump-request` (or when `x0xd` is absent or older
+  than `x0x`, without `--for-good`) stays in the CLI and sends `POST /shutdown`.
+  Local `x0x stop [--for-good]` runs `x0xd service stop` so supervisor detection
+  and `--for-good` unloading share `src/lifecycle/service.rs`. Both binaries
+  refuse `--for-good` together with `--api`.
 
 ## Finding x0xd
 
