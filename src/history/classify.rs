@@ -31,6 +31,13 @@ pub const VOICE_SIGNALING_DM_PREFIX: &[u8] = b"x0x-voice-sig-v1\n";
 /// (`server::routes::public_group_bootstrap_outbox::PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX`).
 pub const PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX: &[u8] = b"X0X-PUBLIC-GROUP-BOOTSTRAP-V2\n";
 
+const A2A_CONTENT_TYPE: &str = "protocol/a2a";
+
+/// Whether `payload` is an `a2a/1` envelope, which may carry push tokens.
+pub(crate) fn is_a2a_dm_payload(payload: &[u8]) -> bool {
+    classify_dm_content(payload).content_type == A2A_CONTENT_TYPE
+}
+
 /// JSON `"type"` tag values for file-transfer chunk/ACK plumbing.
 const FILE_CHUNK_TYPE_TAGS: &[&str] = &["file-chunk", "file-chunk-ack", "file-control-ack"];
 
@@ -329,7 +336,7 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
         // `request`/`response` kinds, so none of it is stored or shown as chat.
         if a2a_envelope.is_some() {
             return (
-                DmContentClassification::protocol("protocol/a2a"),
+                DmContentClassification::protocol(A2A_CONTENT_TYPE),
                 DmPayloadClass::Ephemeral,
             );
         }

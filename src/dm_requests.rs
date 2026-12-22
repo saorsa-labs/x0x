@@ -451,12 +451,21 @@ impl DmRequestEntry {
             origin_authenticated: self.origin_authenticated,
             content_type: self.content_type.clone(),
             payload_bytes: self.payload.len(),
-            preview: utf8_preview(&self.payload, PREVIEW_MAX_BYTES),
+            preview: request_preview(&self.payload),
             received_at_ms: self.received_at_ms,
             expires_at_ms: self.expires_at_ms,
             protocol_version: self.protocol_version,
         }
     }
+}
+
+/// Summaries reach browser session tokens, so an `a2a/1` envelope gets no
+/// preview.
+fn request_preview(payload: &[u8]) -> Option<String> {
+    if crate::history::classify::is_a2a_dm_payload(payload) {
+        return None;
+    }
+    utf8_preview(payload, PREVIEW_MAX_BYTES)
 }
 
 fn utf8_preview(payload: &[u8], max_bytes: usize) -> Option<String> {
@@ -742,7 +751,7 @@ impl DmRequestsStore {
             origin_authenticated: req.origin_authenticated,
             content_type: req.content_type,
             payload_bytes: req.payload.len(),
-            preview: utf8_preview(&req.payload, PREVIEW_MAX_BYTES),
+            preview: request_preview(&req.payload),
             received_at_ms,
             expires_at_ms,
             protocol_version: req.protocol_version,
@@ -1891,6 +1900,21 @@ mod tests {
             .expect("list b");
         assert_eq!(remaining_b.len(), 1);
         assert_eq!(remaining_b[0].payload, b"hello-2-4");
+    }
+
+    #[test]
+    fn a2a_requests_have_no_preview() {
+        let store = DmRequestsStore::open_in_memory().expect("open");
+        let mut rx = store.subscribe();
+        let now = 1_700_000_000_000;
+        let mut req = sample_req(7, 7, 1, now);
+        req.payload = br#"{"x0xBinding":"a2a/1","corrId":"p1","kind":"push","jsonrpc":{"token":"push-secret"}}"#.to_vec();
+        store.enqueue(req, now).expect("enqueue");
+
+        assert_eq!(rx.try_recv().expect("inserted event").preview, None);
+        let listed = store.list(None, None, 10, now).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].to_summary().preview, None);
     }
 
     #[test]

@@ -862,7 +862,7 @@ pub(super) struct DirectWsParams {
     /// before the `live` marker and the live stream.
     backfill: Option<usize>,
     /// Opt in to daemon-internal protocol frames (`"protocol/*"`).
-    /// Defaults to `false`.
+    /// Defaults to `false`, and is ignored without the durable owner token.
     #[serde(default)]
     include_protocol: bool,
 }
@@ -881,13 +881,14 @@ pub(super) async fn ws_direct_handler(
     if matches!(actor, crate::server::rider_auth::ActorContext::Rider { .. }) {
         return rider_denied_response();
     }
+    let durable_owner = actor.is_durable_owner();
     let (visible_gui, session_token) = crate::gui::parse_gui_ws_query(raw.as_deref());
     let socket_tx = detach_ws_session(
         state,
         true,
         params.backfill,
-        params.include_protocol,
-        actor.is_durable_owner(),
+        params.include_protocol && durable_owner,
+        durable_owner,
         visible_gui,
         session_token,
         session.map(|axum::extract::Extension(link)| link),
@@ -7896,6 +7897,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({})).expect("default direct events params");
         let direct_events_resp = super::super::sse::direct_events_sse(
             State(Arc::clone(&state)),
+            None,
             axum::extract::Query(direct_params),
         )
         .await
@@ -10510,6 +10512,145 @@ mod tests {
         }
 
         let _ = shutdown_tx.send(());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_a2a_wire_frames_and_events_require_the_durable_token() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use axum::routing::get;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+        use super::super::sse::tests::a2a_push_wire_frame;
+
+        let (state, _dir) = isolated_ws_test_state().await;
+        let sender = crate::identity::AgentKeypair::generate()?.agent_id();
+        let machine = crate::identity::MachineKeypair::generate()?.machine_id();
+        let sender_hex = hex::encode(sender.as_bytes());
+        let mut row = dm_history_row(
+            &sender_hex,
+            sender_hex.clone(),
+            hex::encode(machine.as_bytes()),
+            "",
+            1_000,
+        );
+        row.payload = a2a_push_wire_frame("stored-token");
+        row.msg_id = crate::history::HistoryRecord::compute_msg_id(None, &row.payload);
+        state
+            .agent
+            .history()
+            .context("history")?
+            .store()
+            .insert(&row)?;
+
+        let app = axum::Router::new()
+            .route("/ws", get(ws_handler))
+            .route("/ws/direct", get(ws_direct_handler))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state),
+                crate::server::auth::auth_middleware,
+            ))
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        for durable in [false, true] {
+            for (path, direct) in [
+                ("/ws", false),
+                ("/ws/direct?include_protocol=true&backfill=10", true),
+            ] {
+                let label = format!("{path}, durable={durable}");
+                let request = if durable {
+                    let mut request = format!("ws://{addr}{path}").into_client_request()?;
+                    request.headers_mut().insert(
+                        axum::http::header::AUTHORIZATION,
+                        axum::http::HeaderValue::from_str(&format!("Bearer {}", state.api_token))?,
+                    );
+                    request
+                } else {
+                    let separator = if direct { '&' } else { '?' };
+                    let session = state.sessions.issue();
+                    format!("ws://{addr}{path}{separator}token={session}").into_client_request()?
+                };
+                let (mut ws, _) = tokio_tungstenite::connect_async(request).await?;
+                assert_eq!(next_ws_json(&mut ws).await["type"], "connected", "{label}");
+
+                let mut wire = Vec::new();
+                if direct {
+                    loop {
+                        let frame = next_ws_json(&mut ws).await;
+                        if frame["type"] == "live" {
+                            break;
+                        }
+                        wire.push(frame);
+                    }
+                    for payload in [a2a_push_wire_frame("live-token"), b"chat".to_vec()] {
+                        state
+                            .agent
+                            .direct_messaging()
+                            .handle_incoming(
+                                machine,
+                                sender,
+                                payload,
+                                true,
+                                Some(crate::trust::TrustDecision::Accept),
+                                None,
+                            )
+                            .await;
+                    }
+                    loop {
+                        let frame = next_ws_json(&mut ws).await;
+                        if frame["content_type"] == "chat" {
+                            break;
+                        }
+                        wire.push(frame);
+                    }
+                }
+                let wire: Vec<Vec<u8>> = wire
+                    .iter()
+                    .filter_map(|frame| frame["payload"].as_str())
+                    .map(|payload| BASE64.decode(payload))
+                    .collect::<Result<_, _>>()?;
+                let expected_wire = if durable && direct {
+                    vec![
+                        a2a_push_wire_frame("stored-token"),
+                        a2a_push_wire_frame("live-token"),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(wire, expected_wire, "{label}");
+
+                for event_type in [
+                    crate::server::a2a_events::A2A_STREAM_EVENT,
+                    crate::server::a2a_events::A2A_STREAM_END_EVENT,
+                    crate::server::a2a_events::A2A_PUSH_EVENT,
+                    "status",
+                ] {
+                    let _ = state.broadcast_tx.send(super::super::sse::SseEvent {
+                        event_type: event_type.to_string(),
+                        data: serde_json::json!({ "sender": sender_hex }),
+                    });
+                }
+                let mut events = Vec::new();
+                loop {
+                    let frame = next_ws_json(&mut ws).await;
+                    let event_type = frame["type"].as_str().context("frame type")?.to_string();
+                    if event_type == "status" {
+                        break;
+                    }
+                    events.push(event_type);
+                }
+                let expected_events: &[&str] = if durable {
+                    &["a2a.stream", "a2a.stream_end", "a2a.push"]
+                } else {
+                    &[]
+                };
+                assert_eq!(events, expected_events, "{label}");
+            }
+        }
+        server.abort();
         Ok(())
     }
 

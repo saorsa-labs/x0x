@@ -751,11 +751,26 @@ fn group_history_message(
     Some(message)
 }
 
-/// Drop history rows the delivery gate refuses. The caller keeps the
-/// stored-page cursor from the unfiltered rows.
-async fn visible_history_rows(state: &AppState, rows: Vec<StoredRecord>) -> Vec<StoredRecord> {
+/// Whether `row` is an `a2a/1` DM that `actor` may not read. Builds that
+/// predate the `protocol/a2a` class stored unary envelopes as chat.
+fn a2a_row_withheld(actor: &crate::server::rider_auth::ActorContext, row: &StoredRecord) -> bool {
+    !actor.is_durable_owner()
+        && matches!(row.record.scope, Scope::Dm(_))
+        && x0x::history::classify::is_a2a_dm_payload(&row.record.payload)
+}
+
+/// Drop history rows the delivery gate refuses or `actor` may not read. The
+/// caller keeps the stored-page cursor from the unfiltered rows.
+async fn visible_history_rows(
+    state: &AppState,
+    actor: &crate::server::rider_auth::ActorContext,
+    rows: Vec<StoredRecord>,
+) -> Vec<StoredRecord> {
     let mut kept = Vec::with_capacity(rows.len());
     for row in rows {
+        if a2a_row_withheld(actor, &row) {
+            continue;
+        }
         if !crate::server::delivery_gate::history_record_delivery_refused(state, &row.record).await
         {
             kept.push(row);
@@ -834,7 +849,7 @@ pub(in crate::server) async fn history_list(
             // #1229: hide refused authors. `limit` already bound the store page,
             // so `count` can be smaller than the requested limit. The cursor
             // stays on the last stored row, including a hidden one.
-            let rows = visible_history_rows(&state, rows).await;
+            let rows = visible_history_rows(&state, &actor, rows).await;
             let items: Vec<_> = rows
                 .iter()
                 .map(|row| {
@@ -921,7 +936,11 @@ pub(in crate::server) async fn history_message(
         Ok(Ok(Some((row, states)))) => {
             // #1229: a refused author is hidden. The response matches a
             // missing row so the lookup does not reveal the stored body.
-            if crate::server::delivery_gate::history_record_delivery_refused(&state, &row.record)
+            if a2a_row_withheld(&actor, &row)
+                || crate::server::delivery_gate::history_record_delivery_refused(
+                    &state,
+                    &row.record,
+                )
                 .await
             {
                 return api_error(
@@ -1073,7 +1092,7 @@ pub(in crate::server) async fn history_search(
             .await;
             // #1229: same author filter as `GET /history`. Markers were taken
             // from the stored page, before hidden rows were removed.
-            let rows = visible_history_rows(&state, rows).await;
+            let rows = visible_history_rows(&state, &actor, rows).await;
             let items: Vec<_> = rows
                 .iter()
                 .map(|row| {
