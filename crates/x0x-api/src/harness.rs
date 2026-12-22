@@ -14,16 +14,16 @@ pub const CUSTOM_PROFILES_DIR: &str = "harness-profiles";
 pub const FOREIGN_TEXT_ONLY_ADAPTERS: &[&str] = &["claude"];
 
 /// Default per-harness hourly wake cap.
-pub const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
+pub const DEFAULT_MAX_WAKES_PER_HOUR: usize = 40;
 
 /// Default per-harness daily wake cap.
-pub const DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
+pub const DEFAULT_MAX_WAKES_PER_DAY: usize = 200;
 
 /// Default per-sender, per-harness hourly foreign wake cap.
-pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR: usize = 2;
+pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR: usize = 20;
 
 /// Default per-sender, per-harness daily foreign wake cap.
-pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY: usize = 10;
+pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY: usize = 100;
 
 /// Maximum configurable hourly or daily wake cap accepted by CLI and REST.
 pub const MAX_WAKE_BUDGET_CEILING: usize = 10_000;
@@ -415,6 +415,41 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn is_auto_header_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && !tok.contains(':')
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+/// Returns whether `body`'s first line carries a harness `[auto]` reply prefix.
+pub fn is_auto_reply_body(body: &str) -> bool {
+    body.lines().next().is_some_and(|line| {
+        let trimmed = line.trim_start();
+        if trimmed == "[auto]"
+            || trimmed.starts_with("[auto]:")
+            || trimmed.starts_with("[auto] ")
+            || trimmed.starts_with("[auto]\t")
+        {
+            return true;
+        }
+        let Some((prefix, _)) = trimmed.split_once(" [auto]:") else {
+            return false;
+        };
+        let parts: Vec<&str> = prefix.split_whitespace().collect();
+        match parts.as_slice() {
+            [sender] => is_auto_header_token(sender),
+            [sender, arrow, target] => {
+                matches!(*arrow, "→" | "->")
+                    && is_auto_header_token(sender)
+                    && is_auto_header_token(target)
+            }
+            _ => false,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,11 +769,51 @@ mod tests {
     }
 
     #[test]
+    fn default_wake_caps_match_v067_limits() {
+        assert_eq!(DEFAULT_MAX_WAKES_PER_HOUR, 40);
+        assert_eq!(DEFAULT_MAX_WAKES_PER_DAY, 200);
+        assert_eq!(DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR, 20);
+        assert_eq!(DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY, 100);
+    }
+
+    #[test]
     fn rider_inbox_limit_constants_are_consistent() {
         assert_eq!(RIDER_INBOX_MAX_LIMIT, 100);
         const {
             assert!(RIDER_INBOX_DEFAULT_LIMIT >= 1);
             assert!(RIDER_INBOX_DEFAULT_LIMIT <= RIDER_INBOX_MAX_LIMIT);
+        }
+    }
+
+    #[test]
+    fn is_auto_reply_body_matches_direct_and_routed_headers() {
+        for auto in [
+            "[auto]",
+            "[auto]: pong",
+            "[auto] pong",
+            "[auto]\tpong",
+            "  [auto]: indented",
+            "claude [auto]: pong",
+            "gemini@remote [auto]: pong",
+            "claude → @antigravity [auto]: pong",
+            "claude -> @antigravity [auto]: pong",
+            "claude [auto]: first line\nsecond line",
+        ] {
+            assert!(is_auto_reply_body(auto), "expected auto match for {auto:?}");
+        }
+        for plain in [
+            "",
+            "claude → @antigravity: ping",
+            "hello [auto] middle",
+            "first line\nclaude [auto]: second line",
+            "bad:sender [auto]: pong",
+            "claude => @antigravity [auto]: pong",
+            "a b c d [auto]: pong",
+        ] {
+            assert!(
+                !is_auto_reply_body(plain),
+                "unexpected auto match for {plain:?}"
+            );
         }
     }
 }

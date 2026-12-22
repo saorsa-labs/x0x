@@ -180,7 +180,7 @@ tr:hover td{background:rgba(255,255,255,.01)}
 .chat-msg .meta .who.unknown{color:var(--tx3)}
 .chat-msg .meta .dm-state{font-size:10px;padding:0 5px;border-radius:3px;font-weight:500}
 .chat-msg .meta .dm-state-sending{color:var(--tx3);background:var(--bg3)}
-.chat-msg .meta .dm-state-queued{color:var(--am);background:var(--am-dim)}
+.chat-msg .meta .dm-state-queued,.chat-msg .meta .dm-state-pending_approval{color:var(--am);background:var(--am-dim)}
 .chat-msg .meta .dm-state-delivered{color:var(--gn);background:var(--gn-dim)}
 .chat-msg .meta .dm-state-ack_unknown{color:var(--tx2);background:var(--bg3)}
 .chat-msg .meta .dm-state-expired,.chat-msg .meta .dm-state-failed{color:var(--rd);background:var(--rd-dim)}
@@ -3555,8 +3555,11 @@ function appendChatMsg(container,m,spaceId){
     '<button class="rxn'+(users.includes(me)?' mine':'')+'" onclick="toggleReaction(\''+escJs(chatKey)+'\',\''+escJs(msgId)+'\',\''+escJs(emoji)+'\')">'+esc(emoji)+'<span class="cnt">'+users.length+'</span></button>'
   ).join('')+'</div>':'';
 
+  const dmTarget=S.get('dmTarget')||'';
+  const dmContact=(!spaceId&&dmTarget)?(S.get('contacts')||[]).find(c=>c.agent_id===dmTarget):null;
+  const dmRecipientLabel=dmContact&&dmContact.label?String(dmContact.label).trim():'';
   const dmState=(isOwn&&!spaceId)?normalizeDmDeliveryState(m.state):null;
-  const dmStateLabel=dmState?dmDeliveryStateLabel(dmState):'';
+  const dmStateLabel=dmState?dmDeliveryStateLabel(dmState,dmRecipientLabel):'';
   const dmStateTitle=dmState&&m.state_error?(' title="'+esc(m.state_error)+'"'):'';
   const dmStateHtml=dmStateLabel?'<span class="dm-state dm-state-'+dmState+'" data-delivery-state="'+dmState+'"'+dmStateTitle+'>'+esc(dmStateLabel)+'</span>':'';
 
@@ -4916,13 +4919,14 @@ function normalizeDmDeliveryState(raw){
   if(typeof raw!=='string')return null;
   const s=raw.trim().toLowerCase();
   if(s==='pending'||s==='queued')return 'queued';
-  if(s==='sending'||s==='delivered'||s==='ack_unknown'||s==='expired'||s==='failed')return s;
+  if(s==='sending'||s==='delivered'||s==='pending_approval'||s==='ack_unknown'||s==='expired'||s==='failed')return s;
   return null;
 }
-function dmDeliveryStateLabel(state){
+function dmDeliveryStateLabel(state,recipientLabel){
   switch(state){
     case 'sending':return 'Sending…';
     case 'queued':return 'Queued';
+    case 'pending_approval':return recipientLabel?('waiting for '+recipientLabel+' to approve'):'waiting for the recipient to approve';
     case 'delivered':return 'Delivered';
     case 'ack_unknown':return 'Sent (unconfirmed)';
     case 'expired':return 'Expired';
@@ -4943,10 +4947,11 @@ function dmStateAllows(prev,next,fromHistory){
   if(!prev)return true;
   if(prev==='delivered'||next==='sending')return false;
   if(prev==='sending')return true;
+  if(prev==='pending_approval')return next==='delivered';
   if(prev==='failed')return !!fromHistory;
   if(prev==='expired')return next==='delivered';
-  if(prev==='ack_unknown')return next==='delivered'||next==='expired'||(!!fromHistory&&next==='failed');
-  if(prev==='queued')return next==='ack_unknown'||next==='delivered'||next==='expired'||(!!fromHistory&&next==='failed');
+  if(prev==='ack_unknown')return next==='delivered'||next==='pending_approval'||next==='expired'||(!!fromHistory&&next==='failed');
+  if(prev==='queued')return next==='pending_approval'||next==='ack_unknown'||next==='delivered'||next==='expired'||(!!fromHistory&&next==='failed');
   return false;
 }
 function updateDmMsgState(target,msg,state,extra){
@@ -4989,6 +4994,13 @@ async function sendDm(){
   }
   if(!resp||resp._http_ok===false||resp.ok===false){
     const err=dmSendError(resp);
+    if(resp&&resp.reason==='queued_pending_approval'){
+      const c=(S.get('contacts')||[]).find(x=>x.agent_id===target);
+      const lbl=c&&c.label?String(c.label).trim():'';
+      updateDmMsgState(target,msg,'pending_approval',{logical_id:resp.logical_id,request_id:resp.request_id,state_error:err});
+      toast(dmDeliveryStateLabel('pending_approval',lbl),'info');
+      return;
+    }
     // #1109: a durable send that ran out of its ACK budget answers an HTTP
     // error with outcome "ack_unknown": the recipient may hold the message,
     // so show it as unconfirmed, not failed (history records ack_unknown too).
@@ -5853,7 +5865,7 @@ let selectedMlsGroup='';
 function renderMls(){
   return `<h2>Encrypted Groups (MLS)</h2>
   <p style="color:var(--tx2);font-size:12px;margin-bottom:var(--sp3)">
-    Post-quantum end-to-end encryption with key rotation per epoch. New members are added via signed welcome messages; removed members lose access on the next key rotation.
+    Legacy low-level MLS groups. Encrypt, Decrypt and Welcome were retired in v0.67 (410 Gone) because they did not provide real confidentiality. For encrypted messaging, use an encrypted Space.
   </p>
   <div class="row mb" style="gap:var(--sp2)">
     <input id="mls-new-id" placeholder="Group id (optional — auto if blank)" style="flex:1">
@@ -5870,7 +5882,7 @@ function renderMls(){
       <div class="card" id="mls-detail" style="font-size:12px;color:var(--tx3)">Select a group on the left.</div>
     </div>
   </div>
-  <h3 style="margin-top:var(--sp4)">Encrypt / Decrypt</h3>
+  <h3 style="margin-top:var(--sp4)">Encrypt / Decrypt (retired in v0.67)</h3>
   <div class="card">
     <div class="row mb" style="gap:var(--sp2)">
       <textarea id="mls-plain" placeholder="Plaintext payload (UTF-8)" rows="3" style="flex:1"></textarea>
@@ -5929,7 +5941,7 @@ async function refreshMlsDetail(id){
   <div class="row" style="gap:var(--sp2);margin-top:var(--sp2)">
     <input id="mls-add-id" placeholder="Agent ID to add" style="flex:1;font-size:11px">
     <button onclick="mlsAddMember('${escJs(id)}')">Add</button>
-    <button onclick="mlsSendWelcome('${escJs(id)}')">Welcome</button>
+    <button onclick="mlsSendWelcome('${escJs(id)}')">Welcome (retired in v0.67)</button>
   </div>`;
 }
 
@@ -6676,7 +6688,7 @@ function renderAbout(){
     <div class="about-card"><div class="icon">&#128203;</div><h3>Collaboration</h3><p>CRDT-backed kanban boards, wikis, and shared documents that merge automatically.</p></div>
     <div class="about-card"><div class="icon">&#129302;</div><h3>AI Swarms</h3><p>Delegate tasks to agent fleets. Capability-based matching, results via gossip.</p></div>
     <div class="about-card"><div class="icon">&#127760;</div><h3>Web Presence</h3><p>Publish websites and blogs through Spaces. Your org's web presence, decentralized.</p></div>
-    <div class="about-card"><div class="icon">&#128274;</div><h3>Encrypted Groups</h3><p>MLS group encryption with forward secrecy. Add and remove members dynamically.</p></div>
+    <div class="about-card"><div class="icon">&#128274;</div><h3>Encrypted Spaces</h3><p>Spaces with encrypted group content. The legacy MLS encrypt, decrypt and welcome tools are retired in v0.67.</p></div>
     <div class="about-card"><div class="icon">&#128451;</div><h3>Data Stores</h3><p>Replicated key-value stores with access control. Signed, allowlisted, or encrypted.</p></div>
     `:`
     <div class="about-card"><div class="icon">&#128172;</div><h3>Spaces &amp; Chat</h3><p>Decentralized group spaces and channels with post-quantum signatures and encryption.</p></div>
@@ -8263,7 +8275,7 @@ async function pollAll(){
   if(S.get('view')==='network')pollNetworkView();
   if(S.get('view')==='dm'&&S.get('dmTarget')){
     const t=S.get('dmTarget'),h=dmHistory[t]||[],now=Date.now();
-    if(h.some(m=>m&&m.own&&(m.state==='queued'||m.state==='sending'||m.state==='ack_unknown'||(m.state==='failed'&&!m.msg_id&&now-(m.timestamp||0)<60000))))hydrateDm(t).catch(()=>{});
+    if(h.some(m=>m&&m.own&&(m.state==='queued'||m.state==='sending'||m.state==='pending_approval'||m.state==='ack_unknown'||(m.state==='failed'&&!m.msg_id&&now-(m.timestamp||0)<60000))))hydrateDm(t).catch(()=>{});
   }
   if(S.get('view')==='space'&&S.get('spaceApp')==='board')pollBoard();
   if(S.get('view')==='space'&&S.get('spaceApp')==='files')pollTransfers();

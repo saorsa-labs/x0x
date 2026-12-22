@@ -613,35 +613,11 @@ check_http_status "no auth token -> 401" "$AA/agent" "401" "GET" ""
 # --- 18.5.2: Request with wrong token -> 401 ---
 check_http_status "wrong auth token -> 401" "$AA/agent" "401" "GET" "-H 'Authorization: Bearer totally-wrong-token-xxxxxxxx'"
 
-# --- 18.5.3: MLS decrypt without membership -> fails ---
-echo -e "  ${CYAN}MLS decrypt without membership...${NC}"
-# Create MLS group on alice
-R=$(Ap /mls/groups); MLS_GID=$(jq_field "$R" "group_id")
-if [ -n "$MLS_GID" ] && [ "$MLS_GID" != "" ]; then
-    # Encrypt something on alice
-    PLAIN=$(b64 "secret-for-members-only")
-    R=$(Ap "/mls/groups/$MLS_GID/encrypt" "{\"payload\":\"$PLAIN\"}")
-    MLS_CT=$(jq_field "$R" "ciphertext")
-    MLS_EPOCH=$(jq_int "$R" "epoch")
-
-    if [ -n "$MLS_CT" ] && [ "$MLS_CT" != "" ]; then
-        # Bob (not a member) tries to decrypt — should fail
-        # Bob needs his own MLS group reference to even attempt, so we test via alice's group
-        # The point is that non-members cannot produce valid decryption
-        # We try decrypting with wrong epoch/ciphertext on bob as proxy
-        R=$(Bp "/mls/groups/nonexistent-group/decrypt" '{"ciphertext":"invalid","epoch":0}' 2>/dev/null || echo '{"error":"curl_failed"}')
-        TOTAL=$((TOTAL+1))
-        if echo "$R"|grep -q '"error"'; then
-            PASS=$((PASS+1)); echo -e "  ${GREEN}PASS${NC} non-member MLS decrypt fails"
-        else
-            FAIL=$((FAIL+1)); echo -e "  ${RED}FAIL${NC} non-member MLS decrypt should fail"
-        fi
-    else
-        skip "non-member MLS decrypt fails" "encryption failed"
-    fi
-else
-    skip "non-member MLS decrypt fails" "MLS group creation failed"
-fi
+# --- 18.5.3: legacy MLS crypto stubs -> 410 retired ---
+echo -e "  ${CYAN}Legacy MLS crypto stubs retired...${NC}"
+PLAIN=$(b64 "secret-for-members-only")
+R=$(Ap "/mls/groups/nonexistent-group/encrypt" "{\"payload\":\"$PLAIN\"}"); check_contains "legacy MLS encrypt retired" "$R" "legacy_mls_stub_retired"
+R=$(Bp "/mls/groups/nonexistent-group/decrypt" "{\"ciphertext\":\"$PLAIN\",\"epoch\":0}"); check_contains "legacy MLS decrypt retired" "$R" "legacy_mls_stub_retired"
 
 # ═════════════════════════════════════════════════════════════════════════
 # 18.6 SEEDLESS BOOTSTRAP

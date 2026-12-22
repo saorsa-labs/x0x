@@ -31,10 +31,11 @@ use crate::server::{
     api_error, api_error_with_reason, forbidden, parse_agent_id_hex, parse_machine_id_hex,
 };
 
-pub(in crate::server) const MAX_RIDER_SSE_PER_TOKEN: usize = 4;
+pub(in crate::server) const MAX_RIDER_SSE_PER_TOKEN: usize = 16;
 const MAX_PENDING_UNVERIFIED_ROWS: usize = 256;
 const PENDING_UNVERIFIED_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const PENDING_UNVERIFIED_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+const HELD_ROW_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
 pub(in crate::server) const RIDER_DM_CONTENT_TYPE: &str = "application/x0x-rider-dm+json";
 pub(in crate::server) const RIDER_DM_ENVELOPE_VERSION: u8 = 1;
 const ALLOWED_VETO_REASONS: [&str; 4] = [
@@ -672,6 +673,92 @@ async fn filter_visible_rows_for_rider_with_deferred(
     (filtered, batch_max_id, deferred_unverified)
 }
 
+struct RiderVisibleScan {
+    rows: Vec<StoredRecord>,
+    oldest_seen: Option<u64>,
+    batch_max_id: u64,
+    all_visible_max_id: u64,
+    deferred: Vec<PendingUnverifiedRow>,
+    held_back: bool,
+}
+
+#[cfg(test)]
+static TEST_FAIL_SCANS_FOR_SUB: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(in crate::server::routes::rider) fn inject_rider_scan_failures_for_test(
+    sub_agent_id: &str,
+    failures: usize,
+) {
+    let lock = TEST_FAIL_SCANS_FOR_SUB
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if failures == 0 {
+        map.remove(sub_agent_id);
+    } else {
+        map.insert(sub_agent_id.to_string(), failures);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::server::routes::rider) fn remaining_injected_scan_failures_for_test(
+    sub_agent_id: &str,
+) -> usize {
+    let Some(lock) = TEST_FAIL_SCANS_FOR_SUB.get() else {
+        return 0;
+    };
+    let map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(sub_agent_id).copied().unwrap_or(0)
+}
+
+#[cfg(test)]
+fn take_injected_scan_failure(sub_agent_id: &str) -> bool {
+    let Some(lock) = TEST_FAIL_SCANS_FOR_SUB.get() else {
+        return false;
+    };
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get_mut(sub_agent_id) {
+        Some(rem) if *rem > 0 => {
+            *rem -= 1;
+            if *rem == 0 {
+                map.remove(sub_agent_id);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+async fn scan_visible_rows_for_rider(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    after_id: u64,
+    limit: usize,
+    scope_filter: Option<&str>,
+) -> Result<RiderVisibleScan, String> {
+    #[cfg(test)]
+    if take_injected_scan_failure(&record.sub_agent_id) {
+        return Err("injected transient history query failure".to_string());
+    }
+    let (raw_rows, oldest_seen, raw_batch_max_id, all_visible_max_id) =
+        collect_candidate_rows_for_rider(state, record, after_id, Some(limit), scope_filter)
+            .await?;
+    let (rows, batch_max_id, deferred) =
+        filter_visible_rows_for_rider_with_deferred(state, record, raw_rows, raw_batch_max_id)
+            .await;
+    let held_back = batch_max_id < raw_batch_max_id;
+    Ok(RiderVisibleScan {
+        rows,
+        oldest_seen,
+        batch_max_id,
+        all_visible_max_id,
+        deferred,
+        held_back,
+    })
+}
+
 async fn visible_rows_for_rider(
     state: &AppState,
     record: &RiderTokenRecord,
@@ -679,11 +766,16 @@ async fn visible_rows_for_rider(
     limit: usize,
     scope_filter: Option<&str>,
 ) -> Result<(Vec<StoredRecord>, Option<u64>, u64, u64), String> {
-    let (filtered, oldest_seen, batch_max_id, all_visible_max_id, _) =
-        visible_rows_for_rider_with_deferred(state, record, after_id, limit, scope_filter).await?;
-    Ok((filtered, oldest_seen, batch_max_id, all_visible_max_id))
+    let scan = scan_visible_rows_for_rider(state, record, after_id, limit, scope_filter).await?;
+    Ok((
+        scan.rows,
+        scan.oldest_seen,
+        scan.batch_max_id,
+        scan.all_visible_max_id,
+    ))
 }
 
+#[cfg(test)]
 async fn visible_rows_for_rider_with_deferred(
     state: &AppState,
     record: &RiderTokenRecord,
@@ -700,17 +792,13 @@ async fn visible_rows_for_rider_with_deferred(
     ),
     String,
 > {
-    let (raw_rows, oldest_seen, batch_max_id, all_visible_max_id) =
-        collect_candidate_rows_for_rider(state, record, after_id, Some(limit), scope_filter)
-            .await?;
-    let (filtered, batch_max_id, deferred) =
-        filter_visible_rows_for_rider_with_deferred(state, record, raw_rows, batch_max_id).await;
+    let scan = scan_visible_rows_for_rider(state, record, after_id, limit, scope_filter).await?;
     Ok((
-        filtered,
-        oldest_seen,
-        batch_max_id,
-        all_visible_max_id,
-        deferred,
+        scan.rows,
+        scan.oldest_seen,
+        scan.batch_max_id,
+        scan.all_visible_max_id,
+        scan.deferred,
     ))
 }
 
@@ -1506,6 +1594,99 @@ async fn compute_same_owner(state: &AppState, author_agent: Option<&str>) -> boo
     false
 }
 
+/// Resolve local-only label vs remote self-reported display name for an inbox row.
+/// Self-reported names (grant `owner_name`, card-derived names, V3 announce `self_name`,
+/// and any contact label not proven to be set by the local user) are kept separate from
+/// local labels and never marked verified.
+async fn resolve_sender_labels(
+    state: &AppState,
+    author_agent: Option<&str>,
+    rider_owner: Option<&x0x::identity::UserId>,
+) -> (Option<String>, Option<String>) {
+    let author_id = author_agent.and_then(|hex_str| parse_agent_id_hex(hex_str).ok());
+
+    let non_empty = |label: &str| {
+        let label = label.trim();
+        (!label.is_empty()).then(|| label.to_string())
+    };
+    let (mut local_label, unproven_label) = if let Some(id) = author_id {
+        let contacts = state.contacts.read().await;
+        match contacts.local_label(&id) {
+            Some(label) => (non_empty(label), None),
+            None => (
+                None,
+                contacts
+                    .get(&id)
+                    .and_then(|c| c.label.as_deref())
+                    .and_then(non_empty),
+            ),
+        }
+    } else {
+        (None, None)
+    };
+
+    let mut self_reported_name: Option<String> = None;
+
+    if let Some(owner) = rider_owner {
+        if let Ok((owners, _)) = state.names.snapshot().await {
+            if local_label.is_none() {
+                local_label = owners
+                    .iter()
+                    .find(|(_, b)| {
+                        b.user_id == *owner && b.source == x0x::names::BindSource::Manual
+                    })
+                    .map(|(label, _)| label.clone());
+            }
+            if let Ok((suggestions, conflicts)) = state.names.pending().await {
+                self_reported_name = suggestions
+                    .values()
+                    .find(|s| s.user_id == *owner)
+                    .and_then(|s| s.owner_name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        conflicts
+                            .iter()
+                            .find(|c| {
+                                c.kind == x0x::names::ConflictKind::Owner && c.from == Some(*owner)
+                            })
+                            .map(|c| c.offered_name.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    });
+            }
+            if self_reported_name.is_none() {
+                self_reported_name = owners
+                    .iter()
+                    .find(|(_, b)| {
+                        b.user_id == *owner
+                            && matches!(
+                                b.source,
+                                x0x::names::BindSource::Grant | x0x::names::BindSource::Card
+                            )
+                    })
+                    .map(|(label, _)| label.clone());
+            }
+        }
+    }
+
+    if self_reported_name.is_none() {
+        if let Some(id) = author_id {
+            if let Ok(Some(discovered)) = state.agent.discovered_agent(id).await {
+                self_reported_name = discovered
+                    .self_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+        }
+    }
+
+    (local_label, self_reported_name.or(unproven_label))
+}
+
 async fn serialize_inbox_row(
     state: &AppState,
     row: &StoredRecord,
@@ -1646,8 +1827,18 @@ async fn serialize_inbox_row(
         "same_owner": same_owner,
         "acked": acked,
     });
-    if let Some(VerifiedRiderInboxDm::Owner(owner)) = &dm_env {
-        if let Some(map) = obj.as_object_mut() {
+    let rider_owner = match &dm_env {
+        Some(VerifiedRiderInboxDm::Rider(_, owner)) => Some(*owner),
+        _ => None,
+    };
+    let (sender_local_label, sender_self_reported_name) = if !same_owner {
+        resolve_sender_labels(state, r.author_agent.as_deref(), rider_owner.as_ref()).await
+    } else {
+        (None, None)
+    };
+
+    if let Some(map) = obj.as_object_mut() {
+        if let Some(VerifiedRiderInboxDm::Owner(owner)) = &dm_env {
             map.insert(
                 "owner_provenance".to_string(),
                 serde_json::json!({
@@ -1657,9 +1848,25 @@ async fn serialize_inbox_row(
                 }),
             );
         }
-    }
-    if fork_quarantined_at_ingest {
-        if let Some(map) = obj.as_object_mut() {
+        if let Some(owner) = rider_owner {
+            map.insert(
+                "sender_owner_provenance".to_string(),
+                serde_json::json!({
+                    "owner_user_id": hex::encode(owner.as_bytes()),
+                    "verified_at_ingest": true,
+                }),
+            );
+        }
+        if let Some(local_label) = sender_local_label {
+            map.insert("sender_local_label".to_string(), local_label.into());
+        }
+        if let Some(self_reported) = sender_self_reported_name {
+            map.insert(
+                "sender_self_reported_name".to_string(),
+                self_reported.into(),
+            );
+        }
+        if fork_quarantined_at_ingest {
             map.insert("fork_quarantined_at_ingest".to_string(), true.into());
         }
     }
@@ -2032,107 +2239,181 @@ pub(in crate::server) async fn rider_events_sse(
     let mut token_changes = state.rider_tokens.lock().await.subscribe_changes();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
     let mut wake_rx = state.rider_wake_tx.subscribe();
+    // Subscribe before initial replay so rows committed during or just after
+    // the replay query still wake the live select loop.
+    let mut commit_rx = state
+        .agent
+        .history()
+        .map(|h| h.store().subscribe_wake_commits());
     let mut cert_rx = state.agent.subscribe_verified_certificates();
     let state_clone = Arc::clone(&state);
 
     let stream = async_stream::stream! {
         let _guard = slot_guard;
         let mut pending_unverified: BTreeMap<u64, PendingUnverifiedRow> = BTreeMap::new();
+        let mut wake_rx_open = true;
+        let mut commit_rx_open = commit_rx.is_some();
         let mut cert_rx_open = true;
+        let mut held_back;
+        let mut more_pages_pending = false;
+        let mut consecutive_scan_failures: usize = 0;
         // Bounded initial replay strictly within granted scopes.
-        if let Ok((rows, _, batch_max_id, _, deferred)) = visible_rows_for_rider_with_deferred(
+        match scan_visible_rows_for_rider(
             &state_clone,
             &initial_record,
             high_water,
             RIDER_HISTORY_MAX_LIMIT,
             None,
-        ).await {
-            insert_pending_unverified(&mut pending_unverified, deferred);
-            let acked = match (rows.first(), rows.last()) {
-                (Some(first), Some(last)) => {
-                    let inbox = Arc::clone(&state_clone.rider_inbox);
-                    let sub = sub_agent_id.clone();
-                    let lo = row_id_u64(first.id);
-                    let hi = row_id_u64(last.id);
-                    tokio::task::spawn_blocking(move || inbox.acked_msg_ids_in_range(&sub, lo, hi))
+        )
+        .await
+        {
+            Ok(scan) => {
+                let prev_high_water = high_water;
+                held_back = scan.held_back;
+                insert_pending_unverified(&mut pending_unverified, scan.deferred);
+                let acked = match (scan.rows.first(), scan.rows.last()) {
+                    (Some(first), Some(last)) => {
+                        let inbox = Arc::clone(&state_clone.rider_inbox);
+                        let sub = sub_agent_id.clone();
+                        let lo = row_id_u64(first.id);
+                        let hi = row_id_u64(last.id);
+                        tokio::task::spawn_blocking(move || {
+                            inbox.acked_msg_ids_in_range(&sub, lo, hi)
+                        })
                         .await
                         .ok()
                         .and_then(Result::ok)
                         .unwrap_or_default()
+                    }
+                    _ => HashSet::new(),
+                };
+                high_water = high_water.max(scan.batch_max_id);
+                more_pages_pending = !held_back
+                    && high_water > prev_high_water
+                    && scan.all_visible_max_id > high_water;
+                for row in scan.rows {
+                    let payload = serialize_inbox_row(
+                        &state_clone,
+                        &row,
+                        &sub_agent_id,
+                        initial_cursor,
+                        &acked,
+                    )
+                    .await;
+                    let data = serde_json::to_string(&payload).unwrap_or_default();
+                    yield Ok::<Event, Infallible>(
+                        Event::default()
+                            .id(row.id.to_string())
+                            .event("inbox")
+                            .data(data),
+                    );
                 }
-                _ => HashSet::new(),
-            };
-            high_water = high_water.max(batch_max_id);
-            for row in rows {
-                let payload = serialize_inbox_row(
-                    &state_clone,
-                    &row,
-                    &sub_agent_id,
-                    initial_cursor,
-                    &acked,
-                ).await;
-                let data = serde_json::to_string(&payload).unwrap_or_default();
-                yield Ok::<Event, Infallible>(Event::default().id(row.id.to_string()).event("inbox").data(data));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    token_id,
+                    error = %err,
+                    "rider events initial history scan failed; arming held-row retry"
+                );
+                held_back = true;
+                consecutive_scan_failures = 1;
             }
         }
 
-        let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
-        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_recheck_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + PENDING_UNVERIFIED_RECHECK_INTERVAL,
             PENDING_UNVERIFIED_RECHECK_INTERVAL,
         );
         pending_recheck_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut held_recheck_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + HELD_ROW_RECHECK_INTERVAL,
+            HELD_ROW_RECHECK_INTERVAL,
+        );
+        held_recheck_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             let mut scan_history = false;
             let mut recheck_pending = false;
             let mut cert_author_filter: Option<String> = None;
 
-            tokio::select! {
-                _ = shutdown_rx.changed() => break,
-                changed = token_changes.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    if resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await.is_err() {
-                        break;
-                    }
-                    scan_history = true;
+            if more_pages_pending {
+                if *shutdown_rx.borrow() {
+                    break;
                 }
-                _ = wake_rx.recv() => {
-                    scan_history = true;
-                }
-                cert = cert_rx.recv(), if cert_rx_open => {
-                    match cert {
-                        Ok(verified) => {
-                            if pending_unverified.is_empty() {
+                more_pages_pending = false;
+                scan_history = true;
+            } else {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    changed = token_changes.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        if resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await.is_err() {
+                            break;
+                        }
+                        scan_history = true;
+                    }
+                    wake = wake_rx.recv(), if wake_rx_open => {
+                        match wake {
+                            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                scan_history = true;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                wake_rx_open = false;
                                 continue;
                             }
-                            let author_hex = hex::encode(verified.agent_id.as_bytes());
-                            if !pending_has_author(&pending_unverified, &author_hex) {
-                                continue;
-                            }
-                            recheck_pending = true;
-                            cert_author_filter = Some(author_hex);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if pending_unverified.is_empty() {
-                                continue;
-                            }
-                            recheck_pending = true;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            cert_rx_open = false;
-                            continue;
                         }
                     }
-                }
-                _ = poll_tick.tick() => {
-                    scan_history = true;
-                }
-                _ = pending_recheck_tick.tick(), if !pending_unverified.is_empty() => {
-                    recheck_pending = true;
+                    committed = async {
+                        match commit_rx.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if commit_rx_open => {
+                        match committed {
+                            Ok(()) => {
+                                scan_history = true;
+                            }
+                            Err(_) => {
+                                commit_rx_open = false;
+                                continue;
+                            }
+                        }
+                    }
+                    cert = cert_rx.recv(), if cert_rx_open => {
+                        match cert {
+                            Ok(verified) => {
+                                if pending_unverified.is_empty() {
+                                    continue;
+                                }
+                                let author_hex = hex::encode(verified.agent_id.as_bytes());
+                                if !pending_has_author(&pending_unverified, &author_hex) {
+                                    continue;
+                                }
+                                recheck_pending = true;
+                                cert_author_filter = Some(author_hex);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if pending_unverified.is_empty() {
+                                    continue;
+                                }
+                                recheck_pending = true;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                cert_rx_open = false;
+                                continue;
+                            }
+                        }
+                    }
+                    // Active only while a row sits behind a temporary Busy or
+                    // revocation_resync_required hold, or while retrying a failed scan.
+                    _ = held_recheck_tick.tick(), if held_back => {
+                        scan_history = true;
+                    }
+                    _ = pending_recheck_tick.tick(), if !pending_unverified.is_empty() => {
+                        recheck_pending = true;
+                    }
                 }
             }
 
@@ -2151,36 +2432,72 @@ pub(in crate::server) async fn rider_events_sse(
                 Vec::new()
             };
             if scan_history {
-                if let Ok((mut rows, _, batch_max_id, _, deferred)) = visible_rows_for_rider_with_deferred(
+                match scan_visible_rows_for_rider(
                     &state_clone,
                     &live_record,
                     high_water,
                     RIDER_HISTORY_MAX_LIMIT,
                     None,
-                ).await {
-                    high_water = high_water.max(batch_max_id);
-                    if !pending_unverified.is_empty() {
-                        let matching_authors: HashSet<String> = rows
-                            .iter()
-                            .filter(|r| matches!(r.record.scope, Scope::Dm(_)))
-                            .filter_map(|r| r.record.author_agent.as_deref())
-                            .map(str::to_ascii_lowercase)
-                            .filter(|author| pending_has_author(&pending_unverified, author))
-                            .collect();
-                        for author in matching_authors {
-                            to_emit.extend(
-                                reevaluate_pending_unverified(
-                                    &state_clone,
-                                    &live_record,
-                                    &mut pending_unverified,
-                                    Some(&author),
-                                )
-                                .await,
+                )
+                .await
+                {
+                    Ok(mut scan) => {
+                        consecutive_scan_failures = 0;
+                        let was_held_back = held_back;
+                        let prev_high_water = high_water;
+                        held_back = scan.held_back;
+                        if held_back && !was_held_back {
+                            held_recheck_tick.reset();
+                        }
+                        high_water = high_water.max(scan.batch_max_id);
+                        more_pages_pending = !held_back
+                            && high_water > prev_high_water
+                            && scan.all_visible_max_id > high_water;
+                        if !pending_unverified.is_empty() {
+                            let matching_authors: HashSet<String> = scan
+                                .rows
+                                .iter()
+                                .filter(|r| matches!(r.record.scope, Scope::Dm(_)))
+                                .filter_map(|r| r.record.author_agent.as_deref())
+                                .map(str::to_ascii_lowercase)
+                                .filter(|author| pending_has_author(&pending_unverified, author))
+                                .collect();
+                            for author in matching_authors {
+                                to_emit.extend(
+                                    reevaluate_pending_unverified(
+                                        &state_clone,
+                                        &live_record,
+                                        &mut pending_unverified,
+                                        Some(&author),
+                                    )
+                                    .await,
+                                );
+                            }
+                        }
+                        insert_pending_unverified(&mut pending_unverified, scan.deferred);
+                        to_emit.append(&mut scan.rows);
+                    }
+                    Err(err) => {
+                        consecutive_scan_failures = consecutive_scan_failures.saturating_add(1);
+                        if consecutive_scan_failures == 1 {
+                            tracing::warn!(
+                                token_id,
+                                error = %err,
+                                "rider events live history scan failed; retrying on held-row interval"
+                            );
+                        } else {
+                            tracing::debug!(
+                                token_id,
+                                consecutive_scan_failures,
+                                error = %err,
+                                "rider events history scan retry failed; keeping held-row retry armed"
                             );
                         }
+                        if !held_back {
+                            held_recheck_tick.reset();
+                        }
+                        held_back = true;
                     }
-                    insert_pending_unverified(&mut pending_unverified, deferred);
-                    to_emit.append(&mut rows);
                 }
             }
             if !to_emit.is_empty() {
@@ -4812,5 +5129,191 @@ mod tests {
         let (final_status, final_body) = read_json_response(final_resp).await;
         assert_eq!(final_status, StatusCode::OK, "{final_body}");
         assert_eq!(final_body["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn serialize_inbox_row_exposes_verified_rider_sender_owner_and_separates_self_reported_name(
+    ) {
+        let local_owner = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&local_owner).await.unwrap();
+
+        let foreign_owner = x0x::identity::UserKeypair::generate().unwrap();
+        let foreign_owner_id = foreign_owner.user_id();
+        let foreign_owner_hex = hex::encode(foreign_owner_id.as_bytes());
+        let sender_sub = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_daemon = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_sub_hex = hex::encode(sender_sub.agent_id().as_bytes());
+        let sender_daemon_hex = hex::encode(sender_daemon.agent_id().as_bytes());
+        let target_sub_hex = "dd".repeat(32);
+
+        let now = unix_now_secs();
+        let cert = x0x::identity::AgentCertificate::issue(&foreign_owner, &sender_sub).unwrap();
+        let cert_b64 = BASE64.encode(cert.to_storage_bytes().unwrap());
+        let (payload_b64, signature) = x0x::groups::sign_rider_delegation_v2(
+            &sender_sub,
+            &sender_daemon_hex,
+            &["g1".to_string()],
+            &["inbox:read".to_string(), "dm:send".to_string()],
+            1,
+            0,
+            0,
+            now + 3_600,
+        )
+        .unwrap();
+
+        let env = RiderDmEnvelope {
+            version: RIDER_DM_ENVELOPE_VERSION,
+            content_type: RIDER_DM_CONTENT_TYPE.to_string(),
+            target_sub_agent_id: target_sub_hex.clone(),
+            body: "hello from verified foreign rider".to_string(),
+            rider_provenance: x0x::groups::RiderProvenance {
+                sub_agent_id: sender_sub_hex.clone(),
+                rider_token_id: 7,
+                rider_token_hash: "ee".repeat(32),
+                scope: format!("dm:{target_sub_hex}"),
+                delegation: x0x::groups::RiderDelegation {
+                    cert_b64,
+                    payload_b64,
+                    signature,
+                },
+            },
+        };
+        let payload = serde_json::to_vec(&env).unwrap();
+        let row = StoredRecord {
+            id: 55,
+            record: x0x::history::HistoryRecord {
+                msg_id: [9u8; 32],
+                scope: Scope::Dm(sender_daemon_hex.clone()),
+                author_agent: Some(sender_daemon_hex.clone()),
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms: i64::try_from(now * 1_000).unwrap(),
+                seen_at_ms: i64::try_from(now * 1_000).unwrap(),
+                direction: x0x::history::Direction::Inbound,
+                content_type: "application/json".to_string(),
+                payload,
+                signed_artifact: None,
+                signature: None,
+                sig_context: None,
+                provenance: x0x::history::Provenance::VerifiedEnvelope,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            },
+        };
+
+        let acked = HashSet::new();
+        let mut card = x0x::groups::card::AgentCard::new(
+            "Peer Chosen".to_string(),
+            &sender_daemon.agent_id(),
+            &"44".repeat(32),
+        );
+        card.sign(&sender_daemon).unwrap();
+        let import_card = || {
+            let state = Arc::clone(&state);
+            let request =
+                serde_json::from_value(serde_json::json!({ "card": card.to_link() })).unwrap();
+            async move {
+                let response = crate::server::routes::identity::import_agent_card(
+                    State(state),
+                    None,
+                    Json(request),
+                )
+                .await
+                .into_response();
+                let (status, body) = read_json_response(response).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+        };
+        import_card().await;
+        assert_eq!(
+            state
+                .contacts
+                .read()
+                .await
+                .get(&sender_daemon.agent_id())
+                .unwrap()
+                .label
+                .as_deref(),
+            Some("Peer Chosen")
+        );
+        let item_after_import = serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
+        assert!(
+            item_after_import.get("sender_local_label").is_none(),
+            "card display_name must not populate sender_local_label: {item_after_import}"
+        );
+        assert_eq!(
+            item_after_import["sender_self_reported_name"],
+            "Peer Chosen"
+        );
+
+        let defaults = x0x::names::GrantNameDefaults {
+            owner: foreign_owner_id,
+            owner_name: Some("Alice SelfReported".to_string()),
+            machines: Vec::new(),
+            verified_hosts: BTreeSet::new(),
+        };
+        state
+            .names
+            .apply_grant_names(&defaults, false, now)
+            .await
+            .unwrap();
+
+        let item_without_local_label =
+            serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
+        assert_eq!(item_without_local_label["same_owner"], false);
+        assert!(
+            item_without_local_label.get("owner_provenance").is_none(),
+            "rider DM must not set owner_provenance: {item_without_local_label}"
+        );
+        assert_eq!(
+            item_without_local_label["sender_owner_provenance"]["owner_user_id"],
+            foreign_owner_hex
+        );
+        assert_eq!(
+            item_without_local_label["sender_owner_provenance"]["verified_at_ingest"],
+            true
+        );
+        assert!(
+            item_without_local_label.get("sender_local_label").is_none(),
+            "self-reported grant name must not populate sender_local_label: {item_without_local_label}"
+        );
+        assert_eq!(
+            item_without_local_label["sender_self_reported_name"],
+            "Alice SelfReported"
+        );
+
+        let (status, _) = read_json_response(
+            crate::server::routes::contacts::add_contact(
+                State(Arc::clone(&state)),
+                None,
+                Json(
+                    serde_json::from_value(serde_json::json!({
+                        "agent_id": sender_daemon_hex,
+                        "trust_level": "trusted",
+                        "label": "Alice Mac",
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .into_response(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        import_card().await;
+        let item_with_local_label =
+            serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
+        assert_eq!(item_with_local_label["sender_local_label"], "Alice Mac");
+        assert_eq!(
+            item_with_local_label["sender_self_reported_name"],
+            "Alice SelfReported"
+        );
+        assert_eq!(
+            item_with_local_label["sender_owner_provenance"]["owner_user_id"],
+            foreign_owner_hex
+        );
     }
 }

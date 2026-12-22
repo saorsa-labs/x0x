@@ -59,6 +59,7 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
         entries: &[
             ("start", "Start the x0xd daemon", CommandSurface::Launch),
             ("stop", "Stop a running daemon", CommandSurface::Launch),
+            ("restart", "Restart the x0xd daemon", CommandSurface::Launch),
             ("health", "Health check", CommandSurface::Launch),
             (
                 "status",
@@ -674,7 +675,13 @@ enum Commands {
         foreground: bool,
     },
     /// Stop a running daemon.
-    Stop,
+    Stop {
+        /// Unload an active autostart supervisor so the daemon stays stopped until next login.
+        #[arg(long)]
+        for_good: bool,
+    },
+    /// Restart the x0xd daemon.
+    Restart,
     /// Create a redacted problem-report bundle in the daemon's data
     /// directory (`reports/`), or list/inspect received problem reports.
     /// One report per minute. Nothing is sent unless `--deliver-to` names
@@ -1218,13 +1225,13 @@ struct HarnessEnrolArgs {
     /// Extra rider scopes to include in the delegation.
     #[arg(long = "scope")]
     scopes: Vec<String>,
-    /// Raise per-sender foreign wake budget for one sender on this harness (`<AGENT_ID>:<PER_HOUR>/<PER_DAY>`, repeatable; soak/test use, bounded by per-harness caps and never bypasses grant/revocation gate).
+    /// Raise per-sender foreign wake budget for one sender on this harness (`<AGENT_ID>:<PER_HOUR>/<PER_DAY>`, repeatable; soak/test use, bounded by per-harness caps and never bypasses grant/revocation gate or the 4/5m burst breaker). Applies only to that one sender agent (one machine). Other machines of the same user use the default per-sender caps, counted against a per-user total that all of that user's machines share.
     #[arg(long = "sender-wake-budget", value_name = "AGENT_ID:PER_HOUR/PER_DAY")]
     sender_wake_budgets: Vec<String>,
-    /// Override per-harness hourly wake cap (default: 6; soak/test use).
+    /// Override per-harness hourly wake cap (default: 40; soak/test use).
     #[arg(long, value_name = "N")]
     max_wakes_per_hour: Option<usize>,
-    /// Override per-harness daily wake cap (default: 40; soak/test use).
+    /// Override per-harness daily wake cap (default: 200; soak/test use).
     #[arg(long, value_name = "N")]
     max_wakes_per_day: Option<usize>,
 }
@@ -1295,9 +1302,12 @@ enum HarnessSub {
     },
     /// Read (and by default acknowledge) unread messages in a harness's scoped rider inbox.
     Inbox {
-        /// Harness label.
+        /// Harness label (optional when exactly one harness is enrolled locally).
         #[arg(long = "as", value_name = "LABEL")]
-        label: String,
+        label: Option<String>,
+        /// Block up to SECS seconds on /rider/events until an unread inbound message arrives.
+        #[arg(long, value_name = "SECS")]
+        wait: Option<u64>,
         /// Do not advance the durable inbox cursor.
         #[arg(long)]
         peek: bool,
@@ -2804,14 +2814,14 @@ enum GroupsSub {
         /// Agent ID to remove (hex).
         agent_id: String,
     },
-    /// Encrypt a payload for the raw MLS group.
+    /// Retired in v0.67 (410 Gone): use `x0x group secure-encrypt`.
     Encrypt {
         /// Group ID (hex).
         group_id: String,
         /// Plaintext payload.
         payload: String,
     },
-    /// Decrypt ciphertext from a raw MLS group.
+    /// Retired in v0.67 (410 Gone): use `x0x group secure-decrypt`.
     Decrypt {
         /// Group ID (hex).
         group_id: String,
@@ -2826,7 +2836,7 @@ enum GroupsSub {
         #[command(subcommand)]
         sub: QuarantineSub,
     },
-    /// Create a welcome message for a new member in a raw MLS group.
+    /// Retired in v0.67 (410 Gone): encrypted named groups welcome joiners during the join.
     Welcome {
         /// Group ID (hex).
         group_id: String,
@@ -3758,6 +3768,21 @@ async fn run(
         Commands::Start { config, foreground } => {
             return commands::lifecycle::start(name, config.as_deref(), *foreground).await;
         }
+        Commands::Stop { for_good: true } if api.is_some() => {
+            anyhow::bail!(
+                "x0x stop --for-good does not manage a daemon specified with --api; it unloads a \
+                 supervisor on this machine. Drop --api, or drop --for-good"
+            );
+        }
+        Commands::Stop { for_good } if !dump_request && api.is_none() => {
+            return commands::lifecycle::stop_local(name, format, *for_good).await;
+        }
+        Commands::Restart => {
+            if api.is_some() {
+                anyhow::bail!("x0x restart does not manage a daemon specified with --api");
+            }
+            return commands::lifecycle::restart(name).await;
+        }
         Commands::Autostart {
             remove,
             repair,
@@ -4071,6 +4096,7 @@ async fn run(
             }
             HarnessSub::Inbox {
                 label,
+                wait,
                 peek,
                 defer_ack,
                 limit,
@@ -4080,7 +4106,8 @@ async fn run(
                 return commands::harness::inbox(
                     name,
                     api,
-                    label,
+                    label.as_deref(),
+                    *wait,
                     *peek,
                     *defer_ack,
                     *limit,
@@ -5370,7 +5397,7 @@ async fn run(
                 include_protocol,
             }) => commands::ws::direct(&client, backfill, include_protocol).await,
         },
-        Commands::Stop => commands::lifecycle::stop(&client).await,
+        Commands::Stop { .. } => commands::lifecycle::stop(&client).await,
         Commands::Report {
             sub,
             deliver_to,
@@ -5677,6 +5704,7 @@ async fn run(
         | Commands::UserId { .. }
         | Commands::Setup { .. }
         | Commands::Start { .. }
+        | Commands::Restart
         | Commands::Instances
         | Commands::Autostart { .. } => {
             anyhow::bail!("command dispatched earlier — dispatch table out of sync")
@@ -5746,6 +5774,10 @@ const TREE_SECTIONS: &[TreeSection] = &[
             TreeNode {
                 surface: CommandSurface::Launch,
                 lines: &["stop               Stop a running daemon"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["restart            Restart the x0xd daemon"],
             },
             TreeNode {
                 surface: CommandSurface::Launch,
@@ -5893,9 +5925,9 @@ const TREE_SECTIONS: &[TreeSection] = &[
                     "mls get            Get raw MLS group details and members",
                     "mls add-member     Add member (ML-KEM-768 key exchange)",
                     "mls remove-member  Remove member",
-                    "mls encrypt        Encrypt payload with group key",
-                    "mls decrypt        Decrypt ciphertext",
-                    "mls welcome        Generate welcome message for new member",
+                    "mls encrypt        Retired (410): use group secure-encrypt",
+                    "mls decrypt        Retired (410): use group secure-decrypt",
+                    "mls welcome        Retired (410): joins deliver the Welcome",
                 ],
             },
         ],
@@ -7794,6 +7826,7 @@ mod tests {
             let expected_launch = vec![
                 "start",
                 "stop",
+                "restart",
                 "health",
                 "status",
                 "doctor",
@@ -8482,6 +8515,38 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn harness_inbox_parses_wait_with_optional_as_label() {
+        let with_label = Cli::try_parse_from([
+            "x0x", "harness", "inbox", "--as", "claude", "--wait", "30", "--peek",
+        ])
+        .expect("harness inbox --as claude --wait 30 --peek must parse");
+        match with_label.command {
+            Commands::Harness {
+                sub: HarnessSub::Inbox {
+                    label, wait, peek, ..
+                },
+            } => {
+                assert_eq!(label.as_deref(), Some("claude"));
+                assert_eq!(wait, Some(30));
+                assert!(peek);
+            }
+            _ => panic!("expected HarnessSub::Inbox"),
+        }
+
+        let default_label = Cli::try_parse_from(["x0x", "harness", "inbox", "--wait", "15"])
+            .expect("harness inbox --wait 15 without --as must parse");
+        match default_label.command {
+            Commands::Harness {
+                sub: HarnessSub::Inbox { label, wait, .. },
+            } => {
+                assert_eq!(label, None);
+                assert_eq!(wait, Some(15));
+            }
+            _ => panic!("expected HarnessSub::Inbox"),
+        }
     }
 
     #[test]
