@@ -457,7 +457,7 @@ impl DirectSendTerminal {
         use crate::history::DmDeliveryState;
         match self {
             Self::Delivered | Self::DeliveredLate => DmDeliveryState::Delivered,
-            Self::PendingApproval => DmDeliveryState::Pending,
+            Self::PendingApproval => DmDeliveryState::PendingApproval,
             Self::Expired => DmDeliveryState::Expired,
             Self::Failed { .. } | Self::Cancelled => DmDeliveryState::Failed,
         }

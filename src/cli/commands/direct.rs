@@ -242,6 +242,29 @@ pub async fn connections(client: &DaemonClient) -> Result<()> {
     client.run_get("/direct/connections").await
 }
 
+fn is_receipt_pending_approval(resp: &serde_json::Value) -> bool {
+    resp.get("reason").and_then(|v| v.as_str())
+        == Some(x0x_api::dm_hints::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+        || resp.get("error").and_then(|v| v.as_str())
+            == Some(x0x_api::dm_hints::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+}
+
+pub(crate) fn format_receipt_for_text(
+    resp: &serde_json::Value,
+    recipient_label: Option<&str>,
+) -> serde_json::Value {
+    let mut out = resp.clone();
+    if is_receipt_pending_approval(&out) {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "status".to_string(),
+                serde_json::Value::String(super::history::pending_approval_text(recipient_label)),
+            );
+        }
+    }
+    out
+}
+
 /// `x0x direct receipt` — GET /direct/receipts/{logical_id}?agent_id=...
 ///
 /// #1109: reports what this daemon knows about a durable send made under
@@ -251,7 +274,16 @@ pub async fn connections(client: &DaemonClient) -> Result<()> {
 pub async fn receipt(client: &DaemonClient, logical_id: &str, agent_id: &str) -> Result<()> {
     let path = format!("/direct/receipts/{logical_id}");
     let resp = client.get_query(&path, &[("agent_id", agent_id)]).await?;
-    print_value(client.format(), &resp);
+    if matches!(client.format(), OutputFormat::Text) && is_receipt_pending_approval(&resp) {
+        let labels = super::history::load_contact_labels(client).await;
+        let label = labels
+            .get(&agent_id.to_ascii_lowercase())
+            .map(String::as_str);
+        let rendered = format_receipt_for_text(&resp, label);
+        print_value(OutputFormat::Text, &rendered);
+    } else {
+        print_value(client.format(), &resp);
+    }
     Ok(())
 }
 
@@ -1548,6 +1580,49 @@ mod tests {
             requests_accept(&client_trusted, &"11".repeat(16), Some(true), false)
                 .await
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn format_receipt_for_text_surfaces_pending_approval_plain_english() {
+        let held_reason = serde_json::json!({
+            "ok": true,
+            "status": "failed",
+            "error": "recipient_rejected",
+            "reason": "queued_pending_approval"
+        });
+        assert_eq!(
+            format_receipt_for_text(&held_reason, Some("Bob"))["status"],
+            "waiting for Bob to approve"
+        );
+        assert_eq!(
+            format_receipt_for_text(&held_reason, None)["status"],
+            "waiting for the recipient to approve"
+        );
+        assert_eq!(
+            held_reason["status"], "failed",
+            "source JSON must stay unchanged"
+        );
+
+        let held_legacy = serde_json::json!({
+            "ok": true,
+            "status": "failed",
+            "error": "queued_pending_approval"
+        });
+        assert_eq!(
+            format_receipt_for_text(&held_legacy, Some("Bob"))["status"],
+            "waiting for Bob to approve"
+        );
+
+        let hard_fail = serde_json::json!({
+            "ok": true,
+            "status": "failed",
+            "error": "recipient_rejected",
+            "reason": "reject_unverified_sender"
+        });
+        assert_eq!(
+            format_receipt_for_text(&hard_fail, Some("Bob"))["status"],
+            "failed"
         );
     }
 }

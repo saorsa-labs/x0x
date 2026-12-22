@@ -21,7 +21,7 @@ The script enforces this at startup before reading tokens or contacting any daem
 2. **Enrolled `claude` harness on each daemon**:
    - Run `x0x --name <instance> harness enrol claude` on both `owner-a` and `owner-b`.
    - Confirm via `GET /owner/harnesses` that `auto_wake` is enabled and `foreign_wake_profile` is `text_only` (`allow_foreign_wake: true`). Cross-owner DM wakes are limited to `claude` only.
-   - When running all scenarios in a single pass, configure `--sender-wake-budget` on `owner-b` for `owner-a` high enough to cover the wake probes (and at or below `--max-budget-probes` so `budget_enforcement` stays bounded).
+   - When running all scenarios in a single pass, configure `--sender-wake-budget` on `owner-b` for `owner-a` high enough to cover the wake probes (and at or below `--max-budget-probes` so `budget_enforcement` stays bounded). Note: wake probes from one foreign sender are capped at 4 per 5 minutes regardless of `--sender-wake-budget`, so sustained wake probes must be paced > 75 s apart (e.g. 80 s).
    - Optionally supply `--owner-a-rider-token-file` / `--owner-b-rider-token-file` to use `/rider/dm/send` and `/rider/inbox` directly instead of CLI `x0x harness dm` + `GET /history`.
    - Optionally supply `--shared-group-id` (a group shared by `owner-a` and `owner-b`) so `budget_enforcement` also verifies that an exhausted DM budget blocks shared `channel=group` wakes.
 3. **Optional `stranger-c` daemon** (for Scenario 3 and optional Scenario 8):

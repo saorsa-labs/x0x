@@ -1506,6 +1506,99 @@ async fn compute_same_owner(state: &AppState, author_agent: Option<&str>) -> boo
     false
 }
 
+/// Resolve local-only label vs remote self-reported display name for an inbox row.
+/// Self-reported names (grant `owner_name`, card-derived names, V3 announce `self_name`,
+/// and any contact label not proven to be set by the local user) are kept separate from
+/// local labels and never marked verified.
+async fn resolve_sender_labels(
+    state: &AppState,
+    author_agent: Option<&str>,
+    rider_owner: Option<&x0x::identity::UserId>,
+) -> (Option<String>, Option<String>) {
+    let author_id = author_agent.and_then(|hex_str| parse_agent_id_hex(hex_str).ok());
+
+    let non_empty = |label: &str| {
+        let label = label.trim();
+        (!label.is_empty()).then(|| label.to_string())
+    };
+    let (mut local_label, unproven_label) = if let Some(id) = author_id {
+        let contacts = state.contacts.read().await;
+        match contacts.local_label(&id) {
+            Some(label) => (non_empty(label), None),
+            None => (
+                None,
+                contacts
+                    .get(&id)
+                    .and_then(|c| c.label.as_deref())
+                    .and_then(non_empty),
+            ),
+        }
+    } else {
+        (None, None)
+    };
+
+    let mut self_reported_name: Option<String> = None;
+
+    if let Some(owner) = rider_owner {
+        if let Ok((owners, _)) = state.names.snapshot().await {
+            if local_label.is_none() {
+                local_label = owners
+                    .iter()
+                    .find(|(_, b)| {
+                        b.user_id == *owner && b.source == x0x::names::BindSource::Manual
+                    })
+                    .map(|(label, _)| label.clone());
+            }
+            if let Ok((suggestions, conflicts)) = state.names.pending().await {
+                self_reported_name = suggestions
+                    .values()
+                    .find(|s| s.user_id == *owner)
+                    .and_then(|s| s.owner_name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        conflicts
+                            .iter()
+                            .find(|c| {
+                                c.kind == x0x::names::ConflictKind::Owner && c.from == Some(*owner)
+                            })
+                            .map(|c| c.offered_name.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    });
+            }
+            if self_reported_name.is_none() {
+                self_reported_name = owners
+                    .iter()
+                    .find(|(_, b)| {
+                        b.user_id == *owner
+                            && matches!(
+                                b.source,
+                                x0x::names::BindSource::Grant | x0x::names::BindSource::Card
+                            )
+                    })
+                    .map(|(label, _)| label.clone());
+            }
+        }
+    }
+
+    if self_reported_name.is_none() {
+        if let Some(id) = author_id {
+            if let Ok(Some(discovered)) = state.agent.discovered_agent(id).await {
+                self_reported_name = discovered
+                    .self_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+        }
+    }
+
+    (local_label, self_reported_name.or(unproven_label))
+}
+
 async fn serialize_inbox_row(
     state: &AppState,
     row: &StoredRecord,
@@ -1646,8 +1739,18 @@ async fn serialize_inbox_row(
         "same_owner": same_owner,
         "acked": acked,
     });
-    if let Some(VerifiedRiderInboxDm::Owner(owner)) = &dm_env {
-        if let Some(map) = obj.as_object_mut() {
+    let rider_owner = match &dm_env {
+        Some(VerifiedRiderInboxDm::Rider(_, owner)) => Some(*owner),
+        _ => None,
+    };
+    let (sender_local_label, sender_self_reported_name) = if !same_owner {
+        resolve_sender_labels(state, r.author_agent.as_deref(), rider_owner.as_ref()).await
+    } else {
+        (None, None)
+    };
+
+    if let Some(map) = obj.as_object_mut() {
+        if let Some(VerifiedRiderInboxDm::Owner(owner)) = &dm_env {
             map.insert(
                 "owner_provenance".to_string(),
                 serde_json::json!({
@@ -1657,9 +1760,25 @@ async fn serialize_inbox_row(
                 }),
             );
         }
-    }
-    if fork_quarantined_at_ingest {
-        if let Some(map) = obj.as_object_mut() {
+        if let Some(owner) = rider_owner {
+            map.insert(
+                "sender_owner_provenance".to_string(),
+                serde_json::json!({
+                    "owner_user_id": hex::encode(owner.as_bytes()),
+                    "verified_at_ingest": true,
+                }),
+            );
+        }
+        if let Some(local_label) = sender_local_label {
+            map.insert("sender_local_label".to_string(), local_label.into());
+        }
+        if let Some(self_reported) = sender_self_reported_name {
+            map.insert(
+                "sender_self_reported_name".to_string(),
+                self_reported.into(),
+            );
+        }
+        if fork_quarantined_at_ingest {
             map.insert("fork_quarantined_at_ingest".to_string(), true.into());
         }
     }
@@ -4812,5 +4931,191 @@ mod tests {
         let (final_status, final_body) = read_json_response(final_resp).await;
         assert_eq!(final_status, StatusCode::OK, "{final_body}");
         assert_eq!(final_body["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn serialize_inbox_row_exposes_verified_rider_sender_owner_and_separates_self_reported_name(
+    ) {
+        let local_owner = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&local_owner).await.unwrap();
+
+        let foreign_owner = x0x::identity::UserKeypair::generate().unwrap();
+        let foreign_owner_id = foreign_owner.user_id();
+        let foreign_owner_hex = hex::encode(foreign_owner_id.as_bytes());
+        let sender_sub = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_daemon = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_sub_hex = hex::encode(sender_sub.agent_id().as_bytes());
+        let sender_daemon_hex = hex::encode(sender_daemon.agent_id().as_bytes());
+        let target_sub_hex = "dd".repeat(32);
+
+        let now = unix_now_secs();
+        let cert = x0x::identity::AgentCertificate::issue(&foreign_owner, &sender_sub).unwrap();
+        let cert_b64 = BASE64.encode(cert.to_storage_bytes().unwrap());
+        let (payload_b64, signature) = x0x::groups::sign_rider_delegation_v2(
+            &sender_sub,
+            &sender_daemon_hex,
+            &["g1".to_string()],
+            &["inbox:read".to_string(), "dm:send".to_string()],
+            1,
+            0,
+            0,
+            now + 3_600,
+        )
+        .unwrap();
+
+        let env = RiderDmEnvelope {
+            version: RIDER_DM_ENVELOPE_VERSION,
+            content_type: RIDER_DM_CONTENT_TYPE.to_string(),
+            target_sub_agent_id: target_sub_hex.clone(),
+            body: "hello from verified foreign rider".to_string(),
+            rider_provenance: x0x::groups::RiderProvenance {
+                sub_agent_id: sender_sub_hex.clone(),
+                rider_token_id: 7,
+                rider_token_hash: "ee".repeat(32),
+                scope: format!("dm:{target_sub_hex}"),
+                delegation: x0x::groups::RiderDelegation {
+                    cert_b64,
+                    payload_b64,
+                    signature,
+                },
+            },
+        };
+        let payload = serde_json::to_vec(&env).unwrap();
+        let row = StoredRecord {
+            id: 55,
+            record: x0x::history::HistoryRecord {
+                msg_id: [9u8; 32],
+                scope: Scope::Dm(sender_daemon_hex.clone()),
+                author_agent: Some(sender_daemon_hex.clone()),
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms: i64::try_from(now * 1_000).unwrap(),
+                seen_at_ms: i64::try_from(now * 1_000).unwrap(),
+                direction: x0x::history::Direction::Inbound,
+                content_type: "application/json".to_string(),
+                payload,
+                signed_artifact: None,
+                signature: None,
+                sig_context: None,
+                provenance: x0x::history::Provenance::VerifiedEnvelope,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            },
+        };
+
+        let acked = HashSet::new();
+        let mut card = x0x::groups::card::AgentCard::new(
+            "Peer Chosen".to_string(),
+            &sender_daemon.agent_id(),
+            &"44".repeat(32),
+        );
+        card.sign(&sender_daemon).unwrap();
+        let import_card = || {
+            let state = Arc::clone(&state);
+            let request =
+                serde_json::from_value(serde_json::json!({ "card": card.to_link() })).unwrap();
+            async move {
+                let response = crate::server::routes::identity::import_agent_card(
+                    State(state),
+                    None,
+                    Json(request),
+                )
+                .await
+                .into_response();
+                let (status, body) = read_json_response(response).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+        };
+        import_card().await;
+        assert_eq!(
+            state
+                .contacts
+                .read()
+                .await
+                .get(&sender_daemon.agent_id())
+                .unwrap()
+                .label
+                .as_deref(),
+            Some("Peer Chosen")
+        );
+        let item_after_import = serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
+        assert!(
+            item_after_import.get("sender_local_label").is_none(),
+            "card display_name must not populate sender_local_label: {item_after_import}"
+        );
+        assert_eq!(
+            item_after_import["sender_self_reported_name"],
+            "Peer Chosen"
+        );
+
+        let defaults = x0x::names::GrantNameDefaults {
+            owner: foreign_owner_id,
+            owner_name: Some("Alice SelfReported".to_string()),
+            machines: Vec::new(),
+            verified_hosts: BTreeSet::new(),
+        };
+        state
+            .names
+            .apply_grant_names(&defaults, false, now)
+            .await
+            .unwrap();
+
+        let item_without_local_label =
+            serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
+        assert_eq!(item_without_local_label["same_owner"], false);
+        assert!(
+            item_without_local_label.get("owner_provenance").is_none(),
+            "rider DM must not set owner_provenance: {item_without_local_label}"
+        );
+        assert_eq!(
+            item_without_local_label["sender_owner_provenance"]["owner_user_id"],
+            foreign_owner_hex
+        );
+        assert_eq!(
+            item_without_local_label["sender_owner_provenance"]["verified_at_ingest"],
+            true
+        );
+        assert!(
+            item_without_local_label.get("sender_local_label").is_none(),
+            "self-reported grant name must not populate sender_local_label: {item_without_local_label}"
+        );
+        assert_eq!(
+            item_without_local_label["sender_self_reported_name"],
+            "Alice SelfReported"
+        );
+
+        let (status, _) = read_json_response(
+            crate::server::routes::contacts::add_contact(
+                State(Arc::clone(&state)),
+                None,
+                Json(
+                    serde_json::from_value(serde_json::json!({
+                        "agent_id": sender_daemon_hex,
+                        "trust_level": "trusted",
+                        "label": "Alice Mac",
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .into_response(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        import_card().await;
+        let item_with_local_label =
+            serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
+        assert_eq!(item_with_local_label["sender_local_label"], "Alice Mac");
+        assert_eq!(
+            item_with_local_label["sender_self_reported_name"],
+            "Alice SelfReported"
+        );
+        assert_eq!(
+            item_with_local_label["sender_owner_provenance"]["owner_user_id"],
+            foreign_owner_hex
+        );
     }
 }

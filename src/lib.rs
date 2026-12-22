@@ -506,8 +506,9 @@ struct ColdWait(std::time::Duration);
 enum OutboundHistoryOutcome {
     /// The send funnel, from the send result.
     Mirror,
-    /// As `Mirror`, but the caller records a pending approval that later
-    /// settles or expires the row, so a DM held for approval stays `pending`.
+    /// As `Mirror`, but the caller records a pending approval: a DM held for
+    /// approval stays `pending` until that record moves it to
+    /// `pending_approval`, or to `ack_unknown` if the record fails.
     MirrorApproval,
     /// The queued-send outbox, when the obligation ends.
     Outbox,
@@ -529,8 +530,9 @@ pub(crate) enum LateAckPublish {
 /// whether the receipt ledger (or loopback) proves delivery: a send that
 /// returned without that proof, or a timeout (the `504`), leaves delivery
 /// unknown, and a late ACK can still prove it.
-/// `records_approval`: something later settles or expires the row of a DM the
-/// recipient holds for approval. Without that the row must not stay `pending`.
+/// `records_approval`: the caller's approval record owns the next state of a
+/// DM the recipient holds, so the row stays `pending` for it. Without a record
+/// the row reads `pending_approval` at once, because nothing else will move it.
 fn sent_delivery_state<T>(
     result: &Result<T, dm::DmError>,
     proven: bool,
@@ -540,9 +542,13 @@ fn sent_delivery_state<T>(
         Ok(_) if proven => history::DmDeliveryState::Delivered,
         Ok(_) | Err(dm::DmError::Timeout { .. }) => history::DmDeliveryState::AckUnknown,
         Err(dm::DmError::RecipientRejected { reason })
-            if records_approval && reason == dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL =>
+            if reason == dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL =>
         {
-            history::DmDeliveryState::Pending
+            if records_approval {
+                history::DmDeliveryState::Pending
+            } else {
+                history::DmDeliveryState::PendingApproval
+            }
         }
         Err(_) => history::DmDeliveryState::Failed,
     }
@@ -14326,7 +14332,8 @@ impl Agent {
 
     /// As [`Self::send_direct_with_config_with_provenance`], for a caller that
     /// records a `queued_pending_approval` refusal in the direct-send outbox.
-    /// Only then does the history row stay `pending` after that refusal.
+    /// Only then does the send funnel leave the history row `pending` after that
+    /// refusal; the caller must move it on.
     pub(crate) async fn send_direct_recording_approval(
         &self,
         to: &identity::AgentId,
@@ -31218,6 +31225,28 @@ async fn certificate_only_cert(
     (binds_agent && cert.verify().is_ok()).then_some(cert)
 }
 
+/// KM1: only an absent key path may lead to a new key; any other load error
+/// refuses the build so the file on disk is never overwritten. A dangling
+/// symlink also reads as `NotFound`, but its target may come back (an
+/// unmounted volume), so the path itself must be absent too.
+async fn key_unless_missing<K>(
+    path: &std::path::Path,
+    loaded: error::Result<K>,
+) -> error::Result<Option<K>> {
+    let error = match loaded {
+        Ok(key) => return Ok(Some(key)),
+        Err(error) => error,
+    };
+    let not_found = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    if matches!(&error, error::IdentityError::Storage(e) if not_found(e))
+        && matches!(tokio::fs::symlink_metadata(path).await, Err(e) if not_found(&e))
+    {
+        return Ok(None);
+    }
+    tracing::error!(path = %path.display(), %error, "cannot load key file (unreadable, corrupt or a broken symlink); refusing to start");
+    Err(error)
+}
+
 impl AgentBuilder {
     /// Set a custom path for the machine keypair.
     ///
@@ -31541,49 +31570,42 @@ impl AgentBuilder {
     /// - Keypair deserialization fails
     pub async fn build(self) -> error::Result<Agent> {
         // Determine machine keypair source
-        let machine_keypair = if let Some(path) = self.machine_key_path {
-            // Try to load from custom path
-            match storage::load_machine_keypair_from(&path).await {
-                Ok(kp) => kp,
-                Err(_) => {
-                    // Generate fresh keypair and save to custom path
-                    let kp = identity::MachineKeypair::generate()?;
-                    storage::save_machine_keypair_to(&kp, &path).await?;
-                    kp
-                }
+        let machine_key_path = match self.machine_key_path {
+            Some(path) => path,
+            None => storage::x0x_dir()
+                .await?
+                .join(x0x_identity::storage::MACHINE_KEY_FILE),
+        };
+        let loaded = storage::load_machine_keypair_from(&machine_key_path).await;
+        let machine_keypair = match key_unless_missing(&machine_key_path, loaded).await? {
+            Some(kp) => kp,
+            None => {
+                let kp = identity::MachineKeypair::generate()?;
+                storage::save_machine_keypair_to(&kp, &machine_key_path).await?;
+                kp
             }
-        } else if storage::machine_keypair_exists().await {
-            // Load default machine keypair
-            storage::load_machine_keypair().await?
-        } else {
-            // Generate and save default machine keypair
-            let kp = identity::MachineKeypair::generate()?;
-            storage::save_machine_keypair(&kp).await?;
-            kp
         };
 
         // Resolve agent keypair: explicit > path-based > default storage > generate
         let agent_keypair = if let Some(kp) = self.agent_keypair {
             // Explicit keypair takes highest precedence
             kp
-        } else if let Some(path) = self.agent_key_path {
-            // Custom path: load or generate+save
-            match storage::load_agent_keypair_from(&path).await {
-                Ok(kp) => kp,
-                Err(_) => {
+        } else {
+            let path = match self.agent_key_path {
+                Some(path) => path,
+                None => storage::x0x_dir()
+                    .await?
+                    .join(x0x_identity::storage::AGENT_KEY_FILE),
+            };
+            let loaded = storage::load_agent_keypair_from(&path).await;
+            match key_unless_missing(&path, loaded).await? {
+                Some(kp) => kp,
+                None => {
                     let kp = identity::AgentKeypair::generate()?;
                     storage::save_agent_keypair_to(&kp, &path).await?;
                     kp
                 }
             }
-        } else if storage::agent_keypair_exists().await {
-            // Default path exists: load it
-            storage::load_agent_keypair_default().await?
-        } else {
-            // No stored key: generate and persist
-            let kp = identity::AgentKeypair::generate()?;
-            storage::save_agent_keypair_default(&kp).await?;
-            kp
         };
 
         // Resolve user keypair: explicit > path-based > default storage > None (opt-in).
@@ -31598,14 +31620,12 @@ impl AgentBuilder {
             Some(kp)
         } else if let Some(path) = self.user_key_path {
             // Custom path: load if exists, otherwise None (don't auto-generate)
-            if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-                Some(storage::load_user_keypair_from(&path).await?)
-            } else {
-                None
-            }
-        } else if storage::user_keypair_exists().await {
-            // Default path exists: load it
-            Some(storage::load_user_keypair().await?)
+            let loaded = storage::load_user_keypair_from(&path).await;
+            key_unless_missing(&path, loaded).await?
+        } else if let Ok(dir) = storage::x0x_dir().await {
+            let path = dir.join(x0x_identity::storage::USER_KEY_FILE);
+            let loaded = storage::load_user_keypair_from(&path).await;
+            key_unless_missing(&path, loaded).await?
         } else {
             None
         };
@@ -42473,8 +42493,8 @@ mod tests {
         );
         assert_eq!(
             sent_delivery_state(&queued_pending, false, false),
-            history::DmDeliveryState::Failed,
-            "nothing would ever settle or expire this row"
+            history::DmDeliveryState::PendingApproval,
+            "queued_pending_approval is held for recipient approval, not failed"
         );
         assert_eq!(
             sent_delivery_state::<()>(&Ok(()), true, true),
@@ -42485,6 +42505,18 @@ mod tests {
             history::DmDeliveryState::AckUnknown,
             "an Ok without a durable receipt is not proof of delivery"
         );
+        for hard_reason in ["reject_unverified_sender", "reject_blocked", "blocked"] {
+            let rejected: Result<(), dm::DmError> = Err(dm::DmError::RecipientRejected {
+                reason: hard_reason.to_string(),
+            });
+            for records_approval in [true, false] {
+                assert_eq!(
+                    sent_delivery_state(&rejected, false, records_approval),
+                    history::DmDeliveryState::Failed,
+                    "reason={hard_reason} must stay failed"
+                );
+            }
+        }
     }
 
     /// #2454 review B: an Ok send without a durable receipt (a v1 send to
@@ -64646,6 +64678,8 @@ mod announce_rename_order_tests;
 mod identity_user_consent_persist_tests;
 #[cfg(test)]
 mod issue2158_rider_mode_tests;
+#[cfg(test)]
+mod km1_key_load_tests;
 
 #[cfg(test)]
 mod wire_golden_tests;

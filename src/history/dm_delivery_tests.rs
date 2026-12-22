@@ -82,7 +82,14 @@ fn raw_state(path: &std::path::Path, record: &HistoryRecord) -> Option<String> {
 #[test]
 fn transitions_follow_the_approved_table() {
     use DmDeliveryState::*;
-    let all = [Pending, AckUnknown, Delivered, Expired, Failed];
+    let all = [
+        Pending,
+        PendingApproval,
+        AckUnknown,
+        Delivered,
+        Expired,
+        Failed,
+    ];
     for next in all {
         let expected = (next != Pending).then_some(next);
         assert_eq!(DmDeliveryState::advance(Pending, next), expected);
@@ -91,21 +98,36 @@ fn transitions_follow_the_approved_table() {
         DmDeliveryState::advance(AckUnknown, Delivered),
         Some(Delivered)
     );
+    assert_eq!(
+        DmDeliveryState::advance(AckUnknown, PendingApproval),
+        Some(PendingApproval)
+    );
     assert_eq!(DmDeliveryState::advance(AckUnknown, Expired), Some(Expired));
     assert_eq!(DmDeliveryState::advance(AckUnknown, Failed), None);
     assert_eq!(DmDeliveryState::advance(AckUnknown, Pending), None);
-    for next in all {
-        assert_eq!(DmDeliveryState::advance(Delivered, next), None);
+    assert_eq!(
+        DmDeliveryState::advance(PendingApproval, Delivered),
+        Some(Delivered)
+    );
+    assert_eq!(
+        DmDeliveryState::advance(PendingApproval, Expired),
+        Some(Expired)
+    );
+    for weaker in [Pending, PendingApproval, AckUnknown, Failed] {
+        assert_eq!(DmDeliveryState::advance(PendingApproval, weaker), None);
     }
-    for weaker in [Pending, AckUnknown, Expired, Failed] {
+    for weaker in [Pending, PendingApproval, AckUnknown, Expired, Failed] {
         assert_eq!(DmDeliveryState::advance(Expired, weaker), None);
         assert_eq!(DmDeliveryState::advance(Failed, weaker), None);
+    }
+    for next in all {
+        assert_eq!(DmDeliveryState::advance(Delivered, next), None);
     }
     for write in [OutboundDmWrite::Attempt, OutboundDmWrite::Queue] {
         assert_eq!(DmDeliveryState::on_write(Some(Delivered), write), Delivered);
         assert_eq!(DmDeliveryState::on_write(None, write), Pending);
     }
-    for current in [Pending, AckUnknown, Expired, Failed] {
+    for current in [Pending, PendingApproval, AckUnknown, Expired, Failed] {
         assert_eq!(
             DmDeliveryState::on_write(Some(current), OutboundDmWrite::Attempt),
             Pending
@@ -447,4 +469,31 @@ async fn handle_writes_the_row_before_its_state_change() {
     let store = Store::open(&dir.path().join("history.db")).unwrap();
     assert_eq!(rows(&store), 2);
     assert_eq!(state(&store, &row), Some(DmDeliveryState::AckUnknown));
+}
+
+#[test]
+fn pending_approval_persists_and_later_delivered_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.db");
+    let store = Store::open(&db).unwrap();
+    let row = outbound(REQUEST, "held for approval");
+
+    assert_eq!(send(&store, &row), OutboundDmInsert::Created);
+    assert_eq!(advance(&store, DmDeliveryState::PendingApproval), 1);
+    assert_eq!(state(&store, &row), Some(DmDeliveryState::PendingApproval));
+
+    assert_eq!(advance(&store, DmDeliveryState::Failed), 0);
+    assert_eq!(state(&store, &row), Some(DmDeliveryState::PendingApproval));
+
+    drop(store);
+    assert_eq!(raw_state(&db, &row).as_deref(), Some("pending_approval"));
+    let reopened = Store::open(&db).unwrap();
+    assert_eq!(
+        state(&reopened, &row),
+        Some(DmDeliveryState::PendingApproval)
+    );
+    assert_eq!(advance(&reopened, DmDeliveryState::Delivered), 1);
+    assert_eq!(state(&reopened, &row), Some(DmDeliveryState::Delivered));
+    assert_eq!(advance(&reopened, DmDeliveryState::PendingApproval), 0);
+    assert_eq!(state(&reopened, &row), Some(DmDeliveryState::Delivered));
 }

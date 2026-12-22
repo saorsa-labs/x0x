@@ -1262,9 +1262,9 @@ pub(in crate::server) async fn direct_send(
     }
 }
 
-/// Record that the recipient holds this send for approval. Without a record
-/// nothing can settle or expire the history row, so a failure moves it to
-/// `ack_unknown`.
+/// Record that the recipient holds this send for approval, which moves the
+/// history row from `pending` to `pending_approval`. Without a record nothing
+/// can settle or expire the row, so a failure moves it to `ack_unknown`.
 async fn record_pending_approval(
     state: &AppState,
     request_id: [u8; 16],
@@ -8064,7 +8064,7 @@ mod tests {
         assert_eq!(pending["status"], "pending", "{pending}");
         assert_eq!(pending["reason"], "queued_pending_approval");
         assert!(pending.get("error").is_none(), "{pending}");
-        wait_sender_history(sender, x0x::history::DmDeliveryState::Pending).await;
+        wait_sender_history(sender, x0x::history::DmDeliveryState::PendingApproval).await;
 
         pair.captured_acks.lock().unwrap().clear();
         let unknown_before = (
@@ -8584,7 +8584,7 @@ mod tests {
             ),
             "{error}"
         );
-        wait_sender_history(sender, x0x::history::DmDeliveryState::Failed).await;
+        wait_sender_history(sender, x0x::history::DmDeliveryState::PendingApproval).await;
         pair.shutdown().await;
     }
 
@@ -8703,6 +8703,25 @@ mod tests {
             .direct_send_outbox
             .is_pending_approval(&request_id));
         pair.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unrecorded_pending_approval_reads_ack_unknown_in_history() {
+        let mut rig = WireDaemonRig::spawn().await;
+        let peer = x0x::identity::AgentId([0x55; 32]);
+        let request_id = [0x56; 16];
+        rig.state
+            .agent
+            .record_requeued_dm(&peer, b"held", request_id)
+            .await
+            .expect("history row");
+        record_pending_approval(&rig.state, request_id, "unrecorded-1", peer, [0x57; 32]).await;
+        assert!(!rig
+            .state
+            .direct_send_outbox
+            .is_pending_approval(&request_id));
+        wait_sender_history(&rig, x0x::history::DmDeliveryState::AckUnknown).await;
+        rig.shutdown().await;
     }
 
     #[tokio::test]

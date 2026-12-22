@@ -183,6 +183,8 @@ impl Direction {
 pub(crate) enum DmDeliveryState {
     /// Published or queued; no ACK yet.
     Pending,
+    /// Held by the recipient pending owner approval (`queued_pending_approval`).
+    PendingApproval,
     /// The send ended without proof of delivery (the ACK window passed, or
     /// no durable receipt); delivery is not known.
     AckUnknown,
@@ -200,6 +202,7 @@ impl DmDeliveryState {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::PendingApproval => "pending_approval",
             Self::AckUnknown => "ack_unknown",
             Self::Delivered => "delivered",
             Self::Expired => "expired",
@@ -213,6 +216,7 @@ impl DmDeliveryState {
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "pending" => Some(Self::Pending),
+            "pending_approval" => Some(Self::PendingApproval),
             "ack_unknown" => Some(Self::AckUnknown),
             "delivered" => Some(Self::Delivered),
             "expired" => Some(Self::Expired),
@@ -240,8 +244,12 @@ impl DmDeliveryState {
         let allowed = match (current, next) {
             (Self::Delivered, _) => false,
             (_, Self::Delivered) => true,
-            (Self::Pending, Self::AckUnknown | Self::Expired | Self::Failed) => true,
-            (Self::AckUnknown, Self::Expired) => true,
+            (
+                Self::Pending,
+                Self::PendingApproval | Self::AckUnknown | Self::Expired | Self::Failed,
+            ) => true,
+            (Self::AckUnknown, Self::PendingApproval | Self::Expired) => true,
+            (Self::PendingApproval, Self::Expired) => true,
             _ => false,
         };
         allowed.then_some(next)
