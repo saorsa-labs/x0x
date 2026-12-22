@@ -438,7 +438,7 @@ pub(in crate::server) async fn add_contact(
         dm_capabilities: None,
     };
 
-    state.contacts.write().await.add(contact);
+    state.contacts.write().await.add_with_local_label(contact);
     seed_contact_machine(&state, agent_id).await;
     sync_contact_relationship(&state, agent_id).await;
     let released = maybe_release_queued_dms(

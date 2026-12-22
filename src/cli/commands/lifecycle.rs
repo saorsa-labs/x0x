@@ -1,9 +1,11 @@
 //! Daemon lifecycle CLI commands.
 //!
-//! `x0x stop` talks to the daemon over HTTP. The other lifecycle commands
-//! run in the sibling `x0xd` (`x0xd service ...`, `x0xd admin ...`) through
-//! the argv, stdout, stderr and exit-code contract in
-//! `docs/x0xd-service-contract.md`. For one release, `instances`,
+//! The lifecycle commands run in the sibling `x0xd` (`x0xd service ...`,
+//! `x0xd admin ...`) through the argv, stdout, stderr and exit-code contract
+//! in `docs/x0xd-service-contract.md`. `x0x stop` runs `x0xd service stop`
+//! for a local instance. It sends `POST /shutdown` itself with `--api` or
+//! `--dump-request`, and, without `--for-good`, when `x0xd` is absent or
+//! older than this `x0x`. For one release, `instances`,
 //! `autostart --remove`, `doctor` and `identity rebuild-revocation-store`
 //! run the built-in code in `lifecycle_fallback.rs` when no usable
 //! `x0xd` is found.
@@ -29,6 +31,31 @@ pub async fn stop(client: &DaemonClient) -> Result<()> {
     request_shutdown(client).await?;
     println!("Daemon shutting down.");
     Ok(())
+}
+
+/// `x0x stop [--for-good]` for a local instance — runs `x0xd service stop`
+/// when a current `x0xd` is available so supervisor inspection and unloading
+/// reuse `src/lifecycle/service.rs`, falling back to HTTP `/shutdown` for plain
+/// `stop` when `x0xd` is absent or older.
+pub async fn stop_local(name: Option<&str>, format: OutputFormat, for_good: bool) -> Result<()> {
+    let args = stop_args(name, format, for_good);
+    if !for_good {
+        if let Ok(x0xd) = find_x0xd() {
+            if let Ok(version) = probe_x0xd(&x0xd).await {
+                if older_x0xd_warning(&x0xd, &version).is_none() {
+                    return exec_x0xd(&x0xd, args);
+                }
+            }
+        }
+        let client = DaemonClient::new(name, None, format)?;
+        return stop(&client).await;
+    }
+    run_x0xd(args).await
+}
+
+/// `x0x restart` — `x0xd service restart`.
+pub async fn restart(name: Option<&str>) -> Result<()> {
+    run_x0xd(restart_args(name)).await
 }
 
 /// Ask the daemon to shut down. Prints nothing.
@@ -151,6 +178,21 @@ fn start_args(name: Option<&str>, config: Option<&Path>, foreground: bool) -> Ve
         args.push("--foreground".into());
     }
     args
+}
+
+fn stop_args(name: Option<&str>, format: OutputFormat, for_good: bool) -> Vec<OsString> {
+    let mut args = service_args("stop", name);
+    if for_good {
+        args.push("--for-good".into());
+    }
+    if matches!(format, OutputFormat::Json) {
+        args.push("--json".into());
+    }
+    args
+}
+
+fn restart_args(name: Option<&str>) -> Vec<OsString> {
+    service_args("restart", name)
 }
 
 fn autostart_args(name: Option<&str>, launcher: bool, cli: Option<&Path>) -> Vec<OsString> {
@@ -647,6 +689,23 @@ mod tests {
                 "--config=/etc/x0x/a b.toml",
                 "--foreground"
             ]
+        );
+    }
+
+    #[test]
+    fn stop_and_restart_map_to_service_commands() {
+        assert_eq!(
+            strings(stop_args(None, OutputFormat::Text, false)),
+            ["service", "stop"]
+        );
+        assert_eq!(
+            strings(stop_args(Some("alice"), OutputFormat::Json, true)),
+            ["service", "stop", "--name=alice", "--for-good", "--json"]
+        );
+        assert_eq!(strings(restart_args(None)), ["service", "restart"]);
+        assert_eq!(
+            strings(restart_args(Some("alice"))),
+            ["service", "restart", "--name=alice"]
         );
     }
 
