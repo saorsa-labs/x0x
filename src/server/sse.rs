@@ -631,8 +631,11 @@ pub(super) async fn direct_events_sse(
                 result = broadcast_rx.recv(), if broadcast_open => {
                     match result {
                         Ok(event)
-                            if event.event_type
-                                == super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT =>
+                            if matches!(
+                                event.event_type.as_str(),
+                                super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT
+                                    | super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT
+                            ) =>
                         {
                             let data = serde_json::to_string(&event).unwrap_or_default();
                             yield Ok(Event::default().event(event.event_type).data(data));
@@ -1417,6 +1420,31 @@ pub(super) mod tests {
                     && direct_text.contains("\"stream\":\"direct.request\""),
                 "{direct_text}"
             );
+        });
+    }
+
+    #[test]
+    fn direct_events_carries_direct_send_expired() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let resp = axum::response::IntoResponse::into_response(
+                direct_events_sse(
+                    State(Arc::clone(&state)),
+                    axum::extract::Query(DirectEventsParams {
+                        backfill: None,
+                        include_protocol: false,
+                    }),
+                )
+                .await,
+            );
+            let mut stream = resp.into_body().into_data_stream();
+            let _ = state.broadcast_tx.send(SseEvent {
+                event_type: super::super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT
+                    .to_string(),
+                data: serde_json::json!({ "reason": "approval_timeout" }),
+            });
+            let text = read_sse_until(&mut stream, "approval_timeout").await;
+            assert!(text.contains("event: direct_send.expired"), "{text}");
         });
     }
 

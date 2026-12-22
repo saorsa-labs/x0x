@@ -80,6 +80,7 @@ struct ScriptedTransport {
     sent_requests: std::sync::Mutex<Vec<[u8; 16]>>,
     always_fail_request: std::sync::Mutex<Option<[u8; 16]>>,
     configs: std::sync::Mutex<Vec<(DmSendConfig, Duration)>>,
+    approval_accepted: AtomicBool,
 }
 
 impl ScriptedTransport {
@@ -103,6 +104,10 @@ impl ScriptedTransport {
 }
 
 impl DirectSendTransport for ScriptedTransport {
+    fn approval_accepted(&self, _request_id: &[u8; 16]) -> bool {
+        self.approval_accepted.load(Ordering::SeqCst)
+    }
+
     fn recipient_blocked(&self, _recipient: AgentId) -> TransportFuture<'_, bool> {
         let blocked = self.blocked.load(Ordering::SeqCst);
         Box::pin(async move { blocked })
@@ -5197,8 +5202,8 @@ async fn queued_pending_approval_stays_pending_across_7d_and_settles_delivered_l
     let expired_7d_rid = request_id_for("stranger-dm-expired-7d", peer);
     assert_eq!(
         status(&restarted, peer, &expired_7d_rid).await.status,
-        "unknown",
-        "pending_approval past the 7-day request TTL must prune cleanly"
+        "expired",
+        "a pending approval past the 7-day request TTL must read expired"
     );
 
     let after_3d = status(&restarted, peer, &rid).await;
@@ -5300,6 +5305,8 @@ async fn pending_approval_without_an_ack_reads_expired_in_history_after_7_days()
     }
     let outbox = outbox_in(&dir);
     outbox.mirror_outcomes_to(history.clone());
+    let (tx, mut events) = tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
+    outbox.emit_events_to(tx.clone());
     outbox.load(now_unix_ms()).await.expect("reload");
     assert_eq!(
         history
@@ -5316,7 +5323,241 @@ async fn pending_approval_without_an_ack_reads_expired_in_history_after_7_days()
         issue2454_state_until(&history, msg_id, DmDeliveryState::Expired).await,
         Some(DmDeliveryState::Expired)
     );
-    assert_eq!(status(&outbox, peer, &rid).await.status, "unknown");
+    assert_eq!(status(&outbox, peer, &rid).await.status, "expired");
+    let event = events.try_recv().expect("direct_send.expired event");
+    assert_eq!(event.event_type, DIRECT_SEND_EXPIRED_EVENT);
+    assert_eq!(event.data["logical_id"], "never-approved");
+    assert_eq!(event.data["request_id"], hex::encode(rid));
+    assert_eq!(event.data["agent_id"], hex::encode(peer.as_bytes()));
+    assert_eq!(event.data["reason"], "approval_timeout");
+    assert!(event.data["expired_at_ms"].is_u64());
+    outbox
+        .step(at(now_unix_ms(), 0), &|_| no_record(), &transport)
+        .await;
+    drop(outbox);
+
+    let restarted = outbox_in(&dir);
+    restarted.emit_events_to(tx);
+    restarted.load(now_unix_ms()).await.expect("reload");
+    restarted
+        .step(at(now_unix_ms(), 0), &|_| no_record(), &transport)
+        .await;
+    assert!(events.try_recv().is_err(), "the expiry is announced once");
+    assert_eq!(status(&restarted, peer, &rid).await.status, "expired");
+    assert!(
+        restarted
+            .settle_late_ack(&rid, &peer, &peer_machine())
+            .await,
+        "an approval that comes soon after the expiry still counts"
+    );
+    assert_eq!(
+        status(&restarted, peer, &rid).await.status,
+        "delivered_late"
+    );
+}
+
+#[tokio::test]
+async fn failed_write_of_an_expired_approval_is_announced_by_a_later_pass() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let (tx, mut events) = tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
+    outbox.emit_events_to(tx);
+    let peer = agent(44);
+    let rid = request_id_for("unwritten-expiry", peer);
+    let digest = digest_of(b"hello");
+    outbox
+        .record_pending_approval(rid, "unwritten-expiry", peer, peer_machine(), digest)
+        .await
+        .expect("record");
+    let expired_at = now_unix_ms() + DIRECT_SEND_PENDING_APPROVAL_KEEP_MS;
+
+    outbox
+        .set_read_only_for_test(true)
+        .await
+        .expect("read only");
+    outbox.announce_expired_approvals(expired_at).await;
+    assert!(events.try_recv().is_err());
+    outbox
+        .set_read_only_for_test(false)
+        .await
+        .expect("writable");
+    outbox.announce_expired_approvals(expired_at).await;
+    let event = events.try_recv().expect("announced after the retry");
+    assert_eq!(event.data["logical_id"], "unwritten-expiry");
+}
+
+#[tokio::test]
+async fn pending_approval_dropped_at_the_cap_is_announced_and_still_settles() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let (tx, mut events) = tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
+    outbox.emit_events_to(tx);
+    let peer = agent(45);
+    let oldest = request_id_for("oldest", peer);
+    let digest = digest_of(b"hello");
+    outbox
+        .record_pending_approval(oldest, "oldest", peer, peer_machine(), digest)
+        .await
+        .expect("record");
+    let now_ms = now_unix_ms();
+    let filler = |i: usize| {
+        let mut id = [0xffu8; 16];
+        id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        id
+    };
+    {
+        let mut terminal = outbox.terminal();
+        for i in 0..(DIRECT_SEND_OUTCOMES_CAP - 1) {
+            terminal.note_attempt(filler(i), "aa", [1; 32], now_ms);
+            terminal.record(
+                filler(i),
+                DirectSendTerminal::PendingApproval,
+                [1; 32],
+                now_ms,
+            );
+        }
+    }
+    assert_eq!(status(&outbox, peer, &oldest).await.status, "pending");
+    assert_eq!(
+        outbox
+            .enqueue(obligation("other", peer, now_ms + 60_000), no_record())
+            .await,
+        EnqueueOutcome::Queued,
+        "pending approvals must not fill the attempt memory"
+    );
+
+    let newest = request_id_for("newest", peer);
+    outbox
+        .record_pending_approval(newest, "newest", peer, peer_machine(), digest)
+        .await
+        .expect("record");
+    assert_eq!(status(&outbox, peer, &oldest).await.status, "expired");
+    outbox.announce_expired_approvals(now_unix_ms()).await;
+    let event = events.try_recv().expect("direct_send.expired event");
+    assert_eq!(event.event_type, DIRECT_SEND_EXPIRED_EVENT);
+    assert_eq!(event.data["logical_id"], "oldest");
+    assert_eq!(event.data["reason"], "approval_evicted");
+    assert!(events.try_recv().is_err());
+
+    assert!(
+        outbox
+            .settle_late_ack(&oldest, &peer, &peer_machine())
+            .await
+    );
+    assert_eq!(
+        status(&outbox, peer, &oldest).await.status,
+        "delivered_late"
+    );
+}
+
+#[test]
+fn other_outcomes_never_push_out_a_pending_approval() {
+    let mut ledger = TerminalLedger::default();
+    ledger.record([1; 16], DirectSendTerminal::PendingApproval, [0; 32], NOW);
+    for i in 0..(DIRECT_SEND_OUTCOMES_CAP + 10) {
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        ledger.record(id, DirectSendTerminal::Delivered, [0; 32], NOW);
+    }
+    assert!(ledger.entries[&[1; 16]].is_pending());
+    assert_eq!(ledger.order.len(), DIRECT_SEND_OUTCOMES_CAP);
+}
+
+#[tokio::test]
+async fn resend_of_a_pending_approval_keeps_its_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(46);
+    let rid = request_id_for("resent", peer);
+    let digest = digest_of(b"hello");
+    let since = now_unix_ms() - 3 * DIRECT_SEND_OUTCOMES_KEEP_MS;
+    let recorded_at = |outbox: &DirectSendOutbox| -> u64 {
+        let stored: i64 = rusqlite::Connection::open(outbox.db_path())
+            .expect("open db")
+            .query_row(
+                "SELECT recorded_at_ms FROM terminal_outcomes WHERE request_id = ?1",
+                rusqlite::params![rid.as_slice()],
+                |row| row.get(0),
+            )
+            .expect("outcome row");
+        stored as u64
+    };
+    {
+        let outbox = outbox_in(&dir);
+        outbox
+            .record_pending_approval(rid, "resent", peer, peer_machine(), digest)
+            .await
+            .expect("record");
+        let conn = rusqlite::Connection::open(outbox.db_path()).expect("open db");
+        conn.execute(
+            "UPDATE terminal_outcomes SET recorded_at_ms = ?1",
+            rusqlite::params![since as i64],
+        )
+        .expect("backdate outcome");
+        conn.execute(
+            "UPDATE attempt_records SET last_ms = ?1, approval_since_ms = ?1",
+            rusqlite::params![since as i64],
+        )
+        .expect("backdate attempt");
+    }
+
+    let outbox = outbox_in(&dir);
+    outbox.load(now_unix_ms()).await.expect("load");
+    outbox
+        .record_pending_approval(rid, "resent", peer, peer_machine(), digest)
+        .await
+        .expect("record again");
+    assert_eq!(recorded_at(&outbox), since, "a direct resend");
+
+    let queued = obligation("resent", peer, now_unix_ms() + 60_000);
+    assert_eq!(
+        outbox.enqueue(queued, no_record()).await,
+        EnqueueOutcome::Queued
+    );
+    drop(outbox);
+    let outbox = outbox_in(&dir);
+    outbox.load(now_unix_ms()).await.expect("load");
+    let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+        reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+    })]);
+    let far = DIRECT_SEND_RESTART_SPREAD_MS + 1;
+    outbox
+        .step(at(now_unix_ms(), far), &pinned, &transport)
+        .await;
+    assert_eq!(transport.calls(), 1);
+    assert_eq!(recorded_at(&outbox), since, "a queued resend");
+
+    let closed = since + DIRECT_SEND_PENDING_APPROVAL_KEEP_MS;
+    assert_eq!(
+        outbox.terminal().approval_since_ms(&rid, closed),
+        closed,
+        "a closed window does not shorten the next one"
+    );
+}
+
+#[tokio::test]
+async fn ack_that_arrives_during_the_pass_settles_the_pending_approval() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let (tx, mut events) = tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
+    outbox.emit_events_to(tx);
+    let peer = agent(47);
+    let rid = request_id_for("raced", peer);
+    let wall_now = now_unix_ms();
+    assert_eq!(
+        outbox
+            .enqueue(obligation("raced", peer, wall_now + 60_000), no_record())
+            .await,
+        EnqueueOutcome::Queued
+    );
+    let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+        reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+    })]);
+    transport.approval_accepted.store(true, Ordering::SeqCst);
+    outbox.step(at(wall_now, 0), &pinned, &transport).await;
+    assert_eq!(status(&outbox, peer, &rid).await.status, "delivered_late");
+    let event = events.try_recv().expect("direct_send.delivered event");
+    assert_eq!(event.event_type, DIRECT_SEND_DELIVERED_EVENT);
+    assert_eq!(event.data["logical_id"], "raced");
 }
 
 #[test]
@@ -5327,7 +5568,9 @@ fn pending_approval_expiry_is_reported_once_and_not_after_a_late_ack() {
     ledger.record([2; 16], DirectSendTerminal::PendingApproval, [0; 32], NOW);
     ledger.record([3; 16], DirectSendTerminal::Expired, [0; 32], NOW);
 
-    assert!(ledger.take_expired_approvals(NOW + 2 * day_ms).is_empty());
+    assert!(ledger
+        .unannounced_expired_approvals(NOW + 2 * day_ms)
+        .is_empty());
     assert!(!ledger.entries.contains_key(&[3; 16]));
     ledger.record(
         [2; 16],
@@ -5336,9 +5579,15 @@ fn pending_approval_expiry_is_reported_once_and_not_after_a_late_ack() {
         NOW + 2 * day_ms,
     );
     let expired_at = NOW + DIRECT_SEND_PENDING_APPROVAL_KEEP_MS;
-    assert_eq!(ledger.take_expired_approvals(expired_at), vec![[1; 16]]);
-    assert!(ledger.take_expired_approvals(expired_at).is_empty());
-    assert!(ledger.entries.is_empty());
+    let expired = ledger.unannounced_expired_approvals(expired_at);
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].request_id, [1; 16]);
+    assert_eq!(expired[0].reason, PENDING_APPROVAL_TIMED_OUT);
+    ledger.expired_approvals_announced(&expired);
+    assert!(ledger.unannounced_expired_approvals(expired_at).is_empty());
+    assert!(ledger
+        .get(&[1; 16], expired_at)
+        .is_some_and(|(outcome, _)| outcome == DirectSendTerminal::Expired));
 }
 
 #[tokio::test]

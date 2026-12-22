@@ -506,6 +506,9 @@ struct ColdWait(std::time::Duration);
 enum OutboundHistoryOutcome {
     /// The send funnel, from the send result.
     Mirror,
+    /// As `Mirror`, but the caller records a pending approval that later
+    /// settles or expires the row, so a DM held for approval stays `pending`.
+    MirrorApproval,
     /// The queued-send outbox, when the obligation ends.
     Outbox,
 }
@@ -526,24 +529,18 @@ pub(crate) enum LateAckPublish {
 /// whether the receipt ledger (or loopback) proves delivery: a send that
 /// returned without that proof, or a timeout (the `504`), leaves delivery
 /// unknown, and a late ACK can still prove it.
-#[cfg(test)]
+/// `records_approval`: something later settles or expires the row of a DM the
+/// recipient holds for approval. Without that the row must not stay `pending`.
 fn sent_delivery_state<T>(
     result: &Result<T, dm::DmError>,
     proven: bool,
-) -> history::DmDeliveryState {
-    sent_delivery_state_for_mode(result, proven, true)
-}
-
-fn sent_delivery_state_for_mode<T>(
-    result: &Result<T, dm::DmError>,
-    proven: bool,
-    require_durable: bool,
+    records_approval: bool,
 ) -> history::DmDeliveryState {
     match result {
         Ok(_) if proven => history::DmDeliveryState::Delivered,
         Ok(_) | Err(dm::DmError::Timeout { .. }) => history::DmDeliveryState::AckUnknown,
         Err(dm::DmError::RecipientRejected { reason })
-            if require_durable && reason == dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL =>
+            if records_approval && reason == dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL =>
         {
             history::DmDeliveryState::Pending
         }
@@ -14327,6 +14324,26 @@ impl Agent {
         .await
     }
 
+    /// As [`Self::send_direct_with_config_with_provenance`], for a caller that
+    /// records a `queued_pending_approval` refusal in the direct-send outbox.
+    /// Only then does the history row stay `pending` after that refusal.
+    pub(crate) async fn send_direct_recording_approval(
+        &self,
+        to: &identity::AgentId,
+        payload: Vec<u8>,
+        config: dm::DmSendConfig,
+    ) -> Result<(dm::DmReceipt, Option<dm::DmAckIngress>), dm::DmError> {
+        self.send_direct_with_history(
+            to,
+            payload,
+            config,
+            None,
+            None,
+            OutboundHistoryOutcome::MirrorApproval,
+        )
+        .await
+    }
+
     /// Owner removal notices may wait for a verified cold recipient (#1217).
     /// Call only from one spawned delivery per recipient, holding no lock.
     /// The budget starts at raw resolution and bounds its reads and cold
@@ -14381,11 +14398,13 @@ impl Agent {
                 // An outbox attempt only heals a missing row: the outbox
                 // owns the state, and may already have settled it.
                 let write = match outcome {
-                    OutboundHistoryOutcome::Mirror => history::OutboundDmWrite::Attempt,
+                    OutboundHistoryOutcome::Mirror | OutboundHistoryOutcome::MirrorApproval => {
+                        history::OutboundDmWrite::Attempt
+                    }
                     OutboundHistoryOutcome::Outbox => history::OutboundDmWrite::Queue,
                 };
                 if *to == self.identity.agent_id()
-                    && matches!(outcome, OutboundHistoryOutcome::Mirror)
+                    && !matches!(outcome, OutboundHistoryOutcome::Outbox)
                     && payload.starts_with(dm::OWNER_RIDER_DM_PREFIX)
                 {
                     // Loopback owner->rider DMs wake `/rider/events` right after send returns;
@@ -14396,7 +14415,7 @@ impl Agent {
                 } else {
                     history_handle.record_outbound_dm(record, request_id, write);
                 }
-                if matches!(outcome, OutboundHistoryOutcome::Mirror) {
+                if !matches!(outcome, OutboundHistoryOutcome::Outbox) {
                     guard = Some(OutboundDmMirror {
                         history: history_handle,
                         request_id,
@@ -14432,7 +14451,9 @@ impl Agent {
                 }
                 Err(_) => false,
             };
-            guard.state = sent_delivery_state_for_mode(&result, proven, require_durable);
+            let records_approval =
+                require_durable && matches!(outcome, OutboundHistoryOutcome::MirrorApproval);
+            guard.state = sent_delivery_state(&result, proven, records_approval);
         }
         result
     }
@@ -21432,7 +21453,7 @@ impl Agent {
             &sender_agent_id,
         )
         .await;
-        let pin_inbox_owner = bound.is_none_or(|b| b == sender_machine_id);
+        let pin_inbox_owner = bound == Some(sender_machine_id);
         let pipeline = {
             let guard = self.dm_inbox_service.lock().await;
             guard
@@ -42431,35 +42452,35 @@ mod tests {
             stages: None,
         });
         assert_eq!(
-            sent_delivery_state(&timeout, false),
+            sent_delivery_state(&timeout, false, true),
             history::DmDeliveryState::AckUnknown
         );
         let refused: Result<(), dm::DmError> = Err(dm::DmError::RecipientCapabilityPending {
             capability: "dm.v2",
         });
         assert_eq!(
-            sent_delivery_state(&refused, false),
+            sent_delivery_state(&refused, false, true),
             history::DmDeliveryState::Failed
         );
         let queued_pending: Result<(), dm::DmError> = Err(dm::DmError::RecipientRejected {
             reason: dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
         });
         assert_eq!(
-            sent_delivery_state_for_mode(&queued_pending, false, true),
+            sent_delivery_state(&queued_pending, false, true),
             history::DmDeliveryState::Pending,
             "durable queued_pending_approval must keep history pending, not failed"
         );
         assert_eq!(
-            sent_delivery_state_for_mode(&queued_pending, false, false),
+            sent_delivery_state(&queued_pending, false, false),
             history::DmDeliveryState::Failed,
-            "v1 send has no late durable ACK path"
+            "nothing would ever settle or expire this row"
         );
         assert_eq!(
-            sent_delivery_state::<()>(&Ok(()), true),
+            sent_delivery_state::<()>(&Ok(()), true, true),
             history::DmDeliveryState::Delivered
         );
         assert_eq!(
-            sent_delivery_state::<()>(&Ok(()), false),
+            sent_delivery_state::<()>(&Ok(()), false, true),
             history::DmDeliveryState::AckUnknown,
             "an Ok without a durable receipt is not proof of delivery"
         );
@@ -42514,7 +42535,7 @@ mod tests {
             history_handle.mirror_dm_delivery(
                 request_id,
                 Some(msg_id),
-                sent_delivery_state(&ok(), proven),
+                sent_delivery_state(&ok(), proven, true),
             );
             let want = if durable {
                 history::DmDeliveryState::Delivered
@@ -42832,6 +42853,7 @@ mod tests {
                     stages: None,
                 }),
                 false,
+                true,
             ),
         );
         acks.abandon(&request_id);

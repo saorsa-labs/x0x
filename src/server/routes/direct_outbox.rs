@@ -35,7 +35,7 @@
 //! The database holds payloads unsealed, created with owner-only
 //! permissions (0600).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -490,8 +490,12 @@ pub(in crate::server) const DIRECT_SEND_OUTCOMES_KEEP_MS: u64 = 24 * 60 * 60 * 1
 pub(in crate::server) const DIRECT_SEND_PENDING_APPROVAL_KEEP_MS: u64 =
     crate::dm_requests::REQUEST_TTL_MS;
 
-/// How long the database keeps an expired pending approval. A daemon that
-/// stopped before mirroring the expiry to history does it at the next load.
+/// `direct_send.expired` reasons for a send that waited for approval.
+const PENDING_APPROVAL_TIMED_OUT: &str = "approval_timeout";
+const PENDING_APPROVAL_EVICTED: &str = "approval_evicted";
+
+/// How long the database keeps a pending approval past its expiry. A daemon
+/// that stopped before it announced the expiry does it after the next load.
 const DIRECT_SEND_PENDING_APPROVAL_DB_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The most terminal outcomes (and, separately, attempt records) kept; the
@@ -520,6 +524,21 @@ struct TerminalEntry {
     seq: u64,
 }
 
+impl TerminalEntry {
+    fn is_pending(&self) -> bool {
+        matches!(self.outcome, DirectSendTerminal::PendingApproval)
+    }
+}
+
+/// A pending approval that ended without an ACK. `seq` names the `expired`
+/// entry that replaced it, so a newer outcome cancels the announcement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExpiredApproval {
+    request_id: [u8; 16],
+    seq: u64,
+    reason: &'static str,
+}
+
 /// The payloads ever attempted under one request id (#1109 S2). Written
 /// before the send, so a late ACK after a restart can be matched to the
 /// only bytes it can acknowledge.
@@ -537,6 +556,9 @@ struct AttemptEntry {
     machines: Vec<MachineId>,
     /// Unix ms of the latest attempt.
     last_ms: u64,
+    /// Unix ms when the recipient first held the current request for
+    /// approval.
+    approval_since_ms: Option<u64>,
 }
 
 /// One persisted outcome.
@@ -585,11 +607,12 @@ struct OutcomesFile {
 struct TerminalLedger {
     entries: HashMap<[u8; 16], TerminalEntry>,
     order: VecDeque<([u8; 16], u64)>,
-    /// Pending approvals are kept longer than other outcomes, so they need
-    /// their own queue for the front of each to be the first to expire.
-    pending_order: VecDeque<([u8; 16], u64)>,
-    /// Pending approvals dropped without an ACK, not yet mirrored to history.
-    expired_approvals: Vec<[u8; 16]>,
+    /// Live pending approvals by (recorded ms, seq, id): the first is the
+    /// next to expire. They have their own cap, so other outcomes never push
+    /// one out.
+    pending_order: BTreeSet<(u64, u64, [u8; 16])>,
+    /// Pending approvals that ended without an ACK, not yet announced.
+    expired_approvals: Vec<ExpiredApproval>,
     next_seq: u64,
     attempts: HashMap<[u8; 16], AttemptEntry>,
 }
@@ -612,72 +635,137 @@ fn kept_outcome(outcome: &DirectSendTerminal, recorded_ms: u64, now_ms: u64) -> 
 
 impl TerminalLedger {
     fn prune(&mut self, now_ms: u64) {
-        for queue in [&mut self.order, &mut self.pending_order] {
-            while let Some(&(id, seq)) = queue.front() {
-                if let Some(entry) = self.entries.get(&id).filter(|e| e.seq == seq) {
-                    if kept_outcome(&entry.outcome, entry.recorded_at_ms, now_ms) {
-                        break;
-                    }
-                    if matches!(entry.outcome, DirectSendTerminal::PendingApproval) {
-                        self.expired_approvals.push(id);
-                    }
-                    self.entries.remove(&id);
-                }
-                queue.pop_front();
+        while let Some(&(recorded_ms, _, id)) = self.pending_order.first() {
+            if kept_outcome(&DirectSendTerminal::PendingApproval, recorded_ms, now_ms) {
+                break;
             }
+            self.expire_approval(id, PENDING_APPROVAL_TIMED_OUT, now_ms);
+        }
+        while let Some(&(id, seq)) = self.order.front() {
+            if let Some(entry) = self.entries.get(&id).filter(|e| e.seq == seq) {
+                if kept(entry.recorded_at_ms, now_ms) {
+                    break;
+                }
+                self.entries.remove(&id);
+            }
+            self.order.pop_front();
         }
         let entries = &self.entries;
         self.attempts.retain(|id, a| {
-            kept(a.last_ms, now_ms)
-                || entries.get(id).is_some_and(|e| {
-                    matches!(e.outcome, DirectSendTerminal::PendingApproval)
-                        && kept_outcome(&e.outcome, e.recorded_at_ms, now_ms)
-                })
+            kept(a.last_ms, now_ms) || entries.get(id).is_some_and(TerminalEntry::is_pending)
         });
     }
 
-    /// Queue the entry just stored under `request_id`, then drop the oldest
-    /// entries past the cap.
-    fn push_order(&mut self, request_id: [u8; 16], seq: u64) {
-        let pending = self
-            .entries
-            .get(&request_id)
-            .is_some_and(|e| matches!(e.outcome, DirectSendTerminal::PendingApproval));
+    /// End a pending approval as `expired`. The attempt record is kept as
+    /// long as the outcome, so an approval that comes soon after still
+    /// settles the send.
+    fn expire_approval(&mut self, request_id: [u8; 16], reason: &'static str, now_ms: u64) {
+        let Some(digest) = self.entries.get(&request_id).map(|entry| entry.digest) else {
+            return;
+        };
+        if let Some(attempt) = self.attempts.get_mut(&request_id) {
+            attempt.last_ms = now_ms;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.expired_approvals.push(ExpiredApproval {
+            request_id,
+            seq,
+            reason,
+        });
+        self.insert_entry(
+            request_id,
+            TerminalEntry {
+                outcome: DirectSendTerminal::Expired,
+                digest,
+                recorded_at_ms: now_ms,
+                seq,
+            },
+            now_ms,
+        );
+    }
+
+    /// Store `entry`, then drop the oldest outcomes past the cap and expire
+    /// the oldest pending approvals past theirs.
+    fn insert_entry(&mut self, request_id: [u8; 16], entry: TerminalEntry, now_ms: u64) {
+        let (pending, recorded_at_ms, seq) = (entry.is_pending(), entry.recorded_at_ms, entry.seq);
+        self.remove_entry(&request_id);
+        self.entries.insert(request_id, entry);
         if pending {
-            self.pending_order.push_back((request_id, seq));
+            self.pending_order.insert((recorded_at_ms, seq, request_id));
         } else {
             self.order.push_back((request_id, seq));
         }
-        while self.order.len().saturating_add(self.pending_order.len()) > DIRECT_SEND_OUTCOMES_CAP {
-            let pending_is_oldest = match (self.order.front(), self.pending_order.front()) {
-                (Some((_, ended)), Some((_, pending))) => pending < ended,
-                (None, _) => true,
-                (Some(_), None) => false,
-            };
-            let oldest = if pending_is_oldest {
-                self.pending_order.pop_front()
-            } else {
-                self.order.pop_front()
-            };
-            let Some((id, old_seq)) = oldest else {
+        while self.order.len() > DIRECT_SEND_OUTCOMES_CAP {
+            let Some((id, old_seq)) = self.order.pop_front() else {
                 break;
             };
             if self.entries.get(&id).is_some_and(|e| e.seq == old_seq) {
                 self.entries.remove(&id);
-                if pending_is_oldest {
-                    self.expired_approvals.push(id);
-                }
             }
+        }
+        while self.pending_order.len() > DIRECT_SEND_OUTCOMES_CAP {
+            let Some(&(_, _, id)) = self.pending_order.first() else {
+                break;
+            };
+            tracing::warn!(
+                request_id = %hex::encode(id),
+                cap = DIRECT_SEND_OUTCOMES_CAP,
+                "too many direct sends wait for approval; the oldest reads expired"
+            );
+            self.expire_approval(id, PENDING_APPROVAL_EVICTED, now_ms);
         }
     }
 
-    /// Requests whose pending approval ended without an ACK since the last
-    /// call. An id with a newer outcome is left out.
-    fn take_expired_approvals(&mut self, now_ms: u64) -> Vec<[u8; 16]> {
+    fn remove_entry(&mut self, request_id: &[u8; 16]) {
+        if let Some(old) = self.entries.remove(request_id) {
+            self.pending_order
+                .remove(&(old.recorded_at_ms, old.seq, *request_id));
+        }
+    }
+
+    /// Pending approvals that ended without an ACK and have no newer outcome.
+    /// They stay listed until [`Self::expired_approvals_announced`].
+    fn unannounced_expired_approvals(&mut self, now_ms: u64) -> Vec<ExpiredApproval> {
         self.prune(now_ms);
-        let mut expired = std::mem::take(&mut self.expired_approvals);
-        expired.retain(|id| !self.entries.contains_key(id));
-        expired
+        let entries = &self.entries;
+        self.expired_approvals.retain(|expired| {
+            entries
+                .get(&expired.request_id)
+                .is_some_and(|entry| entry.seq == expired.seq)
+        });
+        self.expired_approvals.clone()
+    }
+
+    fn expired_approvals_announced(&mut self, announced: &[ExpiredApproval]) {
+        self.expired_approvals
+            .retain(|expired| !announced.contains(expired));
+    }
+
+    /// When the approval window of `request_id` began. A resend does not
+    /// move the recipient's own request expiry, so it keeps an open window.
+    fn approval_since_ms(&self, request_id: &[u8; 16], now_ms: u64) -> u64 {
+        self.attempts
+            .get(request_id)
+            .and_then(|attempt| attempt.approval_since_ms)
+            .filter(|since| {
+                *since <= now_ms
+                    && kept_outcome(&DirectSendTerminal::PendingApproval, *since, now_ms)
+            })
+            .unwrap_or(now_ms)
+    }
+
+    /// The time an `outcome` decided at `now_ms` is recorded under.
+    fn recorded_at_ms(
+        &self,
+        request_id: &[u8; 16],
+        outcome: &DirectSendTerminal,
+        now_ms: u64,
+    ) -> u64 {
+        match outcome {
+            DirectSendTerminal::PendingApproval => self.approval_since_ms(request_id, now_ms),
+            _ => now_ms,
+        }
     }
 
     fn record(
@@ -688,18 +776,24 @@ impl TerminalLedger {
         now_ms: u64,
     ) {
         self.prune(now_ms);
+        let recorded_at_ms = self.recorded_at_ms(&request_id, &outcome, now_ms);
+        if matches!(outcome, DirectSendTerminal::PendingApproval) {
+            if let Some(attempt) = self.attempts.get_mut(&request_id) {
+                attempt.approval_since_ms = Some(recorded_at_ms);
+            }
+        }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
-        self.entries.insert(
+        self.insert_entry(
             request_id,
             TerminalEntry {
                 outcome,
                 digest,
-                recorded_at_ms: now_ms,
+                recorded_at_ms,
                 seq,
             },
+            now_ms,
         );
-        self.push_order(request_id, seq);
     }
 
     /// Note that `digest` is about to be sent under `request_id` to
@@ -732,6 +826,7 @@ impl TerminalLedger {
                 digests: Vec::new(),
                 machines: Vec::new(),
                 last_ms: now_ms,
+                approval_since_ms: None,
             });
         entry.last_ms = now_ms;
         if entry.logical_id.is_none() {
@@ -741,10 +836,12 @@ impl TerminalLedger {
         {
             entry.digests.push(digest);
         }
-        while self.attempts.len() > DIRECT_SEND_OUTCOMES_CAP {
+        while self.capped_attempts() > DIRECT_SEND_OUTCOMES_CAP {
+            let entries = &self.entries;
             let oldest = self
                 .attempts
                 .iter()
+                .filter(|(id, _)| !entries.get(*id).is_some_and(TerminalEntry::is_pending))
                 .min_by_key(|(_, a)| a.last_ms)
                 .map(|(id, _)| *id);
             match oldest {
@@ -754,6 +851,12 @@ impl TerminalLedger {
                 None => break,
             }
         }
+    }
+
+    /// Attempt records that count towards the cap. The record of a pending
+    /// approval lives as long as the approval, under the approval cap.
+    fn capped_attempts(&self) -> usize {
+        self.attempts.len().saturating_sub(self.pending_order.len())
     }
 
     /// #2007: note that an attempt under `request_id` was pinned to
@@ -793,8 +896,14 @@ impl TerminalLedger {
             .is_some_and(|a| a.digests.iter().any(|d| d != digest))
     }
 
-    fn forget(&mut self, request_id: &[u8; 16]) {
-        self.entries.remove(request_id);
+    /// Forget the outcome because its send is queued again. The attempt
+    /// record of a pending approval can be days old; it starts a new
+    /// retention period here instead of going at the next prune.
+    fn forget(&mut self, request_id: &[u8; 16], now_ms: u64) {
+        self.remove_entry(request_id);
+        if let Some(attempt) = self.attempts.get_mut(request_id) {
+            attempt.last_ms = now_ms;
+        }
     }
 
     fn get(
@@ -822,9 +931,10 @@ impl TerminalLedger {
         digest: [u8; 32],
         recorded_at_ms: u64,
         seq: u64,
+        now_ms: u64,
     ) {
         self.next_seq = self.next_seq.max(seq.saturating_add(1));
-        self.entries.insert(
+        self.insert_entry(
             request_id,
             TerminalEntry {
                 outcome,
@@ -832,23 +942,22 @@ impl TerminalLedger {
                 recorded_at_ms,
                 seq,
             },
+            now_ms,
         );
-        self.push_order(request_id, seq);
     }
 
     fn ordered_outcomes(&self) -> Vec<([u8; 16], DirectSendTerminal, [u8; 32], u64)> {
-        let mut order: Vec<_> = self.order.iter().chain(&self.pending_order).collect();
-        order.sort_by_key(|(_, seq)| *seq);
-        order
+        let mut outcomes: Vec<_> = self.entries.iter().collect();
+        outcomes.sort_by_key(|(_, entry)| entry.seq);
+        outcomes
             .into_iter()
-            .filter_map(|(id, seq)| {
-                let entry = self.entries.get(id).filter(|e| e.seq == *seq)?;
-                Some((
+            .map(|(id, entry)| {
+                (
                     *id,
                     entry.outcome.clone(),
                     entry.digest,
                     entry.recorded_at_ms,
-                ))
+                )
             })
             .collect()
     }
@@ -871,6 +980,7 @@ impl TerminalLedger {
                 digests: Vec::new(),
                 machines: Vec::new(),
                 last_ms: now_ms,
+                approval_since_ms: None,
             });
         entry.last_ms = now_ms;
         if entry.logical_id.is_none() {
@@ -1010,6 +1120,7 @@ impl TerminalLedger {
                         digests,
                         machines,
                         last_ms: record.last_ms,
+                        approval_since_ms: None,
                     },
                 );
             }
@@ -1052,6 +1163,11 @@ pub(in crate::server) trait DirectSendTransport: Send + Sync {
         Box::pin(async {})
     }
 
+    /// Did the ACK that settles a pending approval arrive already?
+    fn approval_accepted(&self, _request_id: &[u8; 16]) -> bool {
+        false
+    }
+
     /// Send `payload` to `recipient` once with `config`, taking no longer
     /// than `budget`.
     fn send(
@@ -1076,6 +1192,13 @@ impl DirectSendTransport for AgentDirectSendTransport<'_> {
 
     fn flush_owed_acks(&self) -> TransportFuture<'_, ()> {
         Box::pin(super::owed_late_acks::flush_deferred(self.0))
+    }
+
+    fn approval_accepted(&self, request_id: &[u8; 16]) -> bool {
+        self.0
+            .agent
+            .dm_inflight_acks()
+            .queued_approval_accepted(request_id)
     }
 
     fn recipient_blocked(&self, recipient: AgentId) -> TransportFuture<'_, bool> {
@@ -1393,7 +1516,8 @@ impl DirectSendOutboxInner {
     }
 
     fn build_outcome_rows(&self, outcomes: &[Outcome], wall_now_ms: u64) -> Vec<OutcomeRow> {
-        let mut seq = self.terminal().next_seq;
+        let terminal = self.terminal();
+        let mut seq = terminal.next_seq;
         outcomes
             .iter()
             .map(|(request_id, outcome, digest)| {
@@ -1401,7 +1525,7 @@ impl DirectSendOutboxInner {
                     request_id: *request_id,
                     outcome: outcome.clone(),
                     digest: *digest,
-                    recorded_at_ms: wall_now_ms,
+                    recorded_at_ms: terminal.recorded_at_ms(request_id, outcome, wall_now_ms),
                     seq,
                 };
                 seq = seq.wrapping_add(1);
@@ -1475,7 +1599,7 @@ impl DirectSendOutboxInner {
             .filter_map(DirectSendObligation::request_id_bytes)
             .filter(|id| !terminal.attempts.contains_key(id))
             .count();
-        terminal.attempts.len().saturating_add(pending) < DIRECT_SEND_OUTCOMES_CAP
+        terminal.capped_attempts().saturating_add(pending) < DIRECT_SEND_OUTCOMES_CAP
     }
 
     async fn enqueue_inner(
@@ -1558,7 +1682,7 @@ impl DirectSendOutboxInner {
             return EnqueueOutcome::WriteFailed(e);
         }
         if let Some(id) = forget_id {
-            self.terminal().forget(&id);
+            self.terminal().forget(&id, wall_now_ms);
         }
         // A new send under this key: an outcome an earlier pass could not
         // write was about a send that is gone.
@@ -1683,6 +1807,84 @@ impl DirectSendOutboxInner {
         let count = held.len();
         self.remove_held_in_memory(&held).await;
         count + marked
+    }
+
+    async fn announce_expired_approvals(&self, now_ms: u64) {
+        let _persist = self.persist_lock.lock().await;
+        let mut rows = Vec::new();
+        let mut attempts = Vec::new();
+        let expired = {
+            let mut terminal = self.terminal();
+            let expired = terminal.unannounced_expired_approvals(now_ms);
+            for approval in &expired {
+                if let Some(entry) = terminal.entries.get(&approval.request_id) {
+                    rows.push(OutcomeRow {
+                        request_id: approval.request_id,
+                        outcome: entry.outcome.clone(),
+                        digest: entry.digest,
+                        recorded_at_ms: entry.recorded_at_ms,
+                        seq: entry.seq,
+                    });
+                }
+                if let Some(attempt) = terminal.attempts.get(&approval.request_id) {
+                    attempts.push((approval.request_id, attempt.clone()));
+                }
+            }
+            expired
+        };
+        if expired.is_empty() {
+            return;
+        }
+        if let Some(history) = self.history.get() {
+            for approval in &expired {
+                history.mirror_dm_delivery(
+                    approval.request_id,
+                    None,
+                    crate::history::DmDeliveryState::Expired,
+                );
+            }
+        }
+        if let Err(e) = self
+            .store
+            .settle_pass_tx(
+                rows,
+                attempts.clone(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0,
+                now_ms,
+            )
+            .await
+        {
+            tracing::error!("failed to record expired pending approvals: {e}");
+            return;
+        }
+        self.terminal().expired_approvals_announced(&expired);
+        let attempts: HashMap<[u8; 16], AttemptEntry> = attempts.into_iter().collect();
+        for approval in expired {
+            let Some(attempt) = attempts.get(&approval.request_id) else {
+                tracing::warn!(
+                    request_id = %hex::encode(approval.request_id),
+                    "a pending approval without an attempt record expired; no event sent"
+                );
+                continue;
+            };
+            if let Some(tx) = self.events.get() {
+                let _ = tx.send(crate::server::sse::SseEvent {
+                    event_type: DIRECT_SEND_EXPIRED_EVENT.to_string(),
+                    data: serde_json::json!({
+                        "logical_id": attempt.logical_id.as_deref().unwrap_or_default(),
+                        "request_id": hex::encode(approval.request_id),
+                        "agent_id": attempt.recipient,
+                        "retry_count": 0,
+                        "last_error": null,
+                        "reason": approval.reason,
+                        "expired_at_ms": now_ms,
+                    }),
+                });
+            }
+        }
     }
 
     async fn settle_late_ack_inner(
@@ -2026,6 +2228,8 @@ impl DirectSendOutbox {
             {
                 attempt.machines.push(machine);
             }
+            attempt.approval_since_ms =
+                Some(inner.terminal().approval_since_ms(&request_id, wall_now_ms));
             let outcomes = vec![(request_id, DirectSendTerminal::PendingApproval, digest)];
             let rows = inner.build_outcome_rows(&outcomes, wall_now_ms);
             inner
@@ -2455,19 +2659,12 @@ impl DirectSendOutbox {
         }
     }
 
-    /// Move the history row of each pending approval that ended without an
-    /// ACK to `expired`.
-    fn mirror_expired_approvals(&self) {
-        let expired = self.inner.terminal().take_expired_approvals(now_unix_ms());
-        if let Some(history) = self.inner.history.get() {
-            for request_id in expired {
-                history.mirror_dm_delivery(
-                    request_id,
-                    None,
-                    crate::history::DmDeliveryState::Expired,
-                );
-            }
-        }
+    /// Report each pending approval that ended without an ACK: history reads
+    /// `expired`, then the outcome is written, then `direct_send.expired` goes
+    /// out. After a failed write the next pass does it again.
+    async fn announce_expired_approvals(&self, now_ms: u64) {
+        let inner = Arc::clone(&self.inner);
+        let _ = tokio::spawn(async move { inner.announce_expired_approvals(now_ms).await }).await;
     }
 
     /// Whether `request_id` is recorded as held by its recipient for approval.
@@ -2516,7 +2713,7 @@ impl DirectSendOutbox {
         ledger: &(dyn Fn(&[u8; 16]) -> LedgerReceipt + Sync),
         transport: &dyn DirectSendTransport,
     ) {
-        self.mirror_expired_approvals();
+        self.announce_expired_approvals(now_unix_ms()).await;
         let admission = self.inner.admission.lock().await;
         self.forget_unwritten_not_held().await;
         self.flush_pending_nudges(now).await;
@@ -2831,8 +3028,21 @@ impl DirectSendOutbox {
         // ledger names it, is written with the outcomes. A late ACK after a
         // restart is matched against it. If this write fails the machine
         // stays unknown, and a late ACK changes nothing (fail closed).
+        let held_for_approval: Vec<([u8; 16], String)> = ending
+            .iter()
+            .filter(|(_, (_, outcome, _))| matches!(outcome, DirectSendTerminal::PendingApproval))
+            .map(|(obligation, (id, _, _))| (*id, obligation.recipient.clone()))
+            .collect();
+        // A pending approval that an earlier pass could not write was not
+        // sent in this pass, but still needs its machine.
         let pinned: Vec<([u8; 16], MachineId)> = sent_ids
             .iter()
+            .chain(
+                held_for_approval
+                    .iter()
+                    .map(|(id, _)| id)
+                    .filter(|id| !sent_id_set.contains(*id)),
+            )
             .filter_map(|id| ledger(id).machine.map(|machine| (*id, machine)))
             .collect();
 
@@ -2980,14 +3190,28 @@ impl DirectSendOutbox {
 
                 let updated_attempts: Vec<([u8; 16], AttemptEntry)> = {
                     let terminal = inner.terminal();
-                    pinned
+                    let mut updated: HashMap<[u8; 16], AttemptEntry> = pinned
                         .iter()
                         .filter_map(|(id, machine)| {
                             terminal
                                 .prepare_machine_entry(id, *machine)
                                 .map(|entry| (*id, entry))
                         })
-                        .collect()
+                        .collect();
+                    for (id, outcome, _) in &outcomes {
+                        if !matches!(outcome, DirectSendTerminal::PendingApproval) {
+                            continue;
+                        }
+                        let Some(mut entry) = updated
+                            .remove(id)
+                            .or_else(|| terminal.attempts.get(id).cloned())
+                        else {
+                            continue;
+                        };
+                        entry.approval_since_ms = Some(terminal.approval_since_ms(id, wall_now_ms));
+                        updated.insert(*id, entry);
+                    }
+                    updated.into_iter().collect()
                 };
 
                 let needs_tx = !outcomes.is_empty()
@@ -3085,6 +3309,19 @@ impl DirectSendOutbox {
             inner.clear_in_flight(&sent_ids);
         })
         .await;
+
+        // An ACK that arrived before the pass recorded the approval found
+        // nothing to settle.
+        for (request_id, recipient) in held_for_approval {
+            if !transport.approval_accepted(&request_id) {
+                continue;
+            }
+            let recipient = crate::server::parse_agent_id_hex(&recipient).ok();
+            if let Some((recipient, machine)) = recipient.zip(ledger(&request_id).machine) {
+                self.settle_late_ack(&request_id, &recipient, &machine)
+                    .await;
+            }
+        }
     }
 }
 

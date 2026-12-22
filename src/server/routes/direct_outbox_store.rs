@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -8,8 +8,8 @@ use crate::identity::MachineId;
 use crate::storage::outbox::{OutboxMap, OutboxRecord};
 
 use super::{
-    decode_hex_array, kept, kept_outcome, AttemptEntry, DirectSendNow, DirectSendObligation,
-    DirectSendOptions, DirectSendTerminal, TerminalLedger, DIRECT_SEND_ATTEMPT_DIGESTS_CAP,
+    decode_hex_array, kept, AttemptEntry, DirectSendNow, DirectSendObligation, DirectSendOptions,
+    DirectSendTerminal, TerminalLedger, DIRECT_SEND_ATTEMPT_DIGESTS_CAP,
     DIRECT_SEND_ATTEMPT_MACHINES_CAP, DIRECT_SEND_OUTBOX_CAPS, DIRECT_SEND_OUTBOX_FILE,
     DIRECT_SEND_OUTBOX_LEGACY_FILE, DIRECT_SEND_OUTCOMES_CAP, DIRECT_SEND_OUTCOMES_FILE,
     DIRECT_SEND_OUTCOMES_KEEP_MS, DIRECT_SEND_PENDING_APPROVAL_DB_GRACE_MS,
@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS attempt_records (
     digests_json TEXT NOT NULL,
     machines_json TEXT NOT NULL,
     last_ms INTEGER NOT NULL,
-    logical_id TEXT
+    logical_id TEXT,
+    approval_since_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_attempt_records_last_ms
     ON attempt_records (last_ms);
@@ -353,6 +354,11 @@ impl SqliteOutboxStore {
                     params![id.as_slice()],
                 )
                 .map_err(|e| format!("forget prior outcome: {e}"))?;
+                tx.execute(
+                    "UPDATE attempt_records SET last_ms = ?1 WHERE request_id = ?2",
+                    params![u64_to_i64(wall_now_ms), id.as_slice()],
+                )
+                .map_err(|e| format!("keep attempt record: {e}"))?;
             }
             let existing_last_real: Option<u64> = tx
                 .query_row(
@@ -698,7 +704,7 @@ fn open_and_init(db_path: &Path, busy_timeout_ms: i64) -> Result<Connection, Sto
                     )));
                 }
             }
-            ensure_attempt_records_logical_id_column(&mut conn, db_path)?;
+            ensure_attempt_records_columns(&mut conn, db_path)?;
             ensure_terminal_outcomes_reason_column(&mut conn, db_path)?;
         }
         other => {
@@ -713,42 +719,41 @@ fn open_and_init(db_path: &Path, busy_timeout_ms: i64) -> Result<Connection, Sto
     Ok(conn)
 }
 
-fn ensure_attempt_records_logical_id_column(
+fn ensure_attempt_records_columns(
     conn: &mut Connection,
     db_path: &Path,
 ) -> Result<(), StoreOpenError> {
-    let has_logical_id = {
+    let present: Vec<String> = {
         let mut stmt = conn
             .prepare("PRAGMA table_info(attempt_records)")
             .map_err(|e| classify_sqlite_error("inspect attempt_records columns", e))?;
-        let mut rows = stmt
-            .query([])
+        let names = stmt
+            .query_map([], |row| row.get(1))
             .map_err(|e| classify_sqlite_error("query attempt_records columns", e))?;
-        let mut found = false;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| classify_sqlite_error("step attempt_records columns", e))?
-        {
-            let name: String = row
-                .get(1)
-                .map_err(|e| classify_sqlite_error("read attempt_records column name", e))?;
-            if name == "logical_id" {
-                found = true;
-                break;
-            }
-        }
-        found
+        names
+            .collect::<Result<_, _>>()
+            .map_err(|e| classify_sqlite_error("read attempt_records column name", e))?
     };
-    if !has_logical_id {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| classify_sqlite_error("begin add attempt_records.logical_id tx", e))?;
-        tx.execute("ALTER TABLE attempt_records ADD COLUMN logical_id TEXT", [])
-            .map_err(|e| classify_sqlite_error("add attempt_records.logical_id", e))?;
-        tx.commit()
-            .map_err(|e| classify_sqlite_error("commit add attempt_records.logical_id", e))?;
-        enforce_wal_permissions(db_path);
+    let missing: Vec<(&str, &str)> = [("logical_id", "TEXT"), ("approval_since_ms", "INTEGER")]
+        .into_iter()
+        .filter(|(name, _)| !present.iter().any(|column| column == name))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
     }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| classify_sqlite_error("begin add attempt_records columns tx", e))?;
+    for (name, kind) in missing {
+        tx.execute(
+            &format!("ALTER TABLE attempt_records ADD COLUMN {name} {kind}"),
+            [],
+        )
+        .map_err(|e| classify_sqlite_error("add attempt_records column", e))?;
+    }
+    tx.commit()
+        .map_err(|e| classify_sqlite_error("commit add attempt_records columns", e))?;
+    enforce_wal_permissions(db_path);
     Ok(())
 }
 
@@ -1289,6 +1294,10 @@ fn decode_attempt_row(row: &rusqlite::Row<'_>) -> Result<([u8; 16], AttemptEntry
     let machines_json: String = row.get(3).map_err(|e| format!("machines_json: {e}"))?;
     let last_raw: i64 = row.get(4).map_err(|e| format!("last_ms: {e}"))?;
     let logical_id: Option<String> = row.get(5).map_err(|e| format!("logical_id: {e}"))?;
+    let approval_since_ms = row
+        .get::<_, Option<i64>>(6)
+        .map_err(|e| format!("approval_since_ms: {e}"))?
+        .and_then(|ms| u64::try_from(ms).ok());
 
     let request_id: [u8; 16] = rid_blob
         .try_into()
@@ -1323,6 +1332,7 @@ fn decode_attempt_row(row: &rusqlite::Row<'_>) -> Result<([u8; 16], AttemptEntry
             digests,
             machines,
             last_ms,
+            approval_since_ms,
         },
     ))
 }
@@ -1415,6 +1425,7 @@ fn read_and_validate_db(
     }
 
     let mut terminal = TerminalLedger::default();
+    let restored: Vec<OutcomeRow>;
     let mut has_expired_ledger_rows = false;
     {
         let mut stmt = conn
@@ -1428,6 +1439,7 @@ fn read_and_validate_db(
             .query([])
             .map_err(|e| classify_sqlite_error("query terminal_outcomes", e))?;
         let mut kept_outcomes = Vec::new();
+        let mut capped_outcomes = 0usize;
         let mut skipped_over_cap_outcomes = 0usize;
         while let Some(row) = rows
             .next()
@@ -1444,22 +1456,22 @@ fn read_and_validate_db(
                     continue;
                 }
             };
-            if !kept_outcome(
-                &outcome_row.outcome,
-                outcome_row.recorded_at_ms,
-                wall_now_ms,
-            ) {
-                has_expired_ledger_rows = true;
-                if matches!(outcome_row.outcome, DirectSendTerminal::PendingApproval) {
-                    terminal.expired_approvals.push(outcome_row.request_id);
-                }
+            // The ledger expires an old or over-cap pending approval itself,
+            // so that its expiry is announced.
+            if matches!(outcome_row.outcome, DirectSendTerminal::PendingApproval) {
+                kept_outcomes.push(outcome_row);
                 continue;
             }
-            if kept_outcomes.len() >= DIRECT_SEND_OUTCOMES_CAP {
+            if !kept(outcome_row.recorded_at_ms, wall_now_ms) {
+                has_expired_ledger_rows = true;
+                continue;
+            }
+            if capped_outcomes >= DIRECT_SEND_OUTCOMES_CAP {
                 skipped_over_cap_outcomes += 1;
                 has_expired_ledger_rows = true;
                 continue;
             }
+            capped_outcomes += 1;
             kept_outcomes.push(outcome_row);
         }
         if skipped_over_cap_outcomes > 0 {
@@ -1469,21 +1481,19 @@ fn read_and_validate_db(
                 "trimmed over-cap terminal_outcomes rows at load"
             );
         }
-        for row in kept_outcomes.into_iter().rev() {
-            terminal.restore_outcome(
-                row.request_id,
-                row.outcome,
-                row.digest,
-                row.recorded_at_ms,
-                row.seq,
-            );
-        }
+        restored = kept_outcomes;
     }
+    let pending_ids: HashSet<[u8; 16]> = restored
+        .iter()
+        .filter(|row| matches!(row.outcome, DirectSendTerminal::PendingApproval))
+        .map(|row| row.request_id)
+        .collect();
 
     {
         let mut stmt = conn
             .prepare(
-                "SELECT request_id, recipient, digests_json, machines_json, last_ms, logical_id
+                "SELECT request_id, recipient, digests_json, machines_json, last_ms, logical_id,
+                        approval_since_ms
                  FROM attempt_records
                  ORDER BY last_ms DESC, request_id DESC",
             )
@@ -1492,6 +1502,7 @@ fn read_and_validate_db(
             .query([])
             .map_err(|e| classify_sqlite_error("query attempt_records", e))?;
         let mut skipped_over_cap_attempts = 0usize;
+        let mut capped_attempts = 0usize;
         while let Some(row) = rows
             .next()
             .map_err(|e| classify_sqlite_error("step attempt_records", e))?
@@ -1507,19 +1518,20 @@ fn read_and_validate_db(
                     continue;
                 }
             };
-            let keep_for_pending = terminal.entries.get(&request_id).is_some_and(|e| {
-                matches!(e.outcome, DirectSendTerminal::PendingApproval)
-                    && kept_outcome(&e.outcome, e.recorded_at_ms, wall_now_ms)
-            });
-            if !kept(attempt.last_ms, wall_now_ms) && !keep_for_pending {
+            if pending_ids.contains(&request_id) {
+                terminal.attempts.insert(request_id, attempt);
+                continue;
+            }
+            if !kept(attempt.last_ms, wall_now_ms) {
                 has_expired_ledger_rows = true;
                 continue;
             }
-            if terminal.attempts.len() >= DIRECT_SEND_OUTCOMES_CAP {
+            if capped_attempts >= DIRECT_SEND_OUTCOMES_CAP {
                 skipped_over_cap_attempts += 1;
                 has_expired_ledger_rows = true;
                 continue;
             }
+            capped_attempts += 1;
             terminal.attempts.insert(request_id, attempt);
         }
         if skipped_over_cap_attempts > 0 {
@@ -1531,6 +1543,16 @@ fn read_and_validate_db(
         }
     }
 
+    for row in restored.into_iter().rev() {
+        terminal.restore_outcome(
+            row.request_id,
+            row.outcome,
+            row.digest,
+            row.recorded_at_ms,
+            row.seq,
+            wall_now_ms,
+        );
+    }
     terminal.prune(wall_now_ms);
     Ok(ReadDbState {
         entries,
@@ -1660,8 +1682,9 @@ fn upsert_attempt_tx(
     let (digests_json, machines_json) = encode_attempt_json(entry)?;
     tx.execute(
         "INSERT OR REPLACE INTO attempt_records (
-             request_id, recipient, digests_json, machines_json, last_ms, logical_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             request_id, recipient, digests_json, machines_json, last_ms, logical_id,
+             approval_since_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             request_id.as_slice(),
             &entry.recipient,
@@ -1669,6 +1692,7 @@ fn upsert_attempt_tx(
             &machines_json,
             u64_to_i64(entry.last_ms),
             entry.logical_id.as_deref(),
+            entry.approval_since_ms.map(u64_to_i64),
         ],
     )
     .map_err(|e| format!("upsert attempt_records: {e}"))?;
@@ -1683,8 +1707,9 @@ fn insert_ignore_attempt_tx(
     let (digests_json, machines_json) = encode_attempt_json(entry)?;
     tx.execute(
         "INSERT OR IGNORE INTO attempt_records (
-             request_id, recipient, digests_json, machines_json, last_ms, logical_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             request_id, recipient, digests_json, machines_json, last_ms, logical_id,
+             approval_since_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             request_id.as_slice(),
             &entry.recipient,
@@ -1692,6 +1717,7 @@ fn insert_ignore_attempt_tx(
             &machines_json,
             u64_to_i64(entry.last_ms),
             entry.logical_id.as_deref(),
+            entry.approval_since_ms.map(u64_to_i64),
         ],
     )
     .map_err(|e| format!("migrate attempt_records: {e}"))?;
@@ -1735,25 +1761,32 @@ fn prune_and_cap_ledger_tx(tx: &Transaction<'_>, wall_now_ms: u64) -> Result<(),
         )
         .map_err(|e| format!("prune expired attempt_records: {e}"))?;
     }
+    // The ledger enforces the pending-approval cap, because it must announce
+    // each approval it drops.
     let cap = i64::try_from(DIRECT_SEND_OUTCOMES_CAP).unwrap_or(i64::MAX);
     tx.execute(
         "DELETE FROM terminal_outcomes
          WHERE request_id IN (
              SELECT request_id FROM terminal_outcomes
+             WHERE NOT (status = 'pending' AND error IS NULL AND reason IS ?2)
              ORDER BY seq DESC
              LIMIT -1 OFFSET ?1
          )",
-        params![cap],
+        params![cap, pending_reason],
     )
     .map_err(|e| format!("cap terminal_outcomes: {e}"))?;
     tx.execute(
         "DELETE FROM attempt_records
          WHERE request_id IN (
              SELECT request_id FROM attempt_records
+             WHERE request_id NOT IN (
+                 SELECT request_id FROM terminal_outcomes
+                 WHERE status = 'pending' AND error IS NULL AND reason IS ?2
+             )
              ORDER BY last_ms DESC, request_id DESC
              LIMIT -1 OFFSET ?1
          )",
-        params![cap],
+        params![cap, pending_reason],
     )
     .map_err(|e| format!("cap attempt_records: {e}"))?;
     Ok(())

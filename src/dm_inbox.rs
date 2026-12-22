@@ -6243,6 +6243,9 @@ impl InboxPipeline {
         result
     }
 
+    /// The stored request is not evidence that the sender is online, so this
+    /// never marks it connected. `pin_inbox_owner` needs a current
+    /// authenticated binding to `sender_machine_id`.
     pub(crate) async fn publish_accepted_request_durable_ack(
         &self,
         sender_agent_id: AgentId,
@@ -6269,8 +6272,6 @@ impl InboxPipeline {
                 crate::dm::dm_inbox_topic(&sender_agent_id),
                 sender_machine_id,
             );
-            mark_gossip_dm_sender_connected(&self.dm, sender_agent_id, sender_machine_id, true)
-                .await;
         }
         crate::dm_inbox::warm_reverse_ack_topics(
             self.pubsub.as_ref(),

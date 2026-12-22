@@ -1108,10 +1108,19 @@ pub(in crate::server) async fn direct_send(
                 makes_contact,
             },
         );
-    let result = state
-        .agent
-        .send_direct_with_config_with_provenance(&agent_id, payload, send_config)
-        .await;
+    let records_approval =
+        payload_digest.is_some() && logical_id.is_some() && logical_request_id.is_some();
+    let result = if records_approval {
+        state
+            .agent
+            .send_direct_recording_approval(&agent_id, payload, send_config)
+            .await
+    } else {
+        state
+            .agent
+            .send_direct_with_config_with_provenance(&agent_id, payload, send_config)
+            .await
+    };
     if let (Some(logical_id), Some(request_id)) = (logical_id.as_deref(), logical_request_id) {
         state
             .agent
@@ -8365,41 +8374,163 @@ mod tests {
         pair.shutdown().await;
     }
 
+    fn owed_ack(
+        sender: x0x::identity::AgentId,
+        machine: x0x::identity::MachineId,
+        request_id: [u8; 16],
+    ) -> x0x::dm_requests::OwedLateAck {
+        x0x::dm_requests::OwedLateAck {
+            sender_agent_id: sender,
+            sender_machine_id: machine,
+            request_id,
+            protocol_version: 2,
+            binding: x0x::dm::DmDurableBindingDigest::accepted(2, b"b"),
+            expires_at_ms: now_unix_ms() + 60_000,
+            attempts: 0,
+            connected_publishes: 0,
+            last_attempt_ms: 0,
+        }
+    }
+
+    fn owed_to(
+        rig: &WireDaemonRig,
+        sender: x0x::identity::AgentId,
+    ) -> Vec<x0x::dm_requests::OwedLateAck> {
+        rig.state
+            .dm_requests
+            .owed_late_acks_for(x0x::dm_requests::OwedAckPeer::Agent(sender), now_unix_ms())
+            .expect("read owed")
+    }
+
+    #[tokio::test]
+    async fn late_ack_publication_never_marks_the_sender_connected() {
+        let mut rig = WireDaemonRig::spawn().await;
+        let machine = x0x::identity::MachineId([0x62; 32]);
+        let unbound = x0x::identity::AgentId([0x61; 32]);
+        let bound = x0x::identity::AgentId([0x63; 32]);
+        rig.state
+            .agent
+            .record_authenticated_machine_binding_for_testing(bound, machine)
+            .await;
+        for sender in [unbound, bound] {
+            super::super::owed_late_acks::record_and_publish(
+                &rig.state,
+                owed_ack(sender, machine, [0x64; 16]),
+            )
+            .await;
+            let owed = owed_to(&rig, sender);
+            assert_eq!(owed.len(), 1);
+            assert_eq!(owed[0].attempts, 1, "the ACK was published");
+            assert_eq!(owed[0].connected_publishes, 0);
+            let dm = rig.state.agent.direct_messaging();
+            assert!(!dm.is_connected(&sender).await);
+            assert_eq!(dm.get_machine_id(&sender).await, None);
+        }
+        assert!(rig.state.agent.connected_agents().await.is_empty());
+        rig.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn late_ack_to_a_sender_never_connected_retires_after_the_attempt_cap() {
+        let mut rig = WireDaemonRig::spawn().await;
+        let sender = x0x::identity::AgentId([0x71; 32]);
+        let machine = x0x::identity::MachineId([0x72; 32]);
+        for (attempts_before, rows_left) in [(62, 1), (63, 0)] {
+            let mut ack = owed_ack(sender, machine, [0x73; 16]);
+            ack.attempts = attempts_before;
+            super::super::owed_late_acks::record_and_publish(&rig.state, ack).await;
+            assert_eq!(owed_to(&rig, sender).len(), rows_left);
+        }
+        rig.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn durable_send_outside_the_route_does_not_leave_history_pending() {
+        let pair = WirePair::spawn().await;
+        let (sender, recipient) = (&pair.sender, &pair.recipient);
+        let error = sender
+            .state
+            .agent
+            .send_direct_with_config(
+                &recipient.state.agent.agent_id(),
+                b"library-send".to_vec(),
+                x0x::dm::DmSendConfig {
+                    require_durable_app_ack: true,
+                    prefer_raw_quic_if_connected: false,
+                    ..x0x::dm::DmSendConfig::default()
+                },
+            )
+            .await
+            .expect_err("held for approval");
+        assert!(
+            matches!(
+                &error,
+                x0x::dm::DmError::RecipientRejected { reason }
+                    if reason == "queued_pending_approval"
+            ),
+            "{error}"
+        );
+        wait_sender_history(sender, x0x::history::DmDeliveryState::Failed).await;
+        pair.shutdown().await;
+    }
+
     #[tokio::test]
     async fn late_ack_owed_to_a_blocked_sender_is_forgotten() {
         let pair = WirePair::spawn().await;
         let (sender, recipient) = (&pair.sender, &pair.recipient);
+        let sender_id = sender.state.agent.agent_id();
         send_queued_for_approval(sender, recipient, b"then-blocked", "blocked-1").await;
         accept_only_queued(recipient).await;
-        assert!(recipient.state.dm_requests.has_owed_late_acks());
+        assert_eq!(owed_to(recipient, sender_id).len(), 1);
         recipient.state.contacts.write().await.set_trust(
             &sender.state.agent.agent_id(),
             x0x::contacts::TrustLevel::Blocked,
         );
-        super::super::owed_late_acks::record_and_publish(
-            &recipient.state,
-            x0x::dm_requests::OwedLateAck {
-                sender_agent_id: sender.state.agent.agent_id(),
-                sender_machine_id: sender.state.agent.machine_id(),
-                request_id: [0xB1; 16],
-                protocol_version: 2,
-                binding: x0x::dm::DmDurableBindingDigest::accepted(2, b"b"),
-                expires_at_ms: now_unix_ms() + 60_000,
-                attempts: 0,
-                connected_publishes: 0,
-                last_attempt_ms: 0,
-            },
-        )
-        .await;
-        let owed = recipient
+        let mut published = recipient
+            .state
+            .agent
+            .pubsub_for_test()
+            .expect("pubsub")
+            .subscribe_topic_id(
+                x0x::dm_inbox::DmInboxService::inbox_topic_name(&sender_id),
+                x0x::dm::dm_inbox_topic(&sender_id),
+            )
+            .await;
+
+        let mut due = owed_to(recipient, sender_id).remove(0);
+        due.last_attempt_ms = 1;
+        recipient
             .state
             .dm_requests
-            .owed_late_acks_for(
-                x0x::dm_requests::OwedAckPeer::Agent(sender.state.agent.agent_id()),
-                now_unix_ms(),
-            )
-            .expect("read owed");
-        assert!(owed.iter().all(|ack| ack.request_id != [0xB1; 16]));
+            .update_owed_late_ack(&due)
+            .expect("make the row due");
+        super::super::owed_late_acks::wake(
+            &recipient.state,
+            x0x::dm_requests::OwedAckPeer::Agent(sender_id),
+            true,
+        )
+        .await;
+        assert!(owed_to(recipient, sender_id).is_empty());
+
+        // Publications are ordered, so this fence would come second if the
+        // wake had published the ACK.
+        let fence = [0xB1; 16];
+        recipient
+            .state
+            .contacts
+            .write()
+            .await
+            .set_trust(&sender_id, x0x::contacts::TrustLevel::Known);
+        super::super::owed_late_acks::record_and_publish(
+            &recipient.state,
+            owed_ack(sender_id, sender.state.agent.machine_id(), fence),
+        )
+        .await;
+        let first = tokio::time::timeout(Duration::from_secs(20), published.recv())
+            .await
+            .expect("fence publication")
+            .expect("subscription open");
+        assert_eq!(acked_request_id(&first.payload), fence);
         pair.shutdown().await;
     }
 

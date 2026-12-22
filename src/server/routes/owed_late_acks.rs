@@ -17,6 +17,10 @@ use super::direct_outbox::DIRECT_SEND_RETRY_SECS;
 /// Publications over a live connection after which the ACK is not repeated.
 const CONNECTED_PUBLISHES_TO_RETIRE: u32 = 8;
 
+/// Attempts after which the ACK is not repeated, connected or not. This
+/// bounds the work for a sender that is only ever reached through gossip.
+const ATTEMPTS_TO_RETIRE: u32 = 64;
+
 /// The longest a reconnect waits after the previous publication. Without
 /// this, a sender back after days could wait out the full 30-minute delay.
 const RECONNECT_DELAY_CAP_MS: u64 = 15_000;
@@ -114,6 +118,10 @@ async fn sender_is_revoked_or_blocked(state: &AppState, ack: &OwedLateAck) -> bo
             == crate::contacts::TrustLevel::Blocked
 }
 
+fn is_retired(ack: &OwedLateAck) -> bool {
+    ack.connected_publishes >= CONNECTED_PUBLISHES_TO_RETIRE || ack.attempts >= ATTEMPTS_TO_RETIRE
+}
+
 async fn publish(state: &AppState, mut ack: OwedLateAck, reconnected: bool) {
     if sender_is_revoked_or_blocked(state, &ack).await {
         with_store(state, "forget", move |store| {
@@ -143,10 +151,11 @@ async fn publish(state: &AppState, mut ack: OwedLateAck, reconnected: bool) {
     if outcome == LateAckPublish::Refused {
         return;
     }
+    let scheduled = outcome == LateAckPublish::Scheduled;
     let now_ms = crate::dm::now_unix_ms();
     ack.attempts = ack.attempts.saturating_add(1);
     ack.last_attempt_ms = now_ms;
-    if outcome == LateAckPublish::Unavailable {
+    if !scheduled {
         state.dm_requests.defer_owed_late_acks(
             ack.sender_agent_id,
             DeferredOwedAck {
@@ -158,7 +167,7 @@ async fn publish(state: &AppState, mut ack: OwedLateAck, reconnected: bool) {
         ack.connected_publishes = ack.connected_publishes.saturating_add(1);
     }
     with_store(state, "update", move |store| {
-        if ack.connected_publishes >= CONNECTED_PUBLISHES_TO_RETIRE {
+        if scheduled && is_retired(&ack) {
             store.forget_owed_late_ack(&ack)
         } else {
             store.update_owed_late_ack(&ack)

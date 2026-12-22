@@ -1144,6 +1144,10 @@ pub struct DirectSendExpiredEvent {
     pub retry_count: u32,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Set when the send ended while the recipient held it for approval:
+    /// `approval_timeout` or `approval_evicted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub expired_at_ms: u64,
 }
 
@@ -3724,6 +3728,18 @@ mod tests {
         assert_eq!(expired.logical_id, "order-42");
         assert_eq!(expired.retry_count, 4);
         assert_eq!(expired.last_error.as_deref(), Some("peer_likely_offline"));
+        assert_eq!(expired.reason, None);
+        let lapsed: DirectSendExpiredEvent = serde_json::from_value(serde_json::json!({
+            "logical_id": "order-43",
+            "request_id": "0123456789abcdef0123456789abcdef",
+            "agent_id": "aa".repeat(32),
+            "retry_count": 0,
+            "last_error": null,
+            "reason": "approval_timeout",
+            "expired_at_ms": 1_800_000_000_000u64,
+        }))
+        .unwrap();
+        assert_eq!(lapsed.reason.as_deref(), Some("approval_timeout"));
 
         let sleep: SystemNetworkResumeEvent = serde_json::from_value(serde_json::json!({
             "reason": "sleep_wake",
