@@ -722,7 +722,14 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness dm",
         description: "Attributed rider direct message with verified RiderProvenance (dm:send)",
         category: "identity",
-        request: RequestSpec::Fields(&[RequestField::body("daemon_agent_id", true), RequestField::body("target_sub_agent_id", true), RequestField::body_derived("body", true)]),
+        request: RequestSpec::Fields(&[
+            RequestField::body("daemon_agent_id", true),
+            RequestField::body("target_sub_agent_id", true),
+            RequestField::body_derived("body", true),
+            RequestField::body("logical_id", false),
+            RequestField::body("deliver_until_ms", false),
+            RequestField::body_as("queue_on_ack_timeout_ms", false, "--queue-on-timeout"),
+        ]),
     },
     EndpointDef {
         method: Method::Post,
@@ -1322,7 +1329,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         method: Method::Get,
         path: "/direct/events",
         cli_name: "direct events",
-        description: "Stream direct messages",
+        description: "Stream direct messages; include_protocol (protocol/* frames, including A2A) requires the durable owner token",
         category: "direct",
         request: RequestSpec::Fields(&[
             RequestField::query("backfill", false),
@@ -2149,7 +2156,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         method: Method::Get,
         path: "/ws/direct",
         cli_name: "ws direct",
-        description: "WebSocket session for direct messaging",
+        description: "WebSocket session for direct messaging; include_protocol (protocol/* frames, including A2A) requires the durable owner token",
         category: "websocket",
         request: RequestSpec::Fields(&[
             RequestField::query("backfill", false),

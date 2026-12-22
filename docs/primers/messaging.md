@@ -140,7 +140,7 @@ Direct-message events look like this:
 }
 ```
 
-Daemon-internal protocol frames (`content_type` starting with `"protocol/"`) are filtered out by default on `/direct/events` and `/ws/direct`. Pass `?include_protocol=true` if you need to inspect them.
+Daemon-internal protocol frames (`content_type` starting with `"protocol/"`) are filtered out by default on `/direct/events` and `/ws/direct`. Pass `?include_protocol=true` with the durable owner token if you need to inspect them; it is ignored for browser session tokens.
 
 ## WebSocket for apps
 

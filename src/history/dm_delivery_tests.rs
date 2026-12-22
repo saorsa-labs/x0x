@@ -109,8 +109,14 @@ fn transitions_follow_the_approved_table() {
         DmDeliveryState::advance(PendingApproval, Delivered),
         Some(Delivered)
     );
-    for weaker in [Pending, PendingApproval, AckUnknown, Expired, Failed] {
+    assert_eq!(
+        DmDeliveryState::advance(PendingApproval, Expired),
+        Some(Expired)
+    );
+    for weaker in [Pending, PendingApproval, AckUnknown, Failed] {
         assert_eq!(DmDeliveryState::advance(PendingApproval, weaker), None);
+    }
+    for weaker in [Pending, PendingApproval, AckUnknown, Expired, Failed] {
         assert_eq!(DmDeliveryState::advance(Expired, weaker), None);
         assert_eq!(DmDeliveryState::advance(Failed, weaker), None);
     }
@@ -477,7 +483,6 @@ fn pending_approval_persists_and_later_delivered_wins() {
     assert_eq!(state(&store, &row), Some(DmDeliveryState::PendingApproval));
 
     assert_eq!(advance(&store, DmDeliveryState::Failed), 0);
-    assert_eq!(advance(&store, DmDeliveryState::Expired), 0);
     assert_eq!(state(&store, &row), Some(DmDeliveryState::PendingApproval));
 
     drop(store);

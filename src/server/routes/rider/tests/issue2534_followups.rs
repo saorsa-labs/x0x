@@ -440,6 +440,7 @@ fn rider_dm_from(
             &format!("dm:{target_sub}"),
             &[],
         ),
+        sent_at_ms: None,
     };
     (serde_json::to_vec(&envelope).unwrap(), sub)
 }
@@ -1241,17 +1242,17 @@ async fn rider_dm_send_is_bound_to_admitted_machine() {
             daemon_agent_id: studio.hex(),
             target_sub_agent_id: "ab".repeat(32),
             body: "must-not-follow-moved-machine".to_string(),
+            ..Default::default()
         }),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let err = body["error"].as_str().unwrap_or("");
-    assert!(
-        err.contains("selected machine changed"),
+    assert_eq!(
+        body["error"], "recipient_machine_changed",
         "rider_dm_send must use send_direct_bound_to_machine and fail closed: {body}"
     );
 }
@@ -1905,6 +1906,7 @@ async fn rider_dm_uppercase_hex_target_is_visible() {
             daemon_agent_id: own.hex().to_ascii_uppercase(),
             target_sub_agent_id: upper_target.clone(),
             body: "normalized-outbound".to_string(),
+            ..Default::default()
         }),
     )
     .await;
@@ -1946,6 +1948,7 @@ async fn rider_dm_send_rejects_target_equal_to_daemon_id() {
                 daemon_agent_id: d,
                 target_sub_agent_id: s,
                 body: "should-reject".to_string(),
+                ..Default::default()
             }),
         )
         .await;
@@ -2209,6 +2212,7 @@ async fn rider_events_sse_delivers_only_owning_rider_direct_send_events_when_dm_
                 &scope,
                 std::slice::from_ref(&scope),
             ),
+            sent_at_ms: None,
         };
         serde_json::to_vec(&env).unwrap()
     };

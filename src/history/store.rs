@@ -1105,6 +1105,32 @@ impl Store {
         )?)
     }
 
+    pub(crate) fn lookup_outbound_dm_payload(
+        &self,
+        request_id: [u8; 16],
+        scope: &Scope,
+    ) -> HistoryResult<Option<Vec<u8>>> {
+        let guard = lock_conn(&self.conn)?;
+        if !self.dm_delivery_table_exists(&guard)? {
+            return Ok(None);
+        }
+        Ok(guard
+            .query_row(
+                "SELECT h.payload FROM history_dm_delivery d \
+                 JOIN history h ON h.msg_id = d.history_msg_id \
+                 WHERE d.request_id = ?1 AND h.scope_kind = ?2 AND h.scope_id = ?3 \
+                 AND h.direction = ?4 LIMIT 1",
+                rusqlite::params![
+                    &request_id[..],
+                    scope.kind(),
+                    scope.id(),
+                    Direction::Outbound.as_i64()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     fn dm_delivery_table_exists(&self, conn: &Connection) -> rusqlite::Result<bool> {
         if self.dm_delivery_ready.load(Ordering::Acquire) {
             return Ok(true);
@@ -4932,6 +4958,40 @@ mod tests {
         assert_eq!(stored.thread_parent, r.thread_parent);
         assert_eq!(stored.ingress_sender_agent, r.ingress_sender_agent);
         assert_eq!(stored.logical_request_id, Some([0x31; 16]));
+    }
+
+    #[test]
+    fn outbound_dm_payload_lookup_finds_only_the_matching_request_and_recipient() {
+        let (store, _dir) = open();
+        let req_id = [0x51; 16];
+        let peer = Scope::Dm("peer-out".into());
+        assert_eq!(
+            store.lookup_outbound_dm_payload(req_id, &peer).unwrap(),
+            None
+        );
+
+        let mut sent = rec(b"first bytes", peer.clone());
+        sent.direction = Direction::Outbound;
+        sent.provenance = Provenance::LocalSend;
+        sent.msg_id = HistoryRecord::compute_local_send_msg_id(&req_id, &sent.payload);
+        store
+            .insert_outbound_dm(&sent, req_id, OutboundDmWrite::Attempt)
+            .unwrap();
+
+        assert_eq!(
+            store.lookup_outbound_dm_payload(req_id, &peer).unwrap(),
+            Some(b"first bytes".to_vec())
+        );
+        assert_eq!(
+            store.lookup_outbound_dm_payload([0x52; 16], &peer).unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .lookup_outbound_dm_payload(req_id, &Scope::Dm("other-peer".into()))
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

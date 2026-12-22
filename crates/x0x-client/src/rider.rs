@@ -11,6 +11,16 @@ use crate::daemon::{build_http_client, DaemonClient};
 
 const REFRESH_LEAD_SECS: u64 = 7 * 86_400;
 const DEFAULT_TTL_DAYS: u64 = 30;
+const RIDER_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn rider_post_timeout(path: &str) -> Duration {
+    let endpoint = path.split_once('?').map_or(path, |(ep, _)| ep);
+    if endpoint == "/rider/dm/send" {
+        crate::daemon::DIRECT_SEND_TIMEOUT
+    } else {
+        RIDER_DEFAULT_TIMEOUT
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarnessLocalState {
@@ -222,7 +232,7 @@ impl RiderClient {
         let token = load_rider_token(&data_dir, label)?;
         let http = build_http_client(
             &base_url,
-            reqwest::Client::builder().timeout(Duration::from_secs(30)),
+            reqwest::Client::builder().timeout(RIDER_DEFAULT_TIMEOUT),
         )?;
         Ok(Self {
             http,
@@ -409,6 +419,7 @@ impl RiderClient {
             .http
             .post(format!("{}{path}", self.base_url))
             .bearer_auth(&self.token)
+            .timeout(rider_post_timeout(path))
             .json(body)
             .send()
             .await?;
@@ -772,6 +783,62 @@ mod tests {
                 || msg.contains("connect"),
             "unexpected network failure error: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn rider_dm_send_uses_direct_send_timeout_and_accepts_202_queued() {
+        assert_eq!(
+            rider_post_timeout("/rider/dm/send"),
+            crate::daemon::DIRECT_SEND_TIMEOUT
+        );
+        assert_eq!(
+            rider_post_timeout("/rider/dm/send?x=1"),
+            crate::daemon::DIRECT_SEND_TIMEOUT
+        );
+        assert_eq!(
+            rider_post_timeout("/rider/inbox/ack"),
+            RIDER_DEFAULT_TIMEOUT
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = sample_state("claude", 7, 2);
+        save_local_state(dir.path(), &state).expect("save state");
+        save_rider_token(dir.path(), "claude", "tok").expect("save token");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await.expect("read");
+            let body = r#"{"ok":true,"outcome":"queued","logical_id":"lid-1","deliver_until_ms":1700000000000}"#;
+            let resp = format!(
+                "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        });
+
+        let mut rc =
+            RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "claude")
+                .expect("open rider client");
+        let queued = rc
+            .post_json(
+                "/rider/dm/send",
+                &serde_json::json!({
+                    "daemon_agent_id": "aa".repeat(32),
+                    "target_sub_agent_id": "bb".repeat(32),
+                    "body": "hello offline",
+                }),
+            )
+            .await
+            .expect("202 queued must succeed");
+        assert_eq!(queued["outcome"], "queued");
+        assert_eq!(queued["logical_id"], "lid-1");
+        server.await.expect("server join");
     }
 
     #[test]

@@ -358,6 +358,28 @@ impl HistoryHandle {
         self.writer.remove_outbound_dm(msg_id);
     }
 
+    pub(crate) async fn lookup_outbound_dm_payload(
+        &self,
+        request_id: [u8; 16],
+        recipient_hex: &str,
+    ) -> Option<Vec<u8>> {
+        let store = Arc::clone(&self.store);
+        let scope = Scope::Dm(recipient_hex.to_string());
+        let looked_up =
+            run_blocking(move || store.lookup_outbound_dm_payload(request_id, &scope)).await;
+        match looked_up {
+            Ok(Ok(payload)) => payload,
+            Ok(Err(e)) => {
+                tracing::warn!("outbound DM payload lookup failed: {e}");
+                None
+            }
+            Err(e) => {
+                tracing::warn!("outbound DM payload lookup task failed: {e}");
+                None
+            }
+        }
+    }
+
     /// The one place a delivery outcome reaches history (#2454): the send
     /// funnel, the DM receipt ledger and the queued-send outbox all report
     /// here, and the rows sent under `request_id` (or only row `only`) move

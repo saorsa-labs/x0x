@@ -412,6 +412,15 @@ enum WsOutbound {
     /// #2157: a verified problem-report bundle arrived over direct messaging.
     #[serde(rename = "system.report_received")]
     SystemReportReceived { data: serde_json::Value },
+    /// Verified A2A-over-x0x streamed task event.
+    #[serde(rename = "a2a.stream")]
+    A2aStream { data: serde_json::Value },
+    /// Verified A2A-over-x0x stream-end marker.
+    #[serde(rename = "a2a.stream_end")]
+    A2aStreamEnd { data: serde_json::Value },
+    /// Verified A2A-over-x0x signed push notification.
+    #[serde(rename = "a2a.push")]
+    A2aPush { data: serde_json::Value },
     /// #2359: a queued durable direct send expired past `deliver_until_ms`.
     #[serde(rename = "direct_send.expired")]
     DirectSendExpired { data: serde_json::Value },
@@ -853,7 +862,7 @@ pub(super) struct DirectWsParams {
     /// before the `live` marker and the live stream.
     backfill: Option<usize>,
     /// Opt in to daemon-internal protocol frames (`"protocol/*"`).
-    /// Defaults to `false`.
+    /// Defaults to `false`, and is ignored without the durable owner token.
     #[serde(default)]
     include_protocol: bool,
 }
@@ -872,13 +881,14 @@ pub(super) async fn ws_direct_handler(
     if matches!(actor, crate::server::rider_auth::ActorContext::Rider { .. }) {
         return rider_denied_response();
     }
+    let durable_owner = actor.is_durable_owner();
     let (visible_gui, session_token) = crate::gui::parse_gui_ws_query(raw.as_deref());
     let socket_tx = detach_ws_session(
         state,
         true,
         params.backfill,
-        params.include_protocol,
-        actor.is_durable_owner(),
+        params.include_protocol && durable_owner,
+        durable_owner,
         visible_gui,
         session_token,
         session.map(|axum::extract::Extension(link)| link),
@@ -1158,9 +1168,10 @@ fn feed_below_critical_reserve(
 
 /// Feeder policy for request notifications the client can re-read over REST
 /// (`direct.request`, `group.join_request`, `grant.data_changed`,
-/// `file:request`): sheds like [`feed_below_critical_reserve`], and latches a
-/// per-connection coalesced resync flag so the writer emits one `resync` frame
-/// per stream once queue space exists.
+/// `direct_send.delivered`, `file:request`): sheds like
+/// [`feed_below_critical_reserve`], and latches a per-connection coalesced
+/// resync flag so the writer emits one `resync` frame per stream once queue
+/// space exists.
 fn feed_request_droppable(
     tx: &mpsc::Sender<WsOutbound>,
     msg: WsOutbound,
@@ -1684,6 +1695,43 @@ async fn recv_optional_dm_req(
     }
 }
 
+/// Queue the retained A2A pushes this session has not been given, after a
+/// `resync` frame when it `lagged`.
+///
+/// The `resync` goes through the queue, not [`WsPendingResync`], because the
+/// client must read it before the pushes that follow it.
+///
+/// Waits for queue space instead of closing the session: a replay that closed
+/// a slow session would run again on every reconnect. Returns `false` when the
+/// session is gone or closing.
+async fn feed_missed_a2a_pushes(
+    state: &AppState,
+    cursor: &mut super::a2a_events::A2aPushCursor,
+    tx: &mpsc::Sender<WsOutbound>,
+    slow_close: &tokio_util::sync::CancellationToken,
+    lagged: bool,
+) -> bool {
+    let feed = async {
+        if lagged {
+            let resync = WsOutbound::Resync {
+                stream: super::a2a_events::A2A_RESYNC_STREAM.to_string(),
+            };
+            tx.send(resync).await.ok()?;
+        }
+        for event in cursor.catch_up(state, None).await {
+            tx.send(WsOutbound::A2aPush { data: event.data })
+                .await
+                .ok()?;
+        }
+        Some(())
+    };
+    tokio::select! {
+        biased;
+        () = slow_close.cancelled() => false,
+        fed = feed => fed.is_some(),
+    }
+}
+
 const WS_PASSTHROUGH_EVENT_PREFIXES: &[&str] = &[
     "direct_send.",
     "direct.request.",
@@ -1710,6 +1758,7 @@ fn is_ws_passthrough_broadcast_type(event_type: &str) -> bool {
             | super::system_events::UPGRADE_STATE_EVENT
             | super::report::REPORT_RECEIVED_EVENT
             | super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT
+            | super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT
             | super::system_events::NETWORK_RESUME_EVENT
     ) {
         return false;
@@ -1882,6 +1931,7 @@ fn spawn_navigation_forwarder(
     call_counted: Arc<AtomicBool>,
     show_visible: Arc<AtomicBool>,
     durable_owner: bool,
+    allow_a2a: bool,
     seen_join_requests: SeenJoinRequests,
     grant_data_gate: GrantDataGate,
     pending_resync: Arc<WsPendingResync>,
@@ -1889,6 +1939,19 @@ fn spawn_navigation_forwarder(
     let fwd_state = Arc::clone(state);
     spawn_ws_task(state, async move {
         let mut dm_req_open = dm_req_rx.is_some();
+        let mut a2a_pushes = super::a2a_events::A2aPushCursor::default();
+        if allow_a2a
+            && !feed_missed_a2a_pushes(
+                &fwd_state,
+                &mut a2a_pushes,
+                &call_tx,
+                &call_slow_close,
+                false,
+            )
+            .await
+        {
+            return;
+        }
         loop {
             tokio::select! {
                 res = call_rx.recv() => {
@@ -1903,13 +1966,33 @@ fn spawn_navigation_forwarder(
                                 pending_resync.mark_lagged(ResyncStream::GrantDataChanged);
                             }
                             pending_resync.mark_broadcast_lagged();
-                            if call_tx.is_closed() {
+                            if allow_a2a
+                                && !feed_missed_a2a_pushes(
+                                    &fwd_state,
+                                    &mut a2a_pushes,
+                                    &call_tx,
+                                    &call_slow_close,
+                                    true,
+                                )
+                                .await
+                            {
                                 break;
                             }
                             continue;
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     };
+                    if super::a2a_events::is_a2a_event(&event)
+                        && (!super::a2a_events::live_a2a_event_allowed(
+                            &fwd_state,
+                            &event,
+                            allow_a2a,
+                        )
+                        .await
+                            || !a2a_pushes.admit_live(&event))
+                    {
+                        continue;
+                    }
                     let out = match event.event_type.as_str() {
                         "call.incoming" => WsOutbound::CallIncoming { call: event.data },
                         "call.state" => WsOutbound::CallState { call: event.data },
@@ -1921,6 +2004,15 @@ fn spawn_navigation_forwarder(
                         }
                         super::report::REPORT_RECEIVED_EVENT => {
                             WsOutbound::SystemReportReceived { data: event.data }
+                        }
+                        super::a2a_events::A2A_STREAM_EVENT => {
+                            WsOutbound::A2aStream { data: event.data }
+                        }
+                        super::a2a_events::A2A_STREAM_END_EVENT => {
+                            WsOutbound::A2aStreamEnd { data: event.data }
+                        }
+                        super::a2a_events::A2A_PUSH_EVENT => {
+                            WsOutbound::A2aPush { data: event.data }
                         }
                         super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT => {
                             WsOutbound::DirectSendExpired { data: event.data }
@@ -2093,6 +2185,15 @@ fn spawn_navigation_forwarder(
                                 &call_stats,
                                 &pending_resync,
                                 ResyncStream::GrantDataChanged,
+                            ) != FeedOutcome::Closed
+                        }
+                        WsOutbound::DirectSendDelivered { .. } => {
+                            feed_request_droppable(
+                                &call_tx,
+                                out,
+                                &call_stats,
+                                &pending_resync,
+                                ResyncStream::DirectSend,
                             ) != FeedOutcome::Closed
                         }
                         WsOutbound::Broadcast(ev)
@@ -2283,6 +2384,7 @@ async fn arm_navigation_and_advertise_session(
         slow_close,
         slow_close_counted,
         true,
+        true,
         seen_join_requests,
         grant_data_gate,
         pending_resync,
@@ -2299,6 +2401,7 @@ async fn arm_navigation_and_advertise_session_with_auth(
     slow_close: &tokio_util::sync::CancellationToken,
     slow_close_counted: &Arc<AtomicBool>,
     durable_owner: bool,
+    direct_include_protocol: bool,
     seen_join_requests: SeenJoinRequests,
     grant_data_gate: GrantDataGate,
     pending_resync: Arc<WsPendingResync>,
@@ -2307,6 +2410,7 @@ async fn arm_navigation_and_advertise_session_with_auth(
     // `/ws/direct` receives `direct.request` via `direct_handle` (with backfill
     // dedupe), so only non-direct `/ws` connections subscribe here.
     let dm_req_rx = (!session.receives_direct).then(|| state.dm_requests.subscribe());
+    let allow_a2a = durable_owner && (!session.receives_direct || direct_include_protocol);
     let show_visible = Arc::clone(&session.visible_gui);
     let forwarder = spawn_navigation_forwarder(
         state,
@@ -2318,6 +2422,7 @@ async fn arm_navigation_and_advertise_session_with_auth(
         Arc::clone(slow_close_counted),
         show_visible,
         durable_owner,
+        allow_a2a,
         seen_join_requests,
         grant_data_gate,
         pending_resync,
@@ -2390,6 +2495,18 @@ async fn handle_ws_connection(
         session_token.as_deref(),
     );
 
+    // Control frame: drop-on-full, never close. Queued before the forwarder
+    // starts, which replays retained A2A pushes at once.
+    let agent_id = hex::encode(state.agent.agent_id().as_bytes());
+    feed_droppable(
+        &outbound_tx,
+        WsOutbound::Connected {
+            session_id: session_id.clone(),
+            agent_id,
+        },
+        &stats,
+    );
+
     // Subscribe and start the gui.show forwarder, then insert. A concurrent
     // show can observe the session as soon as the insert returns. Broadcast
     // does not replay, so the receiver must already exist. Do not insert the
@@ -2418,6 +2535,7 @@ async fn handle_ws_connection(
         &slow_close,
         &slow_close_counted,
         durable_owner,
+        direct_include_protocol,
         Arc::clone(&seen_join_requests),
         Arc::clone(&grant_data_gate),
         Arc::clone(&pending_resync),
@@ -2441,17 +2559,6 @@ async fn handle_ws_connection(
     }
 
     tracing::info!(session_id = %session_id, direct_mode, "WebSocket session opened");
-
-    // Send "connected" frame (control frame: drop-on-full, never close).
-    let agent_id = hex::encode(state.agent.agent_id().as_bytes());
-    feed_droppable(
-        &outbound_tx,
-        WsOutbound::Connected {
-            session_id: session_id.clone(),
-            agent_id,
-        },
-        &stats,
-    );
 
     // Spawn writer task: outbound_rx → ws_tx. Races BOTH the frame arrival and
     // each socket send against the slow-consumer token — the writer may be
@@ -3489,12 +3596,14 @@ async fn handle_ws_command_with_dedupe(
             // #2384: a message makes its recipient a contact, as on REST
             // `/direct/send`. An exec frame is not a message.
             let makes_contact = !bytes.starts_with(crate::exec::EXEC_DM_PREFIX);
+            let a2a_outbound = state.a2a_tracker.observe_outbound(&aid, &bytes);
             match state
                 .agent
                 .send_direct_with_config(&aid, bytes, direct_message_send_config())
                 .await
             {
                 Ok(_) => {
+                    a2a_outbound.confirm(&state.broadcast_tx);
                     if makes_contact {
                         super::routes::contacts::note_dm_interaction(state, aid).await;
                     }
@@ -7210,6 +7319,15 @@ mod tests {
             "jump_secs": 25,
             "at_unix": 1_800_000_025u64,
         });
+        let delivered_data = serde_json::json!({
+            "logical_id": "stranger-22",
+            "request_id": "11".repeat(16),
+            "agent_id": "22".repeat(32),
+            "status": "delivered_late",
+            "late": true,
+            "payload_digest": "33".repeat(32),
+            "delivered_at_ms": 1_800_000_026_000u64,
+        });
 
         state
             .broadcast_tx
@@ -7240,13 +7358,22 @@ mod tests {
                 data: unread_data.clone(),
             })
             .expect("receiver subscribed");
+        state
+            .broadcast_tx
+            .send(crate::server::sse::SseEvent {
+                event_type: super::super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT
+                    .to_string(),
+                data: delivered_data.clone(),
+            })
+            .expect("receiver subscribed");
 
         let mut frames = Vec::new();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while frames.len() < 3 {
+            while frames.len() < 4 {
                 match outbound_rx.recv().await {
                     Some(frame @ WsOutbound::DirectSendExpired { .. })
                     | Some(frame @ WsOutbound::HarnessUnreadManualWake { .. })
+                    | Some(frame @ WsOutbound::DirectSendDelivered { .. })
                     | Some(frame @ WsOutbound::SystemNetworkResume { .. }) => {
                         frames.push(serde_json::to_value(&frame).expect("frame json"))
                     }
@@ -7277,6 +7404,13 @@ mod tests {
             serde_json::json!({
                 "type": "harness_unread_manual_wake",
                 "data": unread_data,
+            })
+        );
+        assert_eq!(
+            frames[3],
+            serde_json::json!({
+                "type": "direct_send.delivered",
+                "data": delivered_data,
             })
         );
         armed.forwarder.abort();
@@ -7763,6 +7897,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({})).expect("default direct events params");
         let direct_events_resp = super::super::sse::direct_events_sse(
             State(Arc::clone(&state)),
+            None,
             axum::extract::Query(direct_params),
         )
         .await
@@ -8149,6 +8284,311 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_a2a_events_on_ws_require_allow_a2a_and_pass_delivery_gate() {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let allowed_peer = crate::identity::AgentKeypair::generate().expect("allowed");
+        let blocked_peer = crate::identity::AgentKeypair::generate().expect("blocked");
+        let allowed_hex = hex::encode(allowed_peer.agent_id().0);
+        let blocked_hex = hex::encode(blocked_peer.agent_id().0);
+
+        {
+            let store = state.agent.contact_store();
+            let mut contacts = store.write().await;
+            contacts.set_trust(
+                &blocked_peer.agent_id(),
+                crate::contacts::TrustLevel::Blocked,
+            );
+        }
+
+        // 1. Direct WS without include_protocol (allow_a2a = false): drops all a2a.* events.
+        let (tx_denied, mut rx_denied) = mpsc::channel(16);
+        let sc_denied = tokio_util::sync::CancellationToken::new();
+        let fwd_denied = spawn_navigation_forwarder(
+            &state,
+            state.broadcast_tx.subscribe(),
+            None,
+            tx_denied,
+            Arc::new(WsOutboundStats::default()),
+            sc_denied.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            true,
+            false,
+            Arc::new(std::sync::Mutex::new(HashSet::new())),
+            GrantDataGate::default(),
+            Arc::new(WsPendingResync::default()),
+        )
+        .expect("spawn denied");
+
+        // 2. Allowed WS (durable_owner = true, allow_a2a = true): filters by delivery_gate.
+        let (tx_allowed, mut rx_allowed) = mpsc::channel(16);
+        let sc_allowed = tokio_util::sync::CancellationToken::new();
+        let fwd_allowed = spawn_navigation_forwarder(
+            &state,
+            state.broadcast_tx.subscribe(),
+            None,
+            tx_allowed,
+            Arc::new(WsOutboundStats::default()),
+            sc_allowed.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            true,
+            true,
+            Arc::new(std::sync::Mutex::new(HashSet::new())),
+            GrantDataGate::default(),
+            Arc::new(WsPendingResync::default()),
+        )
+        .expect("spawn allowed");
+
+        let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
+            event_type: crate::server::a2a_events::A2A_STREAM_EVENT.to_string(),
+            data: serde_json::json!({
+                "sender": blocked_hex,
+                "corr_id": "c-blocked",
+                "task_id": "t-blocked",
+                "seq": 0,
+                "jsonrpc": {},
+            }),
+        });
+        let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
+            event_type: crate::server::a2a_events::A2A_STREAM_EVENT.to_string(),
+            data: serde_json::json!({
+                "sender": allowed_hex,
+                "corr_id": "c-allowed",
+                "task_id": "t-allowed",
+                "seq": 0,
+                "jsonrpc": {},
+            }),
+        });
+        let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
+            event_type: "status".to_string(),
+            data: serde_json::json!({ "marker": "ws-done" }),
+        });
+
+        let mut denied_seen = Vec::new();
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_secs(2), rx_denied.recv()).await
+        {
+            let s = serde_json::to_string(&frame).unwrap_or_default();
+            let done = s.contains("ws-done");
+            denied_seen.push(s);
+            if done {
+                break;
+            }
+        }
+        let denied_all = denied_seen.join("\n");
+        assert!(
+            !denied_all.contains("t-allowed") && !denied_all.contains("t-blocked"),
+            "allow_a2a=false must drop all a2a.* events: {denied_all}"
+        );
+
+        let mut allowed_seen = Vec::new();
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_secs(2), rx_allowed.recv()).await
+        {
+            let s = serde_json::to_string(&frame).unwrap_or_default();
+            let done = s.contains("ws-done");
+            allowed_seen.push(s);
+            if done {
+                break;
+            }
+        }
+        let allowed_all = allowed_seen.join("\n");
+        assert!(
+            allowed_all.contains("t-allowed"),
+            "allow_a2a=true must forward allowed peer's live a2a.stream: {allowed_all}"
+        );
+        assert!(
+            !allowed_all.contains("t-blocked"),
+            "delivery_gate must drop blocked peer's live a2a.stream: {allowed_all}"
+        );
+
+        fwd_denied.abort();
+        fwd_allowed.abort();
+    }
+
+    #[tokio::test]
+    async fn retained_a2a_pushes_reach_ws_on_attach_and_after_lag() {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let peer = crate::identity::AgentKeypair::generate().expect("peer");
+        let push = |task: &str| {
+            crate::server::a2a_events::tests::push_from(
+                &state.broadcast_tx,
+                &state.a2a_tracker,
+                &peer,
+                task,
+                0,
+            );
+        };
+        push("detached");
+
+        let gate = Arc::new(std::sync::Mutex::new(GateState {
+            blocked: true,
+            waker: None,
+        }));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sink = GatedTestSink {
+            gate: Arc::clone(&gate),
+            sent: Arc::clone(&sent),
+        };
+        let set_blocked = |blocked: bool| {
+            let mut gate = gate.lock().unwrap();
+            gate.blocked = blocked;
+            if let Some(waker) = gate.waker.take() {
+                waker.wake();
+            }
+        };
+        let frames = || -> Vec<String> {
+            sent.lock()
+                .unwrap()
+                .iter()
+                .filter_map(|frame| match frame {
+                    axum::extract::ws::Message::Text(text) => {
+                        serde_json::from_str::<serde_json::Value>(text).ok()
+                    }
+                    _ => None,
+                })
+                .filter_map(|frame| match frame["type"].as_str()? {
+                    "a2a.push" => Some(frame["data"]["task_id"].as_str()?.to_string()),
+                    "resync" if frame["stream"] == "a2a" => Some("resync".to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let wait_for_frames = |count: usize| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while frames().len() < count {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out; frames {:?}",
+                    frames()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            frames()
+        };
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let slow_close = tokio_util::sync::CancellationToken::new();
+        let pending_resync = Arc::new(WsPendingResync::default());
+        let writer_slow_close = slow_close.clone();
+        let writer_pending_resync = Arc::clone(&pending_resync);
+        let writer = tokio::spawn(async move {
+            run_ws_writer(
+                &mut rx,
+                &mut sink,
+                &writer_slow_close,
+                WS_SLOW_CLOSE_FLUSH_BUDGET,
+                &writer_pending_resync,
+            )
+            .await;
+        });
+        let forwarder = spawn_navigation_forwarder(
+            &state,
+            state.broadcast_tx.subscribe(),
+            None,
+            tx,
+            Arc::new(WsOutboundStats::default()),
+            slow_close.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            true,
+            true,
+            Arc::new(std::sync::Mutex::new(HashSet::new())),
+            GrantDataGate::default(),
+            pending_resync,
+        )
+        .expect("spawn navigation forwarder");
+        set_blocked(false);
+        assert_eq!(wait_for_frames(1).await, ["detached"]);
+
+        set_blocked(true);
+        push("lagged-1");
+        push("lagged-2");
+        for i in 0..270u16 {
+            let _ = state.broadcast_tx.send(super::super::sse::SseEvent {
+                event_type: "test.noise".to_string(),
+                data: serde_json::json!({ "seq": i }),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        set_blocked(false);
+        wait_for_frames(4).await;
+        push("live");
+        assert_eq!(
+            wait_for_frames(5).await,
+            ["detached", "resync", "lagged-1", "lagged-2", "live"]
+        );
+        assert!(!slow_close.is_cancelled());
+        forwarder.abort();
+        writer.abort();
+    }
+
+    #[tokio::test]
+    async fn a2a_push_backfill_limit_counts_only_deliverable_pushes() {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let allowed = crate::identity::AgentKeypair::generate().expect("allowed");
+        let blocked = crate::identity::AgentKeypair::generate().expect("blocked");
+        let pushes = [
+            (&allowed, "a1"),
+            (&allowed, "a2"),
+            (&allowed, "a3"),
+            (&blocked, "b1"),
+            (&blocked, "b2"),
+        ];
+        for (sender, task) in pushes {
+            crate::server::a2a_events::tests::push_from(
+                &state.broadcast_tx,
+                &state.a2a_tracker,
+                sender,
+                task,
+                0,
+            );
+        }
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&blocked.agent_id(), crate::contacts::TrustLevel::Blocked);
+        let mut cursor = crate::server::a2a_events::A2aPushCursor::default();
+        let tasks: Vec<_> = cursor
+            .catch_up(&state, Some(2))
+            .await
+            .into_iter()
+            .map(|event| event.data["task_id"].clone())
+            .collect();
+        assert_eq!(tasks, ["a2", "a3"]);
+    }
+
+    #[tokio::test]
+    async fn slow_close_interrupts_a_blocked_a2a_push_replay() {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let peer = crate::identity::AgentKeypair::generate().expect("peer");
+        crate::server::a2a_events::tests::push_from(
+            &state.broadcast_tx,
+            &state.a2a_tracker,
+            &peer,
+            "t",
+            0,
+        );
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(WsOutbound::Pong).expect("fill the queue");
+        let slow_close = tokio_util::sync::CancellationToken::new();
+        let mut cursor = crate::server::a2a_events::A2aPushCursor::default();
+        let replay = feed_missed_a2a_pushes(&state, &mut cursor, &tx, &slow_close, true);
+        let close = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            slow_close.cancel();
+        };
+        let (fed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(replay, close)
+        })
+        .await
+        .expect("slow close must end the replay");
+        assert!(!fed);
+    }
+
+    #[tokio::test]
     async fn stranger_direct_and_join_requests_do_not_close_ws_on_full_queue() -> anyhow::Result<()>
     {
         let (state, _dir) = isolated_ws_test_state().await;
@@ -8172,6 +8612,7 @@ mod tests {
             slow_close.clone(),
             counted,
             show_visible,
+            true,
             true,
             seen_join,
             grant_data_gate,
@@ -8510,6 +8951,7 @@ mod tests {
             counted,
             show_visible,
             true,
+            true,
             seen_join,
             GrantDataGate::default(),
             Arc::clone(&pending_resync),
@@ -8777,7 +9219,7 @@ mod tests {
             ] {
                 let resync = loop {
                     let val = next_ws_json(ws).await;
-                    if val["type"] == "resync" {
+                    if val["type"] == "resync" && val["stream"] != "a2a" {
                         break val;
                     }
                 };
@@ -9203,6 +9645,9 @@ mod tests {
         ));
         assert!(!is_ws_passthrough_broadcast_type(
             super::super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT
+        ));
+        assert!(!is_ws_passthrough_broadcast_type(
+            super::super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT
         ));
         assert!(!is_ws_passthrough_broadcast_type(
             super::super::system_events::NETWORK_RESUME_EVENT
@@ -10071,6 +10516,157 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ws_a2a_wire_frames_and_events_require_the_durable_token() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use axum::routing::get;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+        use super::super::sse::tests::{a2a_push_wire_frame, whitespace_led_a2a_push_wire_frame};
+
+        let (state, _dir) = isolated_ws_test_state().await;
+        let sender = crate::identity::AgentKeypair::generate()?.agent_id();
+        let machine = crate::identity::MachineKeypair::generate()?.machine_id();
+        let sender_hex = hex::encode(sender.as_bytes());
+        let stored = [
+            a2a_push_wire_frame("stored-token"),
+            whitespace_led_a2a_push_wire_frame("stored-token"),
+        ];
+        let live = [
+            a2a_push_wire_frame("live-token"),
+            whitespace_led_a2a_push_wire_frame("live-token"),
+        ];
+        for (sent_at, payload) in (1_000..).zip(&stored) {
+            let mut row = dm_history_row(
+                &sender_hex,
+                sender_hex.clone(),
+                hex::encode(machine.as_bytes()),
+                "",
+                sent_at,
+            );
+            row.payload = payload.clone();
+            row.msg_id = crate::history::HistoryRecord::compute_msg_id(None, &row.payload);
+            state
+                .agent
+                .history()
+                .context("history")?
+                .store()
+                .insert(&row)?;
+        }
+
+        let app = axum::Router::new()
+            .route("/ws", get(ws_handler))
+            .route("/ws/direct", get(ws_direct_handler))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state),
+                crate::server::auth::auth_middleware,
+            ))
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        for durable in [false, true] {
+            for (path, direct, a2a_allowed) in [
+                ("/ws", false, durable),
+                (
+                    "/ws/direct?include_protocol=true&backfill=10",
+                    true,
+                    durable,
+                ),
+                ("/ws/direct?backfill=10", true, false),
+            ] {
+                let label = format!("{path}, durable={durable}");
+                let request = if durable {
+                    let mut request = format!("ws://{addr}{path}").into_client_request()?;
+                    request.headers_mut().insert(
+                        axum::http::header::AUTHORIZATION,
+                        axum::http::HeaderValue::from_str(&format!("Bearer {}", state.api_token))?,
+                    );
+                    request
+                } else {
+                    let separator = if direct { '&' } else { '?' };
+                    let session = state.sessions.issue();
+                    format!("ws://{addr}{path}{separator}token={session}").into_client_request()?
+                };
+                let (mut ws, _) = tokio_tungstenite::connect_async(request).await?;
+                assert_eq!(next_ws_json(&mut ws).await["type"], "connected", "{label}");
+
+                let mut wire = Vec::new();
+                if direct {
+                    loop {
+                        let frame = next_ws_json(&mut ws).await;
+                        if frame["type"] == "live" {
+                            break;
+                        }
+                        wire.push(frame);
+                    }
+                    for payload in live.iter().cloned().chain([b"chat".to_vec()]) {
+                        state
+                            .agent
+                            .direct_messaging()
+                            .handle_incoming(
+                                machine,
+                                sender,
+                                payload,
+                                true,
+                                Some(crate::trust::TrustDecision::Accept),
+                                None,
+                            )
+                            .await;
+                    }
+                    loop {
+                        let frame = next_ws_json(&mut ws).await;
+                        if frame["content_type"] == "chat" {
+                            break;
+                        }
+                        wire.push(frame);
+                    }
+                }
+                let wire: Vec<Vec<u8>> = wire
+                    .iter()
+                    .filter_map(|frame| frame["payload"].as_str())
+                    .map(|payload| BASE64.decode(payload))
+                    .collect::<Result<_, _>>()?;
+                let expected_wire = if a2a_allowed && direct {
+                    [stored.as_slice(), live.as_slice()].concat()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(wire, expected_wire, "{label}");
+
+                for event_type in [
+                    crate::server::a2a_events::A2A_STREAM_EVENT,
+                    crate::server::a2a_events::A2A_STREAM_END_EVENT,
+                    crate::server::a2a_events::A2A_PUSH_EVENT,
+                    "status",
+                ] {
+                    let _ = state.broadcast_tx.send(super::super::sse::SseEvent {
+                        event_type: event_type.to_string(),
+                        data: serde_json::json!({ "sender": sender_hex }),
+                    });
+                }
+                let mut events = Vec::new();
+                loop {
+                    let frame = next_ws_json(&mut ws).await;
+                    let event_type = frame["type"].as_str().context("frame type")?.to_string();
+                    if event_type == "status" {
+                        break;
+                    }
+                    events.push(event_type);
+                }
+                let expected_events: &[&str] = if a2a_allowed {
+                    &["a2a.stream", "a2a.stream_end", "a2a.push"]
+                } else {
+                    &[]
+                };
+                assert_eq!(events, expected_events, "{label}");
+            }
+        }
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ws_lagged_broadcast_emits_broadcast_and_group_join_request_resync(
     ) -> anyhow::Result<()> {
         let (state, _dir) = isolated_ws_test_state().await;
@@ -10082,6 +10678,14 @@ mod tests {
         let (mut ws_direct, _) =
             tokio_tungstenite::connect_async(format!("ws://{addr}/ws/direct")).await?;
         assert_eq!(next_ws_json(&mut ws_direct).await["type"], "connected");
+        let (mut ws_direct_protocol, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/ws/direct?include_protocol=true"
+        ))
+        .await?;
+        assert_eq!(
+            next_ws_json(&mut ws_direct_protocol).await["type"],
+            "connected"
+        );
 
         for i in 0..300u16 {
             let _ = state.broadcast_tx.send(super::super::sse::SseEvent {
@@ -10090,9 +10694,30 @@ mod tests {
             });
         }
 
-        for (label, ws) in [("/ws", &mut ws_general), ("/ws/direct", &mut ws_direct)] {
+        let without_a2a = HashSet::from(
+            [
+                "direct.request",
+                "group.join_request",
+                "grant.data_changed",
+                "direct_send",
+                "broadcast",
+            ]
+            .map(String::from),
+        );
+        let mut with_a2a = without_a2a.clone();
+        with_a2a.insert("a2a".to_string());
+
+        for (label, ws, expected) in [
+            ("/ws", &mut ws_general, &with_a2a),
+            ("/ws/direct", &mut ws_direct, &without_a2a),
+            (
+                "/ws/direct?include_protocol=true",
+                &mut ws_direct_protocol,
+                &with_a2a,
+            ),
+        ] {
             let mut streams = HashSet::new();
-            while streams.len() < 5 {
+            while streams.len() < expected.len() {
                 let val = next_ws_json(ws).await;
                 if val["type"] == "resync" {
                     if let Some(s) = val["stream"].as_str() {
@@ -10100,18 +10725,7 @@ mod tests {
                     }
                 }
             }
-            assert!(
-                streams.contains("group.join_request"),
-                "{label} missing group.join_request resync: {streams:?}"
-            );
-            assert!(
-                streams.contains("broadcast"),
-                "{label} missing broadcast resync: {streams:?}"
-            );
-            assert!(
-                streams.contains("grant.data_changed"),
-                "{label} missing grant.data_changed resync: {streams:?}"
-            );
+            assert_eq!(&streams, expected, "{label} resync streams");
         }
 
         state
@@ -10124,10 +10738,23 @@ mod tests {
                 }),
             })
             .expect("broadcast receiver");
-        for ws in [&mut ws_general, &mut ws_direct] {
+        for ws in [&mut ws_general, &mut ws_direct_protocol] {
             let frame = next_ws_json(ws).await;
             assert_eq!(frame["type"], "kv:changed");
             assert_eq!(frame["data"]["store_id"], "post-lag-store");
+        }
+        // The forwarder queues the a2a resync before any later broadcast, so
+        // reaching this event without one proves that it was withheld.
+        loop {
+            let frame = next_ws_json(&mut ws_direct).await;
+            if frame["type"] == "kv:changed" {
+                assert_eq!(frame["data"]["store_id"], "post-lag-store");
+                break;
+            }
+            assert!(
+                frame["type"] != "resync" || frame["stream"] != "a2a",
+                "/ws/direct sent an a2a resync without include_protocol: {frame}"
+            );
         }
 
         let _ = shutdown.send(());
@@ -10178,6 +10805,7 @@ mod tests {
             slow_close.clone(),
             Arc::clone(&counted),
             show_visible,
+            true,
             true,
             seen_join,
             GrantDataGate::default(),
@@ -10289,6 +10917,26 @@ mod tests {
         assert!(pending_resync.is_pending(ResyncStream::Broadcast));
         assert!(!slow_close.is_cancelled());
 
+        for i in 0..10u16 {
+            state
+                .broadcast_tx
+                .send(super::super::sse::SseEvent {
+                    event_type: super::super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT
+                        .to_string(),
+                    data: serde_json::json!({ "logical_id": format!("late-{i}"), "late": true }),
+                })
+                .expect("broadcast receiver");
+        }
+        let delivered_drop_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pending_resync.drops(ResyncStream::DirectSend) < 10 {
+            assert!(
+                tokio::time::Instant::now() < delivered_drop_deadline,
+                "timed out waiting for direct_send.delivered drops"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!slow_close.is_cancelled());
+
         let critical = [
             (
                 "file:complete",
@@ -10364,7 +11012,7 @@ mod tests {
             );
         }
         assert_eq!(count(serde_json::json!({ "type": "pong" })), 2);
-        for stream in ["group.join_request", "broadcast"] {
+        for stream in ["group.join_request", "direct_send", "broadcast"] {
             assert_eq!(
                 count(serde_json::json!({ "type": "resync", "stream": stream })),
                 1,

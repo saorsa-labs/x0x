@@ -5287,7 +5287,7 @@ function dmStateAllows(prev,next,fromHistory){
   if(!prev)return true;
   if(prev==='delivered'||next==='sending')return false;
   if(prev==='sending')return true;
-  if(prev==='pending_approval')return next==='delivered';
+  if(prev==='pending_approval')return next==='delivered'||next==='expired';
   if(prev==='failed')return !!fromHistory;
   if(prev==='expired')return next==='delivered';
   if(prev==='ack_unknown')return next==='delivered'||next==='pending_approval'||next==='expired'||(!!fromHistory&&next==='failed');

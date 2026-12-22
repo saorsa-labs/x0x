@@ -1112,7 +1112,7 @@ pub(crate) fn queue_outcome(
             "idempotency_conflict",
             "a report with this logical_id is already queued or sent to this device".to_string(),
         )),
-        EnqueueOutcome::Full => Err(refuse(
+        EnqueueOutcome::Full | EnqueueOutcome::RiderQuota => Err(refuse(
             StatusCode::TOO_MANY_REQUESTS,
             "outbox_full",
             "the durable send outbox is full for this device or daemon; retry later".to_string(),

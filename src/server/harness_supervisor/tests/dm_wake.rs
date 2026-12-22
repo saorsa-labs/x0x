@@ -266,6 +266,7 @@ fn signed_rider_dm_payload(
                 signature,
             },
         },
+        sent_at_ms: None,
     };
     serde_json::to_vec(&env).unwrap()
 }
@@ -287,6 +288,7 @@ fn signed_owner_rider_dm_payload(
             owner_user_id: hex::encode(owner.user_id().as_bytes()),
             daemon_agent_id: hex::encode(sender_daemon_kp.agent_id().as_bytes()),
         },
+        sent_at_ms: None,
     };
     x0x::dm::encode_owner_rider_dm_envelope(&env).unwrap()
 }
@@ -5852,4 +5854,174 @@ async fn released_wakes_are_drained_when_no_harness_has_auto_wake() {
     }
     rig.wait_parked(&run, 0).await;
     run.stop().await;
+}
+
+#[test]
+fn queued_rider_dm_wire_sent_at_ms_suppresses_stale_wake_and_wakes_when_fresh() {
+    use tracing_subscriber::prelude::*;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let capture = AuditEventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+
+    tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let rig = DmWakeRig::new().await;
+            let peer = rig.foreign_peer();
+            rig.announce_and_bind(&peer).await;
+            rig.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+
+            let harnesses_path = rig.dir.path().join("queued-sent-at.json");
+            let mut reg = HarnessRegistry::load(harnesses_path).await;
+            reg.upsert(rig.claude_entry()).await.unwrap();
+            let registry = Arc::new(Mutex::new(reg));
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let exec = Arc::new(DmProdRecordedExecutor::new(Arc::clone(&rig.state)));
+            let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+                history_store: Arc::clone(&rig.history),
+                rider_inbox: Arc::clone(&rig.inbox),
+                local_agent_hex: rig.local_hex(),
+                registry: Arc::clone(&registry),
+                wake_tx: rig.state.rider_wake_tx.clone(),
+                shutdown_rx,
+                executor: exec.clone(),
+                queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+                busy_retry_deadline: Duration::from_secs(5),
+                busy_retry_poll: Duration::from_millis(25),
+                event_tx: tokio::sync::broadcast::channel(16).0,
+                manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
+            }));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let sender_sub = AgentKeypair::generate().unwrap();
+            let now_ms = x0x::dm::now_unix_ms();
+
+            let stale_authored_ms = now_ms - DM_WAKE_MAX_AGE_MS - 120_000;
+            let mut stale_env: crate::server::routes::rider::RiderDmEnvelope =
+                serde_json::from_slice(&signed_rider_dm_payload(
+                    &peer.user,
+                    &peer.daemon_hex,
+                    &sender_sub,
+                    &rig.claude_sub_hex,
+                    "queued while offline for 17m",
+                ))
+                .unwrap();
+            stale_env.sent_at_ms = Some(stale_authored_ms);
+            let stale_payload = serde_json::to_vec(&stale_env).unwrap();
+            let stale_rec = x0x::dm_inbox::tests::build_inbound_dm_history_record_for_test(
+                &peer.daemon_kp,
+                peer.machine_id,
+                [0x51; 16],
+                now_ms,
+                &stale_payload,
+            );
+            assert_eq!(
+                stale_rec.sent_at_ms,
+                i64::try_from(stale_authored_ms).unwrap(),
+                "inbound history ingest must use inner wire sent_at_ms over fresh retry outer timestamp"
+            );
+            rig.history.insert(&stale_rec).unwrap();
+            let stale_row_id = rig
+                .history
+                .query(&HistoryQuery {
+                    scope: Some(Scope::Dm(peer.daemon_hex.clone())),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .unwrap()
+                .into_iter()
+                .find(|r| r.record.msg_id == stale_rec.msg_id)
+                .unwrap()
+                .id;
+
+            tracing::callsite::rebuild_interest_cache();
+            let _ = rig.state.rider_wake_tx.send(());
+            wait_for_cursor(&registry, stale_row_id).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert!(
+                exec.recorded.wakes.lock().unwrap().is_empty(),
+                "stale queued DM (>15 min) must not wake harness"
+            );
+
+            let claude_actor =
+                issue_claude_rider_actor_at(&rig, unix_now_secs().saturating_sub(1_800), 7_200)
+                    .await;
+            let unread_after_stale = fetch_unread_inbox_items(&rig, &claude_actor).await;
+            assert_eq!(
+                unread_after_stale
+                    .iter()
+                    .map(decode_item_body)
+                    .collect::<Vec<_>>(),
+                vec!["queued while offline for 17m".to_string()],
+                "stale queued DM must still be delivered unread to /rider/inbox"
+            );
+            assert_eq!(
+                unread_after_stale[0]["sent_at_ms"].as_i64(),
+                Some(i64::try_from(stale_authored_ms).unwrap())
+            );
+
+            let fresh_authored_ms = now_ms - 120_000;
+            let mut fresh_env: crate::server::routes::rider::RiderDmEnvelope =
+                serde_json::from_slice(&signed_rider_dm_payload(
+                    &peer.user,
+                    &peer.daemon_hex,
+                    &sender_sub,
+                    &rig.claude_sub_hex,
+                    "queued while offline for 2m",
+                ))
+                .unwrap();
+            fresh_env.sent_at_ms = Some(fresh_authored_ms);
+            let fresh_payload = serde_json::to_vec(&fresh_env).unwrap();
+            let fresh_rec = x0x::dm_inbox::tests::build_inbound_dm_history_record_for_test(
+                &peer.daemon_kp,
+                peer.machine_id,
+                [0x52; 16],
+                now_ms,
+                &fresh_payload,
+            );
+            assert_eq!(
+                fresh_rec.sent_at_ms,
+                i64::try_from(fresh_authored_ms).unwrap()
+            );
+            rig.history.insert(&fresh_rec).unwrap();
+            let fresh_row_id = rig
+                .history
+                .query(&HistoryQuery {
+                    scope: Some(Scope::Dm(peer.daemon_hex.clone())),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .unwrap()
+                .into_iter()
+                .find(|r| r.record.msg_id == fresh_rec.msg_id)
+                .unwrap()
+                .id;
+
+            let _ = rig.state.rider_wake_tx.send(());
+            wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
+            wait_for_cursor(&registry, fresh_row_id).await;
+
+            let jobs = exec.jobs.lock().unwrap().clone();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].body, "queued while offline for 2m");
+
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    });
+
+    let events = capture.events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.get("outcome").map(String::as_str) == Some("stale_dm")
+                && e.get("channel").map(String::as_str) == Some("dm")),
+        "expected stale_dm audit event for >15 min queued DM"
+    );
 }

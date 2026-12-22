@@ -9,7 +9,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -18,7 +19,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-use crate::identity::AgentId;
+use crate::dm::DmDurableBindingDigest;
+use crate::identity::{AgentId, MachineId};
 
 /// Pre-decrypt stranger DM rate limit: per-sender refill (tokens/min).
 pub const STRANGER_DM_PER_SENDER_PER_MIN: f64 = 10.0;
@@ -311,6 +313,10 @@ pub const MAX_PER_OWNER_REQUESTS: usize = 64;
 pub const MAX_REQUEST_PAYLOAD_BYTES: usize = 64 * 1024;
 /// Pending request lifetime: 7 days in milliseconds.
 pub const REQUEST_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Maximum owed late ACKs retained (oldest dropped first).
+pub(crate) const MAX_OWED_LATE_ACKS: usize = 1_024;
+/// Maximum owed late ACKs retained per sender agent (oldest dropped first).
+pub(crate) const MAX_OWED_LATE_ACKS_PER_SENDER: usize = 64;
 /// Maximum UTF-8 byte length for the summary preview returned by `GET /direct/requests`.
 pub const PREVIEW_MAX_BYTES: usize = 256;
 
@@ -338,6 +344,20 @@ CREATE INDEX IF NOT EXISTS idx_dm_requests_owner
     ON dm_requests (sender_user_id, received_at_ms);
 CREATE INDEX IF NOT EXISTS idx_dm_requests_expires
     ON dm_requests (expires_at_ms);
+CREATE TABLE IF NOT EXISTS owed_late_acks (
+    sender_agent_id TEXT NOT NULL,
+    request_id BLOB NOT NULL,
+    sender_machine_id TEXT NOT NULL,
+    protocol_version INTEGER NOT NULL,
+    binding BLOB NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    connected_publishes INTEGER NOT NULL DEFAULT 0,
+    last_attempt_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (sender_agent_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_owed_late_acks_machine
+    ON owed_late_acks (sender_machine_id);
 ";
 
 /// Input payload for inserting a pending DM request.
@@ -372,6 +392,36 @@ pub struct DmRequestEntry {
     pub protocol_version: u16,
 }
 
+/// A late `Accepted` ACK owed to the sender of an approved request. The wire
+/// has no receipt for an ACK, so the row stays until it expires, or until
+/// enough publications went out over a live connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwedLateAck {
+    pub(crate) sender_agent_id: AgentId,
+    pub(crate) sender_machine_id: MachineId,
+    pub(crate) request_id: [u8; 16],
+    pub(crate) protocol_version: u16,
+    pub(crate) binding: DmDurableBindingDigest,
+    pub(crate) expires_at_ms: u64,
+    pub(crate) attempts: u32,
+    pub(crate) connected_publishes: u32,
+    pub(crate) last_attempt_ms: u64,
+}
+
+/// Whose owed late ACKs to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwedAckPeer {
+    Agent(AgentId),
+    Machine(MachineId),
+}
+
+/// A wake that came inside a sender's retry delay, held for the next tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeferredOwedAck {
+    pub(crate) due_ms: u64,
+    pub(crate) reconnected: bool,
+}
+
 /// Metadata + bounded UTF-8 preview returned by `GET /direct/requests`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DmRequestSummary {
@@ -401,12 +451,21 @@ impl DmRequestEntry {
             origin_authenticated: self.origin_authenticated,
             content_type: self.content_type.clone(),
             payload_bytes: self.payload.len(),
-            preview: utf8_preview(&self.payload, PREVIEW_MAX_BYTES),
+            preview: request_preview(&self.payload),
             received_at_ms: self.received_at_ms,
             expires_at_ms: self.expires_at_ms,
             protocol_version: self.protocol_version,
         }
     }
+}
+
+/// Summaries reach browser session tokens, so an `a2a/1` envelope gets no
+/// preview.
+fn request_preview(payload: &[u8]) -> Option<String> {
+    if crate::history::classify::is_a2a_dm_payload(payload) {
+        return None;
+    }
+    utf8_preview(payload, PREVIEW_MAX_BYTES)
 }
 
 fn utf8_preview(payload: &[u8], max_bytes: usize) -> Option<String> {
@@ -438,6 +497,9 @@ pub enum EnqueueOutcome {
 pub struct DmRequestsStore {
     conn: Mutex<Connection>,
     inserted_tx: broadcast::Sender<DmRequestSummary>,
+    /// Rows in `owed_late_acks`, so a wake with nothing owed runs no query.
+    owed_count: AtomicUsize,
+    owed_deferred: Mutex<HashMap<AgentId, DeferredOwedAck>>,
     #[cfg(test)]
     fail_writes: AtomicBool,
 }
@@ -478,9 +540,12 @@ impl DmRequestsStore {
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| format!("init dm_requests.db schema: {e}"))?;
         let (inserted_tx, _) = broadcast::channel(256);
+        let owed_count = query_count(&conn, "SELECT COUNT(*) FROM owed_late_acks", [])?;
         Ok(Self {
             conn: Mutex::new(conn),
             inserted_tx,
+            owed_count: AtomicUsize::new(owed_count),
+            owed_deferred: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fail_writes: AtomicBool::new(false),
         })
@@ -496,9 +561,12 @@ impl DmRequestsStore {
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| format!("init in-memory dm_requests schema: {e}"))?;
         let (inserted_tx, _) = broadcast::channel(256);
+        let owed_count = query_count(&conn, "SELECT COUNT(*) FROM owed_late_acks", [])?;
         Ok(Self {
             conn: Mutex::new(conn),
             inserted_tx,
+            owed_count: AtomicUsize::new(owed_count),
+            owed_deferred: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fail_writes: AtomicBool::new(false),
         })
@@ -683,7 +751,7 @@ impl DmRequestsStore {
             origin_authenticated: req.origin_authenticated,
             content_type: req.content_type,
             payload_bytes: req.payload.len(),
-            preview: utf8_preview(&req.payload, PREVIEW_MAX_BYTES),
+            preview: request_preview(&req.payload),
             received_at_ms,
             expires_at_ms,
             protocol_version: req.protocol_version,
@@ -1051,7 +1119,8 @@ impl DmRequestsStore {
         Ok(existing)
     }
 
-    /// Delete every pending request from `sender_agent_id` (used when blocking).
+    /// Delete every pending request from, and every late ACK owed to,
+    /// `sender_agent_id` (used when blocking). Returns the requests removed.
     ///
     /// # Errors
     /// Returns an error if the SQLite delete fails.
@@ -1061,13 +1130,188 @@ impl DmRequestsStore {
             .lock()
             .map_err(|_| "dm_requests mutex poisoned".to_string())?;
         conn.execute(
+            "DELETE FROM owed_late_acks WHERE sender_agent_id = ?1",
+            params![sender_agent_id],
+        )
+        .map_err(|e| format!("delete_for_sender owed_late_acks: {e}"))?;
+        self.refresh_owed_count(&conn)?;
+        conn.execute(
             "DELETE FROM dm_requests WHERE sender_agent_id = ?1",
             params![sender_agent_id],
         )
         .map_err(|e| format!("delete_for_sender dm_requests: {e}"))
     }
 
-    /// Delete expired rows (`expires_at_ms <= now_ms`) and return the count removed.
+    fn refresh_owed_count(&self, conn: &Connection) -> Result<(), String> {
+        let count = query_count(conn, "SELECT COUNT(*) FROM owed_late_acks", [])?;
+        self.owed_count.store(count, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn has_owed_late_acks(&self) -> bool {
+        self.owed_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Persist a late ACK owed to `ack.sender_agent_id`, dropping the oldest
+    /// rows past the per-sender and total caps.
+    pub(crate) fn record_owed_late_ack(
+        &self,
+        ack: &OwedLateAck,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin owed_late_acks tx: {e}"))?;
+        let sender = hex::encode(ack.sender_agent_id.0);
+        tx.execute(
+            "DELETE FROM owed_late_acks WHERE expires_at_ms <= ?1",
+            params![u64_to_i64(now_ms)],
+        )
+        .map_err(|e| format!("sweep owed_late_acks: {e}"))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO owed_late_acks (
+                sender_agent_id, request_id, sender_machine_id, protocol_version,
+                binding, expires_at_ms, attempts, connected_publishes, last_attempt_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                &sender,
+                ack.request_id.as_slice(),
+                hex::encode(ack.sender_machine_id.0),
+                i64::from(ack.protocol_version),
+                ack.binding.as_bytes().as_slice(),
+                u64_to_i64(ack.expires_at_ms),
+                i64::from(ack.attempts),
+                i64::from(ack.connected_publishes),
+                u64_to_i64(ack.last_attempt_ms),
+            ],
+        )
+        .map_err(|e| format!("insert owed_late_ack: {e}"))?;
+        tx.execute(
+            "DELETE FROM owed_late_acks WHERE rowid IN (
+                SELECT rowid FROM owed_late_acks WHERE sender_agent_id = ?1
+                ORDER BY rowid DESC LIMIT -1 OFFSET ?2)",
+            params![&sender, usize_to_i64(MAX_OWED_LATE_ACKS_PER_SENDER)],
+        )
+        .map_err(|e| format!("cap owed_late_acks per sender: {e}"))?;
+        tx.execute(
+            "DELETE FROM owed_late_acks WHERE rowid IN (
+                SELECT rowid FROM owed_late_acks ORDER BY rowid DESC LIMIT -1 OFFSET ?1)",
+            params![usize_to_i64(MAX_OWED_LATE_ACKS)],
+        )
+        .map_err(|e| format!("cap owed_late_acks: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit owed_late_acks tx: {e}"))?;
+        self.refresh_owed_count(&conn)
+    }
+
+    /// The unexpired late ACKs owed to `peer`, oldest first.
+    pub(crate) fn owed_late_acks_for(
+        &self,
+        peer: OwedAckPeer,
+        now_ms: u64,
+    ) -> Result<Vec<OwedLateAck>, String> {
+        let (column, id) = match peer {
+            OwedAckPeer::Agent(agent) => ("sender_agent_id", hex::encode(agent.0)),
+            OwedAckPeer::Machine(machine) => ("sender_machine_id", hex::encode(machine.0)),
+        };
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "SELECT sender_agent_id, sender_machine_id, request_id, protocol_version,
+                        binding, expires_at_ms, attempts, connected_publishes, last_attempt_ms
+                 FROM owed_late_acks WHERE {column} = ?1 AND expires_at_ms > ?2
+                 ORDER BY rowid ASC"
+            ))
+            .map_err(|e| format!("prepare owed_late_acks: {e}"))?;
+        let rows = stmt
+            .query_map(params![id, u64_to_i64(now_ms)], row_to_owed_late_ack)
+            .map_err(|e| format!("query owed_late_acks: {e}"))?;
+        rows.filter_map(Result::transpose)
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("read owed_late_acks: {e}"))
+    }
+
+    /// Store the publication counters of `ack`. Changes nothing when the row
+    /// is gone.
+    pub(crate) fn update_owed_late_ack(&self, ack: &OwedLateAck) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        conn.execute(
+            "UPDATE owed_late_acks
+             SET attempts = ?1, connected_publishes = ?2, last_attempt_ms = ?3
+             WHERE sender_agent_id = ?4 AND request_id = ?5",
+            params![
+                i64::from(ack.attempts),
+                i64::from(ack.connected_publishes),
+                u64_to_i64(ack.last_attempt_ms),
+                hex::encode(ack.sender_agent_id.0),
+                ack.request_id.as_slice(),
+            ],
+        )
+        .map_err(|e| format!("update owed_late_ack: {e}"))?;
+        Ok(())
+    }
+
+    pub(crate) fn forget_owed_late_ack(&self, ack: &OwedLateAck) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        conn.execute(
+            "DELETE FROM owed_late_acks WHERE sender_agent_id = ?1 AND request_id = ?2",
+            params![
+                hex::encode(ack.sender_agent_id.0),
+                ack.request_id.as_slice()
+            ],
+        )
+        .map_err(|e| format!("delete owed_late_ack: {e}"))?;
+        self.refresh_owed_count(&conn)
+    }
+
+    /// Keep one deferred wake for `sender`: the earliest due time wins.
+    pub(crate) fn defer_owed_late_acks(&self, sender: AgentId, wake: DeferredOwedAck) {
+        let mut deferred = self
+            .owed_deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        deferred
+            .entry(sender)
+            .and_modify(|held| {
+                held.due_ms = held.due_ms.min(wake.due_ms);
+                held.reconnected |= wake.reconnected;
+            })
+            .or_insert(wake);
+    }
+
+    /// Remove and return the deferred wakes due at `now_ms`, with whether
+    /// each came from a reconnect.
+    pub(crate) fn take_due_owed_wakes(&self, now_ms: u64) -> Vec<(AgentId, bool)> {
+        let mut deferred = self
+            .owed_deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let due: Vec<(AgentId, bool)> = deferred
+            .iter()
+            .filter(|(_, wake)| wake.due_ms <= now_ms)
+            .map(|(sender, wake)| (*sender, wake.reconnected))
+            .collect();
+        for (sender, _) in &due {
+            deferred.remove(sender);
+        }
+        due
+    }
+
+    /// Delete expired requests and owed late ACKs (`expires_at_ms <= now_ms`)
+    /// and return the count of requests removed.
     ///
     /// # Errors
     /// Returns an error if the SQLite delete fails.
@@ -1076,6 +1320,12 @@ impl DmRequestsStore {
             .conn
             .lock()
             .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        conn.execute(
+            "DELETE FROM owed_late_acks WHERE expires_at_ms <= ?1",
+            params![u64_to_i64(now_ms)],
+        )
+        .map_err(|e| format!("sweep_expired owed_late_acks: {e}"))?;
+        self.refresh_owed_count(&conn)?;
         conn.execute(
             "DELETE FROM dm_requests WHERE expires_at_ms <= ?1",
             params![u64_to_i64(now_ms)],
@@ -1139,7 +1389,38 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<DmRequestEntry> {
     })
 }
 
+/// `None` for a row whose ids or binding do not decode.
+fn row_to_owed_late_ack(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<OwedLateAck>> {
+    fn id32(text: &str) -> Option<[u8; 32]> {
+        hex::decode(text).ok()?.try_into().ok()
+    }
+    let agent = id32(&row.get::<_, String>(0)?);
+    let machine = id32(&row.get::<_, String>(1)?);
+    let request_id = <[u8; 16]>::try_from(row.get::<_, Vec<u8>>(2)?).ok();
+    let binding = <[u8; 32]>::try_from(row.get::<_, Vec<u8>>(4)?).ok();
+    let (Some(agent), Some(machine), Some(request_id), Some(binding)) =
+        (agent, machine, request_id, binding)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(OwedLateAck {
+        sender_agent_id: AgentId(agent),
+        sender_machine_id: MachineId(machine),
+        request_id,
+        protocol_version: u16::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+        binding: DmDurableBindingDigest::from_bytes(binding),
+        expires_at_ms: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+        attempts: u32::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+        connected_publishes: u32::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+        last_attempt_ms: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+    }))
+}
+
 fn u64_to_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn usize_to_i64(v: usize) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
@@ -1170,6 +1451,88 @@ mod tests {
             received_at_ms: now_ms,
             protocol_version: 2,
         }
+    }
+
+    fn owed(sender: u8, request: u32, expires_at_ms: u64) -> OwedLateAck {
+        let mut request_id = [0u8; 16];
+        request_id[..4].copy_from_slice(&request.to_be_bytes());
+        OwedLateAck {
+            sender_agent_id: AgentId([sender; 32]),
+            sender_machine_id: MachineId([sender.wrapping_add(1); 32]),
+            request_id,
+            protocol_version: 2,
+            binding: DmDurableBindingDigest::accepted(2, &request.to_be_bytes()),
+            expires_at_ms,
+            attempts: 0,
+            connected_publishes: 0,
+            last_attempt_ms: 0,
+        }
+    }
+
+    #[test]
+    fn owed_late_acks_survive_reopen_expire_and_go_with_a_blocked_sender() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(DM_REQUESTS_DB_FILE);
+        let mut first = owed(1, 1, 5_000);
+        {
+            let store = DmRequestsStore::open(&path).expect("open");
+            assert!(!store.has_owed_late_acks());
+            store.record_owed_late_ack(&first, 1_000).expect("record");
+            store
+                .record_owed_late_ack(&owed(2, 2, 9_000), 1_000)
+                .expect("record");
+            first.attempts = 3;
+            first.connected_publishes = 1;
+            first.last_attempt_ms = 1_500;
+            store.update_owed_late_ack(&first).expect("update");
+        }
+        let store = DmRequestsStore::open(&path).expect("reopen");
+        assert!(store.has_owed_late_acks());
+        for peer in [
+            OwedAckPeer::Agent(first.sender_agent_id),
+            OwedAckPeer::Machine(first.sender_machine_id),
+        ] {
+            assert_eq!(
+                store.owed_late_acks_for(peer, 2_000).expect("read"),
+                vec![first.clone()]
+            );
+            assert!(store
+                .owed_late_acks_for(peer, 5_000)
+                .expect("read")
+                .is_empty());
+        }
+        store.sweep_expired(5_000).expect("sweep");
+        assert!(store.has_owed_late_acks());
+        store
+            .delete_for_sender(&hex::encode([2u8; 32]))
+            .expect("block purge");
+        assert!(!store.has_owed_late_acks());
+    }
+
+    #[test]
+    fn owed_late_acks_drop_the_oldest_past_the_sender_cap() {
+        let store = DmRequestsStore::open_in_memory().expect("open");
+        let cap = u32::try_from(MAX_OWED_LATE_ACKS_PER_SENDER).expect("cap");
+        store
+            .record_owed_late_ack(&owed(9, 0, 5_000), 1_000)
+            .expect("other sender");
+        for request in 0..=cap {
+            store
+                .record_owed_late_ack(&owed(1, request, 5_000), 1_000)
+                .expect("record");
+        }
+        let rows = store
+            .owed_late_acks_for(OwedAckPeer::Agent(AgentId([1; 32])), 1_000)
+            .expect("read");
+        assert_eq!(rows.len(), MAX_OWED_LATE_ACKS_PER_SENDER);
+        assert_eq!(rows[0], owed(1, 1, 5_000));
+        assert_eq!(
+            store
+                .owed_late_acks_for(OwedAckPeer::Agent(AgentId([9; 32])), 1_000)
+                .expect("read")
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -1537,6 +1900,26 @@ mod tests {
             .expect("list b");
         assert_eq!(remaining_b.len(), 1);
         assert_eq!(remaining_b[0].payload, b"hello-2-4");
+    }
+
+    #[test]
+    fn a2a_requests_have_no_preview() {
+        let store = DmRequestsStore::open_in_memory().expect("open");
+        let mut rx = store.subscribe();
+        let now = 1_700_000_000_000;
+        let frame = br#"{"x0xBinding":"a2a/1","corrId":"p1","kind":"push","jsonrpc":{"token":"push-secret"}}"#;
+        for (seq, whitespace) in [(1, ""), (2, " \n\t\r")] {
+            let mut req = sample_req(7, 7, seq, now);
+            req.payload = [whitespace.as_bytes(), frame].concat();
+            store.enqueue(req, now).expect("enqueue");
+            assert_eq!(rx.try_recv().expect("inserted event").preview, None);
+        }
+
+        let listed = store.list(None, None, 10, now).expect("list");
+        assert_eq!(listed.len(), 2);
+        for request in listed {
+            assert_eq!(request.to_summary().preview, None);
+        }
     }
 
     #[test]

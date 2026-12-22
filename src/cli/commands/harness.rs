@@ -5453,6 +5453,9 @@ pub async fn dm(
     daemon_agent_id: &str,
     target_sub_agent_id: &str,
     message: &[String],
+    logical_id: Option<&str>,
+    deliver_until_ms: Option<u64>,
+    queue_on_ack_timeout_ms: Option<u64>,
     format: OutputFormat,
 ) -> Result<()> {
     let mut rc = RiderClient::open(instance, api_override, from_label)?;
@@ -5474,16 +5477,21 @@ pub async fn dm(
         eprintln!("{warning}");
     }
     let body = format_dm_body(rc.label(), &resolved.message, auto_reply);
-    let mut resp = rc
-        .post_json(
-            "/rider/dm/send",
-            &serde_json::json!({
-                "daemon_agent_id": resolved.daemon_agent_id,
-                "target_sub_agent_id": resolved.target_sub_agent_id,
-                "body": body,
-            }),
-        )
-        .await?;
+    let mut payload = serde_json::json!({
+        "daemon_agent_id": resolved.daemon_agent_id,
+        "target_sub_agent_id": resolved.target_sub_agent_id,
+        "body": body,
+    });
+    if let Some(lid) = logical_id {
+        payload["logical_id"] = serde_json::json!(lid);
+    }
+    if let Some(until_ms) = deliver_until_ms {
+        payload["deliver_until_ms"] = serde_json::json!(until_ms);
+    }
+    if let Some(horizon_ms) = queue_on_ack_timeout_ms {
+        payload["queue_on_ack_timeout_ms"] = serde_json::json!(horizon_ms);
+    }
+    let mut resp = rc.post_json("/rider/dm/send", &payload).await?;
     if let Some(map) = resp.as_object_mut() {
         if let Some(label) = &resolved.resolved_label {
             map.insert(
@@ -5506,10 +5514,24 @@ pub async fn dm(
                 .as_deref()
                 .map(|l| format!("{l} ({})", resolved.target_sub_agent_id))
                 .unwrap_or_else(|| resolved.target_sub_agent_id.clone());
-            println!(
-                "Daemon accepted rider DM for {target_desc} via daemon {} (appears in receiver inbox once receiver verifies sender's owner)",
-                resolved.daemon_agent_id
-            );
+            if resp["outcome"] == "queued" {
+                let lid = resp["logical_id"].as_str().unwrap_or("");
+                let until = resp["deliver_until_ms"].as_u64().unwrap_or(0);
+                println!(
+                    "Queued rider DM for {target_desc} via daemon {} in durable outbox (logical_id={lid}, deliver_until_ms={until})",
+                    resolved.daemon_agent_id
+                );
+                if resp["events_path"].is_string() {
+                    println!(
+                        "The outcome is pushed as a direct_send.* event on `x0x harness events --as {from_label}`"
+                    );
+                }
+            } else {
+                println!(
+                    "Daemon accepted rider DM for {target_desc} via daemon {} (appears in receiver inbox once receiver verifies sender's owner)",
+                    resolved.daemon_agent_id
+                );
+            }
         }
     }
     Ok(())

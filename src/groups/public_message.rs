@@ -507,6 +507,24 @@ pub(crate) fn verify_rider_provenance_owner(
     Ok((certified_sub, certifying_user))
 }
 
+/// Whether `delegation` or its certificate has expired at `now_unix`. `false`
+/// when either does not parse: [`verify_rider_provenance`] refuses those.
+pub(crate) fn rider_delegation_expired(delegation: &RiderDelegation, now_unix: u64) -> bool {
+    use base64::Engine as _;
+    let decode = |b64: &str| base64::engine::general_purpose::STANDARD.decode(b64).ok();
+    let claim_expired = decode(&delegation.payload_b64)
+        .and_then(|payload| {
+            parse_rider_delegation_v2(&payload)
+                .map(|v2| v2.not_after)
+                .or_else(|| parse_rider_delegation(&payload).map(|v1| v1.not_after))
+        })
+        .is_some_and(|not_after| now_unix >= not_after);
+    claim_expired
+        || decode(&delegation.cert_b64)
+            .and_then(|bytes| crate::identity::AgentCertificate::from_storage_bytes(&bytes).ok())
+            .is_some_and(|cert| cert.is_expired(now_unix))
+}
+
 /// Harness-side helper for the delegation flow (review r3): builds the
 /// canonical capability bytes binding this keypair's agent id to
 /// `daemon_agent_id` for `scopes` until `not_after`, and signs them

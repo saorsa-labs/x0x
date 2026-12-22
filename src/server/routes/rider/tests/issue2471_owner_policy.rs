@@ -20,6 +20,8 @@ use x0x::identity::{
     AgentCertificate, AgentId, AgentKeypair, MachineId, MachineKeypair, UserKeypair,
 };
 
+mod rider_dm_outbox;
+
 fn clone_user(user: &UserKeypair) -> UserKeypair {
     let (public, secret) = user.to_bytes();
     UserKeypair::from_bytes(&public, &secret).unwrap()
@@ -114,14 +116,17 @@ impl Local {
 
     /// Enrol a rider with the inbox and DM scopes, certified by the owner.
     async fn rider(&self) -> LocalRider {
-        let sub = AgentKeypair::generate().unwrap();
+        self.rider_as(&AgentKeypair::generate().unwrap()).await
+    }
+
+    async fn rider_as(&self, sub: &AgentKeypair) -> LocalRider {
         let sub_hex = hex::encode(sub.agent_id().as_bytes());
         let scopes: Vec<String> = ["inbox:read", "dm:read", "dm:send"]
             .into_iter()
             .map(str::to_string)
             .collect();
         let now = unix_now_secs();
-        let delegation = delegation_for(&self.owner, &sub, &self.hex(), now);
+        let delegation = delegation_for(&self.owner, sub, &self.hex(), now);
         let (_token, record) = self
             .state
             .rider_tokens
@@ -446,6 +451,7 @@ impl Local {
                 daemon_agent_id: daemon_hex.to_string(),
                 target_sub_agent_id: target_sub.to_string(),
                 body: body.to_string(),
+                ..Default::default()
             }),
         )
         .await;
@@ -507,6 +513,7 @@ fn rider_dm_from(
             scope: format!("dm:{target_sub}"),
             delegation: delegation_for(certifier, &sub, &remote.hex(), unix_now_secs()),
         },
+        sent_at_ms: None,
     };
     (serde_json::to_vec(&envelope).unwrap(), sub_hex)
 }
@@ -834,7 +841,7 @@ async fn rider_dm_send_skips_raw_quic_for_connected_gossip_ready_peer() {
     assert!(local.state.agent.capability_store().insert(
         studio.id(),
         studio.machine,
-        x0x::dm::DmCapabilities::v1_gossip_ready(kem.public_bytes),
+        x0x::dm::DmCapabilities::v3_durable_gossip_ready(kem.public_bytes),
         x0x::dm::now_unix_ms(),
     ));
 
@@ -849,11 +856,34 @@ async fn rider_dm_send_skips_raw_quic_for_connected_gossip_ready_peer() {
             .is_empty(),
         "rider_dm_send must skip raw QUIC when a gossip-ready advert is cached; response={status} {body}"
     );
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-    let err = body["error"].as_str().unwrap_or("");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["outcome"], "queued", "{body}");
+    assert_eq!(
+        body["queued_after"], "local_gossip_unavailable",
+        "expected rider_dm_send to enter the gossip-inbox branch and queue on retryable gossip unavailability: {body}"
+    );
+
+    let unqueued_resp = rider_dm_send(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Json(RiderDmSendRequest {
+            daemon_agent_id: studio.hex(),
+            target_sub_agent_id: "ab".repeat(32),
+            body: "ok-no-queue".to_string(),
+            queue_on_ack_timeout_ms: Some(0),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(unqueued_resp.status(), StatusCode::BAD_GATEWAY);
+    let unqueued_bytes = axum::body::to_bytes(unqueued_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let unqueued_body: serde_json::Value = serde_json::from_slice(&unqueued_bytes).unwrap();
+    let err = unqueued_body["error"].as_str().unwrap_or("");
     assert!(
         err.contains("no gossip runtime configured"),
-        "expected rider_dm_send to enter the gossip-inbox branch: {body}"
+        "expected rider_dm_send opt-out to surface gossip-inbox branch error: {unqueued_body}"
     );
 
     let receipt = local
@@ -1965,7 +1995,7 @@ async fn received_dm_grant_admits_outbound_rider_dm_and_leaves_inbound_unchanged
     );
 
     // End-to-end POST /rider/dm/send forwards target_sub_agent_id into policy:
-    // - covered daemon admits both listed and unlisted riders (clearing 403 -> 502);
+    // - covered daemon admits both listed and unlisted riders (clearing 403 -> 202 queued);
     // - blocked target_sub_agent_id on the covered daemon denies with 403 target_blocked;
     // - uncovered daemon on the same grantor denies with 403 target_not_allowed.
     let rider = local.rider().await;
@@ -1986,7 +2016,8 @@ async fn received_dm_grant_admits_outbound_rider_dm_and_leaves_inbound_unchanged
             "hello grantor",
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["outcome"], "queued", "{body}");
     let (status, body) = local
         .send(
             &rider,
@@ -1995,7 +2026,8 @@ async fn received_dm_grant_admits_outbound_rider_dm_and_leaves_inbound_unchanged
             "hello unlisted rider",
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["outcome"], "queued", "{body}");
     let (status, body) = local
         .send(
             &rider,
@@ -2884,4 +2916,320 @@ async fn received_dm_grant_wire_ingestion_contact_gate_and_restart_persistence()
         .await;
     assert_eq!(local.refusal(&known_daemon).await, not_allowed);
     assert_eq!(local.refusal(&known_second_daemon).await, not_allowed);
+}
+
+#[tokio::test]
+async fn rider_dm_offline_queues_202_preserves_idempotency_original_sent_at_expiry_and_policy() {
+    use crate::server::routes::direct::{direct_receipt, DirectReceiptGetQuery};
+    use crate::server::routes::direct_outbox::{
+        AgentDirectSendTransport, DirectSendNow, DirectSendTransport, LedgerReceipt,
+        TransportFuture, DIRECT_SEND_EXPIRED_EVENT,
+    };
+
+    struct DelayedReceiverTransport {
+        receiver: tokio::sync::Mutex<x0x::dm_inbox::tests::DurableReceiverFixture>,
+        outer_created_at_ms: u64,
+    }
+
+    impl DirectSendTransport for DelayedReceiverTransport {
+        fn recipient_blocked(&self, _recipient: AgentId) -> TransportFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+
+        fn send(
+            &self,
+            _recipient: AgentId,
+            payload: Vec<u8>,
+            config: x0x::dm::DmSendConfig,
+            _budget: Duration,
+        ) -> TransportFuture<'_, Result<(), x0x::dm::DmError>> {
+            let outer_ms = self.outer_created_at_ms;
+            Box::pin(async move {
+                let request_id = config.logical_request_id.expect("logical_request_id");
+                let acked = self
+                    .receiver
+                    .lock()
+                    .await
+                    .deliver_with_created_at(request_id, &payload, outer_ms)
+                    .await;
+                assert!(acked, "durable receiver must accept queued rider DM");
+                Ok(())
+            })
+        }
+    }
+
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let studio = local.same_owner_daemon().await;
+    let target_sub = "cd".repeat(32);
+
+    let local_daemon_hex = hex::encode(local.state.agent.agent_id().as_bytes());
+    let sync_resp_1 = rider_dm_send(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Json(RiderDmSendRequest {
+            daemon_agent_id: local_daemon_hex.clone(),
+            target_sub_agent_id: target_sub.clone(),
+            body: "loopback sync idempotent".to_string(),
+            logical_id: Some("rider-sync-1".to_string()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(sync_resp_1.status(), StatusCode::OK);
+    let sync_resp_2 = rider_dm_send(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Json(RiderDmSendRequest {
+            daemon_agent_id: local_daemon_hex.clone(),
+            target_sub_agent_id: target_sub.clone(),
+            body: "loopback sync idempotent".to_string(),
+            logical_id: Some("rider-sync-1".to_string()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(sync_resp_2.status(), StatusCode::OK);
+    let sync_conflict = rider_dm_send(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Json(RiderDmSendRequest {
+            daemon_agent_id: local_daemon_hex,
+            target_sub_agent_id: target_sub.clone(),
+            body: "different loopback body".to_string(),
+            logical_id: Some("rider-sync-1".to_string()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(sync_conflict.status(), StatusCode::CONFLICT);
+
+    let before_ms = x0x::dm::now_unix_ms();
+    let resp = rider_dm_send(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Json(RiderDmSendRequest {
+            daemon_agent_id: studio.hex(),
+            target_sub_agent_id: target_sub.clone(),
+            body: "hello offline rider".to_string(),
+            logical_id: Some("rider-msg-1".to_string()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let after_ms = x0x::dm::now_unix_ms();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["outcome"], "queued");
+    assert_eq!(body["logical_id"], "rider-msg-1");
+    assert_eq!(body["agent_id"], studio.hex());
+    assert_eq!(body["daemon_agent_id"], studio.hex());
+    assert_eq!(body["from_sub_agent_id"], rider.sub_hex);
+    assert_eq!(body["target_sub_agent_id"], target_sub);
+    let request_id_hex = body["request_id"].as_str().unwrap().to_string();
+    assert_eq!(body["events_path"], "/rider/events");
+    assert!(body.get("receipt_path").is_none(), "{body}");
+
+    let held = local.state.direct_send_outbox.snapshot().await;
+    assert_eq!(held.len(), 1);
+    let sender = held[0].options.rider_dm.as_ref().expect("rider sender");
+    assert_eq!(sender.sub_agent_id, rider.sub_hex);
+    assert_eq!(sender.token_id, rider.record.token_id);
+    assert_eq!(sender.target_sub_agent_id, target_sub);
+    let queued_env: RiderDmEnvelope = serde_json::from_slice(&held[0].payload).unwrap();
+    let original_sent_at_ms = queued_env.sent_at_ms.expect("sender stamps sent_at_ms");
+    assert!(
+        original_sent_at_ms >= before_ms && original_sent_at_ms <= after_ms,
+        "sent_at_ms={original_sent_at_ms} not in [{before_ms}, {after_ms}]"
+    );
+
+    let receipt_resp = direct_receipt(
+        State(Arc::clone(&local.state)),
+        axum::extract::Path("rider-msg-1".to_string()),
+        axum::extract::Query(DirectReceiptGetQuery {
+            agent_id: studio.hex(),
+            wait: None,
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(receipt_resp.status(), StatusCode::OK);
+    let receipt_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(receipt_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        receipt_json["status"], "unknown",
+        "the owner's receipt route reads the owner's logical_id namespace: {receipt_json}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let retry_resp = rider_dm_send(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Json(RiderDmSendRequest {
+            daemon_agent_id: studio.hex(),
+            target_sub_agent_id: target_sub.clone(),
+            body: "hello offline rider".to_string(),
+            logical_id: Some("rider-msg-1".to_string()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(retry_resp.status(), StatusCode::ACCEPTED);
+    let retry_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(retry_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(retry_json["request_id"], request_id_hex);
+    let held_after_retry = local.state.direct_send_outbox.snapshot().await;
+    assert_eq!(held_after_retry.len(), 1);
+    assert_eq!(held_after_retry[0].payload, held[0].payload);
+
+    let conflict_resp = rider_dm_send(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Json(RiderDmSendRequest {
+            daemon_agent_id: studio.hex(),
+            target_sub_agent_id: target_sub.clone(),
+            body: "different message body".to_string(),
+            logical_id: Some("rider-msg-1".to_string()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+    let delayed_outer_ms = original_sent_at_ms + 20 * 60 * 1_000;
+    let transport = DelayedReceiverTransport {
+        receiver: tokio::sync::Mutex::new(
+            x0x::dm_inbox::tests::DurableReceiverFixture::new().await,
+        ),
+        outer_created_at_ms: delayed_outer_ms,
+    };
+    let acks = local.state.agent.dm_inflight_acks();
+    let ledger_fn = |id: &[u8; 16]| LedgerReceipt::of(&acks, id);
+    local
+        .state
+        .direct_send_outbox
+        .step(
+            DirectSendNow {
+                wall_ms: original_sent_at_ms + 5_000,
+                mono_ms: 5_000,
+            },
+            &ledger_fn,
+            &transport,
+        )
+        .await;
+    assert!(local.state.direct_send_outbox.snapshot().await.is_empty());
+
+    let request_id_bytes: [u8; 16] = hex::decode(&request_id_hex).unwrap().try_into().unwrap();
+    let committed = transport
+        .receiver
+        .lock()
+        .await
+        .committed_records(request_id_bytes);
+    assert_eq!(committed.len(), 1);
+    assert_eq!(
+        committed[0].record.sent_at_ms,
+        i64::try_from(original_sent_at_ms).unwrap(),
+        "recipient history row must preserve original inner sent_at_ms across delayed outbox retry"
+    );
+    let delivered_env: RiderDmEnvelope =
+        serde_json::from_slice(&committed[0].record.payload).unwrap();
+    assert_eq!(delivered_env.sent_at_ms, Some(original_sent_at_ms));
+
+    let (ev_tx, mut ev_rx) = tokio::sync::broadcast::channel(16);
+    local.state.direct_send_outbox.emit_events_to(ev_tx);
+    let now_for_exp = x0x::dm::now_unix_ms();
+    let exp_resp = rider_dm_send(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Json(RiderDmSendRequest {
+            daemon_agent_id: studio.hex(),
+            target_sub_agent_id: target_sub.clone(),
+            body: "will expire".to_string(),
+            logical_id: Some("rider-exp-1".to_string()),
+            deliver_until_ms: Some(now_for_exp + 10_000),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(exp_resp.status(), StatusCode::ACCEPTED);
+    local
+        .state
+        .direct_send_outbox
+        .step(
+            DirectSendNow {
+                wall_ms: now_for_exp + 15_000,
+                mono_ms: 20_000,
+            },
+            &ledger_fn,
+            &transport,
+        )
+        .await;
+    let expired_event = ev_rx.try_recv().expect("direct_send.expired event");
+    assert_eq!(expired_event.event_type, DIRECT_SEND_EXPIRED_EVENT);
+    assert_eq!(expired_event.data["logical_id"], "rider-exp-1");
+
+    let now_for_pol = x0x::dm::now_unix_ms();
+    let blocked_sub_kp = AgentKeypair::generate().unwrap();
+    let blocked_sub_hex = hex::encode(blocked_sub_kp.agent_id().as_bytes());
+    let pol_resp = rider_dm_send(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Json(RiderDmSendRequest {
+            daemon_agent_id: studio.hex(),
+            target_sub_agent_id: blocked_sub_hex,
+            body: "policy revoked while queued".to_string(),
+            logical_id: Some("rider-pol-1".to_string()),
+            deliver_until_ms: Some(now_for_pol + 60_000),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(pol_resp.status(), StatusCode::ACCEPTED);
+    let pol_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(pol_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pol_req_id: [u8; 16] = hex::decode(pol_json["request_id"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    local
+        .set_trust(&studio, x0x::contacts::TrustLevel::Blocked)
+        .await;
+    let real_transport = AgentDirectSendTransport(&local.state);
+    local
+        .state
+        .direct_send_outbox
+        .step(
+            DirectSendNow {
+                wall_ms: now_for_pol + 1_000,
+                mono_ms: 30_000,
+            },
+            &ledger_fn,
+            &real_transport,
+        )
+        .await;
+    assert!(local.state.direct_send_outbox.snapshot().await.is_empty());
+    let pol_receipt = local
+        .state
+        .direct_send_outbox
+        .receipt(&studio.id(), &pol_req_id, ledger_fn(&pol_req_id))
+        .await;
+    assert_eq!(pol_receipt.status, "failed");
 }

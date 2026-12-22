@@ -66,6 +66,7 @@ pub(super) struct SseEvent {
 pub(super) struct EventsParams {
     /// Replay up to N pending DM requests and pending group join requests
     /// before emitting a `live` marker and switching to the live stream.
+    /// Retained A2A pushes are always replayed; N also limits those.
     #[serde(default)]
     backfill: Option<usize>,
 }
@@ -326,6 +327,13 @@ pub(super) async fn events_sse(
         }
     }
 
+    let mut a2a_pushes = super::a2a_events::A2aPushCursor::default();
+    let retained_a2a_pushes = if durable_owner {
+        a2a_pushes.catch_up(&state, params.backfill).await
+    } else {
+        Vec::new()
+    };
+
     let stream = async_stream::stream! {
         let mut seen_dm_request_ids: std::collections::HashSet<String> =
             std::collections::HashSet::new();
@@ -364,6 +372,10 @@ pub(super) async fn events_sse(
                 .data(data));
         }
         grant_data_gate.finish_replay();
+        for event in retained_a2a_pushes {
+            let data = serde_json::to_string(&event).unwrap_or_default();
+            yield Ok(Event::default().event(event.event_type).data(data));
+        }
         if emit_marker {
             let live_event = SseEvent {
                 event_type: "live".to_string(),
@@ -395,6 +407,17 @@ pub(super) async fn events_sse(
                                     continue;
                                 }
                                 last_revocation_status = event.data.clone();
+                            }
+                            if super::a2a_events::is_a2a_event(&event)
+                                && (!super::a2a_events::live_a2a_event_allowed(
+                                    &state,
+                                    &event,
+                                    durable_owner,
+                                )
+                                .await
+                                    || !a2a_pushes.admit_live(&event))
+                            {
+                                continue;
                             }
                             if event.event_type == GROUP_JOIN_REQUEST_EVENT {
                                 let gid = event.data.get("group_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -456,6 +479,13 @@ pub(super) async fn events_sse(
                                 yield Ok(Event::default()
                                     .event(super::push_bridges::SYSTEM_REVOCATION_STATUS_EVENT)
                                     .data(data));
+                            }
+                            if durable_owner {
+                                yield Ok(resync_sse_event(super::a2a_events::A2A_RESYNC_STREAM));
+                                for event in a2a_pushes.catch_up(&state, None).await {
+                                    let data = serde_json::to_string(&event).unwrap_or_default();
+                                    yield Ok(Event::default().event(event.event_type).data(data));
+                                }
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -709,7 +739,7 @@ pub(super) struct DirectEventsParams {
     /// then a `live` event, then the live stream.
     backfill: Option<usize>,
     /// Opt in to daemon-internal protocol frames (`"protocol/*"`).
-    /// Defaults to `false`.
+    /// Defaults to `false`, and is ignored without the durable owner token.
     #[serde(default)]
     include_protocol: bool,
 }
@@ -726,6 +756,7 @@ fn is_direct_broadcast_event(event_type: &str) -> bool {
 /// GET /direct/events — SSE stream of incoming direct messages and pending DM requests.
 pub(super) async fn direct_events_sse(
     State(state): State<Arc<AppState>>,
+    actor: Option<axum::extract::Extension<super::rider_auth::ActorContext>>,
     axum::extract::Query(params): axum::extract::Query<DirectEventsParams>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
     tracing::info!("[6/6 x0xd] SSE client connected to /direct/events");
@@ -779,7 +810,8 @@ pub(super) async fn direct_events_sse(
         }
     }
     let emit_marker = params.backfill.is_some();
-    let include_protocol = params.include_protocol;
+    let durable_owner = actor.is_some_and(|axum::extract::Extension(a)| a.is_durable_owner());
+    let include_protocol = params.include_protocol && durable_owner;
     let gate_state = Arc::clone(&state);
 
     let stream = async_stream::stream! {
@@ -1411,6 +1443,7 @@ pub(super) mod tests {
 
         let sse = direct_events_sse(
             State(Arc::clone(&state)),
+            None,
             axum::extract::Query(DirectEventsParams {
                 backfill: None,
                 include_protocol: false,
@@ -1448,6 +1481,7 @@ pub(super) mod tests {
             {
                 let sse = direct_events_sse(
                     State(Arc::clone(&state)),
+                    None,
                     axum::extract::Query(DirectEventsParams {
                         backfill: Some(50),
                         include_protocol: false,
@@ -1477,6 +1511,7 @@ pub(super) mod tests {
             {
                 let sse = direct_events_sse(
                     State(Arc::clone(&state)),
+                    None,
                     axum::extract::Query(DirectEventsParams {
                         backfill: Some(50),
                         include_protocol: false,
@@ -1539,6 +1574,7 @@ pub(super) mod tests {
                 .is_some());
             let sse = direct_events_sse(
                 State(Arc::clone(&state)),
+                None,
                 axum::extract::Query(DirectEventsParams {
                     backfill: Some(50),
                     include_protocol: false,
@@ -1572,6 +1608,7 @@ pub(super) mod tests {
 
         let sse = direct_events_sse(
             State(Arc::clone(&state)),
+            None,
             axum::extract::Query(DirectEventsParams {
                 backfill: Some(10),
                 include_protocol: false,
@@ -1633,6 +1670,7 @@ pub(super) mod tests {
             let direct_resp = axum::response::IntoResponse::into_response(
                 direct_events_sse(
                     State(Arc::clone(&state)),
+                    None,
                     axum::extract::Query(DirectEventsParams {
                         backfill: None,
                         include_protocol: false,
@@ -1676,6 +1714,311 @@ pub(super) mod tests {
         });
     }
 
+    async fn open_events(
+        state: &Arc<AppState>,
+        params: EventsParams,
+    ) -> axum::body::BodyDataStream {
+        axum::response::IntoResponse::into_response(
+            events_sse(
+                State(Arc::clone(state)),
+                Some(axum::extract::Extension(
+                    crate::server::rider_auth::ActorContext::Owner { durable: true },
+                )),
+                axum::extract::Query(params),
+            )
+            .await,
+        )
+        .into_body()
+        .into_data_stream()
+    }
+
+    pub(in crate::server) fn a2a_push_wire_frame(token: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "x0xBinding": crate::a2a::binding::X0X_BINDING_VERSION,
+            "corrId": "p1",
+            "kind": "push",
+            "seq": 1,
+            "taskId": "t1",
+            "jsonrpc": { "token": token },
+        }))
+        .expect("serialize a2a push frame")
+    }
+
+    pub(in crate::server) fn whitespace_led_a2a_push_wire_frame(token: &str) -> Vec<u8> {
+        [b" \n\t\r".as_slice(), &a2a_push_wire_frame(token)].concat()
+    }
+
+    #[test]
+    fn direct_events_a2a_wire_frames_require_the_durable_token() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let sender = crate::identity::AgentKeypair::generate()
+                .expect("sender")
+                .agent_id();
+            let machine = crate::identity::MachineKeypair::generate()
+                .expect("machine")
+                .machine_id();
+            let sender_hex = hex::encode(sender.as_bytes());
+            let stored = [
+                a2a_push_wire_frame("stored-token"),
+                whitespace_led_a2a_push_wire_frame("stored-token"),
+            ];
+            let live = [
+                a2a_push_wire_frame("live-token"),
+                whitespace_led_a2a_push_wire_frame("live-token"),
+            ];
+            for payload in &stored {
+                state
+                    .agent
+                    .history()
+                    .expect("history")
+                    .store()
+                    .insert(&crate::history::HistoryRecord {
+                        msg_id: crate::history::HistoryRecord::compute_msg_id(None, payload),
+                        scope: crate::history::Scope::Dm(sender_hex.clone()),
+                        author_agent: Some(sender_hex.clone()),
+                        author_machine: Some(hex::encode(machine.as_bytes())),
+                        author_pubkey: None,
+                        sent_at_ms: 1_000,
+                        seen_at_ms: 1_000,
+                        direction: crate::history::Direction::Inbound,
+                        content_type: "text/plain".to_string(),
+                        payload: payload.clone(),
+                        signed_artifact: None,
+                        signature: None,
+                        sig_context: None,
+                        provenance: crate::history::Provenance::VerifiedEnvelope,
+                        replace_key: None,
+                        thread_root: None,
+                        thread_parent: None,
+                        ingress_sender_agent: None,
+                        logical_request_id: None,
+                    })
+                    .expect("insert stored frame");
+            }
+
+            let session = state.sessions.issue();
+            let durable = state.api_token.clone();
+            let opted_in = "/direct/events?include_protocol=true&backfill=10";
+            let default = "/direct/events?backfill=10";
+            for (label, path, token, delivered) in [
+                ("session", opted_in, Some(session.clone()), false),
+                ("session, default", default, Some(session), false),
+                ("durable", opted_in, Some(durable.clone()), true),
+                ("durable, default", default, Some(durable), false),
+                ("no actor", opted_in, None, false),
+            ] {
+                let app = axum::Router::new()
+                    .route("/direct/events", axum::routing::get(direct_events_sse));
+                let mut request = axum::http::Request::get(path);
+                let app = if let Some(token) = token {
+                    request = request.header("authorization", format!("Bearer {token}"));
+                    app.layer(axum::middleware::from_fn_with_state(
+                        Arc::clone(&state),
+                        crate::server::auth::auth_middleware,
+                    ))
+                } else {
+                    app
+                };
+                let response = tower::ServiceExt::oneshot(
+                    app.with_state(Arc::clone(&state)),
+                    request.body(axum::body::Body::empty()).expect("request"),
+                )
+                .await
+                .expect("response");
+                assert_eq!(response.status(), StatusCode::OK, "{label}");
+                let mut stream = response.into_body().into_data_stream();
+
+                let mut text = read_sse_until(&mut stream, "event: live").await;
+                for payload in live.iter().cloned().chain([b"chat".to_vec()]) {
+                    state
+                        .agent
+                        .direct_messaging()
+                        .handle_incoming(
+                            machine,
+                            sender,
+                            payload,
+                            true,
+                            Some(crate::trust::TrustDecision::Accept),
+                            None,
+                        )
+                        .await;
+                }
+                text.push_str(&read_sse_until(&mut stream, &BASE64.encode(b"chat")).await);
+
+                for frame in stored.iter().chain(&live) {
+                    assert_eq!(
+                        text.contains(&BASE64.encode(frame)),
+                        delivered,
+                        "{label}: {text}"
+                    );
+                }
+                assert_eq!(text.contains("protocol/a2a"), delivered, "{label}: {text}");
+            }
+        });
+    }
+
+    #[test]
+    fn live_a2a_events_require_durable_owner_and_pass_delivery_gate() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let allowed_peer = crate::identity::AgentKeypair::generate().expect("allowed");
+            let blocked_peer = crate::identity::AgentKeypair::generate().expect("blocked");
+            let allowed_hex = hex::encode(allowed_peer.agent_id().0);
+            let blocked_hex = hex::encode(blocked_peer.agent_id().0);
+
+            // Block `blocked_peer` in the contact store so delivery_gate refuses it.
+            {
+                let store = state.agent.contact_store();
+                let mut contacts = store.write().await;
+                contacts.set_trust(
+                    &blocked_peer.agent_id(),
+                    crate::contacts::TrustLevel::Blocked,
+                );
+            }
+
+            // Open one non-durable session token stream and one durable owner stream.
+            let mut non_durable = axum::response::IntoResponse::into_response(
+                events_sse(
+                    State(Arc::clone(&state)),
+                    Some(axum::extract::Extension(
+                        crate::server::rider_auth::ActorContext::Owner { durable: false },
+                    )),
+                    axum::extract::Query(EventsParams::default()),
+                )
+                .await,
+            )
+            .into_body()
+            .into_data_stream();
+            let mut durable = open_events(&state, EventsParams::default()).await;
+
+            // Broadcast live a2a.stream from blocked peer, then from allowed peer, then a sentinel.
+            let _ = state.broadcast_tx.send(SseEvent {
+                event_type: crate::server::a2a_events::A2A_STREAM_EVENT.to_string(),
+                data: serde_json::json!({
+                    "sender": blocked_hex,
+                    "corr_id": "c-blocked",
+                    "task_id": "t-blocked",
+                    "seq": 0,
+                    "jsonrpc": {},
+                }),
+            });
+            let _ = state.broadcast_tx.send(SseEvent {
+                event_type: crate::server::a2a_events::A2A_STREAM_EVENT.to_string(),
+                data: serde_json::json!({
+                    "sender": allowed_hex,
+                    "corr_id": "c-allowed",
+                    "task_id": "t-allowed",
+                    "seq": 0,
+                    "jsonrpc": {},
+                }),
+            });
+            let _ = state.broadcast_tx.send(SseEvent {
+                event_type: "status".to_string(),
+                data: serde_json::json!({ "marker": "done-marker" }),
+            });
+
+            let non_durable_text = read_sse_until(&mut non_durable, "done-marker").await;
+            assert!(
+                !non_durable_text.contains("t-allowed") && !non_durable_text.contains("t-blocked"),
+                "non-durable owner must not receive live a2a.* events: {non_durable_text}"
+            );
+
+            let durable_text = read_sse_until(&mut durable, "done-marker").await;
+            assert!(
+                durable_text.contains("t-allowed"),
+                "durable owner must receive allowed peer's live a2a.stream: {durable_text}"
+            );
+            assert!(
+                !durable_text.contains("t-blocked"),
+                "delivery_gate must block refused peer's live a2a.stream: {durable_text}"
+            );
+        });
+    }
+
+    #[test]
+    fn a2a_push_without_a_subscriber_reaches_clients_that_attach_later() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let peer = crate::identity::AgentKeypair::generate().expect("peer");
+            let push = |task: &str| {
+                crate::server::a2a_events::tests::push_from(
+                    &state.broadcast_tx,
+                    &state.a2a_tracker,
+                    &peer,
+                    task,
+                    0,
+                );
+            };
+            push("detached-1");
+            push("detached-2");
+
+            let mut plain = open_events(&state, EventsParams::default()).await;
+            let text = read_sse_until(&mut plain, "detached-2").await;
+            assert!(text.contains("event: a2a.push"), "{text}");
+            assert!(text.contains("detached-1"), "{text}");
+
+            let limited = EventsParams { backfill: Some(1) };
+            let mut limited = open_events(&state, limited).await;
+            let text = read_sse_until(&mut limited, "event: live").await;
+            assert!(text.contains("detached-2"), "{text}");
+            assert!(!text.contains("detached-1"), "{text}");
+        });
+    }
+
+    #[test]
+    fn a2a_push_lost_to_broadcast_lag_is_replayed_after_resync() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let peer = crate::identity::AgentKeypair::generate().expect("peer");
+            let mut events = open_events(&state, EventsParams::default()).await;
+
+            crate::server::a2a_events::tests::push_from(
+                &state.broadcast_tx,
+                &state.a2a_tracker,
+                &peer,
+                "lagged-task",
+                0,
+            );
+            for i in 0..270u16 {
+                let _ = state.broadcast_tx.send(SseEvent {
+                    event_type: "test.noise".to_string(),
+                    data: serde_json::json!({ "seq": i }),
+                });
+            }
+
+            let text = read_sse_until(&mut events, "lagged-task").await;
+            let resync = text.find("\"stream\":\"a2a\"").expect("a2a resync");
+            assert!(resync < text.find("lagged-task").expect("push"), "{text}");
+        });
+    }
+
+    #[test]
+    fn direct_events_carries_direct_send_expired() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let resp = axum::response::IntoResponse::into_response(
+                direct_events_sse(
+                    State(Arc::clone(&state)),
+                    None,
+                    axum::extract::Query(DirectEventsParams {
+                        backfill: None,
+                        include_protocol: false,
+                    }),
+                )
+                .await,
+            );
+            let mut stream = resp.into_body().into_data_stream();
+            let _ = state.broadcast_tx.send(SseEvent {
+                event_type: super::super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT
+                    .to_string(),
+                data: serde_json::json!({ "reason": "approval_timeout" }),
+            });
+            let text = read_sse_until(&mut stream, "approval_timeout").await;
+            assert!(text.contains("event: direct_send.expired"), "{text}");
+        });
+    }
+
     #[test]
     fn sse_lagged_broadcast_emits_resync_for_every_broadcast_stream_and_group_lifecycle() {
         run_with_large_stack(async {
@@ -1695,6 +2038,7 @@ pub(super) mod tests {
             let direct_resp = axum::response::IntoResponse::into_response(
                 direct_events_sse(
                     State(Arc::clone(&state)),
+                    None,
                     axum::extract::Query(DirectEventsParams {
                         backfill: None,
                         include_protocol: false,
@@ -1711,9 +2055,8 @@ pub(super) mod tests {
                 });
             }
 
-            let events_text =
-                read_sse_until(&mut events_stream, "\"stream\":\"direct_send\"").await;
-            for stream in ["direct.request", "group.join_request", "direct_send"] {
+            let events_text = read_sse_until(&mut events_stream, "\"stream\":\"a2a\"").await;
+            for stream in ["direct.request", "group.join_request", "direct_send", "a2a"] {
                 assert!(
                     events_text.contains(&format!("\"stream\":\"{stream}\"")),
                     "/events must resync {stream}: {events_text}"
@@ -1879,6 +2222,7 @@ pub(super) mod tests {
 
         let response = direct_events_sse(
             State(Arc::clone(&state)),
+            None,
             axum::extract::Query(DirectEventsParams {
                 backfill: Some(10),
                 include_protocol: false,

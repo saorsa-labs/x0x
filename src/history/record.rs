@@ -249,6 +249,7 @@ impl DmDeliveryState {
                 Self::PendingApproval | Self::AckUnknown | Self::Expired | Self::Failed,
             ) => true,
             (Self::AckUnknown, Self::PendingApproval | Self::Expired) => true,
+            (Self::PendingApproval, Self::Expired) => true,
             _ => false,
         };
         allowed.then_some(next)
