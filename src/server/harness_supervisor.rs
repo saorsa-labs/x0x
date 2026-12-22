@@ -44,6 +44,11 @@ use crate::server::routes::named_groups::{
 };
 use crate::server::state::AppState;
 
+mod manual_wake;
+
+pub(super) use manual_wake::HARNESS_UNREAD_MANUAL_WAKE_EVENT;
+use manual_wake::{ManualWakeAlerts, MANUAL_WAKE_ALERT_GRACE};
+
 pub(super) const HARNESSES_FILE: &str = "harnesses.json";
 pub(super) const WAKE_STATE_FILE: &str = "wake-state.json";
 const DEFAULT_WAKE_DELAY_SECS: u64 = 5;
@@ -2832,15 +2837,13 @@ pub(super) async fn dm_wake_candidate(
     }
 }
 
-/// Whether the candidate targets this harness (in its group or via DM), whoever sent it.
+/// Whether the candidate targets this harness (in its group or via DM), whoever sent it
+/// and whether or not the harness auto-wakes.
 fn entry_is_addressed_for_scope(
     entry: &LocalHarnessEntry,
     group_id: Option<&str>,
     candidate: &WakeCandidate,
 ) -> bool {
-    if !entry.auto_wake {
-        return false;
-    }
     if candidate
         .sender_sub
         .as_deref()
@@ -2865,7 +2868,8 @@ fn entry_matches_candidate_for_scope(
     group_id: Option<&str>,
     candidate: &WakeCandidate,
 ) -> bool {
-    entry_is_addressed_for_scope(entry, group_id, candidate)
+    entry.auto_wake
+        && entry_is_addressed_for_scope(entry, group_id, candidate)
         && (candidate.same_owner || entry.allows_foreign_wake())
 }
 
@@ -3521,6 +3525,29 @@ async fn settle_stale_dm_row(
             .await;
         }
         _ => hold_stale_dm_unread(&ctx.rider_inbox, &entry.sub_agent_id, row.id).await,
+    }
+}
+
+/// Track a DM that is too old to wake a harness, for the unread alert of a
+/// harness that never wakes.
+fn record_stale_manual_wake_dm(
+    alerts: &ManualWakeAlerts,
+    dedupe: &mut WakeDedupeTracker,
+    entries: &[LocalHarnessEntry],
+    entry: &LocalHarnessEntry,
+    row_id: i64,
+    candidate: &WakeCandidate,
+) {
+    let Ok(rid) = u64::try_from(row_id) else {
+        return;
+    };
+    if dedupe.claim(row_id, candidate.dedupe_key, &entry.label) {
+        alerts.record(
+            entry,
+            &resolve_sender_identity(entries, candidate),
+            rid,
+            rid,
+        );
     }
 }
 
@@ -4564,6 +4591,8 @@ struct SupervisorContext {
     queue_capacity: usize,
     busy_retry_deadline: Duration,
     busy_retry_poll: Duration,
+    event_tx: tokio::sync::broadcast::Sender<crate::server::sse::SseEvent>,
+    manual_wake_alert_grace: Duration,
 }
 
 struct HarnessQueueState {
@@ -4767,39 +4796,24 @@ impl HarnessQueueManager {
     }
 }
 
-async fn effective_read_cursor(
+async fn inbox_read_cursor(
     rider_inbox: &Arc<crate::server::rider_inbox::RiderInboxStore>,
-    data_dir: Option<&Path>,
-    label: &str,
     sub_agent_id: &str,
 ) -> u64 {
     let inbox = Arc::clone(rider_inbox);
     let sub = sub_agent_id.to_string();
-    let dir = data_dir.map(Path::to_path_buf);
-    let label = label.to_string();
-    tokio::task::spawn_blocking(move || {
-        let db_cur = inbox.get_cursor(&sub).unwrap_or(0);
-        let pending_cur = dir
-            .as_deref()
-            .and_then(|d| crate::cli::commands::harness::load_pending_hook_ack(d, &label))
-            .unwrap_or(0);
-        db_cur.max(pending_cur)
-    })
-    .await
-    .unwrap_or(0)
+    tokio::task::spawn_blocking(move || inbox.get_cursor(&sub).unwrap_or(0))
+        .await
+        .unwrap_or(0)
 }
 
 async fn is_wake_row_already_read(
     rider_inbox: &Arc<crate::server::rider_inbox::RiderInboxStore>,
-    data_dir: Option<&Path>,
-    label: &str,
     sub_agent_id: &str,
     row_id: u64,
     read_cursor_threshold: u64,
 ) -> bool {
-    if effective_read_cursor(rider_inbox, data_dir, label, sub_agent_id).await
-        >= read_cursor_threshold
-    {
+    if inbox_read_cursor(rider_inbox, sub_agent_id).await >= read_cursor_threshold {
         return true;
     }
     let inbox = Arc::clone(rider_inbox);
@@ -4837,7 +4851,6 @@ async fn run_harness_worker(
         }
 
         let busy_deadline = tokio::time::Instant::now() + busy_retry_deadline;
-        let data_dir = registry.lock().await.data_dir();
         let mut active_entry = job.entry.clone();
         let mut active_auth_source = job.foreign_auth_source.clone();
         let mut active_sender_user_id = job.sender_user_id.clone();
@@ -4848,8 +4861,6 @@ async fn run_harness_worker(
             }
             if is_wake_row_already_read(
                 &rider_inbox,
-                data_dir.as_deref(),
-                &active_entry.label,
                 &active_entry.sub_agent_id,
                 job.row_id,
                 job.read_cursor_threshold,
@@ -5165,10 +5176,7 @@ async fn recover_in_flight_wakes(
         return;
     }
     pending.sort_by_key(|r| (r.row_id, r.harness_label.clone()));
-    let (entries, data_dir) = {
-        let reg = ctx.registry.lock().await;
-        (reg.list(), reg.data_dir())
-    };
+    let entries = ctx.registry.lock().await.list();
     let mut to_requeue = Vec::new();
 
     for rec in pending {
@@ -5187,8 +5195,6 @@ async fn recover_in_flight_wakes(
                     if row_id_i64 > 0
                         && !is_wake_row_already_read(
                             &ctx.rider_inbox,
-                            data_dir.as_deref(),
-                            &entry.label,
                             &entry.sub_agent_id,
                             rec.row_id,
                             rec.row_id,
@@ -5241,8 +5247,6 @@ async fn recover_in_flight_wakes(
 
         if is_wake_row_already_read(
             &ctx.rider_inbox,
-            data_dir.as_deref(),
-            &entry.label,
             &entry.sub_agent_id,
             rec.row_id,
             rec.row_id,
@@ -5720,7 +5724,12 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         return;
     }
     let persisted_cursor = ctx.registry.lock().await.persisted_cursor();
-    let data_dir = ctx.registry.lock().await.data_dir();
+    if let Some(dir) = ctx.registry.lock().await.data_dir() {
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::cli::commands::harness::sweep_pending_hook_acks(&dir)
+        })
+        .await;
+    }
     let (mut last_seen_id, mut first_iteration, mut catchup_pending) = match persisted_cursor {
         Some(saved) => (saved, true, true),
         None => {
@@ -5741,6 +5750,14 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         ctx.queue_capacity,
         ctx.busy_retry_deadline,
         ctx.busy_retry_poll,
+    );
+
+    let manual_wake_alerts = ManualWakeAlerts::new(
+        Arc::clone(&ctx.registry),
+        Arc::clone(&ctx.rider_inbox),
+        ctx.event_tx.clone(),
+        ctx.shutdown_rx.clone(),
+        ctx.manual_wake_alert_grace,
     );
 
     recover_in_flight_wakes(&ctx, &mut dedupe, &mut queue_manager).await;
@@ -5832,24 +5849,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
             continue;
         }
 
-        let any_auto_wake = entries.iter().any(|e| e.auto_wake);
-        if !any_auto_wake {
-            pending_dm_rows.clear();
-            let cleared = ctx
-                .registry
-                .lock()
-                .await
-                .set_pending_unverified_dm_rows_in_memory(Vec::new());
-            if cleared {
-                let _ = persist_wake_state_unlocked(&ctx.registry, unix_now_secs()).await;
-            }
-            continue;
-        }
-        let group_ids: HashSet<String> = entries
-            .iter()
-            .filter(|e| e.auto_wake)
-            .map(|e| e.group_id.clone())
-            .collect();
+        let group_ids: HashSet<String> = entries.iter().map(|e| e.group_id.clone()).collect();
 
         let catchup_cutoff_ms = if catchup_pending {
             catchup_pending = false;
@@ -5893,7 +5893,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         for (expired_row_id, expired_sub) in expired_pending_dms {
             if let Some(target_entry) = entries
                 .iter()
-                .find(|e| e.auto_wake && e.sub_agent_id.eq_ignore_ascii_case(&expired_sub))
+                .find(|e| e.sub_agent_id.eq_ignore_ascii_case(&expired_sub))
             {
                 hold_stale_dm_unread(&ctx.rider_inbox, &target_entry.sub_agent_id, expired_row_id)
                     .await;
@@ -5905,9 +5905,8 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                 continue;
             };
             let Some(target_entry) = entries.iter().find(|e| {
-                e.auto_wake
-                    && e.sub_agent_id
-                        .eq_ignore_ascii_case(&pending.target_sub_agent_id)
+                e.sub_agent_id
+                    .eq_ignore_ascii_case(&pending.target_sub_agent_id)
             }) else {
                 pending_dm_rows.remove(&deferred_id);
                 continue;
@@ -5925,6 +5924,17 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     if !is_dm_within_wake_max_age(&removed.row.record, recheck_now_ms) {
                         settle_stale_dm_row(&ctx, &dedupe, target_entry, &removed.row, &candidate)
                             .await;
+                        if !target_entry.auto_wake {
+                            record_stale_manual_wake_dm(
+                                &manual_wake_alerts,
+                                &mut dedupe,
+                                &entries,
+                                target_entry,
+                                removed.row.id,
+                                &candidate,
+                            );
+                            continue;
+                        }
                         let sender_id = candidate
                             .sender_sub
                             .as_deref()
@@ -5948,7 +5958,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                         .await;
                         continue;
                     }
-                    if is_auto_reply_body(&candidate.body) {
+                    if target_entry.auto_wake && is_auto_reply_body(&candidate.body) {
                         continue;
                     }
                     if !candidate.same_owner
@@ -5986,7 +5996,11 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     let Some(candidate) = wake_candidate(&row.record, &ctx.local_agent_hex) else {
                         continue;
                     };
-                    if is_auto_reply_body(&candidate.body) {
+                    if is_auto_reply_body(&candidate.body)
+                        && !entries.iter().any(|entry| {
+                            !entry.auto_wake && entry_is_addressed(entry, gid, &candidate)
+                        })
+                    {
                         continue;
                     }
                     if !candidate.same_owner
@@ -6013,7 +6027,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     };
                     let Some(target_entry) = entries
                         .iter()
-                        .find(|e| e.auto_wake && e.sub_agent_id.eq_ignore_ascii_case(&target_sub))
+                        .find(|e| e.sub_agent_id.eq_ignore_ascii_case(&target_sub))
                     else {
                         continue;
                     };
@@ -6026,10 +6040,8 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                             if !is_dm_within_wake_max_age(&row.record, now_ms) {
                                 let already_read_by_cursor = match u64::try_from(row.id) {
                                     Ok(rid) => {
-                                        effective_read_cursor(
+                                        inbox_read_cursor(
                                             &ctx.rider_inbox,
-                                            data_dir.as_deref(),
-                                            &target_entry.label,
                                             &target_entry.sub_agent_id,
                                         )
                                         .await
@@ -6046,6 +6058,17 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                                         &candidate,
                                     )
                                     .await;
+                                    if !target_entry.auto_wake {
+                                        record_stale_manual_wake_dm(
+                                            &manual_wake_alerts,
+                                            &mut dedupe,
+                                            &entries,
+                                            target_entry,
+                                            row.id,
+                                            &candidate,
+                                        );
+                                        continue;
+                                    }
                                     let sender_id = candidate
                                         .sender_sub
                                         .as_deref()
@@ -6070,7 +6093,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                                 }
                                 continue;
                             }
-                            if is_auto_reply_body(&candidate.body) {
+                            if target_entry.auto_wake && is_auto_reply_body(&candidate.body) {
                                 continue;
                             }
                             if !candidate.same_owner
@@ -6093,10 +6116,8 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                             if !is_dm_within_wake_max_age(&row.record, now_ms) {
                                 let already_read_by_cursor = match u64::try_from(row.id) {
                                     Ok(rid) => {
-                                        effective_read_cursor(
+                                        inbox_read_cursor(
                                             &ctx.rider_inbox,
-                                            data_dir.as_deref(),
-                                            &target_entry.label,
                                             &target_entry.sub_agent_id,
                                         )
                                         .await
@@ -6164,8 +6185,15 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                 }
             }
             let sender = resolve_sender_identity(&entries, &candidate);
+            let is_auto_reply = is_auto_reply_body(&candidate.body);
             for (entry_idx, entry) in entries.iter().enumerate() {
-                if entry_matches_candidate_for_scope(entry, gid.as_deref(), &candidate) {
+                let is_match = if entry.auto_wake {
+                    !is_auto_reply
+                        && entry_matches_candidate_for_scope(entry, gid.as_deref(), &candidate)
+                } else {
+                    entry_is_addressed_for_scope(entry, gid.as_deref(), &candidate)
+                };
+                if is_match {
                     matched.push(MatchedWakeItem {
                         row_id,
                         row_msg_id: row_msg_id.clone(),
@@ -6181,7 +6209,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         let mut unique_foreign_keys: Vec<(ForeignAuthKey, WakeSender)> = Vec::new();
         let mut seen_foreign_keys: HashSet<ForeignAuthKey> = HashSet::new();
         for item in &matched {
-            if item.candidate.same_owner {
+            if item.candidate.same_owner || !entries[item.entry_idx].auto_wake {
                 continue;
             }
             let key = foreign_auth_key(item.entry_idx, &item.sender);
@@ -6243,17 +6271,23 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
             let channel = item.candidate.reply_channel.audit_channel();
             let row_id = u64::try_from(item.row_id).unwrap_or(0);
             let read_cursor_threshold = if item.was_cert_deferred {
-                let cur = effective_read_cursor(
-                    &ctx.rider_inbox,
-                    data_dir.as_deref(),
-                    &entry.label,
-                    &entry.sub_agent_id,
-                )
-                .await;
+                let cur = inbox_read_cursor(&ctx.rider_inbox, &entry.sub_agent_id).await;
                 row_id.max(cur.saturating_add(1))
             } else {
                 row_id
             };
+            if !entry.auto_wake {
+                if dedupe.claim(item.row_id, item.candidate.dedupe_key, &entry.label) {
+                    manual_wake_alerts.record(entry, &item.sender, row_id, read_cursor_threshold);
+                } else if item.candidate.reply_channel.is_dm() {
+                    skipped_duplicate_dm_acks.push((
+                        entry.sub_agent_id.clone(),
+                        item.row_msg_id,
+                        row_id,
+                    ));
+                }
+                continue;
+            }
             if item.candidate.same_owner {
                 if !dedupe.claim(item.row_id, item.candidate.dedupe_key, &entry.label) {
                     if item.candidate.reply_channel.is_dm() {
@@ -6510,6 +6544,8 @@ pub(super) fn spawn_harness_supervisor(
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(BUSY_RETRY_DEADLINE_SECS),
             busy_retry_poll: Duration::from_secs(BUSY_RETRY_POLL_INTERVAL_SECS),
+            event_tx: state.broadcast_tx.clone(),
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         };
         run_harness_supervisor_loop(ctx).await;
     })
@@ -8545,7 +8581,6 @@ async fn execute_headless_wake_with_x0x_bin_for_channel(
     let path_env = std::env::var_os("PATH");
     let home = dirs::home_dir();
     let fallback_dirs = fallback_bin_dirs(home.as_deref());
-    let data_dir = registry.lock().await.data_dir();
     let foreign_reply_secrets = if !sender.same_owner {
         match auth_witness.as_ref().and_then(|witness| {
             crate::harness_adapter::cross_owner_gate(
@@ -8562,7 +8597,6 @@ async fn execute_headless_wake_with_x0x_bin_for_channel(
     };
     let inbox = Arc::clone(&state.rider_inbox);
     let inbox_check = Arc::clone(&state.rider_inbox);
-    let label_check = entry.label.clone();
     let sub = entry.sub_agent_id.clone();
     let sub_check = sub.clone();
     let notice_instance_name = state.instance_name.clone();
@@ -8573,6 +8607,11 @@ async fn execute_headless_wake_with_x0x_bin_for_channel(
     let reply_channel_for_ack = reply_channel.clone();
     let row_msg_id_for_ack = row_msg_id.to_string();
     let same_owner_for_reply = sender.same_owner;
+    let already_read = || {
+        let inbox = Arc::clone(&inbox_check);
+        let sub = sub_check.clone();
+        async move { is_wake_row_already_read(&inbox, &sub, row_id, read_cursor_threshold).await }
+    };
     let _ = execute_headless_wake_checked_for_channel_with_owner(
         registry,
         entry,
@@ -8590,23 +8629,7 @@ async fn execute_headless_wake_with_x0x_bin_for_channel(
         unix_now_secs(),
         &mut shutdown_rx,
         probe_login_shell_bin,
-        || {
-            let inbox = Arc::clone(&inbox_check);
-            let data_dir = data_dir.clone();
-            let label = label_check.clone();
-            let sub = sub_check.clone();
-            async move {
-                is_wake_row_already_read(
-                    &inbox,
-                    data_dir.as_deref(),
-                    &label,
-                    &sub,
-                    row_id,
-                    read_cursor_threshold,
-                )
-                .await
-            }
-        },
+        already_read,
         |fresh_entry| async move {
             authorize_foreign_wake_in_state(state, &fresh_entry, sender, SAME_OWNER_EVIDENCE_WAIT)
                 .await
@@ -10698,6 +10721,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(50),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         wait_for_len(&executor.wakes, &executor.wake_notify, 1).await;
@@ -10736,6 +10761,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(50),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -10801,6 +10828,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(50),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         let _ = wake_tx.send(());
@@ -10866,6 +10895,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(50),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -11017,6 +11048,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(50),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -11130,6 +11163,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -11217,6 +11252,8 @@ mod tests {
             queue_capacity: 2,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -11374,6 +11411,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_millis(80),
             busy_retry_poll: Duration::from_millis(20),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -11988,6 +12027,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -12056,6 +12097,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         wait_for_len(&exec2.notices, &exec2.notice_notify, 1).await;
@@ -12129,6 +12172,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         wait_for_len(&exec3.notices, &exec3.notice_notify, 1).await;
@@ -12248,6 +12293,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         wait_for_len(&exec.wakes, &exec.wake_notify, 2).await;
@@ -12343,6 +12390,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -12439,6 +12488,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         wait_for_len(&exec1.notices, &exec1.notice_notify, 1).await;
@@ -12480,6 +12531,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         wait_for_len(&exec2.notices, &exec2.notice_notify, 1).await;
@@ -12542,6 +12595,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -12602,6 +12657,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         wait_for_len(&exec2.wakes, &exec2.wake_notify, 1).await;
@@ -12666,6 +12723,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -12755,6 +12814,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         wait_for_len(&exec2.wakes, &exec2.wake_notify, 3).await;
@@ -13051,6 +13112,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -13183,10 +13246,8 @@ mod tests {
             _auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
             mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
         ) {
-            let data_dir = registry.lock().await.data_dir();
             let inbox = Arc::clone(&self.rider_inbox);
             let inbox_check = Arc::clone(&self.rider_inbox);
-            let label_check = job.entry.label.clone();
             let sub = job.entry.sub_agent_id.clone();
             let sub_check = sub.clone();
             let row_id = job.row_id;
@@ -13206,13 +13267,8 @@ mod tests {
                 |_| async { None },
                 || {
                     let inbox = Arc::clone(&inbox_check);
-                    let data_dir = data_dir.clone();
-                    let label = label_check.clone();
                     let sub = sub_check.clone();
-                    async move {
-                        effective_read_cursor(&inbox, data_dir.as_deref(), &label, &sub).await
-                            >= row_id
-                    }
+                    async move { inbox_read_cursor(&inbox, &sub).await >= row_id }
                 },
                 |notice| async move {
                     notices.lock().unwrap().push(notice);
@@ -13321,6 +13377,8 @@ mod tests {
                 queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
                 busy_retry_deadline: Duration::from_secs(5),
                 busy_retry_poll: Duration::from_millis(25),
+                event_tx: tokio::sync::broadcast::channel(16).0,
+                manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
             }));
             Self {
                 rt,
@@ -15919,7 +15977,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_harness_worker_respects_pending_hook_ack_watermark() {
+    async fn stale_pending_hook_ack_file_does_not_suppress_a_wake() {
         struct CountingExecutor {
             wakes: Arc<std::sync::Mutex<Vec<u64>>>,
         }
@@ -16005,34 +16063,6 @@ mod tests {
 
         assert!(queue
             .push(WakeJob {
-                entry: entry.clone(),
-                row_id: 42,
-                row_msg_id: String::new(),
-                read_cursor_threshold: 42,
-                sender: sender.clone(),
-                sender_user_id: None,
-                foreign_auth_source: ForeignWakeAuthSource::Unknown,
-                body: "already displayed".to_string(),
-                reply_channel: ReplyChannel::Group,
-                attempt: 1,
-                wake_not_before: tokio::time::Instant::now(),
-            })
-            .is_ok());
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while !registry.lock().await.in_flight_snapshot().is_empty() {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(wakes.lock().unwrap().is_empty());
-
-        std::fs::write(
-            pending_dir.join("pending-ack.json"),
-            r#"{"pending_up_to_id":41}"#,
-        )
-        .unwrap();
-        assert!(queue
-            .push(WakeJob {
                 entry,
                 row_id: 42,
                 row_msg_id: String::new(),
@@ -16056,6 +16086,148 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = worker.await;
+    }
+
+    struct ManualWakeRig {
+        dir: tempfile::TempDir,
+        history: Arc<x0x::history::Store>,
+        inbox: Arc<crate::server::rider_inbox::RiderInboxStore>,
+        executor: Arc<RecordedExecutor>,
+        events: tokio::sync::broadcast::Receiver<crate::server::sse::SseEvent>,
+        wake_tx: tokio::sync::broadcast::Sender<()>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl ManualWakeRig {
+        const LOCAL: &'static str =
+            "1111111111111111111111111111111111111111111111111111111111111111";
+        const TARGET: &'static str =
+            "4444444444444444444444444444444444444444444444444444444444444444";
+        const SENDER: &'static str =
+            "5555555555555555555555555555555555555555555555555555555555555555";
+
+        /// Every enrolled harness has auto-wake off.
+        async fn start(grace: Duration) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let history =
+                Arc::new(x0x::history::Store::open(&dir.path().join("history.db")).unwrap());
+            let inbox = Arc::new(
+                crate::server::rider_inbox::RiderInboxStore::open(
+                    &dir.path().join("rider_inbox.db"),
+                )
+                .unwrap(),
+            );
+            let mut entry = test_entry("claude", Self::TARGET, "g-manual", false);
+            entry.auto_wake = false;
+            entry.wake_delay_secs = 0;
+            let mut reg = HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await;
+            reg.upsert(entry).await.unwrap();
+            let registry = Arc::new(Mutex::new(reg));
+            let pending = dir.path().join("harnesses/claude/pending-ack.json");
+            std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+            std::fs::write(&pending, r#"{"pending_up_to_id":999}"#).unwrap();
+
+            let executor = Arc::new(RecordedExecutor::default());
+            let (event_tx, events) = tokio::sync::broadcast::channel(16);
+            let (wake_tx, _) = tokio::sync::broadcast::channel(32);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+                history_store: Arc::clone(&history),
+                rider_inbox: Arc::clone(&inbox),
+                local_agent_hex: Self::LOCAL.to_string(),
+                registry: Arc::clone(&registry),
+                wake_tx: wake_tx.clone(),
+                shutdown_rx,
+                executor: executor.clone(),
+                queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+                busy_retry_deadline: Duration::from_secs(5),
+                busy_retry_poll: Duration::from_millis(25),
+                event_tx,
+                manual_wake_alert_grace: grace,
+            }));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while registry.lock().await.persisted_cursor() != Some(0) {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!pending.exists(), "start-up deletes stale pending-ack.json");
+            Self {
+                dir,
+                history,
+                inbox,
+                executor,
+                events,
+                wake_tx,
+                shutdown_tx,
+                handle,
+            }
+        }
+
+        fn mention(&self, msg_id: &str, body: &str) -> u64 {
+            let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+            let row = insert_encrypted_mention_row(
+                &self.history,
+                "g-manual",
+                msg_id,
+                Self::LOCAL,
+                Some(Self::SENDER),
+                Self::TARGET,
+                body,
+                now_ms,
+                now_ms,
+                Direction::Outbound,
+            );
+            let _ = self.wake_tx.send(());
+            u64::try_from(row).unwrap()
+        }
+
+        async fn stop(self) {
+            let _ = self.shutdown_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(15), self.handle).await;
+            assert!(self.executor.wakes.lock().unwrap().is_empty());
+            drop(self.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_wake_harness_gets_one_metadata_only_alert_for_unread_messages() {
+        let mut rig = ManualWakeRig::start(Duration::from_millis(600)).await;
+        rig.mention("m-1", "secret body one");
+        rig.mention("m-2", "[auto]: secret reply two");
+
+        let event = tokio::time::timeout(Duration::from_secs(15), rig.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.event_type, HARNESS_UNREAD_MANUAL_WAKE_EVENT);
+        assert_eq!(
+            event.data,
+            serde_json::json!({
+                "label": "claude",
+                "unread_count": 2,
+                "sender_id": ManualWakeRig::SENDER,
+                "same_owner": true,
+            })
+        );
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(
+            rig.events.try_recv().is_err(),
+            "one alert, with no reminder for the same messages"
+        );
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn manual_wake_harness_gets_no_alert_for_messages_read_in_the_grace_period() {
+        let mut rig = ManualWakeRig::start(Duration::from_millis(1_500)).await;
+        let row = rig.mention("m-1", "read in time");
+        rig.inbox
+            .ack_up_to(ManualWakeRig::TARGET, row, x0x::dm::now_unix_ms())
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        assert!(rig.events.try_recv().is_err());
+        rig.stop().await;
     }
 
     #[test]
@@ -16235,6 +16407,8 @@ mod tests {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
 
         let init_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -16285,7 +16459,7 @@ mod tests {
             &local_hex,
             Some(&sender_sub),
             &target_sub,
-            "read via pending hook ack",
+            "read via message ack",
             now_ms + 1,
             now_ms + 1,
             Direction::Outbound,
@@ -16297,13 +16471,13 @@ mod tests {
             assert!(tokio::time::Instant::now() < deadline2);
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        let pending_dir = dir.path().join("harnesses").join("claude");
-        std::fs::create_dir_all(&pending_dir).unwrap();
-        std::fs::write(
-            pending_dir.join("pending-ack.json"),
-            format!(r#"{{"pending_up_to_id":{row2}}}"#),
-        )
-        .unwrap();
+        inbox
+            .ack_msg_ids(
+                &target_sub,
+                &[("win-2".to_string(), u64::try_from(row2).unwrap())],
+                x0x::dm::now_unix_ms(),
+            )
+            .unwrap();
 
         let clear_deadline2 = tokio::time::Instant::now() + Duration::from_secs(15);
         while !registry.lock().await.in_flight_snapshot().is_empty() {
@@ -16477,7 +16651,6 @@ mod tests {
         let probe_bin = bin_path.clone();
 
         let inbox_check = Arc::clone(&inbox);
-        let data_dir = Some(dir.path().to_path_buf());
         let sub_check = sub.clone();
 
         let sent = execute_headless_wake_checked(
@@ -16499,11 +16672,8 @@ mod tests {
             },
             || {
                 let inbox = Arc::clone(&inbox_check);
-                let data_dir = data_dir.clone();
                 let sub = sub_check.clone();
-                async move {
-                    effective_read_cursor(&inbox, data_dir.as_deref(), "claude", &sub).await >= 17
-                }
+                async move { inbox_read_cursor(&inbox, &sub).await >= 17 }
             },
             |notice| {
                 let notices = Arc::clone(&notices);

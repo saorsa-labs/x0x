@@ -1,9 +1,10 @@
 //! `x0x setup` — take a fresh install to local agents that message each other.
 //!
 //! One run creates or confirms the owner key, starts or restarts the daemon
-//! so that it holds the key, enrols each installed agent CLI, adds its hook,
-//! and sends one test message between two agents. Each step first checks
-//! what is already in place, so a second run changes nothing.
+//! so that it holds the key, enrols each installed agent CLI, removes the
+//! polling hooks that older versions added, and sends one test message between
+//! two agents. Each step first checks what is already in place, so a second
+//! run changes nothing.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -16,7 +17,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::Serialize;
 
-use crate::cli::commands::harness::{self, HookTarget};
+use crate::cli::commands::harness::{self, HookTarget, MigrateOutcome};
 use crate::cli::commands::recovery_io::{
     harden_process_memory, show_and_confirm_new_phrase, SecretPrompter, TtySecretPrompter,
 };
@@ -176,8 +177,8 @@ impl Host {
         which::which_in(program, Some(path_var), &self.cwd).ok()
     }
 
-    /// Whether a hook reaches the daemon that setup talks to. A hook
-    /// command names no daemon, so it reaches the default one only.
+    /// Whether an integration entry reaches the daemon that setup talks to.
+    /// An entry names no daemon, so it reaches the default one only.
     fn hookable(&self) -> bool {
         self.instance.is_none() && self.api.is_none()
     }
@@ -612,10 +613,13 @@ struct HookReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum HookState {
-    Added,
-    Present,
-    /// A dry run: the hook would be added.
+    /// There is no polling hook in the config file.
+    None,
+    /// Setup removed the polling hooks of an older version.
+    Removed,
+    /// A dry run: the polling hooks would be removed.
     Planned,
+    /// Setup was told to leave the config file alone.
     Skipped,
     /// The config file is not valid JSON, so setup left it alone.
     Unreadable,
@@ -890,8 +894,9 @@ async fn rider_token_works(host: &Host, base_url: &str, label: &str) -> Result<T
 }
 
 enum HookPlan {
-    Add(PathBuf),
-    Present(PathBuf),
+    /// The config file holds polling hooks of an older version.
+    MigrateRemove(PathBuf),
+    Clean(PathBuf),
     Unreadable(PathBuf, String),
     Off(PathBuf),
 }
@@ -899,12 +904,12 @@ enum HookPlan {
 impl HookPlan {
     fn of(host: &Host, options: &Options, target: &HookTarget) -> Self {
         let path = target.path(&host.home);
-        if options.no_hooks || !host.hookable() {
+        if options.no_hooks {
             return Self::Off(path);
         }
-        match target.pending(&host.home, host.exe.as_deref()) {
-            Ok(true) => Self::Add(path),
-            Ok(false) => Self::Present(path),
+        match target.has_legacy_hooks(&host.home) {
+            Ok(true) => Self::MigrateRemove(path),
+            Ok(false) => Self::Clean(path),
             Err(e) => Self::Unreadable(path, format!("{e:#}")),
         }
     }
@@ -996,7 +1001,7 @@ fn make_plan(
         .hooks
         .iter()
         .filter_map(|hook| match hook {
-            HookPlan::Add(path) => Some(path.clone()),
+            HookPlan::MigrateRemove(path) => Some(path.clone()),
             _ => None,
         })
         .collect();
@@ -1296,7 +1301,9 @@ fn print_plan(
     }
     if !plan.enrol.is_empty() {
         let wake = if options.no_auto_wake {
-            "The daemon will not start an enrolled agent in the background.".to_string()
+            "The daemon will not start an enrolled agent in the background, so an agent\n     \
+             sees messages only while a live session receives them."
+                .to_string()
         } else {
             "The daemon can start an enrolled agent in the background to answer a\n     \
              message. Pass --no-auto-wake to turn that off."
@@ -1327,7 +1334,8 @@ fn print_plan(
     }
     if !plan.hooks.is_empty() {
         let mut step =
-            "Add an x0x hook, so that each agent sees its messages. Files to change:".to_string();
+            "Remove the retired x0x inbox hooks. x0x now delivers by push. Files to change:"
+                .to_string();
         for path in &plan.hooks {
             step.push_str(&format!("\n       {}", path.display()));
         }
@@ -1569,6 +1577,7 @@ pub(crate) async fn run_with_runner<D: DaemonControl>(
     });
 
     let registry = registered_agents(&client).await?;
+    harness::sweep_pending_hook_acks(&host.data_dir);
     for (agent, hook) in selection.agents.iter().zip(looked.hooks) {
         let agent_report =
             connect_agent(host, options, &client, &registry, agent, hook, out).await?;
@@ -1597,7 +1606,6 @@ pub(crate) async fn run_with_runner<D: DaemonControl>(
     finish(
         out,
         host,
-        options,
         phrase_backed,
         &mut report,
         &int_outcome.warnings,
@@ -1642,8 +1650,8 @@ fn planned_agents(
                 .to_string()
             });
             let (path, state) = match hook {
-                HookPlan::Add(path) => (path, HookState::Planned),
-                HookPlan::Present(path) => (path, HookState::Present),
+                HookPlan::MigrateRemove(path) => (path, HookState::Planned),
+                HookPlan::Clean(path) => (path, HookState::None),
                 HookPlan::Unreadable(path, _) => (path, HookState::Unreadable),
                 HookPlan::Off(path) => (path, HookState::Skipped),
             };
@@ -2028,30 +2036,26 @@ async fn connect_agent(
         }
     };
 
-    let hook = match hook {
-        HookPlan::Add(path) => {
-            agent
+    let (path, state) = match hook {
+        HookPlan::MigrateRemove(path) => {
+            let outcome = agent
                 .target
-                .install(&host.home, host.exe.as_deref())
-                .with_context(|| format!("could not add the hook to {}", path.display()))?;
-            writeln!(out, "Hook added: {}", path.display())?;
-            HookReport {
-                path: path.display().to_string(),
-                state: HookState::Added,
+                .remove_legacy_hooks(&host.home)
+                .with_context(|| format!("could not remove the hooks from {}", path.display()))?;
+            if outcome == MigrateOutcome::Clean {
+                (path, HookState::None)
+            } else {
+                writeln!(out, "Retired x0x hooks removed: {}", path.display())?;
+                (path, HookState::Removed)
             }
         }
-        HookPlan::Present(path) => HookReport {
-            path: path.display().to_string(),
-            state: HookState::Present,
-        },
-        HookPlan::Unreadable(path, _) => HookReport {
-            path: path.display().to_string(),
-            state: HookState::Unreadable,
-        },
-        HookPlan::Off(path) => HookReport {
-            path: path.display().to_string(),
-            state: HookState::Skipped,
-        },
+        HookPlan::Clean(path) => (path, HookState::None),
+        HookPlan::Unreadable(path, _) => (path, HookState::Unreadable),
+        HookPlan::Off(path) => (path, HookState::Skipped),
+    };
+    let hook = HookReport {
+        path: path.display().to_string(),
+        state,
     };
     Ok(AgentReport {
         label,
@@ -2154,58 +2158,37 @@ fn find_test_item<'a>(
     })
 }
 
-/// The program a hook command runs: its first word, or its first quoted
-/// string.
-fn hook_program(command: &str) -> &str {
-    let command = command.trim_start();
-    for quote in ['\'', '"'] {
-        if let Some(rest) = command.strip_prefix(quote) {
-            return rest.split(quote).next().unwrap_or(rest);
-        }
+/// The step that puts `x0x` on `PATH`, when it is missing there. An agent
+/// answers with `x0x harness send`, so it must find the program.
+fn path_advice(host: &Host) -> Option<String> {
+    if host.on_path("x0x").is_some() {
+        return None;
     }
-    command.split_whitespace().next().unwrap_or(command)
-}
-
-/// Whether an agent can run this hook command. A bare program name must be
-/// on `PATH`.
-fn hook_program_found(host: &Host, command: &str) -> bool {
-    let program = hook_program(command);
-    if Path::new(program).components().count() > 1 {
-        Path::new(program).exists()
-    } else {
-        host.on_path(program).is_some()
-    }
-}
-
-fn path_advice(host: &Host, program: &str) -> String {
     let dir = host
         .exe
         .as_deref()
         .and_then(Path::parent)
         .map(|dir| dir.display().to_string());
-    match dir {
+    Some(match dir {
         Some(dir) if cfg!(windows) => format!(
-            "Your agents cannot run the hook yet: it runs `{program}`, and your PATH does not \
-             have it. Add {dir} to your PATH, open a new terminal, then restart the agents."
+            "Your agents cannot run `x0x` yet: your PATH does not have it. Add {dir} to your \
+             PATH, open a new terminal, then restart the agents."
         ),
         Some(dir) => format!(
-            "Your agents cannot run the hook yet: it runs `{program}`, and your PATH does not \
-             have it. Add this line to your shell profile (for example ~/.zshrc or \
-             ~/.bashrc), open a new terminal, then restart the agents:\n       \
-             export PATH=\"{dir}:$PATH\""
+            "Your agents cannot run `x0x` yet: your PATH does not have it. Add this line to \
+             your shell profile (for example ~/.zshrc or ~/.bashrc), open a new terminal, then \
+             restart the agents:\n       export PATH=\"{dir}:$PATH\""
         ),
-        None => format!(
-            "Your agents cannot run the hook yet: it runs `{program}`, and your PATH does not \
-             have it. Add the directory that holds x0x to your PATH, then restart the agents."
-        ),
-    }
+        None => "Your agents cannot run `x0x` yet: your PATH does not have it. Add the \
+                 directory that holds x0x to your PATH, then restart the agents."
+            .to_string(),
+    })
 }
 
 /// Print the result and the next steps, and record both in the report.
 fn finish(
     out: &mut dyn Write,
     host: &Host,
-    options: &Options,
     phrase_backed: bool,
     report: &mut Report,
     extra_warnings: &[String],
@@ -2213,38 +2196,16 @@ fn finish(
 ) -> Result<()> {
     let x0x = host.x0x_command();
     let labels: Vec<&str> = report.agents.iter().map(|agent| agent.label).collect();
-    let hooked: Vec<&AgentReport> = report
-        .agents
-        .iter()
-        .filter(|agent| matches!(agent.hook.state, HookState::Added | HookState::Present))
-        .collect();
-
     for agent in &report.agents {
         if agent.hook.state == HookState::Unreadable {
             report.warnings.push(format!(
-                "{} has no x0x hook: {} is not valid JSON, so setup left it alone. Repair the \
-                 file, then run `{x0x} setup` again.",
+                "Setup could not look for retired {} hooks: {} is not valid JSON, so setup left \
+                 it alone. Such a hook does nothing now. To remove it, repair the file, then run \
+                 `{x0x} setup` again.",
                 agent.label, agent.hook.path
             ));
         }
     }
-    if !host.hookable() && !options.no_hooks && !report.agents.is_empty() {
-        report.warnings.push(
-            "No hooks were added: a hook always talks to the default daemon, and this run \
-             used --name or --api. The agents get their messages when the daemon starts \
-             them in the background, or with `harness inbox`."
-                .to_string(),
-        );
-    }
-    let unreachable_hook = hooked
-        .iter()
-        .filter_map(|agent| HookTarget::find(agent.label))
-        .map(|target| target.command_for(host.exe.as_deref()))
-        .find(|command| !hook_program_found(host, command));
-    let path_step = unreachable_hook
-        .as_deref()
-        .map(|command| path_advice(host, hook_program(command)));
-
     let mut steps: Vec<String> = Vec::new();
     if report.owner.as_ref().is_some_and(|owner| owner.created) {
         if phrase_backed {
@@ -2259,25 +2220,8 @@ fn finish(
             ));
         }
     }
-    if let Some(step) = path_step {
-        steps.push(step);
-    }
-    let restart: Vec<&str> = report
-        .agents
-        .iter()
-        .filter(|agent| agent.hook.state == HookState::Added)
-        .map(|agent| agent.tool)
-        .collect();
-    if !restart.is_empty() {
-        steps.push(format!(
-            "Restart {}. {} the hook at start.",
-            join_names(&restart),
-            if restart.len() == 1 {
-                "It loads"
-            } else {
-                "They load"
-            }
-        ));
+    if !labels.is_empty() {
+        steps.extend(path_advice(host));
     }
     match labels.as_slice() {
         [] => {
@@ -2309,15 +2253,14 @@ fn finish(
                 .any(|agent| agent.label == *to && agent.auto_wake);
             steps.push(format!(
                 "Send a first message:\n       {x0x} harness send --as {from} {to} \"Hello \
-                 from {from}\"\n     {to} sees it at the start of its next session or \
-                 prompt.{}",
+                 from {from}\"\n     {}",
                 if wakes {
                     format!(
-                        " If no session of {to} reads it within about 5 seconds, the \
-                         daemon starts {to} in the background to answer."
+                        "If no session of {to} reads it within about 5 seconds, the daemon \
+                         starts {to} in the background to answer."
                     )
                 } else {
-                    String::new()
+                    format!("The daemon does not start {to}: background start is off.")
                 }
             ));
             steps.push(format!(
@@ -2325,6 +2268,23 @@ fn finish(
                  --peek"
             ));
         }
+    }
+    let manual: Vec<&str> = report
+        .agents
+        .iter()
+        .filter(|agent| !agent.auto_wake)
+        .map(|agent| agent.label)
+        .collect();
+    if !manual.is_empty() {
+        let label = match manual.as_slice() {
+            [only] => only,
+            _ => "<agent>",
+        };
+        steps.push(format!(
+            "Background start is off for {}. To receive messages in a live session, {}.",
+            join_names(&manual),
+            harness::live_push_guidance(&x0x, label)
+        ));
     }
     for warning in extra_warnings {
         report.warnings.push(warning.clone());
@@ -2359,18 +2319,10 @@ fn finish(
     }
     if !labels.is_empty() {
         writeln!(out)?;
-        write!(
+        writeln!(
             out,
-            "To disconnect an agent later, run `{x0x} harness remove <agent>`"
+            "To disconnect an agent later, run `{x0x} harness remove <agent>`."
         )?;
-        if hooked.is_empty() {
-            writeln!(out, ".")?;
-        } else {
-            writeln!(
-                out,
-                " and delete the entry that runs `x0x harness inbox` from its hook file."
-            )?;
-        }
     }
     report.next_steps = steps;
     Ok(())
@@ -2895,6 +2847,21 @@ mod tests {
         fn hook_file(&self, label: &str) -> PathBuf {
             HookTarget::find(label).unwrap().path(&self.host.home)
         }
+
+        /// Write the polling hook that v0.66 installed, beside `extra` keys.
+        fn write_legacy_hook(&self, label: &str, extra: serde_json::Value) {
+            let mut config = extra;
+            config["hooks"] = serde_json::json!({
+                "SessionStart": [{"hooks": [{
+                    "type": "command",
+                    "command": format!("/opt/x0x harness inbox --as {label} --mode {label} --event SessionStart --defer-ack"),
+                    "timeout": 10
+                }]}]
+            });
+            let path = self.hook_file(label);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        }
     }
 
     fn x0x_md() -> String {
@@ -2915,14 +2882,12 @@ mod tests {
         assert_eq!(labels, ["claude", "gemini"]);
         for agent in &report.agents {
             assert_eq!(agent.enrolled, Enrolled::New);
-            assert_eq!(agent.hook.state, HookState::Added);
+            assert_eq!(agent.hook.state, HookState::None);
             assert!(agent.auto_wake);
-            let hook = std::fs::read_to_string(rig.hook_file(agent.label)).unwrap();
-            assert!(hook.contains(
-                &HookTarget::find(agent.label)
-                    .unwrap()
-                    .command_for(rig.host.exe.as_deref())
-            ));
+            assert!(
+                !rig.hook_file(agent.label).exists(),
+                "setup installs no hook"
+            );
         }
         assert_eq!(report.not_found, ["antigravity", "grok"]);
         assert!(report.test_message.as_ref().unwrap().delivered);
@@ -2939,10 +2904,8 @@ mod tests {
             "Restarting the x0x daemon",
             "claude enrolled.",
             "gemini enrolled.",
-            "Hook added:",
             "Test message delivered: claude → gemini.",
             "Done. claude and gemini can message each other.",
-            "Restart Claude Code and Gemini CLI. They load the hook at start.",
             "x0x harness send --as claude gemini",
             "If no session of gemini reads it within about 5 seconds,",
             "the daemon starts gemini in the background to answer.",
@@ -2951,6 +2914,7 @@ mod tests {
         }
         assert!(!out.contains(&x0x_md()));
         assert!(!report.next_steps.join("\n").contains("export PATH"));
+        assert!(!out.contains("hook"), "{out}");
     }
 
     #[tokio::test]
@@ -2958,8 +2922,6 @@ mod tests {
         let mut rig = rig(&["claude", "gemini", "x0x"]).await;
         rig.run_yes().await;
         let files = [
-            rig.hook_file("claude"),
-            rig.hook_file("gemini"),
             rig.host.data_dir.join("harnesses/claude/state.json"),
             rig.host.data_dir.join("harnesses/gemini/rider.token"),
             rig.host.user_key.clone(),
@@ -2990,7 +2952,7 @@ mod tests {
         assert!(!report.owner.as_ref().unwrap().created);
         for agent in &report.agents {
             assert_eq!(agent.enrolled, Enrolled::Existing);
-            assert_eq!(agent.hook.state, HookState::Present);
+            assert_eq!(agent.hook.state, HookState::None);
         }
         assert!(out.contains(
             "Everything is in place. Setup will send one test message from claude to gemini."
@@ -3051,8 +3013,7 @@ mod tests {
             "2. Restart the x0x daemon, so that it loads the owner key.",
             "3. Enrol claude and gemini as your agents.",
             "Pass --no-auto-wake to turn that off.",
-            "4. Add an x0x hook, so that each agent sees its messages. Files to change:",
-            "5. Send one test message from claude to gemini.",
+            "4. Send one test message from claude to gemini.",
         ] {
             assert!(out.contains(step), "missing {step:?} in:\n{out}");
         }
@@ -3072,6 +3033,8 @@ mod tests {
     #[tokio::test]
     async fn dry_run_prints_the_plan_and_changes_nothing() {
         let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.write_legacy_hook("claude", serde_json::json!({}));
+        let hook_before = std::fs::read(rig.hook_file("claude")).unwrap();
         let options = Options {
             dry_run: true,
             ..Options::default()
@@ -3103,9 +3066,11 @@ mod tests {
             .exists());
         assert!(out.contains("Dry run: nothing was changed."));
         assert_eq!(report.agents[0].enrolled, Enrolled::Planned);
+        assert!(out.contains("Remove the retired x0x inbox hooks."));
         assert_eq!(report.agents[0].hook.state, HookState::Planned);
+        assert_eq!(report.agents[1].hook.state, HookState::None);
         assert!(!rig.host.user_key.exists());
-        assert!(!rig.hook_file("claude").exists());
+        assert_eq!(std::fs::read(rig.hook_file("claude")).unwrap(), hook_before);
         assert!(rig.world.lock().unwrap().writes().is_empty());
     }
 
@@ -3273,7 +3238,6 @@ mod tests {
         assert!(!report.ready);
         assert!(report.test_message.is_none());
         assert_eq!(report.agents.len(), 1);
-        assert!(rig.hook_file("claude").is_file());
         assert!(out.contains("claude is connected. x0x needs a second agent"));
         assert!(report
             .next_steps
@@ -3508,6 +3472,8 @@ mod tests {
     #[tokio::test]
     async fn no_hooks_leaves_every_config_file_alone() {
         let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.write_legacy_hook("claude", serde_json::json!({}));
+        let before = std::fs::read(rig.hook_file("claude")).unwrap();
         let options = Options {
             yes: true,
             no_hooks: true,
@@ -3517,25 +3483,55 @@ mod tests {
         let report = result.unwrap();
 
         assert!(report.ready);
-        assert!(!rig.hook_file("claude").exists());
+        assert_eq!(std::fs::read(rig.hook_file("claude")).unwrap(), before);
         assert!(!rig.hook_file("gemini").exists());
         assert_eq!(report.agents[0].hook.state, HookState::Skipped);
-        assert!(!out.contains("Add an x0x hook"));
-        assert!(!out.contains("Restart Claude Code"));
+        assert!(!out.contains("retired x0x inbox hooks"));
     }
 
     #[tokio::test]
-    async fn a_named_instance_gets_no_hooks_and_commands_that_name_it() {
+    async fn setup_removes_the_hooks_of_an_older_version_and_keeps_the_rest() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.write_legacy_hook("claude", serde_json::json!({"theme": "dark"}));
+        rig.write_legacy_hook("gemini", serde_json::json!({}));
+        let pending = rig.host.data_dir.join("harnesses/claude/pending-ack.json");
+        std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+        std::fs::write(&pending, r#"{"pending_up_to_id":9}"#).unwrap();
+
+        let (report, out) = rig.run_yes().await;
+        assert!(report.ready);
+        for agent in &report.agents {
+            assert_eq!(agent.hook.state, HookState::Removed);
+        }
+        assert_eq!(
+            serde_json::to_value(HookState::Removed).unwrap(),
+            serde_json::json!("removed")
+        );
+        let claude: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(rig.hook_file("claude")).unwrap()).unwrap();
+        assert_eq!(claude, serde_json::json!({"theme": "dark"}));
+        assert!(!rig.hook_file("gemini").exists());
+        assert!(!pending.exists());
+        assert!(out.contains("Retired x0x hooks removed:"));
+
+        let (again, _) = rig.run_yes().await;
+        assert!(again
+            .agents
+            .iter()
+            .all(|agent| agent.hook.state == HookState::None));
+    }
+
+    #[tokio::test]
+    async fn a_named_instance_gets_commands_that_name_it() {
         let mut rig = rig(&["claude", "gemini", "x0x"]).await;
         rig.host.instance = Some("alice".to_string());
         let (report, out) = rig.run_yes().await;
 
         assert!(report.ready);
         assert!(!rig.hook_file("claude").exists());
-        assert_eq!(report.agents[0].hook.state, HookState::Skipped);
-        assert!(report.warnings[0].contains("No hooks were added"));
+        assert_eq!(report.agents[0].hook.state, HookState::None);
+        assert!(report.warnings.is_empty());
         assert!(out.contains("x0x --name alice harness send --as claude gemini"));
-        assert!(!out.contains("Restart Claude Code"));
     }
 
     #[tokio::test]
@@ -3551,13 +3547,13 @@ mod tests {
             "{ // a comment\n}"
         );
         assert_eq!(report.agents[0].hook.state, HookState::Unreadable);
-        assert_eq!(report.agents[1].hook.state, HookState::Added);
+        assert_eq!(report.agents[1].hook.state, HookState::None);
         assert!(
             report.ready,
             "the agents are enrolled and the message arrived"
         );
         assert!(out.contains("Setup will not touch"));
-        assert!(report.warnings[0].contains("claude has no x0x hook"));
+        assert!(report.warnings[0].contains("could not look for retired claude hooks"));
     }
 
     #[tokio::test]
@@ -3589,6 +3585,8 @@ mod tests {
             .next_steps
             .join("\n")
             .contains("in the background to answer"));
+        assert!(out.contains("Background start is off for claude and gemini."));
+        assert!(out.contains("`x0x harness events --as <agent>`"));
         assert_eq!(rig.world.lock().unwrap().tokens_issued, 2, "no new token");
     }
 
@@ -3682,7 +3680,13 @@ mod tests {
 
         let error = format!("{:#}", result.unwrap_err());
         assert!(error.contains("did not reach gemini"), "{error}");
-        assert!(rig.hook_file("claude").is_file(), "earlier steps stay");
+        assert!(
+            rig.host
+                .data_dir
+                .join("harnesses/claude/state.json")
+                .is_file(),
+            "earlier steps stay"
+        );
     }
 
     #[tokio::test]
@@ -3706,7 +3710,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hook_command_that_is_not_on_path_gets_a_first_next_step() {
+    async fn x0x_that_is_not_on_path_gets_a_first_next_step() {
         let mut rig = rig(&["claude", "gemini"]).await;
         let (report, out) = rig.run_yes().await;
 
@@ -3718,40 +3722,6 @@ mod tests {
             out.contains(&format!("{full_path} harness send --as claude gemini")),
             "commands use the full path while x0x is off PATH:\n{out}"
         );
-    }
-
-    #[tokio::test]
-    async fn setup_writes_the_hooks_that_harness_setup_writes() {
-        let mut rig = rig(&["claude", "agy", "gemini", "grok", "x0x"]).await;
-        let (report, _) = rig.run_yes().await;
-        assert_eq!(report.agents.len(), harness::HOOK_TARGETS.len());
-
-        let reference = tempfile::tempdir().unwrap();
-        for target in &harness::HOOK_TARGETS {
-            target
-                .install(reference.path(), rig.host.exe.as_deref())
-                .unwrap();
-            assert_eq!(
-                std::fs::read(target.path(&rig.host.home)).unwrap(),
-                std::fs::read(target.path(reference.path())).unwrap(),
-                "{} hook differs from `x0x harness setup {}`",
-                target.tool,
-                target.label
-            );
-            assert!(!target
-                .pending(&rig.host.home, rig.host.exe.as_deref())
-                .unwrap());
-        }
-    }
-
-    #[test]
-    fn hook_program_is_the_first_word_or_the_first_quoted_string() {
-        assert_eq!(hook_program("x0x harness inbox --as claude"), "x0x");
-        assert_eq!(
-            hook_program("'/Users/a b/.local/bin/x0x' harness inbox"),
-            "/Users/a b/.local/bin/x0x"
-        );
-        assert_eq!(hook_program("  \"/opt/x0x\" harness inbox"), "/opt/x0x");
     }
 
     #[test]

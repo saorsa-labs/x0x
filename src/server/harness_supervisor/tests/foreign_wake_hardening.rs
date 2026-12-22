@@ -312,6 +312,8 @@ async fn untrusted_and_known_foreign_senders_do_not_wake_while_trusted_wakes() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -778,6 +780,8 @@ async fn wake_time_recheck_blocks_sender_revoked_during_wake_delay() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1280,6 +1284,8 @@ async fn enqueue_time_per_sender_budget_precheck_prevents_queue_starvation() {
         queue_capacity: 4,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1647,6 +1653,8 @@ async fn restart_recovery_drops_revoked_foreign_sender_without_wake() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
 
     let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -1700,6 +1708,8 @@ async fn enqueue_time_foreign_auth_bounds_busy_evidence_stall() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -2188,6 +2198,8 @@ async fn mention_during_executing_foreign_wake_is_accepted_and_third_refused() {
         queue_capacity: 8,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -2704,6 +2716,8 @@ async fn grant_dm_with_harness_flag_wakes_only_named_harness_and_errors_on_unkno
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -2916,6 +2930,8 @@ fn grant_dm_with_harness_flag_refuses_revoked_local_harness_with_audit_and_no_wa
                 queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
                 busy_retry_deadline: Duration::from_secs(5),
                 busy_retry_poll: Duration::from_millis(25),
+                event_tx: tokio::sync::broadcast::channel(16).0,
+                manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
             }));
             tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -3369,6 +3385,8 @@ fn foreign_burst_breaker_emits_audit_no_notice_and_leaves_fifth_message_unwoken(
                 queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
                 busy_retry_deadline: Duration::from_secs(5),
                 busy_retry_poll: Duration::from_millis(25),
+                event_tx: tokio::sync::broadcast::channel(16).0,
+                manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
             }));
             tokio::time::sleep(Duration::from_millis(50)).await;
 

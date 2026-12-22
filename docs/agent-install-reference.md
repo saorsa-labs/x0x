@@ -10,7 +10,7 @@ The person is an everyday AI user. Avoid these words with them: daemon, `x0xd`, 
 |---|---|
 | daemon, `x0xd` | the x0x app |
 | owner key, `~/.x0x/user.key` | the secret that proves these agents are yours |
-| enrol an agent, add a hook | connect your assistant (Claude, Gemini, ...) to x0x |
+| enrol an agent | connect your assistant (Claude, Gemini, ...) to x0x |
 | autostart, launchd, systemd | start x0x by itself when you log in |
 | dry run output | what setup will change |
 | test DM delivered | my test message got through |
@@ -113,11 +113,11 @@ The person never runs these. Explain in plain words what you will undo ("I'll st
 | Undo | Say | Command (you run it) |
 |---|---|---|
 | Remove one enrolled agent and revoke its token | "disconnect <assistant> from x0x" | `X0X="$HOME/.local/bin/x0x"; "$X0X" harness remove <label>` |
-| Remove the x0x hooks from agent config files | "remove x0x from your assistants' settings" | `X0X="$HOME/.local/bin/x0x"; "$X0X" harness setup --remove` |
+| Remove the hooks that x0x v0.66 and earlier added to agent config files | "remove x0x from your assistants' settings" | `X0X="$HOME/.local/bin/x0x"; "$X0X" harness setup --remove` |
 | Stop starting the daemon at login | "stop x0x from starting when you log in" | `X0X="$HOME/.local/bin/x0x"; "$X0X" autostart --remove` (nothing to do with no systemd) |
 | Stop the daemon now | "stop x0x for now" | `X0X="$HOME/.local/bin/x0x"; "$X0X" stop` |
 | Withdraw DM access granted to another person | "stop someone else's assistants messaging yours" | See [grant-dm-access.md](grant-dm-access.md) |
-| Remove the binaries, autostart and hooks; keep keys and data | "remove x0x from this computer, but keep your secret and history" | `X0X="$HOME/.local/bin/x0x"; printf 'y\n' \| "$X0X" uninstall` (it asks `Proceed? [y/N]`; answer only with the person's yes) |
+| Remove the binaries, autostart and any old hooks; keep keys and data | "remove x0x from this computer, but keep your secret and history" | `X0X="$HOME/.local/bin/x0x"; printf 'y\n' \| "$X0X" uninstall` (it asks `Proceed? [y/N]`; answer only with the person's yes) |
 
 Do not run `x0x purge`. It deletes all x0x keys and data for good and asks for several typed confirmations. If the person asks to delete everything, explain that it cannot be undone, and leave it to them with a helper.
 

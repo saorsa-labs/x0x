@@ -27,8 +27,7 @@ use daemon::DaemonFixture;
 /// take most of a minute on a loaded machine.
 const CLI_TIMEOUT: Duration = Duration::from_secs(240);
 
-const CLAUDE_HOOK: &str = "x0x harness inbox --as claude --mode claude";
-const GEMINI_HOOK: &str = "x0x harness inbox --as gemini --mode gemini";
+const LEGACY_CLAUDE_HOOK: &str = "x0x harness inbox --as claude --mode claude --defer-ack";
 
 struct Run {
     status: std::process::ExitStatus,
@@ -85,7 +84,7 @@ fn stub_cli(dir: &Path, name: &str) {
 }
 
 /// `PATH` with the stub CLIs first, then the directory of the `x0x` under
-/// test, so that the hook command `x0x` resolves as it does after an install.
+/// test, so that `x0x` resolves as it does after an install.
 fn path_with(bin: &Path) -> OsString {
     let x0x_dir = Path::new(env!("CARGO_BIN_EXE_x0x"))
         .parent()
@@ -110,8 +109,7 @@ fn snapshot(files: &[PathBuf]) -> Vec<Vec<u8>> {
 }
 
 /// A daemon that setup did not start is named with `--api`. Setup must not
-/// restart it, must enrol and test on it once it has an owner, and must add
-/// no hooks, because a hook talks to the default daemon.
+/// restart it, and must enrol and test on it once it has an owner.
 #[tokio::test]
 #[ignore = "starts x0xd"]
 async fn setup_on_a_daemon_named_with_api_enrols_and_tests_but_never_restarts_it() {
@@ -162,7 +160,6 @@ async fn setup_on_a_daemon_named_with_api_enrols_and_tests_but_never_restarts_it
         "gemini enrolled.",
         "Test message delivered: claude → gemini.",
         "Done. claude and gemini can message each other.",
-        "No hooks were added",
     ] {
         assert!(
             first.stdout.contains(line),
@@ -171,7 +168,7 @@ async fn setup_on_a_daemon_named_with_api_enrols_and_tests_but_never_restarts_it
         );
     }
     assert!(!first.stdout.contains("Owner key created"));
-    assert!(!home.join(".claude").exists(), "no hook file under --api");
+    assert!(!home.join(".claude").exists(), "setup writes no hook file");
     assert!(!first.all().contains(&old_install_domain()));
 
     let registry: serde_json::Value = fixture
@@ -349,13 +346,28 @@ impl Drop for Computer {
 
 /// The newcomer path: the installer has started the daemon, there is no
 /// owner key, and two agent CLIs are installed. One `x0x setup --yes` must
-/// end with two enrolled, hooked agents that exchanged a message — through a
-/// real stop and start of `x0xd`.
+/// end with two enrolled agents that exchanged a message — through a real stop and
+/// start of `x0xd` — and must remove the polling hook of an older version.
 #[tokio::test]
 #[ignore = "starts and restarts x0xd"]
 async fn setup_takes_a_fresh_install_to_two_agents_that_exchanged_a_message() {
     let computer = Computer::new(&["claude", "gemini"]);
     let agents = ["--agent", "claude", "--agent", "gemini"];
+    let home = computer.home();
+    let claude_settings = home.join(".claude/settings.json");
+    let gemini_settings = home.join(".gemini/settings.json");
+    std::fs::create_dir_all(home.join(".claude")).expect("mkdir .claude");
+    std::fs::write(
+        &claude_settings,
+        serde_json::json!({
+            "theme": "dark",
+            "hooks": {"SessionStart": [{"hooks": [
+                {"type": "command", "command": LEGACY_CLAUDE_HOOK, "timeout": 10}
+            ]}]}
+        })
+        .to_string(),
+    )
+    .expect("write legacy claude settings");
     computer.x0x(&["start"]).await.expect_success("x0x start");
     computer.wait_for_health().await;
     let first_pid = computer.daemon_pid().expect("the daemon recorded its pid");
@@ -372,10 +384,10 @@ async fn setup_takes_a_fresh_install_to_two_agents_that_exchanged_a_message() {
         "Daemon restarted. It holds your owner key.",
         "claude enrolled.",
         "gemini enrolled.",
-        "Hook added:",
+        "Remove the retired x0x inbox hooks.",
+        "Retired x0x hooks removed:",
         "Test message delivered: claude → gemini.",
         "Done. claude and gemini can message each other.",
-        "Restart Claude Code and Gemini CLI. They load the hook at start.",
     ] {
         assert!(
             setup.stdout.contains(line),
@@ -390,21 +402,11 @@ async fn setup_takes_a_fresh_install_to_two_agents_that_exchanged_a_message() {
         setup.stdout
     );
 
-    let home = computer.home();
-    let claude_settings = home.join(".claude/settings.json");
-    let gemini_settings = home.join(".gemini/settings.json");
     let claude: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&claude_settings).expect("claude settings"))
             .expect("claude settings are JSON");
-    assert!(claude["hooks"]["SessionStart"]
-        .to_string()
-        .contains(CLAUDE_HOOK));
-    assert!(claude["hooks"]["UserPromptSubmit"]
-        .to_string()
-        .contains(CLAUDE_HOOK));
-    assert!(std::fs::read_to_string(&gemini_settings)
-        .expect("gemini settings")
-        .contains(GEMINI_HOOK));
+    assert_eq!(claude, serde_json::json!({"theme": "dark"}));
+    assert!(!gemini_settings.exists(), "setup writes no hook file");
 
     let second_pid = computer
         .daemon_pid()
@@ -436,29 +438,26 @@ async fn setup_takes_a_fresh_install_to_two_agents_that_exchanged_a_message() {
         "the daemon holds another key"
     );
 
-    // Hooks run this command. It must work with the environment an agent
-    // has, and the acknowledged test message must not show up in it.
+    // The acknowledged test message must not show up in the inbox.
     let inbox = computer
-        .x0x(&["harness", "inbox", "--as", "gemini", "--mode", "gemini"])
+        .x0x(&["harness", "inbox", "--as", "gemini", "--peek"])
         .await
-        .expect_success("the gemini hook command");
+        .expect_success("x0x harness inbox --peek");
     assert!(
         !inbox.stdout.contains("x0x setup test"),
-        "the test message reached the agent:\n{}",
+        "the test message is still unread:\n{}",
         inbox.stdout
     );
 
     let kept = [
         claude_settings,
-        gemini_settings,
         home.join(".x0x/user.key"),
         computer.data_dir().join("harnesses/claude/state.json"),
         computer.data_dir().join("harnesses/gemini/rider.token"),
     ];
     let before = snapshot(&kept);
 
-    // Setup has no hook format of its own: `x0x harness setup` finds each
-    // hook in place and adds nothing.
+    // `x0x harness setup` finds nothing left to remove, and adds nothing.
     for tool in ["claude", "gemini"] {
         computer
             .x0x(&["harness", "setup", tool])
@@ -468,7 +467,7 @@ async fn setup_takes_a_fresh_install_to_two_agents_that_exchanged_a_message() {
     assert_eq!(
         snapshot(&kept),
         before,
-        "`x0x harness setup` changed a hook that setup wrote"
+        "`x0x harness setup` changed a file"
     );
 
     let again = computer

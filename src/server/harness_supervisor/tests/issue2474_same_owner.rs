@@ -101,6 +101,8 @@ impl Rig {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
         (handle, wake_tx, shutdown_tx)
     }

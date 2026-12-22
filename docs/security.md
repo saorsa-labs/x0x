@@ -63,7 +63,7 @@ Inbound DMs are evaluated by `TrustEvaluator` and `OwnerTrust` in strict precede
 
 After decryption and verification, ordinary DMs follow a two-phase gate:
 
-- **Accepted (`TrustDecision::Accept`)**: Committed to `history.db` (subject to retention policy) and delivered to live subscribers (`recv_direct`, SSE, WebSocket, webhooks, rider inboxes).
+- **Accepted (`TrustDecision::Accept`)**: Committed to `history.db` (subject to retention policy) and delivered to live subscribers (`recv_direct`, SSE, WebSocket, webhooks, rider inboxes). The `harness_unread_manual_wake` alert for a harness with auto-wake off carries only the label, unread count, sender id and same-owner flag, never message text.
 - **Non-accepted with a verified `UserId` certificate**: Ordinary payloads up to `64 KiB` are stored in a separate SQLite requests queue (`dm_requests.db`, mode `0600`; capped at `512` total, `16` per sender agent, `64` per owner `UserId`, 7-day TTL) and answered with a policy refusal (`queued_pending_approval`). Queued requests never enter `history.db`, live DM streams, webhooks, or rider inboxes unless the local owner approves them with `POST /direct/requests/:id/accept` (durable API token required).
 - **Non-accepted without a verified `UserId` certificate** (or above `64 KiB`): Refused (`reject_unverified_sender`) without entering `dm_requests.db` or `history.db`.
 

@@ -2,7 +2,7 @@
 
 x0x 0.65 can wake more than one kind of AI coding CLI. An **adapter** tells x0x how to start a given CLI for a headless wake. It covers which program to run, which flags to pass, how to hand over the prompt, and how to read the reply.
 
-An adapter only controls the wake launch. Hooks are separate and are still installed by `x0x harness setup`.
+An adapter only controls the wake launch. x0x installs no hooks in the CLI. `x0x harness setup` removes the inbox polling hooks that x0x v0.66 and earlier installed.
 
 There are two kinds of adapter:
 
