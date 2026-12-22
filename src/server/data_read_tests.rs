@@ -385,13 +385,15 @@ async fn issue1094_grantee_route_waits_for_the_granted_agents_reply() {
                     .encode()
                     .expect("encode"),
             ),
-        );
+        )
+        .await;
         assert!(!call.is_finished());
         handle_data_read_typed(
             &grantee,
             &serve_slots(),
             typed(granted, MachineId([0; 32]), reply.encode().expect("encode")),
-        );
+        )
+        .await;
         let (got, _) = call.await.expect("route");
         assert_eq!(got, code);
     }
@@ -928,7 +930,8 @@ async fn issue1094_d2_grantee_write_routes() {
             &grantee,
             &serve_slots(),
             typed(granted, MachineId([0; 32]), reply.encode().expect("encode")),
-        );
+        )
+        .await;
         let (got, body) = call.await.expect("route");
         assert_eq!(got, code);
         if status == DataReadStatus::Ok {
@@ -1312,6 +1315,11 @@ async fn setup_grantor_and_grantee(
         .await
         .expect("grantee accept");
     grantee.agent.install_share_grant_store(grantee_store);
+    grantee
+        .contacts
+        .write()
+        .await
+        .set_trust(&grantor_agent, crate::contacts::TrustLevel::Known);
 
     (
         grantor,
@@ -1377,7 +1385,8 @@ async fn issue_test_rider(
 }
 
 #[tokio::test]
-async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_rider_and_webhook() {
+async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_and_webhook_but_not_to_riders()
+{
     use axum::routing::{get, post};
     use axum::Router;
     use futures_util::StreamExt as _;
@@ -2079,7 +2088,7 @@ async fn sharecap_data_forged_notice_from_non_grantor_is_ignored() {
         valid_notice.encode().expect("encode"),
     );
     unverified.verified = false;
-    handle_data_read_typed(&grantee, &serve_slots(), unverified);
+    handle_data_read_typed(&grantee, &serve_slots(), unverified).await;
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(
         matches!(
@@ -2241,12 +2250,13 @@ fn notice(grant: &ShareGrant, revision: u64) -> DataChangedNotice {
     }
 }
 
-fn deliver(state: &Arc<AppState>, from: (AgentId, MachineId), notice: &DataChangedNotice) {
+async fn deliver(state: &Arc<AppState>, from: (AgentId, MachineId), notice: &DataChangedNotice) {
     handle_data_read_typed(
         state,
         &serve_slots(),
         typed(from.0, from.1, notice.encode().expect("encode notice")),
-    );
+    )
+    .await;
 }
 
 async fn next_event(
@@ -2269,7 +2279,7 @@ async fn sharecap_data_strangers_cannot_suppress_a_grantors_notice() {
     for i in 0..=u16::try_from(DATA_CHANGED_INBOUND_SENDERS_CAP).expect("cap") {
         let mut id = [0xAB; 32];
         id[..2].copy_from_slice(&i.to_be_bytes());
-        deliver(&grantee, (AgentId(id), MachineId(id)), &notice(&grant, 1));
+        deliver(&grantee, (AgentId(id), MachineId(id)), &notice(&grant, 1)).await;
     }
     {
         let tracker = tracker(&grantee);
@@ -2281,7 +2291,8 @@ async fn sharecap_data_strangers_cannot_suppress_a_grantors_notice() {
         &grantee,
         (grantor.agent.agent_id(), grantor.agent.machine_id()),
         &notice(&grant, 1),
-    );
+    )
+    .await;
     let event = next_event(&mut rx).await;
     assert_eq!(event.event_type, GRANT_DATA_CHANGED_EVENT);
     assert_eq!(event.data["revision"], 1);
@@ -2298,7 +2309,7 @@ async fn sharecap_data_changed_drops_over_the_cap_give_one_resync() {
     let mut rx = grantee.broadcast_tx.subscribe();
 
     for revision in 1..=(DATA_CHANGED_INBOUND_SLOTS as u64 + 5) {
-        deliver(&grantee, from, &notice(&grant, revision));
+        deliver(&grantee, from, &notice(&grant, revision)).await;
     }
     assert_eq!(
         tracker(&grantee).in_flight,
@@ -2416,7 +2427,28 @@ async fn sharecap_data_read_response_reports_watch_registered() {
         .agent
         .capability_store()
         .insert(agent, MachineId([9; 32]), caps, now_ms()));
-    for registered in [Some(true), Some(false), None] {
+    let owner = UserKeypair::generate().expect("owner");
+    let now = unix_secs();
+    let grant = ShareGrant::sign(
+        &owner,
+        rand::random(),
+        Grantee::Agent(state.agent.agent_id()),
+        vec![agent],
+        vec![data_cap(DataAccess::Ro)],
+        now.saturating_sub(30),
+        now + 3_600,
+    )
+    .expect("sign");
+    let grants = Arc::new(ShareGrantStore::in_memory(state.agent.agent_id(), None));
+    grants.accept(grant, now).await.expect("accept");
+    state.agent.install_share_grant_store(grants);
+    for (trust, from_grantor, registered) in [
+        (crate::contacts::TrustLevel::Known, Some(true), Some(true)),
+        (crate::contacts::TrustLevel::Known, Some(false), Some(false)),
+        (crate::contacts::TrustLevel::Known, None, None),
+        (crate::contacts::TrustLevel::Unknown, None, Some(false)),
+    ] {
+        state.contacts.write().await.set_trust(&agent, trust);
         let call_state = Arc::clone(&state);
         let call = tokio::spawn(async move {
             read_granted_store(
@@ -2434,13 +2466,24 @@ async fn sharecap_data_read_response_reports_watch_registered() {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         };
-        let reply = DataReadReply::keys_fitting_watched(&request_id, Vec::new(), registered)
+        let asked = test_seam::sent_by(&state)
+            .iter()
+            .filter_map(|(_, payload)| DataReadRequest::decode(payload))
+            .find(|request| request.request_id == request_id)
+            .expect("request sent");
+        assert_eq!(
+            asked.watch,
+            (trust == crate::contacts::TrustLevel::Known).then_some(true),
+            "a watch is asked for only when its notices would be accepted"
+        );
+        let reply = DataReadReply::keys_fitting_watched(&request_id, Vec::new(), from_grantor)
             .expect("reply");
         handle_data_read_typed(
             &state,
             &serve_slots(),
             typed(agent, MachineId([9; 32]), reply),
-        );
+        )
+        .await;
         let (code, Json(body)) = call.await.expect("call");
         assert_eq!(code, StatusCode::OK);
         assert_eq!(
@@ -2448,4 +2491,118 @@ async fn sharecap_data_read_response_reports_watch_registered() {
             registered
         );
     }
+}
+
+fn grant_revocation(
+    owner: &UserKeypair,
+    grant: &ShareGrant,
+) -> crate::revocation::RevocationRecord {
+    crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::ShareGrant(crate::revocation::ShareGrantRevocation {
+            grant_id: grant.grant_id,
+            owner: grant.owner,
+            grant_expiry: grant.expiry,
+        }),
+        owner.public_key(),
+        owner.secret_key(),
+        unix_secs(),
+        None,
+    )
+    .expect("sign revocation")
+}
+
+/// WHY: anyone can deliver a self-signed grant, and ended grants stay in the
+/// store. Neither may emit an event, use up a real grantor's slots and rate
+/// limit, or make listeners re-read.
+#[tokio::test]
+async fn sharecap_data_changed_needs_an_accepted_grantor_and_an_active_grant() {
+    let now = unix_secs();
+    for case in ["stranger", "expired", "revoked"] {
+        let (not_before, expiry) = if case == "expired" {
+            (now - 7_200, now - 1_800)
+        } else {
+            (now - 30, now + 3_600)
+        };
+        let (grantor, _gdir, owner, grantee, _edir, _gm, grant) =
+            setup_grantor_and_grantee(DataAccess::Ro, not_before, expiry).await;
+        let from = (grantor.agent.agent_id(), grantor.agent.machine_id());
+        match case {
+            "stranger" => {
+                grantee
+                    .contacts
+                    .write()
+                    .await
+                    .set_trust(&from.0, crate::contacts::TrustLevel::Unknown);
+            }
+            "revoked" => {
+                assert!(grantee
+                    .agent
+                    .revocation_set()
+                    .write()
+                    .await
+                    .verify_and_insert_at(grant_revocation(&owner, &grant), None, now)
+                    .expect("insert revocation"));
+            }
+            _ => {}
+        }
+        let mut rx = grantee.broadcast_tx.subscribe();
+        for revision in 1..=u64::from(DATA_CHANGED_INBOUND_PER_WINDOW) + 5 {
+            deliver(&grantee, from, &notice(&grant, revision)).await;
+        }
+        {
+            let tracker = tracker(&grantee);
+            assert_eq!(tracker.in_flight, 0, "{case}: no slot");
+            assert!(tracker.inbound_limits.is_empty(), "{case}: no rate limit");
+            assert!(!tracker.resync_scheduled, "{case}: no resync");
+            assert!(tracker.entries.is_empty(), "{case}: nothing retained");
+        }
+        assert!(rx.try_recv().is_err(), "{case}: no event");
+    }
+}
+
+/// WHY: a grant from this install's own owner is held as `Issued`, and must
+/// still let the granted agent announce changes, contact or not. An issued
+/// grant for someone else must not.
+#[tokio::test]
+async fn sharecap_data_changed_is_accepted_between_agents_of_one_owner() {
+    let now = unix_secs();
+    let (grantor, _gdir, owner, grantee, _edir, _gm, grant) =
+        setup_grantor_and_grantee(DataAccess::Ro, now - 30, now + 3_600).await;
+    let from = (grantor.agent.agent_id(), grantor.agent.machine_id());
+    let for_another = ShareGrant::sign(
+        &owner,
+        rand::random(),
+        Grantee::Agent(AgentKeypair::generate().expect("other").agent_id()),
+        vec![from.0],
+        vec![data_cap(DataAccess::Ro)],
+        now - 30,
+        now + 3_600,
+    )
+    .expect("sign");
+    let grants = Arc::new(ShareGrantStore::in_memory(
+        grantee.agent.agent_id(),
+        Some(owner.user_id()),
+    ));
+    for held in [&grant, &for_another] {
+        assert_eq!(
+            grants.classify(held),
+            Some(crate::share_grant::GrantRole::Issued)
+        );
+        grants.accept(held.clone(), now).await.expect("accept");
+    }
+    grantee.agent.install_share_grant_store(grants);
+    grantee
+        .contacts
+        .write()
+        .await
+        .set_trust(&from.0, crate::contacts::TrustLevel::Unknown);
+    assert!(accepts_notices_from(&grantee, &from.0, GROUP, STORE).await);
+
+    let mut rx = grantee.broadcast_tx.subscribe();
+    deliver(&grantee, from, &notice(&for_another, 1)).await;
+    assert!(tracker(&grantee).inbound_limits.is_empty());
+    deliver(&grantee, from, &notice(&grant, 2)).await;
+    let event = next_event(&mut rx).await;
+    assert_eq!(event.event_type, GRANT_DATA_CHANGED_EVENT);
+    assert_eq!(event.data["grant_id"], grant.id_hex());
 }

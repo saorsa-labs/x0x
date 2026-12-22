@@ -259,3 +259,154 @@ async fn data_changed_watch_ends_when_the_grantee_stops_asking() {
     );
     assert!(!registry(&state).is_topic_watched(&topic()));
 }
+
+/// WHY: a decision about the old registration must not end, or mark as told,
+/// a watch that was registered again while the decision was being made.
+#[tokio::test]
+async fn data_changed_reregistered_watch_survives_a_stale_decision() {
+    let (state, _dir) = test_state().await;
+    let old = new_peer();
+    let new = (old.0, MachineId(rand::random()));
+    install_grants(&state, &[Grantee::Agent(old.0)]).await;
+    watch(&state, old).await;
+    let contacts = state.agent.contacts();
+    let mut held = contacts.write().await;
+    held.add_machine(&old.0, crate::contacts::MachineRecord::new(new.1, None));
+    held.set_identity_type(&old.0, crate::contacts::IdentityType::Pinned);
+    assert!(held.pin_machine(&old.0, &new.1));
+
+    let flush_state = Arc::clone(&state);
+    let flush = tokio::spawn(async move { flush_store_change(&flush_state, &topic()).await });
+    while delivery(&state, &old.0) != Some(Delivery::Queued) {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(watch(&state, new).await, Some(true));
+    assert!(!flush.is_finished(), "the decision waits for the contacts");
+    drop(held);
+
+    assert!(flush.await.expect("flush"), "the new watch is still owed");
+    assert_eq!(delivery(&state, &new.0), Some(Delivery::Queued));
+    assert!(revisions_to(&state, new.0).is_empty());
+    assert!(!deliver_queued(&state, &topic()).await);
+    assert_eq!(wait_revisions(&state, new.0, 1).await.len(), 1);
+}
+
+/// WHY: the fallback must be as strict as the grant evaluator: a grantee now
+/// bound to another machine is not told, but its watch is kept.
+#[tokio::test]
+async fn data_changed_is_not_sent_to_a_grantee_bound_to_another_machine() {
+    let (state, _dir) = test_state().await;
+    let peer = new_peer();
+    install_grants(&state, &[Grantee::Agent(peer.0)]).await;
+    watch(&state, peer).await;
+    state
+        .agent
+        .record_authenticated_binding_for_testing(
+            peer.0,
+            MachineId(rand::random()),
+            now_ms() / 1000,
+        )
+        .await;
+    assert!(!flush_store_change(&state, &topic()).await);
+    assert_eq!(delivery(&state, &peer.0), Some(Delivery::Parked));
+    assert!(registry(&state).outbox.order.is_empty());
+    assert!(revisions_to(&state, peer.0).is_empty());
+}
+
+/// WHY: a revoked granted agent has no authority left to announce changes.
+#[tokio::test]
+async fn data_changed_is_not_sent_by_a_revoked_agent() {
+    let (state, _dir) = test_state().await;
+    let peer = new_peer();
+    install_grants(&state, &[Grantee::Agent(peer.0)]).await;
+    watch(&state, peer).await;
+    let me = state.agent.identity().agent_keypair();
+    let now = now_ms() / 1000;
+    let record = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::Agent(me.agent_id()),
+        me.public_key(),
+        me.secret_key(),
+        now,
+        None,
+    )
+    .expect("sign revocation");
+    assert!(state
+        .agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert_at(record, None, now)
+        .expect("insert revocation"));
+    assert!(!flush_store_change(&state, &topic()).await);
+    assert_eq!(delivery(&state, &peer.0), None);
+    assert!(revisions_to(&state, peer.0).is_empty());
+}
+
+/// WHY: a change to a store with many unreachable grantees must not start a
+/// send for each of them at once, and must still tell every one.
+#[tokio::test]
+async fn data_changed_sends_are_bounded_and_reach_every_watcher() {
+    let (state, _dir) = test_state().await;
+    let peers: Vec<_> = (0..MAX_NOTICE_SENDS * 2 + 3).map(|_| new_peer()).collect();
+    let grantees: Vec<Grantee> = peers.iter().map(|p| Grantee::Agent(p.0)).collect();
+    install_grants(&state, &grantees).await;
+    for peer in &peers {
+        watch(&state, *peer).await;
+    }
+    let gate = crate::server::data_read::test_seam::hold_serves(&state);
+    let slots = Arc::clone(&registry(&state).outbox.slots);
+    for _ in 0..2 {
+        assert!(!flush_store_change(&state, &topic()).await);
+        assert_eq!(slots.available_permits(), 0);
+        assert!(registry(&state).outbox.order.len() <= peers.len());
+    }
+    assert!(peers.iter().all(|p| revisions_to(&state, p.0).is_empty()));
+
+    let gone = peers[peers.len() - 1];
+    apply_watch_request(&state, GROUP, STORE, gone.0, gone.1, None).await;
+    let peers = &peers[..peers.len() - 1];
+
+    gate.close();
+    let last = registry(&state).last_revision;
+    for peer in peers {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while revisions_to(&state, peer.0).last() != Some(&last) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("every watcher is told of the last change");
+    }
+    assert!(registry(&state).outbox.order.is_empty());
+    assert!(
+        revisions_to(&state, gone.0).is_empty(),
+        "a watch that ended while its notice waited gets nothing"
+    );
+}
+
+/// WHY: a revision that is not reserved on disk could be used again after a
+/// restart, so it must not leave the daemon until the file can be written.
+#[tokio::test]
+async fn data_changed_waits_until_its_revision_is_reserved_on_disk() {
+    let (state, dir) = test_state().await;
+    let peer = new_peer();
+    install_grants(&state, &[Grantee::Agent(peer.0)]).await;
+    watch(&state, peer).await;
+    let not_a_dir = dir.path().join("not-a-dir");
+    std::fs::write(&not_a_dir, b"x").expect("write");
+    let good = registry(&state).path.replace(not_a_dir.join(FILE_NAME));
+    {
+        let mut registry = registry(&state);
+        registry.last_revision = registry.reserved_revision;
+    }
+    assert!(flush_store_change(&state, &topic()).await, "tried again");
+    assert_eq!(delivery(&state, &peer.0), Some(Delivery::Queued));
+    assert!(registry(&state).outbox.order.is_empty());
+    assert!(revisions_to(&state, peer.0).is_empty());
+
+    registry(&state).path = good;
+    assert!(!deliver_queued(&state, &topic()).await);
+    let sent = wait_revisions(&state, peer.0, 1).await;
+    let reloaded = DataWatchRegistry::load(dir.path()).await;
+    assert!(reloaded.last_revision >= sent[0]);
+}

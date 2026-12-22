@@ -4,16 +4,19 @@
 //! A watch ends only when its grant is revoked or expires, its grantee is
 //! blocked or revoked, or the grantee stops asking for it. A notice that
 //! cannot be delivered is parked and sent again when the grantee is next seen
-//! (capability advert, binding, connection or presence). Watches are kept on
-//! disk, so a restarted daemon still knows whom to tell.
+//! (capability advert, binding, connection or presence). A notice that could
+//! not be decided (`Busy`) or whose revision could not be reserved on disk
+//! stays queued for the next flush of its store, one minimum interval later.
+//! Watches are kept on disk, so a restarted daemon still knows whom to tell.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::{error::RecvError, Receiver};
+use tokio::sync::Semaphore;
 
 use super::data_read::now_ms;
 use super::state::AppState;
@@ -27,6 +30,9 @@ use crate::share_grant::{Grantee, ShareCap};
 const MAX_DATA_WATCHED_STORES: usize = 256;
 const MAX_DATA_WATCHERS_PER_STORE: usize = 64;
 const MAX_GRANTS_PER_NOTICE_FANOUT: usize = 2;
+/// Watchers sent to at once on this daemon. An unreachable grantee holds its
+/// slot until the send times out.
+const MAX_NOTICE_SENDS: usize = 16;
 const GRANT_READ_BUDGET: Duration = Duration::from_secs(1);
 
 const FILE_NAME: &str = "data-watches.json";
@@ -50,6 +56,9 @@ enum Delivery {
 #[derive(Debug)]
 struct Watcher {
     machine: MachineId,
+    /// Which registration this is. A decision made without the registry lock
+    /// applies only while it is unchanged.
+    registration: u64,
     revision: u64,
     delivery: Delivery,
 }
@@ -68,6 +77,40 @@ enum Registered {
     Full,
 }
 
+/// Watchers waiting for one of the [`MAX_NOTICE_SENDS`] slots, oldest first.
+/// A newer notice for the same watcher replaces the waiting one, so the queue
+/// is never longer than the number of watchers.
+#[derive(Debug)]
+struct Outbox {
+    order: VecDeque<(String, AgentId)>,
+    notices: HashMap<(String, AgentId), OwedNotice>,
+    slots: Arc<Semaphore>,
+}
+
+impl Default for Outbox {
+    fn default() -> Self {
+        Self {
+            order: VecDeque::new(),
+            notices: HashMap::new(),
+            slots: Arc::new(Semaphore::new(MAX_NOTICE_SENDS)),
+        }
+    }
+}
+
+impl Outbox {
+    fn push(&mut self, notice: OwedNotice) {
+        let key = (notice.watch.topic.clone(), notice.watch.agent);
+        if self.notices.insert(key.clone(), notice).is_none() {
+            self.order.push_back(key);
+        }
+    }
+
+    fn pop(&mut self) -> Option<OwedNotice> {
+        let key = self.order.pop_front()?;
+        self.notices.remove(&key)
+    }
+}
+
 /// Opted-in `ShareCap::Data` watchers, by store topic.
 #[derive(Debug, Default)]
 pub(super) struct DataWatchRegistry {
@@ -76,6 +119,10 @@ pub(super) struct DataWatchRegistry {
     restored: bool,
     last_revision: u64,
     reserved_revision: u64,
+    last_registration: u64,
+    /// The last write failed, so the file does not have every watch.
+    unsaved: bool,
+    outbox: Outbox,
     stores: HashMap<String, WatchedStore>,
 }
 
@@ -158,12 +205,15 @@ impl DataWatchRegistry {
         if !self.stores.contains_key(&topic) && self.stores.len() >= MAX_DATA_WATCHED_STORES {
             return Registered::Full;
         }
+        self.last_registration += 1;
+        let registration = self.last_registration;
         let entry = self.stores.entry(topic).or_insert_with(|| WatchedStore {
             group: group.to_string(),
             store: store.to_string(),
             watchers: HashMap::new(),
         });
         if let Some(watcher) = entry.watchers.get_mut(&agent) {
+            watcher.registration = registration;
             if watcher.machine == machine {
                 return Registered::Known;
             }
@@ -177,6 +227,7 @@ impl DataWatchRegistry {
             agent,
             Watcher {
                 machine,
+                registration,
                 revision: 0,
                 delivery: Delivery::Current,
             },
@@ -193,6 +244,15 @@ impl DataWatchRegistry {
             self.stores.remove(topic);
         }
         removed
+    }
+
+    /// The watcher `watch` was taken from, unless it registered again since.
+    fn current(&mut self, watch: &WatchRef) -> Option<&mut Watcher> {
+        self.stores
+            .get_mut(&watch.topic)?
+            .watchers
+            .get_mut(&watch.agent)
+            .filter(|watcher| watcher.registration == watch.registration)
     }
 
     pub(super) fn is_topic_watched(&self, topic: &str) -> bool {
@@ -248,12 +308,13 @@ fn registry(state: &AppState) -> MutexGuard<'_, DataWatchRegistry> {
 }
 
 /// Write the current watches. The gate orders writers, and each writes the
-/// registry as it is when its turn comes.
-async fn persist(state: &AppState) {
+/// registry as it is when its turn comes. Returns whether the file is up to
+/// date; after a failure the next flush writes it again.
+async fn persist(state: &AppState) -> bool {
     let (path, gate) = {
         let registry = registry(state);
         let Some(path) = registry.path.clone() else {
-            return;
+            return true;
         };
         (path, Arc::clone(&registry.write_gate))
     };
@@ -272,10 +333,16 @@ async fn persist(state: &AppState) {
             .map_err(|error| error.to_string()),
         Err(error) => Err(error.to_string()),
     };
+    let mut registry = registry(state);
+    registry.unsaved = written.is_err();
     match written {
-        Ok(()) => registry(state).reserved_revision = floor,
+        Ok(()) => {
+            registry.reserved_revision = floor;
+            true
+        }
         Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "data watches were not saved");
+            tracing::error!(path = %path.display(), %error, "data watches were not saved");
+            false
         }
     }
 }
@@ -315,18 +382,41 @@ pub(super) async fn apply_watch_request(
 enum Standing {
     /// An active grant names this agent for the store.
     Covered(Vec<[u8; 32]>),
-    /// Cannot be decided now.
+    /// Cannot be decided now, or the agent is now bound to another machine
+    /// than the one that asked.
     Unknown,
     /// No active grant can cover it, or it is blocked or revoked.
     Ended,
 }
 
+#[derive(Debug, Clone)]
 struct WatchRef {
     topic: String,
     group: String,
     store: String,
     agent: AgentId,
     machine: MachineId,
+    registration: u64,
+}
+
+impl WatchRef {
+    fn new(topic: &str, entry: &WatchedStore, agent: AgentId, watcher: &Watcher) -> Self {
+        Self {
+            topic: topic.to_string(),
+            group: entry.group.clone(),
+            store: entry.store.clone(),
+            agent,
+            machine: watcher.machine,
+            registration: watcher.registration,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OwedNotice {
+    watch: WatchRef,
+    revision: u64,
+    grant_ids: Vec<[u8; 32]>,
 }
 
 async fn standings(state: &AppState, watches: &[WatchRef]) -> Vec<Standing> {
@@ -366,15 +456,28 @@ async fn standings(state: &AppState, watches: &[WatchRef]) -> Vec<Standing> {
             })
             .collect()
     };
+    let bindings = state.agent.authenticated_machine_bindings();
+    let mut rebound = Vec::with_capacity(watches.len());
+    for watch in watches {
+        rebound.push(
+            crate::dm_inbox::authenticated_machine_binding(&bindings, &watch.agent)
+                .await
+                .is_some_and(|bound| bound != watch.machine),
+        );
+    }
     let revocations = state.agent.revocation_set();
     let revoked = revocations.read().await;
     if revoked.revocation_resync_required() {
         return unknown();
     }
+    if revoked.is_agent_revoked(&grants.local_agent()) {
+        return watches.iter().map(|_| Standing::Ended).collect();
+    }
     watches
         .iter()
         .zip(barred)
-        .map(|(watch, barred)| {
+        .zip(rebound)
+        .map(|((watch, barred), rebound)| {
             if barred
                 || revoked.is_agent_revoked(&watch.agent)
                 || revoked.is_machine_revoked(&watch.machine)
@@ -398,12 +501,13 @@ async fn standings(state: &AppState, watches: &[WatchRef]) -> Vec<Standing> {
                     Grantee::User(_) => user_grant = true,
                 }
             }
-            if !ids.is_empty() {
-                Standing::Covered(ids)
-            } else if user_grant {
+            if ids.is_empty() && !user_grant {
+                Standing::Ended
+            } else if ids.is_empty() || rebound {
                 Standing::Unknown
             } else {
-                Standing::Ended
+                ids.sort_unstable();
+                Standing::Covered(ids)
             }
         })
         .collect()
@@ -414,13 +518,10 @@ async fn prune_ended(state: &AppState) {
         .stores
         .iter()
         .flat_map(|(topic, entry)| {
-            entry.watchers.iter().map(|(agent, watcher)| WatchRef {
-                topic: topic.clone(),
-                group: entry.group.clone(),
-                store: entry.store.clone(),
-                agent: *agent,
-                machine: watcher.machine,
-            })
+            entry
+                .watchers
+                .iter()
+                .map(|(agent, watcher)| WatchRef::new(topic, entry, *agent, watcher))
         })
         .collect();
     let standings = standings(state, &watches).await;
@@ -428,7 +529,7 @@ async fn prune_ended(state: &AppState) {
     {
         let mut registry = registry(state);
         for (watch, standing) in watches.iter().zip(standings) {
-            if matches!(standing, Standing::Ended) {
+            if matches!(standing, Standing::Ended) && registry.current(watch).is_some() {
                 removed |= registry.remove(&watch.topic, &watch.agent);
             }
         }
@@ -446,9 +547,10 @@ pub(super) async fn flush_store_change(state: &Arc<AppState>, topic: &str) -> bo
 }
 
 /// Send each queued notice on `topic`. Returns whether a watcher stayed
-/// queued because its grant evaluation was `Busy`.
+/// queued: its grant evaluation was `Busy`, it registered again meanwhile, or
+/// the revision reservation could not be saved.
 pub(super) async fn deliver_queued(state: &Arc<AppState>, topic: &str) -> bool {
-    let (queued, over_reserve) = {
+    let (queued, over_reserve, unsaved) = {
         let registry = registry(state);
         let Some(entry) = registry.stores.get(topic) else {
             return false;
@@ -459,81 +561,94 @@ pub(super) async fn deliver_queued(state: &Arc<AppState>, topic: &str) -> bool {
             .filter(|(_, watcher)| watcher.delivery == Delivery::Queued)
             .map(|(agent, watcher)| {
                 (
-                    WatchRef {
-                        topic: topic.to_string(),
-                        group: entry.group.clone(),
-                        store: entry.store.clone(),
-                        agent: *agent,
-                        machine: watcher.machine,
-                    },
+                    WatchRef::new(topic, entry, *agent, watcher),
                     watcher.revision,
                 )
             })
             .collect();
-        (queued, registry.last_revision > registry.reserved_revision)
+        (
+            queued,
+            registry.last_revision > registry.reserved_revision,
+            registry.unsaved,
+        )
     };
     if queued.is_empty() {
         return false;
     }
-    if over_reserve {
-        persist(state).await;
+    // Grantees ignore a revision that is not new, and one above the saved
+    // reservation could be used again after a restart.
+    if over_reserve || unsaved {
+        let saved = persist(state).await;
+        if over_reserve && !saved {
+            return true;
+        }
     }
 
-    let mut busy = false;
-    let mut send: Vec<(WatchRef, u64, Vec<[u8; 32]>)> = Vec::new();
+    let mut decided: Vec<(WatchRef, u64, Standing)> = Vec::new();
     let mut undecided = Vec::new();
     let mut undecided_revisions = Vec::new();
     for (watch, revision) in queued {
         match evaluate(state, &watch).await {
-            NonblockingEval::Busy => busy = true,
-            NonblockingEval::Done(ids) if !ids.is_empty() => send.push((watch, revision, ids)),
+            NonblockingEval::Busy => {}
+            NonblockingEval::Done(ids) if !ids.is_empty() => {
+                decided.push((watch, revision, Standing::Covered(ids)));
+            }
             NonblockingEval::Done(_) => {
                 undecided.push(watch);
                 undecided_revisions.push(revision);
             }
         }
     }
-    let mut parked = Vec::new();
-    let mut ended = Vec::new();
     if !undecided.is_empty() {
         let standings = standings(state, &undecided).await;
-        for ((watch, revision), standing) in undecided
-            .into_iter()
-            .zip(undecided_revisions)
-            .zip(standings)
-        {
-            match standing {
-                Standing::Covered(ids) => send.push((watch, revision, ids)),
-                Standing::Unknown => parked.push(watch.agent),
-                Standing::Ended => ended.push(watch.agent),
-            }
-        }
+        decided.extend(
+            undecided
+                .into_iter()
+                .zip(undecided_revisions)
+                .zip(standings)
+                .map(|((watch, revision), standing)| (watch, revision, standing)),
+        );
     }
-    {
-        let mut registry = registry(state);
-        for agent in &ended {
-            registry.remove(topic, agent);
-        }
-        if let Some(entry) = registry.stores.get_mut(topic) {
-            for agent in &parked {
-                if let Some(watcher) = entry.watchers.get_mut(agent) {
-                    watcher.delivery = Delivery::Parked;
-                }
-            }
-            for (watch, _, _) in &send {
-                if let Some(watcher) = entry.watchers.get_mut(&watch.agent) {
-                    watcher.delivery = Delivery::Current;
-                }
-            }
-        }
-    }
-    if !ended.is_empty() {
+    let (ended, still_queued) = settle(state, topic, decided);
+    if ended {
         persist(state).await;
     }
-    for (watch, revision, ids) in send {
-        send_notices(state, watch, revision, ids);
+    send_owed(state);
+    still_queued
+}
+
+/// Apply what was decided without the lock to the watchers that are unchanged
+/// since. Returns whether a watch ended, and whether a watcher is still queued.
+fn settle(state: &AppState, topic: &str, decided: Vec<(WatchRef, u64, Standing)>) -> (bool, bool) {
+    let mut registry = registry(state);
+    let mut ended = false;
+    for (watch, revision, standing) in decided {
+        let Some(watcher) = registry
+            .current(&watch)
+            .filter(|watcher| watcher.revision == revision)
+        else {
+            continue;
+        };
+        match standing {
+            Standing::Covered(grant_ids) => {
+                watcher.delivery = Delivery::Current;
+                registry.outbox.push(OwedNotice {
+                    watch,
+                    revision,
+                    grant_ids,
+                });
+            }
+            Standing::Unknown => watcher.delivery = Delivery::Parked,
+            Standing::Ended => ended |= registry.remove(topic, &watch.agent),
+        }
     }
-    busy
+    let still_queued = registry.stores.get(topic).is_some_and(|entry| {
+        entry
+            .watchers
+            .values()
+            .any(|watcher| watcher.delivery == Delivery::Queued)
+    });
+    (ended, still_queued)
 }
 
 async fn evaluate(state: &AppState, watch: &WatchRef) -> NonblockingEval<Vec<[u8; 32]>> {
@@ -556,31 +671,78 @@ async fn evaluate(state: &AppState, watch: &WatchRef) -> NonblockingEval<Vec<[u8
     }
 }
 
-fn send_notices(state: &Arc<AppState>, watch: WatchRef, revision: u64, ids: Vec<[u8; 32]>) {
-    let payloads: Vec<Vec<u8>> = ids
-        .into_iter()
-        .take(MAX_GRANTS_PER_NOTICE_FANOUT)
-        .filter_map(|grant_id| {
-            DataChangedNotice {
-                kind: DataChangedKind::DataChanged,
-                grant_id: hex::encode(grant_id),
-                group_id: watch.group.clone(),
-                store_id: watch.store.clone(),
-                revision,
+/// Start a sender for the outbox if a slot is free. At most
+/// [`MAX_NOTICE_SENDS`] senders run, and each empties the outbox before it
+/// ends.
+fn send_owed(state: &Arc<AppState>) {
+    loop {
+        let slot = {
+            let registry = registry(state);
+            if registry.outbox.order.is_empty() {
+                return;
             }
-            .encode()
-        })
-        .collect();
-    let task_state = Arc::clone(state);
-    state.spawn_detached(async move {
-        let mut delivered = true;
-        for payload in payloads {
-            delivered &= super::data_read::send_frame(&task_state, watch.agent, payload).await;
+            let Ok(slot) = Arc::clone(&registry.outbox.slots).try_acquire_owned() else {
+                return;
+            };
+            slot
+        };
+        let Some(first) = registry(state).outbox.pop() else {
+            continue;
+        };
+        let task_state = Arc::clone(state);
+        let admitted = state.spawn_detached(async move {
+            let mut next = Some(first);
+            while let Some(owed) = next {
+                send_notices(&task_state, owed).await;
+                next = registry(&task_state).outbox.pop();
+            }
+            drop(slot);
+            send_owed(&task_state);
+        });
+        if !admitted {
+            return;
         }
-        if !delivered {
-            park_undelivered(&task_state, &watch, revision);
+    }
+}
+
+async fn send_notices(state: &AppState, owed: OwedNotice) {
+    #[cfg(test)]
+    super::data_read::test_seam::wait_hold(state).await;
+    let OwedNotice {
+        watch,
+        revision,
+        grant_ids,
+    } = owed;
+    let still_owed = registry(state)
+        .stores
+        .get(&watch.topic)
+        .and_then(|entry| entry.watchers.get(&watch.agent))
+        .is_some_and(|watcher| watcher.revision == revision);
+    if !still_owed {
+        return;
+    }
+    // The grant may have ended while the notice waited for a slot.
+    let standing = standings(state, std::slice::from_ref(&watch)).await;
+    if matches!(standing.first(), Some(Standing::Ended)) {
+        park_undelivered(state, &watch, revision);
+        return;
+    }
+    let mut delivered = true;
+    for grant_id in grant_ids.into_iter().take(MAX_GRANTS_PER_NOTICE_FANOUT) {
+        let notice = DataChangedNotice {
+            kind: DataChangedKind::DataChanged,
+            grant_id: hex::encode(grant_id),
+            group_id: watch.group.clone(),
+            store_id: watch.store.clone(),
+            revision,
+        };
+        if let Some(payload) = notice.encode() {
+            delivered &= super::data_read::send_frame(state, watch.agent, payload).await;
         }
-    });
+    }
+    if !delivered {
+        park_undelivered(state, &watch, revision);
+    }
 }
 
 fn park_undelivered(state: &AppState, watch: &WatchRef, revision: u64) {

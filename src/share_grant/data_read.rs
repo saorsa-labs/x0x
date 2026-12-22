@@ -306,7 +306,7 @@ pub struct DataReadReply {
     pub error: Option<String>,
     /// Answers a request with `watch`: `Some(true)` when the granted agent will
     /// push `grant.data_changed`, `Some(false)` when it has no room for one
-    /// more watcher. Omitted for requests without `watch`.
+    /// more watcher. Omitted unless the request has `watch: true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_registered: Option<bool>,
 }

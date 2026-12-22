@@ -72,7 +72,7 @@ pub(super) struct DataReadServeLimits {
     strangers: DataReadServeCounts,
 }
 
-/// Local event name emitted on `/events`, `/ws`, scoped `/rider/events`, and webhooks.
+/// Local event name emitted on `/events`, `/ws` and webhooks, never to riders.
 pub(in crate::server) const GRANT_DATA_CHANGED_EVENT: &str = "grant.data_changed";
 
 /// Internal broadcast event: inbound notices were dropped, so every listener
@@ -209,7 +209,7 @@ pub(super) async fn run_data_read_consumer(
             typed = rx.recv() => typed,
         };
         let Some(typed) = typed else { break };
-        handle_data_read_typed(&state, &slots, typed);
+        handle_data_read_typed(&state, &slots, typed).await;
     }
 }
 
@@ -221,7 +221,7 @@ pub(super) async fn run_data_read_consumer(
 /// detached task, and the consumer stays free for the next reply. With no
 /// free slot the request is dropped unserved, as over the serve limit: the
 /// grantee's call times out.
-pub(super) fn handle_data_read_typed(
+pub(super) async fn handle_data_read_typed(
     state: &Arc<AppState>,
     slots: &Arc<Semaphore>,
     mut typed: DmTypedPayload,
@@ -254,7 +254,7 @@ pub(super) fn handle_data_read_typed(
         if let Some(reply) = DataReadReply::decode(&typed.payload) {
             complete_waiter(state, &typed.sender, reply);
         } else if let Some(notice) = DataChangedNotice::decode(&typed.payload) {
-            receive_data_changed_notice(state, typed.sender, typed.machine_id, notice);
+            receive_data_changed_notice(state, typed.sender, typed.machine_id, notice).await;
         }
     }
 }
@@ -554,26 +554,6 @@ pub(super) fn complete_waiter(state: &AppState, from: &AgentId, reply: DataReadR
     }
 }
 
-/// The received grant that lets `sender` announce changes to `(group_id,
-/// store_id)`, before the time, trust and revocation checks.
-fn received_data_grant(
-    state: &AppState,
-    grant_id: &[u8; 32],
-    sender: &AgentId,
-    group_id: &str,
-    store_id: &str,
-) -> Option<crate::share_grant::ShareGrant> {
-    let grant = state.agent.share_grant_store()?.received_grant(grant_id)?;
-    let covers_store = grant.caps.iter().any(|cap| {
-        matches!(
-            cap,
-            crate::share_grant::ShareCap::Data { group, store, .. }
-                if group == group_id && store == store_id
-        )
-    });
-    (covers_store && grant.agents.contains(sender)).then_some(grant)
-}
-
 /// Holds one of the [`DATA_CHANGED_INBOUND_SLOTS`].
 struct InboundNoticeSlot(Arc<AppState>);
 
@@ -608,20 +588,29 @@ fn admit_inbound_notice(
     Some(InboundNoticeSlot(Arc::clone(state)))
 }
 
-/// Grantee side: take one notice from the wire. Only a sender named by a
-/// received grant for the store can use a slot or the rate limit, so a
-/// stranger cannot suppress a grantor's notices. A grantor's notice that is
-/// dropped here becomes a `resync`.
-fn receive_data_changed_notice(
+/// Grantee side: take one notice from the wire. Only an accepted grantor with
+/// an active grant ([`grant_standing`]) can use a slot or the rate limit or
+/// cause a `resync`, so nobody else can suppress a grantor's notices. A
+/// grantor's notice that is dropped here becomes a `resync`.
+async fn receive_data_changed_notice(
     state: &Arc<AppState>,
     sender: AgentId,
     machine: MachineId,
     notice: DataChangedNotice,
 ) {
-    let granted = notice.grant_id_bytes().is_some_and(|id| {
-        received_data_grant(state, &id, &sender, &notice.group_id, &notice.store_id).is_some()
-    });
-    if !granted {
+    let Some(grant_id) = notice.grant_id_bytes() else {
+        return;
+    };
+    let standing = notice_standing(
+        state,
+        &grant_id,
+        &sender,
+        &machine,
+        &notice.group_id,
+        &notice.store_id,
+    )
+    .await;
+    if standing == NoticeStanding::Denied {
         return;
     }
     let Some(slot) = admit_inbound_notice(state, &sender, now_ms()) else {
@@ -667,6 +656,8 @@ enum NoticeStanding {
     Denied,
 }
 
+/// What the grant `grant_id` says about a notice from `(sender, machine)` for
+/// `(group_id, store_id)`.
 async fn notice_standing(
     state: &AppState,
     grant_id: &[u8; 32],
@@ -675,46 +666,96 @@ async fn notice_standing(
     group_id: &str,
     store_id: &str,
 ) -> NoticeStanding {
-    let Some(grant) = received_data_grant(state, grant_id, sender, group_id, store_id) else {
-        return NoticeStanding::Denied;
-    };
-    let now_unix = state.agent.owner_trust().now_unix_secs();
-    if now_unix == 0 {
-        return NoticeStanding::Held;
+    let grant = state
+        .agent
+        .share_grant_store()
+        .and_then(|grants| grants.data_grant_from(grant_id, sender, group_id, store_id));
+    match grant {
+        Some(grant) => grant_standing(state, &grant, sender, Some(machine)).await,
+        None => NoticeStanding::Denied,
     }
-    if !grant.is_active_at(now_unix) {
-        return NoticeStanding::Denied;
-    }
+}
+
+/// Whether `grant` lets `sender` announce changes here. Anyone can deliver a
+/// self-signed grant, so holding one is not enough: the sender must be a
+/// `Known` or `Trusted` contact (or pinned to `machine`), or the grant must be
+/// signed by this install's owner. `machine` is `None` before the sender's
+/// machine is known; its checks are then skipped.
+async fn grant_standing(
+    state: &AppState,
+    grant: &crate::share_grant::ShareGrant,
+    sender: &AgentId,
+    machine: Option<&MachineId>,
+) -> NoticeStanding {
+    use crate::contacts::{IdentityType, TrustLevel};
+    use crate::trust::{TrustContext, TrustDecision, TrustEvaluator};
+
+    let same_owner = state
+        .agent
+        .share_grant_store()
+        .and_then(|grants| grants.local_owner())
+        == Some(grant.owner);
     {
         let contacts = state.contacts.read().await;
-        let decision =
-            crate::trust::TrustEvaluator::new(&contacts).evaluate(&crate::trust::TrustContext {
-                agent_id: sender,
-                machine_id: machine,
-            });
-        if contacts.is_revoked(sender)
-            || matches!(
-                decision,
-                crate::trust::TrustDecision::RejectBlocked
-                    | crate::trust::TrustDecision::RejectMachineMismatch
-            )
-        {
+        let accepted = match machine {
+            Some(machine_id) => {
+                match TrustEvaluator::new(&contacts).evaluate(&TrustContext {
+                    agent_id: sender,
+                    machine_id,
+                }) {
+                    TrustDecision::Accept | TrustDecision::AcceptWithFlag => true,
+                    TrustDecision::Unknown => same_owner,
+                    TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch => false,
+                }
+            }
+            None => match contacts.get(sender) {
+                Some(contact) => match contact.trust_level {
+                    TrustLevel::Blocked => false,
+                    TrustLevel::Known | TrustLevel::Trusted => true,
+                    TrustLevel::Unknown => {
+                        same_owner || contact.identity_type == IdentityType::Pinned
+                    }
+                },
+                None => same_owner,
+            },
+        };
+        if !accepted || contacts.is_revoked(sender) {
             return NoticeStanding::Denied;
         }
     }
     let revocations = state.agent.revocation_set();
     let revoked = revocations.read().await;
-    if revoked.revocation_resync_required() {
-        return NoticeStanding::Held;
-    }
     if revoked.is_share_grant_revoked(&grant.grant_id, &grant.owner)
         || revoked.is_agent_revoked(sender)
-        || revoked.is_machine_revoked(machine)
-        || revoked.is_binding_revoked(sender, machine)
+        || machine.is_some_and(|machine| {
+            revoked.is_machine_revoked(machine) || revoked.is_binding_revoked(sender, machine)
+        })
     {
         return NoticeStanding::Denied;
     }
+    let now_unix = state.agent.owner_trust().now_unix_secs();
+    if now_unix != 0 && !grant.is_active_at(now_unix) {
+        return NoticeStanding::Denied;
+    }
+    if now_unix == 0 || revoked.revocation_resync_required() {
+        return NoticeStanding::Held;
+    }
     NoticeStanding::Allowed
+}
+
+/// Whether notices from `agent` for `(group, store)` can be accepted here. A
+/// watch is asked for only then, so `watch_registered: true` is never a
+/// promise this daemon would break.
+async fn accepts_notices_from(state: &AppState, agent: &AgentId, group: &str, store: &str) -> bool {
+    let Some(grants) = state.agent.share_grant_store() else {
+        return false;
+    };
+    for grant in grants.data_grants_from(agent, group, store) {
+        if grant_standing(state, &grant, agent, None).await != NoticeStanding::Denied {
+            return true;
+        }
+    }
+    false
 }
 
 /// Grantee side: verify that `notice` was sent by an active, non-revoked
@@ -934,18 +975,21 @@ pub(super) async fn read_granted_store(
     if let Some(refusal) = dot_segment_refusal([group.as_str(), store.as_str()], op.key()) {
         return refusal;
     }
+    let watch = accepts_notices_from(state, &agent, &group, &store)
+        .await
+        .then_some(true);
     let encode = |request_id| {
         DataReadRequest {
             request_id,
             group,
             store,
             op,
-            watch: Some(true),
+            watch,
         }
         .encode()
     };
     let bit = crate::dm::CapabilityRegistry::DATA_READ_V1;
-    call_granted_agent(state, agent, encode, bit, "data_read_v1").await
+    call_granted_agent(state, agent, encode, bit, "data_read_v1", watch.is_some()).await
 }
 
 /// Slice D2, grantee side: write `op` to `(group, store)` on `agent`.
@@ -959,28 +1003,33 @@ pub(super) async fn write_granted_store(
     if let Some(refusal) = dot_segment_refusal([group.as_str(), store.as_str()], Some(op.key())) {
         return refusal;
     }
+    let watch = accepts_notices_from(state, &agent, &group, &store)
+        .await
+        .then_some(true);
     let encode = |request_id| {
         DataWriteRequest {
             request_id,
             group,
             store,
             op,
-            watch: Some(true),
+            watch,
         }
         .encode()
     };
     let bit = crate::dm::CapabilityRegistry::DATA_WRITE_V1;
-    call_granted_agent(state, agent, encode, bit, "data_write_v1").await
+    call_granted_agent(state, agent, encode, bit, "data_write_v1", watch.is_some()).await
 }
 
 /// Send one request, built by `encode` from a fresh request id, to `agent`
 /// when its current verified advert sets `bit`, and answer with its reply.
+/// When no watch was asked for, a granted reply says so.
 async fn call_granted_agent(
     state: &AppState,
     agent: AgentId,
     encode: impl FnOnce(String) -> Option<Vec<u8>>,
     bit: u64,
     capability: &str,
+    asked_to_watch: bool,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let request_id = hex::encode(rand::random::<[u8; 16]>());
     let Some(payload) = encode(request_id.clone()) else {
@@ -1019,7 +1068,11 @@ async fn call_granted_agent(
     send_payload(state, agent, payload);
     match tokio::time::timeout(DATA_READ_REPLY_TIMEOUT, rx).await {
         Ok(Ok(reply)) => {
-            let watch_registered = reply.watch_registered;
+            let watch_registered = if asked_to_watch || reply.status == DataReadStatus::Forbidden {
+                reply.watch_registered
+            } else {
+                Some(false)
+            };
             let (code, Json(mut body)) = reply_response(reply);
             if let Some(registered) = watch_registered {
                 body["watch_registered"] = serde_json::json!(registered);
@@ -1128,8 +1181,8 @@ pub(super) mod test_seam {
     type Hold = (String, Arc<tokio::sync::Semaphore>);
     static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 
-    /// Hold every request serve on `state` until the returned gate is
-    /// closed.
+    /// Hold every request serve and notice send on `state` until the
+    /// returned gate is closed.
     pub(in crate::server) fn hold_serves(state: &AppState) -> Arc<tokio::sync::Semaphore> {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         HOLDS
@@ -1166,7 +1219,7 @@ pub(super) mod test_seam {
     }
 
     /// Wait while a hold on `state` is open.
-    pub(super) async fn wait_hold(state: &AppState) {
+    pub(in crate::server) async fn wait_hold(state: &AppState) {
         let me = hex::encode(state.agent.agent_id().as_bytes());
         let gate = HOLDS
             .lock()
