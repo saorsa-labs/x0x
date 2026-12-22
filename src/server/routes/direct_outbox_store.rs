@@ -9,7 +9,7 @@ use crate::storage::outbox::{OutboxMap, OutboxRecord};
 
 use super::{
     decode_hex_array, kept, AttemptEntry, DirectSendNow, DirectSendObligation, DirectSendOptions,
-    DirectSendTerminal, TerminalLedger, DIRECT_SEND_ATTEMPT_DIGESTS_CAP,
+    DirectSendTerminal, RiderSend, TerminalLedger, DIRECT_SEND_ATTEMPT_DIGESTS_CAP,
     DIRECT_SEND_ATTEMPT_MACHINES_CAP, DIRECT_SEND_OUTBOX_CAPS, DIRECT_SEND_OUTBOX_FILE,
     DIRECT_SEND_OUTBOX_LEGACY_FILE, DIRECT_SEND_OUTCOMES_CAP, DIRECT_SEND_OUTCOMES_FILE,
     DIRECT_SEND_OUTCOMES_KEEP_MS,
@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS terminal_outcomes (
     payload_digest BLOB NOT NULL,
     recorded_at_ms INTEGER NOT NULL,
     seq INTEGER NOT NULL,
-    reason TEXT
+    reason TEXT,
+    rider_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_terminal_outcomes_seq
     ON terminal_outcomes (seq);
@@ -74,6 +75,7 @@ pub(super) struct OutcomeRow {
     pub(super) digest: [u8; 32],
     pub(super) recorded_at_ms: u64,
     pub(super) seq: u64,
+    pub(super) rider: Option<RiderSend>,
 }
 
 pub(super) struct RescheduleRow {
@@ -696,7 +698,7 @@ fn open_and_init(db_path: &Path, busy_timeout_ms: i64) -> Result<Connection, Sto
                     )));
                 }
             }
-            ensure_terminal_outcomes_reason_column(&mut conn, db_path)?;
+            ensure_terminal_outcomes_columns(&mut conn, db_path)?;
         }
         other => {
             return Err(StoreOpenError::corrupt(format!(
@@ -710,42 +712,48 @@ fn open_and_init(db_path: &Path, busy_timeout_ms: i64) -> Result<Connection, Sto
     Ok(conn)
 }
 
-fn ensure_terminal_outcomes_reason_column(
+fn ensure_terminal_outcomes_columns(
     conn: &mut Connection,
     db_path: &Path,
 ) -> Result<(), StoreOpenError> {
-    let has_reason = {
+    let mut present: Vec<String> = Vec::new();
+    {
         let mut stmt = conn
             .prepare("PRAGMA table_info(terminal_outcomes)")
             .map_err(|e| classify_sqlite_error("inspect terminal_outcomes columns", e))?;
         let mut rows = stmt
             .query([])
             .map_err(|e| classify_sqlite_error("query terminal_outcomes columns", e))?;
-        let mut found = false;
         while let Some(row) = rows
             .next()
             .map_err(|e| classify_sqlite_error("step terminal_outcomes columns", e))?
         {
-            let name: String = row
-                .get(1)
-                .map_err(|e| classify_sqlite_error("read terminal_outcomes column name", e))?;
-            if name == "reason" {
-                found = true;
-                break;
-            }
+            present.push(
+                row.get(1)
+                    .map_err(|e| classify_sqlite_error("read terminal_outcomes column name", e))?,
+            );
         }
-        found
-    };
-    if !has_reason {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| classify_sqlite_error("begin add terminal_outcomes.reason tx", e))?;
-        tx.execute("ALTER TABLE terminal_outcomes ADD COLUMN reason TEXT", [])
-            .map_err(|e| classify_sqlite_error("add terminal_outcomes.reason", e))?;
-        tx.commit()
-            .map_err(|e| classify_sqlite_error("commit add terminal_outcomes.reason", e))?;
-        enforce_wal_permissions(db_path);
     }
+    let missing: Vec<&str> = ["reason", "rider_json"]
+        .into_iter()
+        .filter(|column| !present.iter().any(|have| have == column))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| classify_sqlite_error("begin add terminal_outcomes columns tx", e))?;
+    for column in missing {
+        tx.execute(
+            &format!("ALTER TABLE terminal_outcomes ADD COLUMN {column} TEXT"),
+            [],
+        )
+        .map_err(|e| classify_sqlite_error(&format!("add terminal_outcomes.{column}"), e))?;
+    }
+    tx.commit()
+        .map_err(|e| classify_sqlite_error("commit add terminal_outcomes columns", e))?;
+    enforce_wal_permissions(db_path);
     Ok(())
 }
 
@@ -1073,6 +1081,7 @@ fn maybe_migrate_legacy_json(
                 digest,
                 recorded_at_ms,
                 seq: next_seq,
+                rider: None,
             };
             next_seq = next_seq.saturating_add(1);
             insert_ignore_outcome_tx(&tx, &row).map_err(StoreOpenError::transient)?;
@@ -1220,6 +1229,11 @@ fn decode_outcome_row(row: &rusqlite::Row<'_>) -> Result<OutcomeRow, String> {
     let recorded_raw: i64 = row.get(4).map_err(|e| format!("recorded_at_ms: {e}"))?;
     let seq_raw: i64 = row.get(5).map_err(|e| format!("seq: {e}"))?;
     let reason: Option<String> = row.get(6).map_err(|e| format!("reason: {e}"))?;
+    let rider_json: Option<String> = row.get(7).map_err(|e| format!("rider_json: {e}"))?;
+    let rider = rider_json
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(|e| format!("invalid rider_json: {e}"))?;
 
     let request_id: [u8; 16] = rid_blob
         .try_into()
@@ -1237,6 +1251,7 @@ fn decode_outcome_row(row: &rusqlite::Row<'_>) -> Result<OutcomeRow, String> {
         digest,
         recorded_at_ms,
         seq,
+        rider,
     })
 }
 
@@ -1375,7 +1390,8 @@ fn read_and_validate_db(
     {
         let mut stmt = conn
             .prepare(
-                "SELECT request_id, status, error, payload_digest, recorded_at_ms, seq, reason
+                "SELECT request_id, status, error, payload_digest, recorded_at_ms, seq, reason,
+                        rider_json
                  FROM terminal_outcomes
                  ORDER BY seq DESC",
             )
@@ -1425,6 +1441,7 @@ fn read_and_validate_db(
                 row.digest,
                 row.recorded_at_ms,
                 row.seq,
+                row.rider,
             );
         }
     }
@@ -1547,12 +1564,22 @@ fn insert_ignore_obligation_tx(
     Ok(())
 }
 
+fn encode_rider_json(row: &OutcomeRow) -> Result<Option<String>, String> {
+    row.rider
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| format!("encode rider_json: {e}"))
+}
+
 fn upsert_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<(), String> {
     let (status, error, reason) = row.outcome.wire();
+    let rider_json = encode_rider_json(row)?;
     tx.execute(
         "INSERT OR REPLACE INTO terminal_outcomes (
-             request_id, status, error, payload_digest, recorded_at_ms, seq, reason
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             request_id, status, error, payload_digest, recorded_at_ms, seq, reason,
+             rider_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             row.request_id.as_slice(),
             status,
@@ -1561,6 +1588,7 @@ fn upsert_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<(), Strin
             u64_to_i64(row.recorded_at_ms),
             u64_to_i64(row.seq),
             reason.as_deref(),
+            rider_json.as_deref(),
         ],
     )
     .map_err(|e| format!("upsert terminal_outcomes: {e}"))?;
@@ -1569,10 +1597,12 @@ fn upsert_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<(), Strin
 
 fn insert_ignore_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<(), String> {
     let (status, error, reason) = row.outcome.wire();
+    let rider_json = encode_rider_json(row)?;
     tx.execute(
         "INSERT OR IGNORE INTO terminal_outcomes (
-             request_id, status, error, payload_digest, recorded_at_ms, seq, reason
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             request_id, status, error, payload_digest, recorded_at_ms, seq, reason,
+             rider_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             row.request_id.as_slice(),
             status,
@@ -1581,6 +1611,7 @@ fn insert_ignore_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<()
             u64_to_i64(row.recorded_at_ms),
             u64_to_i64(row.seq),
             reason.as_deref(),
+            rider_json.as_deref(),
         ],
     )
     .map_err(|e| format!("migrate terminal_outcomes: {e}"))?;

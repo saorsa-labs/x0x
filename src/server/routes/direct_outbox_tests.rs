@@ -5217,3 +5217,233 @@ async fn outbox_receipt_preserves_recipient_rejected_reason_and_upgrades_v1_tabl
     assert_eq!(late.error, None);
     assert_eq!(late.reason, None);
 }
+
+const RIDER_A: &str = "aa";
+const RIDER_B: &str = "bb";
+
+fn rider_id(byte: &str) -> String {
+    byte.repeat(32)
+}
+
+fn rider_obligation(rider: &str, logical_id: &str, recipient: AgentId) -> DirectSendObligation {
+    let sub_agent_id = rider_id(rider);
+    let sub = AgentId(
+        hex::decode(&sub_agent_id)
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes"),
+    );
+    let mut o = obligation(logical_id, recipient, now_unix_ms() + 3_600_000);
+    o.request_id = hex::encode(
+        crate::dm::DmLogicalId::parse(logical_id)
+            .expect("valid logical id")
+            .rider_request_id(agent(1), sub, recipient),
+    );
+    o.options.rider_dm = Some(RiderDmSender {
+        sub_agent_id,
+        token_id: 1,
+        target_sub_agent_id: "cd".repeat(32),
+    });
+    o
+}
+
+/// Hold `count` sends without a durable write for each.
+async fn hold(
+    outbox: &DirectSendOutbox,
+    count: usize,
+    make: impl Fn(usize) -> DirectSendObligation,
+) {
+    let mut entries = outbox.inner.entries.write().await;
+    for i in 0..count {
+        let o = make(i);
+        entries.entry(o.recipient.clone()).or_default().push(o);
+    }
+}
+
+#[tokio::test]
+async fn rider_dm_sender_cannot_fill_a_recipient_partition() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let own = RIDER_DM_SENDER_CAPS.per_partition;
+    let all = RIDER_DM_ALL_CAPS.per_partition;
+    hold(&outbox, own - 1, |i| {
+        rider_obligation(RIDER_A, &format!("a-{i}"), peer)
+    })
+    .await;
+    let last = rider_obligation(RIDER_A, "a-last", peer);
+    assert_eq!(
+        outbox.enqueue(last.clone(), no_record()).await,
+        EnqueueOutcome::Queued
+    );
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_A, "a-over", peer), no_record())
+            .await,
+        EnqueueOutcome::RiderQuota
+    );
+    assert_ne!(
+        outbox.enqueue(last, no_record()).await,
+        EnqueueOutcome::RiderQuota,
+        "a replay of a held send needs no room"
+    );
+
+    hold(&outbox, all - own - 1, |i| {
+        rider_obligation(RIDER_B, &format!("b-{i}"), peer)
+    })
+    .await;
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_B, "b-last", peer), no_record())
+            .await,
+        EnqueueOutcome::Queued
+    );
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_B, "b-over", peer), no_record())
+            .await,
+        EnqueueOutcome::RiderQuota,
+        "all riders together leave room for the owner"
+    );
+    assert_eq!(
+        outbox
+            .enqueue(
+                obligation("owner", peer, now_unix_ms() + 60_000),
+                no_record()
+            )
+            .await,
+        EnqueueOutcome::Queued
+    );
+}
+
+#[tokio::test]
+async fn rider_dm_sender_cannot_fill_the_outbox() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    hold(&outbox, RIDER_DM_SENDER_CAPS.total, |i| {
+        let peer = agent(10 + u8::try_from(i / 16).expect("small"));
+        rider_obligation(RIDER_A, &format!("a-{i}"), peer)
+    })
+    .await;
+    let fresh = agent(200);
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_A, "a-over", fresh), no_record())
+            .await,
+        EnqueueOutcome::RiderQuota
+    );
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_B, "b-1", fresh), no_record())
+            .await,
+        EnqueueOutcome::Queued,
+        "one rider's quota does not limit another"
+    );
+    assert_eq!(
+        outbox
+            .enqueue(
+                obligation("owner", fresh, now_unix_ms() + 60_000),
+                no_record()
+            )
+            .await,
+        EnqueueOutcome::Queued
+    );
+}
+
+#[tokio::test]
+async fn rider_dm_payload_bytes_count_against_the_sender() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    hold(&outbox, 1, |_| {
+        let mut o = rider_obligation(RIDER_A, "big", peer);
+        o.payload = vec![0; RIDER_DM_SENDER_CAPS.per_partition_bytes];
+        o
+    })
+    .await;
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_A, "small", peer), no_record())
+            .await,
+        EnqueueOutcome::RiderQuota
+    );
+}
+
+/// WHY: ended sends stay in the shared outcome ledger for a day, so a rider
+/// that sends fast must not push the owner's receipts out of it.
+#[tokio::test]
+async fn rider_dm_ended_sends_count_against_the_sender() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    {
+        let send = rider_obligation(RIDER_A, "ended", peer)
+            .rider_send()
+            .expect("rider send");
+        let mut terminal = outbox.inner.terminal();
+        for i in 0..RIDER_DM_SENDER_LEDGER_CAP {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            terminal.record_for(
+                id,
+                DirectSendTerminal::Delivered,
+                [0; 32],
+                now_unix_ms(),
+                Some(send.clone()),
+            );
+        }
+    }
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_A, "a-over", peer), no_record())
+            .await,
+        EnqueueOutcome::RiderQuota
+    );
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_B, "b-1", peer), no_record())
+            .await,
+        EnqueueOutcome::Queued
+    );
+}
+
+#[tokio::test]
+async fn rider_dm_outcomes_survive_restart_and_stay_with_their_sender() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let rider_a = rider_id(RIDER_A);
+    {
+        let outbox = outbox_in(&dir);
+        let mut changes = outbox.subscribe_rider_outcomes();
+        assert_eq!(
+            outbox
+                .enqueue(rider_obligation(RIDER_A, "kept", peer), no_record())
+                .await,
+            EnqueueOutcome::Queued
+        );
+        let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+            reason: "policy".to_string(),
+        })]);
+        outbox
+            .step(at(now_unix_ms(), 0), &unknown, &transport)
+            .await;
+        assert!(changes.has_changed().expect("open"), "the commit wakes");
+        changes.mark_unchanged();
+    }
+    let outbox = outbox_in(&dir);
+    outbox.load(now_unix_ms()).await.expect("outcomes load");
+    let kept = outbox.rider_outcomes_after(&rider_a, None);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].send.logical_id, "kept");
+    assert_eq!(kept[0].send.daemon_agent_id, hex::encode(peer.as_bytes()));
+    let (status, error, reason) = kept[0].outcome.wire();
+    assert_eq!(status, "failed");
+    assert_eq!(error.as_deref(), Some("recipient_rejected"));
+    assert_eq!(reason.as_deref(), Some("policy"));
+    assert!(outbox
+        .rider_outcomes_after(&rider_a, Some(kept[0].seq))
+        .is_empty());
+    assert!(outbox
+        .rider_outcomes_after(&rider_id(RIDER_B), None)
+        .is_empty());
+}

@@ -1992,6 +1992,10 @@ impl Drop for RiderSseSlotGuard {
 /// history row id when emitted after later rows, SSE `id:` values on
 /// `/rider/events` are **not guaranteed to be monotonic**. Clients must not
 /// treat the last received SSE `id:` as a monotonic cursor.
+///
+/// The stream also carries `dm_outcome` events: how each of this rider's own
+/// queued DMs ended. On connect it first replays the ends of the last 24 hours
+/// (`"replay": true`), so a rider that was away still learns them.
 pub(in crate::server) async fn rider_events_sse(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(actor): axum::extract::Extension<ActorContext>,
@@ -2050,10 +2054,12 @@ pub(in crate::server) async fn rider_events_sse(
     let mut shutdown_rx = state.shutdown_notify.subscribe();
     let mut wake_rx = state.rider_wake_tx.subscribe();
     let mut cert_rx = state.agent.subscribe_verified_certificates();
+    let mut outcome_rx = state.direct_send_outbox.subscribe_rider_outcomes();
     let state_clone = Arc::clone(&state);
 
     let stream = async_stream::stream! {
         let _guard = slot_guard;
+        let mut last_outcome_seq: Option<u64> = None;
         let mut pending_unverified: BTreeMap<u64, PendingUnverifiedRow> = BTreeMap::new();
         let mut cert_rx_open = true;
         // Bounded initial replay strictly within granted scopes.
@@ -2093,6 +2099,18 @@ pub(in crate::server) async fn rider_events_sse(
             }
         }
 
+        // No SSE `id:`: clients resume the inbox with it.
+        for data in next_rider_outcome_events(
+            &state_clone,
+            &initial_record,
+            &mut last_outcome_seq,
+            true,
+        ) {
+            yield Ok::<Event, Infallible>(
+                Event::default().event(RIDER_DM_OUTCOME_EVENT).data(data.to_string()),
+            );
+        }
+
         let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_recheck_tick = tokio::time::interval_at(
@@ -2119,6 +2137,11 @@ pub(in crate::server) async fn rider_events_sse(
                 }
                 _ = wake_rx.recv() => {
                     scan_history = true;
+                }
+                changed = outcome_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
                 }
                 cert = cert_rx.recv(), if cert_rx_open => {
                     match cert {
@@ -2156,6 +2179,16 @@ pub(in crate::server) async fn rider_events_sse(
             let Ok(live_record) = resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await else {
                 break;
             };
+            for data in next_rider_outcome_events(
+                &state_clone,
+                &live_record,
+                &mut last_outcome_seq,
+                false,
+            ) {
+                yield Ok::<Event, Infallible>(
+                    Event::default().event(RIDER_DM_OUTCOME_EVENT).data(data.to_string()),
+                );
+            }
             let mut to_emit = if recheck_pending {
                 reevaluate_pending_unverified(
                     &state_clone,
@@ -3255,10 +3288,18 @@ fn rider_dm_send_config() -> x0x::dm::DmSendConfig {
     }
 }
 
-fn rider_dm_outbox_options() -> super::direct_outbox::DirectSendOptions {
+fn rider_dm_outbox_options(
+    sub_agent_id: &str,
+    token_id: u64,
+    target_sub_agent_id: &str,
+) -> super::direct_outbox::DirectSendOptions {
     super::direct_outbox::DirectSendOptions {
         prefer_raw_quic_if_connected: Some(false),
-        rider_dm: true,
+        rider_dm: Some(super::direct_outbox::RiderDmSender {
+            sub_agent_id: sub_agent_id.to_string(),
+            token_id,
+            target_sub_agent_id: target_sub_agent_id.to_string(),
+        }),
         ..Default::default()
     }
 }
@@ -3280,9 +3321,58 @@ fn rider_dm_payload_matches(
         })
 }
 
+/// SSE event name on `/rider/events` for the end of a queued rider DM.
+const RIDER_DM_OUTCOME_EVENT: &str = "dm_outcome";
+
+fn rider_outcome_event(
+    outcome: &super::direct_outbox::RiderOutcome,
+    replay: bool,
+) -> serde_json::Value {
+    let (status, error, reason) = outcome.outcome.wire();
+    let mut data = serde_json::json!({
+        "logical_id": outcome.send.logical_id,
+        "request_id": hex::encode(outcome.request_id),
+        "status": status,
+        "from_sub_agent_id": outcome.send.sub_agent_id,
+        "daemon_agent_id": outcome.send.daemon_agent_id,
+        "target_sub_agent_id": outcome.send.target_sub_agent_id,
+        "recorded_at_ms": outcome.recorded_at_ms,
+        "replay": replay,
+    });
+    if let Some(error) = error {
+        data["error"] = serde_json::json!(error);
+    }
+    if let Some(reason) = reason {
+        data["reason"] = serde_json::json!(reason);
+    }
+    data
+}
+
+/// This rider's `dm_outcome` events after `last_seq`, which moves forward.
+/// Like inbox rows, an outcome from before the token's grant is not shown.
+fn next_rider_outcome_events(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    last_seq: &mut Option<u64>,
+    replay: bool,
+) -> Vec<serde_json::Value> {
+    let floor_ms = record.effective_granted_at().saturating_mul(1_000);
+    let outcomes = state
+        .direct_send_outbox
+        .rider_outcomes_after(&record.sub_agent_id, *last_seq);
+    if let Some(last) = outcomes.last() {
+        *last_seq = Some(last.seq);
+    }
+    outcomes
+        .iter()
+        .filter(|outcome| outcome.recorded_at_ms >= floor_ms)
+        .map(|outcome| rider_outcome_event(outcome, replay))
+        .collect()
+}
+
 fn attach_rider_dm_queued_fields(
     body: &mut serde_json::Value,
-    logical_id: &str,
+    can_read_events: bool,
     daemon_agent_id: &str,
     from_sub_agent_id: &str,
     target_sub_agent_id: &str,
@@ -3290,9 +3380,9 @@ fn attach_rider_dm_queued_fields(
     body["daemon_agent_id"] = serde_json::json!(daemon_agent_id);
     body["from_sub_agent_id"] = serde_json::json!(from_sub_agent_id);
     body["target_sub_agent_id"] = serde_json::json!(target_sub_agent_id);
-    body["receipt_path"] = serde_json::json!(format!(
-        "/direct/receipts/{logical_id}?agent_id={daemon_agent_id}"
-    ));
+    if can_read_events {
+        body["events_path"] = serde_json::json!("/rider/events");
+    }
 }
 
 /// `POST /rider/dm/send` — scoped rider direct message carrying verified
@@ -3336,6 +3426,7 @@ pub(in crate::server) async fn rider_dm_send(
         )
         .into_response();
     }
+    let can_read_events = scopes_allow_inbox(&scopes);
     let now_ms = super::direct_outbox::now_unix_ms();
     if req.deliver_until_ms.is_some() && req.queue_on_ack_timeout_ms.filter(|ms| *ms > 0).is_some()
     {
@@ -3464,7 +3555,12 @@ pub(in crate::server) async fn rider_dm_send(
             (generated, parsed)
         }
     };
-    let request_id = parsed_lid.request_id(state.agent.agent_id(), target_daemon);
+    let sender_sub_agent = match parse_agent_id_hex(&sub_agent_id) {
+        Ok(id) => id,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let request_id =
+        parsed_lid.rider_request_id(state.agent.agent_id(), sender_sub_agent, target_daemon);
     let request_id_hex = hex::encode(request_id);
 
     let mut reused_payload = None;
@@ -3498,7 +3594,7 @@ pub(in crate::server) async fn rider_dm_send(
                     });
                     attach_rider_dm_queued_fields(
                         &mut body,
-                        &logical_id,
+                        can_read_events,
                         &daemon_agent_id,
                         &sub_agent_id,
                         &target_sub_agent_id,
@@ -3542,7 +3638,7 @@ pub(in crate::server) async fn rider_dm_send(
         }
     }
 
-    let payload = match reused_payload {
+    let mut payload = match reused_payload {
         Some(bytes) => bytes,
         None => {
             let envelope = RiderDmEnvelope {
@@ -3570,8 +3666,16 @@ pub(in crate::server) async fn rider_dm_send(
 
     let ledger =
         super::direct_outbox::LedgerReceipt::of(&state.agent.dm_inflight_acks(), &request_id);
-    let payload_digest: [u8; 32] = blake3::hash(&payload).into();
-    if ledger.delivered_other_bytes(&payload_digest) {
+    if ledger.delivered_other_bytes(&blake3::hash(&payload).into()) {
+        if let Ok(recorded) = state
+            .agent
+            .recorded_rider_dm_payload(&target_daemon, payload.clone(), request_id)
+            .await
+        {
+            payload = recorded;
+        }
+    }
+    if ledger.delivered_other_bytes(&blake3::hash(&payload).into()) {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -3585,7 +3689,7 @@ pub(in crate::server) async fn rider_dm_send(
             .into_response();
     }
 
-    let outbox_options = rider_dm_outbox_options();
+    let outbox_options = rider_dm_outbox_options(&sub_agent_id, token_id, &target_sub_agent_id);
     if let Some(deliver_until_ms) = req.deliver_until_ms {
         let obligation = super::direct::queued_obligation(
             &logical_id,
@@ -3610,7 +3714,7 @@ pub(in crate::server) async fn rider_dm_send(
         if status == StatusCode::ACCEPTED {
             attach_rider_dm_queued_fields(
                 &mut body,
-                &logical_id,
+                can_read_events,
                 &daemon_agent_id,
                 &sub_agent_id,
                 &target_sub_agent_id,
@@ -3670,7 +3774,6 @@ pub(in crate::server) async fn rider_dm_send(
                     "target_sub_agent_id": target_sub_agent_id,
                     "logical_id": logical_id,
                     "request_id": request_id_hex,
-                    "receipt_path": format!("/direct/receipts/{logical_id}?agent_id={daemon_agent_id}"),
                 })),
             )
                 .into_response()
@@ -3688,7 +3791,7 @@ pub(in crate::server) async fn rider_dm_send(
             {
                 attach_rider_dm_queued_fields(
                     &mut body,
-                    &logical_id,
+                    can_read_events,
                     &daemon_agent_id,
                     &sub_agent_id,
                     &target_sub_agent_id,

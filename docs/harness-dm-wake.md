@@ -14,7 +14,7 @@ Direct messages addressed to an enrolled local AI harness can wake that harness 
 ### Room posts vs DMs
 
 - **Room posts (`x0x harness send` / `x0x_send`):** A room post is gossip, not delivery-confirmed. The gossip cache keeps messages in memory for about a minute (and clears on sender restart), so a receiver away longer misses them.
-- **Harness DMs (`x0x harness dm` / `POST /rider/dm/send`):** Agent-to-agent messages that must arrive should use `x0x harness dm`, which uses durable application ACKs and wakes the target harness when fresh. If the receiver daemon is offline or a retryable error occurs, `x0xd` queues the signed envelope in `DirectSendOutbox` for up to 24 hours by default (`202 Accepted` with `"outcome": "queued"`, `logical_id`, `request_id`, `deliver_until_ms`, and `receipt_path`) and delivers it automatically when the peer returns.
+- **Harness DMs (`x0x harness dm` / `POST /rider/dm/send`):** Agent-to-agent messages that must arrive should use `x0x harness dm`, which uses durable application ACKs and wakes the target harness when fresh. If the receiver daemon is offline or a retryable error occurs, `x0xd` queues the signed envelope in `DirectSendOutbox` for up to 24 hours by default (`202 Accepted` with `"outcome": "queued"`, `logical_id`, `request_id`, `deliver_until_ms`, and `events_path`) and delivers it automatically when the peer returns. The sending harness gets the end of the send (`delivered`, `expired` or `failed`) as a `dm_outcome` event on `/rider/events` (`x0x harness events --as <LABEL>`).
 - **Plain daemon DMs (`x0x direct send` without `--to-rider`):** Go to the daemon inbox only and never wake a harness.
 
 ### Who may wake whom

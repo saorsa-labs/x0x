@@ -1207,6 +1207,14 @@ pub enum DmError {
     #[error("recipient_undiscovered: {0} — awaiting the peer's identity announcement; retry")]
     RecipientUndiscovered(String),
 
+    /// The send was bound to one admitted machine, and the recipient's
+    /// capability binding now names another. Nothing was sent.
+    #[error("recipient_machine_changed: selected machine changed before the send")]
+    RecipientMachineChanged {
+        /// The machine the send was admitted for.
+        bound: MachineId,
+    },
+
     /// Recipient's AgentCard / capability advert is not known locally, or
     /// their KEM public key is missing. Caller should retry after a
     /// capability-cache refresh.
@@ -1377,6 +1385,8 @@ pub struct DmLogicalId(String);
 /// silently re-binding old ids to new bytes.
 const DM_LOGICAL_REQUEST_ID_CONTEXT: &str = "x0x dm logical request id v1";
 
+const RIDER_DM_LOGICAL_REQUEST_ID_CONTEXT: &str = "x0x rider dm logical request id v1";
+
 impl DmLogicalId {
     /// Accept a compact lowercase token suitable for UUIDs and namespaced
     /// client ids: 1–128 bytes of `[a-z0-9]`, `-`, `_`, `.`, or `:`.
@@ -1427,6 +1437,26 @@ impl DmLogicalId {
     pub fn request_id(&self, sender: AgentId, recipient: AgentId) -> [u8; 16] {
         let mut hasher = blake3::Hasher::new_derive_key(DM_LOGICAL_REQUEST_ID_CONTEXT);
         hasher.update(sender.as_bytes());
+        hasher.update(recipient.as_bytes());
+        hasher.update(self.0.as_bytes());
+        let digest = hasher.finalize();
+        let mut request_id = [0_u8; 16];
+        request_id.copy_from_slice(&digest.as_bytes()[..16]);
+        request_id
+    }
+
+    /// [`Self::request_id`] for a rider's own send. Riders share the daemon's
+    /// `sender` id, so without `rider` one rider could probe or claim a token
+    /// that the owner or another rider uses.
+    pub(crate) fn rider_request_id(
+        &self,
+        sender: AgentId,
+        rider: AgentId,
+        recipient: AgentId,
+    ) -> [u8; 16] {
+        let mut hasher = blake3::Hasher::new_derive_key(RIDER_DM_LOGICAL_REQUEST_ID_CONTEXT);
+        hasher.update(sender.as_bytes());
+        hasher.update(rider.as_bytes());
         hasher.update(recipient.as_bytes());
         hasher.update(self.0.as_bytes());
         let digest = hasher.finalize();
@@ -1738,7 +1768,6 @@ pub struct OwnerRiderDmEnvelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     pub owner_provenance: OwnerRiderDmProvenance,
-    /// Optional sender-authored unix timestamp in milliseconds.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1844,6 +1873,35 @@ pub(crate) fn is_rider_or_owner_rider_dm_payload(payload: &[u8]) -> bool {
             env.version == crate::server::RIDER_DM_ENVELOPE_VERSION
                 && env.content_type == crate::server::RIDER_DM_CONTENT_TYPE
         })
+}
+
+/// Whether two rider or owner-rider DM payloads are one logical message: same
+/// sender, target and body. `sent_at_ms` and the credentials may differ.
+pub(crate) fn is_same_rider_dm(a: &[u8], b: &[u8]) -> bool {
+    if a.starts_with(OWNER_RIDER_DM_PREFIX) || b.starts_with(OWNER_RIDER_DM_PREFIX) {
+        let (Ok((a, a_body)), Ok((b, b_body))) = (
+            decode_owner_rider_dm_envelope(a),
+            decode_owner_rider_dm_envelope(b),
+        ) else {
+            return false;
+        };
+        return a.target_sub_agent_id == b.target_sub_agent_id
+            && a_body == b_body
+            && a.owner_provenance.owner_user_id == b.owner_provenance.owner_user_id
+            && a.owner_provenance.daemon_agent_id == b.owner_provenance.daemon_agent_id;
+    }
+    if !is_rider_or_owner_rider_dm_payload(a) || !is_rider_or_owner_rider_dm_payload(b) {
+        return false;
+    }
+    let (Ok(a), Ok(b)) = (
+        serde_json::from_slice::<crate::server::RiderDmEnvelope>(a),
+        serde_json::from_slice::<crate::server::RiderDmEnvelope>(b),
+    ) else {
+        return false;
+    };
+    a.target_sub_agent_id == b.target_sub_agent_id
+        && a.body == b.body
+        && a.rider_provenance.sub_agent_id == b.rider_provenance.sub_agent_id
 }
 
 /// Extract a valid positive sender-authored `sent_at_ms` (`1..=i64::MAX as u64`)

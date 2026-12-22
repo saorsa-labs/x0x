@@ -3543,6 +3543,7 @@ fn designated_send_outcome(
         | DmError::RecipientCapabilityPending { .. }
         | DmError::RecipientCapabilityUnavailable { .. }
         | DmError::RecipientUndiscovered(_)
+        | DmError::RecipientMachineChanged { .. }
         | DmError::RecipientKeyUnavailable(_)
         | DmError::RecipientKeyInvalid(_)
         | DmError::AckSemanticsUnavailable(_)

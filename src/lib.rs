@@ -14325,7 +14325,7 @@ impl Agent {
     async fn send_direct_with_history(
         &self,
         to: &identity::AgentId,
-        payload: Vec<u8>,
+        mut payload: Vec<u8>,
         mut config: dm::DmSendConfig,
         cold_wait: Option<ColdWait>,
         bound_machine: Option<identity::MachineId>,
@@ -14346,7 +14346,7 @@ impl Agent {
                     .get_or_insert_with(dm_send::fresh_request_id)
             }) {
                 let (record, request_id) = record;
-                let msg_id = record.msg_id;
+                let mut msg_id = record.msg_id;
                 // An outbox attempt only heals a missing row: the outbox
                 // owns the state, and may already have settled it.
                 let write = match outcome {
@@ -14361,10 +14361,15 @@ impl Agent {
                         .record_outbound_dm_committed(record, request_id, write)
                         .await;
                     if matches!(committed, Ok(Some(history::OutboundDmInsert::Conflict))) {
-                        return Err(dm::DmError::IdempotencyConflict(
-                            "logical_id was already used for this recipient with different bytes"
-                                .to_string(),
-                        ));
+                        payload = self
+                            .recorded_rider_dm_payload(to, payload, request_id)
+                            .await?;
+                        if let Some((record, _)) =
+                            self.outbound_dm_record(to, &payload, || request_id)
+                        {
+                            msg_id = record.msg_id;
+                            history_handle.record_outbound_dm(record, request_id, write);
+                        }
                     }
                 } else {
                     history_handle.record_outbound_dm(record, request_id, write);
@@ -14443,8 +14448,7 @@ impl Agent {
         .map(|(receipt, _ingress)| receipt)
     }
 
-    /// The `sent_at_ms` a new rider or owner-rider envelope may carry. A replay
-    /// under a caller's `logical_id` must repeat the first bytes; without DM
+    /// A replay under a caller's `logical_id` must repeat the first bytes; without DM
     /// history those bytes cannot be recovered, so the stamp is omitted.
     pub(crate) fn rider_dm_sent_at_stamp(
         &self,
@@ -14468,6 +14472,33 @@ impl Agent {
         history_handle
             .lookup_outbound_dm_payload(request_id, &recipient_hex)
             .await
+    }
+
+    /// The bytes to send for the rider DM `payload` under `request_id`. Two
+    /// concurrent sends of one message can stamp different `sent_at_ms`; the
+    /// recorded row decides, so both send the same bytes. Any other payload
+    /// is returned unchanged.
+    ///
+    /// # Errors
+    /// [`dm::DmError::IdempotencyConflict`] when the row holds another message.
+    pub(crate) async fn recorded_rider_dm_payload(
+        &self,
+        to: &identity::AgentId,
+        payload: Vec<u8>,
+        request_id: [u8; 16],
+    ) -> Result<Vec<u8>, dm::DmError> {
+        if !dm::is_rider_or_owner_rider_dm_payload(&payload) {
+            return Ok(payload);
+        }
+        match self.lookup_outbound_dm_payload(to, request_id).await {
+            None => Ok(payload),
+            Some(recorded) if recorded == payload || dm::is_same_rider_dm(&recorded, &payload) => {
+                Ok(recorded)
+            }
+            Some(_) => Err(dm::DmError::IdempotencyConflict(
+                "logical_id was already used for this recipient with different bytes".to_string(),
+            )),
+        }
     }
 
     /// The durable outbound DM row for `payload` to `to` under the request
@@ -14713,9 +14744,7 @@ impl Agent {
             resolved == Some(bound) || (resolved.is_none() && *cap_machine == Some(bound));
         if !binding_matches || cap_machine.is_some_and(|current| current != bound) {
             self.direct_messaging.record_outgoing_failed(*to);
-            return Err(dm::DmError::RecipientUndiscovered(
-                "selected machine changed before the show send".to_string(),
-            ));
+            return Err(dm::DmError::RecipientMachineChanged { bound });
         }
         *cap_machine = Some(bound);
         Ok(())

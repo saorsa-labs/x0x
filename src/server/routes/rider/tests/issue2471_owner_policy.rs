@@ -20,6 +20,8 @@ use x0x::identity::{
     AgentCertificate, AgentId, AgentKeypair, MachineId, MachineKeypair, UserKeypair,
 };
 
+mod rider_dm_outbox;
+
 fn clone_user(user: &UserKeypair) -> UserKeypair {
     let (public, secret) = user.to_bytes();
     UserKeypair::from_bytes(&public, &secret).unwrap()
@@ -114,14 +116,17 @@ impl Local {
 
     /// Enrol a rider with the inbox and DM scopes, certified by the owner.
     async fn rider(&self) -> LocalRider {
-        let sub = AgentKeypair::generate().unwrap();
+        self.rider_as(&AgentKeypair::generate().unwrap()).await
+    }
+
+    async fn rider_as(&self, sub: &AgentKeypair) -> LocalRider {
         let sub_hex = hex::encode(sub.agent_id().as_bytes());
         let scopes: Vec<String> = ["inbox:read", "dm:read", "dm:send"]
             .into_iter()
             .map(str::to_string)
             .collect();
         let now = unix_now_secs();
-        let delegation = delegation_for(&self.owner, &sub, &self.hex(), now);
+        let delegation = delegation_for(&self.owner, sub, &self.hex(), now);
         let (_token, record) = self
             .state
             .rider_tokens
@@ -3028,12 +3033,15 @@ async fn rider_dm_offline_queues_202_preserves_idempotency_original_sent_at_expi
     assert_eq!(body["from_sub_agent_id"], rider.sub_hex);
     assert_eq!(body["target_sub_agent_id"], target_sub);
     let request_id_hex = body["request_id"].as_str().unwrap().to_string();
-    let expected_receipt_path = format!("/direct/receipts/rider-msg-1?agent_id={}", studio.hex());
-    assert_eq!(body["receipt_path"], expected_receipt_path);
+    assert_eq!(body["events_path"], "/rider/events");
+    assert!(body.get("receipt_path").is_none(), "{body}");
 
     let held = local.state.direct_send_outbox.snapshot().await;
     assert_eq!(held.len(), 1);
-    assert!(held[0].options.rider_dm);
+    let sender = held[0].options.rider_dm.as_ref().expect("rider sender");
+    assert_eq!(sender.sub_agent_id, rider.sub_hex);
+    assert_eq!(sender.token_id, rider.record.token_id);
+    assert_eq!(sender.target_sub_agent_id, target_sub);
     let queued_env: RiderDmEnvelope = serde_json::from_slice(&held[0].payload).unwrap();
     let original_sent_at_ms = queued_env.sent_at_ms.expect("sender stamps sent_at_ms");
     assert!(
@@ -3057,7 +3065,10 @@ async fn rider_dm_offline_queues_202_preserves_idempotency_original_sent_at_expi
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(receipt_json["status"], "queued");
+    assert_eq!(
+        receipt_json["status"], "unknown",
+        "the owner's receipt route reads the owner's logical_id namespace: {receipt_json}"
+    );
 
     tokio::time::sleep(Duration::from_millis(5)).await;
     let retry_resp = rider_dm_send(

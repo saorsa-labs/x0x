@@ -925,6 +925,23 @@ impl RiderTokenStore {
         Some(record.clone())
     }
 
+    /// The live record of the family that `token_id` belongs to. A PoP refresh
+    /// rotates `token_id` out and keeps the family live; revoking any token of
+    /// the family ends it.
+    pub(super) fn live_family_head(
+        &self,
+        token_id: u64,
+        now_unix: u64,
+    ) -> Option<RiderTokenRecord> {
+        let family_id = self.records.get(&token_id)?.effective_family_id();
+        let head = self
+            .records
+            .values()
+            .filter(|r| r.effective_family_id() == family_id && r.rotated_at.is_none())
+            .max_by_key(|r| r.token_id)?;
+        self.get_live_record(head.token_id, now_unix)
+    }
+
     pub(super) fn validate_with_reuse(&self, token: &str, now_unix: u64) -> RiderValidateOutcome {
         let hash = token_hash_hex(token);
         let Some(record) = self
@@ -1833,6 +1850,58 @@ mod tests {
             &[]
         ));
         assert!(rider_route_allowed(&Method::GET, "/history", &scopes));
+    }
+
+    #[tokio::test]
+    async fn live_family_head_follows_refresh_and_ends_with_revoke_or_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = RiderTokenStore::load(dir.path().join("riders.json")).await;
+        let del = crate::groups::RiderDelegation {
+            cert_b64: "Y2VydA".to_string(),
+            payload_b64: "cGF5".to_string(),
+            signature: "11".repeat(32),
+        };
+        let scopes = vec![DM_SEND_SCOPE.to_string()];
+        let (_, first) = store
+            .issue_with_envelope(
+                "ab".repeat(32),
+                Vec::new(),
+                None,
+                3_600,
+                "dd".repeat(32),
+                Some(20_000),
+                Some(del.clone()),
+                1_000,
+                scopes.clone(),
+                Some(10_000),
+            )
+            .await
+            .unwrap();
+        let (_, second, _) = store
+            .rotate_family(
+                first.effective_family_id(),
+                first.token_id,
+                first.refresh_seq,
+                Vec::new(),
+                scopes,
+                3_600,
+                9_000,
+                del,
+                2_000,
+            )
+            .await
+            .unwrap();
+        let head = store.live_family_head(first.token_id, 2_001).unwrap();
+        assert_eq!(head.token_id, second.token_id);
+        assert!(store
+            .live_family_head(first.token_id, second.expires_at + 1)
+            .is_none());
+        assert!(store.live_family_head(u64::MAX, 2_001).is_none());
+        store
+            .revoke_family(first.effective_family_id(), 2_002)
+            .await
+            .unwrap();
+        assert!(store.live_family_head(first.token_id, 2_003).is_none());
     }
 
     #[tokio::test]

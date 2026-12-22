@@ -4995,6 +4995,11 @@ pub async fn dm(
                     "Queued rider DM for {target_desc} via daemon {} in durable outbox (logical_id={lid}, deliver_until_ms={until})",
                     resolved.daemon_agent_id
                 );
+                if resp["events_path"].is_string() {
+                    println!(
+                        "The outcome is pushed as a dm_outcome event on `x0x harness events --as {from_label}`"
+                    );
+                }
             } else {
                 println!(
                     "Daemon accepted rider DM for {target_desc} via daemon {} (appears in receiver inbox once receiver verifies sender's owner)",

@@ -186,7 +186,7 @@ fn direct_send_options(req: &DirectSendRequest) -> DirectSendOptions {
         raw_quic_receive_ack_ms: req.raw_quic_receive_ack_ms,
         stop_fallback_on_raw_error: req.stop_fallback_on_raw_error,
         require_gossip: req.require_gossip,
-        rider_dm: false,
+        rider_dm: None,
     }
 }
 
@@ -196,7 +196,7 @@ pub(super) fn send_config_from_options(
     require_durable_app_ack: bool,
 ) -> x0x::dm::DmSendConfig {
     let mut config = direct_message_send_config();
-    if options.rider_dm {
+    if options.rider_dm.is_some() {
         config.prefer_raw_quic_if_connected = false;
         config.dial_for_raw_quic = false;
     }
@@ -287,6 +287,17 @@ pub(in crate::server::routes) fn queued_obligation(
     }
 }
 
+fn logical_id_conflict(logical_id: &str) -> DirectSendRequestRejection {
+    DirectSendRequestRejection {
+        status: StatusCode::CONFLICT,
+        code: "idempotency_conflict",
+        detail: format!(
+            "logical_id {logical_id} is already queued or delivered to this \
+             recipient with different bytes"
+        ),
+    }
+}
+
 /// #1109: store `obligation` and answer 202 `outcome: "queued"` (or the
 /// same 202 for a repeat of a held send). `ledger` is what the DM receipt
 /// ledger knows about its request id.
@@ -325,21 +336,23 @@ async fn queue_direct_send(
         EnqueueOutcome::Queued => None,
         EnqueueOutcome::AlreadyQueued { deliver_until_ms } => Some(deliver_until_ms),
         EnqueueOutcome::Conflict => {
-            return rejection(
-                StatusCode::CONFLICT,
-                "idempotency_conflict",
-                format!(
-                    "logical_id {logical_id} is already queued or delivered to this \
-                     recipient with different bytes"
-                ),
-            )
-            .into_response();
+            return logical_id_conflict(&logical_id).into_response();
         }
         EnqueueOutcome::Full => {
             return rejection(
                 StatusCode::TOO_MANY_REQUESTS,
                 "outbox_full",
                 "the durable send outbox is full for this recipient or daemon; retry later"
+                    .to_string(),
+            )
+            .into_response();
+        }
+        EnqueueOutcome::RiderQuota => {
+            return rejection(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rider_outbox_quota",
+                "this rider's share of the durable send outbox is full; wait for a queued send \
+                 to end (`dm_outcome` on /rider/events)"
                     .to_string(),
             )
             .into_response();
@@ -374,18 +387,28 @@ async fn queue_direct_send(
 /// #2454: [`queue_direct_send`] with the send's history row. The `pending`
 /// row is committed before the obligation is stored, so the worker cannot
 /// settle the send before its row exists; a row this call created for a
-/// send the queue refused is removed.
+/// send the queue refused is removed. A rider DM whose `logical_id` already
+/// has a row for another message is refused with `idempotency_conflict`.
 pub(in crate::server::routes) async fn queue_direct_send_with_history(
     agent: &x0x::Agent,
     outbox: &DirectSendOutbox,
     recipient: x0x::identity::AgentId,
     request_id: [u8; 16],
-    obligation: DirectSendObligation,
+    mut obligation: DirectSendObligation,
     ledger: LedgerReceipt,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let created_row = agent
         .record_queued_dm(&recipient, &obligation.payload, request_id)
         .await;
+    if created_row.is_none() {
+        obligation.payload = match agent
+            .recorded_rider_dm_payload(&recipient, obligation.payload, request_id)
+            .await
+        {
+            Ok(payload) => payload,
+            Err(_) => return logical_id_conflict(&obligation.logical_id).into_response(),
+        };
+    }
     let response = queue_direct_send(outbox, obligation, ledger).await;
     if let Some(msg_id) = created_row.filter(|_| response.0 != StatusCode::ACCEPTED) {
         agent.remove_queued_dm(msg_id);
@@ -580,7 +603,7 @@ pub(in crate::server::routes) async fn queue_after_ack_timeout(
         return None;
     }
     let now_ms = now_unix_ms();
-    let obligation = queued_obligation(
+    let mut obligation = queued_obligation(
         logical_id,
         queue.options,
         recipient,
@@ -589,10 +612,24 @@ pub(in crate::server::routes) async fn queue_after_ack_timeout(
         now_ms,
     );
     let ledger = LedgerReceipt::of(&state.agent.dm_inflight_acks(), &request_id);
-    let history_row = state
+    let mut history_row = state
         .agent
         .record_requeued_dm(&recipient, &obligation.payload, request_id)
         .await;
+    if history_row.is_none() {
+        let recorded = state
+            .agent
+            .recorded_rider_dm_payload(&recipient, obligation.payload.clone(), request_id)
+            .await
+            .ok()?;
+        if recorded != obligation.payload {
+            obligation.payload = recorded;
+            history_row = state
+                .agent
+                .record_requeued_dm(&recipient, &obligation.payload, request_id)
+                .await;
+        }
+    }
     let (status, Json(mut body)) =
         queue_direct_send(&state.direct_send_outbox, obligation, ledger).await;
     if status != StatusCode::ACCEPTED {
@@ -1061,7 +1098,7 @@ pub(in crate::server) async fn direct_send(
                     Some(held) => Some(held.payload),
                     None => state.agent.lookup_outbound_dm_payload(&agent_id, rid).await,
                 };
-                candidate.filter(|existing| {
+                let matches = candidate.as_deref().is_none_or(|existing| {
                     x0x::dm::decode_owner_rider_dm_envelope(existing)
                         .ok()
                         .is_some_and(|(env, existing_b64)| {
@@ -1070,7 +1107,12 @@ pub(in crate::server) async fn direct_send(
                                 && env.owner_provenance.owner_user_id == owner_user_id
                                 && env.owner_provenance.daemon_agent_id == daemon_agent_id
                         })
-                })
+                });
+                if !matches {
+                    return logical_id_conflict(logical_id.as_deref().unwrap_or_default())
+                        .into_response();
+                }
+                candidate
             }
             _ => None,
         };
@@ -1334,6 +1376,9 @@ pub(super) fn dm_error_status_code(e: &x0x::dm::DmError) -> (StatusCode, &'stati
             // retryable once the peer re-announces (seconds with
             // the reconnect-triggered re-announce).
             (StatusCode::SERVICE_UNAVAILABLE, "recipient_undiscovered")
+        }
+        x0x::dm::DmError::RecipientMachineChanged { .. } => {
+            (StatusCode::SERVICE_UNAVAILABLE, "recipient_machine_changed")
         }
         x0x::dm::DmError::RecipientUpgradeRequired { .. } => {
             (StatusCode::CONFLICT, "recipient_upgrade_required")

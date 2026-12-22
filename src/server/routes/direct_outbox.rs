@@ -69,6 +69,29 @@ pub(in crate::server) const DIRECT_SEND_OUTBOX_CAPS: OutboxCaps = OutboxCaps {
     total_bytes: 32 * 1024 * 1024,
 };
 
+/// The part of [`DIRECT_SEND_OUTBOX_CAPS`] one rider sub-agent may hold.
+const RIDER_DM_SENDER_CAPS: OutboxCaps = OutboxCaps {
+    per_partition: 32,
+    per_partition_bytes: 2 * 1024 * 1024,
+    total: 128,
+    total_bytes: 4 * 1024 * 1024,
+};
+
+/// The part of [`DIRECT_SEND_OUTBOX_CAPS`] all riders together may hold. The
+/// rest is reserved for the owner.
+const RIDER_DM_ALL_CAPS: OutboxCaps = OutboxCaps {
+    per_partition: 48,
+    per_partition_bytes: 3 * 1024 * 1024,
+    total: 768,
+    total_bytes: 24 * 1024 * 1024,
+};
+
+/// Queued sends, held or ended in the last [`DIRECT_SEND_OUTCOMES_KEEP_MS`],
+/// that one rider and all riders may keep in the terminal ledger. An ended
+/// send still uses a ledger slot, and a full ledger refuses the owner too.
+const RIDER_DM_SENDER_LEDGER_CAP: usize = DIRECT_SEND_OUTCOMES_CAP / 8;
+const RIDER_DM_ALL_LEDGER_CAP: usize = DIRECT_SEND_OUTCOMES_CAP / 2;
+
 pub(in crate::server) const DIRECT_SEND_RETRY_SECS: &[u64] = &[2, 5, 15, 45, 120, 300, 900, 1800];
 
 pub(in crate::server) const DIRECT_SEND_OFFLINE_PROBE_MS: u64 = 1_800_000;
@@ -221,8 +244,37 @@ pub(in crate::server) struct DirectSendOptions {
     pub(in crate::server) stop_fallback_on_raw_error: bool,
     #[serde(default)]
     pub(in crate::server) require_gossip: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(in crate::server) rider_dm: bool,
+    /// Set only on a rider's own `POST /rider/dm/send`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::server) rider_dm: Option<RiderDmSender>,
+}
+
+/// The rider on whose authority a queued DM is sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::server) struct RiderDmSender {
+    pub(in crate::server) sub_agent_id: String,
+    pub(in crate::server) token_id: u64,
+    pub(in crate::server) target_sub_agent_id: String,
+}
+
+/// What a terminal outcome keeps of a rider's send, so that the rider can be
+/// told after the obligation is gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::server) struct RiderSend {
+    pub(in crate::server) sub_agent_id: String,
+    pub(in crate::server) target_sub_agent_id: String,
+    pub(in crate::server) daemon_agent_id: String,
+    pub(in crate::server) logical_id: String,
+}
+
+/// One ended rider send, as `/rider/events` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::server) struct RiderOutcome {
+    pub(in crate::server) seq: u64,
+    pub(in crate::server) request_id: [u8; 16],
+    pub(in crate::server) outcome: DirectSendTerminal,
+    pub(in crate::server) recorded_at_ms: u64,
+    pub(in crate::server) send: RiderSend,
 }
 
 /// One durable send obligation.
@@ -266,6 +318,59 @@ impl DirectSendObligation {
     /// BLAKE3 of the payload: the bytes a receipt must name.
     pub(in crate::server) fn payload_digest(&self) -> [u8; 32] {
         blake3::hash(&self.payload).into()
+    }
+
+    fn rider_send(&self) -> Option<RiderSend> {
+        let sender = self.options.rider_dm.as_ref()?;
+        Some(RiderSend {
+            sub_agent_id: sender.sub_agent_id.clone(),
+            target_sub_agent_id: sender.target_sub_agent_id.clone(),
+            daemon_agent_id: self.recipient.clone(),
+            logical_id: self.logical_id.clone(),
+        })
+    }
+}
+
+type RiderSends = HashMap<[u8; 16], RiderSend>;
+
+fn rider_sends<'a>(obligations: impl IntoIterator<Item = &'a DirectSendObligation>) -> RiderSends {
+    obligations
+        .into_iter()
+        .filter_map(|o| Some((o.request_id_bytes()?, o.rider_send()?)))
+        .collect()
+}
+
+#[derive(Default)]
+struct OutboxUsage {
+    partition: usize,
+    partition_bytes: usize,
+    total: usize,
+    total_bytes: usize,
+}
+
+impl OutboxUsage {
+    fn of<'a>(
+        held: impl Iterator<Item = &'a DirectSendObligation>,
+        recipient: &str,
+    ) -> OutboxUsage {
+        let mut usage = Self::default();
+        for obligation in held {
+            let size = obligation.byte_size();
+            usage.total += 1;
+            usage.total_bytes = usage.total_bytes.saturating_add(size);
+            if obligation.recipient == recipient {
+                usage.partition += 1;
+                usage.partition_bytes = usage.partition_bytes.saturating_add(size);
+            }
+        }
+        usage
+    }
+
+    fn admits(&self, size: usize, caps: &OutboxCaps) -> bool {
+        self.partition < caps.per_partition
+            && self.partition_bytes.saturating_add(size) <= caps.per_partition_bytes
+            && self.total < caps.total
+            && self.total_bytes.saturating_add(size) <= caps.total_bytes
     }
 }
 
@@ -412,7 +517,7 @@ impl DirectSendTerminal {
         }
     }
 
-    fn wire(&self) -> (&'static str, Option<String>, Option<String>) {
+    pub(in crate::server) fn wire(&self) -> (&'static str, Option<String>, Option<String>) {
         match self {
             Self::Delivered => ("delivered", None, None),
             Self::Expired => ("expired", None, None),
@@ -494,6 +599,7 @@ struct TerminalEntry {
     /// Unix ms when the outcome was recorded.
     recorded_at_ms: u64,
     seq: u64,
+    rider: Option<RiderSend>,
 }
 
 /// The payloads ever attempted under one request id (#1109 S2). Written
@@ -590,6 +696,17 @@ impl TerminalLedger {
         digest: [u8; 32],
         now_ms: u64,
     ) {
+        self.record_for(request_id, outcome, digest, now_ms, None);
+    }
+
+    fn record_for(
+        &mut self,
+        request_id: [u8; 16],
+        outcome: DirectSendTerminal,
+        digest: [u8; 32],
+        now_ms: u64,
+        rider: Option<RiderSend>,
+    ) {
         self.prune(now_ms);
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -600,6 +717,7 @@ impl TerminalLedger {
                 digest,
                 recorded_at_ms: now_ms,
                 seq,
+                rider,
             },
         );
         self.order.push_back((request_id, seq));
@@ -711,6 +829,7 @@ impl TerminalLedger {
         digest: [u8; 32],
         recorded_at_ms: u64,
         seq: u64,
+        rider: Option<RiderSend>,
     ) {
         self.next_seq = self.next_seq.max(seq.saturating_add(1));
         self.entries.insert(
@@ -720,6 +839,7 @@ impl TerminalLedger {
                 digest,
                 recorded_at_ms,
                 seq,
+                rider,
             },
         );
         self.order.push_back((request_id, seq));
@@ -731,6 +851,39 @@ impl TerminalLedger {
                 self.entries.remove(&id);
             }
         }
+    }
+
+    fn rider_of(&self, request_id: &[u8; 16]) -> Option<RiderSend> {
+        self.entries.get(request_id)?.rider.clone()
+    }
+
+    /// Outcomes of `sub_agent_id`'s own sends recorded after `after`, oldest
+    /// first.
+    fn rider_outcomes_after(
+        &mut self,
+        sub_agent_id: &str,
+        after: Option<u64>,
+        now_ms: u64,
+    ) -> Vec<RiderOutcome> {
+        self.prune(now_ms);
+        self.order
+            .iter()
+            .filter(|(_, seq)| after.is_none_or(|after| *seq > after))
+            .filter_map(|(id, seq)| {
+                let entry = self.entries.get(id).filter(|e| e.seq == *seq)?;
+                let send = entry
+                    .rider
+                    .as_ref()
+                    .filter(|r| r.sub_agent_id == sub_agent_id)?;
+                Some(RiderOutcome {
+                    seq: *seq,
+                    request_id: *id,
+                    outcome: entry.outcome.clone(),
+                    recorded_at_ms: entry.recorded_at_ms,
+                    send: send.clone(),
+                })
+            })
+            .collect()
     }
 
     fn ordered_outcomes(&self) -> Vec<([u8; 16], DirectSendTerminal, [u8; 32], u64)> {
@@ -1056,18 +1209,17 @@ impl DirectSendTransport for AgentDirectSendTransport<'_> {
         options: &DirectSendOptions,
         budget: Duration,
     ) -> TransportFuture<'_, Result<(), DmError>> {
-        if !options.rider_dm {
+        let Some(sender) = options.rider_dm.clone() else {
             return self.send(recipient, payload, config, budget);
-        }
+        };
         Box::pin(async move {
-            let env: super::rider::RiderDmEnvelope = serde_json::from_slice(&payload)
-                .map_err(|e| DmError::EnvelopeConstruction(format!("decode rider dm: {e}")))?;
-            let sender_sub_hex = env.rider_provenance.sub_agent_id.clone();
-            let sender_sub = crate::server::parse_agent_id_hex(&sender_sub_hex).map_err(|_| {
-                DmError::RecipientRejected {
-                    reason: "invalid_sender_sub_agent".to_string(),
-                }
-            })?;
+            let rejected = |reason: &str| DmError::RecipientRejected {
+                reason: reason.to_string(),
+            };
+            let sender_sub = crate::server::parse_agent_id_hex(&sender.sub_agent_id)
+                .map_err(|_| rejected("invalid_sender_sub_agent"))?;
+            let target_sub = crate::server::parse_agent_id_hex(&sender.target_sub_agent_id)
+                .map_err(|_| rejected("invalid_target_sub_agent"))?;
             {
                 let revoked = self.0.agent.revocation_set();
                 let r = revoked.read().await;
@@ -1077,25 +1229,54 @@ impl DirectSendTransport for AgentDirectSendTransport<'_> {
                     ));
                 }
                 if r.is_agent_revoked(&sender_sub) {
-                    return Err(DmError::RecipientRejected {
-                        reason: "sender_revoked".to_string(),
-                    });
+                    return Err(rejected(SENDER_REVOKED));
                 }
             }
             if self.0.agent.revocation_records().await.iter().any(|rec| {
                 rec.subject_kind() == "agent"
-                    && rec.subject_hex().eq_ignore_ascii_case(&sender_sub_hex)
+                    && rec.subject_hex().eq_ignore_ascii_case(&sender.sub_agent_id)
             }) {
-                return Err(DmError::RecipientRejected {
-                    reason: "sender_revoked".to_string(),
-                });
+                return Err(rejected(SENDER_REVOKED));
             }
-            let target_sub =
-                crate::server::parse_agent_id_hex(&env.target_sub_agent_id).map_err(|_| {
-                    DmError::RecipientRejected {
-                        reason: "invalid_target_sub_agent".to_string(),
-                    }
-                })?;
+            // `DELETE /owner/riders/:id` (`x0x harness remove`) ends the token
+            // family and writes no agent revocation.
+            let may_send = self
+                .0
+                .rider_tokens
+                .lock()
+                .await
+                .live_family_head(sender.token_id, crate::server::rider_auth::unix_now_secs())
+                .is_some_and(|head| {
+                    head.sub_agent_id.eq_ignore_ascii_case(&sender.sub_agent_id)
+                        && crate::server::rider_auth::scopes_allow_dm_send(&head.scopes)
+                });
+            if !may_send {
+                return Err(rejected(SENDER_TOKEN_INACTIVE));
+            }
+            // A token refresh keeps the family live, but the queued bytes still
+            // carry the old delegation. The recipient ACKs an envelope before it
+            // checks the delegation, so an expired one would read as delivered.
+            let provenance = serde_json::from_slice::<super::rider::RiderDmEnvelope>(&payload)
+                .map_err(|_| rejected(DELEGATION_INVALID))?
+                .rider_provenance;
+            let now_secs = crate::server::rider_auth::unix_now_secs();
+            if crate::groups::public_message::rider_delegation_expired(
+                &provenance.delegation,
+                now_secs,
+            ) {
+                return Err(rejected(DELEGATION_EXPIRED));
+            }
+            if crate::groups::verify_rider_provenance(
+                &provenance,
+                &hex::encode(self.0.agent.agent_id().as_bytes()),
+                &format!("dm:{}", sender.target_sub_agent_id),
+                false,
+                now_secs,
+            )
+            .is_err()
+            {
+                return Err(rejected(DELEGATION_INVALID));
+            }
             let admitted_machine = match super::rider::check_rider_dm_outbound_policy(
                 self.0,
                 &recipient,
@@ -1110,9 +1291,7 @@ impl DirectSendTransport for AgentDirectSendTransport<'_> {
                     ));
                 }
                 Err(super::rider::RiderOutboundPolicyError::Denied(reason)) => {
-                    return Err(DmError::RecipientRejected {
-                        reason: reason.to_string(),
-                    });
+                    return Err(rejected(&reason));
                 }
             };
             match tokio::time::timeout(
@@ -1145,19 +1324,23 @@ pub(in crate::server) const RECIPIENT_BLOCKED: &str = "recipient_blocked";
 /// The terminal code of an obligation whose harness recipient was removed.
 pub(in crate::server) const RECIPIENT_REMOVED: &str = "recipient_removed";
 
-pub(in crate::server) fn is_bound_machine_mismatch(error: &DmError) -> bool {
-    matches!(
-        error,
-        DmError::RecipientUndiscovered(msg)
-            if msg.contains("selected machine changed before the show send")
-    )
-}
+/// The reason a queued rider DM ends with when its sub-agent was revoked.
+pub(in crate::server) const SENDER_REVOKED: &str = "sender_revoked";
+
+/// The reason a queued rider DM ends with when its token family was revoked or
+/// expired, or no longer has `dm:send`.
+pub(in crate::server) const SENDER_TOKEN_INACTIVE: &str = "sender_token_inactive";
+
+/// The reason a queued rider DM ends with when the delegation in its bytes, or
+/// the certificate of that delegation, expired.
+pub(in crate::server) const DELEGATION_EXPIRED: &str = "delegation_expired";
+
+/// The reason a queued rider DM ends with when the delegation in its bytes does
+/// not verify for this daemon and target.
+pub(in crate::server) const DELEGATION_INVALID: &str = "delegation_invalid";
 
 /// Errors after which the worker keeps the obligation and tries again.
 pub(in crate::server) fn is_retryable(error: &DmError) -> bool {
-    if is_bound_machine_mismatch(error) {
-        return false;
-    }
     matches!(
         error,
         DmError::Timeout { .. }
@@ -1188,6 +1371,8 @@ pub(in crate::server) enum EnqueueOutcome {
     Conflict,
     /// The recipient's or the daemon's caps are full.
     Full,
+    /// The sending rider's share, or the share of all riders, is full.
+    RiderQuota,
     /// The durable write failed; nothing is stored.
     WriteFailed(String),
     /// An attempt for this request id is in flight; retry after it ends.
@@ -1249,6 +1434,7 @@ struct ExpiredOutboxNotice {
     agent_id: String,
     retry_count: u32,
     last_error: Option<String>,
+    rider_sub_agent_id: Option<String>,
 }
 
 struct DirectSendOutboxInner {
@@ -1281,6 +1467,8 @@ struct DirectSendOutboxInner {
     history: std::sync::OnceLock<crate::history::HistoryHandle>,
     /// #2359: broadcast channel for `direct_send.expired` SSE/WS events.
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<crate::server::sse::SseEvent>>,
+    /// Changes when a rider send's outcome is committed; wakes `/rider/events`.
+    rider_outcomes: tokio::sync::watch::Sender<u64>,
 }
 
 /// The durable send outbox: the SQLite store, the locks and the
@@ -1363,14 +1551,25 @@ impl DirectSendOutboxInner {
         outcome: DirectSendTerminal,
         digest: [u8; 32],
         now_ms: u64,
+        rider: Option<RiderSend>,
     ) {
         if let Some(history) = self.history.get() {
             history.mirror_dm_delivery(request_id, None, outcome.history_state());
         }
-        terminal.record(request_id, outcome, digest, now_ms);
+        let for_rider = rider.is_some();
+        terminal.record_for(request_id, outcome, digest, now_ms, rider);
+        if for_rider {
+            self.rider_outcomes
+                .send_modify(|changes| *changes = changes.wrapping_add(1));
+        }
     }
 
-    fn build_outcome_rows(&self, outcomes: &[Outcome], wall_now_ms: u64) -> Vec<OutcomeRow> {
+    fn build_outcome_rows(
+        &self,
+        outcomes: &[Outcome],
+        riders: &RiderSends,
+        wall_now_ms: u64,
+    ) -> Vec<OutcomeRow> {
         let mut seq = self.terminal().next_seq;
         outcomes
             .iter()
@@ -1381,6 +1580,7 @@ impl DirectSendOutboxInner {
                     digest: *digest,
                     recorded_at_ms: wall_now_ms,
                     seq,
+                    rider: riders.get(request_id).cloned(),
                 };
                 seq = seq.wrapping_add(1);
                 row
@@ -1456,6 +1656,45 @@ impl DirectSendOutboxInner {
         terminal.attempts.len().saturating_add(pending) < DIRECT_SEND_OUTCOMES_CAP
     }
 
+    fn rider_room(
+        &self,
+        entries: &OutboxMap<DirectSendObligation>,
+        obligation: &DirectSendObligation,
+        sender: &RiderDmSender,
+    ) -> bool {
+        let size = obligation.byte_size();
+        let held = || {
+            entries.values().flatten().filter_map(|o| {
+                let rider = o.options.rider_dm.as_ref()?;
+                Some((o, rider.sub_agent_id == sender.sub_agent_id))
+            })
+        };
+        let all = OutboxUsage::of(held().map(|(o, _)| o), &obligation.recipient);
+        let own = OutboxUsage::of(
+            held().filter(|(_, own)| *own).map(|(o, _)| o),
+            &obligation.recipient,
+        );
+        if !own.admits(size, &RIDER_DM_SENDER_CAPS) || !all.admits(size, &RIDER_DM_ALL_CAPS) {
+            return false;
+        }
+        let request_id = obligation.request_id_bytes();
+        let mut terminal = self.terminal();
+        terminal.prune(now_unix_ms());
+        let (mut own_ended, mut all_ended) = (0usize, 0usize);
+        for (_, entry) in terminal
+            .entries
+            .iter()
+            .filter(|(id, _)| Some(**id) != request_id)
+        {
+            if let Some(rider) = &entry.rider {
+                all_ended += 1;
+                own_ended += usize::from(rider.sub_agent_id == sender.sub_agent_id);
+            }
+        }
+        own.total + own_ended < RIDER_DM_SENDER_LEDGER_CAP
+            && all.total + all_ended < RIDER_DM_ALL_LEDGER_CAP
+    }
+
     async fn enqueue_inner(
         &self,
         mut obligation: DirectSendObligation,
@@ -1499,22 +1738,13 @@ impl DirectSendOutboxInner {
             if delivered_other || attempted_other || ledger.delivered_other_bytes(&digest) {
                 return EnqueueOutcome::Conflict;
             }
-            let caps = DIRECT_SEND_OUTBOX_CAPS;
-            let size = obligation.byte_size();
-            let (part_count, part_bytes) = entries
-                .get(&obligation.recipient)
-                .map(|list| (list.len(), list.iter().map(OutboxRecord::byte_size).sum()))
-                .unwrap_or((0, 0usize));
-            let total_count: usize = entries.values().map(Vec::len).sum();
-            let total_bytes: usize = entries
-                .values()
-                .flatten()
-                .map(OutboxRecord::byte_size)
-                .sum();
-            if part_count >= caps.per_partition
-                || part_bytes.saturating_add(size) > caps.per_partition_bytes
-                || total_count >= caps.total
-                || total_bytes.saturating_add(size) > caps.total_bytes
+            if let Some(sender) = &obligation.options.rider_dm {
+                if !self.rider_room(&entries, &obligation, sender) {
+                    return EnqueueOutcome::RiderQuota;
+                }
+            }
+            let usage = OutboxUsage::of(entries.values().flatten(), &obligation.recipient);
+            if !usage.admits(obligation.byte_size(), &DIRECT_SEND_OUTBOX_CAPS)
                 || !self.attempt_room(&entries, request_id)
             {
                 return EnqueueOutcome::Full;
@@ -1573,7 +1803,7 @@ impl DirectSendOutboxInner {
         let wall_now_ms = now_unix_ms();
         let digest = held.payload_digest();
         let outcomes = vec![(request_id, DirectSendTerminal::Cancelled, digest)];
-        let rows = self.build_outcome_rows(&outcomes, wall_now_ms);
+        let rows = self.build_outcome_rows(&outcomes, &rider_sends([&held]), wall_now_ms);
         if let Err(e) = self
             .store
             .settle_outcomes_and_remove_tx(
@@ -1592,6 +1822,7 @@ impl DirectSendOutboxInner {
             DirectSendTerminal::Cancelled,
             digest,
             wall_now_ms,
+            held.rider_send(),
         );
         self.remove_held_in_memory(&[held]).await;
         CancelOutcome::Cancelled
@@ -1643,7 +1874,8 @@ impl DirectSendOutboxInner {
             .collect();
         let _persist = self.persist_lock.lock().await;
         let wall_now_ms = now_unix_ms();
-        let rows = self.build_outcome_rows(&outcomes, wall_now_ms);
+        let mut riders = rider_sends(&held);
+        let rows = self.build_outcome_rows(&outcomes, &riders, wall_now_ms);
         if let Err(e) = self
             .store
             .settle_outcomes_and_remove_tx(rows, remove_keys, None, wall_now_ms)
@@ -1655,7 +1887,15 @@ impl DirectSendOutboxInner {
         {
             let mut terminal = self.terminal();
             for (request_id, outcome, digest) in outcomes {
-                self.record_terminal(&mut terminal, request_id, outcome, digest, wall_now_ms);
+                let rider = riders.remove(&request_id);
+                self.record_terminal(
+                    &mut terminal,
+                    request_id,
+                    outcome,
+                    digest,
+                    wall_now_ms,
+                    rider,
+                );
             }
         }
         let count = held.len();
@@ -1702,7 +1942,7 @@ impl DirectSendOutboxInner {
             let _persist = self.persist_lock.lock().await;
             let wall_now_ms = now_unix_ms();
             let outcomes = vec![(request_id, DirectSendTerminal::Delivered, attempted)];
-            let rows = self.build_outcome_rows(&outcomes, wall_now_ms);
+            let rows = self.build_outcome_rows(&outcomes, &rider_sends([&held]), wall_now_ms);
             if let Err(e) = self
                 .store
                 .settle_outcomes_and_remove_tx(
@@ -1722,6 +1962,7 @@ impl DirectSendOutboxInner {
                 DirectSendTerminal::Delivered,
                 attempted,
                 wall_now_ms,
+                held.rider_send(),
             );
             self.remove_held_in_memory(&[held]).await;
             self.mark_recipient_responsive(&sender_hex, 0).await;
@@ -1737,7 +1978,12 @@ impl DirectSendOutboxInner {
                 let _persist = self.persist_lock.lock().await;
                 let wall_now_ms = now_unix_ms();
                 let late = vec![(request_id, DirectSendTerminal::DeliveredLate, digest)];
-                let rows = self.build_outcome_rows(&late, wall_now_ms);
+                let rider = self.terminal().rider_of(&request_id);
+                let riders = rider
+                    .iter()
+                    .map(|r| (request_id, r.clone()))
+                    .collect::<RiderSends>();
+                let rows = self.build_outcome_rows(&late, &riders, wall_now_ms);
                 match self
                     .store
                     .settle_outcomes_and_remove_tx(
@@ -1755,6 +2001,7 @@ impl DirectSendOutboxInner {
                             DirectSendTerminal::DeliveredLate,
                             digest,
                             wall_now_ms,
+                            rider,
                         );
                         self.mark_recipient_responsive(&sender_hex, 0).await;
                         true
@@ -1789,6 +2036,7 @@ impl DirectSendOutbox {
                 woken: std::sync::Mutex::new(HashSet::new()),
                 history: std::sync::OnceLock::new(),
                 events: std::sync::OnceLock::new(),
+                rider_outcomes: tokio::sync::watch::Sender::new(0),
             }),
         }
     }
@@ -1806,6 +2054,24 @@ impl DirectSendOutbox {
         events: tokio::sync::broadcast::Sender<crate::server::sse::SseEvent>,
     ) {
         let _ = self.inner.events.set(events);
+    }
+
+    /// A receiver that changes when any rider send ends. Read the outcomes
+    /// with [`Self::rider_outcomes_after`].
+    pub(in crate::server) fn subscribe_rider_outcomes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.rider_outcomes.subscribe()
+    }
+
+    /// Outcomes of `sub_agent_id`'s own queued sends recorded after sequence
+    /// `after`, oldest first, for as long as the terminal ledger keeps them.
+    pub(in crate::server) fn rider_outcomes_after(
+        &self,
+        sub_agent_id: &str,
+        after: Option<u64>,
+    ) -> Vec<RiderOutcome> {
+        self.inner
+            .terminal()
+            .rider_outcomes_after(sub_agent_id, after, now_unix_ms())
     }
 
     #[cfg(test)]
@@ -1862,15 +2128,23 @@ impl DirectSendOutbox {
         }
         let _persist = self.inner.persist_lock.lock().await;
         let wall_now_ms = now_unix_ms();
-        let rows = self.inner.build_outcome_rows(&outcomes, wall_now_ms);
+        let rows = self
+            .inner
+            .build_outcome_rows(&outcomes, &RiderSends::new(), wall_now_ms);
         self.inner
             .store
             .settle_outcomes_and_remove_tx(rows, Vec::new(), None, wall_now_ms)
             .await?;
         let mut terminal = self.inner.terminal();
         for (request_id, outcome, digest) in outcomes {
-            self.inner
-                .record_terminal(&mut terminal, request_id, outcome, digest, wall_now_ms);
+            self.inner.record_terminal(
+                &mut terminal,
+                request_id,
+                outcome,
+                digest,
+                wall_now_ms,
+                None,
+            );
         }
         Ok(())
     }
@@ -2694,8 +2968,14 @@ impl DirectSendOutbox {
                         agent_id: o.recipient.clone(),
                         retry_count: o.retry_count,
                         last_error: o.last_error.clone(),
+                        rider_sub_agent_id: o
+                            .options
+                            .rider_dm
+                            .as_ref()
+                            .map(|rider| rider.sub_agent_id.clone()),
                     })
                     .collect();
+                let mut riders = rider_sends(active_ending.iter().map(|(o, _)| o));
                 let mut resolved: Vec<DirectSendObligation> = finished;
                 resolved.extend(active_ending.into_iter().map(|(o, _)| o));
 
@@ -2823,7 +3103,7 @@ impl DirectSendOutbox {
                     || !rescheduled_rows.is_empty()
                     || !woken_recipients.is_empty();
                 if needs_tx {
-                    let outcome_rows = inner.build_outcome_rows(&outcomes, wall_now_ms);
+                    let outcome_rows = inner.build_outcome_rows(&outcomes, &riders, wall_now_ms);
                     match inner
                         .store
                         .settle_pass_tx(
@@ -2850,6 +3130,7 @@ impl DirectSendOutbox {
                                         outcome.clone(),
                                         *digest,
                                         wall_now_ms,
+                                        riders.remove(request_id),
                                     );
                                 }
                             }
@@ -2884,16 +3165,21 @@ impl DirectSendOutbox {
                                     "queued direct send expired past deliver_until_ms (retry_count counts failed attempts and offline-gated skips)"
                                 );
                                 if let Some(tx) = inner.events.get() {
+                                    let mut data = serde_json::json!({
+                                        "logical_id": expired.logical_id,
+                                        "request_id": expired.request_id,
+                                        "agent_id": expired.agent_id,
+                                        "retry_count": expired.retry_count,
+                                        "last_error": expired.last_error,
+                                        "expired_at_ms": now.wall_ms,
+                                    });
+                                    if let Some(sub_agent_id) = expired.rider_sub_agent_id {
+                                        data["from_sub_agent_id"] =
+                                            serde_json::json!(sub_agent_id);
+                                    }
                                     let _ = tx.send(crate::server::sse::SseEvent {
                                         event_type: DIRECT_SEND_EXPIRED_EVENT.to_string(),
-                                        data: serde_json::json!({
-                                            "logical_id": expired.logical_id,
-                                            "request_id": expired.request_id,
-                                            "agent_id": expired.agent_id,
-                                            "retry_count": expired.retry_count,
-                                            "last_error": expired.last_error,
-                                            "expired_at_ms": now.wall_ms,
-                                        }),
+                                        data,
                                     });
                                 }
                             }
