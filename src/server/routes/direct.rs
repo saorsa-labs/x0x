@@ -655,8 +655,15 @@ type ConnectAttempt =
 
 /// What a connect to an agent works from: its cached dial inputs, and whether
 /// its machine is already connected.
+///
+/// Two inputs come from the machine cache. Announcement ingest copies a
+/// machine's addresses to the bootstrap cache, and a peer-authenticated dial
+/// adds those to the agent's own. The dial also seeds the addresses of the
+/// `reachable_via` coordinators. It takes NAT hints from the agent entry only,
+/// so the machine's copies are not part of the route.
 #[derive(Debug, PartialEq, Eq)]
 struct ConnectRoute {
+    /// The agent entry or its machine entry is within the TTL.
     live: bool,
     machine_id: x0x::identity::MachineId,
     addresses: std::collections::BTreeSet<std::net::SocketAddr>,
@@ -664,6 +671,10 @@ struct ConnectRoute {
     nat_type: Option<String>,
     reachable_via: std::collections::BTreeSet<[u8; 32]>,
     relay_candidates: std::collections::BTreeSet<[u8; 32]>,
+    machine_addresses: std::collections::BTreeSet<std::net::SocketAddr>,
+    /// Each `reachable_via` coordinator in the machine cache.
+    coordinators:
+        std::collections::BTreeMap<[u8; 32], std::collections::BTreeSet<std::net::SocketAddr>>,
     connected: bool,
 }
 
@@ -682,9 +693,29 @@ impl ConnectRoute {
                 nat_type: entry.nat_type.clone(),
                 reachable_via: entry.reachable_via.iter().map(|id| id.0).collect(),
                 relay_candidates: entry.relay_candidates.iter().map(|id| id.0).collect(),
+                machine_addresses: std::collections::BTreeSet::new(),
+                coordinators: std::collections::BTreeMap::new(),
                 connected: false,
             }
         };
+        {
+            let cache = agent.machine_discovery_cache();
+            let guard = cache.read().await;
+            if let Some(machine) = guard.get(&route.machine_id) {
+                route.live |=
+                    x0x::discovery_record_is_live(machine.announced_at, machine.last_seen, cutoff);
+                route.machine_addresses = machine.addresses.iter().copied().collect();
+            }
+            route.coordinators = route
+                .reachable_via
+                .iter()
+                .filter_map(|id| guard.get(&x0x::identity::MachineId(*id)))
+                .map(|machine| {
+                    let addresses = machine.addresses.iter().copied().collect();
+                    (machine.machine_id.0, addresses)
+                })
+                .collect();
+        }
         if let Some(network) = agent.network() {
             route.connected = network
                 .is_connected(&ant_quic::PeerId(route.machine_id.0))
@@ -766,7 +797,10 @@ async fn fresh_discovery(
             Ok(x0x::DiscoveryCacheEvent::AgentUpserted(entry)) => entry.agent_id == agent_id,
             Ok(x0x::DiscoveryCacheEvent::MachineUpserted(machine)) => {
                 machine.agent_ids.contains(&agent_id)
-                    || tried.is_some_and(|route| route.machine_id == machine.machine_id)
+                    || tried.is_some_and(|route| {
+                        route.machine_id == machine.machine_id
+                            || route.reachable_via.contains(&machine.machine_id.0)
+                    })
             }
             Ok(_) => false,
             Err(RecvError::Lagged(_)) => true,

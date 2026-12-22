@@ -537,15 +537,15 @@ async fn run_presence_discovery_bridge(
                                 true
                             }
                             _ => {
-                                expired_machines.push((*machine_id, tracked.last_seen));
+                                expired_machines.push((*machine_id, tracked.clone()));
                                 false
                             }
                         }
                     });
                 }
-                for (machine_id, last_seen) in expired_machines {
+                for (machine_id, tracked) in expired_machines {
                     let reason =
-                        machine_departure_reason(&state, machine_id, last_seen, cutoff).await;
+                        machine_departure_reason(&state, machine_id, &tracked, cutoff).await;
                     emit_machine_removed(&state, machine_id, reason);
                     pacer.pace(&state.broadcast_tx).await;
                 }
@@ -576,21 +576,31 @@ async fn departure_reason(
 }
 
 /// Why a machine left the live set when no `MachineRemoved` event says so.
+///
+/// Revocation of an agent also evicts its machine. That is only the likely
+/// cause while the machine is within its TTL, because a revoked agent can have
+/// moved to another machine first.
 async fn machine_departure_reason(
     state: &AppState,
     machine_id: MachineId,
-    last_seen: u64,
+    tracked: &LiveMachineState,
     cutoff: u64,
 ) -> &'static str {
-    let revoked = {
+    let (machine_revoked, agent_revoked) = {
         let set = state.agent.revocation_set();
         let guard = set.read().await;
-        guard.is_machine_revoked(&machine_id)
+        let agents = &tracked.visible.agent_ids;
+        (
+            guard.is_machine_revoked(&machine_id),
+            agents.iter().any(|id| guard.is_agent_revoked(id)),
+        )
     };
-    if revoked {
+    if machine_revoked {
         "revoked"
-    } else if last_seen < cutoff {
+    } else if tracked.last_seen < cutoff {
         "ttl_expired"
+    } else if agent_revoked {
+        "revoked"
     } else {
         "evicted"
     }
@@ -655,16 +665,17 @@ async fn reconcile_after_lag(
             .map(|m| (m.machine_id, m.clone()))
             .collect()
     };
-    let departed: Vec<(MachineId, u64)> = known_machines
-        .iter()
-        .filter(|(id, _)| !current_machines.contains_key(id))
-        .map(|(id, tracked)| (*id, tracked.last_seen))
+    let departed: Vec<MachineId> = known_machines
+        .keys()
+        .filter(|id| !current_machines.contains_key(id))
+        .copied()
         .collect();
-    for (id, last_seen) in departed {
-        known_machines.remove(&id);
-        let reason = machine_departure_reason(state, id, last_seen, cutoff).await;
-        emit_machine_removed(state, id, reason);
-        pacer.pace(&state.broadcast_tx).await;
+    for id in departed {
+        if let Some(tracked) = known_machines.remove(&id) {
+            let reason = machine_departure_reason(state, id, &tracked, cutoff).await;
+            emit_machine_removed(state, id, reason);
+            pacer.pace(&state.broadcast_tx).await;
+        }
     }
     for (id, machine) in current_machines {
         let new_state = LiveMachineState::from_machine(&machine);
@@ -2175,12 +2186,19 @@ mod tests {
     }
 
     async fn loopback_agent(dir: &std::path::Path, network_id: &str) -> crate::Agent {
+        loopback_agent_builder(dir, network_id)
+            .with_peer_cache_disabled()
+            .build()
+            .await
+            .expect("loopback agent")
+    }
+
+    fn loopback_agent_builder(dir: &std::path::Path, network_id: &str) -> crate::AgentBuilder {
         crate::Agent::builder()
             .with_identity_dir(dir)
             .with_machine_key(dir.join("machine.key"))
             .with_agent_key_path(dir.join("agent.key"))
             .with_contact_store_path(dir.join("contacts.json"))
-            .with_peer_cache_disabled()
             .with_network_config(crate::network::NetworkConfig {
                 bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
                 bootstrap_nodes: Vec::new(),
@@ -2189,9 +2207,6 @@ mod tests {
                 network_id: Some(format!("{network_id}-{}", std::process::id())),
                 ..crate::network::NetworkConfig::default()
             })
-            .build()
-            .await
-            .expect("loopback agent")
     }
 
     async fn post_connect(
@@ -2286,6 +2301,82 @@ mod tests {
                     .is_connected(&ant_quic::PeerId(peer.machine_id().0))
                     .await
             );
+            state.agent.shutdown().await;
+            peer.shutdown().await;
+        });
+    }
+
+    /// The agent entry names the machine but never gets an address. The address
+    /// arrives as machine announcement ingest delivers it: first in the
+    /// bootstrap cache, then in the machine cache with its event.
+    #[test]
+    fn connect_wait_secs_reaches_a_peer_whose_address_only_its_machine_announced() {
+        run_with_large_stack(async {
+            let (dir_a, dir_b) = (
+                tempfile::tempdir().expect("tempdir"),
+                tempfile::tempdir().expect("tempdir"),
+            );
+            let peer = loopback_agent(dir_b.path(), "connect-machine-only").await;
+            let peer_addr = SocketAddr::new(
+                std::net::Ipv4Addr::LOCALHOST.into(),
+                peer.network()
+                    .expect("peer network")
+                    .bound_addr()
+                    .await
+                    .expect("peer bound")
+                    .port(),
+            );
+            let agent = loopback_agent_builder(dir_a.path(), "connect-machine-only")
+                .with_peer_cache_dir(dir_a.path().join("peers"))
+                .build()
+                .await
+                .expect("loopback agent");
+            let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+                dir_a.path(),
+                Arc::new(agent),
+            )
+            .await
+            .expect("test state");
+            let known = DiscoveredAgent {
+                machine_id: peer.machine_id(),
+                ..undialable_peer(peer.agent_id())
+            };
+            state
+                .agent
+                .insert_discovered_agent_for_testing(known.clone())
+                .await;
+
+            let started = std::time::Instant::now();
+            let single = post_connect(Arc::clone(&state), known.agent_id, 0).await;
+            assert_eq!(single["outcome"], "Unreachable", "{single}");
+            let attempt = started.elapsed();
+
+            let request = tokio::spawn(post_connect(Arc::clone(&state), known.agent_id, 60));
+            tokio::time::sleep(attempt * 3 + Duration::from_millis(300)).await;
+            assert!(!request.is_finished(), "a failed attempt must keep waiting");
+            let bootstrap = state.agent.bootstrap_cache.as_ref().expect("peer cache");
+            crate::network::merge_peer_addresses_in_cache(
+                bootstrap,
+                ant_quic::PeerId(known.machine_id.0),
+                vec![peer_addr],
+                ant_quic::PeerSource::Merge,
+            )
+            .await;
+            crate::upsert_discovered_machine_notifying(
+                &state.agent.machine_discovery_cache(),
+                Some(&state.agent.discovery_event_tx),
+                DiscoveredMachine {
+                    addresses: vec![peer_addr],
+                    announced_at: known.announced_at + 1,
+                    ..DiscoveredMachine::from_discovered_agent(&known)
+                },
+            )
+            .await;
+            let body = tokio::time::timeout(Duration::from_secs(25), request)
+                .await
+                .expect("the retry must finish before the budget")
+                .expect("connect task");
+            assert_eq!(body["addr"], peer_addr.to_string(), "{body}");
             state.agent.shutdown().await;
             peer.shutdown().await;
         });
@@ -2388,7 +2479,7 @@ mod tests {
                 DiscoveredAgent {
                     announced_at: base.announced_at - 1,
                     last_seen: base.last_seen + 1,
-                    addresses: vec!["203.0.113.9:5483".parse().expect("addr")],
+                    can_receive_direct: Some(true),
                     ..base.clone()
                 },
                 short,
@@ -2431,6 +2522,7 @@ mod tests {
         ];
         for (name, cached, incoming, budget, expected) in cases {
             state.agent.identity_discovery_cache().write().await.clear();
+            state.agent.machine_discovery_cache().write().await.clear();
             if let Some(cached) = cached {
                 state
                     .agent
@@ -2485,6 +2577,129 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "a shutdown that came first must end the wait"
         );
+    }
+
+    /// Only a `MachineUpserted` arrives in each case; the agent entry never
+    /// changes.
+    #[tokio::test]
+    async fn connect_retry_wakes_for_a_machine_only_route_change() {
+        let (state, _dir, _) = build_test_state(60, false).await;
+        let retried = (2, ConnectOutcome::AlreadyConnected);
+        let silent = (1, ConnectOutcome::NotFound);
+        let long = Duration::from_secs(30);
+        let short = Duration::from_millis(200);
+        let coordinator = synthetic_peer(2);
+        let base = DiscoveredAgent {
+            reachable_via: vec![coordinator.machine_id],
+            ..synthetic_peer(1)
+        };
+        let expired = DiscoveredAgent {
+            announced_at: base.announced_at - 1_000,
+            last_seen: base.last_seen - 1_000,
+            ..base.clone()
+        };
+        let new_address = vec!["203.0.113.9:5483".parse().expect("addr")];
+        let own = DiscoveredMachine {
+            announced_at: base.announced_at + 1,
+            last_seen: base.last_seen + 1,
+            ..DiscoveredMachine::from_discovered_agent(&base)
+        };
+        let cases = [
+            ("machine heartbeat", &base, own.clone(), short, &silent),
+            (
+                "machine NAT hints, which the dial does not read",
+                &base,
+                DiscoveredMachine {
+                    can_receive_direct: Some(true),
+                    nat_type: Some("Full Cone".to_string()),
+                    ..own.clone()
+                },
+                short,
+                &silent,
+            ),
+            (
+                "new machine address",
+                &base,
+                DiscoveredMachine {
+                    addresses: new_address.clone(),
+                    ..own.clone()
+                },
+                long,
+                &retried,
+            ),
+            ("expired machine is back", &expired, own, long, &retried),
+            (
+                "coordinator becomes known",
+                &base,
+                DiscoveredMachine::from_discovered_agent(&coordinator),
+                long,
+                &retried,
+            ),
+            (
+                "unrelated machine",
+                &base,
+                DiscoveredMachine::from_discovered_agent(&synthetic_peer(3)),
+                short,
+                &silent,
+            ),
+        ];
+        for (name, cached, incoming, budget, expected) in cases {
+            state.agent.identity_discovery_cache().write().await.clear();
+            state.agent.machine_discovery_cache().write().await.clear();
+            state
+                .agent
+                .insert_discovered_agent_for_testing(cached.clone())
+                .await;
+            let got = count_connect_attempts(&state, base.agent_id, budget, |agent| {
+                let incoming = incoming.clone();
+                async move {
+                    crate::upsert_discovered_machine_notifying(
+                        &agent.machine_discovery_cache(),
+                        Some(&agent.discovery_event_tx),
+                        incoming,
+                    )
+                    .await;
+                }
+            })
+            .await;
+            assert_eq!(&got, expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_machine_evicted_with_its_revoked_agent_reports_revoked() {
+        let (state, _dir, _) = build_test_state(60, false).await;
+        let revoked = crate::identity::AgentKeypair::generate().expect("agent keypair");
+        let record = RevocationRecord::sign(
+            RevokedSubject::Agent(revoked.agent_id()),
+            revoked.public_key(),
+            revoked.secret_key(),
+            unix_now_secs(),
+            None,
+        )
+        .expect("sign agent revocation");
+        assert!(state
+            .agent
+            .revocation_set()
+            .write()
+            .await
+            .verify_and_insert(record, None)
+            .expect("insert agent revocation"));
+
+        let linked = DiscoveredAgent {
+            agent_id: revoked.agent_id(),
+            ..synthetic_peer(1)
+        };
+        for (peer, cutoff, expected) in [
+            (&linked, linked.last_seen, "revoked"),
+            (&linked, linked.last_seen + 1, "ttl_expired"),
+            (&synthetic_peer(2), 0, "evicted"),
+        ] {
+            let tracked =
+                LiveMachineState::from_machine(&DiscoveredMachine::from_discovered_agent(peer));
+            let reason = machine_departure_reason(&state, peer.machine_id, &tracked, cutoff).await;
+            assert_eq!(reason, expected);
+        }
     }
 
     #[test]
