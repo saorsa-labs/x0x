@@ -2767,6 +2767,34 @@ fn version_output_matches_handles_real_cli_formats() {
 }
 
 #[test]
+fn version_output_with_a_second_version_is_refused() {
+    use super::version::version_output_matches;
+
+    for line in [
+        "0.81.0/0.80.3",
+        "0.80.3/0.81.0",
+        "0.81.0 compat 0.80.3",
+        "0.81.0 (api 0.80.3 )",
+        "0.80.3 (0.81.0)",
+        "0.80.3 (api v0.81.0)",
+        "0.80.3 v2",
+        "0.80.3 0.81.0-beta",
+        "0.80.3 0.80.3",
+        "pi-0.81.0 0.80.3",
+        "0.81.0,0.80.3",
+    ] {
+        assert!(!version_output_matches(line, "0.80.3"), "{line}");
+    }
+    for line in [
+        "pi 0.80.3",
+        "pi/v0.80.3 (build 81)",
+        "pi 0.80.3 darwin-arm64",
+    ] {
+        assert!(version_output_matches(line, "0.80.3"), "{line}");
+    }
+}
+
+#[test]
 fn version_line_is_stripped_of_controls_and_capped() {
     use super::version::sanitize_version_line;
 

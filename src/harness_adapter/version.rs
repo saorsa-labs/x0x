@@ -74,26 +74,33 @@ pub(crate) fn sanitize_version_line(stdout: &str) -> String {
         .collect()
 }
 
-/// Returns true iff the first non-empty line of `stdout` contains an exact token
-/// matching `expected` (splitting on ASCII whitespace and `'/'`, and stripping a
-/// single leading `'v'`/`'V'` when followed by an ASCII digit).
+/// Returns true iff `expected` is the only version-like token in the first non-empty line of
+/// `stdout`.
+///
+/// Tokens are split on ASCII whitespace and `'/'`, and one leading `'v'`/`'V'` before a digit is
+/// ignored. A line that names a second version is refused, because it does not say which of them
+/// is the CLI's own.
 pub(crate) fn version_output_matches(stdout: &str, expected: &str) -> bool {
     let Some(first_line) = stdout.lines().map(str::trim).find(|line| !line.is_empty()) else {
         return false;
     };
-    first_line
+    let mut versions = first_line
         .split(|c: char| c.is_ascii_whitespace() || c == '/')
-        .any(|token| {
-            let trimmed = token.trim();
-            let normalized = match trimmed
-                .strip_prefix('v')
-                .or_else(|| trimmed.strip_prefix('V'))
-            {
-                Some(rest) if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) => rest,
-                _ => trimmed,
-            };
-            normalized == expected
-        })
+        .filter_map(version_like_token);
+    versions.next() == Some(expected) && versions.next().is_none()
+}
+
+/// Returns `token` without its `v` prefix if it has a `v<digit>` prefix or contains
+/// `<digit>.<digit>`.
+fn version_like_token(token: &str) -> Option<&str> {
+    let unprefixed = token
+        .strip_prefix(['v', 'V'])
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    let dotted = token
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit());
+    unprefixed.or(dotted.then_some(token))
 }
 
 struct ProbeTempDir {

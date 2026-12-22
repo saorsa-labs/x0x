@@ -3311,23 +3311,34 @@ mod enrol_owner_tests {
                 "reason": "version_probe_failed",
                 "expected_version": "0.80.3",
             })),
+            entry(serde_json::json!({
+                "reason": "version_probe_failed",
+                "expected_version": "0.80.3",
+                "installed_version": "0.80.3",
+            })),
             entry(serde_json::Value::Null),
         ]});
         enrich_harness_list_response(&mut payload, None);
         let rows = payload["harnesses"].as_array().unwrap();
-        for (row, detail) in [(&rows[0], "\"0.81.0\""), (&rows[1], "could not be read")] {
+        for (row, detail, advises_install) in [
+            (&rows[0], "reports \"0.81.0\"", true),
+            (&rows[1], "failed or timed out, so", false),
+            (&rows[2], "(it printed \"0.80.3\")", false),
+        ] {
             assert_eq!(
                 row["cross_owner_mode"],
                 "blocked (CLI version not verified)"
             );
             let warning = row["adapter_warning"].as_str().unwrap();
-            assert!(
-                warning.contains(detail) && warning.contains("install 0.80.3"),
+            assert!(warning.contains(detail), "{warning}");
+            assert_eq!(
+                warning.contains("install 0.80.3"),
+                advises_install,
                 "{warning}"
             );
         }
-        assert_eq!(rows[2]["cross_owner_mode"], "text_only");
-        assert!(rows[2].get("adapter_warning").is_none());
+        assert_eq!(rows[3]["cross_owner_mode"], "text_only");
+        assert!(rows[3].get("adapter_warning").is_none());
     }
 
     #[test]
@@ -3913,7 +3924,16 @@ pub async fn foreign_wake(
 /// Owner-facing text for the daemon's `foreign_wake_blocked` field.
 fn foreign_wake_blocked_warning(blocked: &serde_json::Value) -> Option<String> {
     let expected = blocked.get("expected_version")?.as_str()?;
-    let found = match blocked.get("installed_version").and_then(|v| v.as_str()) {
+    let installed = blocked.get("installed_version").and_then(|v| v.as_str());
+    if blocked.get("reason").and_then(|v| v.as_str()) == Some("version_probe_failed") {
+        let printed = installed
+            .map(|text| format!(" (it printed {text:?})"))
+            .unwrap_or_default();
+        return Some(format!(
+            "cross-owner wakes are refused: the `--version` check of the installed CLI failed or timed out{printed}, so its version is not verified; make sure that `--version` exits successfully and reports {expected}"
+        ));
+    }
+    let found = match installed {
         Some(installed) => format!("the installed CLI reports {installed:?}"),
         None => "the installed CLI version could not be read".to_string(),
     };
