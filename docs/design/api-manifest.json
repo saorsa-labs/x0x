@@ -1322,7 +1322,7 @@
     {
       "category": "presence",
       "cli_name": "presence events",
-      "description": "Server-Sent Events stream of presence online/offline events",
+      "description": "Server-Sent Events stream of presence online/offline and machine-removed events",
       "method": "GET",
       "path": "/presence/events",
       "request": {
@@ -1846,6 +1846,12 @@
             "in": "query",
             "name": "wait",
             "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "wait_secs",
+            "required": false
           }
         ],
         "kind": "fields"
@@ -2194,6 +2200,12 @@
             "in": "body",
             "name": "agent_id",
             "required": true
+          },
+          {
+            "cli": "--wait",
+            "in": "body",
+            "name": "wait_secs",
+            "required": false
           }
         ],
         "kind": "fields"

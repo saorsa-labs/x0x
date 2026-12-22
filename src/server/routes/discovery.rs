@@ -51,12 +51,26 @@ pub(in crate::server) struct DiscoveredAgentsQuery {
     pub(in crate::server) unfiltered: bool,
 }
 
+pub(in crate::server) const MAX_DISCOVERY_WAIT_SECS: u64 = 300;
+
 /// Query parameters for `GET /agents/discovered/:agent_id`.
 #[derive(Deserialize, Default)]
 pub(in crate::server) struct DiscoveredAgentQuery {
     /// When `true`, wait up to 10 s for the agent to announce on its shard
     /// topic before returning `404`. Useful for finding agents that joined
     /// recently and may not be in cache yet.
+    #[serde(default)]
+    pub(in crate::server) wait: bool,
+    /// Optional bounded reactive wait window in seconds (clamped to 300;
+    /// 0 disables waiting, also with `wait=true`).
+    #[serde(default)]
+    pub(in crate::server) wait_secs: Option<u64>,
+}
+
+/// Query parameters for `GET /machines/discovered/:machine_id`.
+#[derive(Deserialize, Default)]
+pub(in crate::server) struct DiscoveredMachineQuery {
+    /// Subscribe to the machine's shard and wait for an announcement.
     #[serde(default)]
     pub(in crate::server) wait: bool,
 }
@@ -143,9 +157,18 @@ pub(in crate::server) async fn discovered_agent(
         }
     };
 
-    if params.wait {
-        // Active lookup: subscribe to agent's shard, wait up to 10 s.
-        match state.agent.find_agent(agent_id).await {
+    let lookup = match params.wait_secs {
+        Some(0) => None,
+        Some(secs) => {
+            let budget = std::time::Duration::from_secs(secs.min(MAX_DISCOVERY_WAIT_SECS));
+            Some(state.agent.find_agent_with_timeout(agent_id, budget).await)
+        }
+        None if params.wait => Some(state.agent.find_agent(agent_id).await),
+        None => None,
+    };
+
+    if let Some(result) = lookup {
+        match result {
             Ok(Some(addrs)) => {
                 // Return the full discovered_agent entry if available, else
                 // synthesise a minimal response from the address list.

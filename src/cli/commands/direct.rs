@@ -5,10 +5,18 @@ use anyhow::Result;
 use base64::Engine;
 
 /// `x0x direct connect` — POST /agents/connect
-pub async fn connect(client: &DaemonClient, agent_id: &str) -> Result<()> {
+pub async fn connect(client: &DaemonClient, agent_id: &str, wait_secs: Option<u64>) -> Result<()> {
     client.ensure_running().await?;
-    let body = serde_json::json!({ "agent_id": agent_id });
-    let resp = client.post("/agents/connect", &body).await?;
+    let mut body = serde_json::json!({ "agent_id": agent_id });
+    let resp = if let Some(secs) = wait_secs {
+        body["wait_secs"] = serde_json::json!(secs);
+        let timeout = std::time::Duration::from_secs(secs.min(300).saturating_add(65));
+        client
+            .post_with_timeout("/agents/connect", &body, timeout)
+            .await?
+    } else {
+        client.post("/agents/connect", &body).await?
+    };
     print_value(client.format(), &resp);
     Ok(())
 }
@@ -838,7 +846,7 @@ mod tests {
         let mock_resp = serde_json::json!({"outcome": "Connected"});
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
-        let result = connect(&client, &"aa".repeat(32)).await;
+        let result = connect(&client, &"aa".repeat(32), None).await;
         assert!(result.is_ok(), "connect should succeed: {:?}", result);
     }
 

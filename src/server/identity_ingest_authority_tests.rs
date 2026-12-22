@@ -1540,3 +1540,123 @@ async fn adr0115_mixed_version_v0464_publisher_and_legacy_republisher() {
     victim.identity_barrier().await;
     victim.expect_genuine_entry(&cold, "mixed-version").await;
 }
+
+async fn wait_for_topic(victim: &Victim, topic: &str, what: &str) {
+    let pubsub = Arc::clone(
+        victim
+            .agent
+            .gossip_runtime
+            .as_ref()
+            .expect("the victim has a gossip runtime")
+            .pubsub(),
+    );
+    let started = tokio::time::Instant::now();
+    while !pubsub.is_topic_subscribed(topic).await {
+        harness_deadline(started, what);
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+fn spawn_find(
+    victim: &Victim,
+    id: AgentId,
+    timeout: Duration,
+) -> tokio::task::JoinHandle<crate::error::Result<Option<Vec<std::net::SocketAddr>>>> {
+    let agent = Arc::clone(&victim.agent);
+    tokio::spawn(async move { agent.find_agent_with_timeout(id, timeout).await })
+}
+
+/// A long wait starts the rendezvous lookup after 5 s, not after half the
+/// wait, and returns the addresses that the summary carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn find_agent_with_long_timeout_starts_rendezvous_within_five_seconds() {
+    let victim = Victim::start("find-rendezvous").await;
+    let x = Subject::new();
+    let topic = crate::rendezvous_shard_topic_for_agent(&x.id());
+    let started = tokio::time::Instant::now();
+    let lookup = spawn_find(&victim, x.id(), Duration::from_secs(300));
+    wait_for_topic(&victim, &topic, "find_agent subscribing to rendezvous").await;
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "rendezvous began after {:?}",
+        started.elapsed()
+    );
+
+    let addrs: Vec<std::net::SocketAddr> = vec!["203.0.113.9:5483".parse().expect("addr")];
+    let summary = saorsa_gossip_rendezvous::ProviderSummary::new(
+        x.id().0,
+        saorsa_gossip_types::PeerId::new(x.machine_id().0),
+        vec![saorsa_gossip_rendezvous::Capability::Identity],
+        60_000,
+    )
+    .with_extensions(bincode::serialize(&addrs).expect("addresses"));
+    victim
+        .feed(&topic, &x.agent, summary.to_cbor().expect("summary"))
+        .await;
+    let found = tokio::time::timeout(DEADLINE, lookup)
+        .await
+        .expect("find_agent finished")
+        .expect("find_agent task")
+        .expect("find_agent result");
+    assert_eq!(found, Some(addrs));
+}
+
+/// The shard topic stays watched after the rendezvous lookup has started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn find_agent_still_accepts_a_shard_beat_after_rendezvous_starts() {
+    let victim = Victim::start("find-late-shard").await;
+    let x = Subject::new();
+    let lookup = spawn_find(&victim, x.id(), Duration::from_secs(60));
+    wait_for_topic(
+        &victim,
+        &crate::rendezvous_shard_topic_for_agent(&x.id()),
+        "find_agent subscribing to rendezvous",
+    )
+    .await;
+    let beat = signed_announcement(x.id(), x.public_key(), &x.machine, now_secs(), None);
+    victim
+        .feed(
+            &crate::shard_topic_for_agent(&x.id()),
+            &x.agent,
+            v2_wire(&beat),
+        )
+        .await;
+    let found = tokio::time::timeout(DEADLINE, lookup)
+        .await
+        .expect("find_agent finished")
+        .expect("find_agent task")
+        .expect("find_agent result");
+    assert!(found.is_some());
+    assert_eq!(victim.cached_machine(&x.id()).await, Some(x.machine_id()));
+}
+
+/// An announcement on the global identity topic wakes the waiter, and an
+/// absent agent ends the wait at its budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn find_agent_with_runtime_wakes_on_discovery_and_bounds_a_miss() {
+    let victim = Victim::start("find-wake").await;
+    let x = Subject::new();
+    let lookup = spawn_find(&victim, x.id(), Duration::from_secs(300));
+    wait_for_topic(
+        &victim,
+        &crate::shard_topic_for_agent(&x.id()),
+        "find_agent subscribing to X's shard topic",
+    )
+    .await;
+    victim.announce_genuine(&x, now_secs()).await;
+    let found = tokio::time::timeout(DEADLINE, lookup)
+        .await
+        .expect("find_agent finished")
+        .expect("find_agent task")
+        .expect("find_agent result");
+    assert!(found.is_some());
+
+    let started = tokio::time::Instant::now();
+    let missed = spawn_find(&victim, Subject::new().id(), Duration::from_secs(1))
+        .await
+        .expect("find_agent task")
+        .expect("find_agent result");
+    assert_eq!(missed, None);
+    assert!(started.elapsed() >= Duration::from_millis(950));
+    assert!(started.elapsed() < Duration::from_secs(10));
+}

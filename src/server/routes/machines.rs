@@ -17,7 +17,7 @@ use crate as x0x;
 use super::super::state::AppState;
 use super::super::{api_error, bad_request, not_found, parse_agent_id_hex, parse_machine_id_hex};
 use super::discovery::{
-    discovered_machine_entry, DiscoveredAgentQuery, DiscoveredAgentsQuery, DiscoveredMachineEntry,
+    discovered_machine_entry, DiscoveredAgentsQuery, DiscoveredMachineEntry, DiscoveredMachineQuery,
 };
 use crate::contacts::MachineRecord;
 use crate::identity::MachineId;
@@ -72,7 +72,7 @@ pub(in crate::server) async fn discovered_machines(
 pub(in crate::server) async fn discovered_machine(
     State(state): State<Arc<AppState>>,
     Path(machine_id_hex): Path<String>,
-    Query(params): Query<DiscoveredAgentQuery>,
+    Query(params): Query<DiscoveredMachineQuery>,
 ) -> impl IntoResponse {
     let machine_id = match parse_machine_id_hex(&machine_id_hex) {
         Ok(id) => id,

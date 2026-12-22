@@ -550,7 +550,7 @@ impl DaemonClient {
         self.handle_response(resp).await
     }
 
-    /// Send a GET request with query parameters and a per-request timeout.
+    /// Send a GET request with query parameters and an explicit per-request timeout.
     pub async fn get_query_with_timeout(
         &self,
         path: &str,
@@ -567,8 +567,8 @@ impl DaemonClient {
             .client
             .get(format!("{}{}", self.base_url, path))
             .headers(self.auth_headers())
-            .timeout(timeout)
             .query(query)
+            .timeout(timeout)
             .send()
             .await
             .context("request failed")?;

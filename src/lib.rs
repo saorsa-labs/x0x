@@ -1027,6 +1027,10 @@ pub struct Agent {
     /// Broadcast `(AgentId, MachineId)` when an authenticated machine binding lands or updates.
     pub(crate) authenticated_binding_tx:
         std::sync::Arc<tokio::sync::broadcast::Sender<(identity::AgentId, identity::MachineId)>>,
+    pub(crate) discovery_event_tx:
+        std::sync::Arc<tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>,
+    pub(crate) revocation_event_tx:
+        std::sync::Arc<tokio::sync::broadcast::Sender<revocation::RevocationLocalEvent>>,
     /// ADR-0035 metering: relay/coordinator selection-skew counters.
     pub(crate) selection_skew: std::sync::Arc<SelectionSkew>,
     /// This daemon's live `(user_id, agent_certificate)` pair, served to
@@ -4792,7 +4796,25 @@ async fn record_revoked_machine_links_from_cache(
     }
 }
 
+const DISCOVERY_EVENT_CAPACITY: usize = 512;
+const REVOCATION_EVENT_CAPACITY: usize = 256;
+
+#[derive(Debug, Clone)]
+pub(crate) enum DiscoveryCacheEvent {
+    AgentUpserted(Box<DiscoveredAgent>),
+    AgentRemoved {
+        agent_id: identity::AgentId,
+        reason: &'static str,
+    },
+    MachineUpserted(Box<DiscoveredMachine>),
+    MachineRemoved {
+        machine_id: identity::MachineId,
+        reason: &'static str,
+    },
+}
+
 /// Apply one v1 revocation batch after subject certificates are known.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn apply_legacy_revocation_records(
     records: Vec<revocation::RevocationRecord>,
@@ -4808,6 +4830,38 @@ async fn apply_legacy_revocation_records(
         tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
     >,
     authenticated_bindings: Option<&dm_inbox::AuthenticatedMachineBindings>,
+) {
+    apply_legacy_revocation_records_notifying(
+        records,
+        subject_certs,
+        revocation_set,
+        s4_intake,
+        identity_dir,
+        seen,
+        discovery_cache,
+        machine_cache,
+        authenticated_bindings,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_legacy_revocation_records_notifying(
+    records: Vec<revocation::RevocationRecord>,
+    subject_certs: std::collections::HashMap<identity::AgentId, Vec<identity::AgentCertificate>>,
+    revocation_set: &std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
+    s4_intake: &groups::eviction::RevocationIntake,
+    identity_dir: Option<std::path::PathBuf>,
+    seen: &RevocationSeenSources,
+    discovery_cache: &std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
+    >,
+    machine_cache: &std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    authenticated_bindings: Option<&dm_inbox::AuthenticatedMachineBindings>,
+    discovery_events: Option<&tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>,
 ) {
     let owner_trust = &seen.owner_trust;
     let contact_store = &seen.contact_store;
@@ -4879,8 +4933,27 @@ async fn apply_legacy_revocation_records(
         for record in newly_inserted {
             match &record.subject {
                 revocation::RevokedSubject::Agent(agent_id) => {
-                    if let Some(entry) = discovery_cache.write().await.remove(agent_id) {
-                        machine_cache.write().await.remove(&entry.machine_id);
+                    let evicted = {
+                        let mut agents = discovery_cache.write().await;
+                        let entry = agents.remove(agent_id);
+                        if let (Some(_), Some(tx)) = (&entry, discovery_events) {
+                            let _ = tx.send(DiscoveryCacheEvent::AgentRemoved {
+                                agent_id: *agent_id,
+                                reason: "revoked",
+                            });
+                        }
+                        entry
+                    };
+                    if let Some(entry) = evicted {
+                        let mut machines = machine_cache.write().await;
+                        if let (Some(_), Some(tx)) =
+                            (machines.remove(&entry.machine_id), discovery_events)
+                        {
+                            let _ = tx.send(DiscoveryCacheEvent::MachineRemoved {
+                                machine_id: entry.machine_id,
+                                reason: "revoked",
+                            });
+                        }
                     }
                     {
                         let mut cs = contact_store.write().await;
@@ -4895,11 +4968,27 @@ async fn apply_legacy_revocation_records(
                     );
                 }
                 revocation::RevokedSubject::Machine(machine_id) => {
-                    machine_cache.write().await.remove(machine_id);
-                    discovery_cache
-                        .write()
-                        .await
-                        .retain(|_, agent| agent.machine_id != *machine_id);
+                    {
+                        let mut machines = machine_cache.write().await;
+                        if machines.remove(machine_id).is_some() {
+                            if let Some(tx) = discovery_events {
+                                let _ = tx.send(DiscoveryCacheEvent::MachineRemoved {
+                                    machine_id: *machine_id,
+                                    reason: "revoked",
+                                });
+                            }
+                        }
+                    }
+                    discovery_cache.write().await.retain(|id, agent| {
+                        let keep = agent.machine_id != *machine_id;
+                        if let (false, Some(tx)) = (keep, discovery_events) {
+                            let _ = tx.send(DiscoveryCacheEvent::AgentRemoved {
+                                agent_id: *id,
+                                reason: "revoked",
+                            });
+                        }
+                        keep
+                    });
                     tracing::info!(
                         machine = %hex::encode(machine_id.as_bytes()),
                         "evicted revoked machine (received via gossip)"
@@ -5034,6 +5123,7 @@ struct LegacyCertRecovery {
     machine_cache: std::sync::Arc<
         tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
     >,
+    discovery_events: Option<std::sync::Arc<tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>>,
 }
 
 struct V2CertRecovery {
@@ -5562,7 +5652,7 @@ fn spawn_cert_recovery_task(
         match apply {
             CertRecoveryApply::Legacy(batch) => {
                 let bindings = batch.seen.owner_trust.authenticated_bindings().clone();
-                apply_legacy_revocation_records(
+                apply_legacy_revocation_records_notifying(
                     batch.records,
                     fetched.found,
                     &batch.revocation_set,
@@ -5572,6 +5662,7 @@ fn spawn_cert_recovery_task(
                     &batch.discovery_cache,
                     &batch.machine_cache,
                     Some(&bindings),
+                    batch.discovery_events.as_deref(),
                 )
                 .await;
             }
@@ -6002,11 +6093,23 @@ fn prioritize_discovery_addresses(addresses: &mut [std::net::SocketAddr]) {
 ///   to observe an entry that has genuinely aged past its window (a `max` clamp
 ///   would let a once-fresh entry mask a later stale observation and never
 ///   expire — see `test_ttl_expiry_removes_from_presence`).
+#[cfg(test)]
 async fn upsert_discovered_agent(
     cache: &std::sync::Arc<
         tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
     >,
     cert_events: &tokio::sync::broadcast::Sender<VerifiedCertificate>,
+    incoming: DiscoveredAgent,
+) -> bool {
+    upsert_discovered_agent_notifying(cache, cert_events, None, incoming).await
+}
+
+async fn upsert_discovered_agent_notifying(
+    cache: &std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
+    >,
+    cert_events: &tokio::sync::broadcast::Sender<VerifiedCertificate>,
+    discovery_events: Option<&tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>,
     mut incoming: DiscoveredAgent,
 ) -> bool {
     prioritize_discovery_addresses(&mut incoming.addresses);
@@ -6014,6 +6117,13 @@ async fn upsert_discovered_agent(
     let agent_id = incoming.agent_id;
     let before = cache.get(&agent_id).map(discovery_gate_inputs);
     let mut evicted = false;
+    let mut evicted_agent: Option<identity::AgentId> = None;
+    // A stale beat leaves the entry as it is, except that it can move
+    // `last_seen`. That can bring an expired entry back to life, and the
+    // presence bridge must hear of it.
+    let entry_moved = cache.get(&agent_id).is_none_or(|existing| {
+        incoming.announced_at >= existing.announced_at || incoming.last_seen != existing.last_seen
+    });
     match cache.get_mut(&incoming.agent_id) {
         Some(existing) => {
             if incoming.announced_at >= existing.announced_at {
@@ -6139,6 +6249,7 @@ async fn upsert_discovered_agent(
                 {
                     cache.remove(&stalest);
                     evicted = true;
+                    evicted_agent = Some(stalest);
                 }
             }
             // E2d: a certificate arriving with a COLD entry lands too —
@@ -6151,7 +6262,24 @@ async fn upsert_discovered_agent(
             }
         }
     }
-    evicted || cache.get(&agent_id).map(discovery_gate_inputs) != before
+    let changed = evicted || cache.get(&agent_id).map(discovery_gate_inputs) != before;
+    let snapshot = (entry_moved && discovery_events.is_some())
+        .then(|| cache.get(&agent_id).cloned())
+        .flatten();
+    // Send under the cache lock: a removal that follows this upsert must also
+    // follow it in the event stream.
+    if let Some(tx) = discovery_events {
+        if let Some(stalest) = evicted_agent {
+            let _ = tx.send(DiscoveryCacheEvent::AgentRemoved {
+                agent_id: stalest,
+                reason: "evicted",
+            });
+        }
+        if let Some(entry) = snapshot {
+            let _ = tx.send(DiscoveryCacheEvent::AgentUpserted(Box::new(entry)));
+        }
+    }
+    changed
 }
 
 /// The discovery-entry fields the stream gates read (ADR-0074 §4): the
@@ -6177,6 +6305,7 @@ fn discovery_gate_inputs(
 /// the agent that triggered the fetch, which is the same agent here).
 /// Bounded: polls for at most ~2× the fetch timeout, then gives up (the
 /// next heartbeat's cache hit takes over).
+#[cfg(test)]
 async fn patch_discovery_entry_when_blob_lands(
     cache: &std::sync::Arc<
         tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
@@ -6184,6 +6313,29 @@ async fn patch_discovery_entry_when_blob_lands(
     announced: &dm_inbox::AuthenticatedMachineBindings,
     blob_cache: &std::sync::Arc<announce_blob::AnnounceBlobCache>,
     cert_events: &tokio::sync::broadcast::Sender<VerifiedCertificate>,
+    digest: &[u8; 32],
+    agent_id: &identity::AgentId,
+) -> bool {
+    patch_discovery_entry_when_blob_lands_notifying(
+        cache,
+        announced,
+        blob_cache,
+        cert_events,
+        None,
+        digest,
+        agent_id,
+    )
+    .await
+}
+
+async fn patch_discovery_entry_when_blob_lands_notifying(
+    cache: &std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
+    >,
+    announced: &dm_inbox::AuthenticatedMachineBindings,
+    blob_cache: &std::sync::Arc<announce_blob::AnnounceBlobCache>,
+    cert_events: &tokio::sync::broadcast::Sender<VerifiedCertificate>,
+    discovery_events: Option<&tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>,
     digest: &[u8; 32],
     agent_id: &identity::AgentId,
 ) -> bool {
@@ -6236,6 +6388,9 @@ async fn patch_discovery_entry_when_blob_lands(
                 // E2d: the fetched certificate has now LANDED in the
                 // discovery cache — notify the hydration bridge.
                 publish_verified_certificate(cert_events, *agent_id, cert);
+                if let Some(tx) = discovery_events {
+                    let _ = tx.send(DiscoveryCacheEvent::AgentUpserted(Box::new(entry.clone())));
+                }
             }
         }
         drop(discovery);
@@ -6309,21 +6464,43 @@ fn reconnect_candidate_addrs(addresses: &[std::net::SocketAddr]) -> Vec<std::net
     addresses.iter().copied().rev().collect()
 }
 
+#[cfg(test)]
 async fn upsert_discovered_machine(
     cache: &std::sync::Arc<
         tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
     >,
+    incoming: DiscoveredMachine,
+) {
+    upsert_discovered_machine_notifying(cache, None, incoming).await;
+}
+
+async fn upsert_discovered_machine_notifying(
+    cache: &std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    discovery_events: Option<&tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>,
     mut incoming: DiscoveredMachine,
 ) {
     if incoming.machine_id.0 == [0u8; 32] {
         return;
     }
 
+    let machine_id = incoming.machine_id;
     let incoming_addrs = std::mem::take(&mut incoming.addresses);
     sort_discovered_machine(&mut incoming);
     let mut cache = cache.write().await;
-    match cache.get_mut(&incoming.machine_id) {
+    let entry_moved = match cache.get_mut(&incoming.machine_id) {
         Some(existing) => {
+            let newer_or_equal = incoming.announced_at >= existing.announced_at;
+            let last_seen_before = existing.last_seen;
+            // A stale beat can still add addresses and links.
+            let merged_before = (!newer_or_equal).then(|| {
+                (
+                    existing.addresses.clone(),
+                    existing.agent_ids.clone(),
+                    existing.user_ids.clone(),
+                )
+            });
             // A *newer* signed announcement may replace the advertised
             // address set. Same-timestamp replay must not clear ports added
             // by a later PeerConnected observe — `announced_at` on the
@@ -6379,13 +6556,26 @@ async fn upsert_discovered_machine(
                 push_unique(&mut existing.user_ids, user_id);
             }
             sort_discovered_machine(existing);
+            existing.last_seen != last_seen_before
+                || merged_before.is_none_or(|(addresses, agent_ids, user_ids)| {
+                    existing.addresses != addresses
+                        || existing.agent_ids != agent_ids
+                        || existing.user_ids != user_ids
+                })
         }
         None => {
             for addr in incoming_addrs {
                 observe_discovered_machine_address(&mut incoming.addresses, addr);
             }
             cache.insert(incoming.machine_id, incoming);
+            true
         }
+    };
+    let snapshot = (entry_moved && discovery_events.is_some())
+        .then(|| cache.get(&machine_id).cloned())
+        .flatten();
+    if let (Some(tx), Some(entry)) = (discovery_events, snapshot) {
+        let _ = tx.send(DiscoveryCacheEvent::MachineUpserted(Box::new(entry)));
     }
 }
 
@@ -6588,6 +6778,7 @@ pub(crate) mod announced_record_barrier {
 /// signature, timestamp, trust, revocation, pairing and freshness gates:
 /// the machine cache, the announced-binding store (x0x #1150 r7c) and the
 /// discovery cache.
+#[cfg(test)]
 async fn cache_verified_announcement(
     machine_cache: &std::sync::Arc<
         tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
@@ -6600,7 +6791,37 @@ async fn cache_verified_announcement(
     cert_events: &tokio::sync::broadcast::Sender<VerifiedCertificate>,
     discovered_agent: DiscoveredAgent,
 ) -> bool {
-    upsert_discovered_machine_from_agent(machine_cache, &discovered_agent).await;
+    cache_verified_announcement_notifying(
+        machine_cache,
+        announced,
+        blob_cache,
+        cache,
+        cert_events,
+        None,
+        discovered_agent,
+    )
+    .await
+}
+
+async fn cache_verified_announcement_notifying(
+    machine_cache: &std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    announced: &dm_inbox::AuthenticatedMachineBindings,
+    blob_cache: Option<&std::sync::Arc<announce_blob::AnnounceBlobCache>>,
+    cache: &std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
+    >,
+    cert_events: &tokio::sync::broadcast::Sender<VerifiedCertificate>,
+    discovery_events: Option<&tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>,
+    discovered_agent: DiscoveredAgent,
+) -> bool {
+    upsert_discovered_machine_from_agent_notifying(
+        machine_cache,
+        discovery_events,
+        &discovered_agent,
+    )
+    .await;
     let (agent_id, machine_id, announced_at, cert_digest, inline_not_after) = (
         discovered_agent.agent_id,
         discovered_agent.machine_id,
@@ -6625,17 +6846,33 @@ async fn cache_verified_announcement(
     #[cfg(test)]
     announced_record_barrier::park(&agent_id, announced_record_barrier::INGEST_BETWEEN_WRITES)
         .await;
-    upsert_discovered_agent(cache, cert_events, discovered_agent).await
+    upsert_discovered_agent_notifying(cache, cert_events, discovery_events, discovered_agent).await
 }
 
+#[cfg(test)]
 async fn upsert_discovered_machine_from_agent(
     cache: &std::sync::Arc<
         tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
     >,
     agent: &DiscoveredAgent,
 ) {
+    upsert_discovered_machine_from_agent_notifying(cache, None, agent).await;
+}
+
+async fn upsert_discovered_machine_from_agent_notifying(
+    cache: &std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    discovery_events: Option<&tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>,
+    agent: &DiscoveredAgent,
+) {
     if agent.machine_id.0 != [0u8; 32] {
-        upsert_discovered_machine(cache, DiscoveredMachine::from_discovered_agent(agent)).await;
+        upsert_discovered_machine_notifying(
+            cache,
+            discovery_events,
+            DiscoveredMachine::from_discovered_agent(agent),
+        )
+        .await;
     }
 }
 
@@ -8140,6 +8377,7 @@ struct HeartbeatContext {
     /// E2d: shared verified-certificate event ring (the self-announce
     /// record carries no certificate, but the upsert signature is shared).
     verified_cert_tx: std::sync::Arc<tokio::sync::broadcast::Sender<VerifiedCertificate>>,
+    discovery_event_tx: std::sync::Arc<tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>,
     /// #1863: the sources that make a revoked subject "seen".
     revocation_seen: RevocationSeenSources,
 }
@@ -8481,8 +8719,9 @@ impl HeartbeatContext {
         }
 
         let now = Agent::unix_timestamp_secs();
-        upsert_discovered_machine(
+        upsert_discovered_machine_notifying(
             &self.machine_cache,
+            Some(&self.discovery_event_tx),
             DiscoveredMachine::from_machine_announcement(
                 &machine_announcement,
                 machine_announcement.addresses.clone(),
@@ -8512,8 +8751,19 @@ impl HeartbeatContext {
             agent_public_key: announcement.agent_public_key.clone(),
             cert_digest,
         };
-        upsert_discovered_machine_from_agent(&self.machine_cache, &discovered_agent).await;
-        upsert_discovered_agent(&self.cache, &self.verified_cert_tx, discovered_agent).await;
+        upsert_discovered_machine_from_agent_notifying(
+            &self.machine_cache,
+            Some(&self.discovery_event_tx),
+            &discovered_agent,
+        )
+        .await;
+        upsert_discovered_agent_notifying(
+            &self.cache,
+            &self.verified_cert_tx,
+            Some(&self.discovery_event_tx),
+            discovered_agent,
+        )
+        .await;
         drop(own_announce_guard);
 
         // ADR-0043 §2.1: publish the V3 machine announcement (enrollment
@@ -11630,11 +11880,29 @@ impl Agent {
         self.authenticated_binding_tx.subscribe()
     }
 
+    pub(crate) fn subscribe_discovery_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<DiscoveryCacheEvent> {
+        self.discovery_event_tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_revocation_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<revocation::RevocationLocalEvent> {
+        self.revocation_event_tx.subscribe()
+    }
+
+    #[must_use]
+    pub fn identity_ttl_secs(&self) -> u64 {
+        self.identity_ttl_secs
+    }
+
     #[cfg(test)]
     pub async fn upsert_discovered_agent_for_test(&self, agent: DiscoveredAgent) -> bool {
-        upsert_discovered_agent(
+        upsert_discovered_agent_notifying(
             &self.identity_discovery_cache,
             &self.verified_cert_tx,
+            Some(&self.discovery_event_tx),
             agent,
         )
         .await
@@ -11892,15 +12160,27 @@ impl Agent {
             );
             return;
         }
-        {
-            let mut cache = self.identity_discovery_cache.write().await;
-            if let Some(entry) = cache.get_mut(agent_id) {
-                entry.machine_id = machine_id;
-            }
-        }
+        self.rebind_discovered_machine(agent_id, machine_id).await;
         self.direct_messaging
             .mark_connected(*agent_id, machine_id)
             .await;
+    }
+
+    /// Move the cached entry of `agent_id` to `machine_id`, if it has one.
+    async fn rebind_discovered_machine(
+        &self,
+        agent_id: &identity::AgentId,
+        machine_id: identity::MachineId,
+    ) {
+        let mut cache = self.identity_discovery_cache.write().await;
+        if let Some(entry) = cache.get_mut(agent_id) {
+            if entry.machine_id != machine_id {
+                entry.machine_id = machine_id;
+                let _ = self
+                    .discovery_event_tx
+                    .send(DiscoveryCacheEvent::AgentUpserted(Box::new(entry.clone())));
+            }
+        }
     }
 
     async fn connect_to_agent_inner(
@@ -13415,21 +13695,38 @@ impl Agent {
         user_cache: std::sync::Arc<
             tokio::sync::RwLock<std::collections::HashMap<identity::UserId, DiscoveredUser>>,
         >,
+        discovery_events: std::sync::Arc<tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>,
         ttl_secs: u64,
         interval: std::time::Duration,
     ) {
         loop {
             tokio::time::sleep(interval).await;
             let cutoff = Self::unix_timestamp_secs().saturating_sub(ttl_secs);
-            // Identity cache
             {
                 let mut c = identity_cache.write().await;
-                c.retain(|_, a| a.last_seen >= cutoff);
+                c.retain(|id, a| {
+                    let keep = a.last_seen >= cutoff;
+                    if !keep {
+                        let _ = discovery_events.send(DiscoveryCacheEvent::AgentRemoved {
+                            agent_id: *id,
+                            reason: "ttl_expired",
+                        });
+                    }
+                    keep
+                });
             }
-            // Machine cache
             {
                 let mut c = machine_cache.write().await;
-                c.retain(|_, m| m.last_seen >= cutoff);
+                c.retain(|id, m| {
+                    let keep = m.last_seen >= cutoff;
+                    if !keep {
+                        let _ = discovery_events.send(DiscoveryCacheEvent::MachineRemoved {
+                            machine_id: *id,
+                            reason: "ttl_expired",
+                        });
+                    }
+                    keep
+                });
             }
             // User cache
             {
@@ -13453,11 +13750,17 @@ impl Agent {
         let identity = std::sync::Arc::clone(&self.identity_discovery_cache);
         let machine = std::sync::Arc::clone(&self.machine_discovery_cache);
         let user = std::sync::Arc::clone(&self.user_discovery_cache);
+        let discovery_events = std::sync::Arc::clone(&self.discovery_event_tx);
         let ttl = self.identity_ttl_secs;
         let interval = std::time::Duration::from_secs(DISCOVERY_CACHE_REAPER_INTERVAL_SECS);
 
         let handle = tokio::spawn(Self::discovery_cache_reaper_loop(
-            identity, machine, user, ttl, interval,
+            identity,
+            machine,
+            user,
+            discovery_events,
+            ttl,
+            interval,
         ));
         *guard = Some(handle);
         Ok(())
@@ -15567,12 +15870,7 @@ impl Agent {
                 .await
             {
                 if cached_machine_id != Some(machine_id) {
-                    let reconcile = async {
-                        let mut cache = self.identity_discovery_cache.write().await;
-                        if let Some(entry) = cache.get_mut(agent_id) {
-                            entry.machine_id = machine_id;
-                        }
-                    };
+                    let reconcile = self.rebind_discovered_machine(agent_id, machine_id);
                     // A best-effort reconcile; an opted-in send skips it at
                     // the deadline rather than wait on.
                     match cold.deadline() {
@@ -16807,12 +17105,7 @@ impl Agent {
             }
             (_, Some(id)) if transport.is_connected(&ant_quic::PeerId(id.0)).await => {
                 if cached_machine_id != Some(id) {
-                    let reconcile = async {
-                        let mut cache = self.identity_discovery_cache.write().await;
-                        if let Some(entry) = cache.get_mut(agent_id) {
-                            entry.machine_id = id;
-                        }
-                    };
+                    let reconcile = self.rebind_discovered_machine(agent_id, id);
                     // A best-effort reconcile; an opted-in send skips it at
                     // the deadline rather than wait on.
                     match cold.deadline() {
@@ -18660,8 +18953,9 @@ impl Agent {
         }
 
         let now = Self::unix_timestamp_secs();
-        upsert_discovered_machine(
+        upsert_discovered_machine_notifying(
             &self.machine_discovery_cache,
+            Some(&self.discovery_event_tx),
             DiscoveredMachine::from_machine_announcement(
                 &machine_announcement,
                 machine_announcement.addresses.clone(),
@@ -18691,11 +18985,16 @@ impl Agent {
             agent_public_key: announcement.agent_public_key.clone(),
             cert_digest,
         };
-        upsert_discovered_machine_from_agent(&self.machine_discovery_cache, &discovered_agent)
-            .await;
-        upsert_discovered_agent(
+        upsert_discovered_machine_from_agent_notifying(
+            &self.machine_discovery_cache,
+            Some(&self.discovery_event_tx),
+            &discovered_agent,
+        )
+        .await;
+        upsert_discovered_agent_notifying(
             &self.identity_discovery_cache,
             &self.verified_cert_tx,
+            Some(&self.discovery_event_tx),
             discovered_agent,
         )
         .await;
@@ -19093,6 +19392,7 @@ impl Agent {
         let cache = std::sync::Arc::clone(&self.identity_discovery_cache);
         // E2d: the listener's upserts fire verified-certificate events.
         let cert_events = std::sync::Arc::clone(&self.verified_cert_tx);
+        let discovery_events = std::sync::Arc::clone(&self.discovery_event_tx);
         // ADR-0074 §4: a peer's machine binding or certificate changing
         // re-checks live streams.
         let stream_reauth = std::sync::Arc::clone(&self.stream_reauth);
@@ -19331,8 +19631,9 @@ impl Agent {
                             now,
                             cache_freshness_ttl_secs,
                         ) {
-                            upsert_discovered_machine(
+                            upsert_discovered_machine_notifying(
                                 &machine_cache,
+                                Some(&discovery_events),
                                 DiscoveredMachine::from_machine_announcement(
                                     &announcement,
                                     discovery_addresses,
@@ -19484,10 +19785,11 @@ impl Agent {
                                     seen: revocation_seen_for_listener.clone(),
                                     discovery_cache: cache.clone(),
                                     machine_cache: machine_cache.clone(),
+                                    discovery_events: Some(discovery_events.clone()),
                                 })),
                             );
                         } else {
-                            apply_legacy_revocation_records(
+                            apply_legacy_revocation_records_notifying(
                                 records,
                                 found,
                                 &revocation_set,
@@ -19497,6 +19799,7 @@ impl Agent {
                                 &cache,
                                 &machine_cache,
                                 Some(&authenticated_machine_bindings),
+                                Some(&discovery_events),
                             )
                             .await;
                         }
@@ -19527,7 +19830,12 @@ impl Agent {
                                 &announcement,
                                 now,
                             );
-                            upsert_discovered_machine(&machine_cache, incoming).await;
+                            upsert_discovered_machine_notifying(
+                                &machine_cache,
+                                Some(&discovery_events),
+                                incoming,
+                            )
+                            .await;
                             tracing::debug!(
                                 target: "x0x::discovery",
                                 machine_prefix = %network::hex_prefix(
@@ -19569,7 +19877,12 @@ impl Agent {
                             Some(announcement.machine_kem_public_key.clone())
                         };
                         incoming.placement_digests = announcement.placement_digests.clone();
-                        upsert_discovered_machine(&machine_cache, incoming).await;
+                        upsert_discovered_machine_notifying(
+                            &machine_cache,
+                            Some(&discovery_events),
+                            incoming,
+                        )
+                        .await;
                         tracing::debug!(
                             target: "x0x::discovery",
                             machine_prefix = %network::hex_prefix(
@@ -19883,15 +20196,18 @@ impl Agent {
                                 let watch_blob_cache =
                                     std::sync::Arc::clone(&announce_blob_cache);
                                 let watch_cert_events = std::sync::Arc::clone(&cert_events);
+                                let watch_discovery_events =
+                                    std::sync::Arc::clone(&discovery_events);
                                 let watch_digest = cert_digest;
                                 let watch_agent = converted.agent_id;
                                 let watch_reauth = std::sync::Arc::clone(&stream_reauth);
                                 tokio::spawn(async move {
-                                    if patch_discovery_entry_when_blob_lands(
+                                    if patch_discovery_entry_when_blob_lands_notifying(
                                         &watch_cache,
                                         &watch_announced,
                                         &watch_blob_cache,
                                         &watch_cert_events,
+                                        Some(&watch_discovery_events),
                                         &watch_digest,
                                         &watch_agent,
                                     )
@@ -20189,12 +20505,13 @@ impl Agent {
                     now,
                     cache_freshness_ttl_secs,
                 ) {
-                    if cache_verified_announcement(
+                    if cache_verified_announcement_notifying(
                         &machine_cache,
                         &announced_machine_bindings,
                         Some(&announce_blob_cache),
                         &cache,
                         &cert_events,
+                        Some(&discovery_events),
                         discovered_agent,
                     )
                     .await
@@ -20898,6 +21215,7 @@ impl Agent {
                 move_activation_gate: std::sync::Mutex::new(MoveActivationGate::default()),
                 heartbeat_tick: std::sync::atomic::AtomicU64::new(0),
                 verified_cert_tx: std::sync::Arc::clone(&self.verified_cert_tx),
+                discovery_event_tx: std::sync::Arc::clone(&self.discovery_event_tx),
                 machine_kem_public: self.machine_kem_public_key(),
                 move_state: std::sync::Arc::clone(&self.move_state),
                 legacy_announce: self.legacy_announce,
@@ -22664,6 +22982,14 @@ impl Agent {
         std::sync::Arc::clone(&self.identity_discovery_cache)
     }
 
+    pub(crate) fn machine_discovery_cache(
+        &self,
+    ) -> std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    > {
+        std::sync::Arc::clone(&self.machine_discovery_cache)
+    }
+
     /// `agent_id`'s current authenticated bound machine: the retained
     /// binding from its latest direct-origin identity announcement or fresh
     /// origin attestation, read without touching its recency. ADR 0108 §4:
@@ -24312,13 +24638,28 @@ impl Agent {
                 let revoked_machine = {
                     let mut cache = self.identity_discovery_cache.write().await;
                     let m = cache.remove(agent_id).map(|entry| entry.machine_id);
+                    if m.is_some() {
+                        let _ = self
+                            .discovery_event_tx
+                            .send(DiscoveryCacheEvent::AgentRemoved {
+                                agent_id: *agent_id,
+                                reason: "revoked",
+                            });
+                    }
                     drop(cache);
                     m
                 };
                 if let Some(machine_id) = revoked_machine {
                     // Also evict the linked machine so it cannot be dialed.
                     let mut mcache = self.machine_discovery_cache.write().await;
-                    mcache.remove(&machine_id);
+                    if mcache.remove(&machine_id).is_some() {
+                        let _ = self
+                            .discovery_event_tx
+                            .send(DiscoveryCacheEvent::MachineRemoved {
+                                machine_id,
+                                reason: "revoked",
+                            });
+                    }
                     drop(mcache);
                     // Suppress redial and tear down any live connection to the
                     // revoked machine (final review P1: never redial
@@ -24353,11 +24694,29 @@ impl Agent {
             }
             revocation::RevokedSubject::Machine(machine_id) => {
                 let mut mcache = self.machine_discovery_cache.write().await;
-                mcache.remove(machine_id);
+                if mcache.remove(machine_id).is_some() {
+                    let _ = self
+                        .discovery_event_tx
+                        .send(DiscoveryCacheEvent::MachineRemoved {
+                            machine_id: *machine_id,
+                            reason: "revoked",
+                        });
+                }
                 drop(mcache);
                 // Also evict any agents linked to this machine.
                 let mut cache = self.identity_discovery_cache.write().await;
-                cache.retain(|_, agent| agent.machine_id != *machine_id);
+                cache.retain(|id, agent| {
+                    let keep = agent.machine_id != *machine_id;
+                    if !keep {
+                        let _ = self
+                            .discovery_event_tx
+                            .send(DiscoveryCacheEvent::AgentRemoved {
+                                agent_id: *id,
+                                reason: "revoked",
+                            });
+                    }
+                    keep
+                });
                 drop(cache);
                 // Suppress redial and tear down any live connection (final
                 // review P1: never redial revocation). The tombstone is set
@@ -24489,27 +24848,49 @@ impl Agent {
 
     /// Find an agent by ID, returning its known addresses.
     ///
-    /// Performs a three-stage lookup:
-    /// 1. **Cache hit** — return addresses immediately if the agent has already
-    ///    been discovered.
-    /// 2. **Shard subscription** — subscribe to the agent's identity shard topic
-    ///    and wait up to 5 seconds for a heartbeat announcement.
-    /// 3. **Rendezvous** — subscribe to the agent's rendezvous shard topic and
-    ///    wait up to 5 seconds for a `ProviderSummary` advertisement.  This
-    ///    works even when the two agents are on different gossip overlay clusters.
+    /// [`Self::find_agent_with_timeout`] with a 10-second budget: a cache hit
+    /// returns at once, the agent's identity shard is watched for the whole
+    /// budget, and the rendezvous lookup joins it after 5 seconds.
     ///
-    /// Returns `None` if the agent is not found within the combined deadline.
+    /// Returns `None` if the agent is not found within the budget.
     ///
     /// # Errors
     ///
-    /// Returns an error if the gossip runtime is not initialized.
+    /// Without a gossip runtime there is nothing to search, so a cache miss
+    /// returns an error immediately instead of waiting.
     pub async fn find_agent(
         &self,
         agent_id: identity::AgentId,
     ) -> error::Result<Option<Vec<std::net::SocketAddr>>> {
-        self.start_identity_listener().await?;
+        let timeout = if self.gossip_runtime.is_some() {
+            std::time::Duration::from_secs(10)
+        } else {
+            std::time::Duration::ZERO
+        };
+        self.find_agent_with_timeout(agent_id, timeout).await
+    }
 
-        // Stage 1: cache hit.
+    /// Bounded reactive lookup for `agent_id`.
+    ///
+    /// Subscribes to discovery events before reading the cache, so an arrival
+    /// between the two is not lost. On a miss it watches discovery events and
+    /// the agent's identity shard topic for the whole of `timeout`. The
+    /// rendezvous lookup starts after half the budget, but never later than
+    /// 5 seconds, and then runs alongside them.
+    ///
+    /// Without a gossip runtime only local discovery events are watched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `timeout` is zero, the agent is not cached and the
+    /// identity listener cannot start, or if the rendezvous lookup fails.
+    pub async fn find_agent_with_timeout(
+        &self,
+        agent_id: identity::AgentId,
+        timeout: std::time::Duration,
+    ) -> error::Result<Option<Vec<std::net::SocketAddr>>> {
+        let mut discovery_rx = self.subscribe_discovery_events();
+        let listener_res = self.start_identity_listener().await;
         if let Some(addrs) = self
             .identity_discovery_cache
             .read()
@@ -24519,12 +24900,46 @@ impl Agent {
         {
             return Ok(Some(addrs));
         }
+        if timeout.is_zero() {
+            listener_res?;
+            return Ok(None);
+        }
 
-        // Stage 2: subscribe to the agent's identity shard topic and wait up to 5 s.
-        let runtime = match self.gossip_runtime.as_ref() {
-            Some(r) => r,
-            None => return Ok(None),
+        let Some(runtime) = self.gossip_runtime.as_ref() else {
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                let sleep = tokio::time::sleep_until(deadline);
+                tokio::select! {
+                    () = self.shutdown_token.cancelled() => return Ok(None),
+                    _ = sleep => return Ok(None),
+                    ev = discovery_rx.recv() => {
+                        match ev {
+                            Ok(DiscoveryCacheEvent::AgentUpserted(entry)) if entry.agent_id == agent_id => {
+                                return Ok(Some(entry.addresses));
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(addrs) = self
+                                    .identity_discovery_cache
+                                    .read()
+                                    .await
+                                    .get(&agent_id)
+                                    .map(|e| e.addresses.clone())
+                                {
+                                    return Ok(Some(addrs));
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(None),
+                        }
+                    }
+                }
+            }
         };
+        listener_res?;
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let rendezvous_delay = (timeout / 2).min(std::time::Duration::from_secs(5));
+        let rendezvous_secs = (timeout - rendezvous_delay).as_secs().saturating_add(1);
         let shard_topic = shard_topic_for_agent(&agent_id);
         let mut sub = runtime.pubsub().subscribe(shard_topic).await;
         let cache = std::sync::Arc::clone(&self.identity_discovery_cache);
@@ -24533,136 +24948,186 @@ impl Agent {
             .network
             .as_ref()
             .is_some_and(|network| allow_local_discovery_addresses(network.config()));
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            let timeout = tokio::time::sleep_until(deadline);
-            tokio::select! {
-                Some(msg) = sub.recv() => {
-                    if let Ok(ann) = deserialize_identity_announcement(&msg.payload) {
-                        // ADR 0115 §1: only class A or B may write the cache,
-                        // and only past the identity listener's gates
-                        // (timestamp, trust, revocation, ADR-0043 pairing,
-                        // certificate expiry).
-                        let class = if ann.verify().is_ok() && ann.agent_id == agent_id {
-                            identity_authority::classify_announcement(
-                                &msg,
-                                &ann,
-                                &self.revocation_set,
-                                &self.authenticated_machine_bindings,
-                                self.peer_evidence(),
-                            )
-                            .await
-                        } else {
-                            identity_authority::AnnouncementClass::Unauthenticated
-                        };
-                        if class.grants_authority()
-                            && self.shard_announcement_passes_listener_gates(&ann).await
-                        {
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map_or(0, |d| d.as_secs());
-                            let filtered = filter_discovery_announcement_addrs(
-                                ann.addresses.iter().copied(),
-                                allow_local_scope,
-                            );
-                            let addrs = filtered.clone();
-                            let cert_not_after =
-                                ann.agent_certificate.as_ref().and_then(|c| c.not_after());
-                            let cert_digest = ann.agent_certificate.as_ref().map(|_| {
-                                announce_v3::cert_digest(&ann.user_id, &ann.agent_certificate)
-                            });
-                            let discovered_agent = DiscoveredAgent {
-                                agent_id: ann.agent_id,
-                                machine_id: ann.machine_id,
-                                user_id: ann.user_id,
-                                addresses: filtered,
-                                announced_at: ann.announced_at,
-                                last_seen: now,
-                                machine_public_key: ann.machine_public_key.clone(),
-                                nat_type: ann.nat_type.clone(),
-                                can_receive_direct: ann.can_receive_direct,
-                                is_relay: ann.is_relay,
-                                is_coordinator: ann.is_coordinator,
-                                reachable_via: ann.reachable_via.clone(),
-                                relay_candidates: ann.relay_candidates.clone(),
-                                cert_not_after,
-                                agent_certificate: ann.agent_certificate.clone(),
-                                agent_public_key: ann.agent_public_key.clone(),
-                                self_name: ann.self_name.clone(),
-                                cert_digest,
+        let watch_shard = async {
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                let sleep = tokio::time::sleep_until(deadline);
+                tokio::select! {
+                    () = self.shutdown_token.cancelled() => return Ok(None),
+                    ev = discovery_rx.recv() => {
+                        match ev {
+                            Ok(DiscoveryCacheEvent::AgentUpserted(entry)) if entry.agent_id == agent_id => {
+                                return Ok(Some(entry.addresses));
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(addrs) = cache
+                                    .read()
+                                    .await
+                                    .get(&agent_id)
+                                    .map(|e| e.addresses.clone())
+                                {
+                                    return Ok(Some(addrs));
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(None),
+                        }
+                    }
+                    Some(msg) = sub.recv() => {
+                        if let Ok(ann) = deserialize_identity_announcement(&msg.payload) {
+                            // ADR 0115 §1: only class A or B may write the cache,
+                            // and only past the identity listener's gates
+                            // (timestamp, trust, revocation, ADR-0043 pairing,
+                            // certificate expiry).
+                            let class = if ann.verify().is_ok() && ann.agent_id == agent_id {
+                                identity_authority::classify_announcement(
+                                    &msg,
+                                    &ann,
+                                    &self.revocation_set,
+                                    &self.authenticated_machine_bindings,
+                                    self.peer_evidence(),
+                                )
+                                .await
+                            } else {
+                                identity_authority::AnnouncementClass::Unauthenticated
                             };
-                            upsert_discovered_machine_from_agent(&machine_cache, &discovered_agent)
-                                .await;
-                            // ADR 0115 §3: an agent-authenticated
-                            // shard beat, past the listener's gates above,
-                            // records the announced binding and its digest,
-                            // so a shard-only subject keeps issuer-revocation
-                            // provenance. The store registration comes before
-                            // the discovery merge (x0x #1150 r7f).
-                            if class == identity_authority::AnnouncementClass::AgentAuthenticated {
-                                record_announced_machine_binding(
-                                    &self.announced_machine_bindings,
-                                    Some(&self.announce_blob_cache),
-                                    ann.agent_id,
-                                    ann.machine_id,
-                                    ann.announced_at,
-                                    cert_digest,
+                            if class.grants_authority()
+                                && self.shard_announcement_passes_listener_gates(&ann).await
+                            {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_secs());
+                                let filtered = filter_discovery_announcement_addrs(
+                                    ann.addresses.iter().copied(),
+                                    allow_local_scope,
+                                );
+                                let addrs = filtered.clone();
+                                let cert_not_after =
+                                    ann.agent_certificate.as_ref().and_then(|c| c.not_after());
+                                let cert_digest = ann.agent_certificate.as_ref().map(|_| {
+                                    announce_v3::cert_digest(&ann.user_id, &ann.agent_certificate)
+                                });
+                                let discovered_agent = DiscoveredAgent {
+                                    agent_id: ann.agent_id,
+                                    machine_id: ann.machine_id,
+                                    user_id: ann.user_id,
+                                    addresses: filtered,
+                                    announced_at: ann.announced_at,
+                                    last_seen: now,
+                                    machine_public_key: ann.machine_public_key.clone(),
+                                    nat_type: ann.nat_type.clone(),
+                                    can_receive_direct: ann.can_receive_direct,
+                                    is_relay: ann.is_relay,
+                                    is_coordinator: ann.is_coordinator,
+                                    reachable_via: ann.reachable_via.clone(),
+                                    relay_candidates: ann.relay_candidates.clone(),
                                     cert_not_after,
+                                    agent_certificate: ann.agent_certificate.clone(),
+                                    agent_public_key: ann.agent_public_key.clone(),
+                                    self_name: ann.self_name.clone(),
+                                    cert_digest,
+                                };
+                                upsert_discovered_machine_from_agent_notifying(
+                                    &machine_cache,
+                                    Some(&self.discovery_event_tx),
+                                    &discovered_agent,
                                 )
                                 .await;
+                                // ADR 0115 §3: an agent-authenticated
+                                // shard beat, past the listener's gates above,
+                                // records the announced binding and its digest,
+                                // so a shard-only subject keeps issuer-revocation
+                                // provenance. The store registration comes before
+                                // the discovery merge (x0x #1150 r7f).
+                                if class == identity_authority::AnnouncementClass::AgentAuthenticated {
+                                    record_announced_machine_binding(
+                                        &self.announced_machine_bindings,
+                                        Some(&self.announce_blob_cache),
+                                        ann.agent_id,
+                                        ann.machine_id,
+                                        ann.announced_at,
+                                        cert_digest,
+                                        cert_not_after,
+                                    )
+                                    .await;
+                                }
+                                if upsert_discovered_agent_notifying(
+                                    &cache,
+                                    &self.verified_cert_tx,
+                                    Some(&self.discovery_event_tx),
+                                    discovered_agent,
+                                )
+                                .await
+                                {
+                                    self.stream_reauth.notify_one();
+                                }
+                                return Ok(Some(addrs));
                             }
-                            if upsert_discovered_agent(&cache, &self.verified_cert_tx, discovered_agent).await {
-                                self.stream_reauth.notify_one();
-                            }
-                            return Ok(Some(addrs));
+                        }
+                    }
+                    _ = sleep => return Ok(None),
+                }
+            }
+        };
+        let rendezvous = async {
+            tokio::time::sleep(rendezvous_delay).await;
+            self.find_agent_rendezvous(agent_id, rendezvous_secs).await
+        };
+
+        // Both futures take the discovery cache lock. Poll them only side by
+        // side, and drop both before the upsert below: an unpolled future
+        // queued on that lock would block it for the whole daemon.
+        let addrs = {
+            tokio::pin!(watch_shard);
+            tokio::pin!(rendezvous);
+            let mut rendezvous_done = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut watch_shard => return res,
+                    res = &mut rendezvous, if !rendezvous_done => {
+                        rendezvous_done = true;
+                        if let Some(addrs) = res? {
+                            break addrs;
                         }
                     }
                 }
-                _ = timeout => break,
             }
-        }
-
-        // Stage 3: rendezvous shard subscription — wait up to 5 s.
-        // Cache the result so subsequent connect_to_agent / send_direct can find it.
-        if let Some(addrs) = self.find_agent_rendezvous(agent_id, 5).await? {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            upsert_discovered_agent(
-                &cache,
-                &self.verified_cert_tx,
-                DiscoveredAgent {
-                    self_name: None,
-                    agent_id,
-                    machine_id: identity::MachineId([0u8; 32]),
-                    user_id: None,
-                    addresses: addrs.clone(),
-                    // ADR 0115 §1: an unsigned rendezvous hint never
-                    // out-ranks a signed beat. Liveness reads `last_seen`.
-                    announced_at: 0,
-                    last_seen: now,
-                    machine_public_key: Vec::new(),
-                    nat_type: None,
-                    can_receive_direct: None,
-                    is_relay: None,
-                    is_coordinator: None,
-                    reachable_via: Vec::new(),
-                    relay_candidates: Vec::new(),
-                    cert_not_after: None,
-                    agent_certificate: None,
-                    agent_public_key: Vec::new(),
-                    cert_digest: None,
-                },
-            )
-            .await;
-            return Ok(Some(addrs));
-        }
-
-        Ok(None)
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        upsert_discovered_agent_notifying(
+            &cache,
+            &self.verified_cert_tx,
+            Some(&self.discovery_event_tx),
+            DiscoveredAgent {
+                self_name: None,
+                agent_id,
+                machine_id: identity::MachineId([0u8; 32]),
+                user_id: None,
+                addresses: addrs.clone(),
+                // ADR 0115 §1: an unsigned rendezvous hint never
+                // out-ranks a signed beat. Liveness reads `last_seen`.
+                announced_at: 0,
+                last_seen: now,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: None,
+                agent_certificate: None,
+                agent_public_key: Vec::new(),
+                cert_digest: None,
+            },
+        )
+        .await;
+        Ok(Some(addrs))
     }
 
     /// Find a machine by ID and return its current endpoint record.
@@ -24725,7 +25190,12 @@ impl Agent {
                                 filtered,
                                 now,
                             );
-                            upsert_discovered_machine(&machine_cache, discovered).await;
+                            upsert_discovered_machine_notifying(
+                                &machine_cache,
+                                Some(&self.discovery_event_tx),
+                                discovered,
+                            )
+                            .await;
                             return Ok(machine_cache.read().await.get(&machine_id).cloned());
                         }
                     }
@@ -25159,6 +25629,7 @@ impl Agent {
         let event_token = self.shutdown_token.clone();
         let lifecycle_token = self.shutdown_token.clone();
         let machine_cache = std::sync::Arc::clone(&self.machine_discovery_cache);
+        let machine_discovery_events = std::sync::Arc::clone(&self.discovery_event_tx);
         let active_reconnects = std::sync::Arc::clone(&self.active_reconnects);
         // Clones for the lifecycle watcher task (Task 1 moves the originals).
         let lifecycle_machine_cache = std::sync::Arc::clone(&machine_cache);
@@ -25276,8 +25747,9 @@ impl Agent {
                         // substitutes when remote_addr is not a UDP socket.
                         if observed_address_is_dialable(&address) {
                             let now_s = dm::now_unix_ms() / 1000;
-                            upsert_discovered_machine(
+                            upsert_discovered_machine_notifying(
                                 &machine_cache,
+                                Some(&machine_discovery_events),
                                 DiscoveredMachine {
                                     machine_id,
                                     addresses: vec![address],
@@ -26330,6 +26802,7 @@ impl Agent {
             move_activation_gate: std::sync::Mutex::new(MoveActivationGate::default()),
             heartbeat_tick: std::sync::atomic::AtomicU64::new(0),
             verified_cert_tx: std::sync::Arc::clone(&self.verified_cert_tx),
+            discovery_event_tx: std::sync::Arc::clone(&self.discovery_event_tx),
             machine_kem_public: self.machine_kem_public_key(),
             move_state: std::sync::Arc::clone(&self.move_state),
             legacy_announce: self.legacy_announce,
@@ -27840,6 +28313,7 @@ impl Agent {
             self_name_ever_set: std::sync::Arc::clone(&self.self_name_ever_set),
             own_announce_order: std::sync::Arc::clone(&self.own_announce_order),
             verified_cert_tx: std::sync::Arc::clone(&self.verified_cert_tx),
+            discovery_event_tx: std::sync::Arc::clone(&self.discovery_event_tx),
             revocation_seen: self.revocation_seen_sources(),
         };
         let relay_notify = ctx.network.relay_public_addr_notifier();
@@ -28237,10 +28711,16 @@ impl Agent {
     pub(crate) async fn pin_card_binding(&self, agent: DiscoveredAgent) {
         let (agent_id, machine_id, pinned_at) =
             (agent.agent_id, agent.machine_id, agent.announced_at);
-        upsert_discovered_machine_from_agent(&self.machine_discovery_cache, &agent).await;
-        upsert_discovered_agent(
+        upsert_discovered_machine_from_agent_notifying(
+            &self.machine_discovery_cache,
+            Some(&self.discovery_event_tx),
+            &agent,
+        )
+        .await;
+        upsert_discovered_agent_notifying(
             &self.identity_discovery_cache,
             &self.verified_cert_tx,
+            Some(&self.discovery_event_tx),
             agent,
         )
         .await;
@@ -28309,10 +28789,16 @@ impl Agent {
             }),
             agent.cert_not_after,
         );
-        upsert_discovered_machine_from_agent(&self.machine_discovery_cache, &agent).await;
-        upsert_discovered_agent(
+        upsert_discovered_machine_from_agent_notifying(
+            &self.machine_discovery_cache,
+            Some(&self.discovery_event_tx),
+            &agent,
+        )
+        .await;
+        upsert_discovered_agent_notifying(
             &self.identity_discovery_cache,
             &self.verified_cert_tx,
+            Some(&self.discovery_event_tx),
             agent,
         )
         .await;
@@ -31972,6 +32458,16 @@ impl AgentBuilder {
             )
             .await,
         ));
+        let revocation_event_tx = std::sync::Arc::new(tokio::sync::broadcast::Sender::new(
+            REVOCATION_EVENT_CAPACITY,
+        ));
+        revocation_set
+            .write()
+            .await
+            .set_event_sender((*revocation_event_tx).clone());
+        let discovery_event_tx = std::sync::Arc::new(tokio::sync::broadcast::Sender::new(
+            DISCOVERY_EVENT_CAPACITY,
+        ));
 
         // X0X-0070b: spawn the inbound RelayedDm listener so this Agent can
         // serve as either the final recipient (DeliverLocally) or the
@@ -32312,6 +32808,8 @@ impl AgentBuilder {
                 VERIFIED_CERT_EVENT_CAPACITY,
             )),
             authenticated_binding_tx,
+            discovery_event_tx,
+            revocation_event_tx,
             dm_inflight_acks,
             recent_delivery_cache: std::sync::Arc::new(dm::RecentDeliveryCache::with_defaults()),
             capability_advert_service: tokio::sync::Mutex::new(None),
@@ -52101,6 +52599,7 @@ mod tests {
                 seen: agent.revocation_seen_sources(),
                 discovery_cache: std::sync::Arc::clone(&agent.identity_discovery_cache),
                 machine_cache: std::sync::Arc::clone(&agent.machine_discovery_cache),
+                discovery_events: None,
             })),
         );
         track_cert_recovery(
@@ -56613,6 +57112,7 @@ mod tests {
                 seen: agent.revocation_seen_sources(),
                 discovery_cache: std::sync::Arc::clone(&agent.identity_discovery_cache),
                 machine_cache: std::sync::Arc::clone(&agent.machine_discovery_cache),
+                discovery_events: None,
             })),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -56744,6 +57244,7 @@ mod tests {
                 seen: agent.revocation_seen_sources(),
                 discovery_cache: std::sync::Arc::clone(&agent.identity_discovery_cache),
                 machine_cache: std::sync::Arc::clone(&agent.machine_discovery_cache),
+                discovery_events: None,
             })),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -56884,6 +57385,7 @@ mod tests {
                 seen: agent.revocation_seen_sources(),
                 discovery_cache: std::sync::Arc::clone(&agent.identity_discovery_cache),
                 machine_cache: std::sync::Arc::clone(&agent.machine_discovery_cache),
+                discovery_events: None,
             })),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);

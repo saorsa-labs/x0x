@@ -65,6 +65,11 @@ pub(in crate::server) fn treekem_catchup_send_config() -> x0x::dm::DmSendConfig 
 pub(in crate::server) struct ConnectAgentRequest {
     /// Agent ID as 64-character hex string.
     agent_id: String,
+    /// Optional bounded reactive wait window (seconds) for the target agent
+    /// to be discovered and become reachable before returning. Values above
+    /// 300 are clamped to 300; 0 is the same as no field.
+    #[serde(default)]
+    wait_secs: Option<u64>,
 }
 
 /// POST /machines/connect request body.
@@ -648,6 +653,207 @@ async fn queue_after_ack_timeout(
     Some((status, Json(body)))
 }
 
+/// One bounded connect attempt. `Err` is the per-attempt timeout.
+type ConnectAttempt =
+    Result<x0x::error::Result<x0x::connectivity::ConnectOutcome>, tokio::time::error::Elapsed>;
+
+/// What a connect to an agent works from: its cached dial inputs, and whether
+/// its machine is already connected.
+///
+/// Two inputs come from the machine cache. Announcement ingest copies a
+/// machine's addresses to the bootstrap cache, and a peer-authenticated dial
+/// adds those to the agent's own. The dial also seeds the addresses of the
+/// `reachable_via` coordinators. It takes NAT hints from the agent entry only,
+/// so the machine's copies are not part of the route.
+#[derive(Debug, PartialEq, Eq)]
+struct ConnectRoute {
+    /// The agent entry or its machine entry is within the TTL.
+    live: bool,
+    machine_id: x0x::identity::MachineId,
+    addresses: std::collections::BTreeSet<std::net::SocketAddr>,
+    can_receive_direct: Option<bool>,
+    nat_type: Option<String>,
+    reachable_via: std::collections::BTreeSet<[u8; 32]>,
+    relay_candidates: std::collections::BTreeSet<[u8; 32]>,
+    machine_addresses: std::collections::BTreeSet<std::net::SocketAddr>,
+    /// Each `reachable_via` coordinator in the machine cache.
+    coordinators:
+        std::collections::BTreeMap<[u8; 32], std::collections::BTreeSet<std::net::SocketAddr>>,
+    connected: bool,
+}
+
+impl ConnectRoute {
+    async fn read(agent: &x0x::Agent, agent_id: &x0x::identity::AgentId) -> Option<Self> {
+        let cutoff = (now_unix_ms() / 1_000).saturating_sub(agent.identity_ttl_secs());
+        let mut route = {
+            let cache = agent.identity_discovery_cache();
+            let guard = cache.read().await;
+            let entry = guard.get(agent_id)?;
+            Self {
+                live: x0x::discovery_record_is_live(entry.announced_at, entry.last_seen, cutoff),
+                machine_id: entry.machine_id,
+                addresses: entry.addresses.iter().copied().collect(),
+                can_receive_direct: entry.can_receive_direct,
+                nat_type: entry.nat_type.clone(),
+                reachable_via: entry.reachable_via.iter().map(|id| id.0).collect(),
+                relay_candidates: entry.relay_candidates.iter().map(|id| id.0).collect(),
+                machine_addresses: std::collections::BTreeSet::new(),
+                coordinators: std::collections::BTreeMap::new(),
+                connected: false,
+            }
+        };
+        {
+            let cache = agent.machine_discovery_cache();
+            let guard = cache.read().await;
+            if let Some(machine) = guard.get(&route.machine_id) {
+                route.live |=
+                    x0x::discovery_record_is_live(machine.announced_at, machine.last_seen, cutoff);
+                route.machine_addresses = machine.addresses.iter().copied().collect();
+            }
+            route.coordinators = route
+                .reachable_via
+                .iter()
+                .filter_map(|id| guard.get(&x0x::identity::MachineId(*id)))
+                .map(|machine| {
+                    let addresses = machine.addresses.iter().copied().collect();
+                    (machine.machine_id.0, addresses)
+                })
+                .collect();
+        }
+        if let Some(network) = agent.network() {
+            route.connected = network
+                .is_connected(&ant_quic::PeerId(route.machine_id.0))
+                .await;
+        }
+        Some(route)
+    }
+
+    fn is_usable(&self) -> bool {
+        self.connected
+            || (self.live && (!self.addresses.is_empty() || self.machine_id.0 != [0u8; 32]))
+    }
+}
+
+/// Runs `attempt` until it reaches the agent, or until no discovery that
+/// changes the route to `agent_id` arrives before `deadline`. Without a
+/// deadline it runs once.
+///
+/// Each attempt has a 60-second limit, because an agent can have several
+/// unreachable addresses with a 30-second QUIC timeout each. An attempt that
+/// starts just before `deadline` can therefore end after it.
+pub(in crate::server) async fn connect_with_discovery_retry<F, Fut>(
+    agent: &x0x::Agent,
+    agent_id: x0x::identity::AgentId,
+    deadline: Option<tokio::time::Instant>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    mut attempt: F,
+) -> ConnectAttempt
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = x0x::error::Result<x0x::connectivity::ConnectOutcome>>,
+{
+    loop {
+        // Subscribe, then read the route, then dial: a change after the read is
+        // both an event and a difference from `tried`.
+        let discovery_rx = deadline.map(|_| agent.subscribe_discovery_events());
+        let tried = match deadline {
+            Some(_) => ConnectRoute::read(agent, &agent_id).await,
+            None => None,
+        };
+        let result = tokio::time::timeout(Duration::from_secs(60), attempt()).await;
+        let retryable = matches!(
+            &result,
+            Err(_)
+                | Ok(Ok(x0x::connectivity::ConnectOutcome::NotFound
+                    | x0x::connectivity::ConnectOutcome::Unreachable))
+        );
+        let (true, Some(deadline), Some(discovery_rx)) = (retryable, deadline, discovery_rx) else {
+            return result;
+        };
+        let fresh = tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|stop| *stop) => false,
+            () = tokio::time::sleep_until(deadline) => false,
+            fresh = fresh_discovery(agent, agent_id, tried.as_ref(), discovery_rx) => fresh,
+        };
+        if !fresh {
+            return result;
+        }
+    }
+}
+
+/// Resolves `true` when `agent_id` has a usable route that differs from
+/// `tried`, the route of the failed attempt, and `false` when the event channel
+/// closes.
+///
+/// Events only prompt a fresh look at the cache. A heartbeat or replay that
+/// changes nothing the dial uses therefore starts no new attempt, and after a
+/// lag the cache still shows a change whose event was dropped.
+async fn fresh_discovery(
+    agent: &x0x::Agent,
+    agent_id: x0x::identity::AgentId,
+    tried: Option<&ConnectRoute>,
+    mut rx: tokio::sync::broadcast::Receiver<x0x::DiscoveryCacheEvent>,
+) -> bool {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        let relevant = match rx.recv().await {
+            Ok(x0x::DiscoveryCacheEvent::AgentUpserted(entry)) => entry.agent_id == agent_id,
+            Ok(x0x::DiscoveryCacheEvent::MachineUpserted(machine)) => {
+                machine.agent_ids.contains(&agent_id)
+                    || tried.is_some_and(|route| {
+                        route.machine_id == machine.machine_id
+                            || route.reachable_via.contains(&machine.machine_id.0)
+                    })
+            }
+            Ok(_) => false,
+            Err(RecvError::Lagged(_)) => true,
+            Err(RecvError::Closed) => return false,
+        };
+        if !relevant {
+            continue;
+        }
+        let current = ConnectRoute::read(agent, &agent_id).await;
+        if current.as_ref().is_some_and(ConnectRoute::is_usable) && current.as_ref() != tried {
+            return true;
+        }
+    }
+}
+
+/// Waits up to `budget` for `agent_id` to be discovered. `Some` is the final
+/// outcome of a request that must not dial: nothing was found, the deadline
+/// passed, or the daemon is stopping.
+///
+/// A lookup error (for example, no gossip runtime) does not end the request
+/// early, because the agent can still be cached or reachable by evidence.
+pub(in crate::server) async fn wait_for_dial_target(
+    agent: &x0x::Agent,
+    agent_id: x0x::identity::AgentId,
+    budget: Duration,
+    deadline: tokio::time::Instant,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Option<x0x::connectivity::ConnectOutcome> {
+    use x0x::connectivity::ConnectOutcome;
+    let lookup = tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|stop| *stop) => None,
+        found = agent.find_agent_with_timeout(agent_id, budget) => Some(found),
+    };
+    match lookup {
+        Some(Ok(None)) => Some(ConnectOutcome::NotFound),
+        Some(_) if tokio::time::Instant::now() < deadline => None,
+        _ => {
+            let cache = agent.identity_discovery_cache();
+            let known = cache.read().await.contains_key(&agent_id);
+            Some(if known {
+                ConnectOutcome::Unreachable
+            } else {
+                ConnectOutcome::NotFound
+            })
+        }
+    }
+}
+
 /// POST /agents/connect — connect to a discovered agent.
 pub(in crate::server) async fn connect_agent(
     State(state): State<Arc<AppState>>,
@@ -663,14 +869,34 @@ pub(in crate::server) async fn connect_agent(
         }
     };
 
-    // Apply a 60-second overall timeout to prevent indefinite hangs when
-    // the agent has multiple unreachable addresses (each with its own 30s
-    // QUIC timeout).
-    let connect_result = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        state.agent.connect_to_agent(&agent_id),
-    )
-    .await;
+    let wait_budget = req.wait_secs.filter(|&s| s > 0).map(|secs| {
+        std::time::Duration::from_secs(secs.min(super::discovery::MAX_DISCOVERY_WAIT_SECS))
+    });
+    let wait_deadline = wait_budget.map(|d| tokio::time::Instant::now() + d);
+
+    let shutdown_rx = state.shutdown_notify.subscribe();
+    let ended_before_dial = match (wait_budget, wait_deadline) {
+        (Some(budget), Some(deadline)) => {
+            wait_for_dial_target(
+                &state.agent,
+                agent_id,
+                budget,
+                deadline,
+                shutdown_rx.clone(),
+            )
+            .await
+        }
+        _ => None,
+    };
+    let connect_result = match ended_before_dial {
+        Some(outcome) => Ok(Ok(outcome)),
+        None => {
+            connect_with_discovery_retry(&state.agent, agent_id, wait_deadline, shutdown_rx, || {
+                state.agent.connect_to_agent(&agent_id)
+            })
+            .await
+        }
+    };
 
     match connect_result {
         Ok(Ok(outcome)) => {

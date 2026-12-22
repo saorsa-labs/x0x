@@ -96,7 +96,8 @@ pub struct WebhookConfig {
     /// Optional path to a `0600` file containing the `X-X0x-Signature` HMAC secret.
     #[serde(default)]
     pub signing_secret_file: Option<PathBuf>,
-    /// Event selectors (`dm`, `mention`, `direct_send`, `group:<group_id>`, `topic:<topic>`).
+    /// Event selectors (`dm`, `mention`, `direct_send`, `group:<group_id>`, `topic:<topic>`,
+    /// `system`, `identity`, `presence`, `owner`, `group.discovered`).
     #[serde(default)]
     pub events: Vec<String>,
     /// Optional 64-hex sender allowlist; when non-empty, only verified DMs from listed senders are delivered.
@@ -513,14 +514,23 @@ enum EventFilter {
     DirectSend,
     Group(String),
     Topic(String),
+    System,
+    Identity,
+    Presence,
+    Owner,
+    GroupDiscovered,
 }
 
 fn parse_event_filter(raw: &str) -> Result<EventFilter, WebhookConfigError> {
-    if raw == "dm" {
-        return Ok(EventFilter::Dm);
-    }
-    if raw == "mention" {
-        return Ok(EventFilter::Mention);
+    match raw {
+        "dm" => return Ok(EventFilter::Dm),
+        "mention" => return Ok(EventFilter::Mention),
+        "system" => return Ok(EventFilter::System),
+        "identity" => return Ok(EventFilter::Identity),
+        "presence" => return Ok(EventFilter::Presence),
+        "owner" => return Ok(EventFilter::Owner),
+        "group.discovered" => return Ok(EventFilter::GroupDiscovered),
+        _ => {}
     }
     if raw == "direct_send" {
         return Ok(EventFilter::DirectSend);
@@ -658,6 +668,34 @@ impl ValidatedWebhook {
         self.events
             .iter()
             .any(|e| matches!(e, EventFilter::Mention))
+    }
+
+    fn wants_broadcast(&self) -> bool {
+        self.events.iter().any(|e| {
+            matches!(
+                e,
+                EventFilter::System
+                    | EventFilter::Identity
+                    | EventFilter::Presence
+                    | EventFilter::Owner
+                    | EventFilter::GroupDiscovered
+            )
+        })
+    }
+
+    fn matches_broadcast_event(&self, event_type: &str) -> bool {
+        self.events.iter().any(|filter| match filter {
+            EventFilter::System => event_type.starts_with("system.") || event_type == "status",
+            EventFilter::Identity => event_type.starts_with("identity."),
+            EventFilter::Presence => event_type.starts_with("presence."),
+            EventFilter::Owner => event_type.starts_with("owner."),
+            EventFilter::GroupDiscovered => event_type == "group.discovered",
+            EventFilter::Dm
+            | EventFilter::Mention
+            | EventFilter::DirectSend
+            | EventFilter::Group(_)
+            | EventFilter::Topic(_) => false,
+        })
     }
 
     fn wants_direct_send(&self) -> bool {
@@ -1801,6 +1839,7 @@ impl WebhookService {
         let mut tasks = self.tasks.lock().await;
         let mut dm_subscribers: Vec<TargetSubscriber> = Vec::new();
         let mut mention_subscribers: Vec<TargetSubscriber> = Vec::new();
+        let mut broadcast_subscribers: Vec<TargetSubscriber> = Vec::new();
         let mut direct_send_subscribers: Vec<TargetSubscriber> = Vec::new();
         let mut group_subscribers: std::collections::HashMap<String, Vec<TargetSubscriber>> =
             std::collections::HashMap::new();
@@ -1832,6 +1871,9 @@ impl WebhookService {
             }
             if target.config.wants_mention() {
                 mention_subscribers.push(make_sub());
+            }
+            if target.config.wants_broadcast() {
+                broadcast_subscribers.push(make_sub());
             }
             if target.config.wants_direct_send() {
                 direct_send_subscribers.push(make_sub());
@@ -1967,6 +2009,25 @@ impl WebhookService {
             let t_cancel = self.cancel.clone();
             tasks.spawn(async move {
                 run_topic_source(t_state, topic, subs, t_dedupe, t_cancel).await;
+            });
+        }
+
+        if !broadcast_subscribers.is_empty() {
+            let broadcast_rx = state.broadcast_tx.subscribe();
+            let initial_status = super::push_bridges::current_revocation_status(&state).await;
+            let b_state = Arc::clone(&state);
+            let b_dedupe = Arc::clone(&dedupe);
+            let b_cancel = self.cancel.clone();
+            tasks.spawn(async move {
+                run_broadcast_source(
+                    b_state,
+                    broadcast_rx,
+                    initial_status,
+                    broadcast_subscribers,
+                    b_dedupe,
+                    b_cancel,
+                )
+                .await;
             });
         }
 
@@ -2746,6 +2807,167 @@ async fn run_topic_source(
     }
 }
 
+async fn enqueue_broadcast_event_to_webhooks(
+    local_agent_hex: &str,
+    event: &super::sse::SseEvent,
+    seq: u64,
+    subscribers: &[TargetSubscriber],
+    dedupe: &Arc<StdMutex<WebhookDedupeStore>>,
+) {
+    if !subscribers
+        .iter()
+        .any(|sub| sub.config.matches_broadcast_event(&event.event_type))
+    {
+        return;
+    }
+    let now_ms = unix_now_ms();
+    let payload_json = event.data.to_string();
+    let dedupe_key = if let Some(hash) = event
+        .data
+        .get("record_hash")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        format!("broadcast:{}:{hash}", event.event_type)
+    } else {
+        let mut hasher = Sha256::new();
+        hasher.update(event.event_type.as_bytes());
+        hasher.update(b"|");
+        hasher.update(seq.to_le_bytes());
+        hasher.update(b"|");
+        hasher.update(now_ms.to_le_bytes());
+        hasher.update(b"|");
+        hasher.update(payload_json.as_bytes());
+        format!(
+            "broadcast:{}:{}",
+            event.event_type,
+            hex::encode(hasher.finalize())
+        )
+    };
+    let lane = if event.event_type.starts_with("system.")
+        || event.event_type.starts_with("identity.")
+        || event.event_type == "status"
+    {
+        Lane::Fast
+    } else {
+        Lane::Batch
+    };
+    let from = event
+        .data
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or(local_agent_hex)
+        .to_ascii_lowercase();
+    let group_id = event
+        .data
+        .get("group_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    for sub in subscribers {
+        if !sub.config.matches_broadcast_event(&event.event_type) {
+            continue;
+        }
+        if dedupe_already_delivered(dedupe, sub.config.name.clone(), dedupe_key.clone()).await {
+            continue;
+        }
+        let text = format_item_text(
+            &payload_json,
+            sub.config.body_mode,
+            sub.config.max_text_chars,
+        );
+        let queued = QueuedWebhookItem {
+            dedupe_key: dedupe_key.clone(),
+            lane,
+            enqueued_at_ms: now_ms,
+            item: WebhookPayloadItem {
+                kind: event.event_type.clone(),
+                from: from.clone(),
+                from_name: None,
+                group_id: group_id.clone(),
+                topic: None,
+                ts: now_ms,
+                text,
+                msg_id: None,
+                request_id: None,
+                flags: Vec::new(),
+            },
+        };
+        try_enqueue_to_target(&sub.stats, &sub.tx, queued);
+    }
+}
+
+async fn run_broadcast_source(
+    state: Arc<AppState>,
+    mut rx: tokio::sync::broadcast::Receiver<super::sse::SseEvent>,
+    (initial_hold, mut last_revocation_status): (bool, serde_json::Value),
+    subscribers: Vec<TargetSubscriber>,
+    dedupe: Arc<StdMutex<WebhookDedupeStore>>,
+    cancel: CancellationToken,
+) {
+    let mut shutdown_rx = state.shutdown_notify.subscribe();
+    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let mut seq: u64 = 0;
+
+    if initial_hold {
+        let ev = super::push_bridges::revocation_status_event(last_revocation_status.clone());
+        enqueue_broadcast_event_to_webhooks(&local_agent_hex, &ev, seq, &subscribers, &dedupe)
+            .await;
+        seq = seq.wrapping_add(1);
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = state.shutdown_started.cancelled() => break,
+            _ = shutdown_rx.changed() => break,
+            res = rx.recv() => {
+                match res {
+                    Ok(event) => {
+                        if event.event_type == super::push_bridges::SYSTEM_REVOCATION_STATUS_EVENT {
+                            if last_revocation_status == event.data {
+                                continue;
+                            }
+                            last_revocation_status = event.data.clone();
+                        }
+                        enqueue_broadcast_event_to_webhooks(
+                            &local_agent_hex,
+                            &event,
+                            seq,
+                            &subscribers,
+                            &dedupe,
+                        )
+                        .await;
+                        seq = seq.wrapping_add(1);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            "webhook broadcast source lagged; identity.revoked events may be lost"
+                        );
+                        let (_, status) =
+                            super::push_bridges::current_revocation_status(&state).await;
+                        if status != last_revocation_status {
+                            last_revocation_status = status.clone();
+                            enqueue_broadcast_event_to_webhooks(
+                                &local_agent_hex,
+                                &super::push_bridges::revocation_status_event(status),
+                                seq,
+                                &subscribers,
+                                &dedupe,
+                            )
+                            .await;
+                            seq = seq.wrapping_add(1);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
 async fn run_direct_send_source(
     state: Arc<AppState>,
     subscribers: Vec<TargetSubscriber>,
@@ -3145,4 +3367,114 @@ fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod lag_tests {
+    use super::*;
+    use crate::revocation::{REVOCATION_CARRIER_V1, REVOCATION_RESYNC_STATUS};
+    use crate::server::push_bridges;
+    use crate::server::sse::SseEvent;
+
+    #[tokio::test]
+    async fn webhook_broadcast_lag_redelivers_revocation_status_that_was_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = crate::Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .build()
+            .await
+            .expect("agent");
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            dir.path(),
+            Arc::new(agent),
+        )
+        .await
+        .expect("test state");
+
+        let config = ValidatedWebhook::validate(&WebhookConfig {
+            name: "lag".to_string(),
+            url: "https://example.com/hook".to_string(),
+            allowed_hosts: vec!["example.com".to_string()],
+            events: vec!["system".to_string()],
+            ..WebhookConfig::default()
+        })
+        .expect("webhook config");
+        let (item_tx, mut item_rx) = mpsc::channel(16);
+        let subscriber = TargetSubscriber {
+            stats: Arc::new(WebhookStats::from_validated(&config)),
+            config: Arc::new(config),
+            tx: item_tx,
+            backfill_since_ms: None,
+        };
+        let dedupe = WebhookDedupeStore::open(&dir.path().join("lag.db")).expect("dedupe store");
+
+        // No revocation bridge runs, so the hold reaches the source only
+        // through the lag path, as when its event was overwritten.
+        let (tx, rx) = tokio::sync::broadcast::channel::<SseEvent>(2);
+        let initial = push_bridges::current_revocation_status(&state).await;
+        assert!(!initial.0);
+        state
+            .agent
+            .revocation_set()
+            .write()
+            .await
+            .hold_carrier_until_reconciled(REVOCATION_CARRIER_V1);
+        let overflow = |tx: &tokio::sync::broadcast::Sender<SseEvent>| {
+            for _ in 0..8 {
+                let _ = tx.send(SseEvent {
+                    event_type: "presence.online".to_string(),
+                    data: serde_json::json!({}),
+                });
+            }
+        };
+        overflow(&tx);
+
+        let cancel = CancellationToken::new();
+        let source = tokio::spawn(run_broadcast_source(
+            Arc::clone(&state),
+            rx,
+            initial,
+            vec![subscriber],
+            Arc::new(StdMutex::new(dedupe)),
+            cancel.clone(),
+        ));
+        let item = tokio::time::timeout(Duration::from_secs(5), item_rx.recv())
+            .await
+            .expect("status after lag")
+            .expect("source alive");
+        assert_eq!(item.item.kind, push_bridges::SYSTEM_REVOCATION_STATUS_EVENT);
+        assert!(
+            item.item
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains(REVOCATION_RESYNC_STATUS)
+                    || text.contains("\"revocation_resync_required\":true")),
+            "{item:?}"
+        );
+
+        // A second lag with the same status delivers nothing. The status
+        // change after it proves that the source handled that lag.
+        overflow(&tx);
+        let _ = tx.send(push_bridges::revocation_status_event(
+            push_bridges::revocation_status_event_data(false, None),
+        ));
+        let next = tokio::time::timeout(Duration::from_secs(5), item_rx.recv())
+            .await
+            .expect("status change after the second lag")
+            .expect("source alive");
+        assert!(
+            next.item
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("\"revocation_resync_required\":false")),
+            "{next:?}"
+        );
+
+        cancel.cancel();
+        source.await.expect("source task");
+    }
 }

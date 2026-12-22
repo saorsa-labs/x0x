@@ -4903,14 +4903,29 @@ async fn publish_group_card_to_discovery_inner(
             }
             _ => x0x::groups::CachedCardTrust::inferred_without_delegation(&signed_card),
         };
-        let mut cache = state.directory_cache.write().await;
-        for (kind, shard, _) in &shards {
-            let _ = cache.insert_with_verified_trust(
-                *kind,
-                *shard,
-                signed_card.clone(),
-                local_trust.clone(),
-            );
+        let subscribed_shards = state.directory_subscriptions.read().await.clone();
+        let active_shard_tasks: HashSet<(x0x::groups::ShardKind, u32)> =
+            state.directory_tasks.read().await.keys().copied().collect();
+        {
+            let mut cache = state.directory_cache.write().await;
+            for (kind, shard, _) in &shards {
+                let prior = cache
+                    .get_in_shard(*kind, *shard, &signed_card.group_id)
+                    .cloned();
+                let inserted = cache.insert_with_verified_trust(
+                    *kind,
+                    *shard,
+                    signed_card.clone(),
+                    local_trust.clone(),
+                );
+                let is_subscribed = subscribed_shards.contains(*kind, *shard)
+                    || active_shard_tasks.contains(&(*kind, *shard));
+                let changed =
+                    group_card_change_is_visible(prior.as_ref(), &signed_card, now_millis_u64());
+                if inserted && is_subscribed && changed {
+                    emit_group_discovered_event(state, *kind, *shard, &signed_card);
+                }
+            }
         }
     }
     for (kind, shard, key) in shards {
@@ -5574,6 +5589,52 @@ async fn respond_to_pull(
     }
 }
 
+/// Whether replacing `prior` with `card` is worth a `group.discovered` event.
+///
+/// A periodic re-sign changes only the timestamps and the signature, so it is
+/// not a change unless the cached card had already expired.
+pub(in crate::server) fn group_card_change_is_visible(
+    prior: Option<&x0x::groups::GroupCard>,
+    card: &x0x::groups::GroupCard,
+    now_ms: u64,
+) -> bool {
+    let Some(prior) = prior else {
+        return !card.withdrawn;
+    };
+    if card.withdrawn || prior.expiry_millis() < now_ms {
+        return true;
+    }
+    let mut resigned = prior.clone();
+    resigned.updated_at = card.updated_at;
+    resigned.issued_at = card.issued_at;
+    resigned.expires_at = card.expires_at;
+    resigned.signature.clone_from(&card.signature);
+    resigned != *card
+}
+
+/// Call with the `directory_cache` write lock held, so that the events of one
+/// group leave in the order of its cache writes.
+fn emit_group_discovered_event(
+    state: &AppState,
+    kind: x0x::groups::ShardKind,
+    shard: u32,
+    card: &x0x::groups::GroupCard,
+) {
+    let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
+        event_type: crate::server::push_bridges::GROUP_DISCOVERED_EVENT.to_string(),
+        data: serde_json::json!({
+            "group_id": card.group_id,
+            "shard_kind": kind.as_str(),
+            "shard": shard,
+            "name": card.name,
+            "description": card.description,
+            "tags": card.tags,
+            "revision": card.revision,
+            "withdrawn": card.withdrawn,
+        }),
+    });
+}
+
 /// Handle one message arriving on a shard topic: Card / Digest / Pull.
 pub(in crate::server) async fn handle_directory_message(
     state: &AppState,
@@ -5630,20 +5691,25 @@ pub(in crate::server) async fn handle_directory_message(
                 let revocation_set = state.agent.revocation_set();
                 let revocations = revocation_set.read().await;
                 let floors = state.delegation_floors.read().await;
-                state
-                    .directory_cache
-                    .write()
-                    .await
-                    .insert_checked_with_stub_owner(
-                        kind,
-                        shard,
-                        (*card).clone(),
-                        stub_owner.as_deref(),
-                        roster_admins.as_ref(),
-                        now_ms,
-                        &revocations,
-                        &floors,
-                    )
+                let mut cache = state.directory_cache.write().await;
+                let prior = cache.get_in_shard(kind, shard, &card.group_id).cloned();
+                let verdict = cache.insert_checked_with_stub_owner(
+                    kind,
+                    shard,
+                    (*card).clone(),
+                    stub_owner.as_deref(),
+                    roster_admins.as_ref(),
+                    now_ms,
+                    &revocations,
+                    &floors,
+                );
+                let replaced = verdict.as_ref().is_ok_and(|v| {
+                    v.replacement == x0x::groups::directory::CardReplacement::Replace
+                });
+                if replaced && group_card_change_is_visible(prior.as_ref(), &card, now_ms) {
+                    emit_group_discovered_event(state, kind, shard, &card);
+                }
+                verdict
             };
             let accepted = match shard_verdict {
                 Ok(verdict) => {
@@ -62524,7 +62590,11 @@ pub(in crate::server) mod tests {
         let contacts = Arc::clone(agent.contacts());
         agent.set_contacts(Arc::clone(&contacts));
 
-        let (broadcast_tx, _) = broadcast::channel::<SseEvent>(16);
+        let (broadcast_tx, _) =
+            broadcast::channel::<SseEvent>(crate::server::push_bridges::EVENT_CHANNEL_CAPACITY);
+        let (presence_sse_tx, _) = broadcast::channel::<
+            crate::server::push_bridges::PresenceSseFrame,
+        >(crate::server::push_bridges::PRESENCE_SSE_CAPACITY);
         let (shutdown_tx, _) = mpsc::channel::<()>(1);
         let (shutdown_notify, _) = watch::channel(false);
         let (_exec_dm_tx, exec_dm_rx) = mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(1);
@@ -62729,6 +62799,7 @@ pub(in crate::server) mod tests {
             start_time: Instant::now(),
             health_snapshot: Arc::new(crate::server::routes::status::HealthSnapshot::default()),
             broadcast_tx,
+            presence_sse_tx,
             calls: crate::server::routes::calls::new_registry(),
             file_transfers: crate::server::state::FileTransferTable::new(),
             file_requests: crate::server::state::FileRequestQueue::new(),

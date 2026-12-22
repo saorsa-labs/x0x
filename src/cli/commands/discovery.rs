@@ -26,15 +26,28 @@ pub async fn list(client: &DaemonClient, unfiltered: bool) -> Result<()> {
 }
 
 /// `x0x agents get` — GET /agents/discovered/:agent_id
-pub async fn get(client: &DaemonClient, agent_id: &str, wait: bool) -> Result<()> {
+pub async fn get(
+    client: &DaemonClient,
+    agent_id: &str,
+    wait: bool,
+    wait_secs: Option<u64>,
+) -> Result<()> {
     client.ensure_running().await?;
     let path = format!("/agents/discovered/{agent_id}");
-    // `wait` is a boolean query param: the daemon waits its fixed
-    // discovery window when true (a numeric value is a 400).
-    let resp = if wait {
-        client.get_query(&path, &[("wait", "true")]).await?
-    } else {
-        client.get(&path).await?
+    let resp = match wait_secs {
+        Some(secs) => {
+            let secs_str = secs.to_string();
+            let mut query: Vec<(&str, &str)> = vec![("wait_secs", &secs_str)];
+            if wait {
+                query.push(("wait", "true"));
+            }
+            let timeout = std::time::Duration::from_secs(secs.min(300).saturating_add(15).max(30));
+            client
+                .get_query_with_timeout(&path, &query, timeout)
+                .await?
+        }
+        None if wait => client.get_query(&path, &[("wait", "true")]).await?,
+        None => client.get(&path).await?,
     };
     print_value(client.format(), &resp);
     Ok(())
@@ -92,7 +105,7 @@ mod tests {
         let mock_resp = serde_json::json!({"status": "ok"});
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
-        let result = get(&client, "agent-123", false).await;
+        let result = get(&client, "agent-123", false, None).await;
         assert!(result.is_ok(), "get should succeed: {:?}", result);
     }
     #[tokio::test]

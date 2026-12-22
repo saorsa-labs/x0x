@@ -223,6 +223,43 @@ pub struct RevocationRecord {
 }
 
 impl RevocationRecord {
+    #[must_use]
+    pub(crate) fn to_identity_revoked_json(&self) -> serde_json::Value {
+        let record_hash = hex::encode(self.record_hash());
+        match &self.subject {
+            RevokedSubject::Agent(agent_id) => serde_json::json!({
+                "kind": "agent",
+                "agent_id": hex::encode(agent_id.as_bytes()),
+                "self_revoked": self.is_self_revocation(),
+                "revoked_at": self.revoked_at,
+                "record_hash": record_hash,
+            }),
+            RevokedSubject::Machine(machine_id) => serde_json::json!({
+                "kind": "machine",
+                "machine_id": hex::encode(machine_id.as_bytes()),
+                "self_revoked": self.is_self_revocation(),
+                "revoked_at": self.revoked_at,
+                "record_hash": record_hash,
+            }),
+            RevokedSubject::AgentMachineBinding(binding) => serde_json::json!({
+                "kind": "binding",
+                "agent_id": hex::encode(binding.agent.as_bytes()),
+                "machine_id": hex::encode(binding.machine.as_bytes()),
+                "move_epoch": binding.move_epoch,
+                "revoked_at": self.revoked_at,
+                "record_hash": record_hash,
+            }),
+            RevokedSubject::ShareGrant(grant) => serde_json::json!({
+                "kind": "share_grant",
+                "grant_id": hex::encode(grant.grant_id),
+                "owner_user_id": hex::encode(grant.owner.as_bytes()),
+                "grant_expiry": grant.grant_expiry,
+                "revoked_at": self.revoked_at,
+                "record_hash": record_hash,
+            }),
+        }
+    }
+
     /// Canonical bytes signed by a revocation:
     /// `prefix || subject_tag || subject_id || issuer_pubkey || revoked_at ||
     /// reason_len || reason`.
@@ -751,6 +788,20 @@ pub struct RevocationSet {
     /// ADR-0074 §4: woken on every change so live tailnet streams are
     /// re-checked promptly. `None` (the default) wakes nothing.
     change_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// Daemon-local push channel for status-hold transitions and newly applied revocations.
+    event_tx: Option<tokio::sync::broadcast::Sender<RevocationLocalEvent>>,
+}
+
+/// Local daemon push notification emitted when [`RevocationSet`] changes at runtime.
+#[derive(Debug, Clone)]
+pub(crate) enum RevocationLocalEvent {
+    /// `revocation_resync_required` or its operator status sentence changed.
+    StatusChanged {
+        revocation_resync_required: bool,
+        message: Option<&'static str>,
+    },
+    /// A new verified revocation record was inserted locally.
+    Revoked { record: Box<RevocationRecord> },
 }
 
 /// v1 `revocations.bin` / `x0x.revocation.v1`.
@@ -1297,6 +1348,35 @@ impl RevocationSet {
         self.change_notify = Some(notify);
     }
 
+    pub(crate) fn set_event_sender(
+        &mut self,
+        tx: tokio::sync::broadcast::Sender<RevocationLocalEvent>,
+    ) {
+        self.event_tx = Some(tx);
+    }
+
+    fn emit_status_if_changed(&self, was_closed: bool, prev_sentence: &'static str) {
+        let Some(tx) = &self.event_tx else {
+            return;
+        };
+        let now_closed = self.admission_closed();
+        let now_sentence = self.revocation_status_sentence();
+        if now_closed != was_closed || (now_closed && now_sentence != prev_sentence) {
+            let _ = tx.send(RevocationLocalEvent::StatusChanged {
+                revocation_resync_required: now_closed,
+                message: now_closed.then_some(now_sentence),
+            });
+        }
+    }
+
+    fn emit_revoked(&self, record: Option<RevocationRecord>) {
+        if let (Some(tx), Some(record)) = (&self.event_tx, record) {
+            let _ = tx.send(RevocationLocalEvent::Revoked {
+                record: Box::new(record),
+            });
+        }
+    }
+
     fn notify_change(&self) {
         if let Some(notify) = &self.change_notify {
             notify.notify_one();
@@ -1341,7 +1421,10 @@ impl RevocationSet {
 
     /// The quarantine rename failed. Later status reads say so.
     pub(crate) fn note_archive_failed(&mut self) {
+        let was_closed = self.admission_closed();
+        let prev_sentence = self.revocation_status_sentence();
         self.status_override = Some(REVOCATION_ARCHIVE_FAILED);
+        self.emit_status_if_changed(was_closed, prev_sentence);
     }
 
     /// Carriers that just opened and still need a live-file rebuild.
@@ -1372,9 +1455,12 @@ impl RevocationSet {
         let Some(index) = carrier_index(carrier) else {
             return;
         };
+        let was_closed = self.admission_closed();
+        let prev_sentence = self.revocation_status_sentence();
         self.reconcile_carriers |= carrier;
         self.resync_candidates[index].clear();
         self.status_event_pending = true;
+        self.emit_status_if_changed(was_closed, prev_sentence);
     }
 
     /// Open one carrier after its durable records are in this set.
@@ -1382,7 +1468,10 @@ impl RevocationSet {
     /// A missing install, a read failure, or any rebuild error must not
     /// call this.
     pub(crate) fn release_reconciled_carrier(&mut self, carrier: u8) {
+        let was_closed = self.admission_closed();
+        let prev_sentence = self.revocation_status_sentence();
         self.reconcile_carriers &= !carrier;
+        self.emit_status_if_changed(was_closed, prev_sentence);
     }
 
     /// Empty set that closes membership for one carrier (#1116).
@@ -1848,11 +1937,14 @@ impl RevocationSet {
         if other.resync_carriers == 0 {
             return;
         }
+        let was_closed = self.admission_closed();
+        let prev_sentence = self.revocation_status_sentence();
         self.resync_carriers |= other.resync_carriers;
         self.status_event_pending = true;
         if self.status_override.is_none() {
             self.status_override = other.status_override;
         }
+        self.emit_status_if_changed(was_closed, prev_sentence);
     }
 
     fn note_resynced_record(&mut self, subject: &RevokedSubject, _hash: [u8; 32]) {
@@ -2376,6 +2468,7 @@ impl RevocationSet {
         // authority (issuer-revocation). Self-revocations re-verify without it.
         let subject = record.subject.clone();
         let hash = record.record_hash();
+        let record_for_event = self.event_tx.is_some().then(|| record.clone());
         let retained_cert = if record.is_self_revocation() {
             None
         } else {
@@ -2386,6 +2479,9 @@ impl RevocationSet {
             subject_cert: retained_cert,
         });
         self.note_resynced_record(&subject, hash);
+        if inserted {
+            self.emit_revoked(record_for_event);
+        }
         Ok(inserted)
     }
 
@@ -2935,8 +3031,10 @@ impl RevocationSet {
             }
         }
         for persisted in other.records_by_hash.into_values() {
+            let record_for_event = self.event_tx.is_some().then(|| persisted.record.clone());
             if self.admit(persisted) {
                 changed = true;
+                self.emit_revoked(record_for_event);
             }
         }
         if changed {
@@ -4209,6 +4307,40 @@ mod tests {
             "a queued save of S must not drop recovered R"
         );
         assert!(saved.is_machine_revoked(&snapshot_machine.machine_id()));
+    }
+
+    #[test]
+    fn merge_v3_announces_each_new_revocation_once() {
+        let owner = crate::identity::UserKeypair::generate().unwrap();
+        let record = RevocationRecord::sign(
+            RevokedSubject::ShareGrant(ShareGrantRevocation {
+                grant_id: [0x44; 32],
+                owner: owner.user_id(),
+                grant_expiry: u64::MAX,
+            }),
+            owner.public_key(),
+            owner.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+        let mut recovered = RevocationSet::new();
+        assert!(recovered.verify_and_insert(record.clone(), None).unwrap());
+        let bytes = recovered.to_bytes_v3().unwrap();
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let mut live = RevocationSet::new();
+        live.set_event_sender(tx);
+        for _ in 0..2 {
+            live.merge_v3(RevocationSet::from_bytes_v3(&bytes).unwrap());
+        }
+        match rx.try_recv() {
+            Ok(RevocationLocalEvent::Revoked { record: sent }) => {
+                assert_eq!(sent.record_hash(), record.record_hash());
+            }
+            other => panic!("expected one revocation event, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "a repeat merge must be silent");
     }
 
     /// #1116: a delayed v3 rebuild must not erase a newer durable revocation.
