@@ -21,6 +21,15 @@ pub(crate) const RELAY_TOPIC_IDLE_SECS: u64 = 3600;
 
 pub(crate) const RELAY_TOPIC_EVICT_POLL_SECS: u64 = 600;
 
+/// #2456: most pass-through DM inbox topics one relay raises to Critical.
+/// sg's priority registry has no removal, so the set is bounded for the
+/// process lifetime; past the cap a new inbox topic keeps the Normal class.
+pub(crate) const RELAYED_INBOX_PRIORITY_TOPIC_CAP: usize = 16_384;
+
+const DM_INBOX_TOPIC_NAME_PREFIX: &[u8] = b"x0x/dm/v1/inbox/";
+
+type RelayedInboxPriorityHook = Box<dyn Fn(TopicId) + Send + Sync>;
+
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -143,6 +152,9 @@ pub(crate) struct RelayFanout {
     dm_bus_topic: TopicId,
     skip_legacy_dm_bus: std::sync::atomic::AtomicBool,
     legacy_dm_bus_dropped: AtomicU64,
+    relayed_inbox_topics: RwLock<HashSet<TopicId>>,
+    relayed_inbox_priority_hook: std::sync::OnceLock<RelayedInboxPriorityHook>,
+    relayed_inbox_priority_saturated: AtomicU64,
     #[allow(clippy::type_complexity)]
     leaf_push_tap: std::sync::Mutex<
         Option<(
@@ -187,6 +199,15 @@ fn is_dm_topic_frame(payload: &[u8]) -> bool {
     })
 }
 
+/// #2456: `payload` names the per-recipient DM inbox whose id is `topic`.
+/// The name carries the topic id (`DmInboxService::inbox_topic_name`), so a
+/// frame cannot claim the inbox class for any other topic.
+fn is_canonical_dm_inbox_frame(topic: &TopicId, payload: &[u8]) -> bool {
+    signed_inner_topic_name(payload)
+        .and_then(|name| name.strip_prefix(DM_INBOX_TOPIC_NAME_PREFIX))
+        .is_some_and(|id| id == hex::encode(topic.as_bytes()).as_bytes())
+}
+
 fn read_unpoisoned<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(PoisonError::into_inner)
 }
@@ -223,6 +244,9 @@ impl RelayFanout {
             dm_bus_topic: TopicId::from_entity(crate::dm_inbox::DM_BUS_TOPIC.as_bytes()),
             skip_legacy_dm_bus: std::sync::atomic::AtomicBool::new(false),
             legacy_dm_bus_dropped: AtomicU64::new(0),
+            relayed_inbox_topics: RwLock::new(HashSet::new()),
+            relayed_inbox_priority_hook: std::sync::OnceLock::new(),
+            relayed_inbox_priority_saturated: AtomicU64::new(0),
             leaf_push_tap: std::sync::Mutex::new(None),
         })
     }
@@ -257,6 +281,58 @@ impl RelayFanout {
 
     pub(crate) fn legacy_dm_bus_dropped(&self) -> u64 {
         self.legacy_dm_bus_dropped.load(Ordering::Relaxed)
+    }
+
+    /// #2456: `hook` raises a pass-through DM inbox topic to Critical. A
+    /// relay sees only the topic id of another agent's inbox, so without the
+    /// hook sg treats it as Normal: IHAVE goes to a sample of the lazy peers
+    /// on the coalesce tick, and the frame can be shed under pressure.
+    pub(crate) fn set_relayed_inbox_priority_hook(
+        &self,
+        hook: impl Fn(TopicId) + Send + Sync + 'static,
+    ) {
+        let _ = self.relayed_inbox_priority_hook.set(Box::new(hook));
+    }
+
+    pub(crate) fn relayed_inbox_priority_topics(&self) -> usize {
+        read_unpoisoned(&self.relayed_inbox_topics).len()
+    }
+
+    pub(crate) fn relayed_inbox_priority_saturated(&self) -> u64 {
+        self.relayed_inbox_priority_saturated
+            .load(Ordering::Relaxed)
+    }
+
+    fn note_relayed_dm_inbox_topic(&self, topic: &TopicId, payload: &[u8]) {
+        let Some(hook) = self.relayed_inbox_priority_hook.get() else {
+            return;
+        };
+        if read_unpoisoned(&self.relayed_inbox_topics).contains(topic)
+            || !is_canonical_dm_inbox_frame(topic, payload)
+        {
+            return;
+        }
+        // #2456: the inner name is attacker-chosen until the author's ML-DSA
+        // signature is checked. Without this, a peer can mint canonical-looking
+        // frames for 16,384 topic ids and fill the lifetime cap, so later real
+        // DM inbox and ACK topics stay Normal. Verify once per newly seen
+        // topic, outside the write lock.
+        if crate::gossip::pubsub::decode_verified_signed_envelope(payload).is_err() {
+            return;
+        }
+        {
+            let mut topics = write_unpoisoned(&self.relayed_inbox_topics);
+            if topics.contains(topic) {
+                return;
+            }
+            if topics.len() >= RELAYED_INBOX_PRIORITY_TOPIC_CAP {
+                self.relayed_inbox_priority_saturated
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            topics.insert(*topic);
+        }
+        hook(*topic);
     }
 
     pub(crate) fn install_leaf_push_tap(
@@ -422,6 +498,7 @@ impl RelayFanout {
             }
         }
         if !read_unpoisoned(&self.subscribed_topic_ids).contains(topic) {
+            self.note_relayed_dm_inbox_topic(topic, payload);
             return ValidationAction::LazyForward;
         }
         let is_protected = self.upload_cap.is_never_wait_topic(topic);
@@ -1086,6 +1163,200 @@ mod tests {
         assert_eq!(tid, *app.as_bytes());
         assert_eq!(payload.as_ref(), app_frame.as_slice());
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    }
+
+    /// A real ML-DSA-signed V2 inner envelope for the given topic name.
+    fn signed_v2_envelope(topic: &str) -> Vec<u8> {
+        let keypair = crate::identity::AgentKeypair::generate().expect("keygen");
+        let ctx = crate::gossip::pubsub::SigningContext::from_keypair(&keypair);
+        let payload = b"body";
+        let mut signed = b"x0x-msg-v2".to_vec();
+        signed.extend_from_slice(ctx.agent_id.as_bytes());
+        signed.extend_from_slice(topic.as_bytes());
+        signed.extend_from_slice(payload);
+        let signature = ctx.sign(&signed).expect("sign inner v2");
+        let mut frame = vec![0x02];
+        frame.extend_from_slice(ctx.agent_id.as_bytes());
+        for field in [
+            ctx.public_key_bytes.as_slice(),
+            signature.as_slice(),
+            topic.as_bytes(),
+        ] {
+            frame.extend_from_slice(
+                &u16::try_from(field.len())
+                    .expect("field length")
+                    .to_be_bytes(),
+            );
+            frame.extend_from_slice(field);
+        }
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn canonical_inbox(agent: u8) -> (TopicId, Vec<u8>) {
+        let topic = crate::dm::dm_inbox_topic(&crate::identity::AgentId([agent; 32]));
+        let name = format!("x0x/dm/v1/inbox/{}", hex::encode(topic.as_bytes()));
+        (topic, signed_v2_envelope(&name))
+    }
+
+    fn priority_recorder(fanout: &RelayFanout) -> Arc<Mutex<Vec<TopicId>>> {
+        let raised = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&raised);
+        fanout.set_relayed_inbox_priority_hook(move |topic| {
+            sink.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(topic);
+        });
+        raised
+    }
+
+    #[test]
+    fn issue2456_relay_raises_a_pass_through_dm_inbox_topic_to_critical_once() {
+        let fanout = RelayFanout::new(subscriber_set());
+        let raised = priority_recorder(&fanout);
+        let (inbox, frame) = canonical_inbox(0x44);
+
+        for _ in 0..3 {
+            assert_eq!(
+                fanout.verdict(&inbox, &frame),
+                ValidationAction::LazyForward,
+                "the relay verdict for an unsubscribed inbox is unchanged"
+            );
+        }
+
+        assert_eq!(
+            *raised.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![inbox],
+            "the relay raises the pass-through inbox topic exactly once"
+        );
+        assert_eq!(fanout.relayed_inbox_priority_topics(), 1);
+        assert_eq!(fanout.relayed_inbox_priority_saturated(), 0);
+    }
+
+    #[test]
+    fn issue2456_relay_raises_only_the_inbox_a_frame_is_bound_to() {
+        let fanout = RelayFanout::new(subscriber_set());
+        let raised = priority_recorder(&fanout);
+        let (inbox, frame) = canonical_inbox(0x44);
+        let (other_inbox, _) = canonical_inbox(0x55);
+        let app = TopicId::from_entity(b"x0x.app.topic");
+
+        for (topic, payload) in [
+            (other_inbox, frame.clone()),
+            (app, frame.clone()),
+            (inbox, signed_inner(0x02, "x0x/dm/v1/inbox/")),
+            (inbox, signed_inner(0x02, crate::dm_inbox::DM_BUS_TOPIC)),
+            (app, signed_inner(0x02, "x0x.app.topic")),
+        ] {
+            assert_eq!(
+                fanout.verdict(&topic, &payload),
+                ValidationAction::LazyForward
+            );
+        }
+
+        assert!(
+            raised
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "a frame whose inbox name does not carry its own topic id raises nothing"
+        );
+        assert_eq!(fanout.relayed_inbox_priority_topics(), 0);
+    }
+
+    #[test]
+    fn issue2456_forged_inner_signature_leaves_the_inbox_topic_normal() {
+        let fanout = RelayFanout::new(subscriber_set());
+        let raised = priority_recorder(&fanout);
+        let (inbox, _) = canonical_inbox(0x44);
+        let name = format!("x0x/dm/v1/inbox/{}", hex::encode(inbox.as_bytes()));
+
+        // Canonical name and topic id, but no valid author signature.
+        let unsigned_shape = signed_inner(0x02, &name);
+        let mut tampered = signed_v2_envelope(&name);
+        // Signature field: version(1) + agent(32) + pk_len(2) + pubkey + sig_len(2).
+        let pk_len = usize::from(u16::from_be_bytes([tampered[33], tampered[34]]));
+        let sig_at = 35 + pk_len + 2;
+        tampered[sig_at] ^= 0x01;
+
+        for payload in [unsigned_shape, tampered] {
+            assert_eq!(
+                fanout.verdict(&inbox, &payload),
+                ValidationAction::LazyForward
+            );
+        }
+
+        assert!(
+            raised
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "a forged inner signature must not raise the inbox topic to Critical"
+        );
+        assert_eq!(fanout.relayed_inbox_priority_topics(), 0);
+
+        // A later genuine frame for the same topic still raises it.
+        let genuine = signed_v2_envelope(&name);
+        assert_eq!(
+            fanout.verdict(&inbox, &genuine),
+            ValidationAction::LazyForward
+        );
+        assert_eq!(
+            *raised.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![inbox]
+        );
+    }
+
+    #[test]
+    fn issue2456_subscribed_inbox_is_not_raised_through_the_relay_path() {
+        let subscribed = subscriber_set();
+        let (inbox, frame) = canonical_inbox(0x44);
+        subscribed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(inbox);
+        let fanout = RelayFanout::new(subscribed);
+        let raised = priority_recorder(&fanout);
+
+        assert_eq!(
+            fanout.verdict(&inbox, &frame),
+            ValidationAction::ForwardAndDeliver
+        );
+        assert!(raised
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty());
+    }
+
+    #[test]
+    fn issue2456_relayed_inbox_priority_set_is_bounded() {
+        let fanout = RelayFanout::new(subscriber_set());
+        let raised = priority_recorder(&fanout);
+        fanout
+            .relayed_inbox_topics
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(
+                (0..RELAYED_INBOX_PRIORITY_TOPIC_CAP).map(|index| {
+                    TopicId::from_entity(format!("x0x.cap.filler.{index}").as_bytes())
+                }),
+            );
+        let (inbox, frame) = canonical_inbox(0x44);
+
+        assert_eq!(
+            fanout.verdict(&inbox, &frame),
+            ValidationAction::LazyForward
+        );
+
+        assert!(raised
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty());
+        assert_eq!(
+            fanout.relayed_inbox_priority_topics(),
+            RELAYED_INBOX_PRIORITY_TOPIC_CAP
+        );
+        assert_eq!(fanout.relayed_inbox_priority_saturated(), 1);
     }
 
     #[test]

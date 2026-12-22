@@ -2860,6 +2860,17 @@ impl PubSubManager {
             Arc::clone(network.upload_cap()),
         );
         crate::storm_control::register_announce_validators(plumtree.as_ref(), &relay_fanout);
+        {
+            let registry_plumtree = Arc::downgrade(&plumtree);
+            relay_fanout.set_relayed_inbox_priority_hook(move |topic| {
+                if let Some(plumtree) = registry_plumtree.upgrade() {
+                    plumtree
+                        .admission()
+                        .registry()
+                        .register(topic, TopicPriority::Critical);
+                }
+            });
+        }
 
         {
             let sweep_fanout = Arc::downgrade(&relay_fanout);
@@ -3224,6 +3235,8 @@ impl PubSubManager {
             "forward_msgs": self.relay_fanout.forward_msgs(),
             "unsigned_inner_v1_dropped": self.relay_fanout.unsigned_inner_v1_dropped(),
             "legacy_dm_bus_dropped": self.relay_fanout.legacy_dm_bus_dropped(),
+            "relayed_dm_inbox_critical_topics": self.relay_fanout.relayed_inbox_priority_topics(),
+            "relayed_dm_inbox_critical_saturated": self.relay_fanout.relayed_inbox_priority_saturated(),
             "lazy_msgs": stages.validator.lazy_forward,
             "withheld_eager_peers": stages.lazy_ihave_withheld_peers,
             "lazy_msgs_by_topic": lazy_by_topic,
@@ -12159,6 +12172,63 @@ mod tests {
                 .expect("subscription open");
             assert_eq!(delivered.payload, Bytes::from("modern"), "{reason}");
         }
+    }
+
+    /// #2456: a relay sees only the topic id of another agent's DM inbox, so
+    /// the Critical class has to come from the frame it relays.
+    #[tokio::test]
+    async fn issue2456_relay_classifies_pass_through_dm_inbox_as_critical() {
+        let manager = PubSubManager::new_with_participation(
+            test_node().await,
+            test_signing(),
+            None,
+            ParticipationMode::Full,
+            "operator_relay",
+        )
+        .expect("relay manager");
+        *manager.transport.recorder.lock().unwrap() = Some(super::super::egress::Recorder {
+            peers: vec![PeerId::new([0x27; 32])],
+            sends: Vec::new(),
+        });
+        let from = PeerId::new([0x26; 32]);
+        let outer_key = outer_signing_key();
+        let recipient = AgentId([0x56; 32]);
+        let inbox_id = crate::dm::dm_inbox_topic(&recipient);
+        let inbox = crate::dm_inbox::DmInboxService::inbox_topic_name(&recipient);
+        let app = "issue2456-app-topic";
+        let app_id = TopicId::from_entity(app.as_bytes());
+        assert_eq!(manager.topic_priority_for(&inbox_id), TopicPriority::Normal);
+
+        for (topic_id, topic, msg_id) in [
+            (inbox_id, inbox.as_str(), [0x71; 32]),
+            (app_id, app, [0x72; 32]),
+        ] {
+            manager
+                .handle_incoming(
+                    from,
+                    None,
+                    signed_outer_frame_with_id(
+                        &outer_key,
+                        topic_id,
+                        remote_signed_inner(topic, Bytes::from("relayed")),
+                        true,
+                        msg_id,
+                    ),
+                )
+                .await;
+        }
+
+        assert_eq!(manager.stage_stats().validator.lazy_forward, 2);
+        assert_eq!(
+            manager.topic_priority_for(&inbox_id),
+            TopicPriority::Critical,
+            "the relayed DM inbox must leave the sampled Normal lazy path"
+        );
+        assert_eq!(manager.topic_priority_for(&app_id), TopicPriority::Normal);
+        assert_eq!(
+            manager.relay_fanout_diagnostics()["relayed_dm_inbox_critical_topics"],
+            1
+        );
     }
 
     /// #1226: refuse an unsigned inner envelope before either eager forwarding
