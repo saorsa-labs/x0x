@@ -33,9 +33,10 @@ use super::{decode_base64_payload, parse_agent_id_hex};
 /// The per-session outbound queue is bounded (`WS_OUTBOUND_CAPACITY`). Two
 /// feeder policies are distinguished and counted separately:
 ///
-/// - topic/control/error frames are dropped on a full queue
-///   (`ws_outbound_dropped`);
-/// - DM/keepalive frames close the slow-consumer session
+/// - topic/control/error/request/progress frames are dropped on a full queue
+///   (`ws_outbound_dropped`); request and progress frames are dropped earlier,
+///   at `WS_CRITICAL_FRAME_RESERVE`;
+/// - DM/keepalive/passthrough frames close the slow-consumer session
 ///   (`ws_slow_consumer_closes`).
 ///
 /// Surfaced via `GET /diagnostics/ws`.
@@ -669,13 +670,23 @@ async fn session_has_active_group_membership(state: &AppState, group_id: &str) -
 // Feeder policy on a Full queue, by frame class:
 //   - topic / control / error frames  → drop + count `ws_outbound_dropped`
 //     (topic data is re-obtainable via gossip; control frames are best-effort)
-//   - direct-message / keepalive      → close the session with WS 1013
+//   - request frames / file:progress  → drop + count once only
+//     `WS_CRITICAL_FRAME_RESERVE` slots are free; request drops latch `resync`
+//   - direct-message / keepalive /
+//     other navigation and broadcast  → close the session with WS 1013
 //     (DMs to WS are fire-and-forget — see `DirectSubscriberQueue` in
 //     src/direct.rs, capacity 8192 drop-oldest; there is no retaining inbox
 //     behind `subscribe_direct`, so fail-loud is the correct policy).
 
 /// Bound on the per-WS-session outbound queue. See module notes above.
 const WS_OUTBOUND_CAPACITY: usize = 1024;
+
+/// Outbound slots that request and `file:progress` frames must leave free, so
+/// neither can push a critical frame into a WS 1013 close.
+///
+/// Topic frames may still use these slots: the keepalive detects a stalled
+/// reader by finding the queue full, so a topic flood has to be able to fill it.
+const WS_CRITICAL_FRAME_RESERVE: usize = 64;
 
 /// WS close code for a slow-consumer session close ("try again later").
 const WS_SLOW_CONSUMER_CLOSE_CODE: u16 = 1013;
@@ -1033,10 +1044,36 @@ enum FeedOutcome {
     Closed,
 }
 
-/// Feeder policy for durable request notifications (`direct.request`,
-/// `group.join_request`): drops on a Full outbound queue without triggering
-/// WS 1013 close, and latches a per-connection coalesced resync flag so the
-/// writer emits one `resync` frame per stream once queue space exists.
+/// Feeder policy for frames that must not consume the slots reserved for
+/// critical frames (`file:progress`): drops and counts once only
+/// [`WS_CRITICAL_FRAME_RESERVE`] slots are free, and never closes the session.
+/// A queue no larger than the reserve has no reserved slots.
+fn feed_below_critical_reserve(
+    tx: &mpsc::Sender<WsOutbound>,
+    msg: WsOutbound,
+    stats: &WsOutboundStats,
+) -> FeedOutcome {
+    if tx.is_closed() {
+        return FeedOutcome::Closed;
+    }
+    let reserve_reached =
+        tx.max_capacity() > WS_CRITICAL_FRAME_RESERVE && tx.capacity() <= WS_CRITICAL_FRAME_RESERVE;
+    if !reserve_reached {
+        match tx.try_send(msg) {
+            Ok(()) => return FeedOutcome::Sent,
+            Err(mpsc::error::TrySendError::Closed(_)) => return FeedOutcome::Closed,
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+        }
+    }
+    stats.ws_outbound_dropped.fetch_add(1, Ordering::Relaxed);
+    FeedOutcome::DroppedFull
+}
+
+/// Feeder policy for request notifications the client can re-read over REST
+/// (`direct.request`, `group.join_request`, `file:request`): sheds like
+/// [`feed_below_critical_reserve`], and latches a per-connection coalesced
+/// resync flag so the writer emits one `resync` frame per stream once queue
+/// space exists.
 fn feed_request_droppable(
     tx: &mpsc::Sender<WsOutbound>,
     msg: WsOutbound,
@@ -1044,15 +1081,11 @@ fn feed_request_droppable(
     pending_resync: &WsPendingResync,
     stream: ResyncStream,
 ) -> FeedOutcome {
-    match tx.try_send(msg) {
-        Ok(()) => FeedOutcome::Sent,
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            stats.ws_outbound_dropped.fetch_add(1, Ordering::Relaxed);
-            pending_resync.mark_dropped(stream);
-            FeedOutcome::DroppedFull
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => FeedOutcome::Closed,
+    let outcome = feed_below_critical_reserve(tx, msg, stats);
+    if outcome == FeedOutcome::DroppedFull {
+        pending_resync.mark_dropped(stream);
     }
+    outcome
 }
 
 /// Feeder policy for topic / control / error frames: on a Full outbound queue,
@@ -1615,32 +1648,38 @@ async fn kv_or_task_identifier_visible_to_session(state: &AppState, id: &str) ->
     true
 }
 
+/// Every identifier present must be a visible, non-empty string. A `null`
+/// `store_id`/`list_id` is accepted only on the `"lagged": true` notice, which
+/// names no store or list; an event that names nothing is withheld.
 async fn kv_or_task_event_visible_to_session(state: &AppState, data: &serde_json::Value) -> bool {
-    if let Some(val) = data.get("group_id") {
-        if !val.is_null() {
-            let Some(gid) = val.as_str().filter(|s| !s.is_empty()) else {
-                return false;
-            };
-            if !super::sse::group_join_request_visible_to_actor(state, gid, false).await {
-                return false;
-            }
-        }
-    }
-    for field in ["store_id", "list_id", "topic"] {
+    let lagged = data.get("lagged").and_then(serde_json::Value::as_bool) == Some(true);
+    let mut has_identifier = false;
+    let mut has_lag_null = false;
+    for field in ["group_id", "store_id", "list_id", "topic"] {
         let Some(val) = data.get(field) else {
             continue;
         };
         if val.is_null() {
+            if !lagged || !matches!(field, "store_id" | "list_id") {
+                return false;
+            }
+            has_lag_null = true;
             continue;
         }
-        let Some(id) = val.as_str() else {
+        let Some(id) = val.as_str().filter(|s| !s.is_empty()) else {
             return false;
         };
-        if !kv_or_task_identifier_visible_to_session(state, id).await {
+        let visible = if field == "group_id" {
+            super::sse::group_join_request_visible_to_actor(state, id, false).await
+        } else {
+            kv_or_task_identifier_visible_to_session(state, id).await
+        };
+        if !visible {
             return false;
         }
+        has_identifier = true;
     }
-    true
+    has_identifier != has_lag_null
 }
 
 async fn passthrough_broadcast_visible_to_actor(
@@ -1857,13 +1896,18 @@ fn spawn_navigation_forwarder(
                                 ResyncStream::GroupJoinRequest,
                             ) != FeedOutcome::Closed
                         }
-                        WsOutbound::Broadcast(ev)
-                            if matches!(
-                                ev.event_type.as_str(),
-                                "file:request" | "file:progress"
-                            ) =>
-                        {
-                            feed_droppable(&call_tx, out, &call_stats)
+                        WsOutbound::Broadcast(ev) if ev.event_type == "file:request" => {
+                            feed_request_droppable(
+                                &call_tx,
+                                out,
+                                &call_stats,
+                                &pending_resync,
+                                ResyncStream::Broadcast,
+                            ) != FeedOutcome::Closed
+                        }
+                        WsOutbound::Broadcast(ev) if ev.event_type == "file:progress" => {
+                            feed_below_critical_reserve(&call_tx, out, &call_stats)
+                                != FeedOutcome::Closed
                         }
                         _ => feed_critical(
                             &call_tx,
@@ -3635,6 +3679,59 @@ mod tests {
             1,
             "the dropped frame must be counted"
         );
+    }
+
+    #[tokio::test]
+    async fn critical_reserve_sheds_requests_and_progress_but_not_topic_frames() {
+        let (tx, rx) = mpsc::channel::<WsOutbound>(WS_CRITICAL_FRAME_RESERVE + 1);
+        let stats = WsOutboundStats::default();
+        let pending = WsPendingResync::default();
+        let slow_close = tokio_util::sync::CancellationToken::new();
+        let counted = AtomicBool::new(false);
+
+        assert_eq!(
+            feed_below_critical_reserve(&tx, WsOutbound::Pong, &stats),
+            FeedOutcome::Sent
+        );
+        assert_eq!(
+            feed_below_critical_reserve(&tx, WsOutbound::Pong, &stats),
+            FeedOutcome::DroppedFull
+        );
+        assert!(!pending.has_pending());
+        assert_eq!(
+            feed_request_droppable(
+                &tx,
+                WsOutbound::Pong,
+                &stats,
+                &pending,
+                ResyncStream::Broadcast
+            ),
+            FeedOutcome::DroppedFull
+        );
+        assert!(pending.is_pending(ResyncStream::Broadcast));
+        assert_eq!(tx.capacity(), WS_CRITICAL_FRAME_RESERVE);
+
+        for _ in 1..WS_CRITICAL_FRAME_RESERVE {
+            assert!(feed_critical(
+                &tx,
+                WsOutbound::Pong,
+                &stats,
+                &slow_close,
+                &counted
+            ));
+        }
+        assert!(feed_droppable(&tx, WsOutbound::Pong, &stats));
+        assert_eq!(tx.capacity(), 0, "topic frames may use the reserve");
+        assert!(!slow_close.is_cancelled());
+        assert_eq!(stats.ws_outbound_dropped.load(Ordering::Relaxed), 2);
+
+        drop(rx);
+        assert_eq!(
+            feed_below_critical_reserve(&tx, WsOutbound::Pong, &stats),
+            FeedOutcome::Closed,
+            "a closed queue must stop the feeder even inside the reserve"
+        );
+        assert_eq!(stats.ws_outbound_dropped.load(Ordering::Relaxed), 2);
     }
 
     // ========================================================================
@@ -8516,6 +8613,9 @@ mod tests {
                                 "origins": ["remote"],
                             }),
                         ),
+                        ("kv:changed", serde_json::json!({})),
+                        ("kv:changed", serde_json::json!({ "store_id": "" })),
+                        ("task:changed", serde_json::json!({ "list_id": null })),
                     ];
                     for (event_type, data) in &durable_only {
                         state
@@ -8536,7 +8636,65 @@ mod tests {
                         );
                     }
 
+                    let malformed = [
+                        serde_json::json!({}),
+                        serde_json::json!(null),
+                        serde_json::json!({ "origins": ["local"] }),
+                        serde_json::json!({ "lagged": true }),
+                        serde_json::json!({ "store_id": "" }),
+                        serde_json::json!({ "list_id": "" }),
+                        serde_json::json!({ "topic": "" }),
+                        serde_json::json!({ "group_id": "" }),
+                        serde_json::json!({ "store_id": "", "lagged": true }),
+                        serde_json::json!({ "store_id": "s1", "topic": "" }),
+                        serde_json::json!({ "store_id": null }),
+                        serde_json::json!({ "list_id": null }),
+                        serde_json::json!({ "store_id": null, "lagged": false }),
+                        serde_json::json!({ "store_id": null, "lagged": "true" }),
+                        serde_json::json!({ "topic": null, "lagged": true }),
+                        serde_json::json!({ "group_id": null }),
+                        serde_json::json!({ "group_id": null, "store_id": "s1" }),
+                        serde_json::json!({ "group_id": null, "store_id": null, "lagged": true }),
+                        serde_json::json!({ "group_id": pub_gid, "store_id": null, "lagged": true }),
+                        serde_json::json!({ "store_id": null, "list_id": "l1", "lagged": true }),
+                        serde_json::json!({ "store_id": 7 }),
+                    ];
+                    for data in malformed {
+                        for event_type in ["kv:changed", "kv:evicted", "task:changed"] {
+                            let event = super::super::sse::SseEvent {
+                                event_type: event_type.to_string(),
+                                data: data.clone(),
+                            };
+                            assert!(
+                                !passthrough_broadcast_visible_to_actor(&state, &event, false)
+                                    .await,
+                                "session token must not see {event_type} {data}"
+                            );
+                            assert!(
+                                passthrough_broadcast_visible_to_actor(&state, &event, true).await,
+                                "durable owner must see {event_type} {data}"
+                            );
+                        }
+                    }
+
                     let visible: Vec<(&str, serde_json::Value)> = vec![
+                        (
+                            "kv:changed",
+                            serde_json::json!({ "store_id": null, "lagged": true }),
+                        ),
+                        (
+                            "task:changed",
+                            serde_json::json!({ "list_id": null, "lagged": true }),
+                        ),
+                        (
+                            "kv:evicted",
+                            serde_json::json!({
+                                "group_id": pub_gid,
+                                "store_id": "s1",
+                                "key": "k1",
+                                "evicted_keys": ["k0"],
+                            }),
+                        ),
                         (
                             "group.join_request.resolved",
                             serde_json::json!({
@@ -9036,7 +9194,7 @@ mod tests {
     async fn ws_file_progress_and_join_request_lifecycle_burst_do_not_slow_close(
     ) -> anyhow::Result<()> {
         let (state, _dir) = isolated_ws_test_state().await;
-        let (call_tx, mut call_rx) = mpsc::channel(2);
+        let (call_tx, mut call_rx) = mpsc::channel(WS_CRITICAL_FRAME_RESERVE + 2);
         let stats = Arc::new(WsOutboundStats::default());
         let slow_close = tokio_util::sync::CancellationToken::new();
         let counted = Arc::new(AtomicBool::new(false));
@@ -9074,7 +9232,7 @@ mod tests {
             call_tx.clone(),
             Arc::clone(&stats),
             slow_close.clone(),
-            counted,
+            Arc::clone(&counted),
             show_visible,
             true,
             seen_join,
@@ -9096,7 +9254,7 @@ mod tests {
         }
 
         // The test fixture's `broadcast_tx` holds 16 items; batch in groups of 8 so drops
-        // occur in `call_tx` (`feed_droppable`) rather than `broadcast_tx` lag.
+        // occur in `call_tx` rather than `broadcast_tx` lag.
         for batch in 0..4u64 {
             for idx in 0..8u64 {
                 let i = batch * 8 + idx;
@@ -9132,6 +9290,8 @@ mod tests {
             "file:progress drops must not latch request/broadcast resync"
         );
 
+        assert_eq!(call_tx.capacity(), WS_CRITICAL_FRAME_RESERVE);
+
         for i in 0..10u16 {
             state
                 .broadcast_tx
@@ -9159,6 +9319,74 @@ mod tests {
         );
         assert_eq!(stats.ws_slow_consumer_closes.load(Ordering::Relaxed), 0);
 
+        for i in 0..10u16 {
+            state
+                .broadcast_tx
+                .send(super::super::sse::SseEvent {
+                    event_type: "file:request".to_string(),
+                    data: serde_json::json!({
+                        "transfer_id": format!("stranger-offer-{i}"),
+                        "filename": "offer.bin",
+                        "size": 12,
+                        "sender": "bb".repeat(32),
+                    }),
+                })
+                .expect("broadcast receiver");
+        }
+        let request_drop_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pending_resync.drops(ResyncStream::Broadcast) < 10 {
+            assert!(
+                tokio::time::Instant::now() < request_drop_deadline,
+                "timed out waiting for file:request drops"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(pending_resync.is_pending(ResyncStream::Broadcast));
+        assert!(!slow_close.is_cancelled());
+
+        let critical = [
+            (
+                "file:complete",
+                serde_json::json!({
+                    "transfer_id": "00000000-0000-4000-8000-000000000077",
+                    "filename": "done.bin",
+                    "sha256": "ee".repeat(32),
+                    "path": "/tmp/done.bin",
+                }),
+            ),
+            (
+                "kv:changed",
+                serde_json::json!({ "store_id": "s1", "origins": ["local"] }),
+            ),
+        ];
+        for (event_type, data) in &critical {
+            state
+                .broadcast_tx
+                .send(super::super::sse::SseEvent {
+                    event_type: (*event_type).to_string(),
+                    data: data.clone(),
+                })
+                .expect("broadcast receiver");
+        }
+        let critical_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while call_tx.capacity() > WS_CRITICAL_FRAME_RESERVE - critical.len() {
+            assert!(
+                tokio::time::Instant::now() < critical_deadline,
+                "timed out waiting for critical frames to use the reserve"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            feed_critical(&call_tx, WsOutbound::Pong, &stats, &slow_close, &counted),
+            "keepalive must be queued while the sink is blocked"
+        );
+        assert!(
+            gate.lock().unwrap().blocked,
+            "critical frames must be queued before the sink drains"
+        );
+        assert!(!slow_close.is_cancelled());
+        assert_eq!(stats.ws_slow_consumer_closes.load(Ordering::Relaxed), 0);
+
         {
             let mut guard = gate.lock().unwrap();
             guard.blocked = false;
@@ -9167,70 +9395,38 @@ mod tests {
             }
         }
 
-        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let join_resync_count = loop {
-            let frames = sent.lock().unwrap().clone();
-            let mut join_resync = 0usize;
-            let mut close_count = 0usize;
-            for msg in &frames {
-                match msg {
-                    axum::extract::ws::Message::Text(txt) => {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(txt) {
-                            if val["type"] == "resync" && val["stream"] == "group.join_request" {
-                                join_resync += 1;
-                            }
-                        }
-                    }
-                    axum::extract::ws::Message::Close(_) => close_count += 1,
-                    _ => {}
-                }
-            }
-            assert_eq!(close_count, 0, "no Close frame may be sent during burst");
-            if join_resync >= 1 {
-                break join_resync;
-            }
-            assert!(
-                tokio::time::Instant::now() < drain_deadline,
-                "timed out waiting for coalesced group.join_request resync"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(join_resync_count, 1);
-
-        state
-            .broadcast_tx
-            .send(super::super::sse::SseEvent {
-                event_type: "file:complete".to_string(),
-                data: serde_json::json!({
-                    "transfer_id": "00000000-0000-4000-8000-000000000077",
-                    "filename": "done.bin",
-                    "sha256": "ee".repeat(32),
-                    "path": "/tmp/done.bin",
-                }),
-            })
-            .expect("broadcast receiver");
-        let complete_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let saw_complete = sent.lock().unwrap().iter().any(|m| {
-                matches!(
-                    m,
-                    axum::extract::ws::Message::Text(txt) if txt.contains("file:complete")
-                )
-            });
-            if saw_complete {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < complete_deadline,
-                "timed out waiting for post-burst file:complete"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
         forwarder.abort();
         drop(call_tx);
-        let _ = tokio::time::timeout(Duration::from_secs(2), writer_handle).await;
+        tokio::time::timeout(Duration::from_secs(2), writer_handle).await??;
+
+        let frames: Vec<serde_json::Value> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|msg| match msg {
+                axum::extract::ws::Message::Text(txt) => {
+                    serde_json::from_str(txt).expect("frame JSON")
+                }
+                other => panic!("unexpected non-text frame: {other:?}"),
+            })
+            .collect();
+        let count = |expected: serde_json::Value| frames.iter().filter(|f| **f == expected).count();
+        for (event_type, data) in &critical {
+            assert_eq!(
+                count(serde_json::json!({ "type": event_type, "data": data })),
+                1,
+                "{event_type} must survive the saturated queue"
+            );
+        }
+        assert_eq!(count(serde_json::json!({ "type": "pong" })), 2);
+        for stream in ["group.join_request", "broadcast"] {
+            assert_eq!(
+                count(serde_json::json!({ "type": "resync", "stream": stream })),
+                1,
+                "drops on {stream} must coalesce to one resync"
+            );
+        }
+        assert_eq!(stats.ws_slow_consumer_closes.load(Ordering::Relaxed), 0);
         Ok(())
     }
 }
