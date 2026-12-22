@@ -808,7 +808,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         method: Method::Get,
         path: "/presence/events",
         cli_name: "presence events",
-        description: "Server-Sent Events stream of presence online/offline events",
+        description: "Server-Sent Events stream of presence online/offline and machine-removed events",
         category: "presence",
         request: RequestSpec::None,
     },

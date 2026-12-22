@@ -4809,6 +4809,7 @@ pub(crate) enum DiscoveryCacheEvent {
     MachineUpserted(Box<DiscoveredMachine>),
     MachineRemoved {
         machine_id: identity::MachineId,
+        reason: &'static str,
     },
 }
 
@@ -4932,18 +4933,26 @@ async fn apply_legacy_revocation_records_notifying(
         for record in newly_inserted {
             match &record.subject {
                 revocation::RevokedSubject::Agent(agent_id) => {
-                    if let Some(entry) = discovery_cache.write().await.remove(agent_id) {
-                        let removed_machine = machine_cache.write().await.remove(&entry.machine_id);
-                        if let Some(tx) = discovery_events {
+                    let evicted = {
+                        let mut agents = discovery_cache.write().await;
+                        let entry = agents.remove(agent_id);
+                        if let (Some(_), Some(tx)) = (&entry, discovery_events) {
                             let _ = tx.send(DiscoveryCacheEvent::AgentRemoved {
                                 agent_id: *agent_id,
                                 reason: "revoked",
                             });
-                            if removed_machine.is_some() {
-                                let _ = tx.send(DiscoveryCacheEvent::MachineRemoved {
-                                    machine_id: entry.machine_id,
-                                });
-                            }
+                        }
+                        entry
+                    };
+                    if let Some(entry) = evicted {
+                        let mut machines = machine_cache.write().await;
+                        if let (Some(_), Some(tx)) =
+                            (machines.remove(&entry.machine_id), discovery_events)
+                        {
+                            let _ = tx.send(DiscoveryCacheEvent::MachineRemoved {
+                                machine_id: entry.machine_id,
+                                reason: "revoked",
+                            });
                         }
                     }
                     {
@@ -4965,6 +4974,7 @@ async fn apply_legacy_revocation_records_notifying(
                             if let Some(tx) = discovery_events {
                                 let _ = tx.send(DiscoveryCacheEvent::MachineRemoved {
                                     machine_id: *machine_id,
+                                    reason: "revoked",
                                 });
                             }
                         }
@@ -6108,6 +6118,12 @@ async fn upsert_discovered_agent_notifying(
     let before = cache.get(&agent_id).map(discovery_gate_inputs);
     let mut evicted = false;
     let mut evicted_agent: Option<identity::AgentId> = None;
+    // A stale beat leaves the entry as it is, except that it can move
+    // `last_seen`. That can bring an expired entry back to life, and the
+    // presence bridge must hear of it.
+    let entry_moved = cache.get(&agent_id).is_none_or(|existing| {
+        incoming.announced_at >= existing.announced_at || incoming.last_seen != existing.last_seen
+    });
     match cache.get_mut(&incoming.agent_id) {
         Some(existing) => {
             if incoming.announced_at >= existing.announced_at {
@@ -6247,8 +6263,7 @@ async fn upsert_discovered_agent_notifying(
         }
     }
     let changed = evicted || cache.get(&agent_id).map(discovery_gate_inputs) != before;
-    let snapshot = discovery_events
-        .is_some()
+    let snapshot = (entry_moved && discovery_events.is_some())
         .then(|| cache.get(&agent_id).cloned())
         .flatten();
     // Send under the cache lock: a removal that follows this upsert must also
@@ -6474,8 +6489,18 @@ async fn upsert_discovered_machine_notifying(
     let incoming_addrs = std::mem::take(&mut incoming.addresses);
     sort_discovered_machine(&mut incoming);
     let mut cache = cache.write().await;
-    match cache.get_mut(&incoming.machine_id) {
+    let entry_moved = match cache.get_mut(&incoming.machine_id) {
         Some(existing) => {
+            let newer_or_equal = incoming.announced_at >= existing.announced_at;
+            let last_seen_before = existing.last_seen;
+            // A stale beat can still add addresses and links.
+            let merged_before = (!newer_or_equal).then(|| {
+                (
+                    existing.addresses.clone(),
+                    existing.agent_ids.clone(),
+                    existing.user_ids.clone(),
+                )
+            });
             // A *newer* signed announcement may replace the advertised
             // address set. Same-timestamp replay must not clear ports added
             // by a later PeerConnected observe — `announced_at` on the
@@ -6531,16 +6556,22 @@ async fn upsert_discovered_machine_notifying(
                 push_unique(&mut existing.user_ids, user_id);
             }
             sort_discovered_machine(existing);
+            existing.last_seen != last_seen_before
+                || merged_before.is_none_or(|(addresses, agent_ids, user_ids)| {
+                    existing.addresses != addresses
+                        || existing.agent_ids != agent_ids
+                        || existing.user_ids != user_ids
+                })
         }
         None => {
             for addr in incoming_addrs {
                 observe_discovered_machine_address(&mut incoming.addresses, addr);
             }
             cache.insert(incoming.machine_id, incoming);
+            true
         }
-    }
-    let snapshot = discovery_events
-        .is_some()
+    };
+    let snapshot = (entry_moved && discovery_events.is_some())
         .then(|| cache.get(&machine_id).cloned())
         .flatten();
     if let (Some(tx), Some(entry)) = (discovery_events, snapshot) {
@@ -13689,8 +13720,10 @@ impl Agent {
                 c.retain(|id, m| {
                     let keep = m.last_seen >= cutoff;
                     if !keep {
-                        let _ = discovery_events
-                            .send(DiscoveryCacheEvent::MachineRemoved { machine_id: *id });
+                        let _ = discovery_events.send(DiscoveryCacheEvent::MachineRemoved {
+                            machine_id: *id,
+                            reason: "ttl_expired",
+                        });
                     }
                     keep
                 });
@@ -24622,7 +24655,10 @@ impl Agent {
                     if mcache.remove(&machine_id).is_some() {
                         let _ = self
                             .discovery_event_tx
-                            .send(DiscoveryCacheEvent::MachineRemoved { machine_id });
+                            .send(DiscoveryCacheEvent::MachineRemoved {
+                                machine_id,
+                                reason: "revoked",
+                            });
                     }
                     drop(mcache);
                     // Suppress redial and tear down any live connection to the
@@ -24663,6 +24699,7 @@ impl Agent {
                         .discovery_event_tx
                         .send(DiscoveryCacheEvent::MachineRemoved {
                             machine_id: *machine_id,
+                            reason: "revoked",
                         });
                 }
                 drop(mcache);

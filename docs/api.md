@@ -75,7 +75,7 @@ token (`Authorization: Bearer …`). The token is auto-discovered from
 | GET | `/presence/foaf` | `x0x presence foaf` | FOAF random-walk discovery |
 | GET | `/presence/find/:id` | `x0x presence find` | Find a specific agent by ID via FOAF walk |
 | GET | `/presence/status/:id` | `x0x presence status` | Local cache presence status for an agent |
-| GET | `/presence/events` | `x0x presence events` | SSE presence online/offline stream |
+| GET | `/presence/events` | `x0x presence events` | SSE presence online/offline and machine-removed stream |
 
 ## Gossip messaging
 

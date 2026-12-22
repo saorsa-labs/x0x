@@ -61,7 +61,8 @@ pub(in crate::server) struct DiscoveredAgentQuery {
     /// recently and may not be in cache yet.
     #[serde(default)]
     pub(in crate::server) wait: bool,
-    /// Optional bounded reactive wait window in seconds (1..=300; 0 disables waiting).
+    /// Optional bounded reactive wait window in seconds (clamped to 300;
+    /// 0 disables waiting, also with `wait=true`).
     #[serde(default)]
     pub(in crate::server) wait_secs: Option<u64>,
 }

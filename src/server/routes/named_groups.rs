@@ -4906,7 +4906,6 @@ async fn publish_group_card_to_discovery_inner(
         let subscribed_shards = state.directory_subscriptions.read().await.clone();
         let active_shard_tasks: HashSet<(x0x::groups::ShardKind, u32)> =
             state.directory_tasks.read().await.keys().copied().collect();
-        let mut notify_shards: Vec<(x0x::groups::ShardKind, u32)> = Vec::new();
         {
             let mut cache = state.directory_cache.write().await;
             for (kind, shard, _) in &shards {
@@ -4924,12 +4923,9 @@ async fn publish_group_card_to_discovery_inner(
                 let changed =
                     group_card_change_is_visible(prior.as_ref(), &signed_card, now_millis_u64());
                 if inserted && is_subscribed && changed {
-                    notify_shards.push((*kind, *shard));
+                    emit_group_discovered_event(state, *kind, *shard, &signed_card);
                 }
             }
-        }
-        for (kind, shard) in notify_shards {
-            emit_group_discovered_event(state, kind, shard, &signed_card);
         }
     }
     for (kind, shard, key) in shards {
@@ -5616,6 +5612,8 @@ pub(in crate::server) fn group_card_change_is_visible(
     resigned != *card
 }
 
+/// Call with the `directory_cache` write lock held, so that the events of one
+/// group leave in the order of its cache writes.
 fn emit_group_discovered_event(
     state: &AppState,
     kind: x0x::groups::ShardKind,
@@ -5689,7 +5687,7 @@ pub(in crate::server) async fn handle_directory_message(
                 None
             };
             let now_ms = now_millis_u64();
-            let (prior, shard_verdict) = {
+            let shard_verdict = {
                 let revocation_set = state.agent.revocation_set();
                 let revocations = revocation_set.read().await;
                 let floors = state.delegation_floors.read().await;
@@ -5705,7 +5703,13 @@ pub(in crate::server) async fn handle_directory_message(
                     &revocations,
                     &floors,
                 );
-                (prior, verdict)
+                let replaced = verdict.as_ref().is_ok_and(|v| {
+                    v.replacement == x0x::groups::directory::CardReplacement::Replace
+                });
+                if replaced && group_card_change_is_visible(prior.as_ref(), &card, now_ms) {
+                    emit_group_discovered_event(state, kind, shard, &card);
+                }
+                verdict
             };
             let accepted = match shard_verdict {
                 Ok(verdict) => {
@@ -5716,11 +5720,7 @@ pub(in crate::server) async fn handle_directory_message(
                     false
                 }
             };
-            let changed = group_card_change_is_visible(prior.as_ref(), &card, now_ms);
             if accepted {
-                if changed {
-                    emit_group_discovered_event(state, kind, shard, &card);
-                }
                 // Also update the legacy bridge cache so existing
                 // /groups/discover responses continue to reflect shard
                 // discoveries until D.4 deprecates that path.

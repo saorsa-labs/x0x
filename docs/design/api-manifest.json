@@ -1310,7 +1310,7 @@
     {
       "category": "presence",
       "cli_name": "presence events",
-      "description": "Server-Sent Events stream of presence online/offline events",
+      "description": "Server-Sent Events stream of presence online/offline and machine-removed events",
       "method": "GET",
       "path": "/presence/events",
       "request": {

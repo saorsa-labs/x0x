@@ -311,8 +311,9 @@ pub(super) async fn events_sse(
 
 /// GET /presence/events
 ///
-/// Server-Sent Events stream of presence online/offline events.
-/// Each event is a JSON object: `{"event":"online"|"offline","agent_id":"<hex>"}`.
+/// Server-Sent Events stream of presence transitions. Each event is a JSON
+/// object: `{"event":"online"|"offline","agent_id":"<hex>"}` or
+/// `{"event":"machine_removed","machine_id":"<hex>","reason":"..."}`.
 ///
 /// We derive events from the same discovery cache that powers `/presence/online`
 /// so this stream reflects what local callers actually see as "online".
@@ -363,6 +364,13 @@ pub(super) async fn presence_events(
                                         .data(frame.to_sse_json_string()),
                                 );
                             }
+                        }
+                        Ok(ref frame @ super::push_bridges::PresenceSseFrame::MachineRemoved { .. }) => {
+                            yield Ok::<Event, std::convert::Infallible>(
+                                Event::default()
+                                    .event("presence")
+                                    .data(frame.to_sse_json_string()),
+                            );
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let current: HashMap<String, DiscoveredAgentEntry> =

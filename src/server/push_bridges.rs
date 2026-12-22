@@ -21,6 +21,7 @@ pub(in crate::server) const PRESENCE_ONLINE_EVENT: &str = "presence.online";
 pub(in crate::server) const PRESENCE_OFFLINE_EVENT: &str = "presence.offline";
 pub(in crate::server) const PRESENCE_AGENT_DISCOVERED_EVENT: &str = "presence.agent_discovered";
 pub(in crate::server) const PRESENCE_MACHINE_DISCOVERED_EVENT: &str = "presence.machine_discovered";
+pub(in crate::server) const PRESENCE_MACHINE_REMOVED_EVENT: &str = "presence.machine_removed";
 pub(in crate::server) const SYSTEM_REVOCATION_STATUS_EVENT: &str = "system.revocation_status";
 pub(in crate::server) const IDENTITY_REVOKED_EVENT: &str = "identity.revoked";
 pub(in crate::server) const OWNER_SYNCED_EVENT: &str = "owner.synced";
@@ -42,7 +43,7 @@ const EMIT_YIELD: Duration = Duration::from_millis(1);
 const EMIT_DRAIN_CAP: Duration = Duration::from_millis(50);
 const EMIT_STALL_COOLDOWN: Duration = Duration::from_secs(1);
 
-/// Typed online/offline transition driving `GET /presence/events` SSE.
+/// Typed presence transition driving `GET /presence/events` SSE.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::server) enum PresenceSseFrame {
     Online {
@@ -51,6 +52,10 @@ pub(in crate::server) enum PresenceSseFrame {
     },
     Offline {
         agent_id: String,
+    },
+    MachineRemoved {
+        machine_id: String,
+        reason: &'static str,
     },
 }
 
@@ -69,6 +74,12 @@ impl PresenceSseFrame {
             Self::Offline { agent_id } => serde_json::json!({
                 "event": "offline",
                 "agent_id": agent_id,
+            })
+            .to_string(),
+            Self::MachineRemoved { machine_id, reason } => serde_json::json!({
+                "event": "machine_removed",
+                "machine_id": machine_id,
+                "reason": reason,
             })
             .to_string(),
         }
@@ -216,6 +227,21 @@ impl MachineVisibleKey {
     }
 }
 
+#[derive(Debug, Clone)]
+struct LiveMachineState {
+    last_seen: u64,
+    visible: MachineVisibleKey,
+}
+
+impl LiveMachineState {
+    fn from_machine(machine: &DiscoveredMachine) -> Self {
+        Self {
+            last_seen: machine.last_seen,
+            visible: MachineVisibleKey::from_machine(machine),
+        }
+    }
+}
+
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -287,6 +313,23 @@ fn emit_machine_discovered(state: &AppState, machine: DiscoveredMachine) {
     }
 }
 
+fn emit_machine_removed(state: &AppState, machine_id: MachineId, reason: &'static str) {
+    let machine_hex = hex::encode(machine_id.as_bytes());
+    let _ = state
+        .presence_sse_tx
+        .send(PresenceSseFrame::MachineRemoved {
+            machine_id: machine_hex.clone(),
+            reason,
+        });
+    let _ = state.broadcast_tx.send(SseEvent {
+        event_type: PRESENCE_MACHINE_REMOVED_EVENT.to_string(),
+        data: serde_json::json!({
+            "machine_id": machine_hex,
+            "reason": reason,
+        }),
+    });
+}
+
 /// Subscribes to discovery events and snapshots the current caches before
 /// returning, closing the startup seam between spawn and first worker poll.
 pub(in crate::server) async fn spawn_presence_discovery_bridge(
@@ -296,7 +339,7 @@ pub(in crate::server) async fn spawn_presence_discovery_bridge(
     let discovery_rx = state.agent.subscribe_discovery_events();
     let ttl_secs = state.agent.identity_ttl_secs();
     let mut live_agents: HashMap<AgentId, LiveAgentState> = HashMap::new();
-    let mut known_machines: HashMap<MachineId, MachineVisibleKey> = HashMap::new();
+    let mut known_machines: HashMap<MachineId, LiveMachineState> = HashMap::new();
 
     {
         let cutoff = unix_now_secs().saturating_sub(ttl_secs);
@@ -314,7 +357,7 @@ pub(in crate::server) async fn spawn_presence_discovery_bridge(
         let guard = m_cache.read().await;
         for m in guard.values() {
             if crate::discovery_record_is_live(m.announced_at, m.last_seen, cutoff) {
-                known_machines.insert(m.machine_id, MachineVisibleKey::from_machine(m));
+                known_machines.insert(m.machine_id, LiveMachineState::from_machine(m));
             }
         }
     }
@@ -332,7 +375,7 @@ async fn run_presence_discovery_bridge(
     state: Arc<AppState>,
     mut discovery_rx: broadcast::Receiver<DiscoveryCacheEvent>,
     mut live_agents: HashMap<AgentId, LiveAgentState>,
-    mut known_machines: HashMap<MachineId, MachineVisibleKey>,
+    mut known_machines: HashMap<MachineId, LiveMachineState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let ttl_secs = state.agent.identity_ttl_secs();
@@ -345,8 +388,10 @@ async fn run_presence_discovery_bridge(
 
         let next_expiry_secs = live_agents
             .values()
-            .map(|rec| rec.last_seen.saturating_add(ttl_secs).saturating_add(1))
-            .min();
+            .map(|rec| rec.last_seen)
+            .chain(known_machines.values().map(|rec| rec.last_seen))
+            .min()
+            .map(|last_seen| last_seen.saturating_add(ttl_secs).saturating_add(1));
 
         let expiry_sleep = async {
             match next_expiry_secs {
@@ -410,19 +455,25 @@ async fn run_presence_discovery_bridge(
                             machine.last_seen,
                             cutoff,
                         ) {
-                            let vis = MachineVisibleKey::from_machine(&machine);
-                            let changed = known_machines.get(&machine.machine_id) != Some(&vis);
-                            known_machines.insert(machine.machine_id, vis);
+                            let new_state = LiveMachineState::from_machine(&machine);
+                            let changed = known_machines
+                                .get(&machine.machine_id)
+                                .is_none_or(|prev| prev.visible != new_state.visible);
+                            known_machines.insert(machine.machine_id, new_state);
                             if changed {
                                 emit_machine_discovered(&state, *machine);
                                 pacer.pace(&state.broadcast_tx).await;
                             }
-                        } else {
-                            known_machines.remove(&machine.machine_id);
+                        } else if known_machines.remove(&machine.machine_id).is_some() {
+                            emit_machine_removed(&state, machine.machine_id, "ttl_expired");
+                            pacer.pace(&state.broadcast_tx).await;
                         }
                     }
-                    Ok(DiscoveryCacheEvent::MachineRemoved { machine_id }) => {
-                        known_machines.remove(&machine_id);
+                    Ok(DiscoveryCacheEvent::MachineRemoved { machine_id, reason }) => {
+                        if known_machines.remove(&machine_id).is_some() {
+                            emit_machine_removed(&state, machine_id, reason);
+                            pacer.pace(&state.broadcast_tx).await;
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         tokio::select! {
@@ -469,18 +520,35 @@ async fn run_presence_discovery_bridge(
                     emit_agent_offline(&state, agent_id, reason);
                     pacer.pace(&state.broadcast_tx).await;
                 }
-                let live_machine_ids: std::collections::HashSet<MachineId> = {
+                let mut expired_machines = Vec::new();
+                {
                     let m_cache = state.agent.machine_discovery_cache();
                     let guard = m_cache.read().await;
-                    guard
-                        .values()
-                        .filter(|m| {
-                            crate::discovery_record_is_live(m.announced_at, m.last_seen, cutoff)
-                        })
-                        .map(|m| m.machine_id)
-                        .collect()
-                };
-                known_machines.retain(|id, _| live_machine_ids.contains(id));
+                    known_machines.retain(|machine_id, tracked| {
+                        match guard.get(machine_id) {
+                            Some(cached)
+                                if crate::discovery_record_is_live(
+                                    cached.announced_at,
+                                    cached.last_seen,
+                                    cutoff,
+                                ) =>
+                            {
+                                tracked.last_seen = cached.last_seen;
+                                true
+                            }
+                            _ => {
+                                expired_machines.push((*machine_id, tracked.last_seen));
+                                false
+                            }
+                        }
+                    });
+                }
+                for (machine_id, last_seen) in expired_machines {
+                    let reason =
+                        machine_departure_reason(&state, machine_id, last_seen, cutoff).await;
+                    emit_machine_removed(&state, machine_id, reason);
+                    pacer.pace(&state.broadcast_tx).await;
+                }
             }
         }
     }
@@ -507,11 +575,32 @@ async fn departure_reason(
     }
 }
 
+/// Why a machine left the live set when no `MachineRemoved` event says so.
+async fn machine_departure_reason(
+    state: &AppState,
+    machine_id: MachineId,
+    last_seen: u64,
+    cutoff: u64,
+) -> &'static str {
+    let revoked = {
+        let set = state.agent.revocation_set();
+        let guard = set.read().await;
+        guard.is_machine_revoked(&machine_id)
+    };
+    if revoked {
+        "revoked"
+    } else if last_seen < cutoff {
+        "ttl_expired"
+    } else {
+        "evicted"
+    }
+}
+
 async fn reconcile_after_lag(
     state: &AppState,
     ttl_secs: u64,
     live_agents: &mut HashMap<AgentId, LiveAgentState>,
-    known_machines: &mut HashMap<MachineId, MachineVisibleKey>,
+    known_machines: &mut HashMap<MachineId, LiveMachineState>,
     pacer: &mut EmitPacer,
 ) {
     let cutoff = unix_now_secs().saturating_sub(ttl_secs);
@@ -557,26 +646,37 @@ async fn reconcile_after_lag(
         }
     }
 
-    let current_machines: Vec<DiscoveredMachine> = {
+    let current_machines: HashMap<MachineId, DiscoveredMachine> = {
         let m_cache = state.agent.machine_discovery_cache();
         let guard = m_cache.read().await;
         guard
             .values()
             .filter(|m| crate::discovery_record_is_live(m.announced_at, m.last_seen, cutoff))
-            .cloned()
+            .map(|m| (m.machine_id, m.clone()))
             .collect()
     };
-    let mut next_machines = HashMap::with_capacity(current_machines.len());
-    for machine in current_machines {
-        let vis = MachineVisibleKey::from_machine(&machine);
-        let changed = known_machines.get(&machine.machine_id) != Some(&vis);
-        next_machines.insert(machine.machine_id, vis);
+    let departed: Vec<(MachineId, u64)> = known_machines
+        .iter()
+        .filter(|(id, _)| !current_machines.contains_key(id))
+        .map(|(id, tracked)| (*id, tracked.last_seen))
+        .collect();
+    for (id, last_seen) in departed {
+        known_machines.remove(&id);
+        let reason = machine_departure_reason(state, id, last_seen, cutoff).await;
+        emit_machine_removed(state, id, reason);
+        pacer.pace(&state.broadcast_tx).await;
+    }
+    for (id, machine) in current_machines {
+        let new_state = LiveMachineState::from_machine(&machine);
+        let changed = known_machines
+            .get(&id)
+            .is_none_or(|prev| prev.visible != new_state.visible);
+        known_machines.insert(id, new_state);
         if changed {
             emit_machine_discovered(state, machine);
             pacer.pace(&state.broadcast_tx).await;
         }
     }
-    *known_machines = next_machines;
 }
 
 /// Subscribes to [`RevocationSet`] local events before returning so mutations
@@ -751,11 +851,11 @@ mod tests {
     };
     use crate::server::rider_auth::ActorContext;
     use crate::server::routes::direct::{
-        connect_agent, connect_with_discovery_retry, ConnectAgentRequest,
+        connect_agent, connect_with_discovery_retry, wait_for_dial_target, ConnectAgentRequest,
     };
     use crate::server::routes::discovery::{discovered_agent, DiscoveredAgentQuery};
     use crate::server::routes::named_groups::{
-        group_card_change_is_visible, handle_directory_message,
+        group_card_change_is_visible, handle_directory_message, publish_group_card_to_discovery,
     };
     use crate::server::routes::status::status;
     use crate::server::sse::{events_sse, presence_events, EventsParams};
@@ -1997,24 +2097,29 @@ mod tests {
             }
             let gone = synthetic_peer(200);
             let tracked = HashMap::from([(gone.agent_id, LiveAgentState::from_agent(&gone))]);
+            let tracked_machines = HashMap::from([(
+                gone.machine_id,
+                LiveMachineState::from_machine(&DiscoveredMachine::from_discovered_agent(&gone)),
+            )]);
 
             let mut events = state.broadcast_tx.subscribe();
             let (tx, rx) = broadcast::channel(1);
             for _ in 0..3 {
                 let _ = tx.send(DiscoveryCacheEvent::MachineRemoved {
                     machine_id: MachineId([0xEE; 32]),
+                    reason: "ttl_expired",
                 });
             }
             let _bridge = tokio::spawn(run_presence_discovery_bridge(
                 Arc::clone(&state),
                 rx,
                 tracked,
-                HashMap::new(),
+                tracked_machines,
                 state.shutdown_notify.subscribe(),
             ));
 
             // The channel holds EVENT_CHANNEL_CAPACITY events; this pass emits over twice that.
-            let (mut online, mut machines, mut evicted) = (0, 0, 0);
+            let (mut online, mut machines, mut evicted, mut machines_removed) = (0, 0, 0, 0);
             tokio::time::timeout(Duration::from_secs(20), async {
                 while online < PEERS || machines < PEERS {
                     let event = events.recv().await.expect("the pass must not overflow");
@@ -2025,13 +2130,21 @@ mod tests {
                             assert_eq!(event.data["reason"], "evicted");
                             evicted += 1;
                         }
+                        PRESENCE_MACHINE_REMOVED_EVENT => {
+                            assert_eq!(event.data["reason"], "evicted");
+                            assert_eq!(
+                                event.data["machine_id"],
+                                hex::encode(gone.machine_id.as_bytes())
+                            );
+                            machines_removed += 1;
+                        }
                         _ => {}
                     }
                 }
             })
             .await
             .expect("reconcile finished");
-            assert_eq!(evicted, 1);
+            assert_eq!((evicted, machines_removed), (1, 1));
             let _ = state.shutdown_notify.send(true);
         });
     }
@@ -2209,14 +2322,18 @@ mod tests {
         });
     }
 
-    /// Runs the retry loop with failing first attempts. `during_first` runs
-    /// inside attempt one, after the loop has subscribed.
-    async fn count_connect_attempts(
+    /// Runs the retry loop with a failing first attempt. `during_first` runs
+    /// inside that attempt, after the loop has subscribed and read the route.
+    async fn count_connect_attempts<F, Fut>(
         state: &AppState,
         agent_id: AgentId,
         budget: Duration,
-        during_first: impl Fn(&crate::Agent),
-    ) -> (usize, ConnectOutcome) {
+        during_first: F,
+    ) -> (usize, ConnectOutcome)
+    where
+        F: Fn(Arc<crate::Agent>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let attempts = std::cell::Cell::new(0);
         let outcome = connect_with_discovery_retry(
             &state.agent,
@@ -2225,15 +2342,16 @@ mod tests {
             state.shutdown_notify.subscribe(),
             || {
                 attempts.set(attempts.get() + 1);
-                let first = attempts.get() == 1;
-                if first {
-                    during_first(&state.agent);
+                let first = (attempts.get() == 1).then(|| during_first(Arc::clone(&state.agent)));
+                async move {
+                    match first {
+                        Some(change) => {
+                            change.await;
+                            Ok(ConnectOutcome::NotFound)
+                        }
+                        None => Ok(ConnectOutcome::AlreadyConnected),
+                    }
                 }
-                std::future::ready(Ok(if first {
-                    ConnectOutcome::NotFound
-                } else {
-                    ConnectOutcome::AlreadyConnected
-                }))
             },
         )
         .await
@@ -2243,65 +2361,628 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_retry_wakes_only_for_the_target_or_a_lag() {
+    async fn connect_retry_wakes_only_for_a_route_change() {
         let (state, _dir, _) = build_test_state(60, false).await;
-        let target = synthetic_peer(1);
-        let id = target.agent_id;
-        let long = Duration::from_secs(30);
-        let machine = |agent: &DiscoveredAgent| {
-            DiscoveryCacheEvent::MachineUpserted(Box::new(
-                DiscoveredMachine::from_discovered_agent(agent),
-            ))
-        };
         let retried = (2, ConnectOutcome::AlreadyConnected);
-
-        let got = count_connect_attempts(&state, id, long, |agent| {
-            let _ = agent
-                .discovery_event_tx
-                .send(DiscoveryCacheEvent::AgentUpserted(Box::new(target.clone())));
-        })
-        .await;
-        assert_eq!(got, retried);
-
-        let got = count_connect_attempts(&state, id, long, |agent| {
-            let _ = agent.discovery_event_tx.send(machine(&target));
-        })
-        .await;
-        assert_eq!(got, retried);
-
-        let unrelated = |agent: &crate::Agent, count: usize| {
-            for _ in 0..count {
-                let _ = agent
-                    .discovery_event_tx
-                    .send(DiscoveryCacheEvent::MachineRemoved {
-                        machine_id: MachineId([0xEE; 32]),
-                    });
-            }
+        let silent = (1, ConnectOutcome::NotFound);
+        let long = Duration::from_secs(30);
+        let short = Duration::from_millis(200);
+        let base = synthetic_peer(1);
+        let id = base.agent_id;
+        let fresher = DiscoveredAgent {
+            announced_at: base.announced_at + 1,
+            last_seen: base.last_seen + 1,
+            ..base.clone()
         };
-        let got = count_connect_attempts(&state, id, long, |agent| unrelated(agent, 2_000)).await;
-        assert_eq!(got, retried, "a lag can hide the target");
+        let expired = DiscoveredAgent {
+            announced_at: base.announced_at - 1_000,
+            last_seen: base.last_seen - 1_000,
+            ..base.clone()
+        };
+        let cases = [
+            ("new entry", None, base.clone(), long, &retried),
+            ("heartbeat", Some(&base), fresher.clone(), short, &silent),
+            (
+                "stale replay",
+                Some(&base),
+                DiscoveredAgent {
+                    announced_at: base.announced_at - 1,
+                    last_seen: base.last_seen + 1,
+                    addresses: vec!["203.0.113.9:5483".parse().expect("addr")],
+                    ..base.clone()
+                },
+                short,
+                &silent,
+            ),
+            (
+                "new address",
+                Some(&base),
+                DiscoveredAgent {
+                    addresses: vec!["203.0.113.9:5483".parse().expect("addr")],
+                    ..fresher.clone()
+                },
+                long,
+                &retried,
+            ),
+            (
+                "new machine",
+                Some(&base),
+                DiscoveredAgent {
+                    machine_id: MachineId([0xAB; 32]),
+                    ..fresher.clone()
+                },
+                long,
+                &retried,
+            ),
+            (
+                "expired entry",
+                Some(&expired),
+                base.clone(),
+                long,
+                &retried,
+            ),
+            (
+                "other agent",
+                Some(&base),
+                synthetic_peer(2),
+                short,
+                &silent,
+            ),
+        ];
+        for (name, cached, incoming, budget, expected) in cases {
+            state.agent.identity_discovery_cache().write().await.clear();
+            if let Some(cached) = cached {
+                state
+                    .agent
+                    .insert_discovered_agent_for_testing(cached.clone())
+                    .await;
+            }
+            let got = count_connect_attempts(&state, id, budget, |agent| {
+                let incoming = incoming.clone();
+                async move { agent.insert_discovered_agent_for_testing(incoming).await }
+            })
+            .await;
+            assert_eq!(&got, expected, "{name}");
+        }
 
-        let other = synthetic_peer(2);
-        let got = count_connect_attempts(&state, id, Duration::from_millis(200), |agent| {
-            unrelated(agent, 2);
-            let _ = agent
-                .discovery_event_tx
-                .send(DiscoveryCacheEvent::AgentUpserted(Box::new(other.clone())));
-            let _ = agent.discovery_event_tx.send(machine(&other));
-        })
-        .await;
-        assert_eq!(got, (1, ConnectOutcome::NotFound));
+        for (change, budget, expected) in [(true, long, &retried), (false, short, &silent)] {
+            state.agent.identity_discovery_cache().write().await.clear();
+            state
+                .agent
+                .insert_discovered_agent_for_testing(base.clone())
+                .await;
+            let got = count_connect_attempts(&state, id, budget, |agent| {
+                let moved = DiscoveredAgent {
+                    machine_id: MachineId([0xAB; 32]),
+                    ..fresher.clone()
+                };
+                async move {
+                    if change {
+                        agent.insert_discovered_agent_for_testing(moved).await;
+                    }
+                    for _ in 0..2_000 {
+                        let _ =
+                            agent
+                                .discovery_event_tx
+                                .send(DiscoveryCacheEvent::MachineRemoved {
+                                    machine_id: MachineId([0xEE; 32]),
+                                    reason: "ttl_expired",
+                                });
+                    }
+                }
+            })
+            .await;
+            assert_eq!(&got, expected, "lag, route changed: {change}");
+        }
 
         // `watch::Sender::send` stores nothing without a receiver.
         let _receiver = state.shutdown_notify.subscribe();
         state.shutdown_notify.send(true).expect("signal shutdown");
         let started = std::time::Instant::now();
-        let got = count_connect_attempts(&state, id, long, |_| {}).await;
-        assert_eq!(got, (1, ConnectOutcome::NotFound));
+        let got = count_connect_attempts(&state, id, long, |_| std::future::ready(())).await;
+        assert_eq!(got, silent);
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "a shutdown that came first must end the wait"
         );
+    }
+
+    #[test]
+    fn connect_wait_does_not_dial_after_the_deadline_or_a_shutdown() {
+        run_with_large_stack(async {
+            let (state, _dir, _) = build_test_state(60, false).await;
+            let absent = AgentId([0x61; 32]);
+            let cached = synthetic_peer(0x62);
+            let cached_id = cached.agent_id;
+            state
+                .agent
+                .insert_discovered_agent_for_testing(cached)
+                .await;
+            let shutdown = state.shutdown_notify.subscribe();
+            let now = tokio::time::Instant::now;
+            let budget = Duration::from_millis(100);
+            let long = Duration::from_secs(30);
+
+            let wait = |id, budget: Duration, deadline| {
+                wait_for_dial_target(&state.agent, id, budget, deadline, shutdown.clone())
+            };
+            assert_eq!(
+                wait(absent, budget, now() + budget).await,
+                Some(ConnectOutcome::NotFound)
+            );
+            assert_eq!(
+                wait(cached_id, budget, now()).await,
+                Some(ConnectOutcome::Unreachable),
+                "found, but the deadline has passed"
+            );
+            assert_eq!(wait(cached_id, long, now() + long).await, None);
+
+            let request = tokio::spawn(post_connect(Arc::clone(&state), absent, 30));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!request.is_finished());
+            state.shutdown_notify.send(true).expect("signal shutdown");
+            let body = tokio::time::timeout(Duration::from_secs(5), request)
+                .await
+                .expect("a shutdown ends the wait")
+                .expect("connect task");
+            assert_eq!(body["outcome"], "NotFound", "{body}");
+            assert_eq!(
+                wait(cached_id, long, now() + long).await,
+                Some(ConnectOutcome::Unreachable),
+                "a stopping daemon starts no dial"
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn a_stale_beat_is_announced_only_when_it_moves_the_entry() {
+        let (state, _dir, _) = build_test_state(60, false).await;
+        let peer = synthetic_peer(1);
+        state
+            .agent
+            .insert_discovered_agent_for_testing(peer.clone())
+            .await;
+        let mut rx = state.agent.subscribe_discovery_events();
+        let stale = DiscoveredAgent {
+            announced_at: peer.announced_at - 1,
+            self_name: Some("old".to_string()),
+            ..peer.clone()
+        };
+        state
+            .agent
+            .insert_discovered_agent_for_testing(stale.clone())
+            .await;
+        assert!(rx.try_recv().is_err(), "an ignored replay must be silent");
+
+        // Only the refreshed `last_seen` is new; the bridge needs it for an
+        // entry that had expired.
+        state
+            .agent
+            .insert_discovered_agent_for_testing(DiscoveredAgent {
+                last_seen: peer.last_seen + 1,
+                ..stale
+            })
+            .await;
+        match (rx.try_recv(), rx.try_recv()) {
+            (
+                Ok(DiscoveryCacheEvent::MachineUpserted(machine)),
+                Ok(DiscoveryCacheEvent::AgentUpserted(agent)),
+            ) => {
+                assert_eq!(machine.last_seen, peer.last_seen + 1);
+                assert_eq!(agent.last_seen, peer.last_seen + 1);
+                assert_eq!(agent.self_name, None);
+            }
+            other => panic!("expected both refreshes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn machine_eviction_pushes_machine_removed_to_both_streams_once() {
+        run_with_large_stack(async {
+            let (state, _dir, _) = build_test_state(60, false).await;
+            let mut events = state.broadcast_tx.subscribe();
+            let mut presence = presence_events(State(Arc::clone(&state)))
+                .await
+                .into_response()
+                .into_body()
+                .into_data_stream();
+            let _bridge = spawn_presence_discovery_bridge(
+                Arc::clone(&state),
+                state.shutdown_notify.subscribe(),
+            )
+            .await;
+            let peer = synthetic_peer(7);
+            let machine_id = peer.machine_id;
+            state.agent.insert_discovered_agent_for_testing(peer).await;
+            next_event(&mut events, PRESENCE_ONLINE_EVENT).await;
+            for _ in 0..2 {
+                state
+                    .agent
+                    .evict_revoked_subject(&RevokedSubject::Machine(machine_id))
+                    .await;
+            }
+            let removed = next_event(&mut events, PRESENCE_MACHINE_REMOVED_EVENT).await;
+            let expected = serde_json::json!({
+                "machine_id": hex::encode(machine_id.as_bytes()),
+                "reason": "revoked",
+            });
+            assert_eq!(removed.data, expected);
+            let frame =
+                read_sse_until(&mut presence, "machine_removed", Duration::from_secs(2)).await;
+            assert!(frame.contains("\"reason\":\"revoked\""), "{frame}");
+            next_event(&mut events, PRESENCE_OFFLINE_EVENT).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            while let Ok(event) = events.try_recv() {
+                assert_ne!(event.event_type, PRESENCE_MACHINE_REMOVED_EVENT);
+            }
+            let _ = state.shutdown_notify.send(true);
+        });
+    }
+
+    /// No agent is tracked, so only the machine's own deadline can wake the
+    /// bridge.
+    #[test]
+    fn a_machine_without_an_agent_expires_with_a_push() {
+        run_with_large_stack(async {
+            let (state, _dir, _) = build_test_state(1, false).await;
+            let mut events = state.broadcast_tx.subscribe();
+            let _bridge = spawn_presence_discovery_bridge(
+                Arc::clone(&state),
+                state.shutdown_notify.subscribe(),
+            )
+            .await;
+            let machine = DiscoveredMachine::from_discovered_agent(&synthetic_peer(8));
+            let machine_hex = hex::encode(machine.machine_id.as_bytes());
+            crate::upsert_discovered_machine_notifying(
+                &state.agent.machine_discovery_cache(),
+                Some(&state.agent.discovery_event_tx),
+                machine,
+            )
+            .await;
+            next_event(&mut events, PRESENCE_MACHINE_DISCOVERED_EVENT).await;
+            let removed = next_event(&mut events, PRESENCE_MACHINE_REMOVED_EVENT).await;
+            assert_eq!(
+                removed.data,
+                serde_json::json!({"machine_id": machine_hex, "reason": "ttl_expired"})
+            );
+            let _ = state.shutdown_notify.send(true);
+        });
+    }
+
+    async fn post_owner_route(
+        state: &Arc<AppState>,
+        path: &str,
+        body: serde_json::Value,
+    ) -> serde_json::Value {
+        use tower::ServiceExt as _;
+        let app = axum::Router::new()
+            .route(
+                "/owner/agents/issue",
+                axum::routing::post(crate::server::routes::owner_agents_issue),
+            )
+            .route(
+                "/owner/riders",
+                axum::routing::post(crate::server::routes::owner_riders_issue),
+            )
+            .layer(axum::Extension(ActorContext::Owner { durable: true }))
+            .with_state(Arc::clone(state));
+        let request = axum::http::Request::post(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("owner request");
+        let response = app.oneshot(request).await.expect("owner response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("owner body");
+        let body = serde_json::from_slice(&bytes).expect("owner json");
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        body
+    }
+
+    /// Starts the production pass loop. It is subscribed to the generation on
+    /// return, and its own tick is 60 seconds away, so only a kick runs a pass.
+    async fn spawn_sync_passes(
+        state: &AppState,
+        sync: &Arc<OwnerSyncService>,
+    ) -> tokio::task::JoinHandle<()> {
+        let sync = Arc::clone(sync);
+        let shutdown_rx = state.shutdown_notify.subscribe();
+        let mut passes = Box::pin(async move { sync.spawn_periodic(shutdown_rx).await });
+        assert!(futures::poll!(passes.as_mut()).is_pending());
+        tokio::spawn(passes)
+    }
+
+    fn issue_rider_agent_body(agent: &AgentKeypair) -> serde_json::Value {
+        serde_json::json!({
+            "agent_public_key": hex::encode(agent.public_key().as_bytes()),
+            "mode": "rider",
+        })
+    }
+
+    #[test]
+    fn owner_agents_issue_kicks_a_pass_that_pushes_owner_synced() {
+        run_with_large_stack(async {
+            let (state, _dir, _) = build_test_state(60, true).await;
+            let sync = Arc::clone(state.owner_sync.as_ref().expect("owner_sync configured"));
+            let mut events = state.broadcast_tx.subscribe();
+            let _bridge = spawn_owner_sync_bridge(
+                Arc::clone(&state),
+                Arc::clone(&sync),
+                state.shutdown_notify.subscribe(),
+            )
+            .await;
+            let _passes = spawn_sync_passes(&state, &sync).await;
+            let agent = AgentKeypair::generate().expect("sub-agent");
+            post_owner_route(
+                &state,
+                "/owner/agents/issue",
+                issue_rider_agent_body(&agent),
+            )
+            .await;
+            await_owner_synced(&mut events, "agents").await;
+            let _ = state.shutdown_notify.send(true);
+        });
+    }
+
+    #[test]
+    fn owner_riders_issue_kicks_a_pass_that_pushes_owner_synced() {
+        run_with_large_stack(async {
+            let (state, _dir, _) = build_test_state(60, true).await;
+            let sync = Arc::clone(state.owner_sync.as_ref().expect("owner_sync configured"));
+            let agent = AgentKeypair::generate().expect("sub-agent");
+            // No pass runs yet, so the journal line stays unpublished until the
+            // rider route kicks one.
+            post_owner_route(
+                &state,
+                "/owner/agents/issue",
+                issue_rider_agent_body(&agent),
+            )
+            .await;
+            let mut events = state.broadcast_tx.subscribe();
+            let _bridge = spawn_owner_sync_bridge(
+                Arc::clone(&state),
+                Arc::clone(&sync),
+                state.shutdown_notify.subscribe(),
+            )
+            .await;
+            let _passes = spawn_sync_passes(&state, &sync).await;
+            tokio::time::sleep(OWNER_SYNC_COALESCE_WINDOW * 3).await;
+            assert!(events.try_recv().is_err(), "nothing kicked a pass yet");
+
+            let (payload_b64, signature) = crate::groups::public_message::sign_rider_delegation(
+                &agent,
+                &hex::encode(state.agent.agent_id().as_bytes()),
+                &[],
+                unix_now_secs() + 60,
+            )
+            .expect("sign delegation");
+            post_owner_route(
+                &state,
+                "/owner/riders",
+                serde_json::json!({
+                    "sub_agent_id": hex::encode(agent.agent_id().as_bytes()),
+                    "delegation": {"payload_b64": payload_b64, "signature": signature},
+                }),
+            )
+            .await;
+            await_owner_synced(&mut events, "agents").await;
+            let _ = state.shutdown_notify.send(true);
+        });
+    }
+
+    async fn await_owner_synced(events: &mut broadcast::Receiver<SseEvent>, register: &str) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let event = events.recv().await.expect("broadcast event");
+                if event.event_type == OWNER_SYNCED_EVENT
+                    && event.data["registers"]
+                        .as_array()
+                        .expect("registers array")
+                        .iter()
+                        .any(|r| r == register)
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for owner.synced");
+    }
+
+    /// The machine was never enrolled, so the tombstone is the only write.
+    #[test]
+    fn an_unenroll_tombstone_alone_pushes_owner_synced() {
+        run_with_large_stack(async {
+            let (state, _dir, _) = build_test_state(60, true).await;
+            let sync = Arc::clone(state.owner_sync.as_ref().expect("owner_sync configured"));
+            let mut events = state.broadcast_tx.subscribe();
+            let _bridge = spawn_owner_sync_bridge(
+                Arc::clone(&state),
+                Arc::clone(&sync),
+                state.shutdown_notify.subscribe(),
+            )
+            .await;
+            let removed = sync
+                .store()
+                .unenroll(&MachineId([0x71; 32]))
+                .await
+                .expect("unenroll");
+            assert!(!removed, "no device row");
+            let event = next_event(&mut events, OWNER_SYNCED_EVENT).await;
+            assert_eq!(event.data["registers"], serde_json::json!(["devices"]));
+            let _ = state.shutdown_notify.send(true);
+        });
+    }
+
+    async fn subscribe_id_shard(state: &AppState, group_id: &str) {
+        state
+            .directory_subscriptions
+            .write()
+            .await
+            .add(SubscriptionRecord {
+                kind: ShardKind::Id,
+                shard: shard_of(ShardKind::Id, group_id),
+                key: Some(group_id.to_string()),
+                subscribed_at: unix_now_ms(),
+            });
+    }
+
+    #[test]
+    fn publishing_a_local_card_pushes_group_discovered_only_for_a_subscribed_shard() {
+        run_with_large_stack(async {
+            let (state, _dir, _) = build_test_state(60, false).await;
+            let mut events = state.broadcast_tx.subscribe();
+            let mut groups = Vec::new();
+            for tag in [b"push-a", b"push-b"] {
+                groups.push(
+                    crate::server::sse::tests::install_request_access_group(
+                        &state, tag, "builders", false,
+                    )
+                    .await,
+                );
+            }
+            let [unsubscribed, subscribed] = groups.as_slice() else {
+                panic!("two groups");
+            };
+            assert_ne!(
+                shard_of(ShardKind::Id, unsubscribed),
+                shard_of(ShardKind::Id, subscribed)
+            );
+            subscribe_id_shard(&state, subscribed).await;
+
+            publish_group_card_to_discovery(&state, unsubscribed).await;
+            publish_group_card_to_discovery(&state, subscribed).await;
+            publish_group_card_to_discovery(&state, subscribed).await;
+            let mut seen = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if event.event_type == GROUP_DISCOVERED_EVENT {
+                    seen.push((
+                        event.data["group_id"]
+                            .as_str()
+                            .expect("group id")
+                            .to_string(),
+                        event.data["shard_kind"].as_str().expect("kind").to_string(),
+                    ));
+                }
+            }
+            assert_eq!(seen, [(subscribed.clone(), "id".to_string())]);
+        });
+    }
+
+    #[test]
+    fn webhook_selectors_deliver_their_own_push_events() {
+        run_with_large_stack(async {
+            let (state, dir, _) = build_test_state(60, true).await;
+            let sync = Arc::clone(state.owner_sync.as_ref().expect("owner_sync configured"));
+            let (tx, mut posts) = tokio::sync::mpsc::unbounded_channel::<WebhookPostBody>();
+            let app = axum::Router::new().route(
+                "/hook",
+                axum::routing::post(move |Json(payload): Json<WebhookPostBody>| {
+                    let tx = tx.clone();
+                    async move {
+                        let _ = tx.send(payload);
+                        StatusCode::OK
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind webhook sink");
+            let port = listener.local_addr().expect("hook addr").port();
+            let _server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let webhook = ["identity", "presence", "owner", "group.discovered"]
+                .into_iter()
+                .map(|selector| WebhookConfig {
+                    name: selector.to_string(),
+                    url: format!("http://127.0.0.1:{port}/hook"),
+                    events: vec![selector.to_string()],
+                    fast_window_ms: 10,
+                    batch_window_ms: 20,
+                    max_per_hour: 100,
+                    max_per_day: 1000,
+                    body_mode: WebhookBodyMode::Full,
+                    allow_insecure_loopback_for_test: true,
+                    ..WebhookConfig::default()
+                })
+                .collect();
+            let service =
+                WebhookService::new(&NotifyConfig { webhook }, dir.path()).expect("webhooks");
+            service.start(Arc::clone(&state)).await;
+            let shutdown = || state.shutdown_notify.subscribe();
+            let _presence = spawn_presence_discovery_bridge(Arc::clone(&state), shutdown()).await;
+            let _revocation = spawn_revocation_bridge(Arc::clone(&state), shutdown()).await;
+            let _owner =
+                spawn_owner_sync_bridge(Arc::clone(&state), Arc::clone(&sync), shutdown()).await;
+
+            let peer = synthetic_peer(7);
+            let machine_id = peer.machine_id;
+            state.agent.insert_discovered_agent_for_testing(peer).await;
+            state
+                .agent
+                .evict_revoked_subject(&RevokedSubject::Machine(machine_id))
+                .await;
+            let revoked = AgentKeypair::generate().expect("revoked agent");
+            let record = RevocationRecord::sign(
+                RevokedSubject::Agent(revoked.agent_id()),
+                revoked.public_key(),
+                revoked.secret_key(),
+                unix_now_secs(),
+                None,
+            )
+            .expect("sign revocation");
+            assert!(state
+                .agent
+                .revocation_set()
+                .write()
+                .await
+                .verify_and_insert(record, None)
+                .expect("insert revocation"));
+            sync.store()
+                .unenroll(&MachineId([0x71; 32]))
+                .await
+                .expect("tombstone");
+            let group_id = crate::server::sse::tests::install_request_access_group(
+                &state,
+                b"hook-group",
+                "builders",
+                false,
+            )
+            .await;
+            subscribe_id_shard(&state, &group_id).await;
+            publish_group_card_to_discovery(&state, &group_id).await;
+
+            let expected: BTreeSet<(String, String)> = [
+                ("identity", IDENTITY_REVOKED_EVENT),
+                ("presence", PRESENCE_AGENT_DISCOVERED_EVENT),
+                ("presence", PRESENCE_MACHINE_DISCOVERED_EVENT),
+                ("presence", PRESENCE_ONLINE_EVENT),
+                ("presence", PRESENCE_OFFLINE_EVENT),
+                ("presence", PRESENCE_MACHINE_REMOVED_EVENT),
+                ("owner", OWNER_SYNCED_EVENT),
+                ("group.discovered", GROUP_DISCOVERED_EVENT),
+            ]
+            .into_iter()
+            .map(|(hook, kind)| (hook.to_string(), kind.to_string()))
+            .collect();
+            let mut seen = BTreeSet::new();
+            let done = tokio::time::timeout(Duration::from_secs(20), async {
+                while seen != expected {
+                    let post = posts.recv().await.expect("webhook post");
+                    for item in post.items {
+                        let got = (post.webhook.clone(), item.kind);
+                        assert!(expected.contains(&got), "unexpected delivery: {got:?}");
+                        seen.insert(got);
+                    }
+                }
+            })
+            .await;
+            assert!(done.is_ok(), "delivered only {seen:?}");
+            service.shutdown_and_wait().await;
+            let _ = state.shutdown_notify.send(true);
+        });
     }
 
     #[tokio::test]
