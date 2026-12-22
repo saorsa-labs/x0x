@@ -1,7 +1,173 @@
 //! `x0x history …` — ADR-0023 durable-history commands.
 
-use crate::cli::{DaemonClient, NewerOperation};
+use crate::cli::{print_value, DaemonClient, NewerOperation, OutputFormat};
 use anyhow::Result;
+use base64::Engine;
+use std::collections::HashMap;
+
+pub(crate) fn pending_approval_text(recipient_label: Option<&str>) -> String {
+    match recipient_label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(friend) => format!("waiting for {friend} to approve"),
+        None => "waiting for the recipient to approve".to_string(),
+    }
+}
+
+fn has_pending_approval_row(value: &serde_json::Value) -> bool {
+    let row_pending = |row: &serde_json::Value| {
+        row.get("delivery_state").and_then(|v| v.as_str()) == Some("pending_approval")
+    };
+    if value.get("record").is_some_and(row_pending) {
+        return true;
+    }
+    value
+        .get("records")
+        .and_then(|v| v.as_array())
+        .is_some_and(|rows| rows.iter().any(row_pending))
+}
+
+fn rewrite_row_pending_approval(
+    row: &mut serde_json::Value,
+    contact_labels: &HashMap<String, String>,
+) {
+    let is_pending = row.get("delivery_state").and_then(|v| v.as_str()) == Some("pending_approval");
+    if !is_pending {
+        return;
+    }
+    let recipient_label = row
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.strip_prefix("dm:"))
+        .and_then(|agent| contact_labels.get(&agent.to_ascii_lowercase()))
+        .map(String::as_str);
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert(
+            "delivery_state".to_string(),
+            serde_json::Value::String(pending_approval_text(recipient_label)),
+        );
+    }
+}
+
+pub(crate) fn format_history_delivery_states_for_text(
+    value: &serde_json::Value,
+    contact_labels: &HashMap<String, String>,
+) -> serde_json::Value {
+    let mut out = value.clone();
+    if let Some(record) = out.get_mut("record") {
+        rewrite_row_pending_approval(record, contact_labels);
+    }
+    if let Some(records) = out.get_mut("records").and_then(|v| v.as_array_mut()) {
+        for row in records {
+            rewrite_row_pending_approval(row, contact_labels);
+        }
+    }
+    out
+}
+
+pub(crate) async fn load_contact_labels(client: &DaemonClient) -> HashMap<String, String> {
+    let Ok(resp) = client.get("/contacts").await else {
+        return HashMap::new();
+    };
+    resp.get("contacts")
+        .and_then(|v| v.as_array())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|c| {
+                    let agent = c.get("agent_id")?.as_str()?.to_ascii_lowercase();
+                    let label = c.get("label")?.as_str()?.trim();
+                    if label.is_empty() {
+                        None
+                    } else {
+                        Some((agent, label.to_string()))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Escape control characters and Unicode line/paragraph separators so decoded
+/// payloads stay single-line and safe for terminal output.
+fn escape_control_chars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Decode a base64 history payload for human (`OutputFormat::Text`) output.
+///
+/// Valid UTF-8 is returned readably with control characters escaped; non-UTF-8
+/// binary payloads keep their base64 representation with a byte count prefix;
+/// malformed base64 falls back safely with control characters escaped.
+pub(crate) fn decode_history_payload_for_text(b64: &str) -> String {
+    match base64::engine::general_purpose::STANDARD.decode(b64) {
+        Ok(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(text) => escape_control_chars(text),
+            Err(_) => format!(
+                "[binary {} bytes] {}",
+                bytes.len(),
+                escape_control_chars(b64)
+            ),
+        },
+        Err(_) => escape_control_chars(b64),
+    }
+}
+
+fn decode_record_payload(record: &mut serde_json::Value) {
+    if let Some(obj) = record.as_object_mut() {
+        if let Some(raw) = obj.get("payload").and_then(|v| v.as_str()) {
+            let decoded = decode_history_payload_for_text(raw);
+            obj.insert("payload".to_string(), serde_json::Value::String(decoded));
+        }
+    }
+}
+
+/// Transform a history API response for human (`OutputFormat::Text`) display by
+/// decoding `payload` fields in `records` (`list`/`search`) or `record`
+/// (`message`).
+pub(crate) fn format_history_response_for_text(resp: &serde_json::Value) -> serde_json::Value {
+    let mut out = resp.clone();
+    if let Some(records) = out.get_mut("records").and_then(|v| v.as_array_mut()) {
+        for record in records {
+            decode_record_payload(record);
+        }
+    }
+    if let Some(record) = out.get_mut("record") {
+        if record.is_object() {
+            decode_record_payload(record);
+        }
+    }
+    out
+}
+
+async fn run_history_query(
+    client: &DaemonClient,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<()> {
+    client.ensure_running().await?;
+    let resp = client.get_query(path, query).await?;
+    match client.format() {
+        OutputFormat::Json => print_value(OutputFormat::Json, &resp),
+        OutputFormat::Text => {
+            let decoded = format_history_response_for_text(&resp);
+            if has_pending_approval_row(&decoded) {
+                let labels = load_contact_labels(client).await;
+                let rendered = format_history_delivery_states_for_text(&decoded, &labels);
+                print_value(OutputFormat::Text, &rendered);
+            } else {
+                print_value(OutputFormat::Text, &decoded);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Build the shared `(key, value)` query list for list/search.
 ///
@@ -51,7 +217,7 @@ pub async fn list(
     let lim = limit.map(|v| v.to_string());
     let before = before_id.map(|v| v.to_string());
     let q = common_query(Some(scope), &since, &until, &lim, &before);
-    client.run_get_query("/history", &q).await
+    run_history_query(client, "/history", &q).await
 }
 
 /// `x0x history message` — GET /history/message/:msg_id
@@ -63,9 +229,7 @@ pub async fn message(client: &DaemonClient, msg_id: &str, scope: Option<&str>) -
     if let Some(scope) = scope {
         q.push(("scope", scope));
     }
-    client
-        .run_get_query(&format!("/history/message/{msg_id}"), &q)
-        .await
+    run_history_query(client, &format!("/history/message/{msg_id}"), &q).await
 }
 
 /// `x0x history search` — GET /history/search
@@ -91,7 +255,7 @@ pub async fn search(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    client.run_get_query("/history/search", &q).await
+    run_history_query(client, "/history/search", &q).await
 }
 
 /// Split `x0x history search`'s positionals into `(scope, needle)`.
@@ -437,6 +601,239 @@ mod tests {
         assert_eq!(
             retain_body(Some(5), Some(50)),
             serde_json::json!({ "max_rows": 5, "budget_ms": 50 })
+        );
+    }
+
+    #[test]
+    fn pending_approval_formats_plain_english_in_text_without_mutating_json() {
+        let friend_hex = "aa".repeat(32);
+        let unknown_hex = "bb".repeat(32);
+        let hello_b64 = base64::engine::general_purpose::STANDARD.encode("hello Alice");
+        let mut labels = HashMap::new();
+        labels.insert(friend_hex.clone(), "Alice".to_string());
+
+        let raw = serde_json::json!({
+            "ok": true,
+            "records": [
+                {
+                    "scope": format!("dm:{friend_hex}"),
+                    "delivery_state": "pending_approval",
+                    "payload": hello_b64
+                },
+                {
+                    "scope": format!("dm:{unknown_hex}"),
+                    "delivery_state": "pending_approval"
+                },
+                {
+                    "scope": format!("dm:{friend_hex}"),
+                    "delivery_state": "failed"
+                }
+            ]
+        });
+        let decoded = format_history_response_for_text(&raw);
+        let formatted = format_history_delivery_states_for_text(&decoded, &labels);
+        assert_eq!(formatted["records"][0]["payload"], "hello Alice");
+        assert_eq!(
+            formatted["records"][0]["delivery_state"],
+            "waiting for Alice to approve"
+        );
+        assert_eq!(
+            formatted["records"][1]["delivery_state"],
+            "waiting for the recipient to approve"
+        );
+        assert_eq!(formatted["records"][2]["delivery_state"], "failed");
+        assert_eq!(
+            raw["records"][0]["delivery_state"], "pending_approval",
+            "source JSON must keep machine value"
+        );
+        assert_eq!(
+            raw["records"][0]["payload"], hello_b64,
+            "source JSON must keep raw base64 payload"
+        );
+    }
+
+    #[test]
+    fn decode_history_payload_for_text_handles_utf8_controls_binary_and_invalid() {
+        let std_b64 = base64::engine::general_purpose::STANDARD;
+
+        let plain = std_b64.encode("hello world! café 🚀");
+        assert_eq!(
+            decode_history_payload_for_text(&plain),
+            "hello world! café 🚀"
+        );
+
+        let with_controls = std_b64.encode("line1\nline2\r\ttab\x1b[31mred\0\u{009b}\u{2028}end");
+        let rendered = decode_history_payload_for_text(&with_controls);
+        assert_eq!(
+            rendered,
+            r"line1\nline2\r\ttab\u{1b}[31mred\u{0}\u{9b}\u{2028}end"
+        );
+        assert!(
+            !rendered
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+            "{rendered:?}"
+        );
+
+        let raw_bin = [0xff_u8, 0xfe, 0x00, 0x01];
+        let bin_b64 = std_b64.encode(raw_bin);
+        assert_eq!(
+            decode_history_payload_for_text(&bin_b64),
+            format!("[binary 4 bytes] {bin_b64}")
+        );
+
+        assert_eq!(decode_history_payload_for_text(""), "");
+        assert_eq!(
+            decode_history_payload_for_text("!!!not-b64\n"),
+            r"!!!not-b64\n"
+        );
+    }
+
+    #[test]
+    fn format_history_response_for_text_decodes_records_and_single_record() {
+        let std_b64 = base64::engine::general_purpose::STANDARD;
+        let hello_b64 = std_b64.encode("hello peer");
+        let bin_b64 = std_b64.encode([0x80_u8, 0x81]);
+
+        let list_resp = serde_json::json!({
+            "ok": true,
+            "count": 2,
+            "next_before_id": 10,
+            "records": [
+                {
+                    "id": 11,
+                    "msg_id": "aa",
+                    "scope": "dm:peer",
+                    "author_agent": "bb",
+                    "delivery_state": "delivered",
+                    "payload": hello_b64,
+                },
+                {
+                    "id": 10,
+                    "msg_id": "cc",
+                    "scope": "dm:peer",
+                    "payload": bin_b64,
+                },
+            ],
+        });
+        let text_list = format_history_response_for_text(&list_resp);
+        assert_eq!(text_list["ok"], true);
+        assert_eq!(text_list["count"], 2);
+        assert_eq!(text_list["next_before_id"], 10);
+        assert_eq!(text_list["records"][0]["id"], 11);
+        assert_eq!(text_list["records"][0]["msg_id"], "aa");
+        assert_eq!(text_list["records"][0]["scope"], "dm:peer");
+        assert_eq!(text_list["records"][0]["author_agent"], "bb");
+        assert_eq!(text_list["records"][0]["delivery_state"], "delivered");
+        assert_eq!(text_list["records"][0]["payload"], "hello peer");
+        assert_eq!(
+            text_list["records"][1]["payload"],
+            format!("[binary 2 bytes] {bin_b64}")
+        );
+        // Original response (used for --json) stays unchanged.
+        assert_eq!(list_resp["records"][0]["payload"], hello_b64);
+
+        let msg_resp = serde_json::json!({
+            "ok": true,
+            "record": {
+                "id": 12,
+                "msg_id": "dd",
+                "payload": hello_b64,
+            }
+        });
+        let text_msg = format_history_response_for_text(&msg_resp);
+        assert_eq!(text_msg["record"]["id"], 12);
+        assert_eq!(text_msg["record"]["msg_id"], "dd");
+        assert_eq!(text_msg["record"]["payload"], "hello peer");
+        assert_eq!(msg_resp["record"]["payload"], hello_b64);
+
+        // Dump-request synthetic response passes through untouched.
+        let dump = serde_json::json!({ "ok": true });
+        assert_eq!(format_history_response_for_text(&dump), dump);
+    }
+
+    #[tokio::test]
+    async fn history_list_and_message_work_in_text_and_json_modes() {
+        use axum::extract::{Path, Query, State};
+        use std::sync::{Arc, Mutex};
+
+        type Seen = Arc<Mutex<Vec<(String, String)>>>;
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let hello_b64 = base64::engine::general_purpose::STANDARD.encode("hi there");
+        let list_payload = hello_b64.clone();
+        let msg_payload = hello_b64.clone();
+
+        let router = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({ "ok": true })) }),
+            )
+            .route(
+                "/history",
+                axum::routing::get(
+                    move |State(seen): State<Seen>,
+                          Query(params): Query<std::collections::HashMap<String, String>>| {
+                        let list_payload = list_payload.clone();
+                        async move {
+                            seen.lock().expect("lock").push((
+                                "/history".to_string(),
+                                params.get("scope").cloned().unwrap_or_default(),
+                            ));
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "count": 1,
+                                "records": [{ "id": 1, "msg_id": "aa", "payload": list_payload }],
+                            }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/history/message/:msg_id",
+                axum::routing::get(
+                    move |State(seen): State<Seen>, Path(id): Path<String>| {
+                        let msg_payload = msg_payload.clone();
+                        async move {
+                            seen.lock()
+                                .expect("lock")
+                                .push(("/history/message".to_string(), id));
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "record": { "id": 1, "msg_id": "aa", "payload": msg_payload },
+                            }))
+                        }
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&seen));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("loopback address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let addr_str = addr.to_string();
+
+        for format in [OutputFormat::Text, OutputFormat::Json] {
+            let client = DaemonClient::new(None, Some(&addr_str), format).expect("client");
+            list(&client, "dm:peer", None, None, Some(10), None)
+                .await
+                .expect("history list");
+            message(&client, "aa", None).await.expect("history message");
+        }
+        server.abort();
+
+        let recorded = seen.lock().expect("lock").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("/history".to_string(), "dm:peer".to_string()),
+                ("/history/message".to_string(), "aa".to_string()),
+                ("/history".to_string(), "dm:peer".to_string()),
+                ("/history/message".to_string(), "aa".to_string()),
+            ]
         );
     }
 }

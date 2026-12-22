@@ -3112,7 +3112,7 @@ async fn d20_g2_legacy_json_migration_once_and_crash_before_rename() {
     );
     legacy_ledger.record(
         failed_rid,
-        DirectSendTerminal::Failed("recipient_rejected".to_string()),
+        DirectSendTerminal::failed("recipient_rejected"),
         digest_of(b"failed bytes"),
         wall_now,
     );
@@ -4013,6 +4013,74 @@ async fn issue2454_cancelled_queued_send_reads_failed_in_history() {
     assert_eq!(
         issue2454_state_until(&history, msg_id, DmDeliveryState::Delivered).await,
         Some(DmDeliveryState::Delivered)
+    );
+}
+
+#[tokio::test]
+async fn queued_pending_approval_outbox_records_pending_approval_and_late_ack_delivers() {
+    use crate::history::DmDeliveryState;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("order-pending-approval", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    outbox.mirror_outcomes_to(history.clone());
+    outbox
+        .enqueue(
+            obligation("order-pending-approval", peer, NOW + 60_000),
+            no_record(),
+        )
+        .await;
+    let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+        reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+    })]);
+    outbox.step(at(NOW, 0), &pinned, &transport).await;
+    let receipt = status(&outbox, peer, &rid).await;
+    assert_eq!(receipt.status, "failed");
+    assert_eq!(receipt.error.as_deref(), Some("recipient_rejected"));
+    assert_eq!(
+        receipt.reason.as_deref(),
+        Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+    );
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::PendingApproval).await,
+        Some(DmDeliveryState::PendingApproval)
+    );
+    assert!(outbox.settle_late_ack(&rid, &peer, &peer_machine()).await);
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Delivered).await,
+        Some(DmDeliveryState::Delivered)
+    );
+}
+
+#[tokio::test]
+async fn other_recipient_rejected_reasons_stay_failed_in_history() {
+    use crate::history::DmDeliveryState;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("order-unverified-reject", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    outbox.mirror_outcomes_to(history.clone());
+    outbox
+        .enqueue(
+            obligation("order-unverified-reject", peer, NOW + 60_000),
+            no_record(),
+        )
+        .await;
+    let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+        reason: "reject_unverified_sender".to_string(),
+    })]);
+    outbox.step(at(NOW, 0), &unknown, &transport).await;
+    let receipt = status(&outbox, peer, &rid).await;
+    assert_eq!(receipt.status, "failed");
+    assert_eq!(receipt.error.as_deref(), Some("recipient_rejected"));
+    assert_eq!(receipt.reason.as_deref(), Some("reject_unverified_sender"));
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Failed).await,
+        Some(DmDeliveryState::Failed)
     );
 }
 
@@ -5060,4 +5128,160 @@ async fn resume_fix4_system_resume_retries_immediately_even_within_nudge_min_ms(
 
     let _ = stop_tx.send(());
     let _ = worker.await;
+}
+
+#[tokio::test]
+async fn outbox_receipt_preserves_recipient_rejected_reason_and_upgrades_v1_table() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join(DIRECT_SEND_OUTBOX_FILE);
+    let peer = agent(2);
+    let pre_upgrade_rid = request_id_for("pre-upgrade-rejected", peer);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open pre-upgrade db");
+        conn.execute_batch(
+            "CREATE TABLE outbox_meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+             CREATE TABLE obligations (
+                 recipient TEXT NOT NULL,
+                 request_id TEXT NOT NULL,
+                 logical_id TEXT NOT NULL,
+                 payload BLOB NOT NULL,
+                 deliver_until_ms INTEGER NOT NULL,
+                 first_seen_ms INTEGER NOT NULL,
+                 retry_count INTEGER NOT NULL,
+                 next_retry_at_ms INTEGER NOT NULL,
+                 last_error TEXT,
+                 options_json TEXT NOT NULL,
+                 last_real_attempt_wall_ms INTEGER,
+                 PRIMARY KEY (recipient, request_id)
+             );
+             CREATE TABLE terminal_outcomes (
+                 request_id BLOB PRIMARY KEY NOT NULL,
+                 status TEXT NOT NULL,
+                 error TEXT,
+                 payload_digest BLOB NOT NULL,
+                 recorded_at_ms INTEGER NOT NULL,
+                 seq INTEGER NOT NULL
+             );
+             CREATE TABLE attempt_records (
+                 request_id BLOB PRIMARY KEY NOT NULL,
+                 recipient TEXT NOT NULL,
+                 digests_json TEXT NOT NULL,
+                 machines_json TEXT NOT NULL,
+                 last_ms INTEGER NOT NULL
+             );",
+        )
+        .expect("create pre-upgrade tables");
+        conn.pragma_update(None, "user_version", 1i32)
+            .expect("set user_version=1");
+        conn.execute(
+            "INSERT INTO terminal_outcomes (
+                 request_id, status, error, payload_digest, recorded_at_ms, seq
+             ) VALUES (?1, 'failed', 'recipient_rejected', ?2, ?3, 0)",
+            rusqlite::params![
+                pre_upgrade_rid.as_slice(),
+                digest_of(b"legacy").as_slice(),
+                NOW as i64,
+            ],
+        )
+        .expect("insert pre-upgrade row");
+    }
+
+    let held_rid = request_id_for("held-approval", peer);
+    let dropped_rid = request_id_for("dropped-unverified", peer);
+    let blocked_rid = request_id_for("dropped-blocked", peer);
+
+    {
+        let outbox = outbox_in(&dir);
+        outbox.load(NOW).await.expect("upgrade load succeeds");
+        assert_eq!(outbox.pragmas_for_test().await.unwrap().user_version, 1);
+
+        let pre_receipt = status(&outbox, peer, &pre_upgrade_rid).await;
+        assert_eq!(pre_receipt.status, "failed");
+        assert_eq!(pre_receipt.error.as_deref(), Some("recipient_rejected"));
+        assert_eq!(pre_receipt.reason, None);
+
+        for (id, reason) in [
+            (
+                "held-approval",
+                crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL,
+            ),
+            (
+                "dropped-unverified",
+                crate::dm_inbox::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER,
+            ),
+            ("dropped-blocked", "reject_blocked"),
+        ] {
+            assert_eq!(
+                outbox
+                    .enqueue(obligation(id, peer, NOW + 60_000), no_record())
+                    .await,
+                EnqueueOutcome::Queued
+            );
+            let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+                reason: reason.to_string(),
+            })]);
+            outbox.step(at(NOW, 0), &pinned, &transport).await;
+            assert_eq!(
+                transport.calls(),
+                1,
+                "{id} must not retry or queue a second copy"
+            );
+            assert!(outbox.snapshot().await.is_empty());
+        }
+    }
+
+    let reloaded = outbox_in(&dir);
+    reloaded.load(NOW + 1_000).await.expect("reload succeeds");
+
+    let held = status(&reloaded, peer, &held_rid).await;
+    assert_eq!(held.status, "failed");
+    assert_eq!(held.error.as_deref(), Some("recipient_rejected"));
+    assert_eq!(
+        held.reason.as_deref(),
+        Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+    );
+    let mut held_json = serde_json::json!({ "ok": true });
+    super::super::direct::apply_queued_receipt(&mut held_json, held);
+    assert_eq!(held_json["status"], "failed");
+    assert_eq!(held_json["error"], "recipient_rejected");
+    assert_eq!(held_json["reason"], "queued_pending_approval");
+    assert!(
+        held_json["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("holds this message") && h.contains("do not resend")),
+        "{held_json}"
+    );
+
+    let dropped = status(&reloaded, peer, &dropped_rid).await;
+    assert_eq!(
+        dropped.reason.as_deref(),
+        Some(crate::dm_inbox::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER)
+    );
+    let mut dropped_json = serde_json::json!({ "ok": true });
+    super::super::direct::apply_queued_receipt(&mut dropped_json, dropped);
+    assert_eq!(dropped_json["reason"], "reject_unverified_sender");
+    assert!(
+        dropped_json["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("NOT held")),
+        "{dropped_json}"
+    );
+
+    let blocked = status(&reloaded, peer, &blocked_rid).await;
+    assert_eq!(blocked.reason.as_deref(), Some("reject_blocked"));
+    let mut blocked_json = serde_json::json!({ "ok": true });
+    super::super::direct::apply_queued_receipt(&mut blocked_json, blocked);
+    assert_eq!(blocked_json["reason"], "reject_blocked");
+    assert!(blocked_json.get("hint").is_none(), "{blocked_json}");
+
+    assert!(
+        reloaded
+            .settle_late_ack(&held_rid, &peer, &peer_machine())
+            .await
+    );
+    let late = status(&reloaded, peer, &held_rid).await;
+    assert_eq!(late.status, "delivered_late");
+    assert_eq!(late.error, None);
+    assert_eq!(late.reason, None);
 }

@@ -67,6 +67,7 @@ RATE_LIMITED_OUTCOMES = frozenset(
         "rate_limited_sender_user",
         "rate_limited_harness",
         "rate_limited",
+        "burst_limited_sender",
     }
 )
 
