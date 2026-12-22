@@ -159,6 +159,20 @@ fn is_group_join_frame(probe: &Probe, tag: &str) -> bool {
 }
 
 fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadClass) {
+    // Every decoded a2a/1 envelope is binding plumbing, including unary
+    // `request`/`response` kinds, so none of it is stored or shown as chat.
+    // This is the A2A consumers' exact test, ahead of every other branch: a
+    // frame they accept must never reach a session token as chat.
+    if crate::a2a::binding::probe_binding_version(payload).as_deref()
+        == Some(crate::a2a::binding::X0X_BINDING_VERSION)
+        && crate::a2a::binding::decode_envelope(payload).is_ok()
+    {
+        return (
+            DmContentClassification::protocol(A2A_CONTENT_TYPE),
+            DmPayloadClass::Ephemeral,
+        );
+    }
+
     // ADR 0083 §6: gui-show typed DMs are daemon plumbing. They are not
     // inbox messages and they are not history.
     if payload.starts_with(crate::gui::remote::SHOW_REQUEST_PREFIX)
@@ -339,17 +353,6 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
     }
 
     if starts_json_object(payload) {
-        let a2a_envelope = crate::a2a::binding::probe_binding_version(payload)
-            .filter(|version| version == crate::a2a::binding::X0X_BINDING_VERSION)
-            .and_then(|_| crate::a2a::binding::decode_envelope(payload).ok());
-        // Every decoded a2a/1 envelope is binding plumbing, including unary
-        // `request`/`response` kinds, so none of it is stored or shown as chat.
-        if a2a_envelope.is_some() {
-            return (
-                DmContentClassification::protocol(A2A_CONTENT_TYPE),
-                DmPayloadClass::Ephemeral,
-            );
-        }
         if let Ok(probe) = serde_json::from_slice::<Probe>(payload) {
             if let Some(tag) = probe.type_tag.as_ref().and_then(serde_json::Value::as_str) {
                 if FILE_CHUNK_TYPE_TAGS.contains(&tag) {
@@ -981,6 +984,59 @@ mod tests {
         let form_feed = [b"\x0c".as_slice(), a2a].concat();
         assert!(crate::a2a::binding::decode_envelope(&form_feed).is_err());
         assert!(!is_a2a_dm_payload(&form_feed));
+    }
+
+    #[test]
+    fn a2a_class_matches_the_consumer_predicate_for_array_payloads() {
+        use crate::a2a::binding::{decode_envelope, probe_binding_version, X0X_BINDING_VERSION};
+
+        let object = r#"{"x0xBinding":"a2a/1","corrId":"p1","kind":"push","jsonrpc":{}}"#;
+        let envelope_array = r#"["a2a/1","p1","push",1,null,"t1",{"token":"secret"}]"#;
+        for (frame, probed, decodes) in [
+            (object, Some(X0X_BINDING_VERSION), true),
+            (envelope_array, None, true),
+            (r#"["a2a/1"]"#, Some(X0X_BINDING_VERSION), false),
+            (r#"["a2a/1","p1"]"#, None, false),
+            (r#"[["a2a/1"]]"#, None, false),
+            ("[]", None, false),
+        ] {
+            for whitespace in ["", " \n\t\r"] {
+                let payload = format!("{whitespace}{frame}").into_bytes();
+                assert_eq!(
+                    probe_binding_version(&payload).as_deref(),
+                    probed,
+                    "{whitespace:?}{frame}"
+                );
+                assert_eq!(
+                    decode_envelope(&payload).is_ok(),
+                    decodes,
+                    "{whitespace:?}{frame}"
+                );
+
+                let consumed = probed == Some(X0X_BINDING_VERSION) && decodes;
+                let expected = if consumed {
+                    (
+                        DmContentClassification::protocol(A2A_CONTENT_TYPE),
+                        DmPayloadClass::Ephemeral,
+                    )
+                } else {
+                    (
+                        DmContentClassification::user("chat"),
+                        DmPayloadClass::Durable("text/plain"),
+                    )
+                };
+                assert_eq!(
+                    classify_dm_detailed(&payload),
+                    expected,
+                    "{whitespace:?}{frame}"
+                );
+                assert_eq!(
+                    is_a2a_dm_payload(&payload),
+                    consumed,
+                    "{whitespace:?}{frame}"
+                );
+            }
+        }
     }
 
     #[test]
