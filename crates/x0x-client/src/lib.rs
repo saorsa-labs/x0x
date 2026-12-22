@@ -5,6 +5,7 @@
 //! HTTP, SSE, and rider client library for the `x0xd` daemon.
 
 pub mod daemon;
+pub mod redact;
 pub mod rider;
 
 pub use daemon::{
