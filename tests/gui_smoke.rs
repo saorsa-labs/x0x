@@ -2327,7 +2327,7 @@ fn gui_dm_delivery_state_tracks_send_hydration_and_polling() {
   assert.equal(dmHistory[ALICE].find(x=>x.msg_id==='m-unk').state,'ack_unknown');
   assert(dmBox.innerHTML.includes('data-delivery-state="ack_unknown"'),'DOM renders ack_unknown badge');
 
-  // 6. pollAll refreshes open DM view when unsettled messages exist and updates them to delivered/expired.
+  // 6. pollAll refreshes the open DM view and updates unsettled messages to delivered/expired.
   historyCalls=0;
   historyRows=[
     {msg_id:'m-unk',direction:'Outbound',author_agent:ME,sent_at_ms:2100,payload:unkPayload,delivery_state:'delivered'},
@@ -2424,12 +2424,12 @@ fn gui_dm_delivery_state_tracks_send_hydration_and_polling() {
   await ctx.hydrateDm(ALICE);
   assert.equal(dmHistory[ALICE].find(x=>x.text==='orphan reload').state,'failed','orphaned pre-reload sending transitions to failed');
 
-  // Age out unmatched client-only failed sends (>60s) and verify pollAll makes zero /history calls.
+  // Age out unmatched client-only failed sends (>60s) and verify pollAll still hydrates the open DM once.
   dmHistory[ALICE].forEach(x=>{if(x.state==='failed'&&!x.msg_id)x.timestamp=100;});
   historyCalls=0;
   await ctx.pollAll();
   await new Promise(r=>setTimeout(r,20));
-  assert.equal(historyCalls,0,'pollAll skips /history when all outbound DMs are settled');
+  assert.equal(historyCalls,1,'catch-up reads /history even when all outbound DMs are settled');
 
   // Durable 504: HTTP error carrying outcome 'ack_unknown' is unconfirmed, not failed.
   nextSendHandler=async()=>({_http_ok:false,_http_status:504,ok:false,error:'timeout',outcome:'ack_unknown',logical_id:'log-504'});
@@ -2686,6 +2686,7 @@ fn gui_push_events_replace_setinterval_polling() {
 
   const origSignedPublicPoll=ctx.signedPublicPoll;
   const origPollDiscovered=ctx.pollDiscovered;
+  const origHydrateDm=ctx.hydrateDm;
   const calls={
     hydrateDm:[],pollBoard:0,pollTransfers:0,pollDash:0,pollNetworkView:0,
     refreshUpgradeBanner:0,pollContacts:0,pollDiscovered:0,pollGroups:0,checkNewMachines:0,
@@ -3535,6 +3536,235 @@ fn gui_push_events_replace_setinterval_polling() {
     });
   });
   assert.deepEqual(unhandled,[],'daemon event types with no GUI refresh');
+  reset();
+
+  // 31. closeActiveWs keeps an in-flight refresh tracked: its queued rerun
+  // still happens and no second request overlaps it.
+  S.set('view','network');
+  const pendingNetwork=[];
+  let activeNetwork=0,maxActiveNetwork=0;
+  ctx.pollNetworkView=()=>{
+    calls.pollNetworkView++;
+    maxActiveNetwork=Math.max(maxActiveNetwork,++activeNetwork);
+    return new Promise(r=>pendingNetwork.push(()=>{activeNetwork--;r();}));
+  };
+  ctx.schedulePeerEventsRefresh();
+  flushTimers();
+  assert.equal(calls.pollNetworkView,1,'peer event starts a refresh');
+  ctx.schedulePeerEventsRefresh();
+  flushTimers();
+  ctx.closeActiveWs();
+  ctx.startPushRefresh('network',()=>ctx.pollNetworkView());
+  assert.equal(calls.pollNetworkView,1,'no overlapping request after closeActiveWs');
+  pendingNetwork[0]();
+  await flushMicrotasks();
+  assert.equal(calls.pollNetworkView,2,'the queued rerun survives closeActiveWs');
+  ctx.schedulePeerEventsRefresh();
+  flushTimers();
+  ctx.closeActiveWs();
+  pendingNetwork[1]();
+  await flushMicrotasks();
+  assert.equal(calls.pollNetworkView,3,'a rerun queued before closeActiveWs is not dropped');
+  ctx.schedulePeerEventsRefresh();
+  flushTimers();
+  vm.runInContext('sessionExpired=true;',ctx);
+  pendingNetwork[2]();
+  await flushMicrotasks();
+  assert.equal(calls.pollNetworkView,3,'no rerun after the session ended');
+  vm.runInContext('sessionExpired=false;',ctx);
+  assert.equal(maxActiveNetwork,1,'one network request at a time');
+  ctx.pollNetworkView=async()=>{calls.pollNetworkView++;};
+
+  // 32. Signed-public state does not leak from space A into encrypted space B.
+  const signedPublicA="wsSubs.clear();wsSubs.add('x0x.groups.public.gA');wsSubs.add('x0x.groups.public.v1');currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.gA';signedPublicSpaceId='gA';signedPublicGroupId='gA';";
+  const confidentiality=()=>vm.runInContext('currentSpaceConfidentiality',ctx);
+  const publicSubs=()=>[...vm.runInContext('[...wsSubs]',ctx)].filter(t=>t.startsWith('x0x.groups.public'));
+  const origApiNav=ctx.api,origLoadChannels=ctx.loadSpaceChannels;
+  ctx.renderView=()=>{};ctx.updateSidebarActive=()=>{};ctx.hideDetail=()=>{};ctx.syncHash=()=>{};
+  reset();
+  S.set('view','space');S.set('spaceId','gA');S.set('spaceApp','chat');
+  vm.runInContext(signedPublicA+"navigate('people');",ctx);
+  assert.equal(confidentiality(),'','leaving the space view resets the confidentiality');
+  for(const held of ['group','channels']){
+    reset();
+    let release=null;
+    const hold=()=>new Promise(r=>{release=r;});
+    const apiPaths=[];
+    ctx.api=path=>{
+      apiPaths.push(path);
+      if(path.endsWith('/state'))return Promise.resolve({ok:true,group_id:'gB'});
+      if(path==='/groups/gB'&&held==='group')return hold();
+      return Promise.resolve({ok:true,policy:{confidentiality:'mls_encrypted'},members:[]});
+    };
+    ctx.loadSpaceChannels=()=>held==='channels'?hold():Promise.resolve([]);
+    S.set('view','space');S.set('spaceId','gB');S.set('spaceApp','chat');
+    vm.runInContext(signedPublicA,ctx);
+    ctx.mountSpace();
+    await flushMicrotasks();
+    assert(release,'mount of B waits on '+held);
+    assert.notEqual(confidentiality(),'signed_public','B is not signed_public while it waits on '+held);
+    assert.deepEqual(publicSubs(),[],'A subscriptions are dropped before B waits on '+held);
+    ctx.handleWsMsg({type:'group.public_message',data:{}});
+    ctx.handleWsMsg({type:'mention',group_id:'gB',topic:'t',author_agent_id:ALICE});
+    ctx.handleWsMsg({type:'resync'});
+    flushTimers();
+    await flushMicrotasks();
+    flushTimers();
+    assert.deepEqual(calls.signedPublicPoll,[],'no signed-public poll of B while it waits on '+held);
+    assert(!apiPaths.includes('/groups/gB/state'),'no signed-public subscribe to B while it waits on '+held);
+    assert.deepEqual(publicSubs(),[]);
+    S.set('view','people');
+    release(null);
+    await flushMicrotasks();
+  }
+  ctx.api=origApiNav;ctx.loadSpaceChannels=origLoadChannels;
+  ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
+
+  // 33. Reconnect and resync hydrate the open DM with no own message pending.
+  const setDm=rows=>{ctx.dmRows=rows;vm.runInContext("dmHistory['"+ALICE+"']=dmRows;",ctx);};
+  reset();
+  S.set('view','dm');S.set('dmTarget',ALICE);
+  setDm([]);
+  await ctx.catchUpAfterWsReconnect();
+  await flushMicrotasks();
+  assert.deepEqual(calls.hydrateDm,[ALICE],'reconnect hydrates the open DM');
+  reset();
+  setDm([{text:'x',own:true,state:'delivered',msg_id:'m1',timestamp:1}]);
+  ctx.handleWsMsg({type:'resync'});
+  flushTimers();
+  await flushMicrotasks();
+  assert.deepEqual(calls.hydrateDm,[ALICE],'resync hydrates the open DM');
+
+  // The catch-up moves a stale pending_approval row to delivered.
+  reset();
+  const origApiDm=ctx.api;
+  ctx.hydrateDm=origHydrateDm;
+  const held={text:'hold',own:true,state:'pending_approval',msg_id:'m-held',timestamp:1};
+  setDm([held]);
+  ctx.api=async path=>path.startsWith('/history?')?{records:[{msg_id:'m-held',direction:'Outbound',delivery_state:'delivered'}]}:{ok:false};
+  await ctx.catchUpAfterWsReconnect();
+  await flushMicrotasks();
+  assert.equal(held.state,'delivered','catch-up settles pending_approval');
+  ctx.api=origApiDm;
+  ctx.hydrateDm=async t=>{calls.hydrateDm.push(t);};
+
+  // 34. The daemon has no "delivered" event, so frames that show the recipient
+  // is reachable refresh an open DM with an unsettled send.
+  const cues=[
+    {type:'direct_message',sender:ALICE,payload:b64({text:'ok',ts:5})},
+    {type:'presence.online',data:{agent_id:ALICE}},
+    {type:'owner.synced',data:{changed:['agents']}},
+    {type:'grant.created',data:{}},
+    {type:'direct.request',data:{}},
+    {type:'direct_send.expired',data:{agent_id:ALICE}},
+    {type:'system.network_resume',data:{}},
+    {type:'system.health_verdict',data:{}},
+  ];
+  for(const state of ['pending_approval','queued','ack_unknown']){
+    for(const cue of cues){
+      reset();
+      S.set('view','dm');S.set('dmTarget',ALICE);
+      setDm([{text:'w',own:true,state,msg_id:'m2',timestamp:1}]);
+      ctx.handleWsMsg(cue);
+      flushTimers();
+      await flushMicrotasks();
+      assert.deepEqual(calls.hydrateDm,[ALICE],cue.type+' refreshes an open DM in state '+state);
+    }
+  }
+  for(const [state,cue,why] of [
+    ['pending_approval',{type:'direct_message',sender:BOB,payload:b64({text:'ok',ts:5})},'a message from another agent'],
+    ['pending_approval',{type:'presence.online',data:{agent_id:BOB}},'presence of another agent'],
+    ['delivered',cues[0],'a message when every send is settled'],
+    ['delivered',cues[1],'presence when every send is settled'],
+  ]){
+    reset();
+    S.set('view','dm');S.set('dmTarget',ALICE);
+    setDm([{text:'w',own:true,state,msg_id:'m2',timestamp:1}]);
+    ctx.handleWsMsg(cue);
+    flushTimers();
+    await flushMicrotasks();
+    assert.deepEqual(calls.hydrateDm,[],why+' does not read /history');
+  }
+
+  // 35. The 30 s opaque gap applies to the shared topic, not the per-group one.
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';",ctx);
+  const perGroupOpaque={...opaque,topic:'x0x.groups.public.g1'};
+  for(let i=1;i<=3;i++){
+    ctx.handleWsMsg(perGroupOpaque);
+    advanceTo(now+250);
+    assert.equal(calls.signedPublicPoll.length,i,'per-group opaque frame backfills promptly');
+  }
+  ctx.handleWsMsg(opaque);
+  advanceTo(now+1000);
+  assert.equal(calls.signedPublicPoll.length,3,'global opaque frame keeps the gap');
+  ctx.handleWsMsg(perGroupOpaque);
+  advanceTo(now+250);
+  assert.equal(calls.signedPublicPoll.length,4,'per-group frame is not held behind a waiting global one');
+
+  // 36. The stream opening just after a mount does not fetch again at once.
+  // One refresh follows after the churn gap, for events lost before the open.
+  for(const [view,mount,counter] of [['home','mountHome','pollDash'],['network','mountNetwork','pollNetworkView']]){
+    vm.runInContext('closePeerEventsStream();',ctx);
+    reset();
+    eventSources.length=0;
+    S.set('view',view);
+    ctx[mount]();
+    assert.equal(calls[counter],1,mount+' fetches once');
+    assert.equal(eventSources.length,1,mount+' opens the stream');
+    await flushMicrotasks();
+    const mountedAt=now;
+    advanceTo(mountedAt+50);
+    eventSources[0].triggerOpen();
+    advanceTo(mountedAt+4900);
+    await flushMicrotasks();
+    assert.equal(calls[counter],1,mount+' + stream open must not fetch twice');
+    advanceTo(mountedAt+5000);
+    await flushMicrotasks();
+    assert.equal(calls[counter],2,mount+' refreshes once after the gap');
+    assert.equal(timers.size,0);
+  }
+  vm.runInContext('closePeerEventsStream();',ctx);
+
+  // 37. Startup: one retry for each fetch, and the machine check waits for contacts.
+  const startSource=m[1].match(/function startGuiActive\(\)\{[\s\S]*?\n\}/);
+  assert(startSource,'startGuiActive exists');
+  vm.runInContext(startSource[0],ctx);
+  const startStubs={wsConnect:ctx.wsConnect,fetchDaemonStatus:ctx.fetchDaemonStatus,applyHashRoute:ctx.applyHashRoute,renderView:ctx.renderView,renderSidebar:ctx.renderSidebar};
+  ctx.wsConnect=()=>{};ctx.fetchDaemonStatus=()=>{};ctx.applyHashRoute=()=>false;ctx.renderSidebar=()=>{};
+  ctx.renderView=()=>{if(S.get('view')==='home')ctx.mountHome();};
+  for(const view of ['people','home']){
+    vm.runInContext('closePeerEventsStream();',ctx);
+    reset();
+    S.set('view',view);
+    const failOnce=name=>async()=>++calls[name]>1?undefined:false;
+    ctx.pollDash=failOnce('pollDash');
+    ctx.pollContacts=failOnce('pollContacts');
+    ctx.pollGroups=failOnce('pollGroups');
+    ctx.startGuiActive();
+    await flushMicrotasks();
+    assert.deepEqual([calls.pollDash,calls.pollContacts,calls.pollGroups],[1,1,1],'startup fetches once on '+view);
+    assert.equal(calls.checkNewMachines,0,'no machine check after contacts failed');
+    for(let i=0;i<4;i++){flushTimers();await flushMicrotasks();}
+    assert.deepEqual([calls.pollDash,calls.pollContacts,calls.pollGroups],[2,2,2],'startup retries once on '+view);
+    assert.equal(calls.checkNewMachines,1,'machine check runs after contacts succeeded');
+  }
+  vm.runInContext('closePeerEventsStream();',ctx);
+  Object.assign(ctx,startStubs);
+  ctx.pollDash=async()=>{calls.pollDash++;};
+  ctx.pollContacts=async()=>{calls.pollContacts++;};
+  ctx.pollGroups=async()=>{calls.pollGroups++;};
+
+  // 38. A machine check that throws is run again by the retry.
+  reset();
+  S.set('view','people');
+  ctx.checkNewMachines=async()=>{if(++calls.checkNewMachines===1)throw new Error('down');};
+  ctx.handleWsMsg({type:'identity.revoked',data:{}});
+  for(let i=0;i<4;i++){flushTimers();await flushMicrotasks();}
+  assert.equal(calls.pollContacts,2,'contacts refresh is retried once');
+  assert.equal(calls.checkNewMachines,2,'the retry repeats the machine check');
+  ctx.checkNewMachines=async()=>{calls.checkNewMachines++;};
   reset();
 
   console.log('PASS gui_push_events_replace_setinterval_polling');

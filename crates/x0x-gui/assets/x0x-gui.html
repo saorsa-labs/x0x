@@ -1143,7 +1143,6 @@ function runPushRefresh(key){
   clearTimeout(entry.timer);
   delete pushRefreshTimers[key];
   if(sessionExpired||!SESSION_TOKEN)return;
-  pushRefreshLastAt[key]=Date.now();
   startPushRefresh(key,entry.fn,entry.isRetry,entry.peerEvents);
 }
 // One request per key at a time, so an older response cannot land last. A
@@ -1152,11 +1151,12 @@ function runPushRefresh(key){
 function startPushRefresh(key,fn,isRetry,peerEvents){
   const running=pushRefreshInFlight[key];
   if(running&&Date.now()-running.startedAt<PUSH_REFRESH_STUCK_MS){
-    running.rerun={fn,peerEvents};
+    running.rerun={fn,peerEvents:!!peerEvents||!!(running.rerun&&running.rerun.peerEvents)};
     return running.done;
   }
   const slot={startedAt:Date.now(),rerun:null,done:null};
   pushRefreshInFlight[key]=slot;
+  pushRefreshLastAt[key]=slot.startedAt;
   let res;
   try{res=Promise.resolve(fn())}catch(e){res=Promise.resolve(false)}
   slot.done=res.then(v=>v!==false,()=>false).then(ok=>{
@@ -1183,13 +1183,17 @@ function schedulePushRefresh(key,fn,delayMs,minGapMs,peerEvents){
   setPushRefreshTimer(key,fn,dueAt,deadline,!!peerEvents||!!(prev&&prev.peerEvents),false);
   if(dueAt<=now)runPushRefresh(key);
 }
-function refreshContactsAndMachines(){
+async function refreshContactsAndMachines(){
   const shouldCheck=pendingMachineCheck;
   pendingMachineCheck=false;
-  return Promise.resolve(pollContacts()).then(ok=>{
-    if(ok===false){pendingMachineCheck=pendingMachineCheck||shouldCheck;return false}
-    if(shouldCheck&&SESSION_TOKEN&&!sessionExpired)return checkNewMachines();
-  });
+  let done=false;
+  try{
+    if(await pollContacts()===false)return false;
+    if(shouldCheck&&SESSION_TOKEN&&!sessionExpired)await checkNewMachines();
+    done=true;
+  }finally{
+    if(!done&&shouldCheck)pendingMachineCheck=true;
+  }
 }
 function scheduleContactsRefresh(delayMs,checkMachines,minGapMs){
   if(sessionExpired||!SESSION_TOKEN)return;
@@ -1197,7 +1201,8 @@ function scheduleContactsRefresh(delayMs,checkMachines,minGapMs){
   schedulePushRefresh('contacts',refreshContactsAndMachines,delayMs,minGapMs);
 }
 // A /ws close keeps refreshes that /peers/events asked for: that stream is
-// separate and may still be up.
+// separate and may still be up. Requests in flight stay tracked too, so a
+// later refresh queues behind them and their queued rerun still happens.
 function clearPushRefreshTimers(includePeerEvents){
   pendingMachineCheck=false;
   Object.keys(pushRefreshTimers).forEach(k=>{
@@ -1205,7 +1210,7 @@ function clearPushRefreshTimers(includePeerEvents){
     clearTimeout(pushRefreshTimers[k].timer);
     delete pushRefreshTimers[k];
   });
-  [pushRefreshInFlight,pushRefreshLastAt].forEach(o=>Object.keys(o).forEach(k=>{delete o[k]}));
+  if(includePeerEvents)[pushRefreshInFlight,pushRefreshLastAt].forEach(o=>Object.keys(o).forEach(k=>{delete o[k]}));
 }
 function catchUpAfterWsReconnect(){
   if(sessionExpired||!SESSION_TOKEN)return Promise.resolve();
@@ -1321,7 +1326,7 @@ function handleWsMsg(m){
     if(isSignedPubTopic&&!decoded){
       if(S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'){
         const targetSid=signedPublicSpaceId||S.get('spaceId');
-        if(targetSid)scheduleSignedPublicBackfill(targetSid,true);
+        if(targetSid)scheduleSignedPublicBackfill(targetSid,m.topic===SIGNED_PUBLIC_GLOBAL_TOPIC);
       }
       return;
     }
@@ -1343,6 +1348,17 @@ function handleWsMsg(m){
     console.warn('ws error:',m.message||m);
   }
   handleWsPushEvent(m);
+}
+function dmHasUnsettledSend(target){
+  const now=Date.now();
+  return (dmHistory[target]||[]).some(m=>m&&m.own&&(m.state==='queued'||m.state==='sending'||m.state==='pending_approval'||m.state==='ack_unknown'||(m.state==='failed'&&!m.msg_id&&now-(m.timestamp||0)<60000)));
+}
+// The daemon pushes no event when a queued or held DM is delivered. A frame
+// that shows the recipient is reachable is the cue to read the state again.
+function refreshUnsettledDm(peer,delayMs,minGapMs){
+  const target=S.get('dmTarget');
+  if(S.get('view')!=='dm'||!target||(peer&&peer!==target)||!dmHasUnsettledSend(target))return;
+  schedulePushRefresh('dm',()=>{const cur=S.get('dmTarget');if(S.get('view')==='dm'&&cur)return hydrateDm(cur);},delayMs,minGapMs);
 }
 function handleWsPushEvent(m){
   if(!m||typeof m.type!=='string')return;
@@ -1409,6 +1425,7 @@ function handleWsPushEvent(m){
   if(t.startsWith('presence.')){
     const checkMachines=t==='presence.machine_discovered'||t==='presence.agent_discovered'||t==='presence.online';
     scheduleContactsRefresh(250,checkMachines,CHURN_REFRESH_GAP_MS);
+    refreshUnsettledDm(d.agent_id,1000,CHURN_REFRESH_GAP_MS);
     if(view==='home'){
       schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200,CHURN_REFRESH_GAP_MS);
     }else{
@@ -1422,6 +1439,7 @@ function handleWsPushEvent(m){
     const changed=Array.isArray(d.changed)?d.changed:(Array.isArray(d.registers)?d.registers:null);
     const checkMachines=!changed||changed.includes('devices')||changed.includes('agents');
     scheduleContactsRefresh(250,checkMachines);
+    refreshUnsettledDm('',250);
     schedulePushRefresh('groups',pollGroups,250);
     if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
     if(view==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},250);
@@ -1441,6 +1459,7 @@ function handleWsPushEvent(m){
     return;
   }
   if(t.startsWith('system.')||t==='status'||t.startsWith('rider:')){
+    if(t==='system.network_resume'||t==='system.health_verdict')refreshUnsettledDm('',1000);
     if(t==='system.upgrade_state'){
       if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},150);
       else schedulePushRefresh('upgrade',()=>{if(S.get('view')!=='home')return refreshUpgradeBanner();},150);
@@ -1511,13 +1530,7 @@ function navigate(view,data){
   // Leaving the space view for any non-space view (Home, DMs, admin, …)
   // must drop the group's signed-public gossip subscription — mountSpace
   // only unsubscribes the PREVIOUS topic when another space is mounted.
-  if(view!=='space'){
-    if(signedPublicBackfillTimer){clearTimeout(signedPublicBackfillTimer);signedPublicBackfillTimer=null}
-    if(signedPublicTopic){wsUnsub(signedPublicTopic);signedPublicTopic=''}
-    if(wsSubs.has(SIGNED_PUBLIC_GLOBAL_TOPIC))wsUnsub(SIGNED_PUBLIC_GLOBAL_TOPIC);
-    signedPublicSpaceId='';
-    signedPublicGroupId='';
-  }
+  if(view!=='space')resetSignedPublicSpace();
   hideDetail();
   S.set('view',view);
   if(data)Object.entries(data).forEach(([k,v])=>S.set(k,v));
@@ -3333,12 +3346,13 @@ async function mountSpace(){
   const stale=signedPublicMountGuard(sid);
   currentSwarmTopics.forEach(t=>wsUnsub(t));
   currentSwarmTopics=[];
+  // A push event during the fetches below must not see the previous space.
+  resetSignedPublicSpace();
   const g=await api('/groups/'+sid);
   if(stale())return;
   currentSpacePolicy=null;
   currentSpaceRole=null;
   currentSpaceMembershipState='';
-  currentSpaceConfidentiality='';
   spaceChatTopic='';
   if(g&&g.ok){
     spaceChatTopic=g.chat_topic||'';
@@ -3365,11 +3379,6 @@ async function mountSpace(){
     if(!channelErrors[sid]&&!channelKeysIncomplete[sid]&&!loaded.some(c=>c.name===curChan))S.set('channel','general');
   }
   renderSidebar();
-  if(signedPublicBackfillTimer){clearTimeout(signedPublicBackfillTimer);signedPublicBackfillTimer=null}
-  if(signedPublicTopic){wsUnsub(signedPublicTopic);signedPublicTopic=''}
-  if(wsSubs.has(SIGNED_PUBLIC_GLOBAL_TOPIC))wsUnsub(SIGNED_PUBLIC_GLOBAL_TOPIC);
-  signedPublicSpaceId='';
-  signedPublicGroupId='';
   signedPublicSeen.clear();
   signedPublicIdByKey.clear();
   if(currentSpaceConfidentiality==='signed_public'){
@@ -3555,6 +3564,16 @@ let spaceMountGen=0;
 let signedPublicSpaceId='';
 const signedPublicSeen=new Set();
 const signedPublicIdByKey=new Map();
+
+function resetSignedPublicSpace(){
+  if(signedPublicBackfillTimer){clearTimeout(signedPublicBackfillTimer);signedPublicBackfillTimer=null}
+  signedPublicBackfillLastAt=0;
+  if(signedPublicTopic){wsUnsub(signedPublicTopic);signedPublicTopic=''}
+  if(wsSubs.has(SIGNED_PUBLIC_GLOBAL_TOPIC))wsUnsub(SIGNED_PUBLIC_GLOBAL_TOPIC);
+  signedPublicSpaceId='';
+  signedPublicGroupId='';
+  currentSpaceConfidentiality='';
+}
 
 function isCanonicalMsgId(id){
   return typeof id==='string'&&/^[0-9a-f]{64}$/.test(id);
@@ -5336,6 +5355,7 @@ function addDmMsg(agentId,msg){
 }
 
 function onDirectMessage(sender,data){
+  refreshUnsettledDm(sender,250);
   const msg={text:data.text,sender_name:data.sender_name||short(sender),sender_id:sender,timestamp:data.ts||Date.now(),own:false};
   if(data._b64)msg.pk=dmPk(sender,data._b64);
   if(addDmMsg(sender,msg)===false)return;
@@ -8634,8 +8654,7 @@ async function pollAll(){
   if(S.get('view')==='home')startPushRefresh('dash',()=>pollDash());
   if(S.get('view')==='network')startPushRefresh('network',()=>pollNetworkView());
   if(S.get('view')==='dm'&&S.get('dmTarget')){
-    const t=S.get('dmTarget'),h=dmHistory[t]||[],now=Date.now();
-    if(h.some(m=>m&&m.own&&(m.state==='queued'||m.state==='sending'||m.state==='pending_approval'||m.state==='ack_unknown'||(m.state==='failed'&&!m.msg_id&&now-(m.timestamp||0)<60000))))hydrateDm(t).catch(()=>{});
+    startPushRefresh('dm',()=>{const cur=S.get('dmTarget');if(S.get('view')==='dm'&&cur)return hydrateDm(cur);});
   }
   if(S.get('view')==='space'&&S.get('spaceApp')==='board')pollBoard();
   if(S.get('view')==='space'&&S.get('spaceApp')==='files')pollTransfers();
@@ -8649,13 +8668,14 @@ applyParkedVisibility();
 function startGuiActive(){
   wsHasConnectedOnce=false;
   wsNeedsCatchUp=false;
-  pendingMachineCheck=false;
+  pendingMachineCheck=true;
   wsConnect();
   fetchDaemonStatus();
-  pollDash();
-  pollContacts().then(()=>{if(SESSION_TOKEN&&!sessionExpired)checkNewMachines()}).catch(()=>{});
-  pollGroups();
+  startPushRefresh('contacts',refreshContactsAndMachines);
+  startPushRefresh('groups',()=>pollGroups());
   if(!applyHashRoute())renderView();
+  // mountHome() has already started this refresh when Home is the first view.
+  if(S.get('view')!=='home')startPushRefresh('dash',()=>pollDash());
   renderSidebar();
 }
 async function startGui(){
