@@ -1744,6 +1744,10 @@ pub(super) mod tests {
         .expect("serialize a2a push frame")
     }
 
+    pub(in crate::server) fn whitespace_led_a2a_push_wire_frame(token: &str) -> Vec<u8> {
+        [b" \n\t\r".as_slice(), &a2a_push_wire_frame(token)].concat()
+    }
+
     #[test]
     fn direct_events_a2a_wire_frames_require_the_durable_token() {
         run_with_large_stack(async {
@@ -1755,46 +1759,58 @@ pub(super) mod tests {
                 .expect("machine")
                 .machine_id();
             let sender_hex = hex::encode(sender.as_bytes());
-            let stored = a2a_push_wire_frame("stored-token");
-            let live = a2a_push_wire_frame("live-token");
-            state
-                .agent
-                .history()
-                .expect("history")
-                .store()
-                .insert(&crate::history::HistoryRecord {
-                    msg_id: crate::history::HistoryRecord::compute_msg_id(None, &stored),
-                    scope: crate::history::Scope::Dm(sender_hex.clone()),
-                    author_agent: Some(sender_hex),
-                    author_machine: Some(hex::encode(machine.as_bytes())),
-                    author_pubkey: None,
-                    sent_at_ms: 1_000,
-                    seen_at_ms: 1_000,
-                    direction: crate::history::Direction::Inbound,
-                    content_type: "text/plain".to_string(),
-                    payload: stored.clone(),
-                    signed_artifact: None,
-                    signature: None,
-                    sig_context: None,
-                    provenance: crate::history::Provenance::VerifiedEnvelope,
-                    replace_key: None,
-                    thread_root: None,
-                    thread_parent: None,
-                    ingress_sender_agent: None,
-                    logical_request_id: None,
-                })
-                .expect("insert stored frame");
+            let stored = [
+                a2a_push_wire_frame("stored-token"),
+                whitespace_led_a2a_push_wire_frame("stored-token"),
+            ];
+            let live = [
+                a2a_push_wire_frame("live-token"),
+                whitespace_led_a2a_push_wire_frame("live-token"),
+            ];
+            for payload in &stored {
+                state
+                    .agent
+                    .history()
+                    .expect("history")
+                    .store()
+                    .insert(&crate::history::HistoryRecord {
+                        msg_id: crate::history::HistoryRecord::compute_msg_id(None, payload),
+                        scope: crate::history::Scope::Dm(sender_hex.clone()),
+                        author_agent: Some(sender_hex.clone()),
+                        author_machine: Some(hex::encode(machine.as_bytes())),
+                        author_pubkey: None,
+                        sent_at_ms: 1_000,
+                        seen_at_ms: 1_000,
+                        direction: crate::history::Direction::Inbound,
+                        content_type: "text/plain".to_string(),
+                        payload: payload.clone(),
+                        signed_artifact: None,
+                        signature: None,
+                        sig_context: None,
+                        provenance: crate::history::Provenance::VerifiedEnvelope,
+                        replace_key: None,
+                        thread_root: None,
+                        thread_parent: None,
+                        ingress_sender_agent: None,
+                        logical_request_id: None,
+                    })
+                    .expect("insert stored frame");
+            }
 
             let session = state.sessions.issue();
-            for (label, token, delivered) in [
-                ("session", Some(session), false),
-                ("durable", Some(state.api_token.clone()), true),
-                ("no actor", None, false),
+            let durable = state.api_token.clone();
+            let opted_in = "/direct/events?include_protocol=true&backfill=10";
+            let default = "/direct/events?backfill=10";
+            for (label, path, token, delivered) in [
+                ("session", opted_in, Some(session.clone()), false),
+                ("session, default", default, Some(session), false),
+                ("durable", opted_in, Some(durable.clone()), true),
+                ("durable, default", default, Some(durable), false),
+                ("no actor", opted_in, None, false),
             ] {
                 let app = axum::Router::new()
                     .route("/direct/events", axum::routing::get(direct_events_sse));
-                let mut request =
-                    axum::http::Request::get("/direct/events?include_protocol=true&backfill=10");
+                let mut request = axum::http::Request::get(path);
                 let app = if let Some(token) = token {
                     request = request.header("authorization", format!("Bearer {token}"));
                     app.layer(axum::middleware::from_fn_with_state(
@@ -1814,7 +1830,7 @@ pub(super) mod tests {
                 let mut stream = response.into_body().into_data_stream();
 
                 let mut text = read_sse_until(&mut stream, "event: live").await;
-                for payload in [live.clone(), b"chat".to_vec()] {
+                for payload in live.iter().cloned().chain([b"chat".to_vec()]) {
                     state
                         .agent
                         .direct_messaging()
@@ -1830,7 +1846,7 @@ pub(super) mod tests {
                 }
                 text.push_str(&read_sse_until(&mut stream, &BASE64.encode(b"chat")).await);
 
-                for frame in [&stored, &live] {
+                for frame in stored.iter().chain(&live) {
                     assert_eq!(
                         text.contains(&BASE64.encode(frame)),
                         delivered,

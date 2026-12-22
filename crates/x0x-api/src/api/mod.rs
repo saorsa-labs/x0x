@@ -1329,7 +1329,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         method: Method::Get,
         path: "/direct/events",
         cli_name: "direct events",
-        description: "Stream direct messages",
+        description: "Stream direct messages; include_protocol (protocol/* frames, including A2A) requires the durable owner token",
         category: "direct",
         request: RequestSpec::Fields(&[
             RequestField::query("backfill", false),
@@ -2156,7 +2156,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         method: Method::Get,
         path: "/ws/direct",
         cli_name: "ws direct",
-        description: "WebSocket session for direct messaging",
+        description: "WebSocket session for direct messaging; include_protocol (protocol/* frames, including A2A) requires the durable owner token",
         category: "websocket",
         request: RequestSpec::Fields(&[
             RequestField::query("backfill", false),

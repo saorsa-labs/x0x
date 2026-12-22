@@ -33,6 +33,16 @@ pub const PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX: &[u8] = b"X0X-PUBLIC-GROUP-BOOTSTRAP
 
 const A2A_CONTENT_TYPE: &str = "protocol/a2a";
 
+/// Whether `payload` starts a JSON object, past the leading whitespace that
+/// `serde_json` skips. A stricter test would let a frame that its consumer
+/// decodes be classified as chat.
+pub(crate) fn starts_json_object(payload: &[u8]) -> bool {
+    payload
+        .iter()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        == Some(&b'{')
+}
+
 /// Whether `payload` is an `a2a/1` envelope, which may carry push tokens.
 pub(crate) fn is_a2a_dm_payload(payload: &[u8]) -> bool {
     classify_dm_content(payload).content_type == A2A_CONTENT_TYPE
@@ -189,7 +199,7 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
     if payload
         .strip_prefix(PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX)
         .is_some_and(|bytes| {
-            bytes.first() == Some(&b'{')
+            starts_json_object(bytes)
                 && serde_json::from_slice::<Probe>(bytes)
                     .ok()
                     .is_some_and(|p| {
@@ -328,7 +338,7 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
         );
     }
 
-    if payload.first() == Some(&b'{') {
+    if starts_json_object(payload) {
         let a2a_envelope = crate::a2a::binding::probe_binding_version(payload)
             .filter(|version| version == crate::a2a::binding::X0X_BINDING_VERSION)
             .and_then(|_| crate::a2a::binding::decode_envelope(payload).ok());
@@ -928,6 +938,49 @@ mod tests {
             );
             assert_eq!(classify_dm_payload(payload), DmPayloadClass::Ephemeral);
         }
+    }
+
+    #[test]
+    fn leading_json_whitespace_does_not_change_the_class() {
+        let a2a = br#"{"x0xBinding":"a2a/1","corrId":"p1","kind":"push","jsonrpc":{}}"#.as_slice();
+        for whitespace in [" ", "\t", "\n", "\r", " \n\t\r "] {
+            let led = |frame: &[u8]| [whitespace.as_bytes(), frame].concat();
+
+            let payload = led(a2a);
+            assert!(crate::a2a::binding::decode_envelope(&payload).is_ok());
+            assert_eq!(
+                classify_dm_content(&payload),
+                DmContentClassification::protocol("protocol/a2a"),
+                "{whitespace:?}"
+            );
+            assert_eq!(classify_dm_payload(&payload), DmPayloadClass::Ephemeral);
+            assert!(is_a2a_dm_payload(&payload), "{whitespace:?}");
+
+            let bootstrap = br#"{"message_type":"public_group_bootstrap"}"#.as_slice();
+            for frame in [
+                br#"{"type":"file-chunk"}"#.as_slice(),
+                br#"{"message_type":"treekem_catchup_request"}"#.as_slice(),
+                br#"{"event":"member_added","group_id":"g"}"#.as_slice(),
+                bootstrap,
+                br#"{"note":"plain json chat"}"#.as_slice(),
+            ] {
+                assert_eq!(
+                    classify_dm_detailed(&led(frame)),
+                    classify_dm_detailed(frame),
+                    "{whitespace:?}"
+                );
+            }
+            assert_eq!(
+                classify_dm_content(&[PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX, &led(bootstrap)].concat()),
+                DmContentClassification::protocol("protocol/group_meta"),
+                "{whitespace:?}"
+            );
+        }
+
+        // Form feed is ASCII whitespace but not JSON whitespace.
+        let form_feed = [b"\x0c".as_slice(), a2a].concat();
+        assert!(crate::a2a::binding::decode_envelope(&form_feed).is_err());
+        assert!(!is_a2a_dm_payload(&form_feed));
     }
 
     #[test]

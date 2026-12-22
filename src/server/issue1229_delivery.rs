@@ -567,20 +567,25 @@ async fn issue1229_group_history_reads_hide_refused_authors() -> Result<()> {
 async fn history_reads_withhold_a2a_rows_from_session_tokens() -> Result<()> {
     let (state, _dir) = secure_endpoint_test_state().await?;
     let author = hex_id(AgentKeypair::generate()?.agent_id().as_bytes());
-    let row = text_row(
-        Scope::Dm(author.clone()),
-        Some(author.clone()),
-        None,
-        r#"{"x0xBinding":"a2a/1","corrId":"r1","kind":"request","jsonrpc":{"token":"needle"}}"#,
-        1,
-    );
-    let msg_id = hex::encode(row.msg_id);
-    state
-        .agent
-        .history()
-        .context("history")?
-        .store()
-        .insert(&row)?;
+    let frame =
+        r#"{"x0xBinding":"a2a/1","corrId":"r1","kind":"request","jsonrpc":{"token":"needle"}}"#;
+    let mut msg_ids = Vec::new();
+    for (sent_at, payload) in [(1, frame.to_string()), (2, format!(" \n\t\r{frame}"))] {
+        let row = text_row(
+            Scope::Dm(author.clone()),
+            Some(author.clone()),
+            None,
+            &payload,
+            sent_at,
+        );
+        msg_ids.push(hex::encode(row.msg_id));
+        state
+            .agent
+            .history()
+            .context("history")?
+            .store()
+            .insert(&row)?;
+    }
     let app = history_router(Arc::clone(&state));
 
     for (token, visible) in [
@@ -590,7 +595,8 @@ async fn history_reads_withhold_a2a_rows_from_session_tokens() -> Result<()> {
         for path in [
             format!("/history?scope=dm:{author}"),
             "/history/search?q=needle".to_string(),
-            format!("/history/message/{msg_id}"),
+            format!("/history/message/{}", msg_ids[0]),
+            format!("/history/message/{}", msg_ids[1]),
         ] {
             let request = Request::get(&path)
                 .header("authorization", format!("Bearer {token}"))
@@ -608,7 +614,7 @@ async fn history_reads_withhold_a2a_rows_from_session_tokens() -> Result<()> {
                 assert_eq!(status, expected, "{path}: {body}");
             } else {
                 assert_eq!(status, StatusCode::OK, "{path}: {body}");
-                assert_eq!(body["count"], u64::from(visible), "{path}: {body}");
+                assert_eq!(body["count"], if visible { 2 } else { 0 }, "{path}: {body}");
             }
         }
     }

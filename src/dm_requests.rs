@@ -1907,14 +1907,19 @@ mod tests {
         let store = DmRequestsStore::open_in_memory().expect("open");
         let mut rx = store.subscribe();
         let now = 1_700_000_000_000;
-        let mut req = sample_req(7, 7, 1, now);
-        req.payload = br#"{"x0xBinding":"a2a/1","corrId":"p1","kind":"push","jsonrpc":{"token":"push-secret"}}"#.to_vec();
-        store.enqueue(req, now).expect("enqueue");
+        let frame = br#"{"x0xBinding":"a2a/1","corrId":"p1","kind":"push","jsonrpc":{"token":"push-secret"}}"#;
+        for (seq, whitespace) in [(1, ""), (2, " \n\t\r")] {
+            let mut req = sample_req(7, 7, seq, now);
+            req.payload = [whitespace.as_bytes(), frame].concat();
+            store.enqueue(req, now).expect("enqueue");
+            assert_eq!(rx.try_recv().expect("inserted event").preview, None);
+        }
 
-        assert_eq!(rx.try_recv().expect("inserted event").preview, None);
         let listed = store.list(None, None, 10, now).expect("list");
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].to_summary().preview, None);
+        assert_eq!(listed.len(), 2);
+        for request in listed {
+            assert_eq!(request.to_summary().preview, None);
+        }
     }
 
     #[test]

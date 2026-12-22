@@ -190,7 +190,7 @@ impl A2aEventTracker {
     }
 
     fn outbound_effect(&self, recipient: &AgentId, payload: &[u8]) -> OutboundEffect {
-        if payload.first() != Some(&b'{')
+        if !crate::history::classify::starts_json_object(payload)
             || probe_binding_version(payload).as_deref() != Some(X0X_BINDING_VERSION)
         {
             return OutboundEffect::None;
@@ -853,6 +853,18 @@ pub(super) mod tests {
         let envelope = BindingEnvelope::new_stream_request(corr_id.to_string(), None, &request)
             .expect("stream request");
         encode_envelope(&envelope).expect("encode")
+    }
+
+    #[test]
+    fn stream_request_with_leading_json_whitespace_is_tracked() {
+        let (tx, _) = broadcast::channel(16);
+        let tracker = A2aEventTracker::new();
+        let peer = AgentKeypair::generate().expect("peer").agent_id();
+        let request = [b" \n\t\r".as_slice(), &stream_request("c")].concat();
+
+        tracker.observe_outbound(&peer, &request).confirm(&tx);
+
+        assert!(tracker.owns_stream(&peer, "c"));
     }
 
     #[test]

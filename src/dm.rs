@@ -1881,7 +1881,7 @@ pub(crate) fn is_rider_or_owner_rider_dm_payload(payload: &[u8]) -> bool {
     if payload.starts_with(OWNER_RIDER_DM_PREFIX) {
         return decode_owner_rider_dm_envelope(payload).is_ok();
     }
-    if payload.first() != Some(&b'{') {
+    if !crate::history::classify::starts_json_object(payload) {
         return false;
     }
     serde_json::from_slice::<RiderDmEnvelopeHead>(payload)
@@ -1929,7 +1929,7 @@ pub(crate) fn extract_rider_dm_sent_at_ms(payload: &[u8]) -> Option<i64> {
             .ok()
             .and_then(|(env, _)| env.sent_at_ms)?
     } else {
-        if payload.first() != Some(&b'{') {
+        if !crate::history::classify::starts_json_object(payload) {
             return None;
         }
         let env: RiderDmEnvelopeHead = serde_json::from_slice(payload).ok()?;

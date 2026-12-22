@@ -927,7 +927,7 @@ pub(crate) fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
     {
         return DmBusPayloadKind::Other;
     }
-    if payload.first() == Some(&b'{') {
+    if crate::history::classify::starts_json_object(payload) {
         #[derive(Deserialize)]
         struct JsonKindProbe {
             #[serde(rename = "type")]
@@ -3672,6 +3672,10 @@ mod tests {
         );
         assert_eq!(
             classify_dm_bus_payload_kind(br#"{"type":"file-offer","transfer_id":"t"}"#),
+            DmBusPayloadKind::FileControl
+        );
+        assert_eq!(
+            classify_dm_bus_payload_kind(b" \n\t\r{\"type\":\"file-offer\",\"transfer_id\":\"t\"}"),
             DmBusPayloadKind::FileControl
         );
         assert_eq!(

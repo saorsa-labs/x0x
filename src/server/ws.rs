@@ -10521,27 +10521,37 @@ mod tests {
         use axum::routing::get;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
-        use super::super::sse::tests::a2a_push_wire_frame;
+        use super::super::sse::tests::{a2a_push_wire_frame, whitespace_led_a2a_push_wire_frame};
 
         let (state, _dir) = isolated_ws_test_state().await;
         let sender = crate::identity::AgentKeypair::generate()?.agent_id();
         let machine = crate::identity::MachineKeypair::generate()?.machine_id();
         let sender_hex = hex::encode(sender.as_bytes());
-        let mut row = dm_history_row(
-            &sender_hex,
-            sender_hex.clone(),
-            hex::encode(machine.as_bytes()),
-            "",
-            1_000,
-        );
-        row.payload = a2a_push_wire_frame("stored-token");
-        row.msg_id = crate::history::HistoryRecord::compute_msg_id(None, &row.payload);
-        state
-            .agent
-            .history()
-            .context("history")?
-            .store()
-            .insert(&row)?;
+        let stored = [
+            a2a_push_wire_frame("stored-token"),
+            whitespace_led_a2a_push_wire_frame("stored-token"),
+        ];
+        let live = [
+            a2a_push_wire_frame("live-token"),
+            whitespace_led_a2a_push_wire_frame("live-token"),
+        ];
+        for (sent_at, payload) in (1_000..).zip(&stored) {
+            let mut row = dm_history_row(
+                &sender_hex,
+                sender_hex.clone(),
+                hex::encode(machine.as_bytes()),
+                "",
+                sent_at,
+            );
+            row.payload = payload.clone();
+            row.msg_id = crate::history::HistoryRecord::compute_msg_id(None, &row.payload);
+            state
+                .agent
+                .history()
+                .context("history")?
+                .store()
+                .insert(&row)?;
+        }
 
         let app = axum::Router::new()
             .route("/ws", get(ws_handler))
@@ -10556,9 +10566,14 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
 
         for durable in [false, true] {
-            for (path, direct) in [
-                ("/ws", false),
-                ("/ws/direct?include_protocol=true&backfill=10", true),
+            for (path, direct, a2a_allowed) in [
+                ("/ws", false, durable),
+                (
+                    "/ws/direct?include_protocol=true&backfill=10",
+                    true,
+                    durable,
+                ),
+                ("/ws/direct?backfill=10", true, false),
             ] {
                 let label = format!("{path}, durable={durable}");
                 let request = if durable {
@@ -10585,7 +10600,7 @@ mod tests {
                         }
                         wire.push(frame);
                     }
-                    for payload in [a2a_push_wire_frame("live-token"), b"chat".to_vec()] {
+                    for payload in live.iter().cloned().chain([b"chat".to_vec()]) {
                         state
                             .agent
                             .direct_messaging()
@@ -10612,11 +10627,8 @@ mod tests {
                     .filter_map(|frame| frame["payload"].as_str())
                     .map(|payload| BASE64.decode(payload))
                     .collect::<Result<_, _>>()?;
-                let expected_wire = if durable && direct {
-                    vec![
-                        a2a_push_wire_frame("stored-token"),
-                        a2a_push_wire_frame("live-token"),
-                    ]
+                let expected_wire = if a2a_allowed && direct {
+                    [stored.as_slice(), live.as_slice()].concat()
                 } else {
                     Vec::new()
                 };
@@ -10642,7 +10654,7 @@ mod tests {
                     }
                     events.push(event_type);
                 }
-                let expected_events: &[&str] = if durable {
+                let expected_events: &[&str] = if a2a_allowed {
                     &["a2a.stream", "a2a.stream_end", "a2a.push"]
                 } else {
                     &[]

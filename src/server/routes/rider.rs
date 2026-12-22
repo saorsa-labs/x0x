@@ -5975,6 +5975,11 @@ mod tests {
             x0x::dm::effective_dm_history_sent_at_ms(&new_rider_bytes, false, outer_ms, seen_ms),
             1_700_000_123_456
         );
+        let whitespace_led = [b" \n\t\r".as_slice(), &new_rider_bytes].concat();
+        assert_eq!(
+            x0x::dm::effective_dm_history_sent_at_ms(&whitespace_led, false, outer_ms, seen_ms),
+            1_700_000_123_456
+        );
         let future_bytes = serde_json::to_vec(&RiderDmEnvelope {
             sent_at_ms: Some(u64::try_from(seen_ms).unwrap() + 3_600_000),
             ..new_rider.clone()
