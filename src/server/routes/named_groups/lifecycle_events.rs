@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 
 use crate as x0x;
-use crate::server::rider_auth::RiderTokenRecord;
 use crate::server::sse::{
     SseEvent, GROUP_EPOCH_CHANGED_EVENT, GROUP_JOIN_REQUEST_OUTCOME_EVENT, GROUP_JOIN_STATUS_EVENT,
     GROUP_KEYS_READY_EVENT, GROUP_MEMBER_CHANGED_EVENT, GROUP_UPDATED_EVENT,
@@ -313,11 +312,9 @@ pub(in crate::server) fn ensure_join_tracking_if_untracked(
     entry.mls_group_id = mls_group_id.to_string();
     if !entry.active_join {
         entry.active_join = true;
-        if entry
-            .last_emitted
-            .as_ref()
-            .is_some_and(|prev| prev.keys_state.as_deref() == Some("ready"))
-        {
+        if entry.last_emitted.as_ref().is_some_and(|prev| {
+            matches!(prev.keys_state.as_deref(), Some("ready" | "not_applicable"))
+        }) {
             entry.last_emitted = None;
         }
     }
@@ -780,6 +777,9 @@ pub(in crate::server) async fn emit_durable_group_transitions(
                 {
                     notify_secure_group_listener(state);
                 }
+                if false {
+                    ensure_join_tracking_if_untracked(state, &stable_id, &curr.mls_group_id);
+                }
 
                 for req in prev.join_requests.values() {
                     if !req.requester_agent_id.eq_ignore_ascii_case(&local_hex) || !req.is_pending()
@@ -1157,98 +1157,5 @@ fn emit_group_update_diffs(
                 "state_revision": curr.state_revision,
             }),
         );
-    }
-}
-
-/// Project a `group.*` broadcast event onto `GET /rider/events` for a rider
-/// explicitly granted that group, redacting fields riders are forbidden to read
-/// on `GET /groups/:id` and `GET /groups/:id/members` (ADR-0039).
-pub(in crate::server) async fn project_group_lifecycle_event_for_rider(
-    state: &AppState,
-    record: &RiderTokenRecord,
-    event: &SseEvent,
-) -> Option<SseEvent> {
-    if !matches!(
-        event.event_type.as_str(),
-        GROUP_JOIN_STATUS_EVENT
-            | GROUP_KEYS_READY_EVENT
-            | GROUP_EPOCH_CHANGED_EVENT
-            | GROUP_JOIN_REQUEST_OUTCOME_EVENT
-            | GROUP_MEMBER_CHANGED_EVENT
-            | GROUP_UPDATED_EVENT
-    ) {
-        return None;
-    }
-    if event
-        .data
-        .get("secure_plane")
-        .and_then(|v| v.as_str())
-        .is_some_and(|p| p == "mls")
-    {
-        return None;
-    }
-    let raw_gid = event.data.get("group_id").and_then(|v| v.as_str())?;
-    let granted = if record.groups.iter().any(|g| g == raw_gid) {
-        true
-    } else {
-        let groups = state.named_groups.read().await;
-        crate::server::resolve_group_entry_locked(&groups, raw_gid).is_some_and(|(key, info)| {
-            record
-                .groups
-                .iter()
-                .any(|g| g == key || g == info.stable_group_id() || g == &info.mls_group_id)
-        })
-    };
-    if !granted {
-        return None;
-    }
-
-    match event.event_type.as_str() {
-        GROUP_JOIN_STATUS_EVENT
-        | GROUP_KEYS_READY_EVENT
-        | GROUP_EPOCH_CHANGED_EVENT
-        | GROUP_JOIN_REQUEST_OUTCOME_EVENT => Some(event.clone()),
-        GROUP_UPDATED_EVENT => {
-            let kind = event.data.get("kind").and_then(|v| v.as_str())?;
-            let mut data = serde_json::json!({
-                "group_id": raw_gid,
-                "kind": kind,
-                "state_revision": event.data.get("state_revision").cloned().unwrap_or(serde_json::Value::Null),
-            });
-            if let Some(w) = event.data.get("withdrawn") {
-                data["withdrawn"] = w.clone();
-            }
-            if let Some(fq) = event.data.get("fork_quarantined") {
-                data["fork_quarantined"] = fq.clone();
-            }
-            Some(SseEvent {
-                event_type: event.event_type.clone(),
-                data,
-            })
-        }
-        GROUP_MEMBER_CHANGED_EVENT => {
-            let target = event.data.get("agent_id").and_then(|v| v.as_str())?;
-            let local_hex = hex::encode(state.agent.agent_id().as_bytes());
-            if !target.eq_ignore_ascii_case(&local_hex)
-                && !target.eq_ignore_ascii_case(&record.sub_agent_id)
-            {
-                return None;
-            }
-            let mut data = serde_json::json!({
-                "group_id": raw_gid,
-                "action": event.data.get("action").cloned().unwrap_or(serde_json::Value::Null),
-                "agent_id": target,
-                "state_revision": event.data.get("state_revision").cloned().unwrap_or(serde_json::Value::Null),
-                "roster_revision": event.data.get("roster_revision").cloned().unwrap_or(serde_json::Value::Null),
-            });
-            if let Some(role) = event.data.get("role") {
-                data["role"] = role.clone();
-            }
-            Some(SseEvent {
-                event_type: event.event_type.clone(),
-                data,
-            })
-        }
-        _ => None,
     }
 }

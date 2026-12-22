@@ -379,6 +379,7 @@ pub(super) async fn events_sse(
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] SSE client lagged behind broadcast stream");
                             yield Ok(resync_sse_event(GROUP_JOIN_REQUEST_EVENT));
+                            yield Ok(resync_sse_event(GROUP_LIFECYCLE_STREAM));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -1524,7 +1525,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn sse_lagged_broadcast_emits_group_join_request_resync() {
+    fn sse_lagged_broadcast_emits_group_join_request_and_lifecycle_resync() {
         run_with_large_stack(async {
             let (state, _dir) = isolated_test_state().await;
 
@@ -1552,6 +1553,15 @@ pub(super) mod tests {
                 events_text.contains("\"type\":\"resync\"")
                     && events_text.contains("\"stream\":\"group.join_request\""),
                 "{events_text}"
+            );
+            let lifecycle_text = if events_text.contains("group.lifecycle") {
+                events_text
+            } else {
+                read_sse_until(&mut events_stream, "group.lifecycle").await
+            };
+            assert!(
+                lifecycle_text.contains("\"stream\":\"group.lifecycle\""),
+                "{lifecycle_text}"
             );
         });
     }

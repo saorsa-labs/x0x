@@ -1,4 +1,4 @@
-//! Push/wake tests for group lifecycle SSE events, `/rider/events` teeing,
+//! Push/wake tests for group lifecycle SSE events, `/rider/events` isolation,
 //! session-bearer scoping, and prompt `< 500 ms` subscription in
 //! `spawn_secure_group_chat_listener`.
 
@@ -1061,7 +1061,7 @@ async fn untracked_awaiting_keys_and_effective_keys_join_status_resolve_cleanly(
 }
 
 #[tokio::test]
-async fn session_bearer_and_rider_events_enforce_group_scope_and_redactions() -> Result<()> {
+async fn session_bearer_group_scope_and_rider_events_exclude_group_lifecycle() -> Result<()> {
     let (state, _dir) = secure_endpoint_test_state().await?;
     let local_id = state.agent.agent_id();
     let local_hex = hex::encode(local_id.as_bytes());
@@ -1131,7 +1131,7 @@ async fn session_bearer_and_rider_events_enforce_group_scope_and_redactions() ->
     let mut rider_sse = SseClientStream::connect(&app, "/rider/events", &rider_token).await?;
 
     // 1. Update on ungranted private group where local daemon has NO active seat:
-    //    durable owner sees it; non-durable session bearer and ungranted rider do NOT.
+    //    durable owner sees it; non-durable session bearer and rider do NOT.
     ungranted.description = "top secret v2".to_string();
     ungranted.state_revision += 1;
     ungranted.recompute_state_hash();
@@ -1144,73 +1144,52 @@ async fn session_bearer_and_rider_events_enforce_group_scope_and_redactions() ->
     session_sse.assert_quiet(Duration::from_millis(80)).await?;
     rider_sse.assert_quiet(Duration::from_millis(80)).await?;
 
-    // 2. Metadata update + third-party add + rider own-seat add on granted group:
-    //    rider receives `group.updated` with `description`/`name` redacted,
-    //    does NOT receive third-party `group.member_changed`, and DOES receive
-    //    its own `sub_agent_id` `group.member_changed` with invite metadata stripped.
+    // 2. Metadata update, member adds and epoch change on the rider's granted group:
+    //    owner and session see them; the rider sees nothing, because riders have
+    //    no `GET /groups/*` read route (ADR-0039).
     granted.description = "updated confidential description".to_string();
-    granted.add_member(
-        other_peer_hex.clone(),
-        x0x::groups::GroupRole::Member,
-        Some(local_hex.clone()),
-        None,
-    );
-    granted.issued_invites.insert(
-        "rider-secret".to_string(),
-        x0x::groups::IssuedInviteRecord {
-            created_at_secs: 100,
-            expires_at_secs: 9_999_999_999,
-            max_role: x0x::groups::GroupRole::Member,
-            consumed_by: Some(rider_sub_hex.clone()),
-            consumed_at_ms: Some(200),
-            intended_joiner: None,
-            origin: Default::default(),
-            signed_link: None,
-            base_roster_root: None,
-        },
-    );
-    granted.add_member(
-        rider_sub_hex.clone(),
-        x0x::groups::GroupRole::Member,
-        Some(local_hex.clone()),
-        None,
-    );
+    for member in [&other_peer_hex, &rider_sub_hex] {
+        granted.add_member(
+            member.clone(),
+            x0x::groups::GroupRole::Member,
+            Some(local_hex.clone()),
+            None,
+        );
+    }
     granted.secret_epoch = 2;
     granted.roster_revision += 1;
     granted.state_revision += 1;
     granted.recompute_state_hash();
     persist_named_group_info(&state, &granted_gid, granted).await?;
 
-    let rider_member_ev = rider_sse
-        .expect_event("group.member_changed", Duration::from_secs(1))
-        .await?;
-    assert_eq!(rider_member_ev["group_id"], granted_gid);
-    assert_eq!(rider_member_ev["agent_id"], rider_sub_hex);
-    assert_eq!(rider_member_ev["action"], "added");
-    assert!(
-        rider_member_ev.get("origin").is_none()
-            && rider_member_ev.get("invite_id").is_none()
-            && rider_member_ev.get("inviter").is_none(),
-        "rider projection must redact invite fields: {rider_member_ev}"
-    );
-
-    let rider_upd_ev = rider_sse
-        .expect_event("group.updated", Duration::from_secs(1))
-        .await?;
-    assert_eq!(rider_upd_ev["group_id"], granted_gid);
-    assert_eq!(rider_upd_ev["kind"], "metadata");
-    assert!(
-        rider_upd_ev.get("description").is_none() && rider_upd_ev.get("name").is_none(),
-        "rider projection must redact metadata body fields (ADR-0039): {rider_upd_ev}"
-    );
-
-    let rider_epoch_ev = rider_sse
-        .expect_event("group.epoch_changed", Duration::from_secs(1))
-        .await?;
-    assert_eq!(rider_epoch_ev["group_id"], granted_gid);
-    assert_eq!(rider_epoch_ev["secret_epoch"], 2);
-
+    for sse in [&mut owner_sse, &mut session_sse] {
+        for expected in [
+            "group.member_changed",
+            "group.updated",
+            "group.epoch_changed",
+        ] {
+            let ev = sse.expect_event(expected, Duration::from_secs(1)).await?;
+            assert_eq!(ev["group_id"], granted_gid);
+        }
+    }
     rider_sse.assert_quiet(Duration::from_millis(80)).await?;
+
+    // 3. A broadcast burst past the channel capacity gives the rider no `resync`.
+    for epoch in 0..300u64 {
+        let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
+            event_type: "group.keys_ready".to_string(),
+            data: serde_json::json!({
+                "group_id": granted_gid,
+                "secure_plane": "gss",
+                "secret_epoch": epoch,
+                "keys_state": "ready",
+            }),
+        });
+    }
+    owner_sse
+        .expect_event("resync", Duration::from_secs(1))
+        .await?;
+    rider_sse.assert_quiet(Duration::from_millis(200)).await?;
     Ok(())
 }
 
@@ -1508,6 +1487,101 @@ async fn non_encrypted_approval_emits_active_join_status_after_idle_not_member()
 }
 
 #[tokio::test]
+async fn untracked_non_encrypted_seat_emits_active_join_status() -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let app = events_app(&state);
+
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let authority = x0x::identity::AgentId([0x62; 32]);
+    let authority_hex = hex::encode(authority.as_bytes());
+    let gid = "a7".repeat(32);
+    let mut policy = x0x::groups::GroupPolicyPreset::PublicOpen.to_policy();
+    policy.admission = x0x::groups::GroupAdmission::RequestAccess;
+    let mut info = x0x::groups::GroupInfo::with_policy(
+        "Untracked Public Space".to_string(),
+        String::new(),
+        authority,
+        gid.clone(),
+        policy,
+    );
+    let request = x0x::groups::JoinRequest::new(gid.clone(), local_hex.clone(), None, 1_000);
+    let request_id = request.request_id.clone();
+    info.join_requests.insert(request_id.clone(), request);
+    info.recompute_state_hash();
+    state
+        .named_groups
+        .write()
+        .await
+        .insert(gid.clone(), info.clone());
+    // The startup seed does not track an idle `not_member` group, so this is
+    // the state of a daemon that restarted with its request pending.
+    lifecycle_events::seed_join_status_tracker(&state).await;
+    let tracked = || {
+        state
+            .join_status_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&gid)
+    };
+    assert!(!tracked(), "precondition: the group must be untracked");
+    let mut sse = SseClientStream::connect(&app, "/events", &state.api_token).await?;
+
+    let next_roster_revision = info.roster_revision + 1;
+    set_join_request_approved(
+        &mut info,
+        &request_id,
+        &authority_hex,
+        &local_hex,
+        next_roster_revision,
+        2_000,
+    );
+    info.state_revision += 1;
+    info.recompute_state_hash();
+    persist_named_group_info(&state, &gid, info.clone()).await?;
+    let active = sse
+        .expect_event("group.join_status", Duration::from_secs(1))
+        .await?;
+    assert_eq!(active["group_id"], gid);
+    assert_eq!(active["join_state"], "idle");
+    assert_eq!(active["membership_state"], "active");
+    assert_eq!(active["keys_state"], "not_applicable");
+    sse.assert_quiet(Duration::from_millis(60)).await?;
+
+    // Removal, then an admin direct-add to the record this daemon still holds:
+    // the second seat is a new transition and must not be deduplicated away.
+    info.remove_member(&local_hex, Some(authority_hex.clone()));
+    info.roster_revision += 1;
+    info.state_revision += 1;
+    info.recompute_state_hash();
+    persist_named_group_info(&state, &gid, info.clone()).await?;
+    while sse
+        .next_json_within(Duration::from_millis(60))
+        .await?
+        .is_some()
+    {}
+
+    info.add_member(
+        local_hex.clone(),
+        x0x::groups::GroupRole::Member,
+        Some(authority_hex),
+        None,
+    );
+    info.roster_revision += 1;
+    info.state_revision += 1;
+    info.recompute_state_hash();
+    persist_named_group_info(&state, &gid, info.clone()).await?;
+    let readded = sse
+        .expect_event("group.join_status", Duration::from_secs(1))
+        .await?;
+    assert_eq!(readded["membership_state"], "active");
+    assert_eq!(readded["keys_state"], "not_applicable");
+
+    persist_named_group_info(&state, &gid, info).await?;
+    sse.assert_quiet(Duration::from_millis(60)).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn seat_from_another_path_does_not_approve_a_pending_join_request() -> Result<()> {
     let (state, _dir) = secure_endpoint_test_state().await?;
     let app = events_app(&state);
@@ -1576,62 +1650,6 @@ async fn seat_from_another_path_does_not_approve_a_pending_join_request() -> Res
     assert_eq!(approved["outcome"], "approved");
     assert_eq!(approved["group_id"], stable_id);
     assert_eq!(approved["mls_group_id"], mls_id);
-    Ok(())
-}
-
-#[tokio::test]
-async fn rider_events_emit_resync_when_group_events_are_lost_to_lag() -> Result<()> {
-    let (state, _dir) = secure_endpoint_test_state().await?;
-    let gid = "a6".repeat(32);
-    let mut tokens = Vec::new();
-    for (sub, groups) in [("b1", vec![gid.clone()]), ("b2", Vec::new())] {
-        let token = state
-            .rider_tokens
-            .lock()
-            .await
-            .issue(
-                sub.repeat(32),
-                groups,
-                None,
-                600,
-                "93".repeat(32),
-                None,
-                None,
-                crate::server::rider_auth::unix_now_secs(),
-                vec!["inbox:read".to_string()],
-            )
-            .await?
-            .0;
-        tokens.push(token);
-    }
-    let app = events_app(&state);
-    let mut granted = SseClientStream::connect(&app, "/rider/events", &tokens[0]).await?;
-    let mut ungranted = SseClientStream::connect(&app, "/rider/events", &tokens[1]).await?;
-
-    for epoch in 0..64u64 {
-        let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
-            event_type: "group.keys_ready".to_string(),
-            data: serde_json::json!({
-                "group_id": gid,
-                "secure_plane": "gss",
-                "secret_epoch": epoch,
-                "keys_state": "ready",
-            }),
-        });
-    }
-
-    let Some((event, payload)) = granted.next_json_within(Duration::from_secs(2)).await? else {
-        anyhow::bail!("lagged rider stream emitted nothing");
-    };
-    assert_eq!(event, "resync", "{payload}");
-    assert_eq!(payload["type"], "resync");
-    assert_eq!(payload["stream"], "group.lifecycle");
-    let resumed = granted
-        .expect_event("group.keys_ready", Duration::from_secs(2))
-        .await?;
-    assert_eq!(resumed["group_id"], gid);
-
-    ungranted.assert_quiet(Duration::from_millis(200)).await?;
     Ok(())
 }
 

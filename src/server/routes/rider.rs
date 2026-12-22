@@ -2033,14 +2033,12 @@ pub(in crate::server) async fn rider_events_sse(
     let mut shutdown_rx = state.shutdown_notify.subscribe();
     let mut wake_rx = state.rider_wake_tx.subscribe();
     let mut cert_rx = state.agent.subscribe_verified_certificates();
-    let mut broadcast_rx = state.broadcast_tx.subscribe();
     let state_clone = Arc::clone(&state);
 
     let stream = async_stream::stream! {
         let _guard = slot_guard;
         let mut pending_unverified: BTreeMap<u64, PendingUnverifiedRow> = BTreeMap::new();
         let mut cert_rx_open = true;
-        let mut broadcast_rx_open = true;
         // Bounded initial replay strictly within granted scopes.
         if let Ok((rows, _, batch_max_id, _, deferred)) = visible_rows_for_rider_with_deferred(
             &state_clone,
@@ -2135,39 +2133,6 @@ pub(in crate::server) async fn rider_events_sse(
                 }
                 _ = pending_recheck_tick.tick(), if !pending_unverified.is_empty() => {
                     recheck_pending = true;
-                }
-                bcast = broadcast_rx.recv(), if broadcast_rx_open => {
-                    match bcast {
-                        Ok(ev) => {
-                            let Ok(live_record) = resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await else {
-                                break;
-                            };
-                            if let Some(projected) = crate::server::routes::named_groups::lifecycle_events::project_group_lifecycle_event_for_rider(
-                                &state_clone,
-                                &live_record,
-                                &ev,
-                            ).await {
-                                let data = serde_json::to_string(&projected).unwrap_or_default();
-                                yield Ok::<Event, Infallible>(Event::default().event(projected.event_type).data(data));
-                            }
-                            continue;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let Ok(live_record) = resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await else {
-                                break;
-                            };
-                            if !live_record.groups.is_empty() {
-                                yield Ok::<Event, Infallible>(crate::server::sse::resync_sse_event(
-                                    crate::server::sse::GROUP_LIFECYCLE_STREAM,
-                                ));
-                            }
-                            continue;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            broadcast_rx_open = false;
-                            continue;
-                        }
-                    }
                 }
             }
 
