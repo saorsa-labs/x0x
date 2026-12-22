@@ -1,6 +1,6 @@
-**Use named groups for invite-based coordination, and MLS helpers for encryption.**
+**Use named groups for invite-based coordination and, with `confidentiality: mls_encrypted`, for encryption.**
 
-> Status: the current upstream `x0x` daemon has two separate group surfaces: `x0x group ...` for named groups and invites, and `x0x groups ...` for low-level MLS helpers. They are related, but they are not yet one turnkey secure group-chat product.
+> Status: the current upstream `x0x` daemon has two separate group surfaces: `x0x group ...` for named groups, invites and encrypted group content, and the legacy `x0x groups ...`, which does not encrypt anything. Its `encrypt`, `decrypt` and `welcome` commands are retired in v0.67 and return `410 Gone`; only group and member management remains.
 
 ## Stable identity + evolving validity (Phase D.3)
 

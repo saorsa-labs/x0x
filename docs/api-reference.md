@@ -2679,7 +2679,7 @@ entirely absent. The same optional field appears on `/ws` and `/ws/direct`
 `direct_message` frames and on per-peer rows of `GET /diagnostics/dm`;
 it is never gossiped, never announced, and never on `/peers`.
 
-## MLS encrypted groups
+## Legacy MLS groups
 
 Operational invariant (maintainer follow-up): legacy/raw `/mls/groups` helpers
 must not expose usable key material or reactivate a withdrawn named group. A
