@@ -295,6 +295,21 @@ pub(in crate::server) async fn grants_issue(
     .await
 }
 
+fn queued_capability_delivery_hint(
+    delivery: &[x0x::share_grant::GrantDelivery],
+) -> Option<&'static str> {
+    let held_for_advert = delivery.iter().any(|d| {
+        d.queued
+            && d.error.as_deref().is_some_and(|e| {
+                e.starts_with("recipient_capability_pending: share_grant")
+                    || e.starts_with("recipient_capability_unavailable: share_grant")
+            })
+    });
+    held_for_advert.then_some(
+        "The grant is active locally and queued for automatic delivery; the peer's signed capability advert (share_grant_v1) has not arrived yet, so x0xd will deliver it automatically once the peer is online and its advert arrives (no need to re-run grant).",
+    )
+}
+
 /// Deliver a newly signed and stored grant (issue or renewal) and build the
 /// response. `renews` names the grant a renewal replaces.
 async fn deliver_new_grant(
@@ -352,6 +367,9 @@ async fn deliver_new_grant(
         body["warning"] = serde_json::json!(
             "user identity is not announced on this daemon; run `x0x announce --include-user --consent` (or POST /announce with include_user_identity=true, human_consent=true) on each of your daemons so peer daemons can verify your certificate"
         );
+    }
+    if let Some(hint) = queued_capability_delivery_hint(&delivery) {
+        body["delivery_hint"] = serde_json::json!(hint);
     }
     if let Some(skipped) = skipped_agents {
         body["skipped_agents"] = serde_json::json!(skipped);
@@ -2393,5 +2411,38 @@ mod tests {
             "{granted_agents:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn queued_capability_delivery_hint_fires_only_for_queued_share_grant_advert_waits() {
+        let delivered = vec![x0x::share_grant::GrantDelivery {
+            agent: "aa".repeat(32),
+            delivered: true,
+            queued: false,
+            error: None,
+            envelope: "v2",
+        }];
+        assert!(queued_capability_delivery_hint(&delivered).is_none());
+
+        let pending_cap = vec![x0x::share_grant::GrantDelivery {
+            agent: "aa".repeat(32),
+            delivered: false,
+            queued: true,
+            error: Some("recipient_capability_pending: share_grant_v1".to_string()),
+            envelope: "v1",
+        }];
+        let hint = queued_capability_delivery_hint(&pending_cap)
+            .expect("queued share_grant_v1 wait should produce delivery_hint");
+        assert!(hint.contains("share_grant_v1"), "{hint}");
+        assert!(hint.contains("queued for automatic delivery"), "{hint}");
+
+        let upgrade_needed = vec![x0x::share_grant::GrantDelivery {
+            agent: "aa".repeat(32),
+            delivered: false,
+            queued: true,
+            error: Some("recipient_upgrade_required: share_grant_v1".to_string()),
+            envelope: "v1",
+        }];
+        assert!(queued_capability_delivery_hint(&upgrade_needed).is_none());
     }
 }
