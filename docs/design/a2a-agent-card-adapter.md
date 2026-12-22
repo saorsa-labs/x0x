@@ -38,8 +38,8 @@ sibling `GET /agent/card/a2a` route. Registries (§8.2) can index the card.
 | `provider` | `user_id` (if present) → org/name | optional human identity |
 | `skills[]` | `stores`, `groups`, exec capability | see §4 |
 | `securitySchemes` | x0x QUIC ML-DSA + AgentCertificate | see §5 |
-| `capabilities.streaming` | `true` | x0x supports stream DMs |
-| `capabilities.pushNotifications` | `true` | via gossip topic (binding §6) |
+| `capabilities.streaming` | `A2aContext::capabilities` | `false` from `x0xd`; `true` only when the serving app answers `message/stream` (binding §5) |
+| `capabilities.pushNotifications` | `A2aContext::capabilities` | `false` from `x0xd`; `true` only when the serving app answers push-config methods (binding §6) |
 | `defaultInputModes` / `defaultOutputModes` | `["text/plain","application/json"]` | configurable |
 | (x0x extension) `x0xAgentId` | `agent_id` | 32-byte hex; the real address |
 | (x0x extension) `x0xMachineId` | `machine_id` | hex |

@@ -89,6 +89,8 @@ pub(crate) fn format_events_sse_frame(
                 format_untrusted_cli_token(payload["stream"].as_str().unwrap_or("unknown"));
             let action = if payload["stream"] == "group.lifecycle" {
                 "re-read group state"
+            } else if payload["stream"] == "a2a" {
+                "resubscribe open A2A streams"
             } else {
                 "re-read pending requests"
             };

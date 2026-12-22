@@ -44,6 +44,7 @@ mod routes;
 pub(crate) fn is_server_internal_plumbing_payload_for_test(payload: &[u8]) -> bool {
     routes::named_groups::is_server_internal_plumbing_payload(payload)
 }
+mod a2a_events;
 mod sse;
 mod state;
 mod sticky_capabilities;
@@ -1669,6 +1670,7 @@ async fn serve_with_options_inner(
         history_config: config.history.clone(),
         groups_config: config.groups.clone(),
         report_config: config.report.clone(),
+        a2a_tracker: Arc::new(a2a_events::A2aEventTracker::new()),
         subscriptions: RwLock::new(HashMap::new()),
         task_lists: RwLock::new(HashMap::new()),
         kv_stores: RwLock::new(HashMap::new()),
@@ -3349,6 +3351,10 @@ async fn serve_with_options_inner(
     bg_tasks.push((
         "received_report_listener",
         tokio::spawn(report::run_received_report_listener(Arc::clone(&state))),
+    ));
+    bg_tasks.push((
+        "a2a_event_listener",
+        tokio::spawn(a2a_events::run_a2a_event_listener(Arc::clone(&state))),
     ));
 
     {

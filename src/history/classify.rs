@@ -322,6 +322,17 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
     }
 
     if payload.first() == Some(&b'{') {
+        let a2a_envelope = crate::a2a::binding::probe_binding_version(payload)
+            .filter(|version| version == crate::a2a::binding::X0X_BINDING_VERSION)
+            .and_then(|_| crate::a2a::binding::decode_envelope(payload).ok());
+        // Every decoded a2a/1 envelope is binding plumbing, including unary
+        // `request`/`response` kinds, so none of it is stored or shown as chat.
+        if a2a_envelope.is_some() {
+            return (
+                DmContentClassification::protocol("protocol/a2a"),
+                DmPayloadClass::Ephemeral,
+            );
+        }
         if let Ok(probe) = serde_json::from_slice::<Probe>(payload) {
             if let Some(tag) = probe.type_tag.as_ref().and_then(serde_json::Value::as_str) {
                 if FILE_CHUNK_TYPE_TAGS.contains(&tag) {
@@ -872,6 +883,44 @@ mod tests {
             classify_dm_content(br#"{"note":"plain json chat","version":"1.0"}"#),
             DmContentClassification::user("chat")
         );
+    }
+
+    #[test]
+    fn a2a_request_and_response_envelopes_are_protocol_ephemeral() {
+        for payload in [
+            br#"{"x0xBinding":"a2a/1","corrId":"r1","kind":"request","jsonrpc":{"jsonrpc":"2.0","method":"message/send","id":"r1","params":{}}}"#.as_slice(),
+            br#"{"x0xBinding":"a2a/1","corrId":"r1","kind":"response","jsonrpc":{"jsonrpc":"2.0","result":{},"id":"r1"}}"#.as_slice(),
+            br#"{"x0xBinding":"a2a/1","corrId":"r2","kind":"future-kind","jsonrpc":{}}"#.as_slice(),
+        ] {
+            assert_eq!(
+                classify_dm_content(payload),
+                DmContentClassification::protocol("protocol/a2a")
+            );
+            assert_eq!(classify_dm_payload(payload), DmPayloadClass::Ephemeral);
+        }
+        // Plain app JSON that merely mentions the kind stays chat.
+        let chat = br#"{"kind":"request","text":"hello"}"#.as_slice();
+        assert_eq!(
+            classify_dm_content(chat),
+            DmContentClassification::user("chat")
+        );
+    }
+
+    #[test]
+    fn a2a_stream_and_push_envelopes_are_protocol_ephemeral() {
+        for payload in [
+            br#"{"x0xBinding":"a2a/1","corrId":"c1","kind":"stream","seq":0,"taskId":"t1","jsonrpc":{"jsonrpc":"2.0","result":{},"id":"c1"}}"#.as_slice(),
+            br#"{"x0xBinding":"a2a/1","corrId":"c1","kind":"stream-end","seq":1,"taskId":"t1","jsonrpc":{"jsonrpc":"2.0","result":{"end":true},"id":"c1"}}"#.as_slice(),
+            br#"{"x0xBinding":"a2a/1","corrId":"c1","kind":"stream-cancel","taskId":"t1","jsonrpc":{}}"#.as_slice(),
+            br#"{"x0xBinding":"a2a/1","corrId":"p1","kind":"push","seq":1,"taskId":"t1","jsonrpc":{}}"#.as_slice(),
+            br#"{"x0xBinding":"a2a/1","corrId":"p1","kind":"push-receipt","jsonrpc":{}}"#.as_slice(),
+        ] {
+            assert_eq!(
+                classify_dm_content(payload),
+                DmContentClassification::protocol("protocol/a2a")
+            );
+            assert_eq!(classify_dm_payload(payload), DmPayloadClass::Ephemeral);
+        }
     }
 
     #[test]
