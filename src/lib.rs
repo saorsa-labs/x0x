@@ -521,6 +521,11 @@ fn sent_delivery_state<T>(
     match result {
         Ok(_) if proven => history::DmDeliveryState::Delivered,
         Ok(_) | Err(dm::DmError::Timeout { .. }) => history::DmDeliveryState::AckUnknown,
+        Err(dm::DmError::RecipientRejected { reason })
+            if reason == dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL =>
+        {
+            history::DmDeliveryState::PendingApproval
+        }
         Err(_) => history::DmDeliveryState::Failed,
     }
 }
@@ -42363,6 +42368,24 @@ mod tests {
             history::DmDeliveryState::AckUnknown,
             "an Ok without a durable receipt is not proof of delivery"
         );
+        let held: Result<(), dm::DmError> = Err(dm::DmError::RecipientRejected {
+            reason: dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+        });
+        assert_eq!(
+            sent_delivery_state(&held, false),
+            history::DmDeliveryState::PendingApproval,
+            "queued_pending_approval is held for recipient approval, not failed"
+        );
+        for hard_reason in ["reject_unverified_sender", "reject_blocked", "blocked"] {
+            let rejected: Result<(), dm::DmError> = Err(dm::DmError::RecipientRejected {
+                reason: hard_reason.to_string(),
+            });
+            assert_eq!(
+                sent_delivery_state(&rejected, false),
+                history::DmDeliveryState::Failed,
+                "reason={hard_reason} must stay failed"
+            );
+        }
     }
 
     /// #2454 review B: an Ok send without a durable receipt (a v1 send to
