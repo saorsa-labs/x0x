@@ -457,23 +457,17 @@ rm -f "$DM2_LOG"
 proof "direct tokens: $DM_RAW / $DM2_RAW"
 
 # ══════════════════════════════════════════════════════════════════════════
-sec "━━ [8] MLS ENCRYPTION — Post-Quantum ChaCha20 (8 endpoints / 11 checks) ━━"
-R=$(post /mls/groups '{}'); chk "$R" "group_id" "POST /mls/groups (create encrypted group)"
+sec "━━ [8] LEGACY MLS GROUPS — crypto stubs retired (8 endpoints / 11 checks) ━━"
+R=$(post /mls/groups '{}'); chk "$R" "group_id" "POST /mls/groups (create legacy group)"
 MLS_ID=$(fld "$R" "group_id")
 proof "mls_id=${MLS_ID:0:24}..."
 R=$(get /mls/groups); chk "$R" "groups" "GET /mls/groups"
 R=$(get /mls/groups/$MLS_ID); chk "$R" "group_id" "GET /mls/groups/:id"
 R=$(post /mls/groups/$MLS_ID/members "{\"agent_id\":\"$BID\"}"); chk "$R" "ok" "POST /mls/groups/:id/members"
-PT="proof-mls-$TS"
-PT_B64=$(echo -n "$PT" | base64)
-R=$(post /mls/groups/$MLS_ID/encrypt "{\"payload\":\"$PT_B64\"}"); chk "$R" "ciphertext" "POST /mls/groups/:id/encrypt"
-CT=$(fld "$R" "ciphertext"); EPOCH=$(fld "$R" "epoch")
-proof "ct_len=${#CT} epoch=$EPOCH"
-R=$(post /mls/groups/$MLS_ID/decrypt "{\"ciphertext\":\"$CT\",\"epoch\":$EPOCH}"); chk "$R" "payload" "POST /mls/groups/:id/decrypt"
-DEC=$(fld "$R" "payload")
-[[ "$DEC" == "$PT_B64" ]] && ok "  MLS encrypt→decrypt round-trip [PROOF: plaintext matched exactly]" || fail "MLS round-trip" "sent=$PT_B64 got=$DEC"
-proof "decrypt='$(echo "$DEC" | base64 -d 2>/dev/null)'"
-R=$(post /mls/groups/$MLS_ID/welcome "{\"agent_id\":\"$BID\"}"); chk "$R" "ok" "POST /mls/groups/:id/welcome"
+PT_B64=$(echo -n "proof-mls-$TS" | base64)
+R=$(post /mls/groups/$MLS_ID/encrypt "{\"payload\":\"$PT_B64\"}"); chkv "$(http_st) $R" "410 " "POST /mls/groups/:id/encrypt → 410"; chkv "$R" "legacy_mls_stub_retired" "  encrypt names legacy_mls_stub_retired"
+R=$(post /mls/groups/$MLS_ID/decrypt "{\"ciphertext\":\"$PT_B64\",\"epoch\":0}"); chkv "$(http_st) $R" "410 " "POST /mls/groups/:id/decrypt → 410"; chkv "$R" "legacy_mls_stub_retired" "  decrypt names legacy_mls_stub_retired"
+R=$(post /mls/groups/$MLS_ID/welcome "{\"agent_id\":\"$BID\"}"); chkv "$(http_st) $R" "410 " "POST /mls/groups/:id/welcome → 410"; chkv "$R" "legacy_mls_stub_retired" "  welcome names legacy_mls_stub_retired"
 R=$(del /mls/groups/$MLS_ID/members/$BID); chk "$R" "ok" "DELETE /mls/groups/:id/members/:aid"
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -1250,8 +1244,8 @@ R=$($CLI groups get $MLS_ID 2>/dev/null || echo '{"error":"cli_fail"}')
 if echo "$R" | python3 -c "import sys,json;d=json.load(sys.stdin);assert 'group_id' in d or 'members' in d" 2>/dev/null; then ok "x0x groups get $MLS_ID → group data"; else fail "x0x groups get $MLS_ID" "$R"; fi
 R=$($CLI groups add-member $MLS_ID $BID 2>/dev/null || echo '{"error":"cli_fail"}')
 if echo "$R" | python3 -c "import sys,json;d=json.load(sys.stdin);assert 'ok' in d" 2>/dev/null; then ok "x0x groups add-member → ok"; else fail "x0x groups add-member" "$R"; fi
-R=$($CLI groups welcome $MLS_ID $BID 2>/dev/null || echo '{"error":"cli_fail"}')
-if echo "$R" | python3 -c "import sys,json;d=json.load(sys.stdin);assert 'ok' in d" 2>/dev/null; then ok "x0x groups welcome → ok"; else fail "x0x groups welcome" "$R"; fi
+R=$($CLI groups welcome $MLS_ID $BID 2>&1 || true)
+chkv "$R" "legacy_mls_stub_retired" "x0x groups welcome → retired"
 R=$($CLI groups remove-member $MLS_ID $BID 2>/dev/null || echo '{"error":"cli_fail"}')
 if echo "$R" | python3 -c "import sys,json;d=json.load(sys.stdin);assert 'ok' in d" 2>/dev/null; then ok "x0x groups remove-member → ok"; else fail "x0x groups remove-member" "$R"; fi
 # Named groups (spaces)

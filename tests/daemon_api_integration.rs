@@ -1778,6 +1778,13 @@ async fn daemon_api_remove_member() {
     assert!(r["ok"].is_boolean(), "remove_member response: {:?}", r);
 }
 
+async fn assert_legacy_mls_retired(resp: reqwest::Response) {
+    assert_eq!(resp.status(), reqwest::StatusCode::GONE);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"], "legacy_mls_stub_retired");
+}
+
 #[tokio::test]
 #[ignore]
 async fn daemon_api_encrypt_decrypt() {
@@ -1792,34 +1799,21 @@ async fn daemon_api_encrypt_decrypt() {
         .await
         .unwrap();
     let gid = cr["group_id"].as_str().unwrap();
-    // Encrypt
-    let enc: Value = ca(&d)
-        .post(d.url(&format!("/mls/groups/{gid}/encrypt")))
-        .json(&serde_json::json!({"payload": b64(b"secret")}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(enc["ok"], true);
-    let ct = enc["ciphertext"].as_str().unwrap();
-    let epoch = enc["epoch"].as_u64().unwrap();
-    // Decrypt
-    let dec: Value = ca(&d)
-        .post(d.url(&format!("/mls/groups/{gid}/decrypt")))
-        .json(&serde_json::json!({"ciphertext": ct, "epoch": epoch}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(dec["ok"], true);
-    let pt = base64::engine::general_purpose::STANDARD
-        .decode(dec["payload"].as_str().unwrap())
-        .unwrap();
-    assert_eq!(pt, b"secret");
+    for (route, body) in [
+        ("encrypt", serde_json::json!({"payload": b64(b"secret")})),
+        (
+            "decrypt",
+            serde_json::json!({"ciphertext": b64(b"secret"), "epoch": 0}),
+        ),
+    ] {
+        let resp = ca(&d)
+            .post(d.url(&format!("/mls/groups/{gid}/{route}")))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_legacy_mls_retired(resp).await;
+    }
 }
 
 #[tokio::test]
@@ -1843,17 +1837,13 @@ async fn daemon_api_mls_welcome() {
         .send()
         .await
         .unwrap();
-    let r: Value = ca(&d)
+    let resp = ca(&d)
         .post(d.url(&format!("/mls/groups/{gid}/welcome")))
         .json(&serde_json::json!({"agent_id": invitee}))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(r["ok"], true);
-    assert!(r["welcome"].is_string());
+    assert_legacy_mls_retired(resp).await;
 }
 
 #[tokio::test]
