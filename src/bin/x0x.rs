@@ -59,6 +59,7 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
         entries: &[
             ("start", "Start the x0xd daemon", CommandSurface::Launch),
             ("stop", "Stop a running daemon", CommandSurface::Launch),
+            ("restart", "Restart the x0xd daemon", CommandSurface::Launch),
             ("health", "Health check", CommandSurface::Launch),
             (
                 "status",
@@ -674,7 +675,13 @@ enum Commands {
         foreground: bool,
     },
     /// Stop a running daemon.
-    Stop,
+    Stop {
+        /// Unload an active autostart supervisor so the daemon stays stopped until next login.
+        #[arg(long)]
+        for_good: bool,
+    },
+    /// Restart the x0xd daemon.
+    Restart,
     /// Create a redacted problem-report bundle in the daemon's data
     /// directory (`reports/`), or list/inspect received problem reports.
     /// One report per minute. Nothing is sent unless `--deliver-to` names
@@ -1218,13 +1225,13 @@ struct HarnessEnrolArgs {
     /// Extra rider scopes to include in the delegation.
     #[arg(long = "scope")]
     scopes: Vec<String>,
-    /// Raise per-sender foreign wake budget for one sender on this harness (`<AGENT_ID>:<PER_HOUR>/<PER_DAY>`, repeatable; soak/test use, bounded by per-harness caps and never bypasses grant/revocation gate).
+    /// Raise per-sender foreign wake budget for one sender on this harness (`<AGENT_ID>:<PER_HOUR>/<PER_DAY>`, repeatable; soak/test use, bounded by per-harness caps and never bypasses grant/revocation gate or the 4/5m burst breaker). Applies only to that one sender agent (one machine). Other machines of the same user use the default per-sender caps, counted against a per-user total that all of that user's machines share.
     #[arg(long = "sender-wake-budget", value_name = "AGENT_ID:PER_HOUR/PER_DAY")]
     sender_wake_budgets: Vec<String>,
-    /// Override per-harness hourly wake cap (default: 6; soak/test use).
+    /// Override per-harness hourly wake cap (default: 40; soak/test use).
     #[arg(long, value_name = "N")]
     max_wakes_per_hour: Option<usize>,
-    /// Override per-harness daily wake cap (default: 40; soak/test use).
+    /// Override per-harness daily wake cap (default: 200; soak/test use).
     #[arg(long, value_name = "N")]
     max_wakes_per_day: Option<usize>,
 }
@@ -3734,6 +3741,21 @@ async fn run(
         Commands::Start { config, foreground } => {
             return commands::lifecycle::start(name, config.as_deref(), *foreground).await;
         }
+        Commands::Stop { for_good: true } if api.is_some() => {
+            anyhow::bail!(
+                "x0x stop --for-good does not manage a daemon specified with --api; it unloads a \
+                 supervisor on this machine. Drop --api, or drop --for-good"
+            );
+        }
+        Commands::Stop { for_good } if !dump_request && api.is_none() => {
+            return commands::lifecycle::stop_local(name, format, *for_good).await;
+        }
+        Commands::Restart => {
+            if api.is_some() {
+                anyhow::bail!("x0x restart does not manage a daemon specified with --api");
+            }
+            return commands::lifecycle::restart(name).await;
+        }
         Commands::Autostart {
             remove,
             repair,
@@ -5319,7 +5341,7 @@ async fn run(
                 include_protocol,
             }) => commands::ws::direct(&client, backfill, include_protocol).await,
         },
-        Commands::Stop => commands::lifecycle::stop(&client).await,
+        Commands::Stop { .. } => commands::lifecycle::stop(&client).await,
         Commands::Report {
             sub,
             deliver_to,
@@ -5626,6 +5648,7 @@ async fn run(
         | Commands::UserId { .. }
         | Commands::Setup { .. }
         | Commands::Start { .. }
+        | Commands::Restart
         | Commands::Instances
         | Commands::Autostart { .. } => {
             anyhow::bail!("command dispatched earlier — dispatch table out of sync")
@@ -5695,6 +5718,10 @@ const TREE_SECTIONS: &[TreeSection] = &[
             TreeNode {
                 surface: CommandSurface::Launch,
                 lines: &["stop               Stop a running daemon"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["restart            Restart the x0xd daemon"],
             },
             TreeNode {
                 surface: CommandSurface::Launch,
@@ -7743,6 +7770,7 @@ mod tests {
             let expected_launch = vec![
                 "start",
                 "stop",
+                "restart",
                 "health",
                 "status",
                 "doctor",

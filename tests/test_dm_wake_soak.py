@@ -2146,6 +2146,45 @@ def test_audit_ansi_stripping_identity_distinctness_and_token_scrubbing(
     assert "[REDACTED]" in str(err.value)
 
 
+def test_budget_enforcement_recognizes_burst_limited_sender(tmp_path: Path) -> None:
+    assert "burst_limited_sender" in SOAK.RATE_LIMITED_OUTCOMES
+
+    clock, world, _cfg, a, b, _ = _setup_world(tmp_path)
+    cfg_budget = _make_config(tmp_path, scenarios=("budget_enforcement",))
+
+    class BurstLimitingDaemon(FakeDaemon):
+        def _deliver_and_maybe_wake(self, **kwargs: Any) -> None:
+            sender = kwargs["sender"]
+            if self.sender_wake_counts.get(sender.agent_id, 0) >= 1:
+                self._deliver_inbound_dm_row(**kwargs)
+                self._append_audit(
+                    sender_sub_or_daemon_id=sender.sub_agent_id,
+                    outcome="burst_limited_sender",
+                )
+                return
+            super()._deliver_and_maybe_wake(**kwargs)
+
+    b_burst = BurstLimitingDaemon(
+        world,
+        role=b.role,
+        agent_id=b.agent_id,
+        user_id=b.user_id,
+        sub_agent_id=b.sub_agent_id,
+        log_file=b.log_file,
+    )
+    b_burst.sender_hour_cap = 4
+    b_burst.max_wakes_per_hour = 40
+    res, _ = SOAK.execute_soak(
+        cfg_budget,
+        owner_a_client=a,
+        owner_b_client=b_burst,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+    )
+    assert res[0].outcome == "PASS"
+    assert res[0].details["hit_during_fill"] is True
+
+
 def dataclasses_replace_scenarios(cfg: Any, scenarios: tuple[str, ...]) -> Any:
     import dataclasses
 
