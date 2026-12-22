@@ -64,6 +64,7 @@ fn x0x_help_of_every_shimmed_command_is_unchanged() {
     for (golden_name, args) in [
         ("x0x_start", &["start", "--help"][..]),
         ("x0x_stop", &["stop", "--help"]),
+        ("x0x_restart", &["restart", "--help"]),
         ("x0x_instances", &["instances", "--help"]),
         ("x0x_doctor", &["doctor", "--help"]),
         ("x0x_autostart", &["autostart", "--help"]),
@@ -84,6 +85,8 @@ fn x0xd_lifecycle_help_matches_the_goldens() {
     for (golden_name, args) in [
         ("x0xd_service", &["service", "--help"][..]),
         ("x0xd_service_start", &["service", "start", "--help"]),
+        ("x0xd_service_stop", &["service", "stop", "--help"]),
+        ("x0xd_service_restart", &["service", "restart", "--help"]),
         (
             "x0xd_service_autostart",
             &["service", "autostart", "--help"],
