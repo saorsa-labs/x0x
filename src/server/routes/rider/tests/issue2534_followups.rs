@@ -2086,3 +2086,673 @@ async fn rider_dm_ack_by_msg_id_keeps_earlier_unread_dm_visible() {
     let after = local.inbox(&rider).await;
     assert_eq!(bodies(&after), vec!["earlier-dm".to_string()]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rider_events_sse_streams_commits_and_auto_replies_immediately_without_poll_tick() {
+    use futures::StreamExt as _;
+
+    let local = Arc::new(Local::new().await);
+    let group_id = "g-reactive-auto".to_string();
+    let rider = local.rider_with_groups(vec![group_id.clone()]).await;
+    let own = Arc::new(local.same_owner_daemon().await);
+
+    let resp = rider_events_sse(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Query(RiderEventsParams { after_id: None }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+
+    // Drive the lazy SSE body past initial replay (and past any immediate t=0
+    // interval tick on the old loop) so the stream is parked in its live select!
+    // loop before any row commits.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), stream.next())
+            .await
+            .is_err(),
+        "empty stream must park in live loop with no initial frame"
+    );
+
+    // 1. Keep `stream.next()` in flight while a spawned task sleeps 100 ms and
+    //    commits a rider DM [auto] reply to history.db without signalling
+    //    rider_wake_tx.
+    let (dm_auto_payload, _) = rider_dm_from(
+        &own,
+        &local.owner,
+        &rider.sub_hex,
+        "gemini [auto]: dm reply payload",
+    );
+    let local_for_dm = Arc::clone(&local);
+    let own_for_dm = Arc::clone(&own);
+    let dm_deliver = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let committed_at = tokio::time::Instant::now();
+        local_for_dm.deliver(&own_for_dm, dm_auto_payload).await;
+        committed_at
+    });
+
+    let t0 = tokio::time::Instant::now();
+    let dm_chunk = tokio::time::timeout(Duration::from_millis(500), stream.next())
+        .await
+        .expect("DM [auto] reply must arrive promptly via subscribe_wake_commits without 2s poll")
+        .unwrap()
+        .unwrap();
+    let dm_committed_at = dm_deliver.await.unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(500)
+            && dm_committed_at.elapsed() < Duration::from_millis(500),
+        "expected sub-500ms reactive push (total {:?}, post-commit {:?})",
+        t0.elapsed(),
+        dm_committed_at.elapsed()
+    );
+    let dm_text = String::from_utf8_lossy(&dm_chunk);
+    assert!(dm_text.contains("event: inbox"), "{dm_text}");
+    assert!(
+        dm_text.contains(&BASE64.encode(b"gemini [auto]: dm reply payload")),
+        "DM [auto] reply missing from /rider/events frame: {dm_text}"
+    );
+    assert!(dm_text.contains("\"addressed_to_me\":true"), "{dm_text}");
+    assert!(dm_text.contains("\"is_self\":false"), "{dm_text}");
+
+    // Park the stream back in its live select! loop after yielding Case 1.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), stream.next())
+            .await
+            .is_err(),
+        "stream must re-park in live loop with no duplicate frame"
+    );
+
+    // 2. Keep `stream.next()` in flight while a spawned task sleeps 100 ms and
+    //    commits a group [auto] reply to history.db without signalling rider_wake_tx.
+    let group_auto_body = "gemini → @claude [auto]: group reply payload".to_string();
+    let group_msg = x0x::groups::GroupPublicMessage::sign_with_attribution(
+        group_id.clone(),
+        "state".to_string(),
+        1,
+        &own.daemon,
+        None,
+        x0x::groups::GroupPublicMessageKind::Chat,
+        group_auto_body.clone(),
+        x0x::dm::now_unix_ms(),
+        None,
+        None,
+        vec![rider.sub_hex.clone()],
+        None,
+        None,
+    )
+    .unwrap();
+    let artifact = serde_json::to_vec(&group_msg).unwrap();
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let record = x0x::history::HistoryRecord {
+        msg_id: x0x::history::HistoryRecord::compute_msg_id(
+            Some(&artifact),
+            group_msg.body.as_bytes(),
+        ),
+        scope: Scope::Group(group_id),
+        author_agent: Some(own.hex()),
+        author_machine: None,
+        author_pubkey: None,
+        sent_at_ms: now_ms,
+        seen_at_ms: now_ms,
+        direction: x0x::history::Direction::Inbound,
+        content_type: "text/plain".to_string(),
+        payload: group_msg.body.as_bytes().to_vec(),
+        signed_artifact: Some(artifact),
+        signature: None,
+        sig_context: None,
+        provenance: x0x::history::Provenance::VerifiedEnvelope,
+        replace_key: None,
+        thread_root: None,
+        thread_parent: None,
+        ingress_sender_agent: None,
+        logical_request_id: None,
+    };
+    let local_for_group = Arc::clone(&local);
+    let group_commit = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let committed_at = tokio::time::Instant::now();
+        local_for_group
+            .state
+            .agent
+            .history()
+            .unwrap()
+            .record_committed(record)
+            .await
+            .unwrap();
+        committed_at
+    });
+
+    let t1 = tokio::time::Instant::now();
+    let group_chunk = tokio::time::timeout(Duration::from_millis(500), stream.next())
+        .await
+        .expect("group [auto] reply must arrive promptly on /rider/events")
+        .unwrap()
+        .unwrap();
+    let group_committed_at = group_commit.await.unwrap();
+    assert!(
+        t1.elapsed() < Duration::from_millis(500)
+            && group_committed_at.elapsed() < Duration::from_millis(500),
+        "expected sub-500ms reactive group push (total {:?}, post-commit {:?})",
+        t1.elapsed(),
+        group_committed_at.elapsed()
+    );
+    let group_text = String::from_utf8_lossy(&group_chunk);
+    assert!(
+        group_text.contains(&BASE64.encode(group_auto_body.as_bytes())),
+        "group [auto] reply missing from /rider/events frame: {group_text}"
+    );
+    assert!(
+        group_text.contains("\"addressed_to_me\":true"),
+        "{group_text}"
+    );
+    assert!(group_text.contains("\"is_self\":false"), "{group_text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_to_end_real_daemon_rider_events_pushes_to_mcp_and_unblocks_inbox_wait() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use x0x_client::rider::{save_local_state, save_rider_token, HarnessLocalState, RiderClient};
+
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let own = local.same_owner_daemon().await;
+
+    let app = axum::Router::new()
+        .route("/rider/events", axum::routing::get(rider_events_sse))
+        .route("/rider/inbox", axum::routing::get(rider_inbox))
+        .route("/rider/inbox/ack", axum::routing::post(rider_inbox_ack))
+        .layer(axum::extract::Extension(rider.actor.clone()))
+        .with_state(Arc::clone(&local.state));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let base_url = format!("http://{addr}");
+    let client_dir = tempfile::tempdir().unwrap();
+    save_local_state(
+        client_dir.path(),
+        &HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: rider.sub_hex.clone(),
+            daemon_agent_id: local.hex(),
+            group_id: "g1".to_string(),
+            token_id: rider.record.token_id,
+            family_id: rider.record.family_id,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["g1".to_string()],
+            scopes: rider.record.scopes.clone(),
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        },
+    )
+    .unwrap();
+    save_rider_token(client_dir.path(), "claude", "real-rider-token").unwrap();
+
+    // Part A: Connect `x0x mcp` to the real `rider_events_sse` endpoint, complete handshake,
+    // then inject a signed rider DM `[auto]` reply into SQLite (without poking rider_wake_tx)
+    // and assert MCP pushes notifications to stdout with zero client requests.
+    let (mut mcp_in, server_in) = tokio::io::duplex(16 * 1024);
+    let (server_out, mcp_out) = tokio::io::duplex(16 * 1024);
+    let mut mcp_lines = BufReader::new(mcp_out).lines();
+    let mcp_dir = client_dir.path().to_path_buf();
+    let mcp_url = base_url.clone();
+
+    let mcp_task = tokio::spawn(async move {
+        crate::cli::commands::mcp::run_mcp_over_io(
+            mcp_dir,
+            mcp_url,
+            "claude",
+            BufReader::new(server_in),
+            server_out,
+        )
+        .await
+    });
+
+    mcp_in
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    mcp_in.flush().await.unwrap();
+    let init_line = tokio::time::timeout(Duration::from_secs(2), mcp_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let init_val: serde_json::Value = serde_json::from_str(&init_line).unwrap();
+    assert_eq!(init_val["id"], 1);
+
+    mcp_in
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    mcp_in.flush().await.unwrap();
+
+    // Wait until `x0x mcp` has opened `/rider/events` and parked past initial replay
+    // so Part A tests live commit wake rather than initial replay.
+    let sse_connected_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let active = local
+            .state
+            .rider_sse_counts
+            .lock()
+            .unwrap()
+            .get(&rider.record.token_id)
+            .copied()
+            .unwrap_or(0);
+        if active >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < sse_connected_deadline,
+            "MCP background task did not open /rider/events in time"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (auto_dm, _) = rider_dm_from(
+        &own,
+        &local.owner,
+        &rider.sub_hex,
+        "gemini [auto]: end-to-end real history commit",
+    );
+    let t_mcp_commit = tokio::time::Instant::now();
+    local.deliver(&own, auto_dm).await;
+
+    let pushed1: serde_json::Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(1), mcp_lines.next_line())
+            .await
+            .expect("MCP must push resources/updated from real rider_events_sse under 1s")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let pushed2: serde_json::Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(1), mcp_lines.next_line())
+            .await
+            .expect("MCP must push notifications/message from real rider_events_sse under 1s")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        t_mcp_commit.elapsed() < Duration::from_secs(1),
+        "MCP push from parked real /rider/events stream must complete under 1s, took {:?}",
+        t_mcp_commit.elapsed()
+    );
+    assert_eq!(pushed1["method"], "notifications/resources/updated");
+    assert_eq!(pushed1["params"]["uri"], "x0x://inbox/claude");
+    assert_eq!(pushed2["method"], "notifications/message");
+    assert_eq!(pushed2["params"]["data"]["kind"], "auto_reply");
+
+    drop(mcp_in);
+    mcp_task.await.unwrap().unwrap();
+
+    // Drain & ack the first message via `inbox_with_client_wait` (already pending -> immediate).
+    let mut rc =
+        RiderClient::open_in(client_dir.path().to_path_buf(), base_url.clone(), "claude").unwrap();
+    let mut immediate_out = Vec::new();
+    crate::cli::commands::harness::inbox_with_client_wait(
+        &mut rc,
+        "claude",
+        Some(5),
+        false,
+        false,
+        50,
+        "plain",
+        None,
+        crate::cli::OutputFormat::Text,
+        &mut immediate_out,
+    )
+    .await
+    .unwrap();
+    assert!(String::from_utf8(immediate_out)
+        .unwrap()
+        .contains("gemini [auto]: end-to-end real history commit"));
+
+    // Part B: Now inbox is empty; `inbox --wait 5` blocks on real `rider_events_sse` and
+    // returns promptly when a second message commits to SQLite.
+    let (second_dm, _) = rider_dm_from(
+        &own,
+        &local.owner,
+        &rider.sub_hex,
+        "gemini [auto]: second live arrival",
+    );
+    let deliver_handle = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        local.deliver(&own, second_dm).await;
+        local
+    });
+
+    let mut waited_out = Vec::new();
+    let t_wait = tokio::time::Instant::now();
+    crate::cli::commands::harness::inbox_with_client_wait(
+        &mut rc,
+        "claude",
+        Some(5),
+        false,
+        false,
+        50,
+        "plain",
+        None,
+        crate::cli::OutputFormat::Text,
+        &mut waited_out,
+    )
+    .await
+    .unwrap();
+    assert!(
+        t_wait.elapsed() < Duration::from_secs(1),
+        "inbox --wait should wake immediately on real commit (< 1s), took {:?}",
+        t_wait.elapsed()
+    );
+    assert!(String::from_utf8(waited_out)
+        .unwrap()
+        .contains("gemini [auto]: second live arrival"));
+
+    let _local = deliver_handle.await.unwrap();
+    let _ = shutdown_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rider_events_sse_keeps_retrying_repeated_scan_failures_until_recovery_then_disarms() {
+    use futures::StreamExt as _;
+
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let own = local.same_owner_daemon().await;
+
+    // 1. Initial replay repeated failures: deliver a DM before opening the stream,
+    //    then fail 3 consecutive scans (initial replay + 2 held-row retries).
+    //    The 3rd held-row retry must succeed without any new wake, and then disarm.
+    let (dm_initial, _) = rider_dm_from(
+        &own,
+        &local.owner,
+        &rider.sub_hex,
+        "recovered-after-3-initial-errs",
+    );
+    local.deliver(&own, dm_initial).await;
+    inject_rider_scan_failures_for_test(&rider.sub_hex, 3);
+
+    let resp = rider_events_sse(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Query(RiderEventsParams { after_id: None }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+
+    let t_init = tokio::time::Instant::now();
+    let chunk_initial = tokio::time::timeout(Duration::from_millis(2600), stream.next())
+        .await
+        .expect("repeated initial replay failures must keep retrying on held-row interval until recovery")
+        .unwrap()
+        .unwrap();
+    assert!(
+        t_init.elapsed() >= Duration::from_millis(1200),
+        "expected 3 gated 500ms retries (~1.5s) after initial scan + 2 retry failures, got {:?}",
+        t_init.elapsed()
+    );
+    assert!(String::from_utf8_lossy(&chunk_initial)
+        .contains(&BASE64.encode(b"recovered-after-3-initial-errs")));
+    assert_eq!(remaining_injected_scan_failures_for_test(&rider.sub_hex), 0);
+
+    // Park in live select! loop and verify `held_recheck_tick` disarmed after success:
+    // an injected failure must stay untouched across > HELD_ROW_RECHECK_INTERVAL when idle.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), stream.next())
+            .await
+            .is_err()
+    );
+    inject_rider_scan_failures_for_test(&rider.sub_hex, 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(700), stream.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        remaining_injected_scan_failures_for_test(&rider.sub_hex),
+        1,
+        "held_recheck_tick must disarm once scan succeeds"
+    );
+    inject_rider_scan_failures_for_test(&rider.sub_hex, 0);
+
+    // 2. Live loop repeated failures: fail 3 consecutive scans (the commit wake
+    //    plus 2 held-row retries); the 3rd retry must deliver with no new wake,
+    //    and then disarm again.
+    inject_rider_scan_failures_for_test(&rider.sub_hex, 3);
+    let (dm_live, _) = rider_dm_from(
+        &own,
+        &local.owner,
+        &rider.sub_hex,
+        "recovered-after-3-live-errs",
+    );
+    let t_live = tokio::time::Instant::now();
+    local.deliver(&own, dm_live).await;
+
+    let chunk_live = tokio::time::timeout(Duration::from_millis(2600), stream.next())
+        .await
+        .expect(
+            "repeated live scan failures must keep retrying on held-row interval until recovery",
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        t_live.elapsed() >= Duration::from_millis(1200),
+        "expected 3 gated 500ms retries (~1.5s) after commit scan + 2 retry failures, got {:?}",
+        t_live.elapsed()
+    );
+    assert!(String::from_utf8_lossy(&chunk_live)
+        .contains(&BASE64.encode(b"recovered-after-3-live-errs")));
+    assert_eq!(remaining_injected_scan_failures_for_test(&rider.sub_hex), 0);
+
+    // Confirm `held_recheck_tick` disarmed again after live recovery.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), stream.next())
+            .await
+            .is_err()
+    );
+    inject_rider_scan_failures_for_test(&rider.sub_hex, 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(700), stream.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        remaining_injected_scan_failures_for_test(&rider.sub_hex),
+        1,
+        "held_recheck_tick must disarm after live retry succeeds"
+    );
+    inject_rider_scan_failures_for_test(&rider.sub_hex, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_daemon_inbox_wait_limit_one_handles_self_echo_in_normal_and_peek_modes() {
+    use x0x_client::rider::{save_local_state, save_rider_token, HarnessLocalState, RiderClient};
+
+    let local = Arc::new(Local::new().await);
+    let group_id = "g-self-echo-wait".to_string();
+    let rider = local.rider_with_groups(vec![group_id.clone()]).await;
+    let own = Arc::new(local.same_owner_daemon().await);
+
+    let app = axum::Router::new()
+        .route("/rider/events", axum::routing::get(rider_events_sse))
+        .route("/rider/inbox", axum::routing::get(rider_inbox))
+        .route("/rider/inbox/ack", axum::routing::post(rider_inbox_ack))
+        .layer(axum::extract::Extension(rider.actor.clone()))
+        .with_state(Arc::clone(&local.state));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let base_url = format!("http://{addr}");
+    let client_dir = tempfile::tempdir().unwrap();
+    save_local_state(
+        client_dir.path(),
+        &HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: rider.sub_hex.clone(),
+            daemon_agent_id: local.hex(),
+            group_id: group_id.clone(),
+            token_id: rider.record.token_id,
+            family_id: rider.record.family_id,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec![group_id.clone()],
+            scopes: rider.record.scopes.clone(),
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        },
+    )
+    .unwrap();
+    save_rider_token(client_dir.path(), "claude", "real-rider-token").unwrap();
+
+    // Commit a real unacked `is_self: true` group echo from `claude` ahead of any reply.
+    let self_prov = x0x::groups::RiderProvenance {
+        sub_agent_id: rider.sub_hex.clone(),
+        rider_token_id: rider.record.token_id,
+        rider_token_hash: rider.record.token_hash.clone(),
+        scope: format!("group:{group_id}"),
+        delegation: rider.record.delegation.clone().unwrap(),
+    };
+    let self_msg = x0x::groups::GroupPublicMessage::sign_with_attribution(
+        group_id.clone(),
+        "state".to_string(),
+        1,
+        local.state.agent.identity().agent_keypair(),
+        None,
+        x0x::groups::GroupPublicMessageKind::Chat,
+        "claude → @gemini: status?".to_string(),
+        x0x::dm::now_unix_ms(),
+        None,
+        None,
+        Vec::new(),
+        None,
+        Some(self_prov),
+    )
+    .unwrap();
+    let self_artifact = serde_json::to_vec(&self_msg).unwrap();
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    local
+        .state
+        .agent
+        .history()
+        .unwrap()
+        .record_committed(x0x::history::HistoryRecord {
+            msg_id: x0x::history::HistoryRecord::compute_msg_id(
+                Some(&self_artifact),
+                self_msg.body.as_bytes(),
+            ),
+            scope: Scope::Group(group_id.clone()),
+            author_agent: Some(local.hex()),
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: now_ms,
+            seen_at_ms: now_ms,
+            direction: x0x::history::Direction::Outbound,
+            content_type: "text/plain".to_string(),
+            payload: self_msg.body.as_bytes().to_vec(),
+            signed_artifact: Some(self_artifact),
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::LocalSend,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        })
+        .await
+        .unwrap();
+
+    let mut rc = RiderClient::open_in(client_dir.path().to_path_buf(), base_url, "claude").unwrap();
+
+    // 1. `--peek --wait 5 --limit 1`: blocks past the unacked self-echo until a live DM
+    //    commits, then returns the DM without advancing the cursor.
+    let (reply_dm, _) = rider_dm_from(
+        &own,
+        &local.owner,
+        &rider.sub_hex,
+        "gemini [auto]: real reply behind self-echo",
+    );
+    let local_for_peek = Arc::clone(&local);
+    let own_for_peek = Arc::clone(&own);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        local_for_peek.deliver(&own_for_peek, reply_dm).await;
+    });
+
+    let mut peek_out = Vec::new();
+    crate::cli::commands::harness::inbox_with_client_wait(
+        &mut rc,
+        "claude",
+        Some(5),
+        true,
+        false,
+        1,
+        "plain",
+        None,
+        crate::cli::OutputFormat::Text,
+        &mut peek_out,
+    )
+    .await
+    .unwrap();
+    let peek_text = String::from_utf8(peek_out).unwrap();
+    assert!(
+        peek_text.contains("gemini [auto]: real reply behind self-echo"),
+        "{peek_text}"
+    );
+    assert_eq!(
+        local.state.rider_inbox.get_cursor(&rider.sub_hex).unwrap(),
+        0
+    );
+
+    // 2. Normal `--wait 5 --limit 1`: drains/acks the leading self-echo page, returns
+    //    the inbound reply (non-empty!), and advances the cursor past both rows.
+    let mut normal_out = Vec::new();
+    crate::cli::commands::harness::inbox_with_client_wait(
+        &mut rc,
+        "claude",
+        Some(5),
+        false,
+        false,
+        1,
+        "plain",
+        None,
+        crate::cli::OutputFormat::Text,
+        &mut normal_out,
+    )
+    .await
+    .unwrap();
+    let normal_text = String::from_utf8(normal_out).unwrap();
+    assert!(
+        normal_text.contains("gemini [auto]: real reply behind self-echo"),
+        "{normal_text}"
+    );
+    assert!(local.state.rider_inbox.get_cursor(&rider.sub_hex).unwrap() >= 2);
+
+    let _ = shutdown_tx.send(());
+}

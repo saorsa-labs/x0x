@@ -1319,9 +1319,12 @@ enum HarnessSub {
     },
     /// Read (and by default acknowledge) unread messages in a harness's scoped rider inbox.
     Inbox {
-        /// Harness label.
+        /// Harness label (optional when exactly one harness is enrolled locally).
         #[arg(long = "as", value_name = "LABEL")]
-        label: String,
+        label: Option<String>,
+        /// Block up to SECS seconds on /rider/events until an unread inbound message arrives.
+        #[arg(long, value_name = "SECS")]
+        wait: Option<u64>,
         /// Do not advance the durable inbox cursor.
         #[arg(long)]
         peek: bool,
@@ -2828,14 +2831,14 @@ enum GroupsSub {
         /// Agent ID to remove (hex).
         agent_id: String,
     },
-    /// Encrypt a payload for the raw MLS group.
+    /// Retired in v0.67 (410 Gone): use `x0x group secure-encrypt`.
     Encrypt {
         /// Group ID (hex).
         group_id: String,
         /// Plaintext payload.
         payload: String,
     },
-    /// Decrypt ciphertext from a raw MLS group.
+    /// Retired in v0.67 (410 Gone): use `x0x group secure-decrypt`.
     Decrypt {
         /// Group ID (hex).
         group_id: String,
@@ -2850,7 +2853,7 @@ enum GroupsSub {
         #[command(subcommand)]
         sub: QuarantineSub,
     },
-    /// Create a welcome message for a new member in a raw MLS group.
+    /// Retired in v0.67 (410 Gone): encrypted named groups welcome joiners during the join.
     Welcome {
         /// Group ID (hex).
         group_id: String,
@@ -4098,6 +4101,7 @@ async fn run(
             }
             HarnessSub::Inbox {
                 label,
+                wait,
                 peek,
                 defer_ack,
                 limit,
@@ -4107,7 +4111,8 @@ async fn run(
                 return commands::harness::inbox(
                     name,
                     api,
-                    label,
+                    label.as_deref(),
+                    *wait,
                     *peek,
                     *defer_ack,
                     *limit,
@@ -5898,9 +5903,9 @@ const TREE_SECTIONS: &[TreeSection] = &[
                     "mls get            Get raw MLS group details and members",
                     "mls add-member     Add member (ML-KEM-768 key exchange)",
                     "mls remove-member  Remove member",
-                    "mls encrypt        Encrypt payload with group key",
-                    "mls decrypt        Decrypt ciphertext",
-                    "mls welcome        Generate welcome message for new member",
+                    "mls encrypt        Retired (410): use group secure-encrypt",
+                    "mls decrypt        Retired (410): use group secure-decrypt",
+                    "mls welcome        Retired (410): joins deliver the Welcome",
                 ],
             },
         ],
@@ -8424,6 +8429,38 @@ mod tests {
             missing_daemon.is_err(),
             "daemon_agent_id must remain required when --to-rider is set"
         );
+    }
+
+    #[test]
+    fn harness_inbox_parses_wait_with_optional_as_label() {
+        let with_label = Cli::try_parse_from([
+            "x0x", "harness", "inbox", "--as", "claude", "--wait", "30", "--peek",
+        ])
+        .expect("harness inbox --as claude --wait 30 --peek must parse");
+        match with_label.command {
+            Commands::Harness {
+                sub: HarnessSub::Inbox {
+                    label, wait, peek, ..
+                },
+            } => {
+                assert_eq!(label.as_deref(), Some("claude"));
+                assert_eq!(wait, Some(30));
+                assert!(peek);
+            }
+            _ => panic!("expected HarnessSub::Inbox"),
+        }
+
+        let default_label = Cli::try_parse_from(["x0x", "harness", "inbox", "--wait", "15"])
+            .expect("harness inbox --wait 15 without --as must parse");
+        match default_label.command {
+            Commands::Harness {
+                sub: HarnessSub::Inbox { label, wait, .. },
+            } => {
+                assert_eq!(label, None);
+                assert_eq!(wait, Some(15));
+            }
+            _ => panic!("expected HarnessSub::Inbox"),
+        }
     }
 
     #[test]
