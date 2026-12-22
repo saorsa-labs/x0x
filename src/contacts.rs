@@ -250,6 +250,9 @@ pub struct ContactStore {
     /// with the time of the first one. An entry keeps its contact out of
     /// [`Self::prune_candidates`].
     interactions: HashMap<[u8; 32], u64>,
+    /// Contacts whose label the local user set. A label without an entry may
+    /// be a name the peer chose, for example from an imported card.
+    local_labels: HashSet<[u8; 32]>,
     /// Whether the one-time removal of announce-created contacts has run.
     announce_prune_done: bool,
     storage_path: PathBuf,
@@ -269,6 +272,8 @@ struct ContactsFile {
     revocations: Vec<RevocationRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     interactions: Vec<InteractionRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    local_labels: Vec<AgentId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     announce_prune_done: bool,
 }
@@ -291,6 +296,7 @@ impl ContactStore {
             revoked_keys: HashSet::new(),
             revocations: Vec::new(),
             interactions: HashMap::new(),
+            local_labels: HashSet::new(),
             announce_prune_done: false,
             storage_path,
             change_notify: None,
@@ -305,7 +311,20 @@ impl ContactStore {
     ///
     /// If the agent's key has been revoked, the contact is added with
     /// trust level forced to `Blocked`.
-    pub fn add(&mut self, mut contact: Contact) {
+    ///
+    /// The label is not treated as set by the local user. Use
+    /// [`Self::add_with_local_label`] for a label the local user chose.
+    pub fn add(&mut self, contact: Contact) {
+        self.insert_contact(contact, false);
+    }
+
+    /// Add or update a contact whose label the local user chose, so that
+    /// [`Self::local_label`] returns it. Otherwise the same as [`Self::add`].
+    pub fn add_with_local_label(&mut self, contact: Contact) {
+        self.insert_contact(contact, true);
+    }
+
+    fn insert_contact(&mut self, mut contact: Contact, label_is_local: bool) {
         if self.revoked_keys.contains(&contact.agent_id.0) {
             contact.trust_level = TrustLevel::Blocked;
         }
@@ -316,8 +335,29 @@ impl ContactStore {
         {
             contact.identity_type = IdentityType::Known;
         }
+        let has_label = contact
+            .label
+            .as_deref()
+            .is_some_and(|label| !label.trim().is_empty());
+        if label_is_local && has_label {
+            self.local_labels.insert(contact.agent_id.0);
+        } else {
+            self.local_labels.remove(&contact.agent_id.0);
+        }
         self.contacts.insert(contact.agent_id.0, contact);
         let _ = self.save();
+    }
+
+    /// The contact's label, only when the local user set it.
+    ///
+    /// A label that cannot be proven local returns `None`: one from an
+    /// imported card, or one stored before this provenance was recorded.
+    #[must_use]
+    pub fn local_label(&self, agent_id: &AgentId) -> Option<&str> {
+        if !self.local_labels.contains(&agent_id.0) {
+            return None;
+        }
+        self.get(agent_id)?.label.as_deref()
     }
 
     /// Remove a contact by agent ID.
@@ -328,6 +368,7 @@ impl ContactStore {
         let result = self.contacts.remove(&agent_id.0);
         if result.is_some() {
             self.interactions.remove(&agent_id.0);
+            self.local_labels.remove(&agent_id.0);
             let _ = self.save();
         }
         result
@@ -794,6 +835,7 @@ impl ContactStore {
                     at: *at,
                 })
                 .collect(),
+            local_labels: self.local_labels.iter().copied().map(AgentId).collect(),
             announce_prune_done: self.announce_prune_done,
         };
         let json = serde_json::to_string_pretty(&file)
@@ -829,6 +871,7 @@ impl ContactStore {
         for record in file.interactions {
             self.interactions.insert(record.agent_id.0, record.at);
         }
+        self.local_labels = file.local_labels.into_iter().map(|agent| agent.0).collect();
         self.announce_prune_done = file.announce_prune_done;
         Ok(())
     }
@@ -1172,6 +1215,64 @@ mod tests {
         assert_eq!(contact.trust_level, TrustLevel::Trusted);
         assert_eq!(contact.identity_type, IdentityType::Anonymous);
         assert!(contact.machines.is_empty());
+    }
+
+    fn labelled_contact(agent_id: AgentId, label: &str) -> Contact {
+        Contact {
+            label: Some(label.to_string()),
+            ..unknown_contact(agent_id)
+        }
+    }
+
+    #[test]
+    fn local_label_requires_recorded_provenance_and_survives_reload() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("contacts.json");
+        let (manual, card) = (test_agent_id(), test_agent_id());
+        {
+            let mut store = ContactStore::new(path.clone());
+            store.add_with_local_label(labelled_contact(manual, "Alice Mac"));
+            store.add(labelled_contact(card, "Peer Chosen"));
+        }
+
+        let mut store = ContactStore::new(path.clone());
+        assert_eq!(store.local_label(&manual), Some("Alice Mac"));
+        assert_eq!(store.local_label(&card), None);
+
+        store.set_trust(&manual, TrustLevel::Trusted);
+        assert_eq!(store.local_label(&manual), Some("Alice Mac"));
+
+        store.add(labelled_contact(manual, "Peer Chosen"));
+        assert_eq!(store.local_label(&manual), None);
+
+        store.add_with_local_label(labelled_contact(manual, "Alice Mac"));
+        store.remove(&manual);
+        store.add(labelled_contact(manual, "Peer Chosen"));
+        assert_eq!(store.local_label(&manual), None);
+    }
+
+    #[test]
+    fn label_from_file_without_provenance_is_not_local() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("contacts.json");
+        let agent = test_agent_id();
+        ContactStore::new(path.clone()).add_with_local_label(labelled_contact(agent, "Old"));
+
+        let json = std::fs::read_to_string(&path).expect("read");
+        let mut root: serde_json::Value = serde_json::from_str(&json).expect("parse");
+        assert!(root
+            .as_object_mut()
+            .expect("object")
+            .remove("local_labels")
+            .is_some());
+        std::fs::write(&path, root.to_string()).expect("write");
+
+        let store = ContactStore::new(path);
+        assert_eq!(
+            store.get(&agent).expect("contact").label.as_deref(),
+            Some("Old")
+        );
+        assert_eq!(store.local_label(&agent), None);
     }
 
     // -----------------------------------------------------------------------
