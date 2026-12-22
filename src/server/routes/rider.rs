@@ -1379,6 +1379,34 @@ fn verified_rider_dm(
     verify_rider_dm_classified(row, target_sub_agent_id).ok()
 }
 
+pub(in crate::server) fn verified_outbound_rider_sub_agent_id(
+    payload: &[u8],
+    local_daemon_hex: &str,
+    at_secs: u64,
+) -> Option<String> {
+    let env: RiderDmEnvelope = serde_json::from_slice(payload).ok()?;
+    if env.version != RIDER_DM_ENVELOPE_VERSION || env.content_type != RIDER_DM_CONTENT_TYPE {
+        return None;
+    }
+    let expected_scope = format!("dm:{}", env.target_sub_agent_id.to_ascii_lowercase());
+    if !env
+        .rider_provenance
+        .scope
+        .eq_ignore_ascii_case(&expected_scope)
+    {
+        return None;
+    }
+    x0x::groups::verify_rider_provenance(
+        &env.rider_provenance,
+        local_daemon_hex,
+        &expected_scope,
+        false,
+        at_secs,
+    )
+    .ok()
+    .map(|sub| sub.to_ascii_lowercase())
+}
+
 async fn latest_visible_id_for_rider(
     state: &AppState,
     record: &RiderTokenRecord,
@@ -2246,6 +2274,7 @@ pub(in crate::server) async fn rider_events_sse(
         .history()
         .map(|h| h.store().subscribe_wake_commits());
     let mut cert_rx = state.agent.subscribe_verified_certificates();
+    let mut bcast_rx = state.broadcast_tx.subscribe();
     let state_clone = Arc::clone(&state);
 
     let stream = async_stream::stream! {
@@ -2254,6 +2283,7 @@ pub(in crate::server) async fn rider_events_sse(
         let mut wake_rx_open = true;
         let mut commit_rx_open = commit_rx.is_some();
         let mut cert_rx_open = true;
+        let mut bcast_open = true;
         let mut held_back;
         let mut more_pages_pending = false;
         let mut consecutive_scan_failures: usize = 0;
@@ -2335,6 +2365,8 @@ pub(in crate::server) async fn rider_events_sse(
             let mut scan_history = false;
             let mut recheck_pending = false;
             let mut cert_author_filter: Option<String> = None;
+            let mut pending_bcast_event: Option<crate::server::sse::SseEvent> = None;
+            let mut pending_bcast_resync = false;
 
             if more_pages_pending {
                 if *shutdown_rx.borrow() {
@@ -2381,6 +2413,36 @@ pub(in crate::server) async fn rider_events_sse(
                             }
                         }
                     }
+                    bcast = bcast_rx.recv(), if bcast_open => {
+                        match bcast {
+                            Ok(ev) => {
+                                if !super::direct_outbox::is_direct_send_event(&ev.event_type) {
+                                    continue;
+                                }
+                                let matches_rider = ev
+                                    .data
+                                    .get("sub_agent_id")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(&sub_agent_id));
+                                if !matches_rider {
+                                    continue;
+                                }
+                                pending_bcast_event = Some(ev);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    skipped,
+                                    sub_agent_id = %sub_agent_id,
+                                    "[6/6 x0xd] rider SSE client lagged behind broadcast stream"
+                                );
+                                pending_bcast_resync = true;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                bcast_open = false;
+                                continue;
+                            }
+                        }
+                    }
                     cert = cert_rx.recv(), if cert_rx_open => {
                         match cert {
                             Ok(verified) => {
@@ -2420,6 +2482,15 @@ pub(in crate::server) async fn rider_events_sse(
             let Ok(live_record) = resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await else {
                 break;
             };
+            if pending_bcast_resync && scopes_allow_dm_send(&live_record.scopes) {
+                yield Ok::<Event, Infallible>(crate::server::sse::resync_sse_event("direct_send"));
+            }
+            if let Some(ev) = pending_bcast_event {
+                if scopes_allow_dm_send(&live_record.scopes) {
+                    let data = serde_json::to_string(&ev).unwrap_or_default();
+                    yield Ok::<Event, Infallible>(Event::default().event(ev.event_type).data(data));
+                }
+            }
             let mut to_emit = if recheck_pending {
                 reevaluate_pending_unverified(
                     &state_clone,
