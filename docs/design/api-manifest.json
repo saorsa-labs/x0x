@@ -1164,6 +1164,24 @@
             "in": "body",
             "name": "body",
             "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "logical_id",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "deliver_until_ms",
+            "required": false
+          },
+          {
+            "cli": "--queue-on-timeout",
+            "in": "body",
+            "name": "queue_on_ack_timeout_ms",
+            "required": false
           }
         ],
         "kind": "fields"

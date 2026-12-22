@@ -506,17 +506,37 @@ struct ColdWait(std::time::Duration);
 enum OutboundHistoryOutcome {
     /// The send funnel, from the send result.
     Mirror,
+    /// As `Mirror`, but the caller records a pending approval: a DM held for
+    /// approval stays `pending` until that record moves it to
+    /// `pending_approval`, or to `ack_unknown` if the record fails.
+    MirrorApproval,
     /// The queued-send outbox, when the obligation ends.
     Outbox,
+}
+
+/// What became of one attempt to publish the late `Accepted` ACK of an
+/// approved DM request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LateAckPublish {
+    /// Handed to the ACK publisher. This does not prove receipt.
+    Scheduled,
+    /// A signing, revocation or pairing gate refuses this ACK now.
+    Refused,
+    /// The DM inbox is stopped or the publisher queue is full.
+    Unavailable,
 }
 
 /// #2454: the history delivery state a finished send reports. `proven` is
 /// whether the receipt ledger (or loopback) proves delivery: a send that
 /// returned without that proof, or a timeout (the `504`), leaves delivery
 /// unknown, and a late ACK can still prove it.
+/// `records_approval`: the caller's approval record owns the next state of a
+/// DM the recipient holds, so the row stays `pending` for it. Without a record
+/// the row reads `pending_approval` at once, because nothing else will move it.
 fn sent_delivery_state<T>(
     result: &Result<T, dm::DmError>,
     proven: bool,
+    records_approval: bool,
 ) -> history::DmDeliveryState {
     match result {
         Ok(_) if proven => history::DmDeliveryState::Delivered,
@@ -524,7 +544,11 @@ fn sent_delivery_state<T>(
         Err(dm::DmError::RecipientRejected { reason })
             if reason == dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL =>
         {
-            history::DmDeliveryState::PendingApproval
+            if records_approval {
+                history::DmDeliveryState::Pending
+            } else {
+                history::DmDeliveryState::PendingApproval
+            }
         }
         Err(_) => history::DmDeliveryState::Failed,
     }
@@ -9027,13 +9051,15 @@ fn raw_dm_history_record(
     let history::classify::DmPayloadClass::Durable(content_type) = class else {
         return None;
     };
+    let sent_at_ms =
+        dm::effective_dm_history_sent_at_ms(payload, rejected_typed_prefix, now_ms, now_ms);
     Some(history::HistoryRecord {
         msg_id: history::HistoryRecord::compute_msg_id(None, payload),
         scope: history::Scope::Dm(hex::encode(sender.as_bytes())),
         author_agent: Some(hex::encode(sender.as_bytes())),
         author_machine: Some(hex::encode(machine_id.as_bytes())),
         author_pubkey: None,
-        sent_at_ms: now_ms,
+        sent_at_ms,
         seen_at_ms: now_ms,
         direction: history::Direction::Inbound,
         content_type: content_type.to_string(),
@@ -11657,6 +11683,13 @@ impl Agent {
     #[cfg(test)]
     pub(crate) fn direct_messaging_for_test(&self) -> &std::sync::Arc<direct::DirectMessaging> {
         &self.direct_messaging
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pubsub_for_test(&self) -> Option<std::sync::Arc<gossip::PubSubManager>> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| std::sync::Arc::clone(rt.pubsub()))
     }
 
     /// Record a `fan_out == 0` group publish and return whether to `warn!`.
@@ -14602,6 +14635,27 @@ impl Agent {
         .await
     }
 
+    /// As [`Self::send_direct_with_config_with_provenance`], for a caller that
+    /// records a `queued_pending_approval` refusal in the direct-send outbox.
+    /// Only then does the send funnel leave the history row `pending` after that
+    /// refusal; the caller must move it on.
+    pub(crate) async fn send_direct_recording_approval(
+        &self,
+        to: &identity::AgentId,
+        payload: Vec<u8>,
+        config: dm::DmSendConfig,
+    ) -> Result<(dm::DmReceipt, Option<dm::DmAckIngress>), dm::DmError> {
+        self.send_direct_with_history(
+            to,
+            payload,
+            config,
+            None,
+            None,
+            OutboundHistoryOutcome::MirrorApproval,
+        )
+        .await
+    }
+
     /// Owner removal notices may wait for a verified cold recipient (#1217).
     /// Call only from one spawned delivery per recipient, holding no lock.
     /// The budget starts at raw resolution and bounds its reads and cold
@@ -14631,7 +14685,7 @@ impl Agent {
     async fn send_direct_with_history(
         &self,
         to: &identity::AgentId,
-        payload: Vec<u8>,
+        mut payload: Vec<u8>,
         mut config: dm::DmSendConfig,
         cold_wait: Option<ColdWait>,
         bound_machine: Option<identity::MachineId>,
@@ -14652,26 +14706,37 @@ impl Agent {
                     .get_or_insert_with(dm_send::fresh_request_id)
             }) {
                 let (record, request_id) = record;
-                let msg_id = record.msg_id;
+                let mut msg_id = record.msg_id;
                 // An outbox attempt only heals a missing row: the outbox
                 // owns the state, and may already have settled it.
                 let write = match outcome {
-                    OutboundHistoryOutcome::Mirror => history::OutboundDmWrite::Attempt,
+                    OutboundHistoryOutcome::Mirror | OutboundHistoryOutcome::MirrorApproval => {
+                        history::OutboundDmWrite::Attempt
+                    }
                     OutboundHistoryOutcome::Outbox => history::OutboundDmWrite::Queue,
                 };
-                if *to == self.identity.agent_id()
-                    && matches!(outcome, OutboundHistoryOutcome::Mirror)
-                    && payload.starts_with(dm::OWNER_RIDER_DM_PREFIX)
+                if !matches!(outcome, OutboundHistoryOutcome::Outbox)
+                    && (*to == self.identity.agent_id() || config.logical_request_id.is_some())
+                    && dm::is_rider_or_owner_rider_dm_payload(&payload)
                 {
-                    // Loopback owner->rider DMs wake `/rider/events` right after send returns;
-                    // await SQLite commit so the woken reader immediately sees the row.
-                    let _ = history_handle
+                    let committed = history_handle
                         .record_outbound_dm_committed(record, request_id, write)
                         .await;
+                    if matches!(committed, Ok(Some(history::OutboundDmInsert::Conflict))) {
+                        payload = self
+                            .recorded_rider_dm_payload(to, payload, request_id)
+                            .await?;
+                        if let Some((record, _)) =
+                            self.outbound_dm_record(to, &payload, || request_id)
+                        {
+                            msg_id = record.msg_id;
+                            history_handle.record_outbound_dm(record, request_id, write);
+                        }
+                    }
                 } else {
                     history_handle.record_outbound_dm(record, request_id, write);
                 }
-                if matches!(outcome, OutboundHistoryOutcome::Mirror) {
+                if !matches!(outcome, OutboundHistoryOutcome::Outbox) {
                     guard = Some(OutboundDmMirror {
                         history: history_handle,
                         request_id,
@@ -14707,7 +14772,9 @@ impl Agent {
                 }
                 Err(_) => false,
             };
-            guard.state = sent_delivery_state(&result, proven);
+            let records_approval =
+                require_durable && matches!(outcome, OutboundHistoryOutcome::MirrorApproval);
+            guard.state = sent_delivery_state(&result, proven, records_approval);
         }
         result
     }
@@ -14722,16 +14789,80 @@ impl Agent {
         payload: Vec<u8>,
         config: dm::DmSendConfig,
     ) -> Result<dm::DmReceipt, dm::DmError> {
+        self.send_direct_queued_attempt_bound(to, None, payload, config)
+            .await
+    }
+
+    pub(crate) async fn send_direct_queued_attempt_bound(
+        &self,
+        to: &identity::AgentId,
+        bound_machine: Option<identity::MachineId>,
+        payload: Vec<u8>,
+        config: dm::DmSendConfig,
+    ) -> Result<dm::DmReceipt, dm::DmError> {
         self.send_direct_with_history(
             to,
             payload,
             config,
             None,
-            None,
+            bound_machine,
             OutboundHistoryOutcome::Outbox,
         )
         .await
         .map(|(receipt, _ingress)| receipt)
+    }
+
+    /// A replay under a caller's `logical_id` must repeat the first bytes; without DM
+    /// history those bytes cannot be recovered, so the stamp is omitted.
+    pub(crate) fn rider_dm_sent_at_stamp(
+        &self,
+        explicit_logical_id: bool,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let retained = self
+            .history_handle
+            .as_ref()
+            .is_some_and(|h| !h.policy().suppresses_ordinary_dms());
+        (retained || !explicit_logical_id).then_some(now_ms)
+    }
+
+    pub(crate) async fn lookup_outbound_dm_payload(
+        &self,
+        to: &identity::AgentId,
+        request_id: [u8; 16],
+    ) -> Option<Vec<u8>> {
+        let history_handle = self.history_handle.as_ref()?;
+        let recipient_hex = hex::encode(to.as_bytes());
+        history_handle
+            .lookup_outbound_dm_payload(request_id, &recipient_hex)
+            .await
+    }
+
+    /// The bytes to send for the rider DM `payload` under `request_id`. Two
+    /// concurrent sends of one message can stamp different `sent_at_ms`; the
+    /// recorded row decides, so both send the same bytes. Any other payload
+    /// is returned unchanged.
+    ///
+    /// # Errors
+    /// [`dm::DmError::IdempotencyConflict`] when the row holds another message.
+    pub(crate) async fn recorded_rider_dm_payload(
+        &self,
+        to: &identity::AgentId,
+        payload: Vec<u8>,
+        request_id: [u8; 16],
+    ) -> Result<Vec<u8>, dm::DmError> {
+        if !dm::is_rider_or_owner_rider_dm_payload(&payload) {
+            return Ok(payload);
+        }
+        match self.lookup_outbound_dm_payload(to, request_id).await {
+            None => Ok(payload),
+            Some(recorded) if recorded == payload || dm::is_same_rider_dm(&recorded, &payload) => {
+                Ok(recorded)
+            }
+            Some(_) => Err(dm::DmError::IdempotencyConflict(
+                "logical_id was already used for this recipient with different bytes".to_string(),
+            )),
+        }
     }
 
     /// The durable outbound DM row for `payload` to `to` under the request
@@ -14756,13 +14887,14 @@ impl Agent {
         };
         let request_id = request_id();
         let now = i64::try_from(dm::now_unix_ms()).unwrap_or(i64::MAX);
+        let sent_at_ms = dm::effective_dm_history_sent_at_ms(payload, false, now, now);
         let record = history::HistoryRecord {
             msg_id: history::HistoryRecord::compute_local_send_msg_id(&request_id, payload),
             scope: history::Scope::Dm(hex::encode(to.as_bytes())),
             author_agent: Some(hex::encode(self.identity.agent_id().as_bytes())),
             author_machine: Some(hex::encode(self.identity.machine_id().as_bytes())),
             author_pubkey: None,
-            sent_at_ms: now,
+            sent_at_ms,
             seen_at_ms: now,
             direction: history::Direction::Outbound,
             content_type: content_type.to_string(),
@@ -14976,9 +15108,7 @@ impl Agent {
             resolved == Some(bound) || (resolved.is_none() && *cap_machine == Some(bound));
         if !binding_matches || cap_machine.is_some_and(|current| current != bound) {
             self.direct_messaging.record_outgoing_failed(*to);
-            return Err(dm::DmError::RecipientUndiscovered(
-                "selected machine changed before the show send".to_string(),
-            ));
+            return Err(dm::DmError::RecipientMachineChanged { bound });
         }
         *cap_machine = Some(bound);
         Ok(())
@@ -21693,6 +21823,61 @@ impl Agent {
         // into a topic nobody is reading.
         self.dm_capabilities_tx
             .send_replace(dm::DmCapabilities::pending());
+    }
+
+    pub(crate) async fn publish_accepted_request_durable_ack(
+        &self,
+        sender_agent_id: identity::AgentId,
+        sender_machine_id: identity::MachineId,
+        request_id: [u8; 16],
+        protocol_version: u16,
+        binding: dm::DmDurableBindingDigest,
+        warmed: &mut std::collections::HashSet<(identity::AgentId, Option<identity::MachineId>)>,
+    ) -> LateAckPublish {
+        if protocol_version < dm::DM_PROTOCOL_DURABLE_ACK
+            || sender_agent_id == self.identity.agent_id()
+            || !self.signing_gate_allows(&self.identity.agent_id()).await
+        {
+            return LateAckPublish::Refused;
+        }
+        if self.recipient_machine_revoked(&sender_machine_id).await
+            || self
+                .recipient_pairing_denied(&sender_agent_id, &sender_machine_id)
+                .await
+                .is_some()
+        {
+            return LateAckPublish::Refused;
+        }
+        let bound = dm_inbox::authenticated_machine_binding(
+            &self.authenticated_machine_bindings,
+            &sender_agent_id,
+        )
+        .await;
+        let inbox_owner = bound.filter(|machine| *machine == sender_machine_id);
+        let pipeline = {
+            let guard = self.dm_inbox_service.lock().await;
+            guard
+                .as_ref()
+                .map(dm_inbox::DmInboxService::pipeline_handle)
+        };
+        let Some(pipeline) = pipeline else {
+            return LateAckPublish::Unavailable;
+        };
+        match pipeline
+            .publish_accepted_request_durable_ack(
+                sender_agent_id,
+                inbox_owner,
+                request_id,
+                protocol_version,
+                binding,
+                warmed,
+            )
+            .await
+        {
+            Ok(true) => LateAckPublish::Scheduled,
+            Ok(false) => LateAckPublish::Refused,
+            Err(_) => LateAckPublish::Unavailable,
+        }
     }
 
     /// W3-H only: advertise `registry` in place of this release's
@@ -42860,42 +43045,49 @@ mod tests {
             stages: None,
         });
         assert_eq!(
-            sent_delivery_state(&timeout, false),
+            sent_delivery_state(&timeout, false, true),
             history::DmDeliveryState::AckUnknown
         );
         let refused: Result<(), dm::DmError> = Err(dm::DmError::RecipientCapabilityPending {
             capability: "dm.v2",
         });
         assert_eq!(
-            sent_delivery_state(&refused, false),
+            sent_delivery_state(&refused, false, true),
             history::DmDeliveryState::Failed
         );
-        assert_eq!(
-            sent_delivery_state::<()>(&Ok(()), true),
-            history::DmDeliveryState::Delivered
-        );
-        assert_eq!(
-            sent_delivery_state::<()>(&Ok(()), false),
-            history::DmDeliveryState::AckUnknown,
-            "an Ok without a durable receipt is not proof of delivery"
-        );
-        let held: Result<(), dm::DmError> = Err(dm::DmError::RecipientRejected {
+        let queued_pending: Result<(), dm::DmError> = Err(dm::DmError::RecipientRejected {
             reason: dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
         });
         assert_eq!(
-            sent_delivery_state(&held, false),
+            sent_delivery_state(&queued_pending, false, true),
+            history::DmDeliveryState::Pending,
+            "durable queued_pending_approval must keep history pending, not failed"
+        );
+        assert_eq!(
+            sent_delivery_state(&queued_pending, false, false),
             history::DmDeliveryState::PendingApproval,
             "queued_pending_approval is held for recipient approval, not failed"
+        );
+        assert_eq!(
+            sent_delivery_state::<()>(&Ok(()), true, true),
+            history::DmDeliveryState::Delivered
+        );
+        assert_eq!(
+            sent_delivery_state::<()>(&Ok(()), false, true),
+            history::DmDeliveryState::AckUnknown,
+            "an Ok without a durable receipt is not proof of delivery"
         );
         for hard_reason in ["reject_unverified_sender", "reject_blocked", "blocked"] {
             let rejected: Result<(), dm::DmError> = Err(dm::DmError::RecipientRejected {
                 reason: hard_reason.to_string(),
             });
-            assert_eq!(
-                sent_delivery_state(&rejected, false),
-                history::DmDeliveryState::Failed,
-                "reason={hard_reason} must stay failed"
-            );
+            for records_approval in [true, false] {
+                assert_eq!(
+                    sent_delivery_state(&rejected, false, records_approval),
+                    history::DmDeliveryState::Failed,
+                    "reason={hard_reason} must stay failed"
+                );
+            }
         }
     }
 
@@ -42948,7 +43140,7 @@ mod tests {
             history_handle.mirror_dm_delivery(
                 request_id,
                 Some(msg_id),
-                sent_delivery_state(&ok(), proven),
+                sent_delivery_state(&ok(), proven, true),
             );
             let want = if durable {
                 history::DmDeliveryState::Delivered
@@ -43266,6 +43458,7 @@ mod tests {
                     stages: None,
                 }),
                 false,
+                true,
             ),
         );
         acks.abandon(&request_id);

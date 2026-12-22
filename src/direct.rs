@@ -1271,6 +1271,7 @@ impl DurableSendOutcome {
             }
             DmError::PayloadTooLarge { .. } => Self::Refused("413:payload_too_large"),
             DmError::RecipientUndiscovered(_) => Self::Error("recipient_undiscovered"),
+            DmError::RecipientMachineChanged { .. } => Self::Error("recipient_machine_changed"),
             DmError::PeerLikelyOffline { .. } => Self::Error("peer_likely_offline"),
             DmError::PeerDisconnected { .. } => Self::Error("peer_disconnected"),
             DmError::ReceiverBackpressured { .. } => Self::Error("receiver_backpressured"),

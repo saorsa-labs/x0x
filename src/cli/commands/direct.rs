@@ -512,6 +512,43 @@ pub(crate) fn format_direct_request_text(payload: &serde_json::Value) -> String 
     format!("[direct.request] id={id_disp} from={sender_disp} ({detail}): {action}")
 }
 
+/// Format a `direct_send.delivered` payload for CLI text output.
+pub(crate) fn format_direct_send_delivered_text(payload: &serde_json::Value) -> String {
+    let field =
+        |name: &str| format_untrusted_cli_token(payload[name].as_str().unwrap_or("unknown"));
+    let id = if payload["logical_id"].is_string() {
+        format!("logical_id={}", field("logical_id"))
+    } else {
+        format!("request_id={}", field("request_id"))
+    };
+    let late = if payload["late"].as_bool() == Some(true) {
+        " (late)"
+    } else {
+        ""
+    };
+    format!(
+        "[direct_send.delivered] {id} to={} status={}{late}",
+        field("agent_id"),
+        field("status")
+    )
+}
+
+/// Format a `direct_send.expired` payload for CLI text output.
+pub(crate) fn format_direct_send_expired_text(payload: &serde_json::Value) -> String {
+    let field =
+        |name: &str| format_untrusted_cli_token(payload[name].as_str().unwrap_or("unknown"));
+    let reason = if payload["reason"].is_string() {
+        format!(" reason={}", field("reason"))
+    } else {
+        String::new()
+    };
+    format!(
+        "[direct_send.expired] logical_id={} to={}{reason}",
+        field("logical_id"),
+        field("agent_id")
+    )
+}
+
 /// Format one `/direct/events` SSE frame for stdout (`None` skips non-printable frames).
 pub(crate) fn format_direct_sse_frame(
     event_name: Option<&str>,
@@ -539,10 +576,24 @@ pub(crate) fn format_direct_sse_frame(
             let payload = val.get("data").filter(|v| v.is_object()).unwrap_or(&val);
             Some(format_direct_request_text(payload))
         }
+        Some("direct_send.delivered") => {
+            let payload = val.get("data").filter(|v| v.is_object()).unwrap_or(&val);
+            Some(format_direct_send_delivered_text(payload))
+        }
+        Some("direct_send.expired") => {
+            let payload = val.get("data").filter(|v| v.is_object()).unwrap_or(&val);
+            Some(format_direct_send_expired_text(payload))
+        }
         Some("resync") => {
-            let stream = format_untrusted_cli_token(val["stream"].as_str().unwrap_or("unknown"));
+            let stream = val["stream"].as_str().unwrap_or("unknown");
+            let action = if stream == "direct_send" || stream == "direct_send.delivered" {
+                "check your pending sends with 'x0x direct receipt <logical_id> <agent_id>'"
+            } else {
+                "re-read pending requests"
+            };
             Some(format!(
-                "[resync] stream={stream}: missed events; re-read pending requests"
+                "[resync] stream={}: missed events; {action}",
+                format_untrusted_cli_token(stream)
             ))
         }
         _ => None,
@@ -1468,6 +1519,79 @@ mod tests {
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
         let result = events(&client, None, false).await;
         assert!(result.is_ok(), "events should succeed: {:?}", result);
+    }
+
+    #[test]
+    fn direct_events_text_mode_prints_late_delivery_and_its_resync() {
+        let agent = "aa".repeat(32);
+        let frame = |logical_id: serde_json::Value| {
+            serde_json::json!({
+                "type": "direct_send.delivered",
+                "data": {
+                    "logical_id": logical_id,
+                    "request_id": "11".repeat(16),
+                    "agent_id": agent,
+                    "status": "delivered_late",
+                    "late": true,
+                    "payload_digest": "33".repeat(32),
+                    "delivered_at_ms": 1_800_000_026_000_u64,
+                },
+            })
+            .to_string()
+        };
+        let text = |data: &str| {
+            format_direct_sse_frame(Some("direct_send.delivered"), data, OutputFormat::Text)
+                .expect("printed in text mode")
+        };
+        assert_eq!(
+            text(&frame("order-42".into())),
+            format!(
+                "[direct_send.delivered] logical_id=order-42 to={agent} status=delivered_late (late)"
+            )
+        );
+        assert!(text(&frame(serde_json::Value::Null))
+            .contains(&format!("request_id={}", "11".repeat(16))));
+        assert!(!text(&frame("a\u{1b}[31m\nb".into())).contains(['\u{1b}', '\n']));
+
+        let expired = format_direct_sse_frame(
+            Some("direct_send.expired"),
+            &serde_json::json!({
+                "type": "direct_send.expired",
+                "data": {
+                    "logical_id": "order\n43",
+                    "agent_id": agent,
+                    "reason": "approval_timeout",
+                },
+            })
+            .to_string(),
+            OutputFormat::Text,
+        )
+        .expect("printed in text mode");
+        assert_eq!(
+            expired,
+            format!(
+                "[direct_send.expired] logical_id=\"order\\n43\" to={agent} reason=approval_timeout"
+            )
+        );
+
+        let resync = format_direct_sse_frame(
+            Some("resync"),
+            r#"{"type":"resync","stream":"direct_send.delivered"}"#,
+            OutputFormat::Text,
+        )
+        .expect("resync line");
+        assert!(resync.contains("stream=direct_send.delivered"), "{resync}");
+        assert!(resync.contains("x0x direct receipt"), "{resync}");
+        // main (#2806) names the resync stream for lost direct_send.* frames
+        // "direct_send"; give it the same receipt hint.
+        let resync = format_direct_sse_frame(
+            Some("resync"),
+            r#"{"type":"resync","stream":"direct_send"}"#,
+            OutputFormat::Text,
+        )
+        .expect("resync line");
+        assert!(resync.contains("stream=direct_send"), "{resync}");
+        assert!(resync.contains("x0x direct receipt"), "{resync}");
     }
 
     #[test]

@@ -2725,11 +2725,8 @@ mod tests {
             "the moved advert must replace the admitted one before the send resolves it"
         );
         match err {
-            crate::dm::DmError::RecipientUndiscovered(message) => {
-                assert!(
-                    message.contains("selected machine changed before the show send"),
-                    "{message}"
-                );
+            crate::dm::DmError::RecipientMachineChanged { bound } => {
+                assert_eq!(bound, selected);
             }
             other => panic!("binding move must fail closed, got {other}"),
         }
@@ -2804,11 +2801,8 @@ mod tests {
             .expect("send task")
             .expect_err("a machine that moved during the stage awaits is not a destination");
         match err {
-            crate::dm::DmError::RecipientUndiscovered(message) => {
-                assert!(
-                    message.contains("selected machine changed before the show send"),
-                    "{message}"
-                );
+            crate::dm::DmError::RecipientMachineChanged { bound } => {
+                assert_eq!(bound, selected);
             }
             other => panic!("a moved machine must fail closed, got {other}"),
         }

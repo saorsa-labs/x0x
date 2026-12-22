@@ -1677,6 +1677,31 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn direct_events_carries_direct_send_expired() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let resp = axum::response::IntoResponse::into_response(
+                direct_events_sse(
+                    State(Arc::clone(&state)),
+                    axum::extract::Query(DirectEventsParams {
+                        backfill: None,
+                        include_protocol: false,
+                    }),
+                )
+                .await,
+            );
+            let mut stream = resp.into_body().into_data_stream();
+            let _ = state.broadcast_tx.send(SseEvent {
+                event_type: super::super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT
+                    .to_string(),
+                data: serde_json::json!({ "reason": "approval_timeout" }),
+            });
+            let text = read_sse_until(&mut stream, "approval_timeout").await;
+            assert!(text.contains("event: direct_send.expired"), "{text}");
+        });
+    }
+
+    #[test]
     fn sse_lagged_broadcast_emits_resync_for_every_broadcast_stream_and_group_lifecycle() {
         run_with_large_stack(async {
             let (state, _dir) = isolated_test_state().await;

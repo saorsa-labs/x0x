@@ -3090,6 +3090,10 @@ impl DmInboxService {
             .await
     }
 
+    pub(crate) fn pipeline_handle(&self) -> InboxPipeline {
+        self.pipeline.clone()
+    }
+
     #[must_use]
     pub fn topic(&self) -> &str {
         &self.topic
@@ -3891,14 +3895,22 @@ fn inbound_dm_history_record(
         return Ok(None);
     };
     let artifact = envelope.to_wire_bytes().map_err(|e| e.to_string())?;
+    let seen_at_ms = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
+    let outer_sent_at_ms = i64::try_from(envelope.created_at_unix_ms).unwrap_or(i64::MAX);
+    let sent_at_ms = crate::dm::effective_dm_history_sent_at_ms(
+        application_payload,
+        rejected_typed_prefix,
+        outer_sent_at_ms,
+        seen_at_ms,
+    );
     Ok(Some(crate::history::HistoryRecord {
         msg_id: crate::history::HistoryRecord::compute_msg_id(Some(&artifact), application_payload),
         scope: crate::history::Scope::Dm(hex::encode(envelope.sender_agent_id)),
         author_agent: Some(hex::encode(envelope.sender_agent_id)),
         author_machine: Some(hex::encode(sender_machine_id.as_bytes())),
         author_pubkey: Some(sender_pubkey.to_vec()),
-        sent_at_ms: i64::try_from(envelope.created_at_unix_ms).unwrap_or(i64::MAX),
-        seen_at_ms: i64::try_from(now_unix_ms()).unwrap_or(i64::MAX),
+        sent_at_ms,
+        seen_at_ms,
         direction: crate::history::Direction::Inbound,
         content_type: content_type.to_string(),
         payload: application_payload.to_vec(),
@@ -6250,6 +6262,55 @@ impl InboxPipeline {
         }
         result
     }
+
+    /// The stored request is not evidence that the sender is online, so this
+    /// never marks it connected. `inbox_owner` must come from a current
+    /// authenticated binding. Topics already in `warmed` are not warmed again;
+    /// the owner is part of the key because the warm applies its preference.
+    pub(crate) async fn publish_accepted_request_durable_ack(
+        &self,
+        sender_agent_id: AgentId,
+        inbox_owner: Option<MachineId>,
+        request_id: [u8; 16],
+        protocol_version: u16,
+        binding: crate::dm::DmDurableBindingDigest,
+        warmed: &mut std::collections::HashSet<(AgentId, Option<MachineId>)>,
+    ) -> NetworkResult<bool> {
+        if protocol_version < DM_PROTOCOL_DURABLE_ACK || sender_agent_id == self.self_agent_id {
+            return Ok(false);
+        }
+        let dedupe = crate::dm::DedupeKey::new(*sender_agent_id.as_bytes(), request_id);
+        {
+            let _lock_guard = match self.cache.delivery_lock(dedupe) {
+                Some(lock) => Some(lock.lock_owned().await),
+                None => None,
+            };
+            self.cache
+                .promote_queued_durable_accepted(dedupe, protocol_version, binding);
+        }
+        if let Some(owner) = inbox_owner {
+            self.pubsub
+                .note_dm_inbox_owner(crate::dm::dm_inbox_topic(&sender_agent_id), owner);
+        }
+        if warmed.insert((sender_agent_id, inbox_owner)) {
+            crate::dm_inbox::warm_reverse_ack_topics(
+                self.pubsub.as_ref(),
+                &self.self_agent_id,
+                &sender_agent_id,
+            )
+            .await;
+        }
+        let ack_protocol = ack_semantics(protocol_version);
+        self.publish_ack_for_protocol(
+            sender_agent_id,
+            request_id,
+            DmAckOutcome::Accepted,
+            ack_protocol,
+            false,
+        )
+        .await?;
+        Ok(true)
+    }
 }
 
 /// Enforcement point 3 decision (issue #130): if `sender` is revoked, record
@@ -7040,6 +7101,16 @@ pub(crate) mod tests {
         /// path (replay binding check, history commit, dispatch, ACK). True
         /// when the receiver ACKs it as accepted.
         pub(crate) async fn deliver(&self, request_id: [u8; 16], payload: &[u8]) -> bool {
+            self.deliver_with_created_at(request_id, payload, now_unix_ms())
+                .await
+        }
+
+        pub(crate) async fn deliver_with_created_at(
+            &self,
+            request_id: [u8; 16],
+            payload: &[u8],
+            created_at_unix_ms: u64,
+        ) -> bool {
             let mut envelope = craft_unsigned_payload_envelope_versioned(
                 &self.harness,
                 &self.sender,
@@ -7049,6 +7120,7 @@ pub(crate) mod tests {
                 payload.to_vec(),
             );
             envelope.request_id = request_id;
+            envelope.created_at_unix_ms = created_at_unix_ms;
             sign_envelope_with_agent(&mut envelope, &self.sender);
             let decision = self
                 .harness
@@ -7066,6 +7138,20 @@ pub(crate) mod tests {
             matches!(decision, DurableAckDecision::Acked { accepted: true, .. })
         }
 
+        pub(crate) fn committed_records(
+            &self,
+            request_id: [u8; 16],
+        ) -> Vec<crate::history::StoredRecord> {
+            self._history
+                .handle()
+                .store()
+                .find_by_logical_request(
+                    &hex::encode(self.sender.agent_id().as_bytes()),
+                    request_id,
+                )
+                .expect("logical request lookup")
+        }
+
         /// Messages the receiver dispatched to its subscribers so far.
         pub(crate) fn drain_dispatched(&mut self) -> Vec<Vec<u8>> {
             let mut out = Vec::new();
@@ -7074,6 +7160,54 @@ pub(crate) mod tests {
             }
             out
         }
+    }
+
+    pub(crate) fn build_inbound_dm_history_record_for_test(
+        sender: &AgentKeypair,
+        sender_machine_id: MachineId,
+        request_id: [u8; 16],
+        outer_created_at_unix_ms: u64,
+        application_payload: &[u8],
+    ) -> crate::history::HistoryRecord {
+        let recipient_kp = test_keypair();
+        let recipient_kem =
+            crate::groups::kem_envelope::AgentKemKeypair::generate().expect("kem keypair");
+        let expires_at = outer_created_at_unix_ms + 60_000;
+        let body = EnvelopeBuilder::build_payload_body_versioned_ref(
+            DM_PROTOCOL_DURABLE_ACK,
+            &request_id,
+            sender.agent_id().as_bytes(),
+            sender_machine_id.as_bytes(),
+            recipient_kp.agent_id().as_bytes(),
+            outer_created_at_unix_ms,
+            expires_at,
+            application_payload,
+            None,
+            &recipient_kem.public_bytes,
+        )
+        .expect("build payload body");
+        let mut envelope = DmEnvelope {
+            protocol_version: DM_PROTOCOL_DURABLE_ACK,
+            request_id,
+            sender_agent_id: *sender.agent_id().as_bytes(),
+            sender_machine_id: *sender_machine_id.as_bytes(),
+            recipient_agent_id: *recipient_kp.agent_id().as_bytes(),
+            created_at_unix_ms: outer_created_at_unix_ms,
+            expires_at_unix_ms: expires_at,
+            body,
+            signature: Vec::new(),
+            origin_attestation: None,
+        };
+        sign_envelope_with_agent(&mut envelope, sender);
+        inbound_dm_history_record(
+            &envelope,
+            application_payload,
+            sender_machine_id,
+            sender.public_key().as_bytes(),
+            false,
+        )
+        .expect("history record ok")
+        .expect("durable payload")
     }
 
     fn committed_rows(

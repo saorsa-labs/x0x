@@ -1315,9 +1315,9 @@ enum HarnessSub {
     },
     /// Send an attributed rider direct message to a target harness (local alias from `x0x alias list`, `<label>`, `<label>@<machine>`, or `<daemon_agent_id> <target_sub_agent_id>`).
     ///
-    /// Synchronous send answering HTTP 502 on failure (not queued). For
-    /// offline-tolerant delivery, the owner should use `x0x direct send`
-    /// (queues up to 24 h by default, or `deliver_until_ms` with a `logical_id`).
+    /// Durable delivery: when the recipient is offline or a retryable error
+    /// occurs, the daemon queues the signed envelope in `DirectSendOutbox`
+    /// (`202 queued`, up to 24 h by default) carrying original `sent_at_ms`.
     Dm {
         /// Sender harness label.
         #[arg(long = "as", value_name = "LABEL")]
@@ -1325,6 +1325,23 @@ enum HarnessSub {
         /// Mark as an automated wake reply (`<label> [auto]: ` prefix loop guard).
         #[arg(long)]
         auto: bool,
+        /// Idempotency key for this send (1-128 chars of `a-z`, `0-9`, `-`, `_`, `.`, `:`).
+        #[arg(long)]
+        logical_id: Option<String>,
+        /// Deliver durably until this unix-ms deadline (at most 24 h ahead; requires `--logical-id`).
+        #[arg(long, requires = "logical_id")]
+        deliver_until_ms: Option<u64>,
+        /// Override how long the daemon queues the rider DM on a retryable failure (seconds, or `90s` / `15m` / `2h`; at most 24 h).
+        #[arg(
+            long,
+            value_name = "DURATION",
+            value_parser = commands::direct::parse_queue_on_timeout,
+            conflicts_with = "deliver_until_ms"
+        )]
+        queue_on_timeout: Option<u64>,
+        /// Disable default 24 h outbox queueing on retryable failures (`queue_on_ack_timeout_ms: 0`).
+        #[arg(long, conflicts_with_all = ["queue_on_timeout", "deliver_until_ms"])]
+        no_queue: bool,
         /// Destination local alias, `<label>`, `<label>@<machine>`, or 64-hex daemon agent id.
         daemon_agent_id: String,
         /// Message text when using a local alias with `harness_id` or `<label>` / `<label>@<machine>`, or 64-hex target rider sub_agent_id.
@@ -4205,10 +4222,19 @@ async fn run(
             HarnessSub::Dm {
                 from,
                 auto,
+                logical_id,
+                deliver_until_ms,
+                queue_on_timeout,
+                no_queue,
                 daemon_agent_id,
                 target_sub_agent_id,
                 message,
             } => {
+                let queue_on_ack_timeout_ms = if *no_queue {
+                    Some(0)
+                } else {
+                    *queue_on_timeout
+                };
                 return commands::harness::dm(
                     name,
                     api,
@@ -4217,6 +4243,9 @@ async fn run(
                     daemon_agent_id,
                     target_sub_agent_id,
                     message,
+                    logical_id.as_deref(),
+                    *deliver_until_ms,
+                    queue_on_ack_timeout_ms,
                     format,
                 )
                 .await;
@@ -7437,6 +7466,7 @@ mod tests {
                         daemon_agent_id,
                         target_sub_agent_id,
                         message,
+                        ..
                     },
             } => {
                 assert_eq!(from, "claude");
@@ -7459,6 +7489,7 @@ mod tests {
                         daemon_agent_id,
                         target_sub_agent_id,
                         message,
+                        ..
                     },
             } => {
                 assert_eq!(from, "claude");

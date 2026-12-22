@@ -1158,9 +1158,10 @@ fn feed_below_critical_reserve(
 
 /// Feeder policy for request notifications the client can re-read over REST
 /// (`direct.request`, `group.join_request`, `grant.data_changed`,
-/// `file:request`): sheds like [`feed_below_critical_reserve`], and latches a
-/// per-connection coalesced resync flag so the writer emits one `resync` frame
-/// per stream once queue space exists.
+/// `direct_send.delivered`, `file:request`): sheds like
+/// [`feed_below_critical_reserve`], and latches a per-connection coalesced
+/// resync flag so the writer emits one `resync` frame per stream once queue
+/// space exists.
 fn feed_request_droppable(
     tx: &mpsc::Sender<WsOutbound>,
     msg: WsOutbound,
@@ -1710,6 +1711,7 @@ fn is_ws_passthrough_broadcast_type(event_type: &str) -> bool {
             | super::system_events::UPGRADE_STATE_EVENT
             | super::report::REPORT_RECEIVED_EVENT
             | super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT
+            | super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT
             | super::system_events::NETWORK_RESUME_EVENT
     ) {
         return false;
@@ -2093,6 +2095,15 @@ fn spawn_navigation_forwarder(
                                 &call_stats,
                                 &pending_resync,
                                 ResyncStream::GrantDataChanged,
+                            ) != FeedOutcome::Closed
+                        }
+                        WsOutbound::DirectSendDelivered { .. } => {
+                            feed_request_droppable(
+                                &call_tx,
+                                out,
+                                &call_stats,
+                                &pending_resync,
+                                ResyncStream::DirectSend,
                             ) != FeedOutcome::Closed
                         }
                         WsOutbound::Broadcast(ev)
@@ -7210,6 +7221,15 @@ mod tests {
             "jump_secs": 25,
             "at_unix": 1_800_000_025u64,
         });
+        let delivered_data = serde_json::json!({
+            "logical_id": "stranger-22",
+            "request_id": "11".repeat(16),
+            "agent_id": "22".repeat(32),
+            "status": "delivered_late",
+            "late": true,
+            "payload_digest": "33".repeat(32),
+            "delivered_at_ms": 1_800_000_026_000u64,
+        });
 
         state
             .broadcast_tx
@@ -7240,13 +7260,22 @@ mod tests {
                 data: unread_data.clone(),
             })
             .expect("receiver subscribed");
+        state
+            .broadcast_tx
+            .send(crate::server::sse::SseEvent {
+                event_type: super::super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT
+                    .to_string(),
+                data: delivered_data.clone(),
+            })
+            .expect("receiver subscribed");
 
         let mut frames = Vec::new();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while frames.len() < 3 {
+            while frames.len() < 4 {
                 match outbound_rx.recv().await {
                     Some(frame @ WsOutbound::DirectSendExpired { .. })
                     | Some(frame @ WsOutbound::HarnessUnreadManualWake { .. })
+                    | Some(frame @ WsOutbound::DirectSendDelivered { .. })
                     | Some(frame @ WsOutbound::SystemNetworkResume { .. }) => {
                         frames.push(serde_json::to_value(&frame).expect("frame json"))
                     }
@@ -7277,6 +7306,13 @@ mod tests {
             serde_json::json!({
                 "type": "harness_unread_manual_wake",
                 "data": unread_data,
+            })
+        );
+        assert_eq!(
+            frames[3],
+            serde_json::json!({
+                "type": "direct_send.delivered",
+                "data": delivered_data,
             })
         );
         armed.forwarder.abort();
@@ -9205,6 +9241,9 @@ mod tests {
             super::super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT
         ));
         assert!(!is_ws_passthrough_broadcast_type(
+            super::super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT
+        ));
+        assert!(!is_ws_passthrough_broadcast_type(
             super::super::system_events::NETWORK_RESUME_EVENT
         ));
         assert!(is_ws_passthrough_broadcast_type(
@@ -10112,6 +10151,10 @@ mod tests {
                 streams.contains("grant.data_changed"),
                 "{label} missing grant.data_changed resync: {streams:?}"
             );
+            assert!(
+                streams.contains("direct_send"),
+                "{label} missing direct_send resync: {streams:?}"
+            );
         }
 
         state
@@ -10289,6 +10332,26 @@ mod tests {
         assert!(pending_resync.is_pending(ResyncStream::Broadcast));
         assert!(!slow_close.is_cancelled());
 
+        for i in 0..10u16 {
+            state
+                .broadcast_tx
+                .send(super::super::sse::SseEvent {
+                    event_type: super::super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT
+                        .to_string(),
+                    data: serde_json::json!({ "logical_id": format!("late-{i}"), "late": true }),
+                })
+                .expect("broadcast receiver");
+        }
+        let delivered_drop_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pending_resync.drops(ResyncStream::DirectSend) < 10 {
+            assert!(
+                tokio::time::Instant::now() < delivered_drop_deadline,
+                "timed out waiting for direct_send.delivered drops"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!slow_close.is_cancelled());
+
         let critical = [
             (
                 "file:complete",
@@ -10364,7 +10427,7 @@ mod tests {
             );
         }
         assert_eq!(count(serde_json::json!({ "type": "pong" })), 2);
-        for stream in ["group.join_request", "broadcast"] {
+        for stream in ["group.join_request", "direct_send", "broadcast"] {
             assert_eq!(
                 count(serde_json::json!({ "type": "resync", "stream": stream })),
                 1,

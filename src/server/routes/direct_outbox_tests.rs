@@ -80,6 +80,7 @@ struct ScriptedTransport {
     sent_requests: std::sync::Mutex<Vec<[u8; 16]>>,
     always_fail_request: std::sync::Mutex<Option<[u8; 16]>>,
     configs: std::sync::Mutex<Vec<(DmSendConfig, Duration)>>,
+    approval_accepted: AtomicBool,
 }
 
 impl ScriptedTransport {
@@ -103,6 +104,10 @@ impl ScriptedTransport {
 }
 
 impl DirectSendTransport for ScriptedTransport {
+    fn approval_accepted(&self, _request_id: &[u8; 16]) -> bool {
+        self.approval_accepted.load(Ordering::SeqCst)
+    }
+
     fn recipient_blocked(&self, _recipient: AgentId) -> TransportFuture<'_, bool> {
         let blocked = self.blocked.load(Ordering::SeqCst);
         Box::pin(async move { blocked })
@@ -3807,6 +3812,15 @@ fn issue2454_history(
         dir.path(),
     )
     .expect("history");
+    let msg_id = issue2454_insert_sent(&service.handle(), peer, rid);
+    (service, msg_id)
+}
+
+fn issue2454_insert_sent(
+    history: &crate::history::HistoryHandle,
+    peer: AgentId,
+    rid: [u8; 16],
+) -> [u8; 32] {
     let record = crate::history::HistoryRecord {
         msg_id: crate::history::HistoryRecord::compute_local_send_msg_id(&rid, b"hello"),
         scope: crate::history::Scope::Dm(hex::encode(peer.as_bytes())),
@@ -3829,10 +3843,8 @@ fn issue2454_history(
         logical_request_id: None,
     };
     let msg_id = record.msg_id;
-    service
-        .handle()
-        .record_outbound_dm(record, rid, crate::history::OutboundDmWrite::Queue);
-    (service, msg_id)
+    history.record_outbound_dm(record, rid, crate::history::OutboundDmWrite::Queue);
+    msg_id
 }
 
 /// #2454: the row's state once it equals `want`, or the last one read.
@@ -4037,8 +4049,8 @@ async fn queued_pending_approval_outbox_records_pending_approval_and_late_ack_de
     })]);
     outbox.step(at(NOW, 0), &pinned, &transport).await;
     let receipt = status(&outbox, peer, &rid).await;
-    assert_eq!(receipt.status, "failed");
-    assert_eq!(receipt.error.as_deref(), Some("recipient_rejected"));
+    assert_eq!(receipt.status, "pending");
+    assert_eq!(receipt.error, None);
     assert_eq!(
         receipt.reason.as_deref(),
         Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
@@ -4823,7 +4835,8 @@ async fn direct_send_expired_emits_sse_and_ws_event() {
     assert_eq!(event.data["agent_id"], peer_hex);
     assert_eq!(event.data["retry_count"], 1);
     assert_eq!(event.data["last_error"], "timeout");
-    assert_eq!(event.data["expired_at_ms"], NOW + 30_000);
+    let recorded_at_ms = outbox.terminal().entries[&rid].recorded_at_ms;
+    assert_eq!(event.data["expired_at_ms"], recorded_at_ms);
     assert!(
         event.data.get("payload").is_none(),
         "direct_send.expired must never include payload bytes: {:?}",
@@ -5274,6 +5287,592 @@ async fn direct_outbox_terminal_transitions_emit_once_and_do_not_replay_on_resta
 }
 
 #[tokio::test]
+async fn queued_pending_approval_stays_pending_across_7d_and_settles_delivered_late_with_event() {
+    use crate::history::DmDeliveryState;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(42);
+    let peer_hex = hex::encode(peer.as_bytes());
+    let logical_id = "stranger-dm-22";
+    let rid = request_id_for(logical_id, peer);
+    let rid_hex = hex::encode(rid);
+    let wall_now = now_unix_ms();
+
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+
+    let acks = crate::dm::InFlightAcks::new();
+    {
+        let _rx = acks.register_for_protocol(
+            rid,
+            crate::dm::DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            Some(peer_machine()),
+        );
+        assert!(acks.resolve_for_protocol(
+            &rid,
+            crate::dm::DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            peer_machine(),
+            crate::dm::DmAckOutcome::RejectedByPolicy {
+                reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            },
+        ));
+    }
+    assert_eq!(
+        acks.queued_approval_machine(&rid),
+        Some(peer_machine()),
+        "queued_pending_approval must record the authenticated recipient machine"
+    );
+
+    {
+        let outbox = outbox_in(&dir);
+        outbox.mirror_outcomes_to(history.clone());
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
+        outbox.emit_events_to(tx);
+
+        let mut ob = obligation(logical_id, peer, wall_now + 10_000);
+        ob.payload = b"hello".to_vec();
+        assert_eq!(
+            outbox.enqueue(ob, LedgerReceipt::of(&acks, &rid)).await,
+            EnqueueOutcome::Queued
+        );
+
+        let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+            reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+        })]);
+        let ledger = |id: &[u8; 16]| LedgerReceipt::of(&acks, id);
+        outbox.step(at(wall_now, 0), &ledger, &transport).await;
+        assert_eq!(transport.calls(), 1);
+        assert!(
+            outbox.snapshot().await.is_empty(),
+            "queued_pending_approval must not stay in active retry schedule"
+        );
+
+        let rec = outbox
+            .receipt(&peer, &rid, LedgerReceipt::of(&acks, &rid))
+            .await;
+        assert_eq!(rec.status, "pending");
+        assert_eq!(rec.error, None, "must never be recorded as terminal failed");
+        assert_eq!(
+            rec.reason.as_deref(),
+            Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+        );
+        assert_eq!(rec.payload_digest, Some(digest_of(b"hello")));
+        assert_eq!(
+            issue2454_state_until(&history, msg_id, DmDeliveryState::PendingApproval).await,
+            Some(DmDeliveryState::PendingApproval)
+        );
+
+        outbox
+            .step(at(wall_now + 20_000, 20_000), &ledger, &transport)
+            .await;
+        assert_eq!(transport.calls(), 1);
+        assert!(
+            rx.try_recv().is_err(),
+            "held pending-approval send must not emit direct_send.expired past deliver_until_ms"
+        );
+
+        let three_days_ago = wall_now.saturating_sub(3 * 24 * 60 * 60 * 1000);
+        let expired_7d_rid = request_id_for("stranger-dm-expired-7d", peer);
+        let eight_days_ago = wall_now.saturating_sub(DIRECT_SEND_PENDING_APPROVAL_KEEP_MS + 60_000);
+        let conn = rusqlite::Connection::open(outbox.db_path()).expect("open db");
+        conn.execute(
+            "UPDATE terminal_outcomes SET recorded_at_ms = ?1 WHERE request_id = ?2",
+            rusqlite::params![three_days_ago as i64, rid.as_slice()],
+        )
+        .expect("backdate 3d outcome");
+        conn.execute(
+            "UPDATE attempt_records SET last_ms = ?1 WHERE request_id = ?2",
+            rusqlite::params![three_days_ago as i64, rid.as_slice()],
+        )
+        .expect("backdate 3d attempt");
+        conn.execute(
+            "INSERT INTO terminal_outcomes (request_id, status, error, payload_digest, recorded_at_ms, seq, reason)
+             VALUES (?1, 'pending', NULL, ?2, ?3, 9999, 'queued_pending_approval')",
+            rusqlite::params![
+                expired_7d_rid.as_slice(),
+                digest_of(b"stale").as_slice(),
+                eight_days_ago as i64,
+            ],
+        )
+        .expect("insert 8d pending outcome");
+        conn.execute(
+            "INSERT INTO attempt_records (request_id, recipient, digests_json, machines_json, last_ms, logical_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'stranger-dm-expired-7d')",
+            rusqlite::params![
+                expired_7d_rid.as_slice(),
+                &peer_hex,
+                serde_json::to_string(&vec![hex::encode(digest_of(b"stale"))]).unwrap(),
+                serde_json::to_string(&vec![hex::encode(peer_machine().0)]).unwrap(),
+                eight_days_ago as i64,
+            ],
+        )
+        .expect("insert 8d attempt");
+    }
+
+    let restarted = outbox_in(&dir);
+    restarted.mirror_outcomes_to(history.clone());
+    let (broadcast_tx, mut broadcast_rx) =
+        tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
+    restarted.emit_events_to(broadcast_tx);
+    restarted.load(wall_now).await.expect("reload after 3 days");
+
+    let expired_7d_rid = request_id_for("stranger-dm-expired-7d", peer);
+    assert_eq!(
+        status(&restarted, peer, &expired_7d_rid).await.status,
+        "expired",
+        "a pending approval past the 7-day request TTL must read expired"
+    );
+
+    let after_3d = status(&restarted, peer, &rid).await;
+    assert_eq!(
+        after_3d.status, "pending",
+        "pending_approval within 7 days must survive 24h prune and restart"
+    );
+    assert_eq!(
+        after_3d.reason.as_deref(),
+        Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+    );
+
+    assert!(
+        !restarted
+            .settle_late_ack(&rid, &agent(99), &peer_machine())
+            .await,
+        "third-party agent late ACK must be rejected"
+    );
+    assert!(
+        !restarted
+            .settle_late_ack(&rid, &peer, &MachineId([0xee; 32]))
+            .await,
+        "unpinned machine late ACK must be rejected"
+    );
+    assert!(broadcast_rx.try_recv().is_err());
+
+    assert!(
+        restarted
+            .settle_late_ack(&rid, &peer, &peer_machine())
+            .await
+    );
+    let settled = status(&restarted, peer, &rid).await;
+    assert_eq!(settled.status, "delivered_late");
+    assert_eq!(settled.error, None);
+    assert_eq!(settled.reason, None);
+    assert_eq!(settled.payload_digest, Some(digest_of(b"hello")));
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Delivered).await,
+        Some(DmDeliveryState::Delivered)
+    );
+
+    let ev = broadcast_rx
+        .try_recv()
+        .expect("direct_send.delivered event emitted on late ACK settlement");
+    assert_eq!(ev.event_type, DIRECT_SEND_DELIVERED_EVENT);
+    assert_eq!(ev.data["logical_id"], logical_id);
+    assert_eq!(ev.data["request_id"], rid_hex);
+    assert_eq!(ev.data["agent_id"], peer_hex);
+    assert_eq!(ev.data["status"], "delivered_late");
+    assert_eq!(ev.data["late"], true);
+    assert_eq!(ev.data["payload_digest"], hex::encode(digest_of(b"hello")));
+    assert!(ev.data["delivered_at_ms"].is_u64());
+    assert!(
+        ev.data.get("payload").is_none(),
+        "direct_send.delivered must never leak raw payload bytes: {:?}",
+        ev.data
+    );
+}
+
+#[tokio::test]
+
+async fn pending_approval_without_an_ack_reads_expired_in_history_after_7_days() {
+    use crate::history::DmDeliveryState;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(43);
+    let rid = request_id_for("never-approved", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    {
+        let outbox = outbox_in(&dir);
+        outbox.mirror_outcomes_to(history.clone());
+        outbox
+            .record_pending_approval(
+                rid,
+                "never-approved",
+                peer,
+                peer_machine(),
+                digest_of(b"hello"),
+            )
+            .await
+            .expect("record");
+        assert!(outbox.is_pending_approval(&rid));
+        let expired_ms = now_unix_ms() - DIRECT_SEND_PENDING_APPROVAL_KEEP_MS - 60_000;
+        rusqlite::Connection::open(outbox.db_path())
+            .expect("open db")
+            .execute(
+                "UPDATE terminal_outcomes SET recorded_at_ms = ?1 WHERE request_id = ?2",
+                rusqlite::params![expired_ms as i64, rid.as_slice()],
+            )
+            .expect("backdate");
+    }
+
+    {
+        let stopped_before_mirroring = outbox_in(&dir);
+        stopped_before_mirroring
+            .load(now_unix_ms())
+            .await
+            .expect("load");
+    }
+    let outbox = outbox_in(&dir);
+    outbox.mirror_outcomes_to(history.clone());
+    let (tx, mut events) = tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
+    outbox.emit_events_to(tx.clone());
+    outbox.load(now_unix_ms()).await.expect("reload");
+    assert_eq!(
+        history
+            .store()
+            .dm_delivery_states(&[msg_id])
+            .expect("states")[&msg_id],
+        DmDeliveryState::PendingApproval
+    );
+    let transport = ScriptedTransport::with(Vec::new());
+    outbox
+        .step(at(now_unix_ms(), 0), &|_| no_record(), &transport)
+        .await;
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Expired).await,
+        Some(DmDeliveryState::Expired)
+    );
+    assert_eq!(status(&outbox, peer, &rid).await.status, "expired");
+    let event = events.try_recv().expect("direct_send.expired event");
+    assert_eq!(event.event_type, DIRECT_SEND_EXPIRED_EVENT);
+    assert_eq!(event.data["logical_id"], "never-approved");
+    assert_eq!(event.data["request_id"], hex::encode(rid));
+    assert_eq!(event.data["agent_id"], hex::encode(peer.as_bytes()));
+    assert_eq!(event.data["reason"], "approval_timeout");
+    assert!(event.data["expired_at_ms"].is_u64());
+    outbox
+        .step(at(now_unix_ms(), 0), &|_| no_record(), &transport)
+        .await;
+    drop(outbox);
+
+    let restarted = outbox_in(&dir);
+    restarted.emit_events_to(tx);
+    restarted.load(now_unix_ms()).await.expect("reload");
+    restarted
+        .step(at(now_unix_ms(), 0), &|_| no_record(), &transport)
+        .await;
+    assert!(events.try_recv().is_err(), "the expiry is announced once");
+    assert_eq!(status(&restarted, peer, &rid).await.status, "expired");
+    assert!(
+        restarted
+            .settle_late_ack(&rid, &peer, &peer_machine())
+            .await,
+        "an approval that comes soon after the expiry still counts"
+    );
+    assert_eq!(
+        status(&restarted, peer, &rid).await.status,
+        "delivered_late"
+    );
+}
+
+#[tokio::test]
+async fn failed_write_of_an_expired_approval_is_announced_by_a_later_pass() {
+    use crate::history::DmDeliveryState;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let (tx, mut events) = tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
+    outbox.emit_events_to(tx);
+    let peer = agent(44);
+    let rid = request_id_for("unwritten-expiry", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    outbox.mirror_outcomes_to(history.clone());
+    let digest = digest_of(b"hello");
+    outbox
+        .record_pending_approval(rid, "unwritten-expiry", peer, peer_machine(), digest)
+        .await
+        .expect("record");
+    let expired_at = now_unix_ms() + DIRECT_SEND_PENDING_APPROVAL_KEEP_MS;
+
+    outbox
+        .set_read_only_for_test(true)
+        .await
+        .expect("read only");
+    outbox.announce_expired_approvals(expired_at).await;
+    assert!(events.try_recv().is_err());
+    let fence = request_id_for("history-fence", peer);
+    let fence_msg_id = issue2454_insert_sent(&history, peer, fence);
+    history.mirror_dm_delivery(fence, None, DmDeliveryState::Expired);
+    assert_eq!(
+        issue2454_state_until(&history, fence_msg_id, DmDeliveryState::Expired).await,
+        Some(DmDeliveryState::Expired)
+    );
+    assert_eq!(
+        history
+            .store()
+            .dm_delivery_states(&[msg_id])
+            .expect("states")[&msg_id],
+        DmDeliveryState::PendingApproval,
+        "history must not read expired before the outbox records it"
+    );
+    outbox
+        .set_read_only_for_test(false)
+        .await
+        .expect("writable");
+    outbox.announce_expired_approvals(expired_at).await;
+    let event = events.try_recv().expect("announced after the retry");
+    assert_eq!(event.data["logical_id"], "unwritten-expiry");
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Expired).await,
+        Some(DmDeliveryState::Expired)
+    );
+}
+
+#[tokio::test]
+async fn pending_approval_dropped_at_the_cap_is_announced_and_still_settles() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let (tx, mut events) = tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
+    outbox.emit_events_to(tx);
+    let peer = agent(45);
+    let oldest = request_id_for("oldest", peer);
+    let digest = digest_of(b"hello");
+    outbox
+        .record_pending_approval(oldest, "oldest", peer, peer_machine(), digest)
+        .await
+        .expect("record");
+    let now_ms = now_unix_ms();
+    let filler = |i: usize| {
+        let mut id = [0xffu8; 16];
+        id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        id
+    };
+    {
+        let mut terminal = outbox.terminal();
+        for i in 0..(DIRECT_SEND_OUTCOMES_CAP - 1) {
+            terminal.note_attempt(filler(i), "aa", [1; 32], now_ms);
+            terminal.record(
+                filler(i),
+                DirectSendTerminal::PendingApproval,
+                [1; 32],
+                now_ms,
+            );
+        }
+    }
+    assert_eq!(status(&outbox, peer, &oldest).await.status, "pending");
+    assert_eq!(
+        outbox
+            .enqueue(obligation("other", peer, now_ms + 60_000), no_record())
+            .await,
+        EnqueueOutcome::Queued,
+        "pending approvals must not fill the attempt memory"
+    );
+
+    let newest = request_id_for("newest", peer);
+    outbox
+        .record_pending_approval(newest, "newest", peer, peer_machine(), digest)
+        .await
+        .expect("record");
+    assert_eq!(status(&outbox, peer, &oldest).await.status, "expired");
+    outbox.announce_expired_approvals(now_unix_ms()).await;
+    let event = events.try_recv().expect("direct_send.expired event");
+    assert_eq!(event.event_type, DIRECT_SEND_EXPIRED_EVENT);
+    assert_eq!(event.data["logical_id"], "oldest");
+    assert_eq!(event.data["reason"], "approval_evicted");
+    assert!(events.try_recv().is_err());
+
+    assert!(
+        outbox
+            .settle_late_ack(&oldest, &peer, &peer_machine())
+            .await
+    );
+    assert_eq!(
+        status(&outbox, peer, &oldest).await.status,
+        "delivered_late"
+    );
+}
+
+#[test]
+fn other_outcomes_never_push_out_a_pending_approval() {
+    let mut ledger = TerminalLedger::default();
+    ledger.record([1; 16], DirectSendTerminal::PendingApproval, [0; 32], NOW);
+    for i in 0..(DIRECT_SEND_OUTCOMES_CAP + 10) {
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        ledger.record(id, DirectSendTerminal::Delivered, [0; 32], NOW);
+    }
+    assert!(ledger.entries[&[1; 16]].is_pending());
+    assert_eq!(ledger.order.len(), DIRECT_SEND_OUTCOMES_CAP);
+}
+
+#[test]
+fn a_pending_approval_without_an_attempt_does_not_lower_the_attempt_count() {
+    let mut ledger = TerminalLedger::default();
+    ledger.record([1; 16], DirectSendTerminal::PendingApproval, [0; 32], NOW);
+    ledger.note_attempt([2; 16], "aa", [0; 32], NOW);
+    assert_eq!(ledger.capped_attempts(), 1);
+    ledger.note_attempt([1; 16], "aa", [0; 32], NOW);
+    assert_eq!(ledger.capped_attempts(), 1);
+}
+
+#[tokio::test]
+async fn upgraded_pending_approval_without_a_start_time_keeps_its_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(48);
+    let rid = request_id_for("upgraded", peer);
+    let since = now_unix_ms() - 3 * DIRECT_SEND_OUTCOMES_KEEP_MS;
+    {
+        let outbox = outbox_in(&dir);
+        outbox
+            .record_pending_approval(rid, "upgraded", peer, peer_machine(), digest_of(b"hello"))
+            .await
+            .expect("record");
+        let conn = rusqlite::Connection::open(outbox.db_path()).expect("open db");
+        conn.execute(
+            "UPDATE terminal_outcomes SET recorded_at_ms = ?1",
+            rusqlite::params![since as i64],
+        )
+        .expect("backdate outcome");
+        conn.execute("UPDATE attempt_records SET approval_since_ms = NULL", [])
+            .expect("clear start time");
+    }
+    let outbox = outbox_in(&dir);
+    outbox.load(now_unix_ms()).await.expect("load");
+    assert_eq!(
+        outbox.terminal().approval_since_ms(&rid, now_unix_ms()),
+        since
+    );
+}
+
+#[tokio::test]
+async fn resend_of_a_pending_approval_keeps_its_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(46);
+    let rid = request_id_for("resent", peer);
+    let digest = digest_of(b"hello");
+    let since = now_unix_ms() - 3 * DIRECT_SEND_OUTCOMES_KEEP_MS;
+    let recorded_at = |outbox: &DirectSendOutbox| -> u64 {
+        let stored: i64 = rusqlite::Connection::open(outbox.db_path())
+            .expect("open db")
+            .query_row(
+                "SELECT recorded_at_ms FROM terminal_outcomes WHERE request_id = ?1",
+                rusqlite::params![rid.as_slice()],
+                |row| row.get(0),
+            )
+            .expect("outcome row");
+        stored as u64
+    };
+    {
+        let outbox = outbox_in(&dir);
+        outbox
+            .record_pending_approval(rid, "resent", peer, peer_machine(), digest)
+            .await
+            .expect("record");
+        let conn = rusqlite::Connection::open(outbox.db_path()).expect("open db");
+        conn.execute(
+            "UPDATE terminal_outcomes SET recorded_at_ms = ?1",
+            rusqlite::params![since as i64],
+        )
+        .expect("backdate outcome");
+        conn.execute(
+            "UPDATE attempt_records SET last_ms = ?1, approval_since_ms = ?1",
+            rusqlite::params![since as i64],
+        )
+        .expect("backdate attempt");
+    }
+
+    let outbox = outbox_in(&dir);
+    outbox.load(now_unix_ms()).await.expect("load");
+    outbox
+        .record_pending_approval(rid, "resent", peer, peer_machine(), digest)
+        .await
+        .expect("record again");
+    assert_eq!(recorded_at(&outbox), since, "a direct resend");
+
+    let queued = obligation("resent", peer, now_unix_ms() + 60_000);
+    assert_eq!(
+        outbox.enqueue(queued, no_record()).await,
+        EnqueueOutcome::Queued
+    );
+    drop(outbox);
+    let outbox = outbox_in(&dir);
+    outbox.load(now_unix_ms()).await.expect("load");
+    let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+        reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+    })]);
+    let far = DIRECT_SEND_RESTART_SPREAD_MS + 1;
+    outbox
+        .step(at(now_unix_ms(), far), &pinned, &transport)
+        .await;
+    assert_eq!(transport.calls(), 1);
+    assert_eq!(recorded_at(&outbox), since, "a queued resend");
+
+    let closed = since + DIRECT_SEND_PENDING_APPROVAL_KEEP_MS;
+    assert_eq!(
+        outbox.terminal().approval_since_ms(&rid, closed),
+        closed,
+        "a closed window does not shorten the next one"
+    );
+}
+
+#[tokio::test]
+async fn ack_that_arrives_during_the_pass_settles_the_pending_approval() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let (tx, mut events) = tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
+    outbox.emit_events_to(tx);
+    let peer = agent(47);
+    let rid = request_id_for("raced", peer);
+    let wall_now = now_unix_ms();
+    assert_eq!(
+        outbox
+            .enqueue(obligation("raced", peer, wall_now + 60_000), no_record())
+            .await,
+        EnqueueOutcome::Queued
+    );
+    let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+        reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+    })]);
+    transport.approval_accepted.store(true, Ordering::SeqCst);
+    outbox.step(at(wall_now, 0), &pinned, &transport).await;
+    assert_eq!(status(&outbox, peer, &rid).await.status, "delivered_late");
+    let event = events.try_recv().expect("direct_send.delivered event");
+    assert_eq!(event.event_type, DIRECT_SEND_DELIVERED_EVENT);
+    assert_eq!(event.data["logical_id"], "raced");
+}
+
+#[test]
+fn pending_approval_expiry_is_reported_once_and_not_after_a_late_ack() {
+    let day_ms = DIRECT_SEND_OUTCOMES_KEEP_MS;
+    let mut ledger = TerminalLedger::default();
+    ledger.record([1; 16], DirectSendTerminal::PendingApproval, [0; 32], NOW);
+    ledger.record([2; 16], DirectSendTerminal::PendingApproval, [0; 32], NOW);
+    ledger.record([3; 16], DirectSendTerminal::Expired, [0; 32], NOW);
+
+    assert!(ledger
+        .unannounced_expired_approvals(NOW + 2 * day_ms)
+        .is_empty());
+    assert!(!ledger.entries.contains_key(&[3; 16]));
+    ledger.record(
+        [2; 16],
+        DirectSendTerminal::DeliveredLate,
+        [0; 32],
+        NOW + 2 * day_ms,
+    );
+    let expired_at = NOW + DIRECT_SEND_PENDING_APPROVAL_KEEP_MS;
+    let expired = ledger.unannounced_expired_approvals(expired_at);
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].request_id, [1; 16]);
+    assert_eq!(expired[0].reason, PENDING_APPROVAL_TIMED_OUT);
+    ledger.expired_approvals_announced(&expired);
+    assert!(ledger.unannounced_expired_approvals(expired_at).is_empty());
+    assert!(ledger
+        .get(&[1; 16], expired_at)
+        .is_some_and(|(outcome, _)| outcome == DirectSendTerminal::Expired));
+}
+
+#[tokio::test]
 async fn outbox_receipt_preserves_recipient_rejected_reason_and_upgrades_v1_table() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join(DIRECT_SEND_OUTBOX_FILE);
@@ -5378,16 +5977,16 @@ async fn outbox_receipt_preserves_recipient_rejected_reason_and_upgrades_v1_tabl
     reloaded.load(NOW + 1_000).await.expect("reload succeeds");
 
     let held = status(&reloaded, peer, &held_rid).await;
-    assert_eq!(held.status, "failed");
-    assert_eq!(held.error.as_deref(), Some("recipient_rejected"));
+    assert_eq!(held.status, "pending");
+    assert_eq!(held.error, None);
     assert_eq!(
         held.reason.as_deref(),
         Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
     );
     let mut held_json = serde_json::json!({ "ok": true });
     super::super::direct::apply_queued_receipt(&mut held_json, held);
-    assert_eq!(held_json["status"], "failed");
-    assert_eq!(held_json["error"], "recipient_rejected");
+    assert_eq!(held_json["status"], "pending");
+    assert!(held_json.get("error").is_none(), "{held_json}");
     assert_eq!(held_json["reason"], "queued_pending_approval");
     assert!(
         held_json["hint"]
@@ -5397,12 +5996,16 @@ async fn outbox_receipt_preserves_recipient_rejected_reason_and_upgrades_v1_tabl
     );
 
     let dropped = status(&reloaded, peer, &dropped_rid).await;
+    assert_eq!(dropped.status, "failed");
+    assert_eq!(dropped.error.as_deref(), Some("recipient_rejected"));
     assert_eq!(
         dropped.reason.as_deref(),
         Some(crate::dm_inbox::DM_ACK_REASON_REJECT_UNVERIFIED_SENDER)
     );
     let mut dropped_json = serde_json::json!({ "ok": true });
     super::super::direct::apply_queued_receipt(&mut dropped_json, dropped);
+    assert_eq!(dropped_json["status"], "failed");
+    assert_eq!(dropped_json["error"], "recipient_rejected");
     assert_eq!(dropped_json["reason"], "reject_unverified_sender");
     assert!(
         dropped_json["hint"]
@@ -5412,9 +6015,13 @@ async fn outbox_receipt_preserves_recipient_rejected_reason_and_upgrades_v1_tabl
     );
 
     let blocked = status(&reloaded, peer, &blocked_rid).await;
+    assert_eq!(blocked.status, "failed");
+    assert_eq!(blocked.error.as_deref(), Some("recipient_rejected"));
     assert_eq!(blocked.reason.as_deref(), Some("reject_blocked"));
     let mut blocked_json = serde_json::json!({ "ok": true });
     super::super::direct::apply_queued_receipt(&mut blocked_json, blocked);
+    assert_eq!(blocked_json["status"], "failed");
+    assert_eq!(blocked_json["error"], "recipient_rejected");
     assert_eq!(blocked_json["reason"], "reject_blocked");
     assert!(blocked_json.get("hint").is_none(), "{blocked_json}");
 
@@ -5686,5 +6293,714 @@ async fn late_ack_after_restart_keeps_the_logical_id_and_upgrades_the_outcomes_t
         assert_eq!(ev.event_type, DIRECT_SEND_DELIVERED_EVENT);
         assert_eq!(ev.data["logical_id"], lid);
         assert_eq!(ev.data["late"], true);
+    }
+}
+
+const RIDER_A: &str = "aa";
+const RIDER_B: &str = "bb";
+
+fn rider_id(byte: &str) -> String {
+    byte.repeat(32)
+}
+
+fn rider_obligation(rider: &str, logical_id: &str, recipient: AgentId) -> DirectSendObligation {
+    let sub_agent_id = rider_id(rider);
+    let sub = AgentId(
+        hex::decode(&sub_agent_id)
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes"),
+    );
+    let mut o = obligation(logical_id, recipient, now_unix_ms() + 3_600_000);
+    o.request_id = hex::encode(
+        crate::dm::DmLogicalId::parse(logical_id)
+            .expect("valid logical id")
+            .rider_request_id(agent(1), sub, recipient),
+    );
+    o.options.rider_dm = Some(RiderDmSender {
+        sub_agent_id,
+        token_id: 1,
+        target_sub_agent_id: "cd".repeat(32),
+    });
+    o
+}
+
+/// Hold `count` sends without a durable write for each.
+async fn hold(
+    outbox: &DirectSendOutbox,
+    count: usize,
+    make: impl Fn(usize) -> DirectSendObligation,
+) {
+    let mut entries = outbox.inner.entries.write().await;
+    for i in 0..count {
+        let o = make(i);
+        entries.entry(o.recipient.clone()).or_default().push(o);
+    }
+}
+
+#[tokio::test]
+async fn rider_dm_sender_cannot_fill_a_recipient_partition() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let own = RIDER_DM_SENDER_CAPS.per_partition;
+    let all = RIDER_DM_ALL_CAPS.per_partition;
+    hold(&outbox, own - 1, |i| {
+        rider_obligation(RIDER_A, &format!("a-{i}"), peer)
+    })
+    .await;
+    let last = rider_obligation(RIDER_A, "a-last", peer);
+    assert_eq!(
+        outbox.enqueue(last.clone(), no_record()).await,
+        EnqueueOutcome::Queued
+    );
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_A, "a-over", peer), no_record())
+            .await,
+        EnqueueOutcome::RiderQuota
+    );
+    assert_ne!(
+        outbox.enqueue(last, no_record()).await,
+        EnqueueOutcome::RiderQuota,
+        "a replay of a held send needs no room"
+    );
+
+    hold(&outbox, all - own - 1, |i| {
+        rider_obligation(RIDER_B, &format!("b-{i}"), peer)
+    })
+    .await;
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_B, "b-last", peer), no_record())
+            .await,
+        EnqueueOutcome::Queued
+    );
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_B, "b-over", peer), no_record())
+            .await,
+        EnqueueOutcome::RiderQuota,
+        "all riders together leave room for the owner"
+    );
+    assert_eq!(
+        outbox
+            .enqueue(
+                obligation("owner", peer, now_unix_ms() + 60_000),
+                no_record()
+            )
+            .await,
+        EnqueueOutcome::Queued
+    );
+}
+
+#[tokio::test]
+async fn rider_dm_sender_cannot_fill_the_outbox() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    hold(&outbox, RIDER_DM_SENDER_CAPS.total, |i| {
+        let peer = agent(10 + u8::try_from(i / 16).expect("small"));
+        rider_obligation(RIDER_A, &format!("a-{i}"), peer)
+    })
+    .await;
+    let fresh = agent(200);
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_A, "a-over", fresh), no_record())
+            .await,
+        EnqueueOutcome::RiderQuota
+    );
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_B, "b-1", fresh), no_record())
+            .await,
+        EnqueueOutcome::Queued,
+        "one rider's quota does not limit another"
+    );
+    assert_eq!(
+        outbox
+            .enqueue(
+                obligation("owner", fresh, now_unix_ms() + 60_000),
+                no_record()
+            )
+            .await,
+        EnqueueOutcome::Queued
+    );
+}
+
+#[tokio::test]
+async fn rider_dm_payload_bytes_count_against_the_sender() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    hold(&outbox, 1, |_| {
+        let mut o = rider_obligation(RIDER_A, "big", peer);
+        o.payload = vec![0; RIDER_DM_SENDER_CAPS.per_partition_bytes];
+        o
+    })
+    .await;
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_A, "small", peer), no_record())
+            .await,
+        EnqueueOutcome::RiderQuota
+    );
+}
+
+/// WHY: ended sends stay in the shared outcome ledger for a day, so a rider
+/// that sends fast must not push the owner's receipts out of it.
+#[tokio::test]
+async fn rider_dm_ended_sends_count_against_the_sender() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    {
+        let sub_agent_id = rider_id(RIDER_A);
+        let mut terminal = outbox.inner.terminal();
+        for i in 0..RIDER_DM_SENDER_LEDGER_CAP {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let now_ms = now_unix_ms();
+            terminal.note_obligation_meta(
+                id,
+                &format!("ended-{i}"),
+                Some(sub_agent_id.clone()),
+                now_ms,
+            );
+            terminal.record(id, DirectSendTerminal::Delivered, [0; 32], now_ms);
+        }
+    }
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_A, "a-over", peer), no_record())
+            .await,
+        EnqueueOutcome::RiderQuota
+    );
+    assert_eq!(
+        outbox
+            .enqueue(rider_obligation(RIDER_B, "b-1", peer), no_record())
+            .await,
+        EnqueueOutcome::Queued
+    );
+}
+
+#[tokio::test]
+async fn rider_dm_outcomes_survive_restart_and_stay_with_their_sender() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let rider_a = rider_id(RIDER_A);
+    let rid;
+    {
+        let outbox = outbox_in(&dir);
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        outbox.emit_events_to(tx);
+        let ob = rider_obligation(RIDER_A, "kept", peer);
+        rid = ob.request_id_bytes().expect("request id");
+        assert_eq!(
+            outbox.enqueue(ob, no_record()).await,
+            EnqueueOutcome::Queued
+        );
+        let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+            reason: "policy".to_string(),
+        })]);
+        outbox
+            .step(at(now_unix_ms(), 0), &unknown, &transport)
+            .await;
+        let ev = rx.try_recv().expect("failed event");
+        assert_eq!(ev.event_type, DIRECT_SEND_FAILED_EVENT);
+        assert_eq!(ev.data["logical_id"], "kept");
+        assert_eq!(
+            ev.data["sub_agent_id"],
+            rider_a.as_str(),
+            "the outcome names its rider"
+        );
+        assert_eq!(ev.data["error"], "recipient_rejected");
+    }
+    let outbox = outbox_in(&dir);
+    outbox.load(now_unix_ms()).await.expect("outcomes load");
+    let mut terminal = outbox.inner.terminal();
+    let (outcome, _) = terminal.get(&rid, now_unix_ms()).expect("outcome kept");
+    let (status, error, reason) = outcome.wire();
+    assert_eq!(status, "failed");
+    assert_eq!(error.as_deref(), Some("recipient_rejected"));
+    assert_eq!(reason.as_deref(), Some("policy"));
+    assert_eq!(
+        terminal.rider_owner_of(&rid, now_unix_ms()).as_deref(),
+        Some(rider_a.as_str()),
+        "the rider attribution survives the restart"
+    );
+    assert_ne!(
+        terminal.rider_owner_of(&rid, now_unix_ms()).as_deref(),
+        Some(rider_id(RIDER_B).as_str())
+    );
+}
+
+/// Queue a rider DM from `rider` and let the recipient hold it for approval.
+async fn rider_pending_approval(
+    outbox: &DirectSendOutbox,
+    rider: &str,
+    logical_id: &str,
+    peer: AgentId,
+) -> ([u8; 16], crate::dm::InFlightAcks) {
+    let ob = rider_obligation(rider, logical_id, peer);
+    let rid = ob.request_id_bytes().expect("request id");
+    let acks = crate::dm::InFlightAcks::new();
+    {
+        let _rx = acks.register_for_protocol(
+            rid,
+            crate::dm::DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            Some(peer_machine()),
+        );
+        assert!(acks.resolve_for_protocol(
+            &rid,
+            crate::dm::DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            peer_machine(),
+            crate::dm::DmAckOutcome::RejectedByPolicy {
+                reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            },
+        ));
+    }
+    assert_eq!(
+        outbox.enqueue(ob, LedgerReceipt::of(&acks, &rid)).await,
+        EnqueueOutcome::Queued
+    );
+    let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+        reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+    })]);
+    let ledger = |id: &[u8; 16]| LedgerReceipt::of(&acks, id);
+    outbox.step(at(now_unix_ms(), 0), &ledger, &transport).await;
+    assert!(outbox.is_pending_approval(&rid), "{logical_id} is pending");
+    (rid, acks)
+}
+
+/// Backdate a pending approval, and its attempt, by `age_ms`.
+fn backdate_pending(outbox: &DirectSendOutbox, rid: &[u8; 16], age_ms: u64) {
+    let then = now_unix_ms().saturating_sub(age_ms) as i64;
+    let conn = rusqlite::Connection::open(outbox.db_path()).expect("open db");
+    conn.execute(
+        "UPDATE terminal_outcomes SET recorded_at_ms = ?1 WHERE request_id = ?2",
+        rusqlite::params![then, rid.as_slice()],
+    )
+    .expect("backdate outcome");
+    conn.execute(
+        "UPDATE attempt_records SET last_ms = ?1, approval_since_ms = ?1 WHERE request_id = ?2",
+        rusqlite::params![then, rid.as_slice()],
+    )
+    .expect("backdate attempt");
+}
+
+const THREE_DAYS_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+
+#[tokio::test]
+async fn rider_pending_approval_keeps_its_rider_past_24h_across_restart_and_late_ack() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let rider_a = rider_id(RIDER_A);
+    let rid;
+    {
+        let outbox = outbox_in(&dir);
+        (rid, _) = rider_pending_approval(&outbox, RIDER_A, "pending-rider", peer).await;
+        backdate_pending(&outbox, &rid, THREE_DAYS_MS);
+    }
+    let outbox = outbox_in(&dir);
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    outbox.emit_events_to(tx);
+    outbox
+        .load(now_unix_ms())
+        .await
+        .expect("reload after 3 days");
+    assert!(outbox.is_pending_approval(&rid));
+    assert_eq!(
+        outbox
+            .terminal()
+            .rider_owner_of(&rid, now_unix_ms())
+            .as_deref(),
+        Some(rider_a.as_str()),
+        "the rider attribution outlives the 24-hour window while approval is pending"
+    );
+    assert!(
+        outbox.rider_outcomes(&rider_a, now_unix_ms()).is_empty(),
+        "a pending approval is not a terminal outcome to replay"
+    );
+
+    assert!(
+        outbox.settle_late_ack(&rid, &peer, &peer_machine()).await,
+        "a late ACK on day 3 settles the rider's pending approval"
+    );
+    let ev = rx.try_recv().expect("late delivered event");
+    assert_eq!(ev.event_type, DIRECT_SEND_DELIVERED_EVENT);
+    assert_eq!(ev.data["late"], true);
+    assert_eq!(ev.data["logical_id"], "pending-rider");
+    assert_eq!(
+        ev.data["sub_agent_id"],
+        rider_a.as_str(),
+        "the day 2-7 late ACK still names the rider"
+    );
+    let replay = outbox.rider_outcomes(&rider_a.to_ascii_uppercase(), now_unix_ms());
+    assert_eq!(
+        replay.len(),
+        1,
+        "replay matches the rider case-insensitively"
+    );
+    assert_eq!(replay[0].data["status"], "delivered_late");
+    assert_eq!(replay[0].data["replay"], true);
+}
+
+#[tokio::test]
+async fn rider_pending_approval_expiry_is_pushed_to_its_rider() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let rider_a = rider_id(RIDER_A);
+    let rid;
+    {
+        let outbox = outbox_in(&dir);
+        (rid, _) = rider_pending_approval(&outbox, RIDER_A, "expiring-rider", peer).await;
+        backdate_pending(&outbox, &rid, DIRECT_SEND_PENDING_APPROVAL_KEEP_MS + 60_000);
+    }
+    let outbox = outbox_in(&dir);
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    outbox.emit_events_to(tx);
+    outbox
+        .load(now_unix_ms())
+        .await
+        .expect("reload after 7 days");
+    outbox
+        .step(
+            at(now_unix_ms(), 0),
+            &|_| no_record(),
+            &ScriptedTransport::with(Vec::new()),
+        )
+        .await;
+    assert_eq!(status(&outbox, peer, &rid).await.status, "expired");
+    let mut event = None;
+    while let Ok(ev) = rx.try_recv() {
+        if ev.event_type == DIRECT_SEND_EXPIRED_EVENT {
+            event = Some(ev);
+        }
+    }
+    let event = event.expect("direct_send.expired event");
+    assert_eq!(event.data["reason"], "approval_timeout");
+    assert_eq!(event.data["logical_id"], "expiring-rider");
+    assert_eq!(
+        event.data["sub_agent_id"],
+        rider_a.as_str(),
+        "the expiry of a rider's pending approval names the rider"
+    );
+
+    // A late ACK in the 24 hours after the expiry still names the rider.
+    assert!(outbox.settle_late_ack(&rid, &peer, &peer_machine()).await);
+    let mut late = None;
+    while let Ok(ev) = rx.try_recv() {
+        if ev.event_type == DIRECT_SEND_DELIVERED_EVENT {
+            late = Some(ev);
+        }
+    }
+    let late = late.expect("late delivered event");
+    assert_eq!(late.data["sub_agent_id"], rider_a.as_str());
+}
+
+#[tokio::test]
+async fn rider_outcomes_replay_oldest_first_for_the_sending_rider_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let outbox = outbox_in(&dir);
+    outbox.load(now_unix_ms()).await.expect("load");
+    for (rider, lid, result) in [
+        (RIDER_A, "r-a-1", Ok(())),
+        (RIDER_B, "r-b-1", Ok(())),
+        (
+            RIDER_A,
+            "r-a-2",
+            Err(DmError::RecipientRejected {
+                reason: "policy".to_string(),
+            }),
+        ),
+    ] {
+        assert_eq!(
+            outbox
+                .enqueue(rider_obligation(rider, lid, peer), no_record())
+                .await,
+            EnqueueOutcome::Queued
+        );
+        outbox
+            .step(
+                at(now_unix_ms(), 0),
+                &unknown,
+                &ScriptedTransport::with(vec![result]),
+            )
+            .await;
+    }
+    let replay = outbox.rider_outcomes(&rider_id(RIDER_A), now_unix_ms());
+    let ids: Vec<_> = replay
+        .iter()
+        .map(|ev| ev.data["logical_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, ["r-a-1", "r-a-2"]);
+    assert_eq!(replay[0].event_type, DIRECT_SEND_DELIVERED_EVENT);
+    assert_eq!(replay[1].event_type, DIRECT_SEND_FAILED_EVENT);
+    assert_eq!(replay[1].data["reason"], "policy");
+    assert!(replay.iter().all(|ev| ev.data["replay"] == true));
+    assert!(outbox
+        .rider_outcomes(&rider_id("cc"), now_unix_ms())
+        .is_empty());
+}
+
+#[tokio::test]
+async fn direct_send_failed_event_carries_the_additive_reason() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let outbox = outbox_in(&dir);
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    outbox.emit_events_to(tx);
+    outbox.load(now_unix_ms()).await.expect("load");
+    assert_eq!(
+        outbox
+            .enqueue(
+                obligation("with-reason", peer, now_unix_ms() + 3_600_000),
+                no_record()
+            )
+            .await,
+        EnqueueOutcome::Queued
+    );
+    outbox
+        .step(
+            at(now_unix_ms(), 0),
+            &unknown,
+            &ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+                reason: "policy".to_string(),
+            })]),
+        )
+        .await;
+    let ev = rx.try_recv().expect("failed event");
+    assert_eq!(ev.event_type, DIRECT_SEND_FAILED_EVENT);
+    assert_eq!(ev.data["error"], "recipient_rejected");
+    assert_eq!(ev.data["reason"], "policy");
+}
+
+#[tokio::test]
+async fn rider_outcome_that_ended_before_any_attempt_replays_its_recipient() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let peer_hex = hex::encode(peer.as_bytes());
+    let rider_a = rider_id(RIDER_A);
+    let outbox = outbox_in(&dir);
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    outbox.emit_events_to(tx);
+    outbox.load(now_unix_ms()).await.expect("load");
+
+    let expiring = rider_obligation(RIDER_A, "no-attempt-expired", peer);
+    let deadline = expiring.deliver_until_ms;
+    assert_eq!(
+        outbox.enqueue(expiring, no_record()).await,
+        EnqueueOutcome::Queued
+    );
+    let transport = ScriptedTransport::with(Vec::new());
+    outbox.step(at(deadline, 0), &unknown, &transport).await;
+    let cancelled = rider_obligation(RIDER_A, "no-attempt-cancelled", peer);
+    let cancelled_rid = cancelled.request_id_bytes().expect("request id");
+    assert_eq!(
+        outbox.enqueue(cancelled, no_record()).await,
+        EnqueueOutcome::Queued
+    );
+    assert_eq!(
+        outbox.cancel(&peer, &cancelled_rid).await,
+        CancelOutcome::Cancelled
+    );
+    assert_eq!(transport.calls(), 0);
+    assert!(outbox.terminal().attempts.is_empty());
+    let live: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+    let reloaded = outbox_in(&dir);
+    reloaded.load(now_unix_ms()).await.expect("reload");
+    for outbox in [&outbox, &reloaded] {
+        let replay = outbox.rider_outcomes(&rider_a, now_unix_ms());
+        let types: Vec<_> = replay.iter().map(|ev| ev.event_type.as_str()).collect();
+        assert_eq!(
+            types,
+            [DIRECT_SEND_EXPIRED_EVENT, DIRECT_SEND_CANCELLED_EVENT]
+        );
+        assert!(replay.iter().all(|ev| ev.data["agent_id"] == peer_hex));
+        let keys = |events: &[crate::server::sse::SseEvent]| -> Vec<_> {
+            events.iter().map(outcome_key).collect()
+        };
+        assert!(keys(&live).iter().all(Option::is_some));
+        assert_eq!(keys(&live), keys(&replay));
+    }
+}
+
+#[tokio::test]
+async fn rider_replay_does_not_preempt_the_announcement_of_an_expired_approval() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let rider_a = rider_id(RIDER_A);
+    let outbox = outbox_in(&dir);
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    outbox.emit_events_to(tx);
+    let (rid, _) = rider_pending_approval(&outbox, RIDER_A, "unannounced", peer).await;
+    let expired_at = now_unix_ms() + DIRECT_SEND_PENDING_APPROVAL_KEEP_MS;
+
+    assert!(outbox.rider_outcomes(&rider_a, expired_at).is_empty());
+    assert!(
+        outbox.terminal().is_pending_id(&rid),
+        "a replay read does not expire an approval"
+    );
+    outbox.terminal().prune(expired_at);
+    assert!(!outbox.terminal().is_pending_id(&rid));
+    assert!(
+        outbox.rider_outcomes(&rider_a, expired_at).is_empty(),
+        "an expiry that is not announced yet is left to the live event"
+    );
+
+    outbox.announce_expired_approvals(expired_at + 5).await;
+    let live = rx.try_recv().expect("live expiry");
+    assert_eq!(live.data["reason"], "approval_timeout");
+    let replay = outbox.rider_outcomes(&rider_a, expired_at + 5);
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0].data["reason"], "approval_timeout");
+    assert_eq!(outcome_key(&live), outcome_key(&replay[0]));
+}
+
+#[test]
+fn replayed_delivery_keeps_the_key_of_its_earlier_sync_event() {
+    let mut ledger = TerminalLedger::default();
+    let id = [7; 16];
+    assert!(ledger.note_sync_delivered(id, [1; 32], NOW));
+    ledger.record(id, DirectSendTerminal::Delivered, [1; 32], NOW + 50);
+    assert_eq!(ledger.pushed_at_ms(&id, &ledger.entries[&id]), NOW);
+}
+
+#[test]
+fn outcome_keys_are_pruned_with_the_replay_window() {
+    let key = |at_ms| {
+        (
+            DIRECT_SEND_EXPIRED_EVENT.to_string(),
+            "aa".to_string(),
+            at_ms,
+        )
+    };
+    let mut keys = HashSet::from([key(NOW), key(NOW + 1)]);
+    prune_outcome_keys(&mut keys, NOW + DIRECT_SEND_OUTCOMES_KEEP_MS);
+    assert_eq!(keys, HashSet::from([key(NOW + 1)]));
+}
+
+fn numbered_id(kind: u8, n: usize) -> [u8; 16] {
+    let mut id = [kind; 16];
+    id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+    id
+}
+
+#[test]
+fn pending_approvals_do_not_use_up_the_metadata_cap_of_ended_sends() {
+    const PENDING: usize = 16;
+    let mut ledger = TerminalLedger::default();
+    let end = |ledger: &mut TerminalLedger, id, outcome, now_ms| {
+        ledger.record(id, outcome, [0; 32], now_ms);
+        ledger.note_obligation_meta(id, "kept", Some(rider_id(RIDER_A)), now_ms);
+    };
+    for n in 0..PENDING {
+        let pending = DirectSendTerminal::PendingApproval;
+        end(&mut ledger, numbered_id(1, n), pending, NOW);
+    }
+    for n in 0..DIRECT_SEND_OUTCOMES_CAP {
+        let at_ms = NOW + 1 + n as u64;
+        let delivered = DirectSendTerminal::Delivered;
+        end(&mut ledger, numbered_id(2, n), delivered, at_ms);
+    }
+    let total = PENDING + DIRECT_SEND_OUTCOMES_CAP;
+    assert_eq!(ledger.logical_ids.len(), total);
+    assert_eq!(ledger.rider_owners.len(), total);
+
+    let newest = numbered_id(3, 0);
+    let now_ms = NOW + 1 + DIRECT_SEND_OUTCOMES_CAP as u64;
+    end(&mut ledger, newest, DirectSendTerminal::Delivered, now_ms);
+    assert_eq!(ledger.rider_owners.len(), total);
+    assert!(ledger.rider_owner_of(&newest, now_ms).is_some());
+    assert!(ledger.rider_owner_of(&numbered_id(2, 0), now_ms).is_none());
+    assert!((0..PENDING).all(|n| {
+        let id = numbered_id(1, n);
+        ledger.rider_owner_of(&id, now_ms).is_some() && ledger.logical_id_of(&id, now_ms).is_some()
+    }));
+}
+
+#[tokio::test]
+async fn restart_keeps_the_metadata_of_pending_and_ended_sends_at_both_caps() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rider_a = rider_id(RIDER_A);
+    let recipient = hex::encode(agent(2).as_bytes());
+    let first = outbox_in(&dir);
+    first.load(now_unix_ms()).await.expect("create database");
+    let now_ms = now_unix_ms();
+    let pending_total = DIRECT_SEND_OUTCOMES_CAP + 1;
+    let ended_total = DIRECT_SEND_OUTCOMES_CAP - 1;
+    {
+        let mut conn = rusqlite::Connection::open(first.db_path()).expect("open db");
+        let tx = conn.transaction().expect("begin");
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO terminal_outcomes (
+                         request_id, status, error, payload_digest, recorded_at_ms, seq, reason,
+                         logical_id, sub_agent_id, recipient
+                     ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, 'kept', ?7, ?8)",
+                )
+                .expect("prepare");
+            let mut add = |id: [u8; 16], outcome: DirectSendTerminal, at_ms: u64, seq: usize| {
+                let (status, _, reason) = outcome.wire();
+                insert
+                    .execute(rusqlite::params![
+                        id.as_slice(),
+                        status,
+                        [0u8; 32].as_slice(),
+                        at_ms as i64,
+                        seq as i64,
+                        reason,
+                        rider_a,
+                        recipient,
+                    ])
+                    .expect("insert");
+            };
+            for n in 0..pending_total {
+                let pending = DirectSendTerminal::PendingApproval;
+                add(numbered_id(1, n), pending, now_ms - THREE_DAYS_MS, n);
+            }
+            for n in 0..ended_total {
+                let delivered = DirectSendTerminal::Delivered;
+                add(
+                    numbered_id(2, n),
+                    delivered,
+                    now_ms - 60_000,
+                    pending_total + n,
+                );
+            }
+        }
+        tx.commit().expect("commit");
+    }
+
+    let restarted = outbox_in(&dir);
+    restarted.load(now_unix_ms()).await.expect("reload");
+    let now_ms = now_unix_ms();
+    let terminal = restarted.terminal();
+    let evicted = numbered_id(1, 0);
+    assert!(!terminal.is_pending_id(&evicted));
+    assert_eq!(
+        terminal.entries[&evicted].expired_reason,
+        Some(PENDING_APPROVAL_EVICTED)
+    );
+    assert!(terminal.is_pending_id(&numbered_id(1, 1)));
+    let ids = (0..pending_total)
+        .map(|n| numbered_id(1, n))
+        .chain((0..ended_total).map(|n| numbered_id(2, n)));
+    for id in ids {
+        assert_eq!(
+            terminal.rider_owner_of(&id, now_ms).as_deref(),
+            Some(rider_a.as_str())
+        );
+        assert_eq!(terminal.logical_id_of(&id, now_ms).as_deref(), Some("kept"));
+        assert_eq!(
+            terminal.recipient_of(&id).as_deref(),
+            Some(recipient.as_str())
+        );
     }
 }
