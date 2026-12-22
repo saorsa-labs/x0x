@@ -224,6 +224,10 @@ pub struct DataReadRequest {
     /// What to read.
     #[serde(flatten)]
     pub op: DataReadOp,
+    /// Opt-in request for `grant.data_changed` invalidation pushes while an
+    /// active `ShareCap::Data` grant covers this grantee.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<bool>,
 }
 
 /// How a read ended.
@@ -300,6 +304,11 @@ pub struct DataReadReply {
     /// (at most [`MAX_DATA_WRITE_ERROR_BYTES`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Answers a request with `watch`: `Some(true)` when the granted agent will
+    /// push `grant.data_changed`, `Some(false)` when it has no room for one
+    /// more watcher. Omitted unless the request has `watch: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_registered: Option<bool>,
 }
 
 impl DataReadReply {
@@ -314,6 +323,7 @@ impl DataReadReply {
             entry: None,
             published: None,
             error: None,
+            watch_registered: None,
         }
     }
 }
@@ -421,6 +431,10 @@ pub struct DataWriteRequest {
     /// What to write.
     #[serde(flatten)]
     pub op: DataWriteOp,
+    /// Opt-in request for `grant.data_changed` invalidation pushes while an
+    /// active `ShareCap::Data` grant covers this grantee.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<bool>,
 }
 
 impl DataWriteRequest {
@@ -498,12 +512,23 @@ impl DataReadReply {
     /// A `keys` reply that fits [`MAX_DATA_READ_REPLY_BYTES`]: keys are
     /// dropped from the end, and `truncated` set, until it fits.
     #[must_use]
-    pub fn keys_fitting(request_id: &str, mut keys: Vec<DataReadKey>) -> Option<Vec<u8>> {
+    pub fn keys_fitting(request_id: &str, keys: Vec<DataReadKey>) -> Option<Vec<u8>> {
+        Self::keys_fitting_watched(request_id, keys, None)
+    }
+
+    /// As [`Self::keys_fitting`], carrying `watch_registered` when requested.
+    #[must_use]
+    pub fn keys_fitting_watched(
+        request_id: &str,
+        mut keys: Vec<DataReadKey>,
+        watch_registered: Option<bool>,
+    ) -> Option<Vec<u8>> {
         let mut truncated = false;
         loop {
             let reply = Self {
                 keys: Some(keys.clone()),
                 truncated,
+                watch_registered,
                 ..Self::status(request_id, DataReadStatus::Ok)
             };
             if let Some(bytes) = reply.encode() {
@@ -516,6 +541,94 @@ impl DataReadReply {
             keys.truncate(keys.len() - drop);
             truncated = true;
         }
+    }
+}
+
+/// Largest invalidation notice, prefix included.
+pub const MAX_DATA_CHANGED_NOTICE_BYTES: usize = 4096;
+
+const _: () = assert!(
+    256 + JSON_ESCAPE_WORST * 2 * MAX_DATA_READ_FIELD_BYTES <= MAX_DATA_CHANGED_NOTICE_BYTES
+);
+
+/// Discriminator carried on [`DataChangedNotice`] so [`DataReadReply::decode`]
+/// on pre-v0.67 receivers rejects the frame without matching any waiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataChangedKind {
+    /// One store shared through an active `ShareCap::Data` grant mutated.
+    DataChanged,
+}
+
+/// Lightweight invalidation notice pushed from a granted agent to an opted-in
+/// active `ShareCap::Data` grantee over [`DATA_READ_REPLY_DM_PREFIX`].
+/// Carries neither values nor key names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataChangedNotice {
+    /// Discriminator tag (`"data_changed"`).
+    pub kind: DataChangedKind,
+    /// Lowercase 64-hex `ShareGrant` id covering `(group_id, store_id)`.
+    pub grant_id: String,
+    /// Stable group id, as in the grant.
+    pub group_id: String,
+    /// Store name, as in the grant.
+    pub store_id: String,
+    /// Grantor's monotonic invalidation sequence (`>= 1`).
+    pub revision: u64,
+}
+
+pub(crate) fn store_id_ok(part: &str) -> bool {
+    field_ok(part) && !matches!(part, "." | "..") && !part.contains('/')
+}
+
+impl DataChangedNotice {
+    /// Parse `grant_id` when it is exact 64 lowercase ASCII hex digits.
+    #[must_use]
+    pub fn grant_id_bytes(&self) -> Option<[u8; 32]> {
+        if self.grant_id.len() != 64
+            || !self
+                .grant_id
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        hex::decode_to_slice(&self.grant_id, &mut out).ok()?;
+        Some(out)
+    }
+
+    /// Whether every field satisfies its wire invariant.
+    #[must_use]
+    pub fn is_well_formed(&self) -> bool {
+        self.grant_id_bytes().is_some()
+            && store_id_ok(&self.group_id)
+            && store_id_ok(&self.store_id)
+            && self.revision >= 1
+    }
+
+    /// Prefixed wire bytes; `None` when malformed or over the bound.
+    #[must_use]
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        if !self.is_well_formed() {
+            return None;
+        }
+        encode_bounded(
+            DATA_READ_REPLY_DM_PREFIX,
+            self,
+            MAX_DATA_CHANGED_NOTICE_BYTES,
+        )
+    }
+
+    /// Parse wire bytes; `None` when not a well-formed invalidation notice.
+    #[must_use]
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        decode_bounded::<Self>(
+            DATA_READ_REPLY_DM_PREFIX,
+            payload,
+            MAX_DATA_CHANGED_NOTICE_BYTES,
+        )
+        .filter(Self::is_well_formed)
     }
 }
 
@@ -532,6 +645,7 @@ mod tests {
             op: DataReadOp::Get {
                 key: "note".to_string(),
             },
+            watch: None,
         };
         let bytes = request.encode().expect("encode");
         assert!(bytes.starts_with(DATA_READ_REQUEST_DM_PREFIX));
@@ -575,6 +689,7 @@ mod tests {
             op: DataReadOp::Get {
                 key: control(MAX_DATA_READ_FIELD_BYTES),
             },
+            watch: Some(true),
         };
         let bytes = request.encode().expect("the worst case fits");
         assert_eq!(DataReadRequest::decode(&bytes), Some(request));
@@ -599,6 +714,7 @@ mod tests {
             }),
             published: None,
             error: None,
+            watch_registered: Some(true),
         };
         let bytes = reply.encode().expect("the worst case fits");
         assert!(bytes.len() <= MAX_DATA_READ_REPLY_BYTES);
@@ -627,6 +743,7 @@ mod tests {
             }),
             published: None,
             error: None,
+            watch_registered: Some(true),
         };
         let bytes = reply.encode().expect("encode");
         assert_eq!(DataReadReply::decode(&bytes), Some(reply));
@@ -673,6 +790,7 @@ mod tests {
                 ),
                 content_type: control(MAX_DATA_READ_CONTENT_TYPE_BYTES),
             },
+            watch: Some(true),
         };
         let bytes = request.encode().expect("the worst case fits");
         assert!(bytes.len() <= MAX_DATA_WRITE_REQUEST_BYTES);
@@ -698,6 +816,7 @@ mod tests {
                 value_b64: "aGk=".to_string(),
                 content_type: "text/plain".to_string(),
             },
+            watch: None,
         };
         let bytes = put.encode().expect("encode");
         assert!(bytes.starts_with(DATA_WRITE_REQUEST_DM_PREFIX));
@@ -772,5 +891,163 @@ mod tests {
             DataWriteRefusal::from_wire("disk /home/x full"),
             DataWriteRefusal::Other
         );
+    }
+
+    #[test]
+    fn data_changed_notice_round_trip_and_v066_backward_compat() {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct LegacyDataReadRequest {
+            request_id: String,
+            group: String,
+            store: String,
+            #[serde(flatten)]
+            op: DataReadOp,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct LegacyDataWriteRequest {
+            request_id: String,
+            group: String,
+            store: String,
+            #[serde(flatten)]
+            op: DataWriteOp,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct LegacyDataReadReply {
+            request_id: String,
+            status: DataReadStatus,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            keys: Option<Vec<DataReadKey>>,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            truncated: bool,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            entry: Option<DataReadEntry>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            published: Option<bool>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            error: Option<String>,
+        }
+
+        for op in [
+            DataReadOp::Keys,
+            DataReadOp::Get {
+                key: "note".to_string(),
+            },
+        ] {
+            let new_req = DataReadRequest {
+                request_id: "11".repeat(16),
+                group: "22".repeat(16),
+                store: "scratch".to_string(),
+                op: op.clone(),
+                watch: Some(true),
+            };
+            let encoded = new_req.encode().expect("encode new read request");
+            let legacy_decoded: LegacyDataReadRequest = decode_bounded(
+                DATA_READ_REQUEST_DM_PREFIX,
+                &encoded,
+                MAX_DATA_READ_REQUEST_BYTES,
+            )
+            .expect("v0.66 grantor decodes watched read request");
+            assert_eq!(legacy_decoded.op, op);
+
+            let legacy_bytes = encode_bounded(
+                DATA_READ_REQUEST_DM_PREFIX,
+                &legacy_decoded,
+                MAX_DATA_READ_REQUEST_BYTES,
+            )
+            .expect("encode legacy read request");
+            let from_legacy =
+                DataReadRequest::decode(&legacy_bytes).expect("new grantor decodes v0.66 read");
+            assert_eq!(from_legacy.watch, None);
+        }
+
+        for op in [
+            DataWriteOp::Put {
+                key: "note".to_string(),
+                value_b64: "aGk=".to_string(),
+                content_type: "text/plain".to_string(),
+            },
+            DataWriteOp::Delete {
+                key: "note".to_string(),
+            },
+        ] {
+            let new_write = DataWriteRequest {
+                request_id: "33".repeat(16),
+                group: "44".repeat(16),
+                store: "scratch".to_string(),
+                op: op.clone(),
+                watch: Some(true),
+            };
+            let encoded = new_write.encode().expect("encode new write request");
+            let legacy_decoded: LegacyDataWriteRequest = decode_bounded(
+                DATA_WRITE_REQUEST_DM_PREFIX,
+                &encoded,
+                MAX_DATA_WRITE_REQUEST_BYTES,
+            )
+            .expect("v0.66 grantor decodes watched write request");
+            assert_eq!(legacy_decoded.op, op);
+
+            let legacy_bytes = encode_bounded(
+                DATA_WRITE_REQUEST_DM_PREFIX,
+                &legacy_decoded,
+                MAX_DATA_WRITE_REQUEST_BYTES,
+            )
+            .expect("encode legacy write request");
+            let from_legacy =
+                DataWriteRequest::decode(&legacy_bytes).expect("new grantor decodes v0.66 write");
+            assert_eq!(from_legacy.watch, None);
+        }
+
+        let notice = DataChangedNotice {
+            kind: DataChangedKind::DataChanged,
+            grant_id: "ab".repeat(32),
+            group_id: "cd".repeat(16),
+            store_id: "scratch".to_string(),
+            revision: 7,
+        };
+        let notice_bytes = notice.encode().expect("encode notice");
+        assert!(notice_bytes.starts_with(DATA_READ_REPLY_DM_PREFIX));
+        assert_eq!(
+            DataChangedNotice::decode(&notice_bytes),
+            Some(notice.clone())
+        );
+        assert!(DataReadReply::decode(&notice_bytes).is_none());
+        assert!(decode_bounded::<LegacyDataReadReply>(
+            DATA_READ_REPLY_DM_PREFIX,
+            &notice_bytes,
+            MAX_DATA_READ_REPLY_BYTES,
+        )
+        .is_none());
+
+        let reply_bytes = DataReadReply::status("req", DataReadStatus::Ok)
+            .encode()
+            .expect("encode reply");
+        assert!(DataChangedNotice::decode(&reply_bytes).is_none());
+
+        for bad in [
+            DataChangedNotice {
+                grant_id: "AB".repeat(32),
+                ..notice.clone()
+            },
+            DataChangedNotice {
+                grant_id: "ab".repeat(16),
+                ..notice.clone()
+            },
+            DataChangedNotice {
+                group_id: "..".to_string(),
+                ..notice.clone()
+            },
+            DataChangedNotice {
+                store_id: "a/b".to_string(),
+                ..notice.clone()
+            },
+            DataChangedNotice {
+                revision: 0,
+                ..notice
+            },
+        ] {
+            assert!(bad.encode().is_none());
+        }
     }
 }

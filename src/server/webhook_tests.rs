@@ -62,6 +62,9 @@ fn sample_item(key: &str, lane: Lane, kind: &str, text: Option<&str>) -> QueuedW
             text: text.map(str::to_string),
             msg_id: None,
             request_id: None,
+            grant_id: None,
+            store_id: None,
+            revision: None,
             flags: Vec::new(),
         },
     }
@@ -438,6 +441,9 @@ fn metadata_mode_omits_text_field_in_serialized_post_body() {
             text: None,
             msg_id: None,
             request_id: None,
+            grant_id: None,
+            store_id: None,
+            revision: None,
             flags: vec!["unknown_sender".to_string()],
         }],
     };

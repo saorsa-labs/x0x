@@ -18,6 +18,7 @@ pub use daemon_runtime::{
     DAEMON_THREAD_STACK_BYTES,
 };
 mod data_read;
+mod data_watch;
 mod delegations;
 mod delivery_gate;
 mod group_access;
@@ -1808,6 +1809,10 @@ async fn serve_with_options_inner(
         join_request_outcome_sends: StdMutex::new(HashMap::new()),
         data_read_waiters: StdMutex::new(HashMap::new()),
         data_read_serve_limits: StdMutex::new(Default::default()),
+        data_watch_registry: StdMutex::new(
+            data_watch::DataWatchRegistry::load(&config.data_dir).await,
+        ),
+        data_changed_tracker: StdMutex::new(Default::default()),
         group_membership_locks: RwLock::new(HashMap::new()),
         reseat_stagings: Default::default(),
         treekem_groups: reseat_scope::ScopedGroupMap::new(treekem_groups),

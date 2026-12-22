@@ -928,6 +928,62 @@ impl ShareGrantStore {
         }
     }
 
+    /// The held grant `grant_id`, if it gives this install `Data` access to
+    /// `(group, store)` on `agent`. A grant from this install's own owner is
+    /// held as `Issued`, so both roles are read.
+    pub(crate) fn data_grant_from(
+        &self,
+        grant_id: &[u8; 32],
+        agent: &AgentId,
+        group: &str,
+        store: &str,
+    ) -> Option<ShareGrant> {
+        let state = self.read_state();
+        state
+            .received
+            .get(grant_id)
+            .or_else(|| state.issued.get(grant_id))
+            .filter(|grant| self.gives_data_access(grant, agent, group, store))
+            .cloned()
+    }
+
+    /// Every held grant that gives this install `Data` access to
+    /// `(group, store)` on `agent`, in either role.
+    pub(crate) fn data_grants_from(
+        &self,
+        agent: &AgentId,
+        group: &str,
+        store: &str,
+    ) -> Vec<ShareGrant> {
+        let state = self.read_state();
+        state
+            .received
+            .values()
+            .chain(state.issued.values())
+            .filter(|grant| self.gives_data_access(grant, agent, group, store))
+            .cloned()
+            .collect()
+    }
+
+    fn gives_data_access(
+        &self,
+        grant: &ShareGrant,
+        agent: &AgentId,
+        group: &str,
+        store: &str,
+    ) -> bool {
+        let grantee_is_us = match grant.grantee {
+            Grantee::Agent(grantee) => grantee == self.local_agent,
+            Grantee::User(user) => self.local_owner == Some(user),
+        };
+        grantee_is_us
+            && grant.agents.contains(agent)
+            && grant.caps.iter().any(|cap| {
+                matches!(cap, ShareCap::Data { group: g, store: s, .. }
+                    if g == group && s == store)
+            })
+    }
+
     /// Current relationship membership from already verified held grants.
     ///
     /// Only **issued** grants (signed by this install's owner) raise
@@ -1488,6 +1544,7 @@ pub(crate) struct GrantAccessEval {
     pub access: GrantAccess,
     pub connect_grant_ids: BTreeSet<[u8; 32]>,
     pub dm_grant_ids: BTreeSet<[u8; 32]>,
+    pub data_grant_ids: BTreeMap<(String, String), BTreeSet<[u8; 32]>>,
 }
 
 impl std::ops::Deref for GrantAccessEval {
@@ -1553,6 +1610,14 @@ impl GrantAccessEval {
             .iter()
             .any(|cap| matches!(cap, ShareCap::Connect { .. }));
         let conferred_dm = caps.contains(&ShareCap::Dm);
+        for cap in caps {
+            if let ShareCap::Data { group, store, .. } = cap {
+                self.data_grant_ids
+                    .entry((group.clone(), store.clone()))
+                    .or_default()
+                    .insert(grant_id);
+            }
+        }
         self.access.absorb(caps);
         if conferred_connect {
             self.connect_grant_ids.insert(grant_id);
@@ -2240,6 +2305,22 @@ impl crate::Agent {
     ) -> GrantAccess {
         self.owner_trust()
             .grant_access(
+                &self.contact_store,
+                &self.identity_discovery_cache,
+                &self.revocation_set,
+                agent_id,
+                machine_id,
+            )
+            .await
+    }
+
+    pub(crate) async fn share_grant_access_nonblocking(
+        &self,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+    ) -> crate::owner_trust::NonblockingEval<GrantAccessEval> {
+        self.owner_trust()
+            .grant_access_nonblocking(
                 &self.contact_store,
                 &self.identity_discovery_cache,
                 &self.revocation_set,

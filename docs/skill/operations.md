@@ -134,7 +134,7 @@ mandate_grace_days = 60               # >= 1 (0 refuses startup)
 # allowed_hosts = ["example.com"]     # optional host allowlist
 # bearer_token_file = "/path/0600"    # optional 0600 Authorization: Bearer file
 # signing_secret_file = "/path/0600"  # optional 0600 X-X0x-Signature HMAC file
-# events = ["dm", "mention", "group:<gid>", "topic:<t>"]
+# events = ["dm", "mention", "group:<gid>", "topic:<t>", "grant.data_changed"]
 #   also "system" (all system.* events), "identity", "presence", "owner", "group.discovered"
 # dm_allowlist = ["<64-hex>"]         # empty = all verified DMs in fast lane
 # fast_window_ms = 5000               # batch_window_ms = 60000
@@ -147,7 +147,7 @@ mandate_grace_days = 60               # >= 1 (0 refuses startup)
             (all relocated by `identity_dir`; `user_key_path` relocates the owner key + its sibling owner.json)
 ~/.x0x-skilltest/... named instances: ~/.x0x-<name>/
 <data_dir>/ api.port · api-token · contacts.json · history.db · mls_groups.bin · named_groups.json
-            home.json (Home marker) · owner-cert-journal.jsonl · rider-tokens.json (hashed) · peers/bootstrap_cache.json
+            home.json (Home marker) · owner-cert-journal.jsonl · rider-tokens.json (hashed) · data-watches.json · peers/bootstrap_cache.json
 Default data_dir: Linux ~/.local/share/x0x/ · macOS ~/Library/Application Support/x0x/ · named: -<name> suffix
 ```
 
