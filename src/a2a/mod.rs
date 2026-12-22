@@ -10,7 +10,8 @@
 //! unary request/response correlation, streaming (`message/stream`,
 //! `tasks/resubscribe`), and signed push notification config CRUD live in
 //! `binding` and `push`. `capabilities` advertises streaming and push only when
-//! the serving application says it answers them ([`A2aContext::capabilities`]).
+//! the serving application says it answers them
+//! ([`A2aContext::capabilities`](crate::a2a::A2aContext::capabilities)).
 
 /// A2A-over-x0x transport binding (issue #112): envelope codec, unary RPC,
 /// streaming, and push notification config handling over the DM channel.
