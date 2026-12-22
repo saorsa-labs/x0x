@@ -114,7 +114,8 @@ pub struct WebhookConfig {
     #[serde(default)]
     pub signing_secret_file: Option<PathBuf>,
     /// Event selectors (`dm`, `mention`, `direct_send`, `group:<group_id>`, `topic:<topic>`,
-    /// `system`, `identity`, `presence`, `owner`, `group.discovered`).
+    /// `grant.data_changed`, `grant`, `system`, `identity`, `presence`, `owner`, `harness`,
+    /// `group.discovered`).
     #[serde(default)]
     pub events: Vec<String>,
     /// Optional 64-hex sender allowlist; when non-empty, only verified DMs from listed senders are delivered.
@@ -531,10 +532,12 @@ enum EventFilter {
     DirectSend,
     Group(String),
     Topic(String),
+    GrantDataChanged,
     System,
     Identity,
     Presence,
     Owner,
+    Harness,
     GroupDiscovered,
 }
 
@@ -546,8 +549,12 @@ fn parse_event_filter(raw: &str) -> Result<EventFilter, WebhookConfigError> {
         "identity" => return Ok(EventFilter::Identity),
         "presence" => return Ok(EventFilter::Presence),
         "owner" => return Ok(EventFilter::Owner),
+        "harness" => return Ok(EventFilter::Harness),
         "group.discovered" => return Ok(EventFilter::GroupDiscovered),
         _ => {}
+    }
+    if raw == "grant" || raw == crate::server::data_read::GRANT_DATA_CHANGED_EVENT {
+        return Ok(EventFilter::GrantDataChanged);
     }
     if raw == "direct_send" {
         return Ok(EventFilter::DirectSend);
@@ -687,6 +694,12 @@ impl ValidatedWebhook {
             .any(|e| matches!(e, EventFilter::Mention))
     }
 
+    fn wants_grant_data_changed(&self) -> bool {
+        self.events
+            .iter()
+            .any(|e| matches!(e, EventFilter::GrantDataChanged))
+    }
+
     fn wants_broadcast(&self) -> bool {
         self.events.iter().any(|e| {
             matches!(
@@ -695,6 +708,7 @@ impl ValidatedWebhook {
                     | EventFilter::Identity
                     | EventFilter::Presence
                     | EventFilter::Owner
+                    | EventFilter::Harness
                     | EventFilter::GroupDiscovered
             )
         })
@@ -706,10 +720,12 @@ impl ValidatedWebhook {
             EventFilter::Identity => event_type.starts_with("identity."),
             EventFilter::Presence => event_type.starts_with("presence."),
             EventFilter::Owner => event_type.starts_with("owner."),
+            EventFilter::Harness => event_type.starts_with("harness."),
             EventFilter::GroupDiscovered => event_type == "group.discovered",
             EventFilter::Dm
             | EventFilter::Mention
             | EventFilter::DirectSend
+            | EventFilter::GrantDataChanged
             | EventFilter::Group(_)
             | EventFilter::Topic(_) => false,
         })
@@ -1093,6 +1109,12 @@ pub(crate) struct WebhookPayloadItem {
     pub(crate) msg_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) grant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) store_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) revision: Option<u64>,
     pub(crate) flags: Vec<String>,
 }
 
@@ -1856,6 +1878,7 @@ impl WebhookService {
         let mut tasks = self.tasks.lock().await;
         let mut dm_subscribers: Vec<TargetSubscriber> = Vec::new();
         let mut mention_subscribers: Vec<TargetSubscriber> = Vec::new();
+        let mut grant_data_subscribers: Vec<TargetSubscriber> = Vec::new();
         let mut broadcast_subscribers: Vec<TargetSubscriber> = Vec::new();
         let mut direct_send_subscribers: Vec<TargetSubscriber> = Vec::new();
         let mut group_subscribers: std::collections::HashMap<String, Vec<TargetSubscriber>> =
@@ -1888,6 +1911,9 @@ impl WebhookService {
             }
             if target.config.wants_mention() {
                 mention_subscribers.push(make_sub());
+            }
+            if target.config.wants_grant_data_changed() {
+                grant_data_subscribers.push(make_sub());
             }
             if target.config.wants_broadcast() {
                 broadcast_subscribers.push(make_sub());
@@ -1999,6 +2025,23 @@ impl WebhookService {
                     run_mention_source(m_state, mention_subscribers, m_dedupe, rx, m_cancel).await;
                 });
             }
+        }
+
+        if !grant_data_subscribers.is_empty() {
+            let gd_state = Arc::clone(&state);
+            let gd_dedupe = Arc::clone(&dedupe);
+            let gd_cancel = self.cancel.clone();
+            let gd_rx = state.broadcast_tx.subscribe();
+            tasks.spawn(async move {
+                run_grant_data_changed_source(
+                    gd_state,
+                    gd_rx,
+                    grant_data_subscribers,
+                    gd_dedupe,
+                    gd_cancel,
+                )
+                .await;
+            });
         }
 
         if !group_subscribers.is_empty() {
@@ -2297,6 +2340,9 @@ pub(crate) fn build_dm_queued_item(
             text,
             msg_id,
             request_id,
+            grant_id: None,
+            store_id: None,
+            revision: None,
             flags: Vec::new(),
         },
     })
@@ -2502,10 +2548,158 @@ async fn run_mention_source(
                             text,
                             msg_id: Some(ev.msg_id.clone()),
                             request_id: None,
+                            grant_id: None,
+                            store_id: None,
+                            revision: None,
                             flags: Vec::new(),
                         },
                     };
                     try_enqueue_to_target(&sub.stats, &sub.tx, queued);
+                }
+            }
+        }
+    }
+}
+
+/// `received_at` is part of the key because a granted agent whose revisions
+/// restarted uses the same ones again. The replay and the live tap give one
+/// event the same `received_at`, so they still count as one.
+fn grant_data_changed_dedupe_key(ev: &crate::server::data_read::GrantDataChangedEvent) -> String {
+    format!(
+        "grant_data:{}:{}:{}:{}:{}:{}",
+        ev.grant_id, ev.agent_id, ev.group_id, ev.store_id, ev.revision, ev.received_at
+    )
+}
+
+async fn emit_grant_data_changed_webhook(
+    state: &AppState,
+    ev: &crate::server::data_read::GrantDataChangedEvent,
+    backfill_check: bool,
+    subscribers: &[TargetSubscriber],
+    dedupe: &Arc<StdMutex<WebhookDedupeStore>>,
+) {
+    let from_name = resolve_from_name(state, &ev.agent_id).await;
+    let dedupe_key = grant_data_changed_dedupe_key(ev);
+    let received_i64 = i64::try_from(ev.received_at).unwrap_or(i64::MAX);
+    for sub in subscribers {
+        if backfill_check {
+            let Some(sub_since_ms) = sub.backfill_since_ms else {
+                continue;
+            };
+            if received_i64 < sub_since_ms {
+                continue;
+            }
+        }
+        if dedupe_already_delivered(dedupe, sub.config.name.clone(), dedupe_key.clone()).await {
+            continue;
+        }
+        let queued = QueuedWebhookItem {
+            dedupe_key: dedupe_key.clone(),
+            lane: Lane::Fast,
+            enqueued_at_ms: ev.received_at,
+            item: WebhookPayloadItem {
+                kind: crate::server::data_read::GRANT_DATA_CHANGED_EVENT.to_string(),
+                from: ev.agent_id.to_ascii_lowercase(),
+                from_name: from_name.clone(),
+                group_id: Some(ev.group_id.clone()),
+                topic: None,
+                ts: ev.received_at,
+                text: None,
+                msg_id: None,
+                request_id: None,
+                grant_id: Some(ev.grant_id.clone()),
+                store_id: Some(ev.store_id.clone()),
+                revision: Some(ev.revision),
+                flags: Vec::new(),
+            },
+        };
+        try_enqueue_to_target(&sub.stats, &sub.tx, queued);
+    }
+}
+
+/// Tell every subscriber that `grant.data_changed` events were lost and its
+/// granted stores must be read again.
+fn emit_grant_data_resync_webhook(state: &AppState, subscribers: &[TargetSubscriber]) {
+    let now = crate::dm::now_unix_ms();
+    let dedupe_key = format!(
+        "grant_data_resync:{now}:{}",
+        hex::encode(rand::random::<[u8; 8]>())
+    );
+    for sub in subscribers {
+        let queued = QueuedWebhookItem {
+            dedupe_key: dedupe_key.clone(),
+            lane: Lane::Fast,
+            enqueued_at_ms: now,
+            item: WebhookPayloadItem {
+                kind: crate::server::sse::RESYNC_EVENT.to_string(),
+                from: hex::encode(state.agent.agent_id().as_bytes()),
+                from_name: None,
+                group_id: None,
+                topic: Some(crate::server::data_read::GRANT_DATA_CHANGED_EVENT.to_string()),
+                ts: now,
+                text: None,
+                msg_id: None,
+                request_id: None,
+                grant_id: None,
+                store_id: None,
+                revision: None,
+                flags: Vec::new(),
+            },
+        };
+        try_enqueue_to_target(&sub.stats, &sub.tx, queued);
+    }
+}
+
+async fn run_grant_data_changed_source(
+    state: Arc<AppState>,
+    mut rx: tokio::sync::broadcast::Receiver<crate::server::sse::SseEvent>,
+    subscribers: Vec<TargetSubscriber>,
+    dedupe: Arc<StdMutex<WebhookDedupeStore>>,
+    cancel: CancellationToken,
+) {
+    use crate::server::data_read::{
+        active_grant_data_changes_for_backfill, GrantDataChangedEvent, GRANT_DATA_CHANGED_EVENT,
+        GRANT_DATA_RESYNC_EVENT, MAX_RETAINED_DATA_CHANGES,
+    };
+
+    let mut shutdown_rx = state.shutdown_notify.subscribe();
+    if subscribers.iter().any(|s| s.backfill_since_ms.is_some()) {
+        let retained =
+            active_grant_data_changes_for_backfill(&state, MAX_RETAINED_DATA_CHANGES).await;
+        for ev in retained {
+            if cancel.is_cancelled() || state.shutdown_started.is_cancelled() {
+                return;
+            }
+            emit_grant_data_changed_webhook(&state, &ev, true, &subscribers, &dedupe).await;
+        }
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = state.shutdown_started.cancelled() => break,
+            _ = shutdown_rx.changed() => break,
+            res = rx.recv() => {
+                match res {
+                    Ok(sse_ev) if sse_ev.event_type == GRANT_DATA_RESYNC_EVENT => {
+                        emit_grant_data_resync_webhook(&state, &subscribers);
+                    }
+                    Ok(sse_ev) if sse_ev.event_type == GRANT_DATA_CHANGED_EVENT => {
+                        let Ok(ev) =
+                            serde_json::from_value::<GrantDataChangedEvent>(sse_ev.data)
+                        else {
+                            continue;
+                        };
+                        emit_grant_data_changed_webhook(&state, &ev, false, &subscribers, &dedupe)
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "webhook grant.data_changed source lagged");
+                        emit_grant_data_resync_webhook(&state, &subscribers);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         }
@@ -2565,6 +2759,9 @@ async fn emit_group_public_message(
                 text,
                 msg_id: Some(msg_id.clone()),
                 request_id: None,
+                grant_id: None,
+                store_id: None,
+                revision: None,
                 flags: Vec::new(),
             },
         };
@@ -2814,6 +3011,9 @@ async fn run_topic_source(
                             text,
                             msg_id: None,
                             request_id: None,
+                            grant_id: None,
+                            store_id: None,
+                            revision: None,
                             flags: Vec::new(),
                         },
                     };
@@ -2907,6 +3107,9 @@ async fn enqueue_broadcast_event_to_webhooks(
                 text,
                 msg_id: None,
                 request_id: None,
+                grant_id: None,
+                store_id: None,
+                revision: None,
                 flags: Vec::new(),
             },
         };
@@ -3039,6 +3242,9 @@ async fn run_direct_send_source(
                                     text,
                                     msg_id: None,
                                     request_id: None,
+                                    grant_id: None,
+                                    store_id: None,
+                                    revision: None,
                                     flags: vec!["resync".to_string()],
                                 },
                             };
@@ -3119,6 +3325,9 @@ async fn run_direct_send_source(
                             text,
                             msg_id: None,
                             request_id: request_id.clone(),
+                            grant_id: None,
+                            store_id: None,
+                            revision: None,
                             flags: flags.clone(),
                         },
                     };
@@ -3387,6 +3596,110 @@ fn unix_now_ms() -> u64 {
 }
 
 #[cfg(test)]
+pub(super) mod grant_data_seam {
+    use super::*;
+
+    /// Pass `event` through the `grant.data_changed` source of one sink, with
+    /// what was delivered before kept in `db`. Returns the revisions the sink
+    /// gets, and records them as delivered.
+    pub(in crate::server) async fn deliver(
+        state: &Arc<AppState>,
+        db: &Path,
+        event: crate::server::sse::SseEvent,
+    ) -> Vec<Option<u64>> {
+        let config = ValidatedWebhook::validate(&WebhookConfig {
+            name: "grants".to_string(),
+            url: "https://example.com/hook".to_string(),
+            events: vec!["grant.data_changed".to_string()],
+            ..WebhookConfig::default()
+        })
+        .expect("valid config");
+        let (item_tx, mut item_rx) = mpsc::channel(8);
+        let subscriber = TargetSubscriber {
+            stats: Arc::new(WebhookStats::from_validated(&config)),
+            config: Arc::new(config),
+            tx: item_tx,
+            backfill_since_ms: None,
+        };
+        let dedupe = Arc::new(StdMutex::new(WebhookDedupeStore::open(db).expect("dedupe")));
+        let (events_tx, events_rx) = tokio::sync::broadcast::channel(1);
+        events_tx.send(event).expect("send");
+        drop(events_tx);
+        run_grant_data_changed_source(
+            Arc::clone(state),
+            events_rx,
+            vec![subscriber],
+            Arc::clone(&dedupe),
+            CancellationToken::new(),
+        )
+        .await;
+        let mut revisions = Vec::new();
+        while let Some(queued) = item_rx.recv().await {
+            dedupe
+                .lock()
+                .expect("dedupe lock")
+                .mark_delivered("grants", &[queued.dedupe_key], unix_now_secs() as i64)
+                .expect("mark delivered");
+            revisions.push(queued.item.revision);
+        }
+        revisions
+    }
+}
+
+#[cfg(test)]
+mod grant_data_tests {
+    use super::*;
+
+    /// WHY (item 3.9b): a source that lost `grant.data_changed` events must tell
+    /// the sink to re-read, or the sink stays stale until the next change.
+    #[tokio::test]
+    async fn webhook_grant_data_source_sends_resync_when_it_lags() {
+        let (state, dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("state");
+        let config = ValidatedWebhook::validate(&WebhookConfig {
+            name: "grants".to_string(),
+            url: "https://example.com/hook".to_string(),
+            events: vec!["grant.data_changed".to_string()],
+            ..WebhookConfig::default()
+        })
+        .expect("valid config");
+        let (item_tx, mut item_rx) = mpsc::channel(8);
+        let subscriber = TargetSubscriber {
+            stats: Arc::new(WebhookStats::from_validated(&config)),
+            config: Arc::new(config),
+            tx: item_tx,
+            backfill_since_ms: None,
+        };
+        let dedupe = Arc::new(StdMutex::new(
+            WebhookDedupeStore::open(&dir.path().join("dedupe.db")).expect("dedupe"),
+        ));
+        let (events_tx, events_rx) = tokio::sync::broadcast::channel(1);
+        for _ in 0..3 {
+            events_tx
+                .send(crate::server::sse::SseEvent {
+                    event_type: "message".to_string(),
+                    data: serde_json::json!({}),
+                })
+                .expect("send");
+        }
+        drop(events_tx);
+        run_grant_data_changed_source(
+            state,
+            events_rx,
+            vec![subscriber],
+            dedupe,
+            CancellationToken::new(),
+        )
+        .await;
+        let queued = item_rx.recv().await.expect("a resync item");
+        assert_eq!(queued.item.kind, "resync");
+        assert_eq!(queued.item.topic.as_deref(), Some("grant.data_changed"));
+        assert!(item_rx.recv().await.is_none(), "one item for the lag");
+    }
+}
+
+#[cfg(test)]
 mod lag_tests {
     use super::*;
     use crate::revocation::{REVOCATION_CARRIER_V1, REVOCATION_RESYNC_STATUS};
@@ -3493,5 +3806,74 @@ mod lag_tests {
 
         cancel.cancel();
         source.await.expect("source task");
+    }
+}
+
+#[cfg(test)]
+mod harness_selector_tests {
+    use super::*;
+    use crate::server::harness_supervisor::{
+        FOREIGN_WAKE_BLOCKED_EVENT, FOREIGN_WAKE_UNBLOCKED_EVENT,
+    };
+    use crate::server::sse::SseEvent;
+
+    fn subscriber(events: &[&str]) -> (TargetSubscriber, mpsc::Receiver<QueuedWebhookItem>) {
+        let config = ValidatedWebhook::validate(&WebhookConfig {
+            name: events.join("+"),
+            url: "https://example.com/hook".to_string(),
+            events: events.iter().map(ToString::to_string).collect(),
+            ..WebhookConfig::default()
+        })
+        .expect("webhook config");
+        assert!(config.wants_broadcast());
+        let (tx, rx) = mpsc::channel(16);
+        let subscriber = TargetSubscriber {
+            stats: Arc::new(WebhookStats::from_validated(&config)),
+            config: Arc::new(config),
+            tx,
+            backfill_since_ms: None,
+        };
+        (subscriber, rx)
+    }
+
+    #[tokio::test]
+    async fn only_the_harness_selector_delivers_foreign_wake_block_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dedupe = Arc::new(StdMutex::new(
+            WebhookDedupeStore::open(&dir.path().join("hook.db")).expect("dedupe store"),
+        ));
+        let (harness, mut harness_rx) = subscriber(&["harness"]);
+        let (other, mut other_rx) = subscriber(&[
+            "system",
+            "identity",
+            "presence",
+            "owner",
+            "group.discovered",
+        ]);
+        let subscribers = [harness, other];
+        let local_agent = "ab".repeat(32);
+        let events = [
+            SseEvent {
+                event_type: FOREIGN_WAKE_BLOCKED_EVENT.to_string(),
+                data: serde_json::json!({ "label": "pi", "reason": "version_mismatch" }),
+            },
+            SseEvent {
+                event_type: FOREIGN_WAKE_UNBLOCKED_EVENT.to_string(),
+                data: serde_json::json!({ "label": "pi", "reason": "version_verified" }),
+            },
+        ];
+        for (seq, event) in (0..).zip(&events) {
+            enqueue_broadcast_event_to_webhooks(&local_agent, event, seq, &subscribers, &dedupe)
+                .await;
+        }
+
+        for event in &events {
+            let item = harness_rx.try_recv().expect("harness event").item;
+            assert_eq!(item.kind, event.event_type);
+            assert_eq!(item.from, local_agent);
+            assert_eq!(item.text, Some(event.data.to_string()));
+        }
+        assert!(harness_rx.try_recv().is_err());
+        assert!(other_rx.try_recv().is_err());
     }
 }

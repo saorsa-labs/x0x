@@ -25,7 +25,7 @@ Every peer-to-peer connection on the wire uses QUIC (RFC 9000 / RFC 9001) and TL
 
 A device may run with an owner-signed `agent.cert` and without `user.key`. That limits exposure if an ordinary machine is lost, because that machine cannot issue certificates, enrollments, or `ShareGrant`s.
 
-Private keys, `api-token`, `dm_requests.db`, `direct_send_outbox.db`, `sticky-capabilities.json`, `capability-adverts.bin`, and local journals are written atomically (temp file, `fsync`, rename) with Unix `0600` owner-only permissions. `x0xd` does not encrypt local files at rest in the application layer; local confidentiality depends on operating-system user isolation and disk encryption.
+Private keys, `api-token`, `dm_requests.db`, `direct_send_outbox.db`, `sticky-capabilities.json`, `data-watches.json`, `capability-adverts.bin`, and local journals are written atomically (temp file, `fsync`, rename) with Unix `0600` owner-only permissions. `x0xd` does not encrypt local files at rest in the application layer; local confidentiality depends on operating-system user isolation and disk encryption.
 
 ## 3. What Is Authenticated vs. What Is Not
 
@@ -106,6 +106,7 @@ Within the HTTP server, every group-plane route (`/groups*`, `/history*`, `/task
 All inbound network payloads (DMs, group chat, KV values, task boards, and published group web pages) are untrusted data. Cryptographic verification proves sender identity and group/contact policy only; it never proves that content is benign.
 
 - **Remote execution (`/exec/*`) and port forwarding (`/forwards/*`)**: Both remain default-closed until an explicit ACL entry permits the principal (`owner`, `grant`, or exact peer/target), and `x0x exec` requires `[exec].enabled = true` plus an exact command/argument allowlist.
+- **Granted-store change notices (`grant.data_changed`)**: A share grant is self-signed, so holding one proves nothing about its sender. A notice is accepted only from an agent named by an active, unrevoked `Data` grant to this install, and only when that agent is a `Known` or `Trusted` contact or the grant is signed by this install's own owner. Other notices emit no event and cannot displace those of an accepted sender. A notice carries ids and a revision, never keys or values, and the granted agent stops sending when the grant ends, or when either agent is revoked.
 - **Published group web pages**: Rendered by the GUI inside a script-disabled sandboxed `<iframe>`.
 
 ## 6. Non-Goals and Known Limits

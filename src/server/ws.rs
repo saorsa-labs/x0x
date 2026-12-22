@@ -431,6 +431,12 @@ enum WsOutbound {
     /// Messages wait unread for a harness that has auto-wake off.
     #[serde(rename = "harness_unread_manual_wake")]
     HarnessUnreadManualWake { data: serde_json::Value },
+    /// A local harness stopped accepting cross-owner wakes because its CLI version is not verified.
+    #[serde(rename = "harness.foreign_wake_blocked")]
+    HarnessForeignWakeBlocked { data: serde_json::Value },
+    /// An earlier `harness.foreign_wake_blocked` no longer applies.
+    #[serde(rename = "harness.foreign_wake_unblocked")]
+    HarnessForeignWakeUnblocked { data: serde_json::Value },
     /// ADR 0083: navigate an open GUI tab to a validated view.
     #[serde(rename = "gui.show")]
     GuiShow {
@@ -447,6 +453,14 @@ enum WsOutbound {
     /// New pending group join request for a group this daemon administers.
     #[serde(rename = "group.join_request")]
     GroupJoinRequest { data: serde_json::Value },
+    /// Verified invalidation notice for a store shared via an active `ShareCap::Data` grant.
+    #[serde(rename = "grant.data_changed")]
+    GrantDataChanged {
+        data: serde_json::Value,
+        /// Held by a backfilled frame until the writer is done with it.
+        #[serde(skip)]
+        replay_slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    },
     /// Lagged request-stream notification asking the client to reconcile via REST.
     #[serde(rename = "resync")]
     Resync { stream: String },
@@ -692,7 +706,7 @@ async fn session_has_active_group_membership(state: &AppState, group_id: &str) -
 //     behind `subscribe_direct`, so fail-loud is the correct policy).
 
 /// Bound on the per-WS-session outbound queue. See module notes above.
-const WS_OUTBOUND_CAPACITY: usize = 1024;
+pub(super) const WS_OUTBOUND_CAPACITY: usize = 1024;
 
 /// Outbound slots that request and `file:progress` frames must leave free, so
 /// neither can push a critical frame into a WS 1013 close.
@@ -700,6 +714,11 @@ const WS_OUTBOUND_CAPACITY: usize = 1024;
 /// Topic frames may still use these slots: the keepalive detects a stalled
 /// reader by finding the queue full, so a topic flood has to be able to fill it.
 const WS_CRITICAL_FRAME_RESERVE: usize = 64;
+
+/// Most `/ws?backfill=N` frames in the outbound queue at once. The replay
+/// waits for the writer beyond that, so on its own it can neither overflow the
+/// queue nor make a critical frame find it full.
+const WS_REPLAY_WINDOW: usize = 256;
 
 /// WS close code for a slow-consumer session close ("try again later").
 const WS_SLOW_CONSUMER_CLOSE_CODE: u16 = 1013;
@@ -742,7 +761,7 @@ const WS_UPGRADE_HANDOFF: Duration = Duration::from_secs(30);
 fn detach_ws_session(
     state: Arc<AppState>,
     direct_mode: bool,
-    direct_backfill: Option<usize>,
+    backfill: Option<usize>,
     direct_include_protocol: bool,
     durable_owner: bool,
     visible_gui: bool,
@@ -762,7 +781,7 @@ fn detach_ws_session(
             socket,
             session_state,
             direct_mode,
-            direct_backfill,
+            backfill,
             direct_include_protocol,
             durable_owner,
             visible_gui,
@@ -772,6 +791,18 @@ fn detach_ws_session(
         .await;
     });
     socket_tx
+}
+
+fn parse_ws_backfill_query(raw: Option<&str>) -> Option<usize> {
+    let raw = raw?;
+    for pair in raw.split('&') {
+        if let Some(val) = pair.strip_prefix("backfill=") {
+            if let Ok(limit) = val.parse::<usize>() {
+                return Some(limit);
+            }
+        }
+    }
+    None
 }
 
 fn rider_denied_response() -> axum::response::Response {
@@ -798,10 +829,11 @@ pub(super) async fn ws_handler(
         return rider_denied_response();
     }
     let (visible_gui, session_token) = crate::gui::parse_gui_ws_query(raw.as_deref());
+    let ws_backfill = parse_ws_backfill_query(raw.as_deref());
     let socket_tx = detach_ws_session(
         state,
         false,
-        None,
+        ws_backfill,
         false,
         actor.is_durable_owner(),
         visible_gui,
@@ -936,6 +968,7 @@ const BROADCAST_RESYNC_STREAM: &str = "broadcast";
 enum ResyncStream {
     DirectRequest,
     GroupJoinRequest,
+    GrantDataChanged,
     DirectSend,
     Broadcast,
 }
@@ -945,6 +978,7 @@ impl ResyncStream {
         match self {
             Self::DirectRequest => super::sse::DIRECT_REQUEST_EVENT,
             Self::GroupJoinRequest => super::sse::GROUP_JOIN_REQUEST_EVENT,
+            Self::GrantDataChanged => super::data_read::GRANT_DATA_CHANGED_EVENT,
             Self::DirectSend => "direct_send",
             Self::Broadcast => BROADCAST_RESYNC_STREAM,
         }
@@ -955,10 +989,12 @@ impl ResyncStream {
 struct WsPendingResync {
     direct_request_pending: AtomicBool,
     group_join_request_pending: AtomicBool,
+    grant_data_changed_pending: AtomicBool,
     direct_send_pending: AtomicBool,
     broadcast_pending: AtomicBool,
     direct_request_drops: AtomicU64,
     group_join_request_drops: AtomicU64,
+    grant_data_changed_drops: AtomicU64,
     direct_send_drops: AtomicU64,
     broadcast_drops: AtomicU64,
     notify: tokio::sync::Notify,
@@ -975,6 +1011,12 @@ impl WsPendingResync {
                 self.group_join_request_drops
                     .fetch_add(1, Ordering::Relaxed);
                 self.group_join_request_pending
+                    .store(true, Ordering::Release);
+            }
+            ResyncStream::GrantDataChanged => {
+                self.grant_data_changed_drops
+                    .fetch_add(1, Ordering::Relaxed);
+                self.grant_data_changed_pending
                     .store(true, Ordering::Release);
             }
             ResyncStream::DirectSend => {
@@ -996,6 +1038,10 @@ impl WsPendingResync {
             }
             ResyncStream::GroupJoinRequest => {
                 self.group_join_request_pending
+                    .store(true, Ordering::Release);
+            }
+            ResyncStream::GrantDataChanged => {
+                self.grant_data_changed_pending
                     .store(true, Ordering::Release);
             }
             ResyncStream::DirectSend => {
@@ -1020,6 +1066,7 @@ impl WsPendingResync {
     fn has_pending(&self) -> bool {
         self.direct_request_pending.load(Ordering::Acquire)
             || self.group_join_request_pending.load(Ordering::Acquire)
+            || self.grant_data_changed_pending.load(Ordering::Acquire)
             || self.direct_send_pending.load(Ordering::Acquire)
             || self.broadcast_pending.load(Ordering::Acquire)
     }
@@ -1032,6 +1079,11 @@ impl WsPendingResync {
             .swap(false, Ordering::AcqRel)
         {
             Some(ResyncStream::GroupJoinRequest)
+        } else if self
+            .grant_data_changed_pending
+            .swap(false, Ordering::AcqRel)
+        {
+            Some(ResyncStream::GrantDataChanged)
         } else if self.direct_send_pending.swap(false, Ordering::AcqRel) {
             Some(ResyncStream::DirectSend)
         } else if self.broadcast_pending.swap(false, Ordering::AcqRel) {
@@ -1052,6 +1104,9 @@ impl WsPendingResync {
             ResyncStream::GroupJoinRequest => {
                 self.group_join_request_pending.load(Ordering::Acquire)
             }
+            ResyncStream::GrantDataChanged => {
+                self.grant_data_changed_pending.load(Ordering::Acquire)
+            }
             ResyncStream::DirectSend => self.direct_send_pending.load(Ordering::Acquire),
             ResyncStream::Broadcast => self.broadcast_pending.load(Ordering::Acquire),
         }
@@ -1062,6 +1117,7 @@ impl WsPendingResync {
         match stream {
             ResyncStream::DirectRequest => self.direct_request_drops.load(Ordering::Relaxed),
             ResyncStream::GroupJoinRequest => self.group_join_request_drops.load(Ordering::Relaxed),
+            ResyncStream::GrantDataChanged => self.grant_data_changed_drops.load(Ordering::Relaxed),
             ResyncStream::DirectSend => self.direct_send_drops.load(Ordering::Relaxed),
             ResyncStream::Broadcast => self.broadcast_drops.load(Ordering::Relaxed),
         }
@@ -1101,10 +1157,10 @@ fn feed_below_critical_reserve(
 }
 
 /// Feeder policy for request notifications the client can re-read over REST
-/// (`direct.request`, `group.join_request`, `file:request`): sheds like
-/// [`feed_below_critical_reserve`], and latches a per-connection coalesced
-/// resync flag so the writer emits one `resync` frame per stream once queue
-/// space exists.
+/// (`direct.request`, `group.join_request`, `grant.data_changed`,
+/// `file:request`): sheds like [`feed_below_critical_reserve`], and latches a
+/// per-connection coalesced resync flag so the writer emits one `resync` frame
+/// per stream once queue space exists.
 fn feed_request_droppable(
     tx: &mpsc::Sender<WsOutbound>,
     msg: WsOutbound,
@@ -1564,6 +1620,61 @@ fn subscribe_navigation(state: &AppState) -> broadcast::Receiver<super::sse::Sse
 /// Deduplication set for `(group_id, request_id)` join requests across WS backfill and live broadcast.
 type SeenJoinRequests = Arc<std::sync::Mutex<HashSet<(String, String)>>>;
 
+/// Deduplication of `grant.data_changed` across WS backfill and live broadcast.
+type GrantDataGate = Arc<std::sync::Mutex<super::data_read::GrantDataReplayGate>>;
+
+fn lock_grant_data_gate(
+    gate: &GrantDataGate,
+) -> std::sync::MutexGuard<'_, super::data_read::GrantDataReplayGate> {
+    gate.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Replay up to `limit` retained `grant.data_changed` events, then send the
+/// `live` marker. Needs a running writer: it feeds no faster than frames leave.
+async fn replay_grant_data_changes(
+    state: &Arc<AppState>,
+    limit: usize,
+    outbound_tx: &mpsc::Sender<WsOutbound>,
+    stats: &WsOutboundStats,
+    gate: &GrantDataGate,
+    pending_resync: &WsPendingResync,
+) {
+    let window = Arc::new(tokio::sync::Semaphore::new(WS_REPLAY_WINDOW));
+    for event in super::data_read::active_grant_data_changes_for_backfill(state, limit).await {
+        let Ok(slot) = Arc::clone(&window).acquire_owned().await else {
+            return;
+        };
+        // Fed under the lock, so a newer live event for the same store cannot
+        // get into the queue first.
+        let mut gate = lock_grant_data_gate(gate);
+        if !gate.admit(&event) {
+            continue;
+        }
+        let out = WsOutbound::GrantDataChanged {
+            data: serde_json::to_value(&event).unwrap_or_default(),
+            replay_slot: Some(Arc::new(slot)),
+        };
+        if feed_request_droppable(
+            outbound_tx,
+            out,
+            stats,
+            pending_resync,
+            ResyncStream::GrantDataChanged,
+        ) == FeedOutcome::Closed
+        {
+            return;
+        }
+    }
+    lock_grant_data_gate(gate).finish_replay();
+    let _ = outbound_tx
+        .send(WsOutbound::Live {
+            topic: "events".to_string(),
+            quarantine: None,
+        })
+        .await;
+}
+
 async fn recv_optional_dm_req(
     rx: &mut Option<broadcast::Receiver<crate::dm_requests::DmRequestSummary>>,
 ) -> Result<crate::dm_requests::DmRequestSummary, broadcast::error::RecvError> {
@@ -1593,6 +1704,8 @@ fn is_ws_passthrough_broadcast_type(event_type: &str) -> bool {
         event_type,
         super::sse::GROUP_JOIN_REQUEST_EVENT
             | super::sse::DIRECT_REQUEST_EVENT
+            | super::data_read::GRANT_DATA_CHANGED_EVENT
+            | super::data_read::GRANT_DATA_RESYNC_EVENT
             | super::system_events::HEALTH_VERDICT_EVENT
             | super::system_events::UPGRADE_STATE_EVENT
             | super::report::REPORT_RECEIVED_EVENT
@@ -1770,6 +1883,7 @@ fn spawn_navigation_forwarder(
     show_visible: Arc<AtomicBool>,
     durable_owner: bool,
     seen_join_requests: SeenJoinRequests,
+    grant_data_gate: GrantDataGate,
     pending_resync: Arc<WsPendingResync>,
 ) -> Option<tokio::task::AbortHandle> {
     let fwd_state = Arc::clone(state);
@@ -1785,6 +1899,9 @@ fn spawn_navigation_forwarder(
                                 skipped,
                                 "[6/6 x0xd] WS navigation forwarder lagged behind broadcast stream"
                             );
+                            if durable_owner {
+                                pending_resync.mark_lagged(ResyncStream::GrantDataChanged);
+                            }
                             pending_resync.mark_broadcast_lagged();
                             if call_tx.is_closed() {
                                 break;
@@ -1829,6 +1946,12 @@ fn spawn_navigation_forwarder(
                         super::harness_supervisor::HARNESS_UNREAD_MANUAL_WAKE_EVENT => {
                             WsOutbound::HarnessUnreadManualWake { data: event.data }
                         }
+                        super::harness_supervisor::FOREIGN_WAKE_BLOCKED_EVENT => {
+                            WsOutbound::HarnessForeignWakeBlocked { data: event.data }
+                        }
+                        super::harness_supervisor::FOREIGN_WAKE_UNBLOCKED_EVENT => {
+                            WsOutbound::HarnessForeignWakeUnblocked { data: event.data }
+                        }
                         super::sse::GROUP_JOIN_REQUEST_EVENT => {
                             let gid = event
                                 .data
@@ -1857,6 +1980,23 @@ fn spawn_navigation_forwarder(
                                 }
                             }
                             WsOutbound::GroupJoinRequest { data: event.data }
+                        }
+                        super::data_read::GRANT_DATA_CHANGED_EVENT => {
+                            if !durable_owner
+                                || !lock_grant_data_gate(&grant_data_gate).admit_live(&event.data)
+                            {
+                                continue;
+                            }
+                            WsOutbound::GrantDataChanged {
+                                data: event.data,
+                                replay_slot: None,
+                            }
+                        }
+                        super::data_read::GRANT_DATA_RESYNC_EVENT => {
+                            if durable_owner {
+                                pending_resync.mark_lagged(ResyncStream::GrantDataChanged);
+                            }
+                            continue;
                         }
                         "gui.show" => {
                             // `POST /gui/show` does not use this broadcast. It
@@ -1944,6 +2084,15 @@ fn spawn_navigation_forwarder(
                                 &call_stats,
                                 &pending_resync,
                                 ResyncStream::GroupJoinRequest,
+                            ) != FeedOutcome::Closed
+                        }
+                        WsOutbound::GrantDataChanged { .. } => {
+                            feed_request_droppable(
+                                &call_tx,
+                                out,
+                                &call_stats,
+                                &pending_resync,
+                                ResyncStream::GrantDataChanged,
                             ) != FeedOutcome::Closed
                         }
                         WsOutbound::Broadcast(ev)
@@ -2124,6 +2273,7 @@ async fn arm_navigation_and_advertise_session(
     slow_close_counted: &Arc<AtomicBool>,
 ) -> Option<ArmedNavigation> {
     let seen_join_requests = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let grant_data_gate = GrantDataGate::default();
     let pending_resync = Arc::new(WsPendingResync::default());
     arm_navigation_and_advertise_session_with_auth(
         state,
@@ -2134,6 +2284,7 @@ async fn arm_navigation_and_advertise_session(
         slow_close_counted,
         true,
         seen_join_requests,
+        grant_data_gate,
         pending_resync,
     )
     .await
@@ -2149,6 +2300,7 @@ async fn arm_navigation_and_advertise_session_with_auth(
     slow_close_counted: &Arc<AtomicBool>,
     durable_owner: bool,
     seen_join_requests: SeenJoinRequests,
+    grant_data_gate: GrantDataGate,
     pending_resync: Arc<WsPendingResync>,
 ) -> Option<ArmedNavigation> {
     let call_rx = subscribe_navigation(state);
@@ -2167,6 +2319,7 @@ async fn arm_navigation_and_advertise_session_with_auth(
         show_visible,
         durable_owner,
         seen_join_requests,
+        grant_data_gate,
         pending_resync,
     )?;
     // The route confirms this queue before it reports `navigated`. The
@@ -2196,7 +2349,7 @@ async fn handle_ws_connection(
     socket: axum::extract::ws::WebSocket,
     state: Arc<AppState>,
     direct_mode: bool,
-    direct_backfill: Option<usize>,
+    backfill: Option<usize>,
     direct_include_protocol: bool,
     durable_owner: bool,
     visible_gui: bool,
@@ -2254,6 +2407,9 @@ async fn handle_ws_connection(
         show_outbound: None,
     };
     let seen_join_requests = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let grant_data_gate: GrantDataGate = Arc::new(std::sync::Mutex::new(
+        super::data_read::GrantDataReplayGate::new(!direct_mode && backfill.is_some()),
+    ));
     let Some(armed) = arm_navigation_and_advertise_session_with_auth(
         &state,
         session,
@@ -2263,6 +2419,7 @@ async fn handle_ws_connection(
         &slow_close_counted,
         durable_owner,
         Arc::clone(&seen_join_requests),
+        Arc::clone(&grant_data_gate),
         Arc::clone(&pending_resync),
     )
     .await
@@ -2337,7 +2494,7 @@ async fn handle_ws_connection(
         let mut dm_req_rx = state.dm_requests.subscribe();
         let mut dm_backfill_hashes: Option<std::collections::HashSet<[u8; 32]>> = None;
         let mut seen_dm_request_ids: HashSet<String> = HashSet::new();
-        if let Some(limit) = direct_backfill {
+        if let Some(limit) = backfill {
             if let Some(history) = state.agent.history() {
                 let store = Arc::clone(history.store());
                 let q = crate::history::HistoryQuery {
@@ -2535,6 +2692,36 @@ async fn handle_ws_connection(
         None
     };
 
+    let mut feeders = vec![call_forwarder];
+    feeders.extend(direct_handle);
+
+    if let (false, Some(limit)) = (direct_mode, backfill) {
+        let limit = if durable_owner { limit } else { 0 };
+        let replay_state = Arc::clone(&state);
+        let replay_tx = outbound_tx.clone();
+        let replay_stats = Arc::clone(&stats);
+        let replay_gate = Arc::clone(&grant_data_gate);
+        let replay_resync = Arc::clone(&pending_resync);
+        // A task of its own: a reader that stalls during the replay must not
+        // keep this session from seeing a close or a shutdown.
+        let Some(replay) = spawn_ws_task(&state, async move {
+            replay_grant_data_changes(
+                &replay_state,
+                limit,
+                &replay_tx,
+                &replay_stats,
+                &replay_gate,
+                &replay_resync,
+            )
+            .await;
+        }) else {
+            feeders.push(writer_abort);
+            abandon_ws_session(&state, &session_id, &feeders).await;
+            return;
+        };
+        feeders.push(replay);
+    }
+
     // Spawn keepalive pinger (30s interval). The keepalive is the reliable
     // slow-consumer detector: every interval it tries to enqueue a Pong and,
     // on a Full queue, closes the session — so a stalled reader is closed
@@ -2558,11 +2745,8 @@ async fn handle_ws_connection(
             }
         }
     }) else {
-        let mut children = vec![writer_abort, call_forwarder];
-        if let Some(direct) = direct_handle {
-            children.push(direct);
-        }
-        abandon_ws_session(&state, &session_id, &children).await;
+        feeders.push(writer_abort);
+        abandon_ws_session(&state, &session_id, &feeders).await;
         return;
     };
 
@@ -2643,9 +2827,8 @@ async fn handle_ws_connection(
     // Retire the feeders and drop the last outbound sender so the writer can
     // observe channel closure and exit on its own.
     keepalive.abort();
-    call_forwarder.abort();
-    if let Some(h) = direct_handle {
-        h.abort();
+    for feeder in &feeders {
+        feeder.abort();
     }
     drop(outbound_tx);
 
@@ -7100,6 +7283,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn harness_foreign_wake_events_reach_ws_sessions() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<WsOutbound>(8);
+        let armed = arm_navigation_and_advertise_session(
+            &state,
+            test_gui_ws_session("harness-blocked"),
+            &outbound_tx,
+            &Arc::new(WsOutboundStats::default()),
+            &tokio_util::sync::CancellationToken::new(),
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("navigation forwarder admitted");
+
+        let data = serde_json::json!({
+            "label": "pi",
+            "bin": "pi",
+            "reason": "version_mismatch",
+            "expected_version": "0.80.3",
+            "installed_version": "0.81.0",
+            "at_unix": 1_800_000_000u64,
+        });
+        let cleared = serde_json::json!({
+            "label": "pi",
+            "reason": "version_verified",
+            "at_unix": 1_800_000_060u64,
+        });
+        for (event_type, data) in [
+            (
+                crate::server::harness_supervisor::FOREIGN_WAKE_BLOCKED_EVENT,
+                &data,
+            ),
+            (
+                crate::server::harness_supervisor::FOREIGN_WAKE_UNBLOCKED_EVENT,
+                &cleared,
+            ),
+        ] {
+            state
+                .broadcast_tx
+                .send(crate::server::sse::SseEvent {
+                    event_type: event_type.to_string(),
+                    data: data.clone(),
+                })
+                .expect("receiver subscribed");
+        }
+
+        let frames = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut frames = Vec::new();
+            while frames.len() < 2 {
+                match outbound_rx.recv().await {
+                    Some(
+                        frame @ (WsOutbound::HarnessForeignWakeBlocked { .. }
+                        | WsOutbound::HarnessForeignWakeUnblocked { .. }),
+                    ) => frames.push(frame),
+                    Some(_) => continue,
+                    None => panic!("outbound queue closed before the events arrived"),
+                }
+            }
+            frames
+        })
+        .await
+        .expect("event missed on /ws");
+        assert_eq!(
+            serde_json::to_value(&frames).expect("frame json"),
+            serde_json::json!([
+                { "type": "harness.foreign_wake_blocked", "data": data },
+                { "type": "harness.foreign_wake_unblocked", "data": cleared },
+            ])
+        );
+        armed.forwarder.abort();
+    }
+
+    #[tokio::test]
     async fn pending_show_is_queued_before_a_newer_navigation() {
         let (state, _dir) =
             crate::server::routes::named_groups::tests::secure_endpoint_test_state()
@@ -7901,6 +8160,7 @@ mod tests {
         let counted = Arc::new(AtomicBool::new(false));
         let show_visible = Arc::new(AtomicBool::new(false));
         let seen_join = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let grant_data_gate = GrantDataGate::default();
         let pending_resync = Arc::new(WsPendingResync::default());
 
         let forwarder = spawn_navigation_forwarder(
@@ -7914,6 +8174,7 @@ mod tests {
             show_visible,
             true,
             seen_join,
+            grant_data_gate,
             Arc::clone(&pending_resync),
         )
         .expect("spawn navigation forwarder");
@@ -8250,6 +8511,7 @@ mod tests {
             show_visible,
             true,
             seen_join,
+            GrantDataGate::default(),
             Arc::clone(&pending_resync),
         )
         .expect("spawn navigation forwarder");
@@ -8509,6 +8771,7 @@ mod tests {
             for expected in [
                 "direct.request",
                 "group.join_request",
+                "grant.data_changed",
                 "direct_send",
                 "broadcast",
             ] {
@@ -8922,6 +9185,12 @@ mod tests {
         ));
         assert!(!is_ws_passthrough_broadcast_type(
             super::super::sse::DIRECT_REQUEST_EVENT
+        ));
+        assert!(!is_ws_passthrough_broadcast_type(
+            super::super::data_read::GRANT_DATA_CHANGED_EVENT
+        ));
+        assert!(!is_ws_passthrough_broadcast_type(
+            super::super::data_read::GRANT_DATA_RESYNC_EVENT
         ));
         assert!(!is_ws_passthrough_broadcast_type(
             super::super::system_events::HEALTH_VERDICT_EVENT
@@ -9823,7 +10092,7 @@ mod tests {
 
         for (label, ws) in [("/ws", &mut ws_general), ("/ws/direct", &mut ws_direct)] {
             let mut streams = HashSet::new();
-            while streams.len() < 4 {
+            while streams.len() < 5 {
                 let val = next_ws_json(ws).await;
                 if val["type"] == "resync" {
                     if let Some(s) = val["stream"].as_str() {
@@ -9838,6 +10107,10 @@ mod tests {
             assert!(
                 streams.contains("broadcast"),
                 "{label} missing broadcast resync: {streams:?}"
+            );
+            assert!(
+                streams.contains("grant.data_changed"),
+                "{label} missing grant.data_changed resync: {streams:?}"
             );
         }
 
@@ -9907,6 +10180,7 @@ mod tests {
             show_visible,
             true,
             seen_join,
+            GrantDataGate::default(),
             Arc::clone(&pending_resync),
         )
         .expect("spawn navigation forwarder");

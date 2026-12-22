@@ -18,6 +18,7 @@ pub use daemon_runtime::{
     DAEMON_THREAD_STACK_BYTES,
 };
 mod data_read;
+mod data_watch;
 mod delegations;
 mod delivery_gate;
 mod group_access;
@@ -1236,6 +1237,12 @@ async fn serve_with_options_inner(
     let (broadcast_tx, _) = broadcast::channel::<SseEvent>(push_bridges::EVENT_CHANNEL_CAPACITY);
     let (presence_sse_tx, _) =
         broadcast::channel::<push_bridges::PresenceSseFrame>(push_bridges::PRESENCE_SSE_CAPACITY);
+    let mut harness_registry = harness_supervisor::HarnessRegistry::load(
+        config.data_dir.join(harness_supervisor::HARNESSES_FILE),
+    )
+    .await
+    .with_wake_notifications(config.notify.wake_notifications);
+    harness_registry.set_owner_events(broadcast_tx.clone());
     // This keypair is the root of trust for `SecureShareDelivered`: only the
     // holder of the secret half can open group-shared-secret envelopes.
     let agent_kem_path = config.data_dir.join("agent_kem.key");
@@ -1808,6 +1815,10 @@ async fn serve_with_options_inner(
         join_request_outcome_sends: StdMutex::new(HashMap::new()),
         data_read_waiters: StdMutex::new(HashMap::new()),
         data_read_serve_limits: StdMutex::new(Default::default()),
+        data_watch_registry: StdMutex::new(
+            data_watch::DataWatchRegistry::load(&config.data_dir).await,
+        ),
+        data_changed_tracker: StdMutex::new(Default::default()),
         group_membership_locks: RwLock::new(HashMap::new()),
         reseat_stagings: Default::default(),
         treekem_groups: reseat_scope::ScopedGroupMap::new(treekem_groups),
@@ -1892,13 +1903,7 @@ async fn serve_with_options_inner(
         },
         rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         rider_wake_tx: tokio::sync::broadcast::channel(256).0,
-        harness_registry: Arc::new(tokio::sync::Mutex::new(
-            harness_supervisor::HarnessRegistry::load(
-                config.data_dir.join(harness_supervisor::HARNESSES_FILE),
-            )
-            .await
-            .with_wake_notifications(config.notify.wake_notifications),
-        )),
+        harness_registry: Arc::new(tokio::sync::Mutex::new(harness_registry)),
         cert_journal_lock: tokio::sync::Mutex::new(()),
         exec_service: Arc::clone(&exec_service),
         groups_diagnostics: Arc::new(x0x::groups::GroupsDiagnostics::new()),

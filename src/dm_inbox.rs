@@ -2450,6 +2450,18 @@ pub(crate) async fn authenticated_machine_binding(
     cache.resolve(agent_id)
 }
 
+/// The retained machine of each of `agents`, in order, under one read-lock
+/// acquisition. Does not count as a use of the bindings.
+pub(crate) async fn peek_authenticated_machine_bindings(
+    bindings: &AuthenticatedMachineBindings,
+    agents: impl Iterator<Item = &AgentId>,
+) -> Vec<Option<MachineId>> {
+    let cache = bindings.read().await;
+    agents
+        .map(|agent| cache.peek(agent).map(|binding| binding.machine_id))
+        .collect()
+}
+
 /// The retained machine of every member of one group roster, in roster
 /// order, under one write-lock acquisition (#901).
 ///

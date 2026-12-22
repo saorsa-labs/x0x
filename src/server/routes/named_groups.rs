@@ -63103,6 +63103,8 @@ pub(in crate::server) mod tests {
             join_request_outcome_sends: StdMutex::new(HashMap::new()),
             data_read_waiters: StdMutex::new(HashMap::new()),
             data_read_serve_limits: StdMutex::new(Default::default()),
+            data_watch_registry: StdMutex::new(Default::default()),
+            data_changed_tracker: StdMutex::new(Default::default()),
             group_membership_locks: RwLock::new(HashMap::new()),
             reseat_stagings: Default::default(),
             treekem_groups: crate::server::reseat_scope::ScopedGroupMap::default(),

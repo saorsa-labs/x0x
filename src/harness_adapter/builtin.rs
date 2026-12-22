@@ -4,6 +4,42 @@
 //! it encodes their verified same-owner flags, prompt transport, reply capture,
 //! session marker env vars, and optional cross-owner text-only launch specs.
 
+/// Static file materialized inside `<temp_cwd>/.cfg` for cross-owner isolation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StaticConfigFile {
+    /// Relative path beneath `<temp_cwd>/.cfg` (normal components only).
+    pub rel_path: &'static str,
+    /// Exact file contents written with mode `0o600` on Unix.
+    pub contents: &'static str,
+}
+
+/// CLI flag taking a path to a generated file inside `<temp_cwd>/.cfg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StaticConfigPathFlag {
+    /// CLI flag token (e.g. `"--policy"`).
+    pub flag: &'static str,
+    /// Relative path beneath `<temp_cwd>/.cfg`.
+    pub rel_path: &'static str,
+}
+
+/// Environment variable pointing to a generated file inside `<temp_cwd>/.cfg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StaticConfigFileEnv {
+    /// Environment variable name (checked against `is_never_pass_env`).
+    pub env_var: &'static str,
+    /// Relative path beneath `<temp_cwd>/.cfg`.
+    pub rel_path: &'static str,
+}
+
+/// Runtime CLI version check required before spawning a cross-owner wake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ForeignVersionPin {
+    /// Exact version string verified against captured `--help` output.
+    pub expected_version: &'static str,
+    /// Flag used to probe the installed binary's version (e.g. `"--version"`).
+    pub version_flag: &'static str,
+}
+
 /// Verified cross-owner text-only launch specification for a built-in CLI.
 ///
 /// Field-compatible with `ForeignTextOnlyCliSpec` in the harness supervisor.
@@ -15,6 +51,16 @@ pub(crate) struct ForeignTextOnlySpec {
     pub auth_env_vars: &'static [&'static str],
     /// Optional environment variable pointing to an isolated `.cfg` directory in `temp_cwd`.
     pub config_dir_env: Option<&'static str>,
+    /// When true, override `HOME` and `XDG_CONFIG_HOME` to per-wake 0700 dirs inside `temp_cwd`.
+    pub isolate_home: bool,
+    /// Minimal config/policy files created (0600) beneath `<temp_cwd>/.cfg`.
+    pub config_files: &'static [StaticConfigFile],
+    /// Extra `<flag> <path>` pairs appended after `tools_off_flags` pointing into `<temp_cwd>/.cfg`.
+    pub config_path_flags: &'static [StaticConfigPathFlag],
+    /// Environment variables set to paths beneath `<temp_cwd>/.cfg`.
+    pub config_file_env: &'static [StaticConfigFileEnv],
+    /// Optional runtime `--version` pin enforced before spawning.
+    pub version_pin: Option<ForeignVersionPin>,
 }
 
 /// How a built-in profile passes the prompt to the child CLI.
@@ -144,13 +190,16 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
                 "CLAUDE_CONFIG_DIR",
             ],
             config_dir_env: None,
+            isolate_home: false,
+            config_files: &[],
+            config_path_flags: &[],
+            config_file_env: &[],
+            version_pin: None,
         }),
     },
-    // Lockdown: gemini.help:25 (--approval-mode default pins deny-on-ask in headless -p mode against
-    // a user settings.json that sets yolo or auto_edit; --approval-mode plan is avoided because
-    // plan mode can auto-exit to yolo in headless mode and is unverified headless), gemini.help:19 (-p).
-    // No verified CLI flag safely disables web/MCP/extensions (--allowed-mcp-server-names and
-    // --extensions at gemini.help:30,32 are yargs [array] flags without documented empty-list syntax).
+    // Same-owner: gemini.help:19 (-p), 25 (--approval-mode default).
+    // Cross-owner refused: headless -p expands `@path` mentions outside the tool registry, and the
+    // system policy directory cannot be overridden.
     BuiltinProfile {
         name: "gemini",
         bin: "gemini",
@@ -169,6 +218,8 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
     // Lockdown: grok.help:102-105 (--permission-mode dontAsk), grok.help:37 (--disable-web-search),
     // grok.help:82 (--no-subagents), grok.help:40 (--disallowed-tools), grok.help:34 (--deny),
     // grok.help:67 (--max-turns), grok.help:99 (-p); plus workdir .grok/config.toml.
+    // Cross-owner refused: a live probe of 1.0.3 with `--tools ""` still offered the model `write`,
+    // `monitor`, `use_tool` and others, and expanded an `@/abs/path` mention into the prompt.
     BuiltinProfile {
         name: "grok",
         bin: "grok",
@@ -205,16 +256,15 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         session_marker_env: &["GROK_HOOK_EVENT"],
         foreign_text_only: None,
     },
-    // Lockdown: agy.help:8 (--disable-slash-commands), agy.help:19-21 (-p, default text output);
-    // no verified lockdown flag for tools/shell/edit; mode plan unverified headless (and no verified
-    // CLI flag disables web or MCP tools, agy.help:1-50).
+    // Lockdown: agy.help:8 (--disable-slash-commands), agy.help:21-25 (-p/--print/--prompt).
+    // Cross-owner refused: no documented flag turns tools off.
     BuiltinProfile {
         name: "agy",
         bin: "agy",
         infer_from_bin: true,
         verification: Verification::Verified {
-            version: "1.5.32",
-            help_citation: "agy.help:8,19-21",
+            version: "1.6.1",
+            help_citation: "agy.help:8,21-25",
         },
         pre_args: &[],
         same_owner_args: &["--disable-slash-commands"],
@@ -223,16 +273,15 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         session_marker_env: &[],
         foreign_text_only: None,
     },
-    // Lockdown: pi.help:22 (--mode text), pi.help:30 (--no-session), pi.help:54 (--no-approve),
-    // pi.help:55 (--offline), pi.help:36-37,109,164-171 (--tools read,grep,find,ls read-only allowlist),
-    // pi.help:23 (-p).
+    // Same-owner: pi.help:21-22,29,35-36,53-54 (read-only allowlist).
+    // Cross-owner: pi.help:21-22,29,33 (--no-tools),41,43,45,47,48,53,54,152 (PI_CODING_AGENT_DIR).
     BuiltinProfile {
         name: "pi",
         bin: "pi",
         infer_from_bin: true,
         verification: Verification::Verified {
             version: "0.80.3",
-            help_citation: "pi.help:5,22-23,30,36-37,54-55,109,164-171",
+            help_citation: "pi.help:21-22,29,33,41,43,45,47,48,53-54,152",
         },
         pre_args: &[],
         same_owner_args: &[
@@ -247,11 +296,54 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         prompt: StaticPromptInput::Argv { flag: "-p" },
         reply: StaticReplySource::Stdout,
         session_marker_env: &[],
-        foreign_text_only: None,
+        foreign_text_only: Some(ForeignTextOnlySpec {
+            tools_off_flags: &[
+                "--mode",
+                "text",
+                "--no-session",
+                "--no-tools",
+                "--no-extensions",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-themes",
+                "--no-context-files",
+                "--no-approve",
+                "--offline",
+            ],
+            auth_env_vars: &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_OAUTH_TOKEN",
+                "OPENAI_API_KEY",
+                "GEMINI_API_KEY",
+                "XAI_API_KEY",
+                "GROQ_API_KEY",
+                "OPENROUTER_API_KEY",
+                "MISTRAL_API_KEY",
+                "DEEPSEEK_API_KEY",
+                "CEREBRAS_API_KEY",
+                "TOGETHER_API_KEY",
+                "FIREWORKS_API_KEY",
+                "AI_GATEWAY_API_KEY",
+            ],
+            config_dir_env: Some("PI_CODING_AGENT_DIR"),
+            isolate_home: true,
+            config_files: &[StaticConfigFile {
+                rel_path: "settings.json",
+                contents: "{}\n",
+            }],
+            config_path_flags: &[],
+            config_file_env: &[],
+            version_pin: Some(ForeignVersionPin {
+                expected_version: "0.80.3",
+                version_flag: "--version",
+            }),
+        }),
     },
     // Lockdown: omp.help:31 (--mode=text), omp.help:43 (--no-session), omp.help:68 (--no-title),
     // omp.help:49 (--no-lsp), omp.help:45 (--no-tools -> only --tools, no MCP/LSP/extensions),
     // omp.help:51,250-256 (--tools=read,grep,glob read-only allowlist), omp.help:34 (-p).
+    // Cross-owner refused: a live probe of 19.6.1 with `--no-tools` expanded an `@/abs/path` mention
+    // into the prompt.
     BuiltinProfile {
         name: "omp",
         bin: "omp",
@@ -277,7 +369,8 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
     // Lockdown: codex.help:10 (exec), codex-exec.help:53-56 (--sandbox read-only),
     // codex-exec.help:81 (--skip-git-repo-check), codex-exec.help:84 (--ephemeral),
     // codex-exec.help:96-100 (--color never), codex-exec.help:105 (--output-last-message),
-    // codex-exec.help:13-16 (stdin '-'). No verified CLI flag disables MCP while keeping user model config.
+    // codex-exec.help:13-16 (stdin '-').
+    // Cross-owner refused: no flag turns tools off, and --sandbox read-only can read host files.
     BuiltinProfile {
         name: "codex",
         bin: "codex",
@@ -306,7 +399,8 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
     },
     // Lockdown: droid.help:11 (exec), droid-exec.help:24-35 (default is read-only mode),
     // droid-exec.help:9 (--output-format text), droid-exec.help:18,128 (--disabled-tools execute-cli),
-    // droid-exec.help:11 (-f). No verified CLI flag disables web or MCP tools.
+    // droid-exec.help:11 (-f).
+    // Cross-owner refused: tools can only be denylisted, and MCP, plugins and hooks stay on.
     BuiltinProfile {
         name: "droid",
         bin: "droid",

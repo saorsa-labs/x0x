@@ -100,6 +100,9 @@ pub(crate) enum PlanError {
     /// Cross-owner launch requested with a spec not carried by the resolved profile.
     #[error("profile does not support the requested cross-owner text-only spec")]
     UnsupportedCrossOwner,
+    /// A static config file path in a built-in spec was unsafe or invalid.
+    #[error("invalid config path: {0}")]
+    InvalidConfigPath(String),
 }
 
 impl PlanError {
@@ -109,7 +112,7 @@ impl PlanError {
             Self::InvalidPrompt(_) | Self::PromptTooLarge { .. } => "refused_invalid_prompt",
             Self::DeniedEnv(_) => "refused_denied_env",
             Self::MissingScratchDir | Self::InvalidScratchDir(_) => "refused_invalid_scratch",
-            Self::UnsupportedCrossOwner => "refused_unsupported_cli",
+            Self::UnsupportedCrossOwner | Self::InvalidConfigPath(_) => "refused_unsupported_cli",
         }
     }
 }
@@ -133,8 +136,12 @@ pub(crate) struct LaunchPlan {
     pub reply_source: ReplySource,
     /// Path of `<scratch>/reply.txt`, if `ReplySource::File` is used.
     pub reply_file: Option<PathBuf>,
-    /// Optional `<temp_cwd>/.cfg` directory to create (0700) when `config_dir_env` is set.
+    /// Optional `<temp_cwd>/.cfg` directory to create (0700) when isolated config is used.
     pub config_dir: Option<PathBuf>,
+    /// Per-wake isolated `HOME` / `XDG_CONFIG_HOME` directories to create (0700) inside `temp_cwd`.
+    pub isolated_home_dirs: Vec<PathBuf>,
+    /// Minimal config/policy files created (0600) beneath `config_dir`.
+    pub config_files: Vec<(PathBuf, Vec<u8>)>,
 }
 
 impl LaunchPlan {
@@ -178,20 +185,83 @@ impl LaunchPlan {
         self.prompt_file.is_some() || self.reply_file.is_some()
     }
 
-    /// Creates `<temp_cwd>/.cfg` with mode `0o700` on Unix if `config_dir` is `Some`.
+    /// Creates isolated home/XDG/config directories (mode `0o700` on Unix) and minimal config
+    /// files (mode `0o600`, `create_new(true)`) inside `temp_cwd`, refusing symlinks.
     pub(crate) fn prepare_config_dir(&self) -> std::io::Result<Option<&Path>> {
-        let Some(dir) = self.config_dir.as_deref() else {
+        use std::io::Write;
+
+        let make_private_dir = |dir: &Path| -> std::io::Result<()> {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(dir)
+        };
+
+        for dir in &self.isolated_home_dirs {
+            make_private_dir(dir)?;
+        }
+
+        let Some(cfg_root) = self.config_dir.as_deref() else {
+            if !self.config_files.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "config_files specified without config_dir",
+                ));
+            }
             return Ok(None);
         };
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+        make_private_dir(cfg_root)?;
+
+        for (path, bytes) in &self.config_files {
+            let rel = path.strip_prefix(cfg_root).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "config file {} escapes config_dir {}",
+                        path.display(),
+                        cfg_root.display()
+                    ),
+                )
+            })?;
+            if let Some(parent_rel) = rel.parent() {
+                let mut cur = cfg_root.to_path_buf();
+                for comp in parent_rel.components() {
+                    cur.push(comp);
+                    match make_private_dir(&cur) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let meta = std::fs::symlink_metadata(&cur)?;
+                            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::AlreadyExists,
+                                    format!(
+                                        "config parent {} is not a real directory",
+                                        cur.display()
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(path)?;
+            file.write_all(bytes)?;
+            file.flush()?;
         }
-        builder.create(dir)?;
-        Ok(Some(dir))
+
+        Ok(Some(cfg_root))
     }
 
     /// Creates `<scratch>/prompt.txt` with `create_new(true)` and mode `0o600` on Unix if
@@ -253,26 +323,56 @@ pub(crate) fn plan_launch(
         }
     }
 
-    let (cwd, env_plan, mode_args, config_dir): (PathBuf, EnvPlan, Vec<String>, Option<PathBuf>) =
+    let (cwd, env_plan, mode_args, config_dir, isolated_home_dirs, config_files) =
         match inputs.isolation {
             WakeIsolation::SameOwner { cwd } => (
                 cwd.to_path_buf(),
                 env::same_owner_env(inputs.child_path, &profile.session_marker_env),
                 profile.same_owner_args.clone(),
                 None,
+                Vec::new(),
+                Vec::new(),
             ),
             WakeIsolation::CrossOwnerTextOnly { spec, temp_cwd } => {
                 if profile.foreign_text_only != Some(spec) {
                     return Err(PlanError::UnsupportedCrossOwner);
                 }
+                let isolated_home_dirs = if spec.isolate_home {
+                    vec![temp_cwd.join(".home"), temp_cwd.join(".xdg")]
+                } else {
+                    Vec::new()
+                };
+                let needs_cfg = spec.config_dir_env.is_some()
+                    || !spec.config_files.is_empty()
+                    || !spec.config_path_flags.is_empty()
+                    || !spec.config_file_env.is_empty();
+                let cfg_root = needs_cfg.then(|| temp_cwd.join(".cfg"));
+                let mut config_files = Vec::with_capacity(spec.config_files.len());
+                if let Some(ref root) = cfg_root {
+                    for file in spec.config_files {
+                        let rel = env::validate_safe_rel_path(file.rel_path)?;
+                        config_files.push((root.join(rel), file.contents.as_bytes().to_vec()));
+                    }
+                }
+                let mut mode_args: Vec<String> = spec
+                    .tools_off_flags
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                if let Some(ref root) = cfg_root {
+                    for flag_entry in spec.config_path_flags {
+                        let rel = env::validate_safe_rel_path(flag_entry.rel_path)?;
+                        mode_args.push(flag_entry.flag.to_string());
+                        mode_args.push(root.join(rel).to_string_lossy().into_owned());
+                    }
+                }
                 (
                     temp_cwd.to_path_buf(),
                     env::cross_owner_env(spec, inputs.child_path, temp_cwd, env_lookup)?,
-                    spec.tools_off_flags
-                        .iter()
-                        .map(|s| (*s).to_string())
-                        .collect(),
-                    spec.config_dir_env.map(|_| temp_cwd.join(".cfg")),
+                    mode_args,
+                    cfg_root,
+                    isolated_home_dirs,
+                    config_files,
                 )
             }
         };
@@ -340,5 +440,7 @@ pub(crate) fn plan_launch(
         reply_source: profile.reply.clone(),
         reply_file,
         config_dir,
+        isolated_home_dirs,
+        config_files,
     })
 }

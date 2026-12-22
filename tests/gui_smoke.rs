@@ -2783,6 +2783,16 @@ fn gui_push_events_replace_setinterval_polling() {
   ctx.handleWsMsg({type:'system.upgrade_state',data:{}});
   flushTimers();
   assert.equal(calls.pollDash,1,'system.upgrade_state on home refreshes pollDash');
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'harness.foreign_wake_blocked',data:{}});
+  flushTimers();
+  assert.equal(calls.pollDash,1,'harness.foreign_wake_blocked refreshes home dashboard');
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'harness.foreign_wake_unblocked',data:{}});
+  flushTimers();
+  assert.equal(calls.pollDash,1,'harness.foreign_wake_unblocked refreshes home dashboard');
 
   // 5. presence.* events refresh contacts, machines, and active home/network/presence views.
   reset();

@@ -299,6 +299,7 @@ pub(super) async fn events_sse(
     let emit_marker = params.backfill.is_some();
     let mut backfill_dm_requests = Vec::new();
     let mut backfill_join_requests = Vec::new();
+    let mut backfill_grant_data_changes = Vec::new();
     if let Some(limit) = params.backfill {
         if limit > 0 {
             let store = Arc::clone(&state.dm_requests);
@@ -318,6 +319,10 @@ pub(super) async fn events_sse(
             }
             backfill_join_requests =
                 pending_group_join_requests_for_actor(&state, durable_owner, None, limit).await;
+            if durable_owner {
+                backfill_grant_data_changes =
+                    super::data_read::active_grant_data_changes_for_backfill(&state, limit).await;
+            }
         }
     }
 
@@ -326,6 +331,7 @@ pub(super) async fn events_sse(
             std::collections::HashSet::new();
         let mut seen_join_requests: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
+        let mut grant_data_gate = super::data_read::GrantDataReplayGate::new(true);
         let mut dm_req_open = true;
 
         for summary in backfill_dm_requests {
@@ -346,6 +352,18 @@ pub(super) async fn events_sse(
             let data = serde_json::to_string(&event).unwrap_or_default();
             yield Ok(Event::default().event(GROUP_JOIN_REQUEST_EVENT).data(data));
         }
+        for ev in backfill_grant_data_changes {
+            grant_data_gate.admit(&ev);
+            let event = SseEvent {
+                event_type: super::data_read::GRANT_DATA_CHANGED_EVENT.to_string(),
+                data: serde_json::to_value(&ev).unwrap_or_default(),
+            };
+            let data = serde_json::to_string(&event).unwrap_or_default();
+            yield Ok(Event::default()
+                .event(super::data_read::GRANT_DATA_CHANGED_EVENT)
+                .data(data));
+        }
+        grant_data_gate.finish_replay();
         if emit_marker {
             let live_event = SseEvent {
                 event_type: "live".to_string(),
@@ -390,6 +408,17 @@ pub(super) async fn events_sse(
                                 {
                                     continue;
                                 }
+                            } else if event.event_type == super::data_read::GRANT_DATA_CHANGED_EVENT {
+                                if !durable_owner || !grant_data_gate.admit_live(&event.data) {
+                                    continue;
+                                }
+                            } else if event.event_type == super::data_read::GRANT_DATA_RESYNC_EVENT {
+                                if durable_owner {
+                                    yield Ok(resync_sse_event(
+                                        super::data_read::GRANT_DATA_CHANGED_EVENT,
+                                    ));
+                                }
+                                continue;
                             }
                             let Some(event) = filter_group_lifecycle_event_for_actor(
                                 &state,
@@ -411,6 +440,11 @@ pub(super) async fn events_sse(
                             tracing::warn!(skipped, "[6/6 x0xd] SSE client lagged behind broadcast stream");
                             yield Ok(resync_sse_event(DIRECT_REQUEST_EVENT));
                             yield Ok(resync_sse_event(GROUP_JOIN_REQUEST_EVENT));
+                            if durable_owner {
+                                yield Ok(resync_sse_event(
+                                    super::data_read::GRANT_DATA_CHANGED_EVENT,
+                                ));
+                            }
                             yield Ok(resync_sse_event("direct_send"));
                             yield Ok(resync_sse_event(GROUP_LIFECYCLE_STREAM));
                             let (_, status) =
