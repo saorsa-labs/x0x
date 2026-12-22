@@ -159,13 +159,8 @@ pub(super) async fn events_sse(
     let mut dm_req_rx = state.dm_requests.subscribe();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
 
-    let initial_revocation_hold = {
-        let set = state.agent.revocation_set();
-        let guard = set.read().await;
-        guard
-            .revocation_resync_required()
-            .then(|| guard.revocation_status_sentence())
-    };
+    let (initial_revocation_hold, initial_revocation_status) =
+        super::push_bridges::current_revocation_status(&state).await;
 
     let emit_marker = params.backfill.is_some();
     let mut backfill_dm_requests = Vec::new();
@@ -225,14 +220,9 @@ pub(super) async fn events_sse(
             let data = serde_json::to_string(&live_event).unwrap_or_default();
             yield Ok(Event::default().event("live").data(data));
         }
-        let mut last_revocation_status: Option<serde_json::Value> = None;
-        if let Some(sentence) = initial_revocation_hold {
-            let payload = super::push_bridges::revocation_status_event_data(true, Some(sentence));
-            last_revocation_status = Some(payload.clone());
-            let ev = SseEvent {
-                event_type: super::push_bridges::SYSTEM_REVOCATION_STATUS_EVENT.to_string(),
-                data: payload,
-            };
+        let mut last_revocation_status = initial_revocation_status;
+        if initial_revocation_hold {
+            let ev = super::push_bridges::revocation_status_event(last_revocation_status.clone());
             let data = serde_json::to_string(&ev).unwrap_or_default();
             yield Ok(Event::default()
                 .event(super::push_bridges::SYSTEM_REVOCATION_STATUS_EVENT)
@@ -249,10 +239,10 @@ pub(super) async fn events_sse(
                     match result {
                         Ok(event) => {
                             if event.event_type == super::push_bridges::SYSTEM_REVOCATION_STATUS_EVENT {
-                                if last_revocation_status.as_ref() == Some(&event.data) {
+                                if last_revocation_status == event.data {
                                     continue;
                                 }
-                                last_revocation_status = Some(event.data.clone());
+                                last_revocation_status = event.data.clone();
                             }
                             if event.event_type == GROUP_JOIN_REQUEST_EVENT {
                                 let gid = event.data.get("group_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -277,6 +267,16 @@ pub(super) async fn events_sse(
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] SSE client lagged behind broadcast stream");
                             yield Ok(resync_sse_event(GROUP_JOIN_REQUEST_EVENT));
+                            let (_, status) =
+                                super::push_bridges::current_revocation_status(&state).await;
+                            if status != last_revocation_status {
+                                last_revocation_status = status.clone();
+                                let ev = super::push_bridges::revocation_status_event(status);
+                                let data = serde_json::to_string(&ev).unwrap_or_default();
+                                yield Ok(Event::default()
+                                    .event(super::push_bridges::SYSTEM_REVOCATION_STATUS_EVENT)
+                                    .data(data));
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }

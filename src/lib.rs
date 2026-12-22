@@ -4951,28 +4951,26 @@ async fn apply_legacy_revocation_records_notifying(
                     );
                 }
                 revocation::RevokedSubject::Machine(machine_id) => {
-                    let removed_machine = machine_cache.write().await.remove(machine_id);
-                    let mut evicted_agents = Vec::new();
+                    {
+                        let mut machines = machine_cache.write().await;
+                        if machines.remove(machine_id).is_some() {
+                            if let Some(tx) = discovery_events {
+                                let _ = tx.send(DiscoveryCacheEvent::MachineRemoved {
+                                    machine_id: *machine_id,
+                                });
+                            }
+                        }
+                    }
                     discovery_cache.write().await.retain(|id, agent| {
                         let keep = agent.machine_id != *machine_id;
-                        if !keep && discovery_events.is_some() {
-                            evicted_agents.push(*id);
-                        }
-                        keep
-                    });
-                    if let Some(tx) = discovery_events {
-                        if removed_machine.is_some() {
-                            let _ = tx.send(DiscoveryCacheEvent::MachineRemoved {
-                                machine_id: *machine_id,
-                            });
-                        }
-                        for agent_id in evicted_agents {
+                        if let (false, Some(tx)) = (keep, discovery_events) {
                             let _ = tx.send(DiscoveryCacheEvent::AgentRemoved {
-                                agent_id,
+                                agent_id: *id,
                                 reason: "revoked",
                             });
                         }
-                    }
+                        keep
+                    });
                     tracing::info!(
                         machine = %hex::encode(machine_id.as_bytes()),
                         "evicted revoked machine (received via gossip)"
@@ -6245,7 +6243,8 @@ async fn upsert_discovered_agent_notifying(
         .is_some()
         .then(|| cache.get(&agent_id).cloned())
         .flatten();
-    drop(cache);
+    // Send under the cache lock: a removal that follows this upsert must also
+    // follow it in the event stream.
     if let Some(tx) = discovery_events {
         if let Some(stalest) = evicted_agent {
             let _ = tx.send(DiscoveryCacheEvent::AgentRemoved {
@@ -6536,7 +6535,6 @@ async fn upsert_discovered_machine_notifying(
         .is_some()
         .then(|| cache.get(&machine_id).cloned())
         .flatten();
-    drop(cache);
     if let (Some(tx), Some(entry)) = (discovery_events, snapshot) {
         let _ = tx.send(DiscoveryCacheEvent::MachineUpserted(Box::new(entry)));
     }
@@ -13644,36 +13642,29 @@ impl Agent {
         loop {
             tokio::time::sleep(interval).await;
             let cutoff = Self::unix_timestamp_secs().saturating_sub(ttl_secs);
-            let mut expired_agents = Vec::new();
             {
                 let mut c = identity_cache.write().await;
                 c.retain(|id, a| {
                     let keep = a.last_seen >= cutoff;
                     if !keep {
-                        expired_agents.push(*id);
+                        let _ = discovery_events.send(DiscoveryCacheEvent::AgentRemoved {
+                            agent_id: *id,
+                            reason: "ttl_expired",
+                        });
                     }
                     keep
                 });
             }
-            for agent_id in expired_agents {
-                let _ = discovery_events.send(DiscoveryCacheEvent::AgentRemoved {
-                    agent_id,
-                    reason: "ttl_expired",
-                });
-            }
-            let mut expired_machines = Vec::new();
             {
                 let mut c = machine_cache.write().await;
                 c.retain(|id, m| {
                     let keep = m.last_seen >= cutoff;
                     if !keep {
-                        expired_machines.push(*id);
+                        let _ = discovery_events
+                            .send(DiscoveryCacheEvent::MachineRemoved { machine_id: *id });
                     }
                     keep
                 });
-            }
-            for machine_id in expired_machines {
-                let _ = discovery_events.send(DiscoveryCacheEvent::MachineRemoved { machine_id });
             }
             // User cache
             {
@@ -24595,27 +24586,26 @@ impl Agent {
                 let revoked_machine = {
                     let mut cache = self.identity_discovery_cache.write().await;
                     let m = cache.remove(agent_id).map(|entry| entry.machine_id);
+                    if m.is_some() {
+                        let _ = self
+                            .discovery_event_tx
+                            .send(DiscoveryCacheEvent::AgentRemoved {
+                                agent_id: *agent_id,
+                                reason: "revoked",
+                            });
+                    }
                     drop(cache);
                     m
                 };
-                if revoked_machine.is_some() {
-                    let _ = self
-                        .discovery_event_tx
-                        .send(DiscoveryCacheEvent::AgentRemoved {
-                            agent_id: *agent_id,
-                            reason: "revoked",
-                        });
-                }
                 if let Some(machine_id) = revoked_machine {
                     // Also evict the linked machine so it cannot be dialed.
                     let mut mcache = self.machine_discovery_cache.write().await;
-                    let removed_machine = mcache.remove(&machine_id).is_some();
-                    drop(mcache);
-                    if removed_machine {
+                    if mcache.remove(&machine_id).is_some() {
                         let _ = self
                             .discovery_event_tx
                             .send(DiscoveryCacheEvent::MachineRemoved { machine_id });
                     }
+                    drop(mcache);
                     // Suppress redial and tear down any live connection to the
                     // revoked machine (final review P1: never redial
                     // revocation). disconnect_with_reason records the tombstone
@@ -24649,34 +24639,29 @@ impl Agent {
             }
             revocation::RevokedSubject::Machine(machine_id) => {
                 let mut mcache = self.machine_discovery_cache.write().await;
-                let removed_machine = mcache.remove(machine_id).is_some();
-                drop(mcache);
-                if removed_machine {
+                if mcache.remove(machine_id).is_some() {
                     let _ = self
                         .discovery_event_tx
                         .send(DiscoveryCacheEvent::MachineRemoved {
                             machine_id: *machine_id,
                         });
                 }
+                drop(mcache);
                 // Also evict any agents linked to this machine.
-                let mut evicted_agents = Vec::new();
                 let mut cache = self.identity_discovery_cache.write().await;
                 cache.retain(|id, agent| {
                     let keep = agent.machine_id != *machine_id;
                     if !keep {
-                        evicted_agents.push(*id);
+                        let _ = self
+                            .discovery_event_tx
+                            .send(DiscoveryCacheEvent::AgentRemoved {
+                                agent_id: *id,
+                                reason: "revoked",
+                            });
                     }
                     keep
                 });
                 drop(cache);
-                for agent_id in evicted_agents {
-                    let _ = self
-                        .discovery_event_tx
-                        .send(DiscoveryCacheEvent::AgentRemoved {
-                            agent_id,
-                            reason: "revoked",
-                        });
-                }
                 // Suppress redial and tear down any live connection (final
                 // review P1: never redial revocation). The tombstone is set
                 // inside disconnect_with_reason regardless of connect state.
@@ -24807,31 +24792,42 @@ impl Agent {
 
     /// Find an agent by ID, returning its known addresses.
     ///
-    /// Performs a three-stage lookup:
-    /// 1. **Cache hit** — return addresses immediately if the agent has already
-    ///    been discovered.
-    /// 2. **Shard subscription** — subscribe to the agent's identity shard topic
-    ///    and wait up to 5 seconds for a heartbeat announcement.
-    /// 3. **Rendezvous** — subscribe to the agent's rendezvous shard topic and
-    ///    wait up to 5 seconds for a `ProviderSummary` advertisement.  This
-    ///    works even when the two agents are on different gossip overlay clusters.
+    /// [`Self::find_agent_with_timeout`] with a 10-second budget: a cache hit
+    /// returns at once, the agent's identity shard is watched for the whole
+    /// budget, and the rendezvous lookup joins it after 5 seconds.
     ///
-    /// Returns `None` if the agent is not found within the combined deadline.
+    /// Returns `None` if the agent is not found within the budget.
     ///
     /// # Errors
     ///
-    /// Returns an error if the gossip runtime is not initialized.
+    /// Without a gossip runtime there is nothing to search, so a cache miss
+    /// returns an error immediately instead of waiting.
     pub async fn find_agent(
         &self,
         agent_id: identity::AgentId,
     ) -> error::Result<Option<Vec<std::net::SocketAddr>>> {
-        self.find_agent_with_timeout(agent_id, std::time::Duration::from_secs(10))
-            .await
+        let timeout = if self.gossip_runtime.is_some() {
+            std::time::Duration::from_secs(10)
+        } else {
+            std::time::Duration::ZERO
+        };
+        self.find_agent_with_timeout(agent_id, timeout).await
     }
 
-    /// Bounded reactive lookup for `agent_id`: subscribes to discovery events
-    /// before reading the cache to close the race, then runs active shard and
-    /// rendezvous subscriptions concurrently against live discovery arrivals.
+    /// Bounded reactive lookup for `agent_id`.
+    ///
+    /// Subscribes to discovery events before reading the cache, so an arrival
+    /// between the two is not lost. On a miss it watches discovery events and
+    /// the agent's identity shard topic for the whole of `timeout`. The
+    /// rendezvous lookup starts after half the budget, but never later than
+    /// 5 seconds, and then runs alongside them.
+    ///
+    /// Without a gossip runtime only local discovery events are watched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `timeout` is zero, the agent is not cached and the
+    /// identity listener cannot start, or if the rendezvous lookup fails.
     pub async fn find_agent_with_timeout(
         &self,
         agent_id: identity::AgentId,
@@ -24885,15 +24881,9 @@ impl Agent {
         };
         listener_res?;
 
-        let (stage2_dur, stage3_dur) = if timeout >= std::time::Duration::from_secs(2) {
-            let half = std::time::Duration::from_millis(
-                u64::try_from(timeout.as_millis() / 2).unwrap_or(5_000),
-            );
-            (half, timeout.saturating_sub(half))
-        } else {
-            (timeout, std::time::Duration::ZERO)
-        };
-
+        let deadline = tokio::time::Instant::now() + timeout;
+        let rendezvous_delay = (timeout / 2).min(std::time::Duration::from_secs(5));
+        let rendezvous_secs = (timeout - rendezvous_delay).as_secs().saturating_add(1);
         let shard_topic = shard_topic_for_agent(&agent_id);
         let mut sub = runtime.pubsub().subscribe(shard_topic).await;
         let cache = std::sync::Arc::clone(&self.identity_discovery_cache);
@@ -24902,201 +24892,186 @@ impl Agent {
             .network
             .as_ref()
             .is_some_and(|network| allow_local_discovery_addresses(network.config()));
-        let deadline = tokio::time::Instant::now() + stage2_dur;
-
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            let sleep = tokio::time::sleep_until(deadline);
-            tokio::select! {
-                () = self.shutdown_token.cancelled() => return Ok(None),
-                ev = discovery_rx.recv() => {
-                    match ev {
-                        Ok(DiscoveryCacheEvent::AgentUpserted(entry)) if entry.agent_id == agent_id => {
-                            return Ok(Some(entry.addresses));
-                        }
-                        Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if let Some(addrs) = cache
-                                .read()
-                                .await
-                                .get(&agent_id)
-                                .map(|e| e.addresses.clone())
-                            {
-                                return Ok(Some(addrs));
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
+        let watch_shard = async {
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(None);
                 }
-                Some(msg) = sub.recv() => {
-                    if let Ok(ann) = deserialize_identity_announcement(&msg.payload) {
-                        // ADR 0115 §1: only class A or B may write the cache,
-                        // and only past the identity listener's gates
-                        // (timestamp, trust, revocation, ADR-0043 pairing,
-                        // certificate expiry).
-                        let class = if ann.verify().is_ok() && ann.agent_id == agent_id {
-                            identity_authority::classify_announcement(
-                                &msg,
-                                &ann,
-                                &self.revocation_set,
-                                &self.authenticated_machine_bindings,
-                                self.peer_evidence(),
-                            )
-                            .await
-                        } else {
-                            identity_authority::AnnouncementClass::Unauthenticated
-                        };
-                        if class.grants_authority()
-                            && self.shard_announcement_passes_listener_gates(&ann).await
-                        {
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map_or(0, |d| d.as_secs());
-                            let filtered = filter_discovery_announcement_addrs(
-                                ann.addresses.iter().copied(),
-                                allow_local_scope,
-                            );
-                            let addrs = filtered.clone();
-                            let cert_not_after =
-                                ann.agent_certificate.as_ref().and_then(|c| c.not_after());
-                            let cert_digest = ann.agent_certificate.as_ref().map(|_| {
-                                announce_v3::cert_digest(&ann.user_id, &ann.agent_certificate)
-                            });
-                            let discovered_agent = DiscoveredAgent {
-                                agent_id: ann.agent_id,
-                                machine_id: ann.machine_id,
-                                user_id: ann.user_id,
-                                addresses: filtered,
-                                announced_at: ann.announced_at,
-                                last_seen: now,
-                                machine_public_key: ann.machine_public_key.clone(),
-                                nat_type: ann.nat_type.clone(),
-                                can_receive_direct: ann.can_receive_direct,
-                                is_relay: ann.is_relay,
-                                is_coordinator: ann.is_coordinator,
-                                reachable_via: ann.reachable_via.clone(),
-                                relay_candidates: ann.relay_candidates.clone(),
-                                cert_not_after,
-                                agent_certificate: ann.agent_certificate.clone(),
-                                agent_public_key: ann.agent_public_key.clone(),
-                                self_name: ann.self_name.clone(),
-                                cert_digest,
+                let sleep = tokio::time::sleep_until(deadline);
+                tokio::select! {
+                    () = self.shutdown_token.cancelled() => return Ok(None),
+                    ev = discovery_rx.recv() => {
+                        match ev {
+                            Ok(DiscoveryCacheEvent::AgentUpserted(entry)) if entry.agent_id == agent_id => {
+                                return Ok(Some(entry.addresses));
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(addrs) = cache
+                                    .read()
+                                    .await
+                                    .get(&agent_id)
+                                    .map(|e| e.addresses.clone())
+                                {
+                                    return Ok(Some(addrs));
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(None),
+                        }
+                    }
+                    Some(msg) = sub.recv() => {
+                        if let Ok(ann) = deserialize_identity_announcement(&msg.payload) {
+                            // ADR 0115 §1: only class A or B may write the cache,
+                            // and only past the identity listener's gates
+                            // (timestamp, trust, revocation, ADR-0043 pairing,
+                            // certificate expiry).
+                            let class = if ann.verify().is_ok() && ann.agent_id == agent_id {
+                                identity_authority::classify_announcement(
+                                    &msg,
+                                    &ann,
+                                    &self.revocation_set,
+                                    &self.authenticated_machine_bindings,
+                                    self.peer_evidence(),
+                                )
+                                .await
+                            } else {
+                                identity_authority::AnnouncementClass::Unauthenticated
                             };
-                            upsert_discovered_machine_from_agent_notifying(
-                                &machine_cache,
-                                Some(&self.discovery_event_tx),
-                                &discovered_agent,
-                            )
-                            .await;
-                            // ADR 0115 §3: an agent-authenticated
-                            // shard beat, past the listener's gates above,
-                            // records the announced binding and its digest,
-                            // so a shard-only subject keeps issuer-revocation
-                            // provenance. The store registration comes before
-                            // the discovery merge (x0x #1150 r7f).
-                            if class == identity_authority::AnnouncementClass::AgentAuthenticated {
-                                record_announced_machine_binding(
-                                    &self.announced_machine_bindings,
-                                    Some(&self.announce_blob_cache),
-                                    ann.agent_id,
-                                    ann.machine_id,
-                                    ann.announced_at,
-                                    cert_digest,
+                            if class.grants_authority()
+                                && self.shard_announcement_passes_listener_gates(&ann).await
+                            {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_secs());
+                                let filtered = filter_discovery_announcement_addrs(
+                                    ann.addresses.iter().copied(),
+                                    allow_local_scope,
+                                );
+                                let addrs = filtered.clone();
+                                let cert_not_after =
+                                    ann.agent_certificate.as_ref().and_then(|c| c.not_after());
+                                let cert_digest = ann.agent_certificate.as_ref().map(|_| {
+                                    announce_v3::cert_digest(&ann.user_id, &ann.agent_certificate)
+                                });
+                                let discovered_agent = DiscoveredAgent {
+                                    agent_id: ann.agent_id,
+                                    machine_id: ann.machine_id,
+                                    user_id: ann.user_id,
+                                    addresses: filtered,
+                                    announced_at: ann.announced_at,
+                                    last_seen: now,
+                                    machine_public_key: ann.machine_public_key.clone(),
+                                    nat_type: ann.nat_type.clone(),
+                                    can_receive_direct: ann.can_receive_direct,
+                                    is_relay: ann.is_relay,
+                                    is_coordinator: ann.is_coordinator,
+                                    reachable_via: ann.reachable_via.clone(),
+                                    relay_candidates: ann.relay_candidates.clone(),
                                     cert_not_after,
+                                    agent_certificate: ann.agent_certificate.clone(),
+                                    agent_public_key: ann.agent_public_key.clone(),
+                                    self_name: ann.self_name.clone(),
+                                    cert_digest,
+                                };
+                                upsert_discovered_machine_from_agent_notifying(
+                                    &machine_cache,
+                                    Some(&self.discovery_event_tx),
+                                    &discovered_agent,
                                 )
                                 .await;
-                            }
-                            if upsert_discovered_agent_notifying(
-                                &cache,
-                                &self.verified_cert_tx,
-                                Some(&self.discovery_event_tx),
-                                discovered_agent,
-                            )
-                            .await
-                            {
-                                self.stream_reauth.notify_one();
-                            }
-                            return Ok(Some(addrs));
-                        }
-                    }
-                }
-                _ = sleep => break,
-            }
-        }
-
-        if stage3_dur.is_zero() {
-            return Ok(None);
-        }
-
-        let rdv_secs = stage3_dur.as_secs().max(1);
-        let stage3_deadline = tokio::time::Instant::now() + stage3_dur;
-        let rdv_fut = self.find_agent_rendezvous(agent_id, rdv_secs);
-        tokio::pin!(rdv_fut);
-        let found_rdv = loop {
-            let sleep = tokio::time::sleep_until(stage3_deadline);
-            tokio::select! {
-                () = self.shutdown_token.cancelled() => return Ok(None),
-                _ = sleep => break None,
-                res = &mut rdv_fut => break res?,
-                ev = discovery_rx.recv() => {
-                    match ev {
-                        Ok(DiscoveryCacheEvent::AgentUpserted(entry)) if entry.agent_id == agent_id => {
-                            return Ok(Some(entry.addresses));
-                        }
-                        Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if let Some(addrs) = cache
-                                .read()
+                                // ADR 0115 §3: an agent-authenticated
+                                // shard beat, past the listener's gates above,
+                                // records the announced binding and its digest,
+                                // so a shard-only subject keeps issuer-revocation
+                                // provenance. The store registration comes before
+                                // the discovery merge (x0x #1150 r7f).
+                                if class == identity_authority::AnnouncementClass::AgentAuthenticated {
+                                    record_announced_machine_binding(
+                                        &self.announced_machine_bindings,
+                                        Some(&self.announce_blob_cache),
+                                        ann.agent_id,
+                                        ann.machine_id,
+                                        ann.announced_at,
+                                        cert_digest,
+                                        cert_not_after,
+                                    )
+                                    .await;
+                                }
+                                if upsert_discovered_agent_notifying(
+                                    &cache,
+                                    &self.verified_cert_tx,
+                                    Some(&self.discovery_event_tx),
+                                    discovered_agent,
+                                )
                                 .await
-                                .get(&agent_id)
-                                .map(|e| e.addresses.clone())
-                            {
+                                {
+                                    self.stream_reauth.notify_one();
+                                }
                                 return Ok(Some(addrs));
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                    }
+                    _ = sleep => return Ok(None),
+                }
+            }
+        };
+        let rendezvous = async {
+            tokio::time::sleep(rendezvous_delay).await;
+            self.find_agent_rendezvous(agent_id, rendezvous_secs).await
+        };
+
+        // Both futures take the discovery cache lock. Poll them only side by
+        // side, and drop both before the upsert below: an unpolled future
+        // queued on that lock would block it for the whole daemon.
+        let addrs = {
+            tokio::pin!(watch_shard);
+            tokio::pin!(rendezvous);
+            let mut rendezvous_done = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut watch_shard => return res,
+                    res = &mut rendezvous, if !rendezvous_done => {
+                        rendezvous_done = true;
+                        if let Some(addrs) = res? {
+                            break addrs;
+                        }
                     }
                 }
             }
         };
-        if let Some(addrs) = found_rdv {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            upsert_discovered_agent_notifying(
-                &cache,
-                &self.verified_cert_tx,
-                Some(&self.discovery_event_tx),
-                DiscoveredAgent {
-                    self_name: None,
-                    agent_id,
-                    machine_id: identity::MachineId([0u8; 32]),
-                    user_id: None,
-                    addresses: addrs.clone(),
-                    // ADR 0115 §1: an unsigned rendezvous hint never
-                    // out-ranks a signed beat. Liveness reads `last_seen`.
-                    announced_at: 0,
-                    last_seen: now,
-                    machine_public_key: Vec::new(),
-                    nat_type: None,
-                    can_receive_direct: None,
-                    is_relay: None,
-                    is_coordinator: None,
-                    reachable_via: Vec::new(),
-                    relay_candidates: Vec::new(),
-                    cert_not_after: None,
-                    agent_certificate: None,
-                    agent_public_key: Vec::new(),
-                    cert_digest: None,
-                },
-            )
-            .await;
-            return Ok(Some(addrs));
-        }
-
-        Ok(None)
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        upsert_discovered_agent_notifying(
+            &cache,
+            &self.verified_cert_tx,
+            Some(&self.discovery_event_tx),
+            DiscoveredAgent {
+                self_name: None,
+                agent_id,
+                machine_id: identity::MachineId([0u8; 32]),
+                user_id: None,
+                addresses: addrs.clone(),
+                // ADR 0115 §1: an unsigned rendezvous hint never
+                // out-ranks a signed beat. Liveness reads `last_seen`.
+                announced_at: 0,
+                last_seen: now,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: None,
+                agent_certificate: None,
+                agent_public_key: Vec::new(),
+                cert_digest: None,
+            },
+        )
+        .await;
+        Ok(Some(addrs))
     }
 
     /// Find a machine by ID and return its current endpoint record.

@@ -666,7 +666,6 @@ pub(in crate::server) async fn connect_agent(
     let wait_budget = req.wait_secs.filter(|&s| s > 0).map(|secs| {
         std::time::Duration::from_secs(secs.min(super::discovery::MAX_DISCOVERY_WAIT_SECS))
     });
-    let mut discovery_rx = wait_budget.map(|_| state.agent.subscribe_discovery_events());
     let wait_deadline = wait_budget.map(|d| tokio::time::Instant::now() + d);
 
     if let Some(budget) = wait_budget {
@@ -674,6 +673,9 @@ pub(in crate::server) async fn connect_agent(
     }
 
     loop {
+        // Subscribe per attempt: an older arrival is already in the cache that
+        // this attempt reads, so it must not trigger a redundant retry.
+        let mut discovery_rx = wait_deadline.map(|_| state.agent.subscribe_discovery_events());
         let connect_result = tokio::time::timeout(
             std::time::Duration::from_secs(60),
             state.agent.connect_to_agent(&agent_id),
@@ -682,8 +684,9 @@ pub(in crate::server) async fn connect_agent(
 
         let retryable_outcome = matches!(
             &connect_result,
-            Ok(Ok(x0x::connectivity::ConnectOutcome::NotFound
-                | x0x::connectivity::ConnectOutcome::Unreachable,))
+            Err(_)
+                | Ok(Ok(x0x::connectivity::ConnectOutcome::NotFound
+                    | x0x::connectivity::ConnectOutcome::Unreachable,))
         );
 
         if retryable_outcome {

@@ -51,7 +51,6 @@ pub(in crate::server) struct DiscoveredAgentsQuery {
     pub(in crate::server) unfiltered: bool,
 }
 
-pub(in crate::server) const DEFAULT_DISCOVERY_WAIT_SECS: u64 = 10;
 pub(in crate::server) const MAX_DISCOVERY_WAIT_SECS: u64 = 300;
 
 /// Query parameters for `GET /agents/discovered/:agent_id`.
@@ -65,6 +64,14 @@ pub(in crate::server) struct DiscoveredAgentQuery {
     /// Optional bounded reactive wait window in seconds (1..=300; 0 disables waiting).
     #[serde(default)]
     pub(in crate::server) wait_secs: Option<u64>,
+}
+
+/// Query parameters for `GET /machines/discovered/:machine_id`.
+#[derive(Deserialize, Default)]
+pub(in crate::server) struct DiscoveredMachineQuery {
+    /// Subscribe to the machine's shard and wait for an announcement.
+    #[serde(default)]
+    pub(in crate::server) wait: bool,
 }
 
 pub(in crate::server) fn discovered_agent_entry(
@@ -149,21 +156,18 @@ pub(in crate::server) async fn discovered_agent(
         }
     };
 
-    let wait_duration = match params.wait_secs {
+    let lookup = match params.wait_secs {
         Some(0) => None,
-        Some(secs) => Some(std::time::Duration::from_secs(
-            secs.min(MAX_DISCOVERY_WAIT_SECS),
-        )),
-        None if params.wait => Some(std::time::Duration::from_secs(DEFAULT_DISCOVERY_WAIT_SECS)),
+        Some(secs) => {
+            let budget = std::time::Duration::from_secs(secs.min(MAX_DISCOVERY_WAIT_SECS));
+            Some(state.agent.find_agent_with_timeout(agent_id, budget).await)
+        }
+        None if params.wait => Some(state.agent.find_agent(agent_id).await),
         None => None,
     };
 
-    if let Some(wait_budget) = wait_duration {
-        match state
-            .agent
-            .find_agent_with_timeout(agent_id, wait_budget)
-            .await
-        {
+    if let Some(result) = lookup {
+        match result {
             Ok(Some(addrs)) => {
                 // Return the full discovered_agent entry if available, else
                 // synthesise a minimal response from the address list.

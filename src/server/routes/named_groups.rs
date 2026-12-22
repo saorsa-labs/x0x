@@ -4921,11 +4921,8 @@ async fn publish_group_card_to_discovery_inner(
                 );
                 let is_subscribed = subscribed_shards.contains(*kind, *shard)
                     || active_shard_tasks.contains(&(*kind, *shard));
-                let changed = if signed_card.withdrawn {
-                    prior.is_some()
-                } else {
-                    prior.as_ref() != Some(&signed_card)
-                };
+                let changed =
+                    group_card_change_is_visible(prior.as_ref(), &signed_card, now_millis_u64());
                 if inserted && is_subscribed && changed {
                     notify_shards.push((*kind, *shard));
                 }
@@ -5596,6 +5593,29 @@ async fn respond_to_pull(
     }
 }
 
+/// Whether replacing `prior` with `card` is worth a `group.discovered` event.
+///
+/// A periodic re-sign changes only the timestamps and the signature, so it is
+/// not a change unless the cached card had already expired.
+pub(in crate::server) fn group_card_change_is_visible(
+    prior: Option<&x0x::groups::GroupCard>,
+    card: &x0x::groups::GroupCard,
+    now_ms: u64,
+) -> bool {
+    let Some(prior) = prior else {
+        return !card.withdrawn;
+    };
+    if card.withdrawn || prior.expiry_millis() < now_ms {
+        return true;
+    }
+    let mut resigned = prior.clone();
+    resigned.updated_at = card.updated_at;
+    resigned.issued_at = card.issued_at;
+    resigned.expires_at = card.expires_at;
+    resigned.signature.clone_from(&card.signature);
+    resigned != *card
+}
+
 fn emit_group_discovered_event(
     state: &AppState,
     kind: x0x::groups::ShardKind,
@@ -5696,11 +5716,7 @@ pub(in crate::server) async fn handle_directory_message(
                     false
                 }
             };
-            let changed = if card.withdrawn {
-                prior.is_some()
-            } else {
-                prior.as_ref() != Some(&*card)
-            };
+            let changed = group_card_change_is_visible(prior.as_ref(), &card, now_ms);
             if accepted {
                 if changed {
                     emit_group_discovered_event(state, kind, shard, &card);
