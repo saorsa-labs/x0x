@@ -130,6 +130,15 @@ pub fn format_dm_grant_followup_include_harnesses_line(
     )
 }
 
+/// The follow-up names `--include-harnesses`, so it is noise when that flag was
+/// just used and found nothing enrolled.
+fn should_print_include_harnesses_followup(
+    include_harnesses: bool,
+    granted_harness_count: usize,
+) -> bool {
+    !include_harnesses && granted_harness_count == 0
+}
+
 /// Copy-pasteable commands for the friend when one or more harnesses are
 /// included in a DM grant (human text output only).
 #[must_use]
@@ -431,7 +440,10 @@ async fn dm_with_io<R: BufRead, W: Write>(
                     ) {
                         println!("{cmds}");
                     }
-                } else {
+                } else if should_print_include_harnesses_followup(
+                    effective_include_harnesses,
+                    resolved_harnesses.len(),
+                ) {
                     println!(
                         "{}",
                         format_dm_grant_followup_include_harnesses_line(user, agent)
@@ -996,6 +1008,56 @@ fn read_json_arg(spec: &str) -> Result<serde_json::Value> {
 mod tests {
     use super::*;
 
+    /// `dm()` reads the real terminal and environment, so a test that calls it
+    /// can block on keyboard input when a human runs it. This fixes the context
+    /// and supplies a `y` that must never be consumed.
+    async fn dm_non_interactive(
+        client: &DaemonClient,
+        user: &str,
+        harnesses: &[String],
+        announce: bool,
+        include_harnesses: bool,
+    ) -> Result<()> {
+        let ctx = DmHarnessPromptContext {
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stderr_is_tty: false,
+            format: client.format(),
+            dumping_requests: client.dumping_requests(),
+            in_agent_session: false,
+            include_harnesses,
+            no_harnesses: false,
+            has_explicit_harnesses: !harnesses.is_empty(),
+        };
+        let mut prompt_out = Vec::new();
+        let result = dm_with_io(
+            client,
+            Some(user),
+            None,
+            None,
+            &[],
+            harnesses,
+            announce,
+            false,
+            include_harnesses,
+            false,
+            ctx,
+            std::io::Cursor::new(b"y\n"),
+            &mut prompt_out,
+        )
+        .await;
+        assert!(prompt_out.is_empty(), "non-interactive grant dm prompted");
+        result
+    }
+
+    #[test]
+    fn include_harnesses_followup_only_prints_when_the_flag_was_not_used() {
+        assert!(should_print_include_harnesses_followup(false, 0));
+        assert!(!should_print_include_harnesses_followup(true, 0));
+        assert!(!should_print_include_harnesses_followup(false, 1));
+        assert!(!should_print_include_harnesses_followup(true, 2));
+    }
+
     #[test]
     fn grant_json_literal_parses_and_garbage_is_rejected() {
         let v = read_json_arg(r#"{"agents":["aa"],"caps":["dm"],"ttl_secs":60}"#)
@@ -1280,7 +1342,7 @@ mod tests {
             DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).expect("client");
 
         let user_id = "aa".repeat(32);
-        dm(&client, Some(&user_id), None, None, &[], &[], true, false)
+        dm_non_interactive(&client, &user_id, &[], true, false)
             .await
             .expect("dm with announce");
         server.abort();
@@ -1338,7 +1400,7 @@ mod tests {
             DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).expect("client");
 
         let user_id = "aa".repeat(32);
-        let err = dm(&client, Some(&user_id), None, None, &[], &[], true, false)
+        let err = dm_non_interactive(&client, &user_id, &[], true, false)
             .await
             .expect_err("announce failure must abort before POST /grants");
         server.abort();
@@ -1443,18 +1505,9 @@ mod tests {
             "helper".to_string(),
             "claude".to_string(),
         ];
-        dm(
-            &client,
-            Some(&user_id),
-            None,
-            None,
-            &[],
-            &harnesses,
-            false,
-            false,
-        )
-        .await
-        .expect("dm with harnesses");
+        dm_non_interactive(&client, &user_id, &harnesses, false, false)
+            .await
+            .expect("dm with harnesses");
         server.abort();
 
         let entries = log.lock().expect("lock").clone();
@@ -1514,12 +1567,9 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).expect("client");
 
-        let err = dm(
+        let err = dm_non_interactive(
             &client,
-            Some(&"aa".repeat(32)),
-            None,
-            None,
-            &[],
+            &"aa".repeat(32),
             &["no-such-harness".to_string()],
             true,
             false,
@@ -1691,19 +1741,9 @@ mod tests {
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).expect("client");
 
         let user_id = "aa".repeat(32);
-        dm_with_include_harnesses(
-            &client,
-            Some(&user_id),
-            None,
-            None,
-            &[],
-            &[],
-            false,
-            false,
-            false,
-        )
-        .await
-        .expect("default dm grant");
+        dm_non_interactive(&client, &user_id, &[], false, false)
+            .await
+            .expect("default dm grant");
         server.abort();
 
         let entries = log.lock().expect("lock").clone();
@@ -1770,32 +1810,12 @@ mod tests {
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).expect("client");
 
         let user_id = "aa".repeat(32);
-        dm_with_include_harnesses(
-            &client,
-            Some(&user_id),
-            None,
-            None,
-            &[],
-            &[],
-            false,
-            false,
-            true,
-        )
-        .await
-        .expect("include all");
-        dm_with_include_harnesses(
-            &client,
-            Some(&user_id),
-            None,
-            None,
-            &[],
-            &["codex".to_string()],
-            false,
-            false,
-            true,
-        )
-        .await
-        .expect("include all plus explicit");
+        dm_non_interactive(&client, &user_id, &[], false, true)
+            .await
+            .expect("include all");
+        dm_non_interactive(&client, &user_id, &["codex".to_string()], false, true)
+            .await
+            .expect("include all plus explicit");
         server.abort();
 
         let entries = log.lock().expect("lock").clone();
@@ -1860,15 +1880,11 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).expect("client");
 
-        let err = dm_with_include_harnesses(
+        let err = dm_non_interactive(
             &client,
-            Some(&"aa".repeat(32)),
-            None,
-            None,
-            &[],
+            &"aa".repeat(32),
             &["bogus".to_string()],
             true,
-            false,
             true,
         )
         .await
@@ -2685,22 +2701,13 @@ mod tests {
 
         let user_id = "aa".repeat(32);
         // Daemon-only grant triggers best-effort GET /owner/harnesses for rider_excluded.
-        dm(&client, Some(&user_id), None, None, &[], &[], false, false)
+        dm_non_interactive(&client, &user_id, &[], false, false)
             .await
             .expect("daemon-only dm");
         // Harness grant fetches GET /agent to print exact daemon_id + sub_id command.
-        dm(
-            &client,
-            Some(&user_id),
-            None,
-            None,
-            &[],
-            &["claude".to_string()],
-            false,
-            false,
-        )
-        .await
-        .expect("harness dm");
+        dm_non_interactive(&client, &user_id, &["claude".to_string()], false, false)
+            .await
+            .expect("harness dm");
         server.abort();
 
         let entries = log.lock().expect("lock").clone();

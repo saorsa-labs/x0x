@@ -4799,7 +4799,27 @@ pub fn resolve_dm_target_with_directory(
     )
 }
 
+/// Load `aliases.json` only when `first_arg` could name an alias. Hex ids and
+/// `@<label>` never can, so a damaged file does not block them. For any other
+/// name a damaged file is an error: a skipped alias could send the message to a
+/// different harness with the same label.
+fn load_aliases_for_dm_target(
+    data_dir: &Path,
+    first_arg: &str,
+) -> Result<crate::cli::commands::alias::AliasStore> {
+    use crate::cli::commands::alias::AliasStore;
+    if is_hex64(first_arg) || first_arg.starts_with('@') {
+        return Ok(AliasStore::default());
+    }
+    AliasStore::load(data_dir).with_context(|| {
+        format!(
+            "cannot check whether {first_arg:?} is a local alias; use `@<label>` or 64-hex ids to send without aliases"
+        )
+    })
+}
+
 /// Resolve a `harness dm` target checking local aliases first, then `/rider/directory`.
+/// An alias without a harness id does not hide a directory label of the same name.
 pub fn resolve_dm_target_with_aliases_and_directory(
     aliases: &crate::cli::commands::alias::AliasStore,
     directory: &[serde_json::Value],
@@ -4848,6 +4868,7 @@ pub fn resolve_dm_target_with_aliases_and_directory(
         });
     }
 
+    let mut daemon_only_alias = None;
     if !is_hex64(first_arg) {
         if let Some(entry) = aliases.get(first_arg) {
             if let Some(sub_id) = &entry.harness_id {
@@ -4886,10 +4907,7 @@ pub fn resolve_dm_target_with_aliases_and_directory(
                     warning: None,
                 });
             }
-            bail!(
-                "local alias {first_arg:?} has no harness_id; pass `<64-hex target_sub_agent_id> <message>` or re-add with `x0x alias add {first_arg} {} --harness-id <sub_id>`",
-                entry.agent_id
-            );
+            daemon_only_alias = Some(entry);
         }
     }
 
@@ -4948,9 +4966,17 @@ pub fn resolve_dm_target_with_aliases_and_directory(
                 warning: None,
             })
         }
-        [] => bail!(
-            "unknown harness DM target {first_arg:?}: not found in local aliases (`x0x alias list`) or /rider/directory (check `x0x harness who` / `x0x harness list`, or pass `<64-hex daemon_agent_id> <64-hex target_sub_agent_id> <message>`)"
-        ),
+        [] => {
+            if let Some(entry) = daemon_only_alias {
+                bail!(
+                    "local alias {first_arg:?} has no harness_id and no harness in /rider/directory has that label; pass `<64-hex target_sub_agent_id> <message>` or replace it with `x0x alias remove {first_arg}` then `x0x alias add {first_arg} {} --harness-id <sub_id>`",
+                    entry.agent_id
+                );
+            }
+            bail!(
+                "unknown harness DM target {first_arg:?}: not found in local aliases (`x0x alias list`) or /rider/directory (check `x0x harness who` / `x0x harness list`, or pass `<64-hex daemon_agent_id> <64-hex target_sub_agent_id> <message>`)"
+            );
+        }
         many => {
             let mut choices: Vec<String> = many
                 .iter()
@@ -4996,7 +5022,7 @@ pub async fn dm(
     format: OutputFormat,
 ) -> Result<()> {
     let mut rc = RiderClient::open(instance, api_override, from_label)?;
-    let aliases = crate::cli::commands::alias::AliasStore::load(rc.data_dir())?;
+    let aliases = load_aliases_for_dm_target(rc.data_dir(), daemon_agent_id)?;
     let directory = rc
         .get_json("/rider/directory")
         .await
@@ -7624,12 +7650,51 @@ mod tests {
         assert!(err_ben.contains("has no harness_id"), "{err_ben}");
         assert!(err_ben.contains("--harness-id"), "{err_ben}");
 
+        // The same daemon-only alias does not hide a directory label.
+        let directory = [serde_json::json!({
+            "label": "ben",
+            "qualified_label": "ben@12345678",
+            "daemon_agent_id": "44".repeat(32),
+            "sub_agent_id": "55".repeat(32),
+            "machine_id": "12345678".to_string() + &"00".repeat(28),
+        })];
+        let r_label = resolve_dm_target_with_aliases_and_directory(
+            &aliases,
+            &directory,
+            "ben",
+            "hi",
+            &["there".into()],
+        )
+        .unwrap();
+        assert_eq!(r_label.daemon_agent_id, "44".repeat(32));
+        assert_eq!(r_label.target_sub_agent_id, "55".repeat(32));
+        assert_eq!(r_label.message, "hi there");
+        assert_eq!(r_label.resolved_label.as_deref(), Some("ben@12345678"));
+
         // Unknown alias includes `x0x alias list` hint.
         let err_unknown =
             resolve_dm_target_with_aliases_and_directory(&aliases, &[], "ghost@peer", "hi", &[])
                 .unwrap_err()
                 .to_string();
         assert!(err_unknown.contains("x0x alias list"), "{err_unknown}");
+    }
+
+    #[test]
+    fn corrupt_alias_file_only_blocks_dm_targets_that_could_be_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("aliases.json"), "{not json").unwrap();
+
+        for target in ["11".repeat(32), "@claude".to_string()] {
+            let store = load_aliases_for_dm_target(dir.path(), &target).unwrap();
+            assert!(store.aliases.is_empty());
+        }
+
+        let err = format!(
+            "{:#}",
+            load_aliases_for_dm_target(dir.path(), "claude").unwrap_err()
+        );
+        assert!(err.contains("aliases.json"), "{err}");
+        assert!(err.contains("@<label>"), "{err}");
     }
 
     #[test]

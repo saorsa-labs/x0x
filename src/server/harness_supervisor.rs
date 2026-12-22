@@ -1679,6 +1679,25 @@ struct HarnessRegistryFile {
     harnesses: BTreeMap<String, LocalHarnessEntry>,
 }
 
+/// `harnesses.json` bytes in the shape `HarnessRegistry::persist` writes, for
+/// tests of code that reads the file from outside the daemon.
+#[cfg(test)]
+pub(crate) fn registry_file_json_for_test(entries: &[serde_json::Value]) -> String {
+    let harnesses = entries
+        .iter()
+        .map(|entry| {
+            let entry: LocalHarnessEntry =
+                serde_json::from_value(entry.clone()).expect("valid registry entry");
+            (entry.label.clone(), entry)
+        })
+        .collect();
+    serde_json::to_string_pretty(&HarnessRegistryFile {
+        schema_version: HARNESS_REGISTRY_SCHEMA_VERSION,
+        harnesses,
+    })
+    .expect("serialize registry")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct InFlightWakeRecord {
     row_id: u64,

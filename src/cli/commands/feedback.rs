@@ -53,7 +53,9 @@ impl FeedbackSanitizer {
         text = text
             .split('\n')
             .map(|line| {
-                let inline = crate::server::harness_supervisor::redact_inline_secret_patterns(line);
+                let line = redact_multi_word_secrets(line);
+                let inline =
+                    crate::server::harness_supervisor::redact_inline_secret_patterns(&line);
                 let extra_inline = redact_extra_inline_tokens(&inline);
                 let assigned =
                     crate::server::harness_supervisor::redact_line_assignments(&extra_inline);
@@ -66,17 +68,18 @@ impl FeedbackSanitizer {
         redact_extra_base64_blobs(&text)
     }
 
-    /// Sanitize and bound one daemon log line (reducing JSON log lines to summary fields).
+    /// Sanitize and bound one daemon log line (reducing JSON log lines to summary
+    /// fields). Quoted spans are redacted: they carry message, payload and name text.
     #[must_use]
     pub fn sanitize_log_line(&self, line: &str) -> String {
         let trimmed = line.trim();
         let reduced = if trimmed.starts_with('{') {
             match serde_json::from_str::<serde_json::Value>(trimmed) {
                 Ok(value) => summarize_json_log(&value),
-                Err(_) => trimmed.to_string(),
+                Err(_) => crate::server::report::redact_quoted(trimmed),
             }
         } else {
-            trimmed.to_string()
+            crate::server::report::redact_quoted(trimmed)
         };
         truncate_chars(&self.sanitize(&reduced), MAX_LOG_LINE_CHARS)
     }
@@ -94,7 +97,7 @@ fn summarize_json_log(value: &serde_json::Value) -> String {
         field("timestamp"),
         field("level"),
         field("target"),
-        message
+        crate::server::report::redact_quoted(message)
     )
 }
 
@@ -352,6 +355,53 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
+/// Redact an unquoted `authorization`, `cookie` or `passphrase` value to the end
+/// of the line, because these values can contain spaces.
+fn redact_multi_word_secrets(line: &str) -> String {
+    const KEYS: &[&str] = &["authorization", "cookie", "passphrase"];
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_ident_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        let ident = line[start..i].to_ascii_lowercase().replace('-', "_");
+        if !KEYS
+            .iter()
+            .any(|k| ident == *k || ident.ends_with(&format!("_{k}")))
+        {
+            continue;
+        }
+        let mut sep = i;
+        if start > 0
+            && matches!(bytes[start - 1], b'"' | b'\'')
+            && bytes.get(sep) == Some(&bytes[start - 1])
+        {
+            sep += 1;
+        }
+        while matches!(bytes.get(sep), Some(b' ' | b'\t')) {
+            sep += 1;
+        }
+        let is_path_separator = line[sep..].starts_with("::");
+        if is_path_separator || !matches!(bytes.get(sep), Some(b'=' | b':')) {
+            continue;
+        }
+        let mut value = sep + 1;
+        while matches!(bytes.get(value), Some(b' ' | b'\t')) {
+            value += 1;
+        }
+        if value < bytes.len() && !matches!(bytes[value], b'"' | b'\'') {
+            return format!("{}[redacted]", &line[..value]);
+        }
+    }
+    line.to_string()
+}
+
 fn redact_extra_assignments(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
@@ -587,6 +637,9 @@ pub struct FeedbackSnapshot {
     pub key_source: Option<String>,
     pub harnesses: Vec<HarnessSummary>,
     pub autostart_summary: Vec<String>,
+    /// `false` when no daemon log could be read, so an empty `warnings` means
+    /// "not checked", not "none".
+    pub log_file_found: bool,
     pub warnings: Vec<String>,
 }
 
@@ -627,88 +680,102 @@ fn is_warn_or_error_line(line: &str) -> bool {
         || upper.contains("[WARN]")
 }
 
-fn newest_log_in_dir(dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("x0xd") || !name.ends_with(".log") {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
-            best = Some((mtime, path));
-        }
-    }
-    best.map(|(_, p)| p)
+fn regular_file_mtime(path: &Path) -> Option<SystemTime> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type()
+        .is_file()
+        .then(|| meta.modified().unwrap_or(UNIX_EPOCH))
 }
 
+fn logs_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with("x0xd") && name.ends_with(".log")
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn read_log_tail(path: &Path) -> Option<String> {
+    let mut file = open_regular_file(path).ok()?;
+    let start = file
+        .metadata()
+        .ok()?
+        .len()
+        .saturating_sub(LOG_TAIL_READ_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(LOG_TAIL_READ_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if start == 0 {
+        return Some(text);
+    }
+    Some(
+        text.split_once('\n')
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or_default(),
+    )
+}
+
+/// Tail of the most recently written daemon log. Only one log is used: an older
+/// one belongs to an earlier way of starting the daemon, and its warnings are
+/// not recent.
+fn newest_log_tail(data_dir: &Path, log_dir_override: Option<&Path>) -> Option<String> {
+    let mut candidates = log_dir_override.map(logs_in_dir).unwrap_or_default();
+    candidates.extend(logs_in_dir(&data_dir.join("logs")));
+    candidates.push(data_dir.join("x0xd.log"));
+    let mut dated: Vec<(SystemTime, PathBuf)> = candidates
+        .into_iter()
+        .filter_map(|path| Some((regular_file_mtime(&path)?, path)))
+        .collect();
+    dated.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+    dated.iter().find_map(|(_, path)| read_log_tail(path))
+}
+
+fn without_leading_timestamp(line: &str) -> &str {
+    let mut rest = line.trim_start();
+    while let Some((token, tail)) = rest.split_once(' ') {
+        let is_timestamp_part = token.starts_with(|c: char| c.is_ascii_digit())
+            && token.contains([':', '-'])
+            && token.bytes().all(|b| {
+                b.is_ascii_digit() || matches!(b, b'-' | b':' | b'.' | b',' | b'+' | b'T' | b'Z')
+            });
+        if !is_timestamp_part {
+            break;
+        }
+        rest = tail.trim_start();
+    }
+    rest
+}
+
+/// The last [`MAX_LOG_WARNINGS`] distinct warnings in chronological order, or
+/// `None` when no log file could be read.
 fn collect_recent_warnings(
     data_dir: &Path,
     log_dir_override: Option<&Path>,
     sanitizer: &FeedbackSanitizer,
-) -> Vec<String> {
-    let mut candidates = Vec::new();
-    if let Some(dir) = log_dir_override {
-        if let Some(p) = newest_log_in_dir(dir) {
-            candidates.push(p);
-        }
-    }
-    let local_log = data_dir.join("x0xd.log");
-    if local_log.exists() {
-        candidates.push(local_log);
-    }
-    let mut collected = Vec::new();
-    for path in candidates {
-        let Ok(mut file) = open_regular_file(&path) else {
-            continue;
-        };
-        let Ok(meta) = file.metadata() else {
-            continue;
-        };
-        let start = meta.len().saturating_sub(LOG_TAIL_READ_BYTES);
-        if file.seek(SeekFrom::Start(start)).is_err() {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        if file
-            .take(LOG_TAIL_READ_BYTES)
-            .read_to_end(&mut bytes)
-            .is_err()
-        {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let mut lines: Vec<&str> = text.lines().collect();
-        if start > 0 && !lines.is_empty() {
-            lines.remove(0);
-        }
-        for line in lines {
-            if is_warn_or_error_line(line) {
-                collected.push(sanitizer.sanitize_log_line(line));
-            }
-        }
-    }
-    // Keep the last MAX_LOG_WARNINGS distinct lines in chronological order.
+) -> Option<Vec<String>> {
+    let text = newest_log_tail(data_dir, log_dir_override)?;
     let mut seen = HashSet::new();
-    let mut deduped_rev = Vec::new();
-    for line in collected.into_iter().rev() {
-        if seen.insert(line.clone()) {
-            deduped_rev.push(line);
-            if deduped_rev.len() >= MAX_LOG_WARNINGS {
+    let mut warnings = Vec::new();
+    for line in text.lines().rev().filter(|l| is_warn_or_error_line(l)) {
+        let line = sanitizer.sanitize_log_line(line);
+        if seen.insert(without_leading_timestamp(&line).to_string()) {
+            warnings.push(line);
+            if warnings.len() >= MAX_LOG_WARNINGS {
                 break;
             }
         }
     }
-    deduped_rev.reverse();
-    deduped_rev
+    warnings.reverse();
+    Some(warnings)
 }
 
 fn collect_autostart_summary(
@@ -751,13 +818,13 @@ fn collect_autostart_summary(
     lines
 }
 
+/// Accepts the array from `GET /owner/harnesses` and the label-keyed object the
+/// daemon writes to `harnesses.json`.
 fn parse_harnesses_from_value(val: &serde_json::Value) -> Vec<HarnessSummary> {
-    let arr = val
-        .get("harnesses")
-        .and_then(|v| v.as_array())
-        .or_else(|| val.as_array());
-    let Some(entries) = arr else {
-        return Vec::new();
+    let entries: Vec<&serde_json::Value> = match val.get("harnesses").unwrap_or(val) {
+        serde_json::Value::Array(list) => list.iter().collect(),
+        serde_json::Value::Object(by_label) => by_label.values().collect(),
+        _ => return Vec::new(),
     };
     let mut out = Vec::new();
     for entry in entries {
@@ -976,7 +1043,10 @@ pub async fn collect_feedback_snapshot(
     }
 
     snap.autostart_summary = collect_autostart_summary(data_dir, home_dir, config_dir);
-    snap.warnings = collect_recent_warnings(data_dir, log_dir_override, &sanitizer);
+    if let Some(warnings) = collect_recent_warnings(data_dir, log_dir_override, &sanitizer) {
+        snap.log_file_found = true;
+        snap.warnings = warnings;
+    }
 
     (snap, sanitizer)
 }
@@ -1074,7 +1144,9 @@ pub fn render_markdown(snap: &FeedbackSnapshot, sanitizer: &FeedbackSanitizer) -
         "## Recent Daemon Warnings / Errors (last {} distinct)\n\n",
         snap.warnings.len()
     ));
-    if snap.warnings.is_empty() {
+    if !snap.log_file_found {
+        out.push_str("No log file was found, so warnings were not checked.\n\n");
+    } else if snap.warnings.is_empty() {
         out.push_str("None found.\n\n");
     } else {
         out.push_str("```text\n");
@@ -1340,10 +1412,16 @@ mod tests {
         .unwrap();
         std::fs::write(
             data.join("harnesses.json"),
-            format!(
-                r#"{{"harnesses":[{{"label":"claude","adapter":"claude","auto_wake":true,"allow_foreign_wake":true,"foreign_wake_profile":"text_only","sub_agent_id":"{}"}}]}}"#,
-                "cd".repeat(32)
-            ),
+            crate::server::harness_supervisor::registry_file_json_for_test(&[serde_json::json!({
+                "label": "claude",
+                "sub_agent_id": "cd".repeat(32),
+                "group_id": "room",
+                "bin": "claude",
+                "adapter": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "text_only",
+            })]),
         )
         .unwrap();
 
@@ -1355,9 +1433,9 @@ mod tests {
                 "2026-12-21T10:00:{i:02}Z WARN x0xd: warning number {i:02} token=API_TOKEN_SENTINEL_XYZ\n"
             ));
         }
-        // Duplicate the last warning.
+        // Repeat the last warning at a later time.
         log_body.push_str(
-            "2026-12-21T10:00:25Z WARN x0xd: warning number 25 token=API_TOKEN_SENTINEL_XYZ\n",
+            "2026-12-21T10:00:59Z WARN x0xd: warning number 25 token=API_TOKEN_SENTINEL_XYZ\n",
         );
         std::fs::write(data.join("x0xd.log"), log_body).unwrap();
 
@@ -1368,7 +1446,14 @@ mod tests {
         assert_eq!(snap.display_name.as_deref(), Some("klaus-node"));
         assert_eq!(snap.machine_name.as_deref(), Some("macbook"));
         assert_eq!(snap.harnesses.len(), 1);
+        assert_eq!(snap.harnesses[0].label, "claude");
+        assert_eq!(snap.harnesses[0].adapter.as_deref(), Some("claude"));
         assert_eq!(snap.harnesses[0].auto_wake, Some(true));
+        assert_eq!(snap.harnesses[0].allow_foreign_wake, Some(true));
+        assert_eq!(
+            snap.harnesses[0].foreign_wake_profile.as_deref(),
+            Some("text_only")
+        );
         assert_eq!(snap.warnings.len(), MAX_LOG_WARNINGS);
         assert!(snap.warnings[0].contains("warning number 06"));
         assert!(snap.warnings[MAX_LOG_WARNINGS - 1].contains("warning number 25"));
@@ -1399,6 +1484,143 @@ mod tests {
         ] {
             assert!(!md.contains(sentinel), "leaked {sentinel} in:\n{md}");
         }
+    }
+
+    #[test]
+    fn sanitizer_redacts_multi_word_values_to_end_of_line() {
+        let sanitizer = FeedbackSanitizer::new(Vec::new(), None);
+        for (input, expected) in [
+            (
+                "Authorization: Basic dXNlcjpwYXNz",
+                "Authorization: [redacted]",
+            ),
+            (
+                "passphrase: correct horse battery",
+                "passphrase: [redacted]",
+            ),
+            ("Set-Cookie: a=1; b=two words", "Set-Cookie: [redacted]"),
+            (
+                "key_passphrase = correct horse",
+                "key_passphrase = [redacted]",
+            ),
+        ] {
+            let once = sanitizer.sanitize(input);
+            assert_eq!(once, expected);
+            assert_eq!(sanitizer.sanitize(&once), expected);
+        }
+        let rust_path = sanitizer.sanitize("cookie::parse failed on retry");
+        assert!(rust_path.ends_with("failed on retry"), "{rust_path}");
+        assert_eq!(
+            sanitizer.sanitize("passphrase: one\nnext line stays"),
+            "passphrase: [redacted]\nnext line stays"
+        );
+    }
+
+    #[test]
+    fn sanitizer_redacts_quoted_spans_in_log_lines() {
+        let sanitizer = FeedbackSanitizer::new(Vec::new(), None);
+        let text = sanitizer.sanitize_log_line(r#"WARN x0xd: dropped body="meet at noon" peers=3"#);
+        assert_eq!(text, r#"WARN x0xd: dropped body="[redacted]" peers=3"#);
+        let json = sanitizer.sanitize_log_line(
+            r#"{"timestamp":"t","level":"WARN","target":"x0xd","fields":{"message":"dropped \"meet at noon\""}}"#,
+        );
+        assert!(json.contains("dropped"), "{json}");
+        assert!(!json.contains("noon"), "{json}");
+    }
+
+    fn write_log(path: &Path, body: &str, mtime_unix: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(mtime_unix))
+            .unwrap();
+    }
+
+    #[test]
+    fn warnings_come_from_the_newest_log_including_the_x0x_start_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let sanitizer = FeedbackSanitizer::new(Vec::new(), None);
+        let installer_log = data.join("x0xd.log");
+        let start_log = data.join("logs/x0xd.log");
+        write_log(
+            &installer_log,
+            "2026-12-21T10:00:00Z  WARN x0xd: from installer\n",
+            1_000,
+        );
+        write_log(
+            &start_log,
+            "2026-12-21T10:00:00Z  WARN x0xd: from x0x start\n",
+            2_000,
+        );
+
+        assert_eq!(
+            collect_recent_warnings(data, None, &sanitizer).unwrap(),
+            vec!["2026-12-21T10:00:00Z  WARN x0xd: from x0x start"]
+        );
+
+        write_log(
+            &installer_log,
+            "2026-12-21T10:00:00Z  WARN x0xd: from installer\n",
+            3_000,
+        );
+        assert_eq!(
+            collect_recent_warnings(data, None, &sanitizer).unwrap(),
+            vec!["2026-12-21T10:00:00Z  WARN x0xd: from installer"]
+        );
+
+        let override_dir = data.join("custom");
+        write_log(
+            &override_dir.join("x0xd.log"),
+            "2026-12-21T10:00:00Z  WARN x0xd: from override\n",
+            4_000,
+        );
+        assert_eq!(
+            collect_recent_warnings(data, Some(&override_dir), &sanitizer).unwrap(),
+            vec!["2026-12-21T10:00:00Z  WARN x0xd: from override"]
+        );
+    }
+
+    #[test]
+    fn repeated_warnings_with_different_timestamps_are_one_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        write_log(
+            &dir.path().join("logs/x0xd.log"),
+            "2026-12-21T10:00:01.000001Z  WARN x0xd: relay lost\n\
+             2026-12-21T10:00:02.000002Z  WARN x0xd: relay lost\n\
+             2026-12-21 10:00:03 WARN x0xd: relay lost\n\
+             2026-12-21T10:00:04.000004Z ERROR x0xd: disk full\n",
+            1_000,
+        );
+        let sanitizer = FeedbackSanitizer::new(Vec::new(), None);
+        let warnings = collect_recent_warnings(dir.path(), None, &sanitizer).unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("2026-12-21 10:00:03"),
+            "{warnings:?}"
+        );
+        assert!(warnings[1].contains("disk full"), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn draft_separates_a_missing_log_from_a_log_without_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (snap, sanitizer) = collect_feedback_snapshot(dir.path(), None, None, None, None).await;
+        let md = render_markdown(&snap, &sanitizer);
+        assert!(md.contains("No log file was found"), "{md}");
+
+        write_log(
+            &dir.path().join("logs/x0xd.log"),
+            "INFO x0xd: started\n",
+            1_000,
+        );
+        let (snap, sanitizer) = collect_feedback_snapshot(dir.path(), None, None, None, None).await;
+        let md = render_markdown(&snap, &sanitizer);
+        assert!(!md.contains("No log file was found"), "{md}");
+        assert!(md.contains("(last 0 distinct)\n\nNone found."), "{md}");
     }
 
     #[tokio::test]

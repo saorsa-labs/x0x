@@ -340,7 +340,7 @@ fn scrub_runs(text: &str) -> String {
 
 /// Replace the content of every double-quoted span with `[redacted]`.
 /// An unclosed quote redacts to the end of the line.
-fn redact_quoted(line: &str) -> String {
+pub(crate) fn redact_quoted(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
