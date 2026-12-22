@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -1483,10 +1483,10 @@ fn read_and_validate_db(
         }
         restored = kept_outcomes;
     }
-    let pending_ids: HashSet<[u8; 16]> = restored
+    let pending_since: HashMap<[u8; 16], u64> = restored
         .iter()
         .filter(|row| matches!(row.outcome, DirectSendTerminal::PendingApproval))
-        .map(|row| row.request_id)
+        .map(|row| (row.request_id, row.recorded_at_ms))
         .collect();
 
     {
@@ -1507,7 +1507,7 @@ fn read_and_validate_db(
             .next()
             .map_err(|e| classify_sqlite_error("step attempt_records", e))?
         {
-            let (request_id, attempt) = match decode_attempt_row(row) {
+            let (request_id, mut attempt) = match decode_attempt_row(row) {
                 Ok(decoded) => decoded,
                 Err(reason) => {
                     tracing::warn!(
@@ -1518,7 +1518,8 @@ fn read_and_validate_db(
                     continue;
                 }
             };
-            if pending_ids.contains(&request_id) {
+            if let Some(recorded_at_ms) = pending_since.get(&request_id) {
+                attempt.approval_since_ms.get_or_insert(*recorded_at_ms);
                 terminal.attempts.insert(request_id, attempt);
                 continue;
             }

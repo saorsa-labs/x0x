@@ -856,7 +856,10 @@ impl TerminalLedger {
     /// Attempt records that count towards the cap. The record of a pending
     /// approval lives as long as the approval, under the approval cap.
     fn capped_attempts(&self) -> usize {
-        self.attempts.len().saturating_sub(self.pending_order.len())
+        self.attempts
+            .keys()
+            .filter(|id| !self.entries.get(*id).is_some_and(TerminalEntry::is_pending))
+            .count()
     }
 
     /// #2007: note that an attempt under `request_id` was pinned to
@@ -1835,15 +1838,6 @@ impl DirectSendOutboxInner {
         if expired.is_empty() {
             return;
         }
-        if let Some(history) = self.history.get() {
-            for approval in &expired {
-                history.mirror_dm_delivery(
-                    approval.request_id,
-                    None,
-                    crate::history::DmDeliveryState::Expired,
-                );
-            }
-        }
         if let Err(e) = self
             .store
             .settle_pass_tx(
@@ -1859,6 +1853,15 @@ impl DirectSendOutboxInner {
         {
             tracing::error!("failed to record expired pending approvals: {e}");
             return;
+        }
+        if let Some(history) = self.history.get() {
+            for approval in &expired {
+                history.mirror_dm_delivery(
+                    approval.request_id,
+                    None,
+                    crate::history::DmDeliveryState::Expired,
+                );
+            }
         }
         self.terminal().expired_approvals_announced(&expired);
         let attempts: HashMap<[u8; 16], AttemptEntry> = attempts.into_iter().collect();

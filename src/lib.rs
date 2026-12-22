@@ -21433,6 +21433,7 @@ impl Agent {
         request_id: [u8; 16],
         protocol_version: u16,
         binding: dm::DmDurableBindingDigest,
+        warmed: &mut std::collections::HashSet<(identity::AgentId, Option<identity::MachineId>)>,
     ) -> LateAckPublish {
         if protocol_version < dm::DM_PROTOCOL_DURABLE_ACK
             || sender_agent_id == self.identity.agent_id()
@@ -21453,7 +21454,7 @@ impl Agent {
             &sender_agent_id,
         )
         .await;
-        let pin_inbox_owner = bound == Some(sender_machine_id);
+        let inbox_owner = bound.filter(|machine| *machine == sender_machine_id);
         let pipeline = {
             let guard = self.dm_inbox_service.lock().await;
             guard
@@ -21466,11 +21467,11 @@ impl Agent {
         match pipeline
             .publish_accepted_request_durable_ack(
                 sender_agent_id,
-                sender_machine_id,
-                pin_inbox_owner,
+                inbox_owner,
                 request_id,
                 protocol_version,
                 binding,
+                warmed,
             )
             .await
         {

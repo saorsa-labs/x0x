@@ -6244,16 +6244,17 @@ impl InboxPipeline {
     }
 
     /// The stored request is not evidence that the sender is online, so this
-    /// never marks it connected. `pin_inbox_owner` needs a current
-    /// authenticated binding to `sender_machine_id`.
+    /// never marks it connected. `inbox_owner` must come from a current
+    /// authenticated binding. Topics already in `warmed` are not warmed again;
+    /// the owner is part of the key because the warm applies its preference.
     pub(crate) async fn publish_accepted_request_durable_ack(
         &self,
         sender_agent_id: AgentId,
-        sender_machine_id: MachineId,
-        pin_inbox_owner: bool,
+        inbox_owner: Option<MachineId>,
         request_id: [u8; 16],
         protocol_version: u16,
         binding: crate::dm::DmDurableBindingDigest,
+        warmed: &mut std::collections::HashSet<(AgentId, Option<MachineId>)>,
     ) -> NetworkResult<bool> {
         if protocol_version < DM_PROTOCOL_DURABLE_ACK || sender_agent_id == self.self_agent_id {
             return Ok(false);
@@ -6267,18 +6268,18 @@ impl InboxPipeline {
             self.cache
                 .promote_queued_durable_accepted(dedupe, protocol_version, binding);
         }
-        if pin_inbox_owner {
-            self.pubsub.note_dm_inbox_owner(
-                crate::dm::dm_inbox_topic(&sender_agent_id),
-                sender_machine_id,
-            );
+        if let Some(owner) = inbox_owner {
+            self.pubsub
+                .note_dm_inbox_owner(crate::dm::dm_inbox_topic(&sender_agent_id), owner);
         }
-        crate::dm_inbox::warm_reverse_ack_topics(
-            self.pubsub.as_ref(),
-            &self.self_agent_id,
-            &sender_agent_id,
-        )
-        .await;
+        if warmed.insert((sender_agent_id, inbox_owner)) {
+            crate::dm_inbox::warm_reverse_ack_topics(
+                self.pubsub.as_ref(),
+                &self.self_agent_id,
+                &sender_agent_id,
+            )
+            .await;
+        }
         let ack_protocol = ack_semantics(protocol_version);
         self.publish_ack_for_protocol(
             sender_agent_id,

@@ -3812,6 +3812,15 @@ fn issue2454_history(
         dir.path(),
     )
     .expect("history");
+    let msg_id = issue2454_insert_sent(&service.handle(), peer, rid);
+    (service, msg_id)
+}
+
+fn issue2454_insert_sent(
+    history: &crate::history::HistoryHandle,
+    peer: AgentId,
+    rid: [u8; 16],
+) -> [u8; 32] {
     let record = crate::history::HistoryRecord {
         msg_id: crate::history::HistoryRecord::compute_local_send_msg_id(&rid, b"hello"),
         scope: crate::history::Scope::Dm(hex::encode(peer.as_bytes())),
@@ -3834,10 +3843,8 @@ fn issue2454_history(
         logical_request_id: None,
     };
     let msg_id = record.msg_id;
-    service
-        .handle()
-        .record_outbound_dm(record, rid, crate::history::OutboundDmWrite::Queue);
-    (service, msg_id)
+    history.record_outbound_dm(record, rid, crate::history::OutboundDmWrite::Queue);
+    msg_id
 }
 
 /// #2454: the row's state once it equals `want`, or the last one read.
@@ -5358,12 +5365,16 @@ async fn pending_approval_without_an_ack_reads_expired_in_history_after_7_days()
 
 #[tokio::test]
 async fn failed_write_of_an_expired_approval_is_announced_by_a_later_pass() {
+    use crate::history::DmDeliveryState;
     let dir = tempfile::tempdir().expect("tempdir");
     let outbox = outbox_in(&dir);
     let (tx, mut events) = tokio::sync::broadcast::channel::<crate::server::sse::SseEvent>(16);
     outbox.emit_events_to(tx);
     let peer = agent(44);
     let rid = request_id_for("unwritten-expiry", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    outbox.mirror_outcomes_to(history.clone());
     let digest = digest_of(b"hello");
     outbox
         .record_pending_approval(rid, "unwritten-expiry", peer, peer_machine(), digest)
@@ -5377,6 +5388,21 @@ async fn failed_write_of_an_expired_approval_is_announced_by_a_later_pass() {
         .expect("read only");
     outbox.announce_expired_approvals(expired_at).await;
     assert!(events.try_recv().is_err());
+    let fence = request_id_for("history-fence", peer);
+    let fence_msg_id = issue2454_insert_sent(&history, peer, fence);
+    history.mirror_dm_delivery(fence, None, DmDeliveryState::Expired);
+    assert_eq!(
+        issue2454_state_until(&history, fence_msg_id, DmDeliveryState::Expired).await,
+        Some(DmDeliveryState::Expired)
+    );
+    assert_eq!(
+        history
+            .store()
+            .dm_delivery_states(&[msg_id])
+            .expect("states")[&msg_id],
+        DmDeliveryState::Pending,
+        "history must not read expired before the outbox records it"
+    );
     outbox
         .set_read_only_for_test(false)
         .await
@@ -5384,6 +5410,10 @@ async fn failed_write_of_an_expired_approval_is_announced_by_a_later_pass() {
     outbox.announce_expired_approvals(expired_at).await;
     let event = events.try_recv().expect("announced after the retry");
     assert_eq!(event.data["logical_id"], "unwritten-expiry");
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Expired).await,
+        Some(DmDeliveryState::Expired)
+    );
 }
 
 #[tokio::test]
@@ -5461,6 +5491,45 @@ fn other_outcomes_never_push_out_a_pending_approval() {
     }
     assert!(ledger.entries[&[1; 16]].is_pending());
     assert_eq!(ledger.order.len(), DIRECT_SEND_OUTCOMES_CAP);
+}
+
+#[test]
+fn a_pending_approval_without_an_attempt_does_not_lower_the_attempt_count() {
+    let mut ledger = TerminalLedger::default();
+    ledger.record([1; 16], DirectSendTerminal::PendingApproval, [0; 32], NOW);
+    ledger.note_attempt([2; 16], "aa", [0; 32], NOW);
+    assert_eq!(ledger.capped_attempts(), 1);
+    ledger.note_attempt([1; 16], "aa", [0; 32], NOW);
+    assert_eq!(ledger.capped_attempts(), 1);
+}
+
+#[tokio::test]
+async fn upgraded_pending_approval_without_a_start_time_keeps_its_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(48);
+    let rid = request_id_for("upgraded", peer);
+    let since = now_unix_ms() - 3 * DIRECT_SEND_OUTCOMES_KEEP_MS;
+    {
+        let outbox = outbox_in(&dir);
+        outbox
+            .record_pending_approval(rid, "upgraded", peer, peer_machine(), digest_of(b"hello"))
+            .await
+            .expect("record");
+        let conn = rusqlite::Connection::open(outbox.db_path()).expect("open db");
+        conn.execute(
+            "UPDATE terminal_outcomes SET recorded_at_ms = ?1",
+            rusqlite::params![since as i64],
+        )
+        .expect("backdate outcome");
+        conn.execute("UPDATE attempt_records SET approval_since_ms = NULL", [])
+            .expect("clear start time");
+    }
+    let outbox = outbox_in(&dir);
+    outbox.load(now_unix_ms()).await.expect("load");
+    assert_eq!(
+        outbox.terminal().approval_since_ms(&rid, now_unix_ms()),
+        since
+    );
 }
 
 #[tokio::test]

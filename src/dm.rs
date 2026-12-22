@@ -3134,9 +3134,11 @@ pub struct InFlightAcks {
     /// resolved or was abandoned. Bounded by [`RECEIPT_LEDGER_CAP`] and
     /// [`RECEIPT_LEDGER_TTL`].
     receipts: Arc<std::sync::Mutex<ReceiptLedger>>,
-    /// #1109 S2: accepted v2 ACKs that matched no waiter and no tombstone
-    /// (for example a late ACK after a restart). A durable outbox that
-    /// holds the request can settle it. See [`Self::subscribe_orphan_acks`].
+    /// #1109 S2: accepted v2 ACKs that matched no waiter, unless the request
+    /// already reads `delivered`: no tombstone (for example after a restart),
+    /// or a pending or `delivered_late` one. A durable outbox that holds the
+    /// request, or has it recorded as pending approval, can settle it. See
+    /// [`Self::subscribe_orphan_acks`].
     orphan_acks: tokio::sync::broadcast::Sender<OrphanDurableAck>,
     /// #2454: told the request id when a late ACK turns a tombstone into
     /// `delivered_late`. Set once by the agent; it must not block.

@@ -8278,6 +8278,7 @@ mod tests {
                     fence,
                     x0x::dm::DM_PROTOCOL_DURABLE_ACK,
                     x0x::dm::DmDurableBindingDigest::accepted(2, b"fence"),
+                    &mut std::collections::HashSet::new(),
                 )
                 .await,
             crate::LateAckPublish::Scheduled
@@ -8440,6 +8441,119 @@ mod tests {
             ack.attempts = attempts_before;
             super::super::owed_late_acks::record_and_publish(&rig.state, ack).await;
             assert_eq!(owed_to(&rig, sender).len(), rows_left);
+        }
+        rig.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn late_ack_that_stays_refused_backs_off_and_retires() {
+        let mut rig = WireDaemonRig::spawn().await;
+        let sender = x0x::identity::AgentId([0x81; 32]);
+        let machine = x0x::identity::MachineId([0x82; 32]);
+        let pinned_elsewhere = x0x::key_move::PlacementRecord::sign(
+            sender,
+            rig.owner_kp.public_key().as_bytes(),
+            x0x::key_move::Placement::Pinned(x0x::identity::MachineId([0x83; 32])),
+            1,
+            now_unix_ms(),
+            rig.owner_kp.secret_key(),
+        )
+        .expect("sign placement");
+        rig.state
+            .agent
+            .move_state
+            .write()
+            .await
+            .cache_placement(
+                pinned_elsewhere,
+                x0x::key_move::PlacementAuthority::local_owner(&rig.owner_kp),
+            )
+            .expect("cache placement");
+
+        let mut ack = owed_ack(sender, machine, [0x84; 16]);
+        ack.attempts = 9;
+        assert_eq!(
+            rig.state
+                .agent
+                .publish_accepted_request_durable_ack(
+                    sender,
+                    machine,
+                    ack.request_id,
+                    ack.protocol_version,
+                    ack.binding,
+                    &mut std::collections::HashSet::new(),
+                )
+                .await,
+            crate::LateAckPublish::Refused
+        );
+        super::super::owed_late_acks::record_and_publish(&rig.state, ack).await;
+        let refused = owed_to(&rig, sender).remove(0);
+        assert_eq!(refused.attempts, 10);
+        assert_eq!(refused.connected_publishes, 0);
+        assert!(refused.last_attempt_ms > 0);
+
+        let peer = x0x::dm_requests::OwedAckPeer::Agent(sender);
+        super::super::owed_late_acks::wake(&rig.state, peer, true).await;
+        assert_eq!(
+            owed_to(&rig, sender),
+            vec![refused.clone()],
+            "a wake inside the retry delay must not try again"
+        );
+
+        let mut last = refused;
+        last.attempts = 63;
+        last.last_attempt_ms = 1;
+        rig.state
+            .dm_requests
+            .update_owed_late_ack(&last)
+            .expect("make the row due");
+        super::super::owed_late_acks::wake(&rig.state, peer, true).await;
+        assert!(owed_to(&rig, sender).is_empty());
+        rig.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn late_ack_that_can_never_be_sent_is_forgotten_at_once() {
+        let mut rig = WireDaemonRig::spawn().await;
+        let machine = x0x::identity::MachineId([0x86; 32]);
+        let mut v1 = owed_ack(x0x::identity::AgentId([0x85; 32]), machine, [0x87; 16]);
+        v1.protocol_version = 1;
+        let to_self = owed_ack(rig.state.agent.agent_id(), machine, [0x88; 16]);
+        for ack in [v1, to_self] {
+            super::super::owed_late_acks::record_and_publish(&rig.state, ack).await;
+            assert!(!rig.state.dm_requests.has_owed_late_acks());
+        }
+        rig.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn late_ack_topics_are_warmed_once_per_sender() {
+        let mut rig = WireDaemonRig::spawn().await;
+        let sender = x0x::identity::AgentId([0x89; 32]);
+        let machine = x0x::identity::MachineId([0x8A; 32]);
+        let inbox = x0x::dm_inbox::DmInboxService::inbox_topic_name(&sender);
+        let pubsub = rig.state.agent.pubsub_for_test().expect("pubsub");
+        let already_warm = std::collections::HashSet::from([(sender, None)]);
+        for (mut warmed, subscribes) in [
+            (already_warm.clone(), false),
+            (std::collections::HashSet::new(), true),
+        ] {
+            assert_eq!(
+                rig.state
+                    .agent
+                    .publish_accepted_request_durable_ack(
+                        sender,
+                        machine,
+                        [0x8B; 16],
+                        2,
+                        x0x::dm::DmDurableBindingDigest::accepted(2, b"b"),
+                        &mut warmed,
+                    )
+                    .await,
+                crate::LateAckPublish::Scheduled
+            );
+            assert_eq!(warmed, already_warm);
+            assert_eq!(pubsub.is_topic_subscribed(&inbox).await, subscribes);
         }
         rig.shutdown().await;
     }

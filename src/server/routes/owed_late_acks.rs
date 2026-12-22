@@ -6,9 +6,12 @@
 //! sender comes back (`PeerConnected`, `AgentOnline` or a capability advert).
 //! The sender settles a repeat as a no-op.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::dm::DM_PROTOCOL_DURABLE_ACK;
 use crate::dm_requests::{DeferredOwedAck, OwedAckPeer, OwedLateAck};
+use crate::identity::{AgentId, MachineId};
 use crate::server::state::AppState;
 use crate::LateAckPublish;
 
@@ -18,7 +21,8 @@ use super::direct_outbox::DIRECT_SEND_RETRY_SECS;
 const CONNECTED_PUBLISHES_TO_RETIRE: u32 = 8;
 
 /// Attempts after which the ACK is not repeated, connected or not. This
-/// bounds the work for a sender that is only ever reached through gossip.
+/// bounds the work for a sender that is only ever reached through gossip, and
+/// for an ACK that a signing or pairing gate keeps refusing.
 const ATTEMPTS_TO_RETIRE: u32 = 64;
 
 /// The longest a reconnect waits after the previous publication. Without
@@ -61,7 +65,7 @@ pub(super) async fn record_and_publish(state: &AppState, ack: OwedLateAck) {
         store.record_owed_late_ack(&row, crate::dm::now_unix_ms())
     })
     .await;
-    publish(state, ack, false).await;
+    publish(state, ack, false, &mut HashSet::new()).await;
 }
 
 /// The sender side came back: publish what is owed to `peer`. A row inside
@@ -76,6 +80,7 @@ pub(super) async fn wake(state: &AppState, peer: OwedAckPeer, reconnected: bool)
     })
     .await
     .unwrap_or_default();
+    let mut warmed = HashSet::new();
     for ack in owed {
         let due_ms = next_publish_ms(&ack, reconnected, now_ms);
         if due_ms > now_ms {
@@ -87,7 +92,7 @@ pub(super) async fn wake(state: &AppState, peer: OwedAckPeer, reconnected: bool)
                 },
             );
         } else {
-            publish(state, ack, reconnected).await;
+            publish(state, ack, reconnected, &mut warmed).await;
         }
     }
 }
@@ -122,8 +127,17 @@ fn is_retired(ack: &OwedLateAck) -> bool {
     ack.connected_publishes >= CONNECTED_PUBLISHES_TO_RETIRE || ack.attempts >= ATTEMPTS_TO_RETIRE
 }
 
-async fn publish(state: &AppState, mut ack: OwedLateAck, reconnected: bool) {
-    if sender_is_revoked_or_blocked(state, &ack).await {
+fn can_never_publish(state: &AppState, ack: &OwedLateAck) -> bool {
+    ack.protocol_version < DM_PROTOCOL_DURABLE_ACK || ack.sender_agent_id == state.agent.agent_id()
+}
+
+async fn publish(
+    state: &AppState,
+    mut ack: OwedLateAck,
+    reconnected: bool,
+    warmed: &mut HashSet<(AgentId, Option<MachineId>)>,
+) {
+    if can_never_publish(state, &ack) || sender_is_revoked_or_blocked(state, &ack).await {
         with_store(state, "forget", move |store| {
             store.forget_owed_late_ack(&ack)
         })
@@ -146,16 +160,14 @@ async fn publish(state: &AppState, mut ack: OwedLateAck, reconnected: bool) {
             ack.request_id,
             ack.protocol_version,
             ack.binding,
+            warmed,
         )
         .await;
-    if outcome == LateAckPublish::Refused {
-        return;
-    }
-    let scheduled = outcome == LateAckPublish::Scheduled;
+    let unavailable = outcome == LateAckPublish::Unavailable;
     let now_ms = crate::dm::now_unix_ms();
     ack.attempts = ack.attempts.saturating_add(1);
     ack.last_attempt_ms = now_ms;
-    if !scheduled {
+    if unavailable {
         state.dm_requests.defer_owed_late_acks(
             ack.sender_agent_id,
             DeferredOwedAck {
@@ -163,11 +175,11 @@ async fn publish(state: &AppState, mut ack: OwedLateAck, reconnected: bool) {
                 reconnected,
             },
         );
-    } else if connected {
+    } else if connected && outcome == LateAckPublish::Scheduled {
         ack.connected_publishes = ack.connected_publishes.saturating_add(1);
     }
     with_store(state, "update", move |store| {
-        if scheduled && is_retired(&ack) {
+        if !unavailable && is_retired(&ack) {
             store.forget_owed_late_ack(&ack)
         } else {
             store.update_owed_late_ack(&ack)
@@ -179,7 +191,6 @@ async fn publish(state: &AppState, mut ack: OwedLateAck, reconnected: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::{AgentId, MachineId};
 
     #[test]
     fn a_reconnect_shortens_the_retry_delay_but_keeps_a_floor() {
