@@ -386,6 +386,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("include_local_addresses", false),
             RequestField::query("include_stores", false),
             RequestField::query("no_addresses", false),
+            RequestField::query("compact", false),
         ]),
     },
     EndpointDef {
@@ -407,6 +408,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::Fields(&[
             RequestField::query_derived("card", false),
             RequestField::query_derived("card_file", false),
+            RequestField::query("compact", false),
         ]),
     },
     EndpointDef {
@@ -1301,9 +1303,12 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         method: Method::Get,
         path: "/direct/receipts/:logical_id",
         cli_name: "direct receipt",
-        description: "Durable send outcome by logical_id (delivered, delivered_late, pending, unknown)",
+        description: "Durable send outcome by logical_id (delivered, delivered_late, queued, expired, failed, cancelled, pending, unknown)",
         category: "direct",
-        request: RequestSpec::Fields(&[RequestField::query_as("agent_id", true, "AGENT_ID")]),
+        request: RequestSpec::Fields(&[
+            RequestField::query_as("agent_id", true, "AGENT_ID"),
+            RequestField::query("wait", false),
+        ]),
     },
     EndpointDef {
         method: Method::Delete,

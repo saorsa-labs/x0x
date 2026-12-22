@@ -218,6 +218,12 @@
             "in": "query",
             "name": "no_addresses",
             "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "compact",
+            "required": false
           }
         ],
         "kind": "fields"
@@ -259,6 +265,12 @@
             "cli": "derived",
             "in": "query",
             "name": "card_file",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "compact",
             "required": false
           }
         ],
@@ -2326,7 +2338,7 @@
     {
       "category": "direct",
       "cli_name": "direct receipt",
-      "description": "Durable send outcome by logical_id (delivered, delivered_late, pending, unknown)",
+      "description": "Durable send outcome by logical_id (delivered, delivered_late, queued, expired, failed, cancelled, pending, unknown)",
       "method": "GET",
       "path": "/direct/receipts/:logical_id",
       "request": {
@@ -2336,6 +2348,12 @@
             "in": "query",
             "name": "agent_id",
             "required": true
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "wait",
+            "required": false
           }
         ],
         "kind": "fields"

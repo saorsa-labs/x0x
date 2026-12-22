@@ -9,15 +9,25 @@
 //! This module classifies announce payloads BEFORE they are forwarded (via
 //! saorsa-gossip's per-topic validation hook, sg ≥ 0.5.75):
 //!
-//! - **Stale replay** — the payload's *signed* `announced_at` is older than
-//!   the freshness TTL (or unreasonably far in the future). Unforgeable
-//!   without the author's machine key. → `Verdict::Drop`: neither
-//!   delivered nor forwarded.
-//! - **Author flood** — more than one announce per author inside the
-//!   per-author window. Valid but redundant. → `Verdict::DeliverOnly`:
-//!   local subscribers still see it (the app dedupes), but it is not
-//!   forwarded, so the flood dies one hop from its source.
-//! - **Anything else** — fresh, in-rate, or *undecodable*. →
+//! - **Stale replay or bad signature** — the payload's *signed*
+//!   `announced_at` is older than the freshness TTL (or unreasonably far in
+//!   the future), or the announcement signature fails verification before a
+//!   forward slot is granted. → `Verdict::Drop`: neither delivered nor
+//!   forwarded, and no slot is recorded.
+//! - **Bad inner envelope** — a signed V2/V3 envelope that does not verify
+//!   or was signed for another topic, or malformed V2 envelope bytes on the
+//!   identity topic. → `Verdict::Drop`, no state change.
+//! - **Author flood or replay** — more than one announce per author inside
+//!   the per-author window, or an announce not strictly newer than the last
+//!   forwarded one. → `Verdict::DeliverOnly`: local subscribers still see
+//!   it (the app dedupes), but it is not forwarded, so the flood dies one
+//!   hop from its source. Identity announces are limited per author and
+//!   announce kind.
+//! - **Identity announce not sent by its agent** — a fresh identity announce
+//!   in the envelope of another agent, or in no envelope. →
+//!   `Verdict::DeliverOnly`, and the announced agent's slot is neither read
+//!   nor charged.
+//! - **Anything else** — fresh, in-rate, or an *unknown inner format*. →
 //!   `Verdict::Forward`. Fail-open on decode: a future announce format
 //!   must not be censored by old relays; garbage without a valid gossip
 //!   signature already dies in saorsa-gossip's verify stage.
@@ -78,33 +88,85 @@ pub struct AnnounceFacts {
     pub announced_at: u64,
 }
 
-/// Extract [`AnnounceFacts`] from an identity-announce payload (legacy,
-/// `X0A2`, or `X0A3`). `None` when the payload does not decode — callers
-/// MUST fail open on `None`.
-pub fn identity_announce_facts(payload: &[u8]) -> Option<AnnounceFacts> {
-    // The wire payload in handle_eager is the x0x V2 GOSSIP ENVELOPE
-    // (agent-signed wrapper), not the bare announcement — unwrap it first.
-    // Bare bytes are still accepted as a fallback so pre-envelope senders
-    // and direct unit inputs classify identically.
-    if let Ok(msg) = crate::gossip::pubsub::decode_v2(payload) {
-        return identity_announce_facts_bare(&msg.payload);
-    }
-    identity_announce_facts_bare(payload)
+enum DecodedIdentityAnnounce {
+    V3(Box<crate::announce_v3::IdentityAnnouncementV3>),
+    V2(Box<crate::IdentityAnnouncement>),
 }
 
-fn identity_announce_facts_bare(payload: &[u8]) -> Option<AnnounceFacts> {
+impl DecodedIdentityAnnounce {
+    fn facts(&self) -> AnnounceFacts {
+        match self {
+            Self::V3(v3) => AnnounceFacts {
+                author: v3.agent_id.0,
+                announced_at: v3.announced_at,
+            },
+            Self::V2(v2) => AnnounceFacts {
+                author: v2.agent_id.0,
+                announced_at: v2.announced_at,
+            },
+        }
+    }
+
+    fn verify(&self) -> bool {
+        match self {
+            Self::V3(v3) => v3.verify().is_ok(),
+            Self::V2(v2) => v2.verify().is_ok(),
+        }
+    }
+
+    fn kind(&self) -> IdentityAnnounceKind {
+        match self {
+            Self::V3(v3) if v3.v31_signed => IdentityAnnounceKind::X0a4,
+            Self::V3(_) => IdentityAnnounceKind::X0a3,
+            Self::V2(_) => IdentityAnnounceKind::V2,
+        }
+    }
+}
+
+/// Wire kinds of one identity announce that one agent publishes together.
+#[derive(Debug, Clone, Copy)]
+enum IdentityAnnounceKind {
+    /// Pre-`X0A2` legacy and `X0A2`.
+    V2 = 0,
+    X0a3 = 1,
+    X0a4 = 2,
+}
+
+/// Domain tag for the per-kind forward slot of an identity announce.
+const IDENTITY_SLOT_KEY_TAG: &[u8] = b"x0x-storm-identity-announce-slot-v1";
+
+/// [`AuthorRate`] key of one agent's announces of one kind.
+///
+/// A named agent publishes `X0A3` and `X0A4` with the same `announced_at`.
+/// With one slot for both, the second to arrive would never be strictly
+/// newer, and would not spread past the first relay.
+fn identity_slot_key(agent: &[u8; 32], kind: IdentityAnnounceKind) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(IDENTITY_SLOT_KEY_TAG);
+    hasher.update(&[kind as u8]);
+    hasher.update(agent);
+    *hasher.finalize().as_bytes()
+}
+
+fn decode_identity_announce_bare(payload: &[u8]) -> Option<DecodedIdentityAnnounce> {
     if crate::announce_v3::is_v3_payload(payload) {
         let v3 = crate::announce_v3::deserialize_v3(payload).ok()?;
-        return Some(AnnounceFacts {
-            author: v3.agent_id.0,
-            announced_at: v3.announced_at,
-        });
+        return Some(DecodedIdentityAnnounce::V3(Box::new(v3)));
     }
     let v2 = crate::deserialize_identity_announcement(payload).ok()?;
-    Some(AnnounceFacts {
-        author: v2.agent_id.0,
-        announced_at: v2.announced_at,
-    })
+    Some(DecodedIdentityAnnounce::V2(Box::new(v2)))
+}
+
+/// Extract [`AnnounceFacts`] from an identity-announce payload (legacy,
+/// `X0A2`, `X0A3`, or `X0A4`). `None` when the payload does not decode —
+/// callers MUST fail open on `None`.
+pub fn identity_announce_facts(payload: &[u8]) -> Option<AnnounceFacts> {
+    // Extraction only: neither signature is enforced, so these facts do not
+    // authenticate the agent. `classify_identity_announce` does not use this.
+    if let Ok(msg) = crate::gossip::pubsub::decode_v2(payload) {
+        return decode_identity_announce_bare(&msg.payload).map(|a| a.facts());
+    }
+    decode_identity_announce_bare(payload).map(|a| a.facts())
 }
 
 /// Extract [`AnnounceFacts`] from a machine-announce payload.
@@ -123,57 +185,252 @@ fn machine_announce_facts_bare(payload: &[u8]) -> Option<AnnounceFacts> {
     })
 }
 
+/// The last forward granted to one author.
+#[derive(Debug, Clone, Copy)]
+struct ForwardSlot {
+    /// When the forward was granted (unix seconds).
+    forwarded_at: u64,
+    /// Signed `announced_at` of the forwarded announce; 0 on topics with no
+    /// signed timestamp.
+    announced_at: u64,
+}
+
+impl ForwardSlot {
+    fn in_window(&self, now_secs: u64, window: Duration) -> bool {
+        now_secs.saturating_sub(self.forwarded_at) < window.as_secs()
+    }
+
+    /// True while an announce that is not newer than this one can still pass
+    /// the stale check.
+    fn replay_is_fresh(&self, now_secs: u64) -> bool {
+        self.announced_at.saturating_add(STALE_ANNOUNCE_TTL_SECS) >= now_secs
+    }
+}
+
 /// Per-author forward rate limiter. Time is injected (`now` as a monotonic
 /// tick in seconds) so the policy is deterministic under test.
 #[derive(Debug, Default)]
 pub struct AuthorRate {
-    last_forward: HashMap<[u8; 32], u64>,
+    last_forward: HashMap<[u8; 32], ForwardSlot>,
 }
 
 impl AuthorRate {
+    /// True when a forward would be allowed for this author at `now_secs`
+    /// without recording a slot.
+    #[must_use]
+    pub fn would_allow(&self, author: [u8; 32], now_secs: u64, window: Duration) -> bool {
+        !self
+            .last_forward
+            .get(&author)
+            .is_some_and(|slot| slot.in_window(now_secs, window))
+    }
+
+    /// True when `announced_at` is strictly newer than the last forwarded
+    /// announce of `author`, or none is remembered.
+    fn is_newer(&self, author: [u8; 32], announced_at: u64) -> bool {
+        self.last_forward
+            .get(&author)
+            .is_none_or(|slot| announced_at > slot.announced_at)
+    }
+
+    /// Record a granted forward slot for `author` at `now_secs`, evicting
+    /// expired entries when the table reaches its cap.
+    pub fn record(&mut self, author: [u8; 32], now_secs: u64, window: Duration) {
+        self.record_announce(author, 0, now_secs, window);
+    }
+
+    /// [`Self::record`] that also remembers the signed `announced_at`.
+    ///
+    /// Replay memory outlives the window, but it must not make a full table
+    /// larger or swept more often than the window alone does. If the sweep
+    /// of expired entries leaves the table more than three quarters full,
+    /// entries kept only as replay memory go too.
+    fn record_announce(
+        &mut self,
+        author: [u8; 32],
+        announced_at: u64,
+        now_secs: u64,
+        window: Duration,
+    ) {
+        if self.last_forward.len() >= MAX_TRACKED_AUTHORS {
+            self.last_forward.retain(|_, slot| {
+                slot.in_window(now_secs, window) || slot.replay_is_fresh(now_secs)
+            });
+            if self.last_forward.len() > MAX_TRACKED_AUTHORS / 4 * 3 {
+                self.last_forward
+                    .retain(|_, slot| slot.in_window(now_secs, window));
+            }
+        }
+        self.last_forward.insert(
+            author,
+            ForwardSlot {
+                forwarded_at: now_secs,
+                announced_at,
+            },
+        );
+    }
+
     /// True when a forward is allowed for this author at `now_secs`;
     /// records the forward when allowed.
     pub fn allow(&mut self, author: [u8; 32], now_secs: u64, window: Duration) -> bool {
-        if self.last_forward.len() >= MAX_TRACKED_AUTHORS {
-            // Evict entries older than the window rather than growing.
-            let cutoff = now_secs.saturating_sub(window.as_secs());
-            self.last_forward.retain(|_, t| *t >= cutoff);
+        if !self.would_allow(author, now_secs, window) {
+            return false;
         }
-        match self.last_forward.get(&author) {
-            Some(last) if now_secs.saturating_sub(*last) < window.as_secs() => false,
-            _ => {
-                self.last_forward.insert(author, now_secs);
-                true
-            }
-        }
+        self.record(author, now_secs, window);
+        true
     }
+}
+
+/// True when the signed time is older than the freshness TTL or beyond the
+/// tolerated future skew.
+fn outside_freshness(announced_at: u64, now_unix: u64) -> bool {
+    announced_at.saturating_add(STALE_ANNOUNCE_TTL_SECS) < now_unix
+        || announced_at > now_unix.saturating_add(MAX_FUTURE_SKEW_SECS)
 }
 
 /// Classify one announce payload.
 ///
 /// `facts` comes from [`identity_announce_facts`] /
 /// [`machine_announce_facts`]; pass `None` for an undecodable payload to
-/// fail open.
+/// fail open. Only an announce strictly newer than the last forwarded one of
+/// its author, outside the author's window, can take a forward slot.
+/// `verify` runs only when a forward slot would be granted; a failed check
+/// drops the payload without recording the slot.
 pub fn classify_announce(
     facts: Option<AnnounceFacts>,
     rate: &mut AuthorRate,
     now_unix: u64,
+    verify: impl FnOnce() -> bool,
 ) -> Verdict {
     let Some(facts) = facts else {
         // Unknown format: fail open. Future announce versions must traverse
         // old relays; unsigned garbage already died in sg's verify stage.
         return Verdict::Forward;
     };
-    let stale = facts.announced_at + STALE_ANNOUNCE_TTL_SECS < now_unix;
-    let far_future = facts.announced_at > now_unix + MAX_FUTURE_SKEW_SECS;
-    if stale || far_future {
+    if outside_freshness(facts.announced_at, now_unix) {
         return Verdict::Drop;
     }
-    if rate.allow(facts.author, now_unix, PER_AUTHOR_FORWARD_WINDOW) {
-        Verdict::Forward
-    } else {
-        Verdict::DeliverOnly
+    if !rate.is_newer(facts.author, facts.announced_at)
+        || !rate.would_allow(facts.author, now_unix, PER_AUTHOR_FORWARD_WINDOW)
+    {
+        return Verdict::DeliverOnly;
     }
+    if !verify() {
+        return Verdict::Drop;
+    }
+    rate.record_announce(
+        facts.author,
+        facts.announced_at,
+        now_unix,
+        PER_AUTHOR_FORWARD_WINDOW,
+    );
+    Verdict::Forward
+}
+
+/// First byte of a signed V2 inner gossip envelope.
+const SIGNED_ENVELOPE_V2: u8 = 0x02;
+
+/// First byte of a signed V3 inner gossip envelope.
+const SIGNED_ENVELOPE_V3: u8 = 0x03;
+
+/// What an announce topic carries inside the PlumTree frame.
+enum AnnounceEnvelope {
+    /// A verified V2 or V3 envelope signed for the guarded topic.
+    Signed(crate::gossip::pubsub::PubSubMessage),
+    /// Does not parse as a signed envelope. The bytes can be a bare
+    /// announcement, which names no authenticated sender, or a malformed V2
+    /// envelope: a bare legacy body can also start with `0x02`.
+    Bare,
+    /// Unverified, or signed for another topic.
+    Rejected,
+}
+
+fn open_announce_envelope(payload: &[u8], topic: &str) -> AnnounceEnvelope {
+    // The V3 decoder reports a bad signature as an error, so an error on
+    // V3 bytes must not fall back to the fail-open bare path. No receiver
+    // accepts such bytes either: `decode_auto` never retries V3.
+    let decoded = if payload.first() == Some(&SIGNED_ENVELOPE_V3) {
+        match crate::gossip::pubsub::decode_signed_kv_v3(payload) {
+            Ok(msg) => msg,
+            Err(_) => return AnnounceEnvelope::Rejected,
+        }
+    } else {
+        match crate::gossip::pubsub::decode_v2(payload) {
+            Ok(msg) => msg,
+            Err(_) => return AnnounceEnvelope::Bare,
+        }
+    };
+    if !decoded.verified || decoded.topic != topic {
+        return AnnounceEnvelope::Rejected;
+    }
+    AnnounceEnvelope::Signed(decoded)
+}
+
+/// Classify one wire or bare payload on [`crate::IDENTITY_ANNOUNCE_TOPIC`].
+///
+/// Only a verified envelope from the announced agent authenticates that
+/// agent. The signature inside the announce is made by a machine key, and any
+/// machine key can sign an announce that names any agent. So an announce in
+/// the envelope of another agent, or in no envelope, must not touch the slot
+/// of the agent it names, or a third party could spend that agent's forwards.
+///
+/// A fresh announce of that sort gets `DeliverOnly`. Older builds
+/// re-published every received body under their own envelope, and the local
+/// listener has its own rules for unauthenticated copies (ADR 0115). The
+/// delivery decoder rejects bare bytes, so a bare announce goes nowhere.
+///
+/// Each announce kind of an agent has its own slot, see `identity_slot_key`.
+pub fn classify_identity_announce(payload: &[u8], rate: &mut AuthorRate, now_unix: u64) -> Verdict {
+    let envelope = open_announce_envelope(payload, crate::IDENTITY_ANNOUNCE_TOPIC);
+    let (bare, sender) = match &envelope {
+        AnnounceEnvelope::Rejected => return Verdict::Drop,
+        AnnounceEnvelope::Bare => (payload, None),
+        AnnounceEnvelope::Signed(msg) => (msg.payload.as_ref(), msg.sender),
+    };
+    let Some(decoded) = decode_identity_announce_bare(bare) else {
+        // Bytes that start as a V2 envelope but parse as neither an envelope
+        // nor a bare legacy announce are malformed, not a future format.
+        let malformed_envelope = matches!(envelope, AnnounceEnvelope::Bare)
+            && payload.first() == Some(&SIGNED_ENVELOPE_V2);
+        return if malformed_envelope {
+            Verdict::Drop
+        } else {
+            Verdict::Forward
+        };
+    };
+    let facts = decoded.facts();
+    if outside_freshness(facts.announced_at, now_unix) {
+        return Verdict::Drop;
+    }
+    if sender.is_none_or(|sender| sender.0 != facts.author) {
+        return Verdict::DeliverOnly;
+    }
+    let slot = AnnounceFacts {
+        author: identity_slot_key(&facts.author, decoded.kind()),
+        ..facts
+    };
+    classify_announce(Some(slot), rate, now_unix, || decoded.verify())
+}
+
+/// Classify one wire or bare payload on [`crate::MACHINE_ANNOUNCE_TOPIC`].
+///
+/// The announced author is a machine id and the envelope names an agent, so
+/// there is no sender rule here.
+pub fn classify_machine_announce(payload: &[u8], rate: &mut AuthorRate, now_unix: u64) -> Verdict {
+    let envelope = open_announce_envelope(payload, crate::MACHINE_ANNOUNCE_TOPIC);
+    let bare = match &envelope {
+        AnnounceEnvelope::Rejected => return Verdict::Drop,
+        AnnounceEnvelope::Bare => payload,
+        AnnounceEnvelope::Signed(msg) => msg.payload.as_ref(),
+    };
+    let Ok(ann) = crate::deserialize_machine_announcement(bare) else {
+        return Verdict::Forward;
+    };
+    let facts = AnnounceFacts {
+        author: ann.machine_id.0,
+        announced_at: ann.announced_at,
+    };
+    classify_announce(Some(facts), rate, now_unix, || ann.verify().is_ok())
 }
 
 /// Window for the inner-payload dedupe on broadcast topics: an identical
@@ -691,11 +948,12 @@ impl MachineAnnounceV3Guard {
 /// #674 relay fan-out composite.
 ///
 /// Called once at `PubSubManager` construction. Identity announces (legacy /
-/// `X0A2` / `X0A3`) and machine announces each get a classifier keyed on the
-/// SIGNED author id; both share the stale-TTL policy. Shard topics carry the
-/// same payload formats, but shard ids are per-entity and unbounded — the
-/// global broadcast topics are where the measured storm lives, so those are
-/// the enforcement points.
+/// `X0A2` / `X0A3` / `X0A4`) are limited per agent and announce kind, and only
+/// the agent's own signed envelope can use its slots. Machine announces are
+/// limited per signed machine id. Both share the stale-TTL policy. Shard
+/// topics carry the same payload formats, but shard ids are per-entity and
+/// unbounded — the global broadcast topics are where the measured storm
+/// lives, so those are the enforcement points.
 ///
 /// The validators are registered on the [`RelayFanout`] handle, NOT directly
 /// on sg: sg's `set_topic_validator` replaces any prior validator for a
@@ -740,13 +998,12 @@ fn register_announce_validators_with<R>(
     let identity_validator: saorsa_gossip_pubsub::TopicValidator = {
         let rate = std::sync::Arc::clone(&identity_rate);
         std::sync::Arc::new(move |_topic, payload| {
-            let facts = identity_announce_facts(payload);
             // A poisoned lock means a panic elsewhere; fail open rather than
             // let the validator become a network-wide censor.
             let Ok(mut rate) = rate.lock() else {
                 return ValidationAction::ForwardAndDeliver;
             };
-            to_action(classify_announce(facts, &mut rate, now_unix()))
+            to_action(classify_identity_announce(payload, &mut rate, now_unix()))
         })
     };
     let identity_topic = TopicId::from_entity(crate::IDENTITY_ANNOUNCE_TOPIC.as_bytes());
@@ -757,11 +1014,10 @@ fn register_announce_validators_with<R>(
     let machine_validator: saorsa_gossip_pubsub::TopicValidator = {
         let rate = std::sync::Arc::clone(&machine_rate);
         std::sync::Arc::new(move |_topic, payload| {
-            let facts = machine_announce_facts(payload);
             let Ok(mut rate) = rate.lock() else {
                 return ValidationAction::ForwardAndDeliver;
             };
-            to_action(classify_announce(facts, &mut rate, now_unix()))
+            to_action(classify_machine_announce(payload, &mut rate, now_unix()))
         })
     };
     let machine_topic = TopicId::from_entity(crate::MACHINE_ANNOUNCE_TOPIC.as_bytes());
@@ -847,17 +1103,27 @@ mod tests {
         let mut rate = AuthorRate::default();
         let hours_old = NOW - 6 * 3600;
         assert_eq!(
-            classify_announce(facts(1, hours_old), &mut rate, NOW),
+            classify_announce(facts(1, hours_old), &mut rate, NOW, || true),
             Verdict::Drop
         );
         // Just past the TTL boundary also drops…
         assert_eq!(
-            classify_announce(facts(2, NOW - STALE_ANNOUNCE_TTL_SECS - 1), &mut rate, NOW),
+            classify_announce(
+                facts(2, NOW - STALE_ANNOUNCE_TTL_SECS - 1),
+                &mut rate,
+                NOW,
+                || true
+            ),
             Verdict::Drop
         );
         // …and exactly at the boundary still forwards.
         assert_eq!(
-            classify_announce(facts(3, NOW - STALE_ANNOUNCE_TTL_SECS), &mut rate, NOW),
+            classify_announce(
+                facts(3, NOW - STALE_ANNOUNCE_TTL_SECS),
+                &mut rate,
+                NOW,
+                || true
+            ),
             Verdict::Forward
         );
     }
@@ -870,18 +1136,18 @@ mod tests {
     fn author_floods_are_forward_limited_not_hidden() {
         let mut rate = AuthorRate::default();
         assert_eq!(
-            classify_announce(facts(7, NOW), &mut rate, NOW),
+            classify_announce(facts(7, NOW), &mut rate, NOW, || true),
             Verdict::Forward
         );
         for dt in [2, 4, 30, 59] {
             assert_eq!(
-                classify_announce(facts(7, NOW + dt), &mut rate, NOW + dt),
+                classify_announce(facts(7, NOW + dt), &mut rate, NOW + dt, || true),
                 Verdict::DeliverOnly,
                 "flood at +{dt}s must not be forwarded"
             );
         }
         assert_eq!(
-            classify_announce(facts(7, NOW + 60), &mut rate, NOW + 60),
+            classify_announce(facts(7, NOW + 60), &mut rate, NOW + 60, || true),
             Verdict::Forward,
             "window expiry restores forwarding"
         );
@@ -895,7 +1161,7 @@ mod tests {
         let mut rate = AuthorRate::default();
         for a in 0..20u8 {
             assert_eq!(
-                classify_announce(facts(a, NOW), &mut rate, NOW),
+                classify_announce(facts(a, NOW), &mut rate, NOW, || true),
                 Verdict::Forward
             );
         }
@@ -907,7 +1173,10 @@ mod tests {
     #[test]
     fn unknown_formats_fail_open() {
         let mut rate = AuthorRate::default();
-        assert_eq!(classify_announce(None, &mut rate, NOW), Verdict::Forward);
+        assert_eq!(
+            classify_announce(None, &mut rate, NOW, || true),
+            Verdict::Forward
+        );
     }
 
     /// Far-future timestamps are as suspect as stale ones (mirrors the
@@ -917,11 +1186,21 @@ mod tests {
     fn far_future_is_dropped() {
         let mut rate = AuthorRate::default();
         assert_eq!(
-            classify_announce(facts(9, NOW + MAX_FUTURE_SKEW_SECS + 1), &mut rate, NOW),
+            classify_announce(
+                facts(9, NOW + MAX_FUTURE_SKEW_SECS + 1),
+                &mut rate,
+                NOW,
+                || { true }
+            ),
             Verdict::Drop
         );
         assert_eq!(
-            classify_announce(facts(10, NOW + MAX_FUTURE_SKEW_SECS), &mut rate, NOW),
+            classify_announce(
+                facts(10, NOW + MAX_FUTURE_SKEW_SECS),
+                &mut rate,
+                NOW,
+                || { true }
+            ),
             Verdict::Forward
         );
     }
@@ -1524,15 +1803,20 @@ mod tests {
     fn v2_machine_policy_unchanged_1964() {
         let mut rate = AuthorRate::default();
         assert_eq!(
-            classify_announce(facts(4, NOW - STALE_ANNOUNCE_TTL_SECS - 1), &mut rate, NOW),
+            classify_announce(
+                facts(4, NOW - STALE_ANNOUNCE_TTL_SECS - 1),
+                &mut rate,
+                NOW,
+                || true
+            ),
             Verdict::Drop
         );
         assert_eq!(
-            classify_announce(facts(5, NOW), &mut rate, NOW),
+            classify_announce(facts(5, NOW), &mut rate, NOW, || true),
             Verdict::Forward
         );
         assert_eq!(
-            classify_announce(facts(5, NOW + 1), &mut rate, NOW + 1),
+            classify_announce(facts(5, NOW + 1), &mut rate, NOW + 1, || true),
             Verdict::DeliverOnly
         );
         let m = V3Fixture1964::new();
@@ -2073,6 +2357,1167 @@ mod tests {
             ValidationAction::Drop,
             "replay of genuine v2 statement must Drop"
         );
+    }
+
+    fn signed_identity_v2_fixture(
+        agent: &crate::identity::AgentKeypair,
+        machine: &crate::identity::MachineKeypair,
+        announced_at: u64,
+        self_name: Option<&str>,
+    ) -> crate::IdentityAnnouncement {
+        use ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa;
+        let mut ann = crate::IdentityAnnouncement {
+            agent_id: agent.agent_id(),
+            machine_id: machine.machine_id(),
+            user_id: None,
+            agent_certificate: None,
+            machine_public_key: machine.public_key().as_bytes().to_vec(),
+            machine_signature: Vec::new(),
+            addresses: vec![std::net::SocketAddr::from(([192, 0, 2, 10], 5483))],
+            announced_at,
+            nat_type: None,
+            can_receive_direct: Some(true),
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: vec![],
+            relay_candidates: vec![],
+            agent_public_key: agent.public_key().as_bytes().to_vec(),
+            self_name: self_name.map(str::to_owned),
+        };
+        let unsigned = bincode::serialize(&ann.to_unsigned()).unwrap();
+        ann.machine_signature = sign_with_ml_dsa(machine.secret_key(), &unsigned)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        assert!(ann.verify().is_ok());
+        ann
+    }
+
+    fn signed_machine_v2_fixture(
+        machine: &crate::identity::MachineKeypair,
+        port: u16,
+        announced_at: u64,
+    ) -> crate::MachineAnnouncement {
+        use ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa;
+        let mut ann = crate::MachineAnnouncement {
+            machine_id: machine.machine_id(),
+            machine_public_key: machine.public_key().as_bytes().to_vec(),
+            machine_signature: Vec::new(),
+            addresses: vec![std::net::SocketAddr::from(([192, 0, 2, 20], port))],
+            announced_at,
+            nat_type: None,
+            can_receive_direct: Some(true),
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: vec![],
+            relay_candidates: vec![],
+        };
+        let unsigned = bincode::serialize(&ann.to_unsigned()).unwrap();
+        ann.machine_signature = sign_with_ml_dsa(machine.secret_key(), &unsigned)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        assert!(ann.verify().is_ok());
+        ann
+    }
+
+    #[test]
+    fn classify_announce_u64_max_timestamps_do_not_overflow() {
+        let mut rate = AuthorRate::default();
+        assert_eq!(
+            classify_announce(facts(1, u64::MAX), &mut rate, NOW, || {
+                panic!("far-future u64::MAX must not run verify")
+            }),
+            Verdict::Drop
+        );
+        assert!(rate.last_forward.is_empty());
+
+        let near_max = u64::MAX - 10;
+        assert_eq!(
+            classify_announce(facts(2, u64::MAX), &mut rate, near_max, || true),
+            Verdict::Forward
+        );
+        assert_eq!(
+            classify_announce(facts(3, u64::MAX), &mut rate, u64::MAX, || true),
+            Verdict::Forward
+        );
+        assert_eq!(
+            classify_announce(
+                facts(4, u64::MAX - STALE_ANNOUNCE_TTL_SECS - 1),
+                &mut rate,
+                u64::MAX,
+                || panic!("stale near u64::MAX must not run verify")
+            ),
+            Verdict::Drop
+        );
+    }
+
+    #[test]
+    fn classify_announce_verifies_lazily_only_when_slot_would_be_granted() {
+        let mut rate = AuthorRate::default();
+        assert_eq!(
+            classify_announce(None, &mut rate, NOW, || {
+                panic!("undecodable payload must not run verify")
+            }),
+            Verdict::Forward
+        );
+        assert_eq!(
+            classify_announce(
+                facts(1, NOW - STALE_ANNOUNCE_TTL_SECS - 1),
+                &mut rate,
+                NOW,
+                || panic!("stale payload must not run verify")
+            ),
+            Verdict::Drop
+        );
+        assert_eq!(
+            classify_announce(
+                facts(1, NOW + MAX_FUTURE_SKEW_SECS + 1),
+                &mut rate,
+                NOW,
+                || panic!("far-future payload must not run verify")
+            ),
+            Verdict::Drop
+        );
+
+        assert_eq!(
+            classify_announce(facts(1, NOW), &mut rate, NOW, || false),
+            Verdict::Drop
+        );
+        assert!(
+            rate.would_allow([1u8; 32], NOW, PER_AUTHOR_FORWARD_WINDOW),
+            "failed verification must not record the author's forward slot"
+        );
+
+        assert_eq!(
+            classify_announce(facts(1, NOW), &mut rate, NOW, || true),
+            Verdict::Forward
+        );
+        assert!(!rate.would_allow([1u8; 32], NOW + 1, PER_AUTHOR_FORWARD_WINDOW));
+
+        assert_eq!(
+            classify_announce(facts(1, NOW + 1), &mut rate, NOW + 1, || {
+                panic!("rate-limited payload must return DeliverOnly without verify")
+            }),
+            Verdict::DeliverOnly
+        );
+    }
+
+    /// Pre-`X0A2` legacy wire shape: bare bincode with no magic prefix.
+    fn legacy_identity_bytes(ann: &crate::IdentityAnnouncement) -> Vec<u8> {
+        use bincode::Options;
+        let legacy = crate::IdentityAnnouncementLegacy {
+            agent_id: ann.agent_id,
+            machine_id: ann.machine_id,
+            user_id: ann.user_id,
+            agent_certificate: ann.agent_certificate.clone(),
+            machine_public_key: ann.machine_public_key.clone(),
+            machine_signature: ann.machine_signature.clone(),
+            addresses: ann.addresses.clone(),
+            announced_at: ann.announced_at,
+            nat_type: ann.nat_type.clone(),
+            can_receive_direct: ann.can_receive_direct,
+            is_relay: ann.is_relay,
+            is_coordinator: ann.is_coordinator,
+            reachable_via: ann.reachable_via.clone(),
+            relay_candidates: ann.relay_candidates.clone(),
+        };
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(&legacy)
+            .unwrap()
+    }
+
+    /// Every wire kind of one identity announce that names `agent` and is
+    /// correctly signed by `machine`.
+    fn self_consistent_identity_bodies(
+        agent: &crate::identity::AgentKeypair,
+        machine: &crate::identity::MachineKeypair,
+        announced_at: u64,
+    ) -> [(&'static str, bytes::Bytes); 4] {
+        use crate::announce_v3::{serialize_v3, serialize_v3_1, IdentityAnnouncementV3};
+
+        let v2 = signed_identity_v2_fixture(agent, machine, announced_at, Some("alice"));
+        let mut v3 = IdentityAnnouncementV3::build_from_v2(&v2, machine.secret_key(), 0).unwrap();
+        let x0a3 = serialize_v3(&v3).unwrap();
+        v3.sign_v3_1(machine.secret_key()).unwrap();
+        let bodies = [
+            ("legacy", legacy_identity_bytes(&v2)),
+            ("X0A2", crate::serialize_identity_announcement(&v2).unwrap()),
+            ("X0A3", x0a3),
+            ("X0A4", serialize_v3_1(&v3).unwrap()),
+        ];
+        bodies.map(|(kind, body)| {
+            let decoded = decode_identity_announce_bare(&body).unwrap();
+            assert!(decoded.verify(), "{kind} must pass its own signature check");
+            assert_eq!(decoded.facts().author, agent.agent_id().0);
+            (kind, body.into())
+        })
+    }
+
+    fn assert_bare_identity_never_forwards(bodies: &[&[u8]]) {
+        let mut rate = AuthorRate::default();
+        for body in bodies {
+            assert_eq!(
+                classify_identity_announce(body, &mut rate, NOW),
+                Verdict::DeliverOnly
+            );
+        }
+        assert!(rate.last_forward.is_empty());
+    }
+
+    /// The attacker signs with their own machine key an announce that names
+    /// the victim agent. The announce verifies, so only the envelope sender
+    /// tells it from a genuine one.
+    #[test]
+    fn self_consistent_forgery_never_touches_the_victims_slot() {
+        let victim = agent_keypair_for_bare();
+        let victim_machine = crate::identity::MachineKeypair::generate().unwrap();
+        let attacker_machine = crate::identity::MachineKeypair::generate().unwrap();
+        let victim_signer = crate::gossip::pubsub::SigningContext::from_keypair(&victim);
+        let attacker_signer = crate::gossip::pubsub::test_support::signing_context();
+        let topic = crate::IDENTITY_ANNOUNCE_TOPIC;
+
+        let forged =
+            self_consistent_identity_bodies(&victim, &attacker_machine, NOW + MAX_FUTURE_SKEW_SECS);
+        let genuine = self_consistent_identity_bodies(&victim, &victim_machine, NOW);
+        let next = self_consistent_identity_bodies(&victim, &victim_machine, NOW + 60);
+
+        for (((kind, forged), (_, genuine)), (_, next)) in forged.into_iter().zip(genuine).zip(next)
+        {
+            let shapes = [
+                ("bare", forged.clone()),
+                ("V2 envelope", SEALS[0](&attacker_signer, topic, &forged)),
+                ("V3 envelope", SEALS[1](&attacker_signer, topic, &forged)),
+            ];
+            for (shape, forged) in shapes {
+                for seal in SEALS {
+                    let mut rate = AuthorRate::default();
+                    let mut classify =
+                        |wire: &[u8], now| classify_identity_announce(wire, &mut rate, now);
+                    let label = format!("{kind}, forgery in {shape}");
+                    assert_eq!(classify(&forged, NOW), Verdict::DeliverOnly, "{label}");
+                    assert_eq!(
+                        classify(&seal(&victim_signer, topic, &genuine), NOW),
+                        Verdict::Forward,
+                        "{label}: genuine beat after the forgery"
+                    );
+                    assert_eq!(classify(&forged, NOW + 60), Verdict::DeliverOnly, "{label}");
+                    assert_eq!(
+                        classify(&seal(&victim_signer, topic, &next), NOW + 60),
+                        Verdict::Forward,
+                        "{label}: next genuine beat"
+                    );
+                    assert_eq!(rate.last_forward.len(), 1, "{label}");
+                }
+
+                let mut rate = AuthorRate::default();
+                classify_identity_announce(&forged, &mut rate, NOW);
+                assert!(rate.last_forward.is_empty(), "{kind}, forgery in {shape}");
+            }
+        }
+    }
+
+    /// A truncated V2 envelope is not a future format. A bare legacy announce
+    /// whose agent id starts with the V2 envelope byte is not malformed, and
+    /// the machine topic keeps its fail-open rule.
+    #[test]
+    fn malformed_v2_envelope_drops_on_the_identity_topic_only() {
+        let agent = crate::identity::AgentKeypair::generate().unwrap();
+        let machine = crate::identity::MachineKeypair::generate().unwrap();
+        let signer = crate::gossip::pubsub::SigningContext::from_keypair(&agent);
+        let wire = SEALS[0](
+            &signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &x0a3_bytes(&agent, &machine, &machine, NOW),
+        );
+        let mut rate = AuthorRate::default();
+        for malformed in [&wire[..1], &wire[..60]] {
+            assert_eq!(
+                classify_identity_announce(malformed, &mut rate, NOW),
+                Verdict::Drop
+            );
+            assert_eq!(
+                classify_machine_announce(malformed, &mut rate, NOW),
+                Verdict::Forward
+            );
+        }
+
+        let mut ann = signed_identity_v2_fixture(&agent, &machine, NOW, None);
+        ann.agent_id = crate::identity::AgentId([SIGNED_ENVELOPE_V2; 32]);
+        // Read as an envelope, these bytes are a key length past the end.
+        ann.machine_id = crate::identity::MachineId([0xFF; 32]);
+        let legacy = legacy_identity_bytes(&ann);
+        assert_eq!(legacy[0], SIGNED_ENVELOPE_V2);
+        assert_eq!(
+            classify_identity_announce(&legacy, &mut rate, NOW),
+            Verdict::DeliverOnly
+        );
+        assert!(rate.last_forward.is_empty());
+    }
+
+    #[test]
+    fn forged_x0a3_and_foreign_envelopes_never_take_the_victims_slot() {
+        use crate::gossip::pubsub::test_support::{signed_inner_v2, signing_context};
+        use crate::gossip::pubsub::SigningContext;
+
+        let victim_agent = crate::identity::AgentKeypair::generate().unwrap();
+        let victim_machine = crate::identity::MachineKeypair::generate().unwrap();
+        let attacker_machine = crate::identity::MachineKeypair::generate().unwrap();
+        let v2 = signed_identity_v2_fixture(&victim_agent, &victim_machine, NOW, None);
+        let genuine_v3 = crate::announce_v3::IdentityAnnouncementV3::build_from_v2(
+            &v2,
+            victim_machine.secret_key(),
+            0,
+        )
+        .unwrap();
+        let genuine_bare = crate::announce_v3::serialize_v3(&genuine_v3).unwrap();
+
+        let mut garbage_sig_v3 = genuine_v3.clone();
+        garbage_sig_v3.machine_signature[0] ^= 0xFF;
+        assert!(garbage_sig_v3.verify().is_err());
+        let garbage_sig_bare = crate::announce_v3::serialize_v3(&garbage_sig_v3).unwrap();
+
+        let wrong_key_v3 = crate::announce_v3::IdentityAnnouncementV3::build_from_v2(
+            &v2,
+            attacker_machine.secret_key(),
+            0,
+        )
+        .unwrap();
+        assert!(wrong_key_v3.verify().is_err());
+        let wrong_key_bare = crate::announce_v3::serialize_v3(&wrong_key_v3).unwrap();
+
+        assert_bare_identity_never_forwards(&[&garbage_sig_bare, &wrong_key_bare, &genuine_bare]);
+
+        // V2-envelope-wrapped payloads: anything in a foreign envelope is
+        // DeliverOnly without a slot; a bad inner signature in the agent's own
+        // envelope drops; the agent's own genuine envelope forwards.
+        let victim_signer = SigningContext::from_keypair(&victim_agent);
+        let attacker_signer = signing_context();
+        let courier_signer = signing_context();
+        let forged_wire_a = signed_inner_v2(
+            &attacker_signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(garbage_sig_bare),
+        );
+        let forged_wire_b = signed_inner_v2(
+            &victim_signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(wrong_key_bare),
+        );
+        let genuine_foreign_wire = signed_inner_v2(
+            &courier_signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(genuine_bare.clone()),
+        );
+        let genuine_own_wire = signed_inner_v2(
+            &victim_signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(genuine_bare),
+        );
+        assert_ne!(
+            crate::gossip::pubsub::decode_v2(&genuine_foreign_wire)
+                .unwrap()
+                .sender,
+            Some(victim_agent.agent_id()),
+            "courier envelope sender must differ from announced victim agent"
+        );
+        let unverified_outer = forged_copy_1877(&genuine_foreign_wire);
+
+        let mut rate = AuthorRate::default();
+        assert_eq!(
+            classify_identity_announce(&forged_wire_a, &mut rate, NOW),
+            Verdict::DeliverOnly
+        );
+        assert_eq!(
+            classify_identity_announce(&forged_wire_b, &mut rate, NOW),
+            Verdict::Drop
+        );
+        assert_eq!(
+            classify_identity_announce(&unverified_outer, &mut rate, NOW),
+            Verdict::Drop
+        );
+        assert_eq!(
+            classify_identity_announce(&genuine_foreign_wire, &mut rate, NOW),
+            Verdict::DeliverOnly
+        );
+        assert!(rate.last_forward.is_empty());
+        assert_eq!(
+            classify_identity_announce(&genuine_own_wire, &mut rate, NOW),
+            Verdict::Forward
+        );
+    }
+
+    #[test]
+    fn forged_x0a4_and_foreign_envelopes_never_take_the_victims_slot() {
+        use crate::gossip::pubsub::test_support::{signed_inner_v2, signing_context};
+        use crate::gossip::pubsub::SigningContext;
+
+        let victim_agent = crate::identity::AgentKeypair::generate().unwrap();
+        let victim_machine = crate::identity::MachineKeypair::generate().unwrap();
+        let attacker_machine = crate::identity::MachineKeypair::generate().unwrap();
+        let v2 = signed_identity_v2_fixture(&victim_agent, &victim_machine, NOW, Some("alice"));
+        let mut genuine_v31 = crate::announce_v3::IdentityAnnouncementV3::build_from_v2(
+            &v2,
+            victim_machine.secret_key(),
+            0,
+        )
+        .unwrap();
+        genuine_v31.sign_v3_1(victim_machine.secret_key()).unwrap();
+        let genuine_bare = crate::announce_v3::serialize_v3_1(&genuine_v31).unwrap();
+        assert!(crate::announce_v3::deserialize_v3(&genuine_bare)
+            .unwrap()
+            .verify()
+            .is_ok());
+
+        let mut garbage_sig_v31 = genuine_v31.clone();
+        garbage_sig_v31.machine_signature[0] ^= 0xFF;
+        let garbage_sig_bare = crate::announce_v3::serialize_v3_1(&garbage_sig_v31).unwrap();
+        assert!(crate::announce_v3::deserialize_v3(&garbage_sig_bare)
+            .unwrap()
+            .verify()
+            .is_err());
+
+        let mut wrong_key_v31 = genuine_v31.clone();
+        wrong_key_v31
+            .sign_v3_1(attacker_machine.secret_key())
+            .unwrap();
+        let wrong_key_bare = crate::announce_v3::serialize_v3_1(&wrong_key_v31).unwrap();
+        assert!(crate::announce_v3::deserialize_v3(&wrong_key_bare)
+            .unwrap()
+            .verify()
+            .is_err());
+
+        assert_bare_identity_never_forwards(&[&garbage_sig_bare, &wrong_key_bare, &genuine_bare]);
+
+        // V2-envelope-wrapped X0A4 payloads.
+        let victim_signer = SigningContext::from_keypair(&victim_agent);
+        let courier_signer = signing_context();
+        let forged_wire = signed_inner_v2(
+            &victim_signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(wrong_key_bare),
+        );
+        let genuine_foreign_wire = signed_inner_v2(
+            &courier_signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(genuine_bare.clone()),
+        );
+        let genuine_own_wire = signed_inner_v2(
+            &victim_signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(genuine_bare),
+        );
+        assert_ne!(
+            crate::gossip::pubsub::decode_v2(&genuine_foreign_wire)
+                .unwrap()
+                .sender,
+            Some(victim_agent.agent_id())
+        );
+
+        let mut rate = AuthorRate::default();
+        assert_eq!(
+            classify_identity_announce(&forged_wire, &mut rate, NOW),
+            Verdict::Drop
+        );
+        assert_eq!(
+            classify_identity_announce(&genuine_foreign_wire, &mut rate, NOW),
+            Verdict::DeliverOnly
+        );
+        assert!(rate.last_forward.is_empty());
+        assert_eq!(
+            classify_identity_announce(&genuine_own_wire, &mut rate, NOW),
+            Verdict::Forward
+        );
+    }
+
+    #[test]
+    fn forged_identity_v2_and_legacy_drop_without_taking_slot() {
+        use crate::gossip::pubsub::test_support::signed_inner_v2;
+        use crate::gossip::pubsub::SigningContext;
+        use ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa;
+
+        let victim_agent = agent_keypair_for_bare();
+        let victim_machine = crate::identity::MachineKeypair::generate().unwrap();
+        let attacker_machine = crate::identity::MachineKeypair::generate().unwrap();
+        let genuine_v2 = signed_identity_v2_fixture(&victim_agent, &victim_machine, NOW, None);
+        let genuine_v2_bare = crate::serialize_identity_announcement(&genuine_v2).unwrap();
+
+        let mut forged_v2 = genuine_v2.clone();
+        let unsigned = bincode::serialize(&forged_v2.to_unsigned()).unwrap();
+        forged_v2.machine_signature = sign_with_ml_dsa(attacker_machine.secret_key(), &unsigned)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        assert!(forged_v2.verify().is_err());
+        let forged_v2_bare = crate::serialize_identity_announcement(&forged_v2).unwrap();
+
+        // X0A2, bare and in the agent's own envelope.
+        assert_bare_identity_never_forwards(&[&forged_v2_bare, &genuine_v2_bare]);
+
+        let victim_signer = SigningContext::from_keypair(&victim_agent);
+        let forged_v2_wire = signed_inner_v2(
+            &victim_signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(forged_v2_bare),
+        );
+        let genuine_v2_wire = signed_inner_v2(
+            &victim_signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(genuine_v2_bare),
+        );
+        let mut rate = AuthorRate::default();
+        assert_eq!(
+            classify_identity_announce(&forged_v2_wire, &mut rate, NOW),
+            Verdict::Drop
+        );
+        assert!(rate.last_forward.is_empty());
+        assert_eq!(
+            classify_identity_announce(&genuine_v2_wire, &mut rate, NOW),
+            Verdict::Forward
+        );
+
+        // Pre-X0A2 legacy wire shape (bare bincode without X0A2 magic).
+        let genuine_legacy_bare = legacy_identity_bytes(&genuine_v2);
+        let forged_legacy_bare = legacy_identity_bytes(&forged_v2);
+
+        assert_bare_identity_never_forwards(&[&forged_legacy_bare, &genuine_legacy_bare]);
+
+        let forged_legacy_wire = signed_inner_v2(
+            &victim_signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(forged_legacy_bare),
+        );
+        let genuine_legacy_wire = signed_inner_v2(
+            &victim_signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(genuine_legacy_bare),
+        );
+        let mut rate = AuthorRate::default();
+        assert_eq!(
+            classify_identity_announce(&forged_legacy_wire, &mut rate, NOW),
+            Verdict::Drop
+        );
+        assert!(rate.last_forward.is_empty());
+        assert_eq!(
+            classify_identity_announce(&genuine_legacy_wire, &mut rate, NOW),
+            Verdict::Forward
+        );
+    }
+
+    #[test]
+    fn forged_machine_v2_drops_without_taking_slot() {
+        use crate::gossip::pubsub::test_support::{signed_inner_v2, signing_context};
+        use ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa;
+
+        let victim_machine = machine_keypair_for_bare();
+        let attacker_machine = crate::identity::MachineKeypair::generate().unwrap();
+        let genuine = signed_machine_v2_fixture(&victim_machine, 5483, NOW);
+        let genuine_bare = bincode::serialize(&genuine).unwrap();
+
+        let mut garbage_sig = genuine.clone();
+        garbage_sig.machine_signature[0] ^= 0xFF;
+        assert!(garbage_sig.verify().is_err());
+        let garbage_sig_bare = bincode::serialize(&garbage_sig).unwrap();
+
+        let mut wrong_key = genuine.clone();
+        let unsigned = bincode::serialize(&wrong_key.to_unsigned()).unwrap();
+        wrong_key.machine_signature = sign_with_ml_dsa(attacker_machine.secret_key(), &unsigned)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        assert!(wrong_key.verify().is_err());
+        let wrong_key_bare = bincode::serialize(&wrong_key).unwrap();
+
+        // Bare machine v2 payloads.
+        let mut rate = AuthorRate::default();
+        assert_eq!(
+            classify_machine_announce(&garbage_sig_bare, &mut rate, NOW),
+            Verdict::Drop
+        );
+        assert_eq!(
+            classify_machine_announce(&wrong_key_bare, &mut rate, NOW),
+            Verdict::Drop
+        );
+        assert!(rate.last_forward.is_empty());
+        assert_eq!(
+            classify_machine_announce(&genuine_bare, &mut rate, NOW),
+            Verdict::Forward
+        );
+
+        // V2-envelope-wrapped machine v2 payloads (foreign envelope signer).
+        let attacker_signer = signing_context();
+        let courier_signer = signing_context();
+        let forged_wire = signed_inner_v2(
+            &attacker_signer,
+            crate::MACHINE_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(wrong_key_bare),
+        );
+        let genuine_wire = signed_inner_v2(
+            &courier_signer,
+            crate::MACHINE_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(genuine_bare),
+        );
+        let unverified_outer = forged_copy_1877(&genuine_wire);
+
+        let mut rate = AuthorRate::default();
+        assert_eq!(
+            classify_machine_announce(&forged_wire, &mut rate, NOW),
+            Verdict::Drop
+        );
+        assert_eq!(
+            classify_machine_announce(&unverified_outer, &mut rate, NOW),
+            Verdict::Drop
+        );
+        assert!(rate.last_forward.is_empty());
+        assert_eq!(
+            classify_machine_announce(&genuine_wire, &mut rate, NOW),
+            Verdict::Forward
+        );
+    }
+
+    #[test]
+    fn registered_identity_and_machine_v2_validators_drop_forgeries_without_taking_slot() {
+        use crate::gossip::pubsub::test_support::{signed_inner_v2, signing_context};
+        use crate::gossip::pubsub::SigningContext;
+        use saorsa_gossip_pubsub::ValidationAction;
+        use saorsa_gossip_types::TopicId;
+
+        let id_topic = TopicId::from_entity(crate::IDENTITY_ANNOUNCE_TOPIC.as_bytes());
+        let mach_topic = TopicId::from_entity(crate::MACHINE_ANNOUNCE_TOPIC.as_bytes());
+        let subscribed =
+            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::from([
+                id_topic, mach_topic,
+            ])));
+        let fanout = crate::gossip::relay_fanout::RelayFanout::new(subscribed);
+        let registry = RecordingValidatorRegistry::default();
+        register_announce_validators_with(&registry, &fanout);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let agent = crate::identity::AgentKeypair::generate().unwrap();
+        let machine = crate::identity::MachineKeypair::generate().unwrap();
+        let attacker_machine = crate::identity::MachineKeypair::generate().unwrap();
+        let courier = signing_context();
+        let own_signer = SigningContext::from_keypair(&agent);
+
+        let v2 = signed_identity_v2_fixture(&agent, &machine, now, None);
+        let genuine_v3 =
+            crate::announce_v3::IdentityAnnouncementV3::build_from_v2(&v2, machine.secret_key(), 0)
+                .unwrap();
+        let forged_v3 = crate::announce_v3::IdentityAnnouncementV3::build_from_v2(
+            &v2,
+            attacker_machine.secret_key(),
+            0,
+        )
+        .unwrap();
+        let forged_id_wire = signed_inner_v2(
+            &own_signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(crate::announce_v3::serialize_v3(&forged_v3).unwrap()),
+        );
+        let courier_id_wire = signed_inner_v2(
+            &courier,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(crate::announce_v3::serialize_v3(&genuine_v3).unwrap()),
+        );
+        let genuine_id_wire = signed_inner_v2(
+            &own_signer,
+            crate::IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(crate::announce_v3::serialize_v3(&genuine_v3).unwrap()),
+        );
+        let self_consistent_bare =
+            x0a3_bytes(&agent, &attacker_machine, &attacker_machine, now + 200);
+        assert_eq!(
+            fanout.verdict_for_test(&id_topic, &self_consistent_bare),
+            ValidationAction::DeliverOnly
+        );
+        assert_eq!(
+            fanout.verdict_for_test(&id_topic, &forged_id_wire),
+            ValidationAction::Drop
+        );
+        assert_eq!(
+            fanout.verdict_for_test(&id_topic, &courier_id_wire),
+            ValidationAction::DeliverOnly
+        );
+        assert_eq!(
+            fanout.verdict_for_test(&id_topic, &genuine_id_wire),
+            ValidationAction::ForwardAndDeliver
+        );
+
+        let genuine_mach = signed_machine_v2_fixture(&machine, 5483, now);
+        let mut forged_mach = genuine_mach.clone();
+        forged_mach.machine_signature[0] ^= 0xFF;
+        let forged_mach_wire = signed_inner_v2(
+            &courier,
+            crate::MACHINE_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(bincode::serialize(&forged_mach).unwrap()),
+        );
+        let genuine_mach_wire = signed_inner_v2(
+            &courier,
+            crate::MACHINE_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(bincode::serialize(&genuine_mach).unwrap()),
+        );
+        assert_eq!(
+            fanout.verdict_for_test(&mach_topic, &forged_mach_wire),
+            ValidationAction::Drop
+        );
+        assert_eq!(
+            fanout.verdict_for_test(&mach_topic, &genuine_mach_wire),
+            ValidationAction::ForwardAndDeliver
+        );
+    }
+
+    /// One agent's `X0A3` and `X0A4` beats of the same second, each in the
+    /// agent's own envelope. The forged beats name the agent but are signed by
+    /// another machine key.
+    struct DualPublish {
+        x0a3: bytes::Bytes,
+        x0a4: bytes::Bytes,
+        forged_x0a3: bytes::Bytes,
+        forged_x0a4: bytes::Bytes,
+    }
+
+    fn dual_publish_fixture() -> DualPublish {
+        use crate::announce_v3::{serialize_v3, serialize_v3_1, IdentityAnnouncementV3};
+
+        let agent = crate::identity::AgentKeypair::generate().unwrap();
+        let machine = crate::identity::MachineKeypair::generate().unwrap();
+        let attacker = crate::identity::MachineKeypair::generate().unwrap();
+        let signer = crate::gossip::pubsub::SigningContext::from_keypair(&agent);
+        let v2 = signed_identity_v2_fixture(&agent, &machine, NOW, Some("named-node"));
+        let beats = |key: &crate::identity::MachineKeypair| {
+            let mut v3 = IdentityAnnouncementV3::build_from_v2(&v2, key.secret_key(), 0).unwrap();
+            let x0a3 = serialize_v3(&v3).unwrap();
+            v3.sign_v3_1(key.secret_key()).unwrap();
+            let x0a4 = serialize_v3_1(&v3).unwrap();
+            [x0a3, x0a4].map(|bare| {
+                crate::gossip::pubsub::test_support::signed_inner_v2(
+                    &signer,
+                    crate::IDENTITY_ANNOUNCE_TOPIC,
+                    &bytes::Bytes::from(bare),
+                )
+            })
+        };
+        let [x0a3, x0a4] = beats(&machine);
+        let [forged_x0a3, forged_x0a4] = beats(&attacker);
+        DualPublish {
+            x0a3,
+            x0a4,
+            forged_x0a3,
+            forged_x0a4,
+        }
+    }
+
+    /// Named installs publish `X0A3` and `X0A4` back-to-back with the same
+    /// `agent_id` and `announced_at`. Both must spread, in either arrival
+    /// order, while a replay of either kind stays limited until it is stale.
+    #[test]
+    fn named_dual_publish_x0a3_and_x0a4_both_forward_in_both_orders() {
+        let beats = dual_publish_fixture();
+        for order in [[&beats.x0a3, &beats.x0a4], [&beats.x0a4, &beats.x0a3]] {
+            let mut rate = AuthorRate::default();
+            for wire in order {
+                assert_eq!(
+                    classify_identity_announce(wire, &mut rate, NOW),
+                    Verdict::Forward
+                );
+            }
+            for dt in [0, 1, 61, 899] {
+                for wire in order {
+                    assert_eq!(
+                        classify_identity_announce(wire, &mut rate, NOW + dt),
+                        Verdict::DeliverOnly,
+                        "replay at +{dt}s"
+                    );
+                }
+            }
+            assert_eq!(rate.last_forward.len(), 2);
+        }
+    }
+
+    /// A forged beat of either kind that names the victim takes no slot of
+    /// its own kind or of the other kind, before or after the genuine beat.
+    #[test]
+    fn forged_beat_of_one_kind_does_not_affect_either_kinds_slot() {
+        let beats = dual_publish_fixture();
+        let x0a3 = (&beats.x0a3, &beats.forged_x0a3);
+        let x0a4 = (&beats.x0a4, &beats.forged_x0a4);
+        for ((first, forged_first), (second, forged_second)) in [(x0a3, x0a4), (x0a4, x0a3)] {
+            let mut rate = AuthorRate::default();
+            let mut classify = |wire: &[u8]| classify_identity_announce(wire, &mut rate, NOW);
+            assert_eq!(classify(forged_first), Verdict::Drop);
+            assert_eq!(classify(forged_second), Verdict::Drop);
+            assert_eq!(classify(first), Verdict::Forward);
+            assert_eq!(classify(forged_second), Verdict::Drop);
+            assert_eq!(classify(first), Verdict::DeliverOnly);
+            assert_eq!(classify(second), Verdict::Forward);
+            assert_eq!(classify(second), Verdict::DeliverOnly);
+            assert_eq!(rate.last_forward.len(), 2);
+        }
+    }
+
+    #[test]
+    fn identity_slot_keys_are_distinct_per_kind_and_agent() {
+        use IdentityAnnounceKind::{X0a3, X0a4, V2};
+        let keys: std::collections::HashSet<_> = [[1u8; 32], [2u8; 32]]
+            .iter()
+            .flat_map(|agent| [V2, X0a3, X0a4].map(|kind| identity_slot_key(agent, kind)))
+            .collect();
+        assert_eq!(keys.len(), 6);
+    }
+
+    /// The bare legacy identity and machine formats start with the author id.
+    /// An id that starts with an envelope version byte would be read as an
+    /// envelope, so tests of bare payloads must not draw one.
+    fn agent_keypair_for_bare() -> crate::identity::AgentKeypair {
+        loop {
+            let kp = crate::identity::AgentKeypair::generate().unwrap();
+            if !matches!(kp.agent_id().0[0], 0x02 | 0x03) {
+                return kp;
+            }
+        }
+    }
+
+    fn machine_keypair_for_bare() -> crate::identity::MachineKeypair {
+        loop {
+            let kp = crate::identity::MachineKeypair::generate().unwrap();
+            if !matches!(kp.machine_id().0[0], 0x02 | 0x03) {
+                return kp;
+            }
+        }
+    }
+
+    /// Encoder for one inner envelope version.
+    type Seal = fn(&crate::gossip::pubsub::SigningContext, &str, &bytes::Bytes) -> bytes::Bytes;
+
+    const SEALS: [Seal; 2] = [
+        crate::gossip::pubsub::test_support::signed_inner_v2,
+        signed_inner_v3,
+    ];
+
+    fn signed_inner_v3(
+        ctx: &crate::gossip::pubsub::SigningContext,
+        topic: &str,
+        payload: &bytes::Bytes,
+    ) -> bytes::Bytes {
+        let topic_len = u16::try_from(topic.len()).unwrap().to_be_bytes();
+        let mut signed = b"x0x-msg-v3".to_vec();
+        signed.extend_from_slice(ctx.agent_id.as_bytes());
+        signed.extend_from_slice(&topic_len);
+        signed.extend_from_slice(topic.as_bytes());
+        signed.extend_from_slice(payload);
+        let signature = ctx.sign(&signed).unwrap();
+
+        let mut wire = vec![SIGNED_ENVELOPE_V3];
+        wire.extend_from_slice(ctx.agent_id.as_bytes());
+        for field in [&ctx.public_key_bytes, &signature] {
+            wire.extend_from_slice(&u16::try_from(field.len()).unwrap().to_be_bytes());
+            wire.extend_from_slice(field);
+        }
+        wire.extend_from_slice(&topic_len);
+        wire.extend_from_slice(topic.as_bytes());
+        wire.extend_from_slice(payload);
+        let decoded = crate::gossip::pubsub::decode_signed_kv_v3(&wire).unwrap();
+        assert!(decoded.verified);
+        assert_eq!(decoded.topic, topic);
+        wire.into()
+    }
+
+    /// `wire` with its last payload byte changed, so the envelope signature
+    /// no longer verifies.
+    fn unverified_copy(wire: &[u8]) -> Vec<u8> {
+        let mut copy = wire.to_vec();
+        *copy.last_mut().unwrap() ^= 0x01;
+        copy
+    }
+
+    fn x0a3_bytes(
+        agent: &crate::identity::AgentKeypair,
+        machine: &crate::identity::MachineKeypair,
+        signer: &crate::identity::MachineKeypair,
+        announced_at: u64,
+    ) -> bytes::Bytes {
+        let v2 = signed_identity_v2_fixture(agent, machine, announced_at, None);
+        let v3 =
+            crate::announce_v3::IdentityAnnouncementV3::build_from_v2(&v2, signer.secret_key(), 0)
+                .unwrap();
+        crate::announce_v3::serialize_v3(&v3).unwrap().into()
+    }
+
+    fn machine_v2_bytes(
+        machine: &crate::identity::MachineKeypair,
+        announced_at: u64,
+    ) -> bytes::Bytes {
+        let ann = signed_machine_v2_fixture(machine, 5483, announced_at);
+        bincode::serialize(&ann).unwrap().into()
+    }
+
+    /// Both signed envelope versions get the same verdicts on the identity
+    /// topic. An unverified or truncated V3 envelope drops; it must not reach
+    /// the fail-open path for unknown formats.
+    #[test]
+    fn identity_v3_envelope_classifies_like_v2() {
+        let agent = crate::identity::AgentKeypair::generate().unwrap();
+        let machine = crate::identity::MachineKeypair::generate().unwrap();
+        let attacker_machine = crate::identity::MachineKeypair::generate().unwrap();
+        let signer = crate::gossip::pubsub::SigningContext::from_keypair(&agent);
+        let topic = crate::IDENTITY_ANNOUNCE_TOPIC;
+        for seal in SEALS {
+            let genuine = seal(&signer, topic, &x0a3_bytes(&agent, &machine, &machine, NOW));
+            let forged = seal(
+                &signer,
+                topic,
+                &x0a3_bytes(&agent, &machine, &attacker_machine, NOW),
+            );
+            let unknown = seal(&signer, topic, &bytes::Bytes::from_static(b"X0A9 future"));
+
+            let mut rate = AuthorRate::default();
+            for dropped in [unverified_copy(&genuine), forged.to_vec()] {
+                assert_eq!(
+                    classify_identity_announce(&dropped, &mut rate, NOW),
+                    Verdict::Drop
+                );
+            }
+            assert_eq!(
+                classify_identity_announce(&unknown, &mut rate, NOW),
+                Verdict::Forward
+            );
+            assert!(rate.last_forward.is_empty());
+            assert_eq!(
+                classify_identity_announce(&genuine, &mut rate, NOW),
+                Verdict::Forward
+            );
+        }
+        let v3 = signed_inner_v3(&signer, topic, &x0a3_bytes(&agent, &machine, &machine, NOW));
+        assert_eq!(
+            classify_identity_announce(&v3[..60], &mut AuthorRate::default(), NOW),
+            Verdict::Drop
+        );
+    }
+
+    #[test]
+    fn machine_v3_envelope_classifies_like_v2() {
+        let machine = crate::identity::MachineKeypair::generate().unwrap();
+        let signer = crate::gossip::pubsub::test_support::signing_context();
+        let topic = crate::MACHINE_ANNOUNCE_TOPIC;
+        let mut forged_ann = signed_machine_v2_fixture(&machine, 5483, NOW);
+        forged_ann.machine_signature[0] ^= 0xFF;
+        let forged_bytes = bytes::Bytes::from(bincode::serialize(&forged_ann).unwrap());
+        for seal in SEALS {
+            let genuine = seal(&signer, topic, &machine_v2_bytes(&machine, NOW));
+            let forged = seal(&signer, topic, &forged_bytes);
+            let unknown = seal(&signer, topic, &bytes::Bytes::from_static(b"X0A9 future"));
+
+            let mut rate = AuthorRate::default();
+            for dropped in [unverified_copy(&genuine), forged.to_vec()] {
+                assert_eq!(
+                    classify_machine_announce(&dropped, &mut rate, NOW),
+                    Verdict::Drop
+                );
+            }
+            assert_eq!(
+                classify_machine_announce(&unknown, &mut rate, NOW),
+                Verdict::Forward
+            );
+            assert!(rate.last_forward.is_empty());
+            assert_eq!(
+                classify_machine_announce(&genuine, &mut rate, NOW),
+                Verdict::Forward
+            );
+        }
+        let v3 = signed_inner_v3(&signer, topic, &machine_v2_bytes(&machine, NOW));
+        assert_eq!(
+            classify_machine_announce(&v3[..60], &mut AuthorRate::default(), NOW),
+            Verdict::Drop
+        );
+    }
+
+    /// A genuine envelope copied from another topic drops, even when its
+    /// inner format is unknown.
+    #[test]
+    fn wrong_topic_envelope_drops_on_both_topics() {
+        let agent = crate::identity::AgentKeypair::generate().unwrap();
+        let machine = crate::identity::MachineKeypair::generate().unwrap();
+        let signer = crate::gossip::pubsub::SigningContext::from_keypair(&agent);
+        let identity = x0a3_bytes(&agent, &machine, &machine, NOW);
+        let machine_ann = machine_v2_bytes(&machine, NOW);
+        let unknown = bytes::Bytes::from_static(b"X0A9 future");
+        let mut rate = AuthorRate::default();
+        for seal in SEALS {
+            for body in [&identity, &unknown] {
+                assert_eq!(
+                    classify_identity_announce(
+                        &seal(&signer, crate::MACHINE_ANNOUNCE_TOPIC, body),
+                        &mut rate,
+                        NOW
+                    ),
+                    Verdict::Drop
+                );
+            }
+            for body in [&machine_ann, &unknown] {
+                assert_eq!(
+                    classify_machine_announce(
+                        &seal(&signer, crate::IDENTITY_ANNOUNCE_TOPIC, body),
+                        &mut rate,
+                        NOW
+                    ),
+                    Verdict::Drop
+                );
+            }
+        }
+        assert!(rate.last_forward.is_empty());
+    }
+
+    /// The original storm: another agent re-publishes a stale genuine
+    /// announce in its own valid envelope. The stale rule must run before the
+    /// sender rule, or the identity copy would be delivered.
+    #[test]
+    fn stale_third_party_republish_drops_on_both_topics() {
+        let agent = crate::identity::AgentKeypair::generate().unwrap();
+        let machine = crate::identity::MachineKeypair::generate().unwrap();
+        let courier = crate::gossip::pubsub::test_support::signing_context();
+        let mut rate = AuthorRate::default();
+        for announced_at in [
+            NOW - STALE_ANNOUNCE_TTL_SECS - 1,
+            NOW + MAX_FUTURE_SKEW_SECS + 1,
+        ] {
+            let bare = x0a3_bytes(&agent, &machine, &machine, announced_at);
+            assert_eq!(
+                classify_identity_announce(&bare, &mut rate, NOW),
+                Verdict::Drop
+            );
+            for seal in SEALS {
+                let identity = seal(&courier, crate::IDENTITY_ANNOUNCE_TOPIC, &bare);
+                assert_eq!(
+                    classify_identity_announce(&identity, &mut rate, NOW),
+                    Verdict::Drop
+                );
+                let machine_ann = seal(
+                    &courier,
+                    crate::MACHINE_ANNOUNCE_TOPIC,
+                    &machine_v2_bytes(&machine, announced_at),
+                );
+                assert_eq!(
+                    classify_machine_announce(&machine_ann, &mut rate, NOW),
+                    Verdict::Drop
+                );
+            }
+        }
+        assert!(rate.last_forward.is_empty());
+    }
+
+    #[test]
+    fn fresh_third_party_identity_republish_does_not_charge_the_agent() {
+        let agent = crate::identity::AgentKeypair::generate().unwrap();
+        let machine = crate::identity::MachineKeypair::generate().unwrap();
+        let signer = crate::gossip::pubsub::SigningContext::from_keypair(&agent);
+        let courier = crate::gossip::pubsub::test_support::signing_context();
+        let topic = crate::IDENTITY_ANNOUNCE_TOPIC;
+        let body = x0a3_bytes(&agent, &machine, &machine, NOW);
+        for seal in SEALS {
+            let mut rate = AuthorRate::default();
+            assert_eq!(
+                classify_identity_announce(&seal(&courier, topic, &body), &mut rate, NOW),
+                Verdict::DeliverOnly
+            );
+            assert!(rate.last_forward.is_empty());
+            assert_eq!(
+                classify_identity_announce(&seal(&signer, topic, &body), &mut rate, NOW),
+                Verdict::Forward
+            );
+        }
+    }
+
+    /// A captured genuine envelope replayed after the 60 s window, while still
+    /// fresh, cannot open a new window ahead of the next heartbeat.
+    #[test]
+    fn replay_after_the_window_does_not_block_the_next_heartbeat() {
+        let agent = crate::identity::AgentKeypair::generate().unwrap();
+        let machine = crate::identity::MachineKeypair::generate().unwrap();
+        let signer = crate::gossip::pubsub::SigningContext::from_keypair(&agent);
+        let seal = crate::gossip::pubsub::test_support::signed_inner_v2;
+        type Classify = fn(&[u8], &mut AuthorRate, u64) -> Verdict;
+        let identity = |at| {
+            seal(
+                &signer,
+                crate::IDENTITY_ANNOUNCE_TOPIC,
+                &x0a3_bytes(&agent, &machine, &machine, at),
+            )
+        };
+        let machine_ann = |at| {
+            seal(
+                &signer,
+                crate::MACHINE_ANNOUNCE_TOPIC,
+                &machine_v2_bytes(&machine, at),
+            )
+        };
+        let cases: [(Classify, bytes::Bytes, bytes::Bytes, bytes::Bytes); 2] = [
+            (
+                classify_identity_announce,
+                identity(NOW - 30),
+                identity(NOW),
+                identity(NOW + 600),
+            ),
+            (
+                classify_machine_announce,
+                machine_ann(NOW - 30),
+                machine_ann(NOW),
+                machine_ann(NOW + 600),
+            ),
+        ];
+        for (classify, older, first, next) in cases {
+            let mut rate = AuthorRate::default();
+            assert_eq!(classify(&first, &mut rate, NOW), Verdict::Forward);
+            for dt in [61, 599] {
+                for replay in [&older, &first] {
+                    assert_eq!(
+                        classify(replay, &mut rate, NOW + dt),
+                        Verdict::DeliverOnly,
+                        "replay at +{dt}s"
+                    );
+                }
+            }
+            assert_eq!(classify(&next, &mut rate, NOW + 600), Verdict::Forward);
+            assert_eq!(
+                classify(&first, &mut rate, NOW + STALE_ANNOUNCE_TTL_SECS),
+                Verdict::DeliverOnly
+            );
+            assert_eq!(
+                classify(&first, &mut rate, NOW + STALE_ANNOUNCE_TTL_SECS + 1),
+                Verdict::Drop
+            );
+        }
+    }
+
+    /// Entries kept only as replay memory give way when the table is full,
+    /// so they cannot make it grow past the cap.
+    #[test]
+    fn replay_memory_does_not_grow_the_author_table() {
+        let author = |i: usize| {
+            let mut a = [0u8; 32];
+            a[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            a
+        };
+        let fill = |live: usize| {
+            let mut rate = AuthorRate::default();
+            for i in 0..MAX_TRACKED_AUTHORS {
+                let announced_at = if i < live { NOW } else { NOW - 890 };
+                rate.record_announce(author(i), announced_at, NOW, PER_AUTHOR_FORWARD_WINDOW);
+            }
+            rate.record_announce([0xFF; 32], NOW + 61, NOW + 61, PER_AUTHOR_FORWARD_WINDOW);
+            rate
+        };
+
+        // Few live entries: only the stale ones go.
+        let rate = fill(10);
+        assert_eq!(rate.last_forward.len(), 11);
+        assert!(!rate.is_newer(author(0), NOW));
+
+        // Every entry is live replay memory: all of it goes.
+        assert_eq!(fill(MAX_TRACKED_AUTHORS).last_forward.len(), 1);
     }
 }
 

@@ -1124,6 +1124,9 @@ enum Commands {
         /// Where to write the signed card link (default: <data_dir>/x0x-invite-card.txt).
         #[arg(long, value_name = "PATH")]
         card_file: Option<PathBuf>,
+        /// Encode the signed card link in compact binary v3 format (~8.7 KB vs ~20.7 KB JSON).
+        #[arg(long, conflicts_with = "no_card")]
+        compact: bool,
         /// Also print a web onboarding link (`<web-url>#<payload>`) carrying
         /// your agent id and signed card in the URL fragment.
         #[arg(long)]
@@ -1692,6 +1695,9 @@ enum AgentSub {
         /// Omit dial addresses from the card.
         #[arg(long, conflicts_with = "include_local_addresses")]
         no_addresses: bool,
+        /// Encode the card link in compact binary v3 format (~8.7 KB vs ~20.7 KB JSON).
+        #[arg(long)]
+        compact: bool,
         /// Print the whole card, not just a summary and the link
         /// (`--json` always prints the whole response).
         #[arg(long, short)]
@@ -2756,13 +2762,19 @@ enum DirectSub {
     /// List established direct connections.
     Connections,
     /// Show the outcome of a durable send by its logical id (#1109):
-    /// delivered, delivered_late, pending or unknown. Use it after a 504
-    /// (`outcome: "ack_unknown"`) to learn whether a late ACK arrived.
+    /// delivered, delivered_late, queued, expired, failed, cancelled, pending
+    /// or unknown. Pass `--wait <secs>` (capped at 86400 s / 24 h) to block on
+    /// the daemon until a final state is reached or the timeout elapses.
     Receipt {
         /// The `--logical-id` the send used.
         logical_id: String,
         /// Recipient agent ID (hex) or a local alias.
         agent_id: String,
+        /// Block on the daemon up to this many seconds (max 86400 s / 24 h;
+        /// larger values are capped at 86400) until the send reaches a final
+        /// state; returns immediately if already final.
+        #[arg(long, value_name = "SECS")]
+        wait: Option<u64>,
     },
     /// Cancel a queued durable send (#1109) that is still held: the daemon
     /// removes it and its receipt reads `cancelled`. An attempt already in
@@ -4512,6 +4524,7 @@ async fn run(
                     include_local_addresses,
                     include_stores,
                     no_addresses,
+                    compact,
                     verbose,
                 }) => {
                     commands::identity::card(
@@ -4521,6 +4534,7 @@ async fn run(
                         include_local_addresses,
                         include_stores,
                         no_addresses,
+                        compact,
                         verbose,
                     )
                     .await
@@ -4887,10 +4901,17 @@ async fn run(
             DirectSub::Receipt {
                 logical_id,
                 agent_id,
+                wait,
             } => {
                 let alias_dir = x0x_client::rider::resolve_data_dir(name).ok();
-                commands::direct::receipt(&client, &logical_id, &agent_id, alias_dir.as_deref())
-                    .await
+                commands::direct::receipt(
+                    &client,
+                    &logical_id,
+                    &agent_id,
+                    wait,
+                    alias_dir.as_deref(),
+                )
+                .await
             }
             DirectSub::Cancel {
                 logical_id,
@@ -5671,6 +5692,7 @@ async fn run(
             no_card,
             inline_card,
             card_file,
+            compact,
             web,
             web_url,
         } => {
@@ -5682,7 +5704,7 @@ async fn run(
                 commands::onboard::CardDelivery::File(card_file)
             };
             let web_opts = web.then_some(commands::onboard::WebOptions { web_url });
-            commands::onboard::run_with_options(&client, json, card, web_opts).await
+            commands::onboard::run_with_options(&client, json, card, compact, web_opts).await
         }
         Commands::Harness { sub } => match sub {
             HarnessSub::Enrol(args) => {
