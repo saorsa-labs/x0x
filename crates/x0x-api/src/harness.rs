@@ -14,16 +14,16 @@ pub const CUSTOM_PROFILES_DIR: &str = "harness-profiles";
 pub const FOREIGN_TEXT_ONLY_ADAPTERS: &[&str] = &["claude", "pi"];
 
 /// Default per-harness hourly wake cap.
-pub const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
+pub const DEFAULT_MAX_WAKES_PER_HOUR: usize = 40;
 
 /// Default per-harness daily wake cap.
-pub const DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
+pub const DEFAULT_MAX_WAKES_PER_DAY: usize = 200;
 
 /// Default per-sender, per-harness hourly foreign wake cap.
-pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR: usize = 2;
+pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR: usize = 20;
 
 /// Default per-sender, per-harness daily foreign wake cap.
-pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY: usize = 10;
+pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY: usize = 100;
 
 /// Maximum configurable hourly or daily wake cap accepted by CLI and REST.
 pub const MAX_WAKE_BUDGET_CEILING: usize = 10_000;
@@ -744,6 +744,14 @@ mod tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn default_wake_caps_match_v067_limits() {
+        assert_eq!(DEFAULT_MAX_WAKES_PER_HOUR, 40);
+        assert_eq!(DEFAULT_MAX_WAKES_PER_DAY, 200);
+        assert_eq!(DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR, 20);
+        assert_eq!(DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY, 100);
     }
 
     #[test]
