@@ -1708,6 +1708,36 @@ async fn webhook_direct_send_selector_delivers_outbox_terminal_events() {
         ]
     );
 
+    let cancel_rid = mk_ob("wh-reused", 0).request_id_bytes().unwrap();
+    for round in ["first", "reused"] {
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(mk_ob("wh-reused", now_ms + 600_000), empty_ledger)
+                .await,
+            crate::server::routes::direct_outbox::EnqueueOutcome::Queued
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while state.direct_send_outbox.cancel(&peer, &cancel_rid).await
+                != crate::server::routes::direct_outbox::CancelOutcome::Cancelled
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("cancel the queued send");
+        let post = tokio::time::timeout(Duration::from_secs(3), posts.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{round} cancel must reach the webhook"))
+            .expect("cancelled webhook post");
+        let body: WebhookPostBody = serde_json::from_slice(&post.body).expect("webhook json");
+        assert_eq!(body.items.len(), 1);
+        assert_eq!(body.items[0].kind, "direct_send.cancelled");
+        assert_eq!(body.items[0].request_id, Some(hex::encode(cancel_rid)));
+        // The dedupe key is stored after the receiver answers.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
     tokio::task::yield_now().await;
     let noise = crate::server::sse::SseEvent {
         event_type: "test.noise".to_string(),

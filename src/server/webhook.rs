@@ -2842,10 +2842,17 @@ async fn run_direct_send_source(
                     Vec::new()
                 };
                 let from_name = resolve_from_name(&state, &recipient).await;
+                // A logical id can be sent again after `cancelled`, `expired` or
+                // `failed`, so the request id alone does not name one outcome.
                 let dedupe_key = format!(
-                    "direct_send:{}:{}:{}",
+                    "direct_send:{}:{}:{}:{ts}:{}",
                     event.event_type,
                     request_id.as_deref().unwrap_or_default(),
+                    event
+                        .data
+                        .get("payload_digest")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default(),
                     if is_late { "late" } else { "0" }
                 );
                 let now_ms = unix_now_ms();

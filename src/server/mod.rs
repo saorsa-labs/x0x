@@ -2349,9 +2349,6 @@ async fn serve_with_options_inner(
     if let Some(history) = state.agent.history() {
         state.direct_send_outbox.mirror_outcomes_to(history.clone());
     }
-    state
-        .direct_send_outbox
-        .emit_events_to(state.broadcast_tx.clone());
     if let Err(error) = state
         .direct_send_outbox
         .load_at(routes::direct_outbox::DirectSendNow::current())

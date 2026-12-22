@@ -4016,6 +4016,74 @@ async fn issue2454_cancelled_queued_send_reads_failed_in_history() {
     );
 }
 
+#[tokio::test]
+async fn queued_pending_approval_outbox_records_pending_approval_and_late_ack_delivers() {
+    use crate::history::DmDeliveryState;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("order-pending-approval", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    outbox.mirror_outcomes_to(history.clone());
+    outbox
+        .enqueue(
+            obligation("order-pending-approval", peer, NOW + 60_000),
+            no_record(),
+        )
+        .await;
+    let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+        reason: crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+    })]);
+    outbox.step(at(NOW, 0), &pinned, &transport).await;
+    let receipt = status(&outbox, peer, &rid).await;
+    assert_eq!(receipt.status, "failed");
+    assert_eq!(receipt.error.as_deref(), Some("recipient_rejected"));
+    assert_eq!(
+        receipt.reason.as_deref(),
+        Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+    );
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::PendingApproval).await,
+        Some(DmDeliveryState::PendingApproval)
+    );
+    assert!(outbox.settle_late_ack(&rid, &peer, &peer_machine()).await);
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Delivered).await,
+        Some(DmDeliveryState::Delivered)
+    );
+}
+
+#[tokio::test]
+async fn other_recipient_rejected_reasons_stay_failed_in_history() {
+    use crate::history::DmDeliveryState;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("order-unverified-reject", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    outbox.mirror_outcomes_to(history.clone());
+    outbox
+        .enqueue(
+            obligation("order-unverified-reject", peer, NOW + 60_000),
+            no_record(),
+        )
+        .await;
+    let transport = ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
+        reason: "reject_unverified_sender".to_string(),
+    })]);
+    outbox.step(at(NOW, 0), &unknown, &transport).await;
+    let receipt = status(&outbox, peer, &rid).await;
+    assert_eq!(receipt.status, "failed");
+    assert_eq!(receipt.error.as_deref(), Some("recipient_rejected"));
+    assert_eq!(receipt.reason.as_deref(), Some("reject_unverified_sender"));
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Failed).await,
+        Some(DmDeliveryState::Failed)
+    );
+}
+
 /// WHY: expiring a held send past `deliver_until_ms` must emit one WARN line with logical id, 8-hex recipient prefix, attempt count, and last_error, without leaking payload bytes or full recipient id.
 #[tokio::test]
 async fn d20_expiry_emits_warn_with_fields_and_no_payload() {
@@ -5359,4 +5427,186 @@ async fn outbox_receipt_preserves_recipient_rejected_reason_and_upgrades_v1_tabl
     assert_eq!(late.status, "delivered_late");
     assert_eq!(late.error, None);
     assert_eq!(late.reason, None);
+}
+
+#[tokio::test]
+async fn step_reports_late_true_when_the_ledger_reads_delivered_late() {
+    for (name, resend_first, ledger_status, late) in [
+        (
+            "tombstone-late",
+            false,
+            DmReceiptStatus::DeliveredLate,
+            true,
+        ),
+        (
+            "tombstone-in-time",
+            false,
+            DmReceiptStatus::Delivered,
+            false,
+        ),
+        ("attempt-late", true, DmReceiptStatus::DeliveredLate, true),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outbox = outbox_in(&dir);
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        outbox.emit_events_to(tx);
+        let peer = agent(2);
+        let ob = obligation(name, peer, NOW + 60_000);
+        let digest = ob.payload_digest();
+        assert_eq!(
+            outbox.enqueue(ob, no_record()).await,
+            EnqueueOutcome::Queued
+        );
+
+        let transport = ScriptedTransport::default();
+        let ledger = |_: &[u8; 16]| {
+            if resend_first && transport.calls() == 0 {
+                return no_record();
+            }
+            LedgerReceipt {
+                status: ledger_status,
+                digest: Some(digest),
+                machine: Some(peer_machine()),
+            }
+        };
+        outbox.step(at(NOW, 0), &ledger, &transport).await;
+        assert_eq!(transport.calls(), usize::from(resend_first), "{name}");
+        let ev = rx.try_recv().expect("delivered event");
+        assert_eq!(ev.event_type, DIRECT_SEND_DELIVERED_EVENT, "{name}");
+        assert_eq!(ev.data["late"], late, "{name}");
+
+        let ack = crate::dm::OrphanDurableAck {
+            request_id: request_id_for(name, peer),
+            sender: peer,
+            machine: peer_machine(),
+        };
+        outbox
+            .emit_unsettled_late_ack(&ack, ledger(&ack.request_id))
+            .await;
+        assert!(rx.try_recv().is_err(), "{name}: one event per delivery");
+    }
+}
+
+#[tokio::test]
+async fn late_ack_the_outbox_cannot_settle_emits_from_the_ledger_only_when_proved() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    outbox.emit_events_to(tx);
+    let peer = agent(2);
+    let rid = request_id_for("never-attempted", peer);
+    let ob = obligation("never-attempted", peer, NOW + 60_000);
+    let digest = ob.payload_digest();
+    let late = LedgerReceipt {
+        status: DmReceiptStatus::DeliveredLate,
+        digest: Some(digest),
+        machine: Some(peer_machine()),
+    };
+    let ack = crate::dm::OrphanDurableAck {
+        request_id: rid,
+        sender: peer,
+        machine: peer_machine(),
+    };
+    assert_eq!(
+        outbox.enqueue(ob, no_record()).await,
+        EnqueueOutcome::Queued
+    );
+    outbox.emit_unsettled_late_ack(&ack, late).await;
+    assert!(rx.try_recv().is_err(), "a held send is left to the pass");
+
+    assert_eq!(outbox.cancel(&peer, &rid).await, CancelOutcome::Cancelled);
+    assert_eq!(
+        rx.try_recv().expect("cancelled event").event_type,
+        DIRECT_SEND_CANCELLED_EVENT
+    );
+    assert!(!outbox.settle_late_ack(&rid, &peer, &peer_machine()).await);
+
+    let other_machine = crate::dm::OrphanDurableAck {
+        machine: MachineId([0xb3; 32]),
+        ..ack
+    };
+    outbox.emit_unsettled_late_ack(&other_machine, late).await;
+    outbox.emit_unsettled_late_ack(&ack, no_record()).await;
+    assert!(rx.try_recv().is_err(), "unproved ACKs emit nothing");
+
+    outbox.emit_unsettled_late_ack(&ack, late).await;
+    let ev = rx.try_recv().expect("late delivered event");
+    assert_eq!(ev.event_type, DIRECT_SEND_DELIVERED_EVENT);
+    assert_eq!(ev.data["logical_id"], "never-attempted");
+    assert_eq!(ev.data["late"], true);
+    outbox.emit_unsettled_late_ack(&ack, late).await;
+    assert!(rx.try_recv().is_err(), "one event per delivery");
+}
+
+#[tokio::test]
+async fn late_ack_after_restart_keeps_the_logical_id_and_upgrades_the_outcomes_table() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    outbox_in(&dir).load(NOW).await.expect("create db");
+    {
+        let conn = rusqlite::Connection::open(dir.path().join(DIRECT_SEND_OUTBOX_FILE))
+            .expect("open outbox db");
+        conn.execute_batch(
+            "ALTER TABLE terminal_outcomes DROP COLUMN logical_id;
+             ALTER TABLE terminal_outcomes DROP COLUMN sub_agent_id;",
+        )
+        .expect("restore the table shape before these columns");
+    }
+
+    {
+        let outbox = outbox_in(&dir);
+        outbox.load(NOW).await.expect("upgrade load");
+        for lid in ["restart-expired", "restart-failed", "restart-cancelled"] {
+            assert_eq!(
+                outbox
+                    .enqueue(obligation(lid, peer, NOW + 20_000), no_record())
+                    .await,
+                EnqueueOutcome::Queued
+            );
+            outbox
+                .step(
+                    at(NOW, 0),
+                    &pinned,
+                    &ScriptedTransport::with(vec![Err(timeout())]),
+                )
+                .await;
+            match lid {
+                "restart-expired" => {
+                    outbox
+                        .step(
+                            at(NOW + 20_000, 20_000),
+                            &pinned,
+                            &ScriptedTransport::default(),
+                        )
+                        .await;
+                }
+                "restart-failed" => {
+                    assert_eq!(outbox.drop_recipient(&peer, RECIPIENT_BLOCKED).await, 1);
+                }
+                _ => assert_eq!(
+                    outbox.cancel(&peer, &request_id_for(lid, peer)).await,
+                    CancelOutcome::Cancelled
+                ),
+            }
+            assert!(outbox.snapshot().await.is_empty(), "{lid} ended");
+        }
+    }
+
+    let reloaded = outbox_in(&dir);
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    reloaded.emit_events_to(tx);
+    reloaded.load(NOW + 25_000).await.expect("reload");
+    assert!(rx.try_recv().is_err(), "a restart replays nothing");
+    for lid in ["restart-expired", "restart-failed", "restart-cancelled"] {
+        assert!(
+            reloaded
+                .settle_late_ack(&request_id_for(lid, peer), &peer, &peer_machine())
+                .await,
+            "{lid}"
+        );
+        let ev = rx.try_recv().expect("late delivered event");
+        assert_eq!(ev.event_type, DIRECT_SEND_DELIVERED_EVENT);
+        assert_eq!(ev.data["logical_id"], lid);
+        assert_eq!(ev.data["late"], true);
+    }
 }

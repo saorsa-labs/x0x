@@ -1523,6 +1523,7 @@ fn spawn_navigation_forwarder(
                                 skipped,
                                 "[6/6 x0xd] WS navigation forwarder lagged behind broadcast stream"
                             );
+                            pending_resync.mark_lagged(ResyncStream::DirectRequest);
                             pending_resync.mark_lagged(ResyncStream::GroupJoinRequest);
                             pending_resync.mark_lagged(ResyncStream::DirectSend);
                             if call_tx.is_closed() {
@@ -8093,7 +8094,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ws_direct_lagged_broadcast_emits_group_join_request_resync() -> anyhow::Result<()> {
+    async fn ws_lagged_broadcast_emits_resync_for_every_broadcast_stream() -> anyhow::Result<()> {
         let (state, _dir) = isolated_ws_test_state().await;
         let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), true).await;
 
@@ -8111,35 +8112,17 @@ mod tests {
             });
         }
 
-        let resync_direct = loop {
-            let val = next_ws_json(&mut ws_direct).await;
-            if val["type"] == "resync" {
-                break val;
+        for ws in [&mut ws_direct, &mut ws_general] {
+            for expected in ["direct.request", "group.join_request", "direct_send"] {
+                let resync = loop {
+                    let val = next_ws_json(ws).await;
+                    if val["type"] == "resync" {
+                        break val;
+                    }
+                };
+                assert_eq!(resync["stream"], expected);
             }
-        };
-        assert_eq!(resync_direct["stream"], "group.join_request");
-        let resync_direct_send = loop {
-            let val = next_ws_json(&mut ws_direct).await;
-            if val["type"] == "resync" {
-                break val;
-            }
-        };
-        assert_eq!(resync_direct_send["stream"], "direct_send");
-
-        let resync_general = loop {
-            let val = next_ws_json(&mut ws_general).await;
-            if val["type"] == "resync" {
-                break val;
-            }
-        };
-        assert_eq!(resync_general["stream"], "group.join_request");
-        let resync_general_send = loop {
-            let val = next_ws_json(&mut ws_general).await;
-            if val["type"] == "resync" {
-                break val;
-            }
-        };
-        assert_eq!(resync_general_send["stream"], "direct_send");
+        }
 
         let _ = shutdown.send(());
         Ok(())

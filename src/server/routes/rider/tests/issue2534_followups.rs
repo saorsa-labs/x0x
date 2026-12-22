@@ -2335,6 +2335,59 @@ async fn rider_events_sse_delivers_only_owning_rider_direct_send_events_when_dm_
         "rider C without dm:send scope must not receive direct_send events"
     );
 
+    let late_ob = mk_ob(
+        "rider-a-late",
+        mk_rider_payload(&sub_a, "a-dm-3"),
+        now_ms + 5_000,
+    );
+    let late_rid = late_ob.request_id_bytes().unwrap();
+    let late_digest = late_ob.payload_digest();
+    let peer_machine = x0x::identity::MachineId([0x7c; 32]);
+    let outbox = &local.state.direct_send_outbox;
+    assert_eq!(
+        outbox.enqueue(late_ob, empty_ledger).await,
+        crate::server::routes::direct_outbox::EnqueueOutcome::Queued
+    );
+    outbox
+        .note_attempts(vec![(
+            late_rid,
+            peer_hex.clone(),
+            late_digest,
+            peer_machine,
+        )])
+        .await
+        .unwrap();
+    let expiry = crate::server::routes::direct_outbox::DirectSendNow {
+        wall_ms: now_ms + 5_000,
+        mono_ms: 0,
+    };
+    outbox.step(expiry, &|_| empty_ledger, &OkTransport).await;
+    // Reloading replaces the in-memory ledger with the stored one.
+    outbox.load_at(expiry).await.unwrap();
+    assert!(
+        outbox
+            .settle_late_ack(&late_rid, &peer, &peer_machine)
+            .await
+    );
+    while !raw_a.contains("event: direct_send.delivered") || !raw_a.ends_with("\n\n") {
+        let chunk = tokio::time::timeout(Duration::from_secs(3), stream_a.next())
+            .await
+            .expect("rider A must receive its late delivery after a restart")
+            .expect("rider A stream ended")
+            .expect("rider A chunk");
+        raw_a.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    let late_event: serde_json::Value = raw_a
+        .split("\n\n")
+        .find(|frame| frame.contains("event: direct_send.delivered"))
+        .and_then(|frame| frame.lines().find_map(|l| l.strip_prefix("data: ")))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .expect("delivered frame data");
+    assert_eq!(late_event["data"]["logical_id"], "rider-a-late");
+    assert_eq!(late_event["data"]["sub_agent_id"], rider_a.sub_hex);
+    assert_eq!(late_event["data"]["late"], true);
+    raw_a.clear();
+
     for seq in 0..300u16 {
         let _ = local.state.broadcast_tx.send(crate::server::sse::SseEvent {
             event_type: "test.noise".to_string(),
