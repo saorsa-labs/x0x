@@ -1,5 +1,7 @@
 //! `x0x grant issue|list|revoke|received|renew|data` — ADR-0070 §2 share grants.
 
+use std::io::{BufRead, IsTerminal, Write};
+
 use crate::cli::{encode_segment, print_value, DaemonClient, OutputFormat};
 use anyhow::Result;
 
@@ -8,6 +10,179 @@ pub const DEFAULT_DM_GRANT_TTL_SECS: u64 = x0x_client::MAX_SHARE_GRANT_LIFETIME_
 
 /// Exact CLI command for opting a daemon into announcing its user identity.
 pub const ANNOUNCE_CONSENT_HINT_CMD: &str = "x0x announce --include-user --consent";
+
+const AGENT_SESSION_MARKERS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SAFE_MODE",
+    "CLAUDE_CODE_SIMPLE",
+    "GROK_HOOK_EVENT",
+    "GEMINI_CLI",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CODEX_THREAD_ID",
+    "CODEX_CI",
+];
+
+fn is_in_agent_session() -> bool {
+    AGENT_SESSION_MARKERS
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+}
+
+/// Inputs deciding whether `x0x grant dm` may interactively ask to include
+/// enrolled local harnesses.
+#[derive(Debug, Clone, Copy)]
+pub struct DmHarnessPromptContext {
+    pub stdin_is_tty: bool,
+    pub stdout_is_tty: bool,
+    pub stderr_is_tty: bool,
+    pub format: OutputFormat,
+    pub dumping_requests: bool,
+    pub in_agent_session: bool,
+    pub include_harnesses: bool,
+    pub no_harnesses: bool,
+    pub has_explicit_harnesses: bool,
+}
+
+/// Return `true` only when a human is running `x0x grant dm` in text mode at an
+/// interactive terminal with no harness flags specified and not inside an AI
+/// agent session.
+#[must_use]
+pub fn can_prompt_for_dm_harnesses(ctx: DmHarnessPromptContext) -> bool {
+    ctx.stdin_is_tty
+        && (ctx.stderr_is_tty || ctx.stdout_is_tty)
+        && matches!(ctx.format, OutputFormat::Text)
+        && !ctx.dumping_requests
+        && !ctx.in_agent_session
+        && !ctx.include_harnesses
+        && !ctx.no_harnesses
+        && !ctx.has_explicit_harnesses
+}
+
+/// Return `true` when `x0x grant dm` should prompt to include enrolled local
+/// harnesses.
+#[must_use]
+pub fn should_prompt_for_dm_harnesses(
+    ctx: DmHarnessPromptContext,
+    enrolled_harness_count: usize,
+) -> bool {
+    can_prompt_for_dm_harnesses(ctx) && enrolled_harness_count > 0
+}
+
+/// Prompt text shown on an interactive terminal when enrolled local harnesses
+/// would otherwise be excluded from `x0x grant dm`.
+#[must_use]
+pub fn format_dm_harness_prompt(labels: &[&str]) -> String {
+    format!(
+        "Also let this friend wake your assistant(s) [{}]? [y/N] ",
+        labels.join(", ")
+    )
+}
+
+/// Parse a yes/no prompt answer, defaulting to `false` (No) on empty input,
+/// EOF, or anything other than `y`/`yes` (case-insensitive).
+#[must_use]
+pub fn parse_yes_no_default_no(input: &str) -> bool {
+    matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn prompt_dm_harnesses_io<R: BufRead, W: Write>(
+    labels: &[&str],
+    mut reader: R,
+    mut writer: W,
+) -> bool {
+    if labels.is_empty() {
+        return false;
+    }
+    if writer
+        .write_all(format_dm_harness_prompt(labels).as_bytes())
+        .is_err()
+        || writer.flush().is_err()
+    {
+        return false;
+    }
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => parse_yes_no_default_no(&line),
+    }
+}
+
+fn dm_grantee_flag(user: Option<&str>, agent: Option<&str>) -> String {
+    match (user, agent) {
+        (Some(u), None) => format!("--user {u}"),
+        (None, Some(a)) => format!("--agent {a}"),
+        _ => "--user <uid>".to_string(),
+    }
+}
+
+/// Follow-up command printed in human text output when `x0x grant dm` leaves
+/// harnesses excluded.
+#[must_use]
+pub fn format_dm_grant_followup_include_harnesses_line(
+    user: Option<&str>,
+    agent: Option<&str>,
+) -> String {
+    format!(
+        "To let them wake your assistant(s) later: x0x grant dm {} --include-harnesses",
+        dm_grantee_flag(user, agent)
+    )
+}
+
+/// The follow-up names `--include-harnesses`, so it is noise when that flag was
+/// just used and found nothing enrolled.
+fn should_print_include_harnesses_followup(
+    include_harnesses: bool,
+    granted_harness_count: usize,
+) -> bool {
+    !include_harnesses && granted_harness_count == 0
+}
+
+/// Copy-pasteable commands for the friend when one or more harnesses are
+/// included in a DM grant (human text output only).
+#[must_use]
+pub fn format_dm_grant_friend_commands(
+    daemon_agent_id: Option<&str>,
+    harnesses: &[x0x_client::ResolvedHarness],
+) -> Option<String> {
+    if harnesses.is_empty() {
+        return None;
+    }
+    let (daemon_arg, missing_daemon_id) =
+        match daemon_agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => (id, false),
+            None => ("<your-daemon-agent-id>", true),
+        };
+    let mut lines = vec!["Commands for your friend:".to_string()];
+    if missing_daemon_id {
+        lines.push(
+            "  (this daemon's agent id was unavailable; replace <your-daemon-agent-id> with the agent_id from `x0x agent`)"
+                .to_string(),
+        );
+    }
+    for h in harnesses {
+        let lower = h.label.to_ascii_lowercase();
+        let alias_name =
+            if crate::cli::commands::alias::validate_alias(&format!("{lower}@owner")).is_ok() {
+                format!("{lower}@<owner>")
+            } else {
+                "<you>@<owner>".to_string()
+            };
+        let sub_id = if h.sub_agent_id.is_empty() {
+            "<sub_agent_id>"
+        } else {
+            h.sub_agent_id.as_str()
+        };
+        lines.push(format!(
+            "  x0x harness dm --as <their-label> {daemon_arg} {sub_id} \"hello\""
+        ));
+        lines.push(format!(
+            "  x0x alias add {alias_name} {daemon_arg} --harness-id {sub_id}"
+        ));
+    }
+    Some(lines.join("\n"))
+}
 
 /// `x0x grant issue GRANT_JSON` — GRANT_JSON is the `POST /grants` body
 /// (literal, `@path` or a bare path, or `-` for stdin), e.g.
@@ -33,12 +208,177 @@ pub async fn dm(
     announce: bool,
     no_names: bool,
 ) -> Result<()> {
+    dm_with_include_harnesses(
+        client, user, agent, ttl_secs, deliver_to, harnesses, announce, no_names, false,
+    )
+    .await
+}
+
+/// `x0x grant dm (--user USER_ID | --agent AGENT_ID) [--ttl-secs N] [--deliver-to AGENT]... [--harness LABEL]... [--include-harnesses] [--announce] [--no-names]`
+/// — issue a `dm` ShareGrant covering all of this owner's certified daemons,
+/// plus any local harnesses specified via `--harness` or all enrolled local
+/// harnesses when `include_harnesses` is `true`.
+#[allow(clippy::too_many_arguments)]
+pub async fn dm_with_include_harnesses(
+    client: &DaemonClient,
+    user: Option<&str>,
+    agent: Option<&str>,
+    ttl_secs: Option<u64>,
+    deliver_to: &[String],
+    harnesses: &[String],
+    announce: bool,
+    no_names: bool,
+    include_harnesses: bool,
+) -> Result<()> {
+    dm_with_harness_flags(
+        client,
+        user,
+        agent,
+        ttl_secs,
+        deliver_to,
+        harnesses,
+        announce,
+        no_names,
+        include_harnesses,
+        false,
+    )
+    .await
+}
+
+/// `x0x grant dm (--user USER_ID | --agent AGENT_ID) [--ttl-secs N] [--deliver-to AGENT]... [--harness LABEL]... [--include-harnesses | --no-harnesses] [--announce] [--no-names]`
+/// — issue a `dm` ShareGrant covering all of this owner's certified daemons,
+/// plus any local harnesses specified via `--harness`, all enrolled local
+/// harnesses when `include_harnesses` is `true`, or interactive human opt-in
+/// when neither flag is set at a TTY in text mode.
+#[allow(clippy::too_many_arguments)]
+pub async fn dm_with_harness_flags(
+    client: &DaemonClient,
+    user: Option<&str>,
+    agent: Option<&str>,
+    ttl_secs: Option<u64>,
+    deliver_to: &[String],
+    harnesses: &[String],
+    announce: bool,
+    no_names: bool,
+    include_harnesses: bool,
+    no_harnesses: bool,
+) -> Result<()> {
+    let stdin_is_tty = std::io::stdin().is_terminal();
+    let stdout_is_tty = std::io::stdout().is_terminal();
+    let stderr_is_tty = std::io::stderr().is_terminal();
+    let prompt_ctx = DmHarnessPromptContext {
+        stdin_is_tty,
+        stdout_is_tty,
+        stderr_is_tty,
+        format: client.format(),
+        dumping_requests: client.dumping_requests(),
+        in_agent_session: is_in_agent_session(),
+        include_harnesses,
+        no_harnesses,
+        has_explicit_harnesses: !harnesses.is_empty(),
+    };
+    let stdin = std::io::stdin();
+    let reader = stdin.lock();
+    if stderr_is_tty {
+        dm_with_io(
+            client,
+            user,
+            agent,
+            ttl_secs,
+            deliver_to,
+            harnesses,
+            announce,
+            no_names,
+            include_harnesses,
+            no_harnesses,
+            prompt_ctx,
+            reader,
+            std::io::stderr(),
+        )
+        .await
+    } else {
+        dm_with_io(
+            client,
+            user,
+            agent,
+            ttl_secs,
+            deliver_to,
+            harnesses,
+            announce,
+            no_names,
+            include_harnesses,
+            no_harnesses,
+            prompt_ctx,
+            reader,
+            std::io::stdout(),
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dm_with_io<R: BufRead, W: Write>(
+    client: &DaemonClient,
+    user: Option<&str>,
+    agent: Option<&str>,
+    ttl_secs: Option<u64>,
+    deliver_to: &[String],
+    harnesses: &[String],
+    announce: bool,
+    no_names: bool,
+    include_harnesses: bool,
+    no_harnesses: bool,
+    prompt_ctx: DmHarnessPromptContext,
+    reader: R,
+    writer: W,
+) -> Result<()> {
     let grantee_desc = match (user, agent) {
         (Some(u), None) => format!("user {u}"),
         (None, Some(a)) => format!("agent {a}"),
         _ => anyhow::bail!("set exactly one of --user or --agent"),
     };
-    let resolved_harnesses = client.resolve_harnesses(harnesses).await?;
+    if no_harnesses && (include_harnesses || !harnesses.is_empty()) {
+        anyhow::bail!("--no-harnesses conflicts with --include-harnesses and --harness");
+    }
+    let mut effective_include_harnesses = include_harnesses;
+    let mut prefetched_enrolled: Option<Vec<x0x_client::ResolvedHarness>> = None;
+    let resolved_harnesses = if include_harnesses || !harnesses.is_empty() {
+        client
+            .resolve_harnesses_with_all(harnesses, include_harnesses)
+            .await?
+    } else if can_prompt_for_dm_harnesses(prompt_ctx) {
+        let enrolled: Vec<x0x_client::ResolvedHarness> = client
+            .list_enrolled_harnesses()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| !h.sub_agent_id.trim().is_empty())
+            .collect();
+        if should_prompt_for_dm_harnesses(prompt_ctx, enrolled.len()) {
+            let labels: Vec<&str> = enrolled.iter().map(|h| h.label.as_str()).collect();
+            if prompt_dm_harnesses_io(&labels, reader, writer) {
+                effective_include_harnesses = true;
+                let mut deduped: Vec<x0x_client::ResolvedHarness> =
+                    Vec::with_capacity(enrolled.len());
+                for h in enrolled {
+                    if !deduped
+                        .iter()
+                        .any(|existing| existing.sub_agent_id == h.sub_agent_id)
+                    {
+                        deduped.push(h);
+                    }
+                }
+                deduped
+            } else {
+                prefetched_enrolled = Some(enrolled);
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let harness_ids: Vec<String> = resolved_harnesses
         .iter()
         .map(|h| h.sub_agent_id.clone())
@@ -56,28 +396,30 @@ pub async fn dm(
     if !client.dumping_requests() {
         let (wakeable_line, disabled_line) =
             format_dm_grant_harness_wake_lines(&grantee_desc, &resolved_harnesses);
-        let peer_dm_lines = if resolved_harnesses.is_empty() {
-            Vec::new()
+        let daemon_agent_id = if resolved_harnesses.is_empty() {
+            None
         } else {
-            let daemon_id = client
+            client
                 .get("/agent")
                 .await
                 .ok()
                 .and_then(|v| {
                     v.get("agent_id")
                         .and_then(|id| id.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(str::to_string)
                 })
-                .or_else(|| resolve_daemon_agent_id_fallback(&resp, &harness_ids));
-            format_dm_grant_peer_dm_commands(daemon_id.as_deref(), &resolved_harnesses)
+                .or_else(|| resolve_daemon_agent_id_fallback(&resp, &harness_ids))
         };
         match client.format() {
             OutputFormat::Text => {
                 if let Some(line) = wakeable_line {
                     println!("{line}");
-                }
-                for line in peer_dm_lines {
-                    println!("{line}");
+                } else if effective_include_harnesses && resolved_harnesses.is_empty() {
+                    println!(
+                        "No local harnesses are currently enrolled; grant covers your daemon agent(s) only."
+                    );
                 }
                 if let Some(note) = disabled_line {
                     eprintln!("{note}");
@@ -91,12 +433,31 @@ pub async fn dm(
                         "Released {released} queued DM request(s) from newly admitted sender(s)."
                     );
                 }
+                if !resolved_harnesses.is_empty() {
+                    if let Some(cmds) = format_dm_grant_friend_commands(
+                        daemon_agent_id.as_deref(),
+                        &resolved_harnesses,
+                    ) {
+                        println!("{cmds}");
+                    }
+                } else if should_print_include_harnesses_followup(
+                    effective_include_harnesses,
+                    resolved_harnesses.len(),
+                ) {
+                    println!(
+                        "{}",
+                        format_dm_grant_followup_include_harnesses_line(user, agent)
+                    );
+                }
             }
             OutputFormat::Json => {
                 if let Some(line) = wakeable_line {
                     eprintln!("{line}");
                 }
-                for line in peer_dm_lines {
+                for line in format_dm_grant_peer_dm_commands(
+                    daemon_agent_id.as_deref(),
+                    &resolved_harnesses,
+                ) {
                     eprintln!("{line}");
                 }
                 if let Some(note) = disabled_line {
@@ -104,12 +465,18 @@ pub async fn dm(
                 }
             }
         }
-        if has_rider_excluded(&resp) {
+        if !effective_include_harnesses && has_rider_excluded(&resp) {
             let mut harness_labels: std::collections::HashMap<String, String> = resolved_harnesses
                 .iter()
                 .map(|h| (h.sub_agent_id.clone(), h.label.clone()))
                 .collect();
-            if let Ok(listed) = client.get("/owner/harnesses").await {
+            if let Some(enrolled) = prefetched_enrolled {
+                for h in enrolled {
+                    if !h.sub_agent_id.is_empty() && !h.label.is_empty() {
+                        harness_labels.entry(h.sub_agent_id).or_insert(h.label);
+                    }
+                }
+            } else if let Ok(listed) = client.get("/owner/harnesses").await {
                 if let Some(entries) = listed.get("harnesses").and_then(|v| v.as_array()) {
                     for entry in entries {
                         if let (Some(sub_id), Some(label)) = (
@@ -138,6 +505,27 @@ pub async fn dm(
         eprintln!("{hint}");
     }
     Ok(())
+}
+
+/// Format a human-output hint when `x0x grant dm` leaves enrolled harness riders
+/// excluded (`skipped_agents[].reason == "rider_excluded"`).
+pub fn format_dm_grant_skipped_harness_hint(
+    resp: &serde_json::Value,
+    user: Option<&str>,
+    agent: Option<&str>,
+    enrolled_harnesses: &[x0x_client::ResolvedHarness],
+    include_harnesses: bool,
+) -> Option<String> {
+    if include_harnesses {
+        return None;
+    }
+    let harness_labels: std::collections::HashMap<String, String> = enrolled_harnesses
+        .iter()
+        .filter(|h| !h.sub_agent_id.is_empty() && !h.label.is_empty())
+        .map(|h| (h.sub_agent_id.clone(), h.label.clone()))
+        .collect();
+    let hints = format_dm_grant_rider_excluded_hints(resp, user, agent, &harness_labels);
+    (!hints.is_empty()).then(|| hints.join("\n"))
 }
 
 /// Build the `POST /grants` body for `x0x grant dm`.
@@ -341,7 +729,13 @@ pub fn format_dm_grant_rider_excluded_hints(
     let mut matched_labels: Vec<String> = Vec::new();
     let mut unmatched_ids: Vec<&str> = Vec::new();
     for id in excluded_ids {
-        if let Some(label) = harness_labels.get(id) {
+        let matched = harness_labels.get(id).or_else(|| {
+            harness_labels
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(id))
+                .map(|(_, v)| v)
+        });
+        if let Some(label) = matched {
             if !matched_labels.contains(label) {
                 matched_labels.push(label.clone());
             }
@@ -357,14 +751,14 @@ pub fn format_dm_grant_rider_excluded_hints(
             .collect::<Vec<_>>()
             .join(" ");
         hints.push(format!(
-            "hint: enrolled harness(es) excluded from this daemon-only DM grant (reason: rider_excluded): {}. The peer can DM the daemon but cannot wake {} until granted; run: x0x grant dm {grantee_flag} {harness_flags} (note: --harness takes the harness label from `x0x harness list`, not the daemon display name)",
+            "hint: enrolled harness(es) excluded from this daemon-only DM grant (reason: rider_excluded): {}. The peer can DM the daemon but cannot wake {} until granted; run: x0x grant dm {grantee_flag} {harness_flags} (or --include-harnesses for all; note: --harness takes the harness label from `x0x harness list`, not the daemon display name)",
             matched_labels.join(", "),
             matched_labels.join(", "),
         ));
     }
     if !unmatched_ids.is_empty() {
         hints.push(format!(
-            "hint: rider agent(s) excluded from this daemon-only DM grant (reason: rider_excluded): {}. The peer can DM the daemon but cannot wake a harness until it is granted; run: x0x grant dm {grantee_flag} --harness <label> (find the harness label with `x0x harness list`, not the daemon display name)",
+            "hint: rider agent(s) excluded from this daemon-only DM grant (reason: rider_excluded): {}. The peer can DM the daemon but cannot wake a harness until it is granted; run: x0x grant dm {grantee_flag} --harness <label> (or --include-harnesses for all local harnesses; find the harness label with `x0x harness list`, not the daemon display name)",
             unmatched_ids.join(", "),
         ));
     }
@@ -613,6 +1007,56 @@ fn read_json_arg(spec: &str) -> Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `dm()` reads the real terminal and environment, so a test that calls it
+    /// can block on keyboard input when a human runs it. This fixes the context
+    /// and supplies a `y` that must never be consumed.
+    async fn dm_non_interactive(
+        client: &DaemonClient,
+        user: &str,
+        harnesses: &[String],
+        announce: bool,
+        include_harnesses: bool,
+    ) -> Result<()> {
+        let ctx = DmHarnessPromptContext {
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stderr_is_tty: false,
+            format: client.format(),
+            dumping_requests: client.dumping_requests(),
+            in_agent_session: false,
+            include_harnesses,
+            no_harnesses: false,
+            has_explicit_harnesses: !harnesses.is_empty(),
+        };
+        let mut prompt_out = Vec::new();
+        let result = dm_with_io(
+            client,
+            Some(user),
+            None,
+            None,
+            &[],
+            harnesses,
+            announce,
+            false,
+            include_harnesses,
+            false,
+            ctx,
+            std::io::Cursor::new(b"y\n"),
+            &mut prompt_out,
+        )
+        .await;
+        assert!(prompt_out.is_empty(), "non-interactive grant dm prompted");
+        result
+    }
+
+    #[test]
+    fn include_harnesses_followup_only_prints_when_the_flag_was_not_used() {
+        assert!(should_print_include_harnesses_followup(false, 0));
+        assert!(!should_print_include_harnesses_followup(true, 0));
+        assert!(!should_print_include_harnesses_followup(false, 1));
+        assert!(!should_print_include_harnesses_followup(true, 2));
+    }
 
     #[test]
     fn grant_json_literal_parses_and_garbage_is_rejected() {
@@ -898,7 +1342,7 @@ mod tests {
             DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).expect("client");
 
         let user_id = "aa".repeat(32);
-        dm(&client, Some(&user_id), None, None, &[], &[], true, false)
+        dm_non_interactive(&client, &user_id, &[], true, false)
             .await
             .expect("dm with announce");
         server.abort();
@@ -956,7 +1400,7 @@ mod tests {
             DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).expect("client");
 
         let user_id = "aa".repeat(32);
-        let err = dm(&client, Some(&user_id), None, None, &[], &[], true, false)
+        let err = dm_non_interactive(&client, &user_id, &[], true, false)
             .await
             .expect_err("announce failure must abort before POST /grants");
         server.abort();
@@ -1061,18 +1505,9 @@ mod tests {
             "helper".to_string(),
             "claude".to_string(),
         ];
-        dm(
-            &client,
-            Some(&user_id),
-            None,
-            None,
-            &[],
-            &harnesses,
-            false,
-            false,
-        )
-        .await
-        .expect("dm with harnesses");
+        dm_non_interactive(&client, &user_id, &harnesses, false, false)
+            .await
+            .expect("dm with harnesses");
         server.abort();
 
         let entries = log.lock().expect("lock").clone();
@@ -1132,12 +1567,9 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).expect("client");
 
-        let err = dm(
+        let err = dm_non_interactive(
             &client,
-            Some(&"aa".repeat(32)),
-            None,
-            None,
-            &[],
+            &"aa".repeat(32),
             &["no-such-harness".to_string()],
             true,
             false,
@@ -1264,6 +1696,778 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn grant_dm_default_excludes_harnesses_and_skips_owner_harnesses_lookup() {
+        use axum::extract::State;
+        use std::sync::{Arc, Mutex};
+
+        type Log = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let app =
+            axum::Router::new()
+                .route(
+                    "/owner/harnesses",
+                    axum::routing::get(|State(log): State<Log>| async move {
+                        log.lock()
+                            .expect("lock")
+                            .push(("/owner/harnesses".to_string(), serde_json::Value::Null));
+                        axum::Json(serde_json::json!({"ok": true, "harnesses": []}))
+                    }),
+                )
+                .route(
+                    "/grants",
+                    axum::routing::post(
+                        |State(log): State<Log>,
+                         axum::Json(body): axum::Json<serde_json::Value>| async move {
+                            log.lock()
+                                .expect("lock")
+                                .push(("/grants".to_string(), body));
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "user_identity_consented": true,
+                                "delivery": [],
+                                "skipped_agents": [],
+                            }))
+                        },
+                    ),
+                )
+                .with_state(Arc::clone(&log));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).expect("client");
+
+        let user_id = "aa".repeat(32);
+        dm_non_interactive(&client, &user_id, &[], false, false)
+            .await
+            .expect("default dm grant");
+        server.abort();
+
+        let entries = log.lock().expect("lock").clone();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].0, "/grants");
+        assert!(entries[0].1.get("agents").is_none(), "{entries:?}");
+    }
+
+    #[tokio::test]
+    async fn grant_dm_include_harnesses_resolves_all_and_deduplicates_with_explicit() {
+        use axum::extract::State;
+        use std::sync::{Arc, Mutex};
+
+        type Log = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let claude_sub = "44".repeat(32);
+        let codex_sub = "55".repeat(32);
+        let claude_resp = claude_sub.clone();
+        let codex_resp = codex_sub.clone();
+
+        let app = axum::Router::new()
+            .route(
+                "/owner/harnesses",
+                axum::routing::get(move |State(log): State<Log>| {
+                    let claude_resp = claude_resp.clone();
+                    let codex_resp = codex_resp.clone();
+                    async move {
+                        log.lock()
+                            .expect("lock")
+                            .push(("/owner/harnesses".to_string(), serde_json::Value::Null));
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "harnesses": [
+                                {"label": "claude", "sub_agent_id": claude_resp, "allow_foreign_wake": true, "foreign_wake_profile": "text_only"},
+                                {"label": "codex", "sub_agent_id": codex_resp, "allow_foreign_wake": false, "foreign_wake_profile": "off"},
+                            ],
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/grants",
+                axum::routing::post(
+                    |State(log): State<Log>,
+                     axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        log.lock()
+                            .expect("lock")
+                            .push(("/grants".to_string(), body));
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "user_identity_consented": true,
+                            "delivery": [],
+                        }))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&log));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).expect("client");
+
+        let user_id = "aa".repeat(32);
+        dm_non_interactive(&client, &user_id, &[], false, true)
+            .await
+            .expect("include all");
+        dm_non_interactive(&client, &user_id, &["codex".to_string()], false, true)
+            .await
+            .expect("include all plus explicit");
+        server.abort();
+
+        let entries = log.lock().expect("lock").clone();
+        let grants: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|(p, _)| p == "/grants")
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(grants.len(), 2);
+        assert_eq!(
+            grants[0]["agents"],
+            serde_json::json!([claude_sub, codex_sub])
+        );
+        assert_eq!(
+            grants[1]["agents"],
+            serde_json::json!([codex_sub, claude_sub])
+        );
+    }
+
+    #[tokio::test]
+    async fn grant_dm_include_harnesses_with_unknown_explicit_label_aborts_early() {
+        use axum::extract::State;
+        use std::sync::{Arc, Mutex};
+
+        type Log = Arc<Mutex<Vec<String>>>;
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route(
+                "/owner/harnesses",
+                axum::routing::get(|State(log): State<Log>| async move {
+                    log.lock()
+                        .expect("lock")
+                        .push("/owner/harnesses".to_string());
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "harnesses": [
+                            {"label": "claude", "sub_agent_id": "44".repeat(32)},
+                        ],
+                    }))
+                }),
+            )
+            .route(
+                "/announce",
+                axum::routing::post(|State(log): State<Log>| async move {
+                    log.lock().expect("lock").push("/announce".to_string());
+                    axum::Json(serde_json::json!({"ok": true}))
+                }),
+            )
+            .route(
+                "/grants",
+                axum::routing::post(|State(log): State<Log>| async move {
+                    log.lock().expect("lock").push("/grants".to_string());
+                    axum::Json(serde_json::json!({"ok": true}))
+                }),
+            )
+            .with_state(Arc::clone(&log));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).expect("client");
+
+        let err = dm_non_interactive(
+            &client,
+            &"aa".repeat(32),
+            &["bogus".to_string()],
+            true,
+            true,
+        )
+        .await
+        .expect_err("unknown explicit harness must fail");
+        server.abort();
+        assert!(err.to_string().contains("bogus"), "{err}");
+        assert_eq!(
+            *log.lock().expect("lock"),
+            vec!["/owner/harnesses".to_string()]
+        );
+    }
+
+    #[test]
+    fn grant_dm_skipped_harness_hint_covers_single_multiple_fallback_and_suppression() {
+        let claude_id = "44".repeat(32);
+        let codex_id = "55".repeat(32);
+        let user_id = "aa".repeat(32);
+        let enrolled = vec![
+            x0x_client::ResolvedHarness {
+                label: "claude".to_string(),
+                sub_agent_id: claude_id.clone(),
+                allow_foreign_wake: Some(true),
+                foreign_wake_profile: Some("text_only".to_string()),
+            },
+            x0x_client::ResolvedHarness {
+                label: "codex".to_string(),
+                sub_agent_id: codex_id.clone(),
+                allow_foreign_wake: Some(false),
+                foreign_wake_profile: Some("off".to_string()),
+            },
+        ];
+
+        // Single skipped rider matched to local label.
+        let one = serde_json::json!({
+            "skipped_agents": [
+                {"agent_id": claude_id, "reason": "rider_excluded"},
+                {"agent_id": "dd".repeat(32), "reason": "certificate_not_in_cache"},
+            ],
+        });
+        let hint_one =
+            format_dm_grant_skipped_harness_hint(&one, Some(&user_id), None, &enrolled, false)
+                .expect("single hint");
+        assert!(hint_one.contains("rider_excluded"), "{hint_one}");
+        assert!(hint_one.contains("cannot wake claude"), "{hint_one}");
+        assert!(
+            hint_one.contains(&format!("x0x grant dm --user {user_id} --harness claude")),
+            "{hint_one}"
+        );
+        assert!(hint_one.contains("--include-harnesses"), "{hint_one}");
+        assert!(hint_one.contains("x0x harness list"), "{hint_one}");
+        assert!(
+            hint_one.contains("not the daemon display name"),
+            "{hint_one}"
+        );
+
+        // Multiple skipped riders matched to local labels (including case-insensitive match).
+        let two = serde_json::json!({
+            "skipped_agents": [
+                {"agent_id": claude_id.to_ascii_uppercase(), "reason": "rider_excluded"},
+                {"agent_id": codex_id, "reason": "rider_excluded"},
+            ],
+        });
+        let hint_two =
+            format_dm_grant_skipped_harness_hint(&two, Some(&user_id), None, &enrolled, false)
+                .expect("multi hint");
+        assert!(hint_two.contains("rider_excluded"), "{hint_two}");
+        assert!(hint_two.contains("cannot wake claude, codex"), "{hint_two}");
+        assert!(
+            hint_two.contains("--harness claude --harness codex"),
+            "{hint_two}"
+        );
+        assert!(hint_two.contains("--include-harnesses"), "{hint_two}");
+        assert!(hint_two.contains("x0x harness list"), "{hint_two}");
+        assert!(
+            hint_two.contains("not the daemon display name"),
+            "{hint_two}"
+        );
+
+        // No local label match falls back to unmatched id + --harness <label> + --include-harnesses.
+        let unmatched_id = "ee".repeat(32);
+        let unknown = serde_json::json!({
+            "skipped_agents": [
+                {"agent_id": unmatched_id, "reason": "rider_excluded"},
+            ],
+        });
+        let hint_unknown = format_dm_grant_skipped_harness_hint(
+            &unknown,
+            None,
+            Some("bb".repeat(32).as_str()),
+            &[],
+            false,
+        )
+        .expect("fallback hint");
+        assert!(hint_unknown.contains("rider_excluded"), "{hint_unknown}");
+        assert!(hint_unknown.contains(&unmatched_id), "{hint_unknown}");
+        assert!(hint_unknown.contains("--agent "), "{hint_unknown}");
+        assert!(hint_unknown.contains("--harness <label>"), "{hint_unknown}");
+        assert!(
+            hint_unknown.contains("--include-harnesses"),
+            "{hint_unknown}"
+        );
+        assert!(hint_unknown.contains("x0x harness list"), "{hint_unknown}");
+        assert!(
+            hint_unknown.contains("not the daemon display name"),
+            "{hint_unknown}"
+        );
+
+        // Suppressed when include_harnesses is true or when no riders are skipped.
+        assert!(
+            format_dm_grant_skipped_harness_hint(&one, Some(&user_id), None, &enrolled, true)
+                .is_none()
+        );
+        let none = serde_json::json!({
+            "skipped_agents": [{"agent_id": "dd".repeat(32), "reason": "certificate_not_in_cache"}],
+        });
+        assert!(format_dm_grant_skipped_harness_hint(
+            &none,
+            Some(&user_id),
+            None,
+            &enrolled,
+            false
+        )
+        .is_none());
+    }
+
+    fn interactive_ctx() -> DmHarnessPromptContext {
+        DmHarnessPromptContext {
+            stdin_is_tty: true,
+            stdout_is_tty: true,
+            stderr_is_tty: true,
+            format: OutputFormat::Text,
+            dumping_requests: false,
+            in_agent_session: false,
+            include_harnesses: false,
+            no_harnesses: false,
+            has_explicit_harnesses: false,
+        }
+    }
+
+    #[test]
+    fn should_prompt_for_dm_harnesses_is_fail_closed_for_non_tty_json_agent_and_flags() {
+        let base = interactive_ctx();
+        assert!(should_prompt_for_dm_harnesses(base, 1));
+        assert!(should_prompt_for_dm_harnesses(base, 3));
+        assert!(!should_prompt_for_dm_harnesses(base, 0));
+
+        // stdin + stderr only, or stdin + stdout only, still count as interactive TTY.
+        assert!(should_prompt_for_dm_harnesses(
+            DmHarnessPromptContext {
+                stdout_is_tty: false,
+                ..base
+            },
+            1
+        ));
+        assert!(should_prompt_for_dm_harnesses(
+            DmHarnessPromptContext {
+                stderr_is_tty: false,
+                ..base
+            },
+            1
+        ));
+
+        // Missing stdin TTY or both output TTYs disables prompting.
+        assert!(!should_prompt_for_dm_harnesses(
+            DmHarnessPromptContext {
+                stdin_is_tty: false,
+                ..base
+            },
+            1
+        ));
+        assert!(!should_prompt_for_dm_harnesses(
+            DmHarnessPromptContext {
+                stdout_is_tty: false,
+                stderr_is_tty: false,
+                ..base
+            },
+            1
+        ));
+
+        // --json, --dump-request, agent session, and explicit harness flags never prompt.
+        for ctx in [
+            DmHarnessPromptContext {
+                format: OutputFormat::Json,
+                ..base
+            },
+            DmHarnessPromptContext {
+                dumping_requests: true,
+                ..base
+            },
+            DmHarnessPromptContext {
+                in_agent_session: true,
+                ..base
+            },
+            DmHarnessPromptContext {
+                include_harnesses: true,
+                ..base
+            },
+            DmHarnessPromptContext {
+                no_harnesses: true,
+                ..base
+            },
+            DmHarnessPromptContext {
+                has_explicit_harnesses: true,
+                ..base
+            },
+        ] {
+            assert!(!can_prompt_for_dm_harnesses(ctx), "{ctx:?}");
+            assert!(!should_prompt_for_dm_harnesses(ctx, 2), "{ctx:?}");
+        }
+    }
+
+    #[test]
+    fn parse_yes_no_default_no_and_prompt_io() {
+        for yes in ["y", "Y", "yes", "YES", "Yes", "  y \n", "\tYeS\r\n"] {
+            assert!(parse_yes_no_default_no(yes), "{yes:?}");
+        }
+        for no in ["", "\n", "n", "N", "no", "NO", "nope", "yep", "1", "true"] {
+            assert!(!parse_yes_no_default_no(no), "{no:?}");
+        }
+
+        assert_eq!(
+            format_dm_harness_prompt(&["claude"]),
+            "Also let this friend wake your assistant(s) [claude]? [y/N] "
+        );
+        assert_eq!(
+            format_dm_harness_prompt(&["claude", "codex"]),
+            "Also let this friend wake your assistant(s) [claude, codex]? [y/N] "
+        );
+
+        let mut out = Vec::new();
+        assert!(prompt_dm_harnesses_io(
+            &["claude"],
+            std::io::Cursor::new(b"y\n"),
+            &mut out
+        ));
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "Also let this friend wake your assistant(s) [claude]? [y/N] "
+        );
+
+        for input in [&b""[..], &b"\n"[..], &b"n\n"[..], &b"maybe\n"[..]] {
+            let mut buf = Vec::new();
+            assert!(
+                !prompt_dm_harnesses_io(
+                    &["claude", "codex"],
+                    std::io::Cursor::new(input),
+                    &mut buf
+                ),
+                "{input:?}"
+            );
+            assert_eq!(
+                String::from_utf8(buf).expect("utf8"),
+                "Also let this friend wake your assistant(s) [claude, codex]? [y/N] "
+            );
+        }
+
+        let mut empty_out = Vec::new();
+        assert!(!prompt_dm_harnesses_io(
+            &[],
+            std::io::Cursor::new(b"y\n"),
+            &mut empty_out
+        ));
+        assert!(empty_out.is_empty());
+    }
+
+    #[test]
+    fn format_dm_grant_followup_and_friend_commands() {
+        let user_id = "aa".repeat(32);
+        let agent_id = "bb".repeat(32);
+        let daemon_id = "cc".repeat(32);
+        let claude_sub = "44".repeat(32);
+        let codex_sub = "55".repeat(32);
+
+        assert_eq!(
+            format_dm_grant_followup_include_harnesses_line(Some(&user_id), None),
+            format!("To let them wake your assistant(s) later: x0x grant dm --user {user_id} --include-harnesses")
+        );
+        assert_eq!(
+            format_dm_grant_followup_include_harnesses_line(None, Some(&agent_id)),
+            format!("To let them wake your assistant(s) later: x0x grant dm --agent {agent_id} --include-harnesses")
+        );
+
+        assert!(format_dm_grant_friend_commands(Some(&daemon_id), &[]).is_none());
+
+        let harnesses = vec![
+            x0x_client::ResolvedHarness {
+                label: "claude".to_string(),
+                sub_agent_id: claude_sub.clone(),
+                allow_foreign_wake: Some(true),
+                foreign_wake_profile: Some("text_only".to_string()),
+            },
+            x0x_client::ResolvedHarness {
+                label: "Bad Label!".to_string(),
+                sub_agent_id: codex_sub.clone(),
+                allow_foreign_wake: Some(true),
+                foreign_wake_profile: Some("text_only".to_string()),
+            },
+        ];
+        let with_id =
+            format_dm_grant_friend_commands(Some(&daemon_id), &harnesses).expect("friend cmds");
+        assert!(
+            with_id.contains(&format!(
+                "x0x harness dm --as <their-label> {daemon_id} {claude_sub} \"hello\""
+            )),
+            "{with_id}"
+        );
+        assert!(
+            with_id.contains(&format!(
+                "x0x alias add claude@<owner> {daemon_id} --harness-id {claude_sub}"
+            )),
+            "{with_id}"
+        );
+        assert!(
+            with_id.contains(&format!(
+                "x0x harness dm --as <their-label> {daemon_id} {codex_sub} \"hello\""
+            )),
+            "{with_id}"
+        );
+        assert!(
+            with_id.contains(&format!(
+                "x0x alias add <you>@<owner> {daemon_id} --harness-id {codex_sub}"
+            )),
+            "{with_id}"
+        );
+        assert!(!with_id.contains("<your-daemon-agent-id>"), "{with_id}");
+
+        let without_id = format_dm_grant_friend_commands(None, &harnesses[..1]).expect("fallback");
+        assert!(
+            without_id.contains("<your-daemon-agent-id>"),
+            "{without_id}"
+        );
+        assert!(without_id.contains("x0x agent"), "{without_id}");
+        assert!(
+            without_id.contains(&format!(
+                "x0x harness dm --as <their-label> <your-daemon-agent-id> {claude_sub} \"hello\""
+            )),
+            "{without_id}"
+        );
+        assert!(
+            without_id.contains(&format!(
+                "x0x alias add claude@<owner> <your-daemon-agent-id> --harness-id {claude_sub}"
+            )),
+            "{without_id}"
+        );
+    }
+
+    async fn spawn_grant_prompt_mock_server() -> (
+        String,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+        String,
+        String,
+        String,
+    ) {
+        use axum::extract::State;
+        use std::sync::{Arc, Mutex};
+
+        type Log = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let claude_sub = "44".repeat(32);
+        let codex_sub = "55".repeat(32);
+        let daemon_id = "cc".repeat(32);
+        let claude_resp = claude_sub.clone();
+        let codex_resp = codex_sub.clone();
+        let daemon_resp = daemon_id.clone();
+
+        let app = axum::Router::new()
+            .route(
+                "/owner/harnesses",
+                axum::routing::get(move |State(log): State<Log>| {
+                    let claude_resp = claude_resp.clone();
+                    let codex_resp = codex_resp.clone();
+                    async move {
+                        log.lock()
+                            .expect("lock")
+                            .push(("/owner/harnesses".to_string(), serde_json::Value::Null));
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "harnesses": [
+                                {"label": "claude", "sub_agent_id": claude_resp, "allow_foreign_wake": true, "foreign_wake_profile": "text_only"},
+                                {"label": "codex", "sub_agent_id": codex_resp, "allow_foreign_wake": false, "foreign_wake_profile": "off"},
+                            ],
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/agent",
+                axum::routing::get(move |State(log): State<Log>| {
+                    let daemon_resp = daemon_resp.clone();
+                    async move {
+                        log.lock()
+                            .expect("lock")
+                            .push(("/agent".to_string(), serde_json::Value::Null));
+                        axum::Json(serde_json::json!({ "ok": true, "agent_id": daemon_resp }))
+                    }
+                }),
+            )
+            .route(
+                "/grants",
+                axum::routing::post(
+                    |State(log): State<Log>,
+                     axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        log.lock()
+                            .expect("lock")
+                            .push(("/grants".to_string(), body));
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "user_identity_consented": true,
+                            "delivery": [],
+                            "skipped_agents": [],
+                        }))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&log));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, server, log, claude_sub, codex_sub, daemon_id)
+    }
+
+    #[tokio::test]
+    async fn grant_dm_interactive_prompt_yes_includes_all_and_queries_agent() {
+        let (url, server, log, claude_sub, codex_sub, _daemon_id) =
+            spawn_grant_prompt_mock_server().await;
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).expect("client");
+        let user_id = "aa".repeat(32);
+        let mut prompt_out = Vec::new();
+
+        dm_with_io(
+            &client,
+            Some(&user_id),
+            None,
+            None,
+            &[],
+            &[],
+            false,
+            false,
+            false,
+            false,
+            interactive_ctx(),
+            std::io::Cursor::new(b"y\n"),
+            &mut prompt_out,
+        )
+        .await
+        .expect("interactive yes");
+        server.abort();
+
+        assert_eq!(
+            String::from_utf8(prompt_out).expect("utf8"),
+            "Also let this friend wake your assistant(s) [claude, codex]? [y/N] "
+        );
+        let entries = log.lock().expect("lock").clone();
+        assert_eq!(
+            entries.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            vec!["/owner/harnesses", "/grants", "/agent"]
+        );
+        assert_eq!(
+            entries[1].1["agents"],
+            serde_json::json!([claude_sub, codex_sub])
+        );
+    }
+
+    #[tokio::test]
+    async fn grant_dm_interactive_prompt_default_no_and_eof_exclude_harnesses() {
+        for input in [&b""[..], &b"\n"[..], &b"n\n"[..]] {
+            let (url, server, log, _claude_sub, _codex_sub, _daemon_id) =
+                spawn_grant_prompt_mock_server().await;
+            let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).expect("client");
+            let user_id = "aa".repeat(32);
+            let mut prompt_out = Vec::new();
+
+            dm_with_io(
+                &client,
+                Some(&user_id),
+                None,
+                None,
+                &[],
+                &[],
+                false,
+                false,
+                false,
+                false,
+                interactive_ctx(),
+                std::io::Cursor::new(input),
+                &mut prompt_out,
+            )
+            .await
+            .expect("interactive decline");
+            server.abort();
+
+            assert_eq!(
+                String::from_utf8(prompt_out).expect("utf8"),
+                "Also let this friend wake your assistant(s) [claude, codex]? [y/N] "
+            );
+            let entries = log.lock().expect("lock").clone();
+            assert_eq!(
+                entries.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+                vec!["/owner/harnesses", "/grants"]
+            );
+            assert!(entries[1].1.get("agents").is_none(), "{entries:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grant_dm_no_harnesses_json_agent_and_non_tty_never_prompt_or_fetch_harnesses() {
+        let base = interactive_ctx();
+        let cases = [
+            (
+                OutputFormat::Text,
+                true,
+                DmHarnessPromptContext {
+                    no_harnesses: true,
+                    ..base
+                },
+            ),
+            (
+                OutputFormat::Json,
+                false,
+                DmHarnessPromptContext {
+                    format: OutputFormat::Json,
+                    ..base
+                },
+            ),
+            (
+                OutputFormat::Text,
+                false,
+                DmHarnessPromptContext {
+                    in_agent_session: true,
+                    ..base
+                },
+            ),
+            (
+                OutputFormat::Text,
+                false,
+                DmHarnessPromptContext {
+                    stdin_is_tty: false,
+                    ..base
+                },
+            ),
+        ];
+
+        for (format, no_harnesses, ctx) in cases {
+            let (url, server, log, _claude_sub, _codex_sub, _daemon_id) =
+                spawn_grant_prompt_mock_server().await;
+            let client = DaemonClient::new(None, Some(&url), format).expect("client");
+            let user_id = "aa".repeat(32);
+            let mut prompt_out = Vec::new();
+
+            dm_with_io(
+                &client,
+                Some(&user_id),
+                None,
+                None,
+                &[],
+                &[],
+                false,
+                false,
+                false,
+                no_harnesses,
+                ctx,
+                std::io::Cursor::new(b"y\n"),
+                &mut prompt_out,
+            )
+            .await
+            .expect("fail closed dm");
+            server.abort();
+
+            assert!(prompt_out.is_empty(), "{ctx:?}");
+            let entries = log.lock().expect("lock").clone();
+            assert_eq!(
+                entries.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+                vec!["/grants"],
+                "{ctx:?}"
+            );
+            assert!(entries[0].1.get("agents").is_none(), "{ctx:?}");
+        }
+    }
+
     #[test]
     fn grant_dm_rider_excluded_hints_name_exact_harness_command_or_fallback() {
         let user_id = "aa".repeat(32);
@@ -1288,6 +2492,7 @@ mod tests {
             hints[0]
         );
         assert!(hints[0].contains("cannot wake claude"), "{}", hints[0]);
+        assert!(hints[0].contains("--include-harnesses"), "{}", hints[0]);
         assert!(hints[0].contains("x0x harness list"), "{}", hints[0]);
         assert!(
             hints[0].contains("not the daemon display name"),
@@ -1308,6 +2513,11 @@ mod tests {
             fallback_hints[0].contains(&format!(
                 "x0x grant dm --agent {agent_id} --harness <label>"
             )),
+            "{}",
+            fallback_hints[0]
+        );
+        assert!(
+            fallback_hints[0].contains("--include-harnesses"),
             "{}",
             fallback_hints[0]
         );
@@ -1444,7 +2654,9 @@ mod tests {
                 axum::routing::get(move |State(log): State<Log>| {
                     let claude_for_harnesses = claude_for_harnesses.clone();
                     async move {
-                        log.lock().expect("lock").push("/owner/harnesses".to_string());
+                        log.lock()
+                            .expect("lock")
+                            .push("/owner/harnesses".to_string());
                         axum::Json(serde_json::json!({
                             "ok": true,
                             "harnesses": [{
@@ -1489,22 +2701,13 @@ mod tests {
 
         let user_id = "aa".repeat(32);
         // Daemon-only grant triggers best-effort GET /owner/harnesses for rider_excluded.
-        dm(&client, Some(&user_id), None, None, &[], &[], false, false)
+        dm_non_interactive(&client, &user_id, &[], false, false)
             .await
             .expect("daemon-only dm");
         // Harness grant fetches GET /agent to print exact daemon_id + sub_id command.
-        dm(
-            &client,
-            Some(&user_id),
-            None,
-            None,
-            &[],
-            &["claude".to_string()],
-            false,
-            false,
-        )
-        .await
-        .expect("harness dm");
+        dm_non_interactive(&client, &user_id, &["claude".to_string()], false, false)
+            .await
+            .expect("harness dm");
         server.abort();
 
         let entries = log.lock().expect("lock").clone();
