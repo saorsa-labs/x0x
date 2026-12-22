@@ -19,7 +19,7 @@ edition = "2021"
 [workspace]
 
 [dependencies]
-fips204 = { version = "=0.5.1", default-features = false, features = ["ml-dsa-65", "default-rng"] }
+fips204 = { version = "=0.5.2", default-features = false, features = ["ml-dsa-65", "default-rng"] }
 
 [profile.dev]
 opt-level = 1
