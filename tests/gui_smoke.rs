@@ -655,7 +655,7 @@ fn gui_signed_public_live_msg_id_upgrade_and_backward_pagination_behavior() {
         .arg("-e")
         .arg(r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
 const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
-const start=html.indexOf('let signedPublicPollTimer=null;');
+const start=html.indexOf('let signedPublicBackfillTimer=null;');
 const end=html.indexOf('// --- Space: Board ---',start);
 assert(start>=0&&end>start,'SignedPublic chat section exists');
 const source=html.slice(start,end);
@@ -1435,7 +1435,7 @@ const mentionStart=html.indexOf('const MAX_MENTIONS=');
 const mentionEnd=html.indexOf('function renderSidebar()',mentionStart);
 assert(mentionStart>=0&&mentionEnd>mentionStart,'mention resolver section exists');
 const sendStart=html.indexOf('async function sendSpaceChatSignedPublic(');
-const sendEnd=html.indexOf('let signedPublicPollTimer=null;',sendStart);
+const sendEnd=html.indexOf('let signedPublicBackfillTimer=null;',sendStart);
 assert(sendStart>=0&&sendEnd>sendStart,'sendSpaceChatSignedPublic exists');
 const threadStart=html.indexOf('async function sendThreadReply(');
 const threadEnd=html.indexOf('async function showAgentDetail(',threadStart);
@@ -2327,7 +2327,7 @@ fn gui_dm_delivery_state_tracks_send_hydration_and_polling() {
   assert.equal(dmHistory[ALICE].find(x=>x.msg_id==='m-unk').state,'ack_unknown');
   assert(dmBox.innerHTML.includes('data-delivery-state="ack_unknown"'),'DOM renders ack_unknown badge');
 
-  // 6. pollAll refreshes open DM view when unsettled messages exist and updates them to delivered/expired.
+  // 6. pollAll refreshes the open DM view and updates unsettled messages to delivered/expired.
   historyCalls=0;
   historyRows=[
     {msg_id:'m-unk',direction:'Outbound',author_agent:ME,sent_at_ms:2100,payload:unkPayload,delivery_state:'delivered'},
@@ -2424,12 +2424,12 @@ fn gui_dm_delivery_state_tracks_send_hydration_and_polling() {
   await ctx.hydrateDm(ALICE);
   assert.equal(dmHistory[ALICE].find(x=>x.text==='orphan reload').state,'failed','orphaned pre-reload sending transitions to failed');
 
-  // Age out unmatched client-only failed sends (>60s) and verify pollAll makes zero /history calls.
+  // Age out unmatched client-only failed sends (>60s) and verify pollAll still hydrates the open DM once.
   dmHistory[ALICE].forEach(x=>{if(x.state==='failed'&&!x.msg_id)x.timestamp=100;});
   historyCalls=0;
   await ctx.pollAll();
   await new Promise(r=>setTimeout(r,20));
-  assert.equal(historyCalls,0,'pollAll skips /history when all outbound DMs are settled');
+  assert.equal(historyCalls,1,'catch-up reads /history even when all outbound DMs are settled');
 
   // Durable 504: HTTP error carrying outcome 'ack_unknown' is unconfirmed, not failed.
   nextSendHandler=async()=>({_http_ok:false,_http_status:504,ok:false,error:'timeout',outcome:'ack_unknown',logical_id:'log-504'});
@@ -2456,4 +2456,1554 @@ fn gui_dm_delivery_state_tracks_send_hydration_and_polling() {
 })();
 "#,
     );
+}
+
+/// Event types the daemon sends on `broadcast_tx`, read from the non-test part
+/// of `src/server/**/*.rs`.
+fn daemon_broadcast_event_types() -> std::collections::BTreeSet<String> {
+    const MARKERS: [&str; 3] = [
+        "_EVENT: &str = \"",
+        "const EVENT: &'static str = \"",
+        "event_type: \"",
+    ];
+    let mut names = std::collections::BTreeSet::new();
+    let mut dirs = vec![std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/server"
+    ))];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read daemon source directory") {
+            let path = entry.expect("daemon source entry").path();
+            let file = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if file.contains("test") || file == "w3h" {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if !file.ends_with(".rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("read daemon source file");
+            let production = source
+                .find("mod tests {")
+                .map_or(source.as_str(), |end| &source[..end]);
+            for marker in MARKERS {
+                for (at, _) in production.match_indices(marker) {
+                    let rest = &production[at + marker.len()..];
+                    if let Some(end) = rest.find('"') {
+                        names.insert(rest[..end].to_string());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Regression and behavior test for push-driven GUI refreshes replacing the
+/// five removed `setInterval` polling loops.
+#[test]
+fn gui_push_events_replace_setinterval_polling() {
+    let html = x0x_gui::INDEX_HTML;
+    let mut intervals = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find("setInterval(") {
+        let slice = &rest[pos..];
+        let end = slice.find(')').map(|i| i + 1).unwrap_or(slice.len());
+        intervals.push(&slice[..end]);
+        rest = &slice[end..];
+    }
+    assert_eq!(
+        intervals,
+        vec![
+            "setInterval(renderTypingIndicator,1000)",
+            "setInterval(maybeRefreshSession,30000)",
+        ],
+        "GUI must keep only the typing indicator animation and local session-clock timers, got: {intervals:?}"
+    );
+    assert!(
+        !html.contains("signedPublicPollTimer"),
+        "signedPublicPollTimer must be removed"
+    );
+    assert!(
+        !html.contains("nagDiscover.pollTimer"),
+        "nagDiscover.pollTimer must be removed"
+    );
+
+    let daemon_events = daemon_broadcast_event_types();
+    for expected in [
+        "direct_send.expired",
+        "file:offer",
+        "group.join_request",
+        "kv:changed",
+        "status",
+        "system.health_verdict",
+        "task:changed",
+    ] {
+        assert!(
+            daemon_events.contains(expected),
+            "daemon event scan missed {expected}: {daemon_events:?}"
+        );
+    }
+    let daemon_events = serde_json::to_string(&daemon_events).expect("event names serialize");
+    let script = format!("const DAEMON_EVENTS={daemon_events};\n")
+        + r#"
+(async () => {
+  const vm=require('node:vm');
+  const assert=require('node:assert/strict');
+  const fs=require('node:fs');
+  const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+  const m=html.match(/<script>([\s\S]*?)<\/script>/);
+  assert(m,'GUI HTML must contain an inline <script>');
+  const script=m[1].split('// Apply theme on startup')[0];
+
+  let now=100000;
+  class FakeDate extends Date{
+    constructor(...args){super(...(args.length?args:[now]));}
+    static now(){return now;}
+  }
+  let nextTimerId=1;
+  const timers=new Map();
+  const fakeSetTimeout=(fn,ms)=>{const d=Math.max(0,Number(ms)||0);const id=nextTimerId++;timers.set(id,{fn,ms:d,dueAt:now+d});return id;};
+  const fakeClearTimeout=id=>{timers.delete(id);};
+  const advanceTo=targetMs=>{
+    while(true){
+      let nextId=null,nextTimer=null;
+      for(const [id,t] of timers.entries()){
+        if(t.dueAt<=targetMs&&(!nextTimer||t.dueAt<nextTimer.dueAt||(t.dueAt===nextTimer.dueAt&&id<nextId))){
+          nextId=id;nextTimer=t;
+        }
+      }
+      if(!nextTimer)break;
+      now=Math.max(now,nextTimer.dueAt);
+      timers.delete(nextId);
+      nextTimer.fn();
+    }
+    now=Math.max(now,targetMs);
+  };
+  const flushTimers=()=>{
+    const entries=[...timers.entries()];
+    timers.clear();
+    for(const [,t] of entries){
+      now=Math.max(now,t.dueAt);
+      t.fn();
+    }
+  };
+
+  const storage=new Map();
+  const makeEl=()=>({
+    innerHTML:'',value:'',checked:false,textContent:'',className:'',style:{},
+    scrollTop:0,scrollHeight:0,clientHeight:0,children:[],
+    get lastChild(){return this.children[this.children.length-1]||null;},
+    appendChild(c){this.children.push(c);return c;},
+    prepend(c){this.children.unshift(c);return c;},
+    removeChild(c){const i=this.children.indexOf(c);if(i>=0)this.children.splice(i,1);return c;},
+    focus(){},addEventListener(){},removeEventListener(){},querySelector:()=>null,querySelectorAll:()=>[],
+    setAttribute(){},getAttribute:()=>null,classList:{add(){},remove(){},toggle(){},contains:()=>false},
+  });
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl());return els.get(id);};
+
+  const sockets=[];
+  let throwNextWs=false;
+  function FakeWebSocket(url){
+    if(throwNextWs){throwNextWs=false;throw new Error('connect refused');}
+    this.url=url;
+    this.readyState=1;
+    this.sent=[];
+    this.closed=false;
+    this.send=data=>this.sent.push(data);
+    this.close=()=>{this.closed=true;this.readyState=3;};
+    sockets.push(this);
+  }
+
+  const eventSources=[];
+  function FakeEventSource(url){
+    this.url=url;
+    this.closed=false;
+    this.listeners=new Map();
+    this.onerror=null;
+    this.onopen=null;
+    this.triggerOpen=()=>{if(this.onopen)this.onopen({});};
+    this.addEventListener=(name,fn)=>{
+      if(!this.listeners.has(name))this.listeners.set(name,[]);
+      this.listeners.get(name).push(fn);
+    };
+    this.emit=(name,ev)=>{
+      for(const fn of (this.listeners.get(name)||[]))fn(ev);
+    };
+    this.triggerError=()=>{if(this.onerror)this.onerror({});};
+    this.close=()=>{this.closed=true;};
+    eventSources.push(this);
+  }
+
+  const flushMicrotasks=async(ticks=8)=>{
+    for(let i=0;i<ticks;i++)await Promise.resolve();
+  };
+
+  const registeredIntervals=[];
+  const ctx=vm.createContext({
+    console,
+    Date:FakeDate,
+    setTimeout:fakeSetTimeout,
+    clearTimeout:fakeClearTimeout,
+    setInterval:(fn,ms)=>{registeredIntervals.push([fn,ms]);return registeredIntervals.length;},
+    clearInterval(){},
+    URL,URLSearchParams,TextEncoder,TextDecoder,Uint8Array,ArrayBuffer,
+    localStorage:{
+      getItem:k=>storage.has(k)?storage.get(k):null,
+      setItem:(k,v)=>storage.set(k,String(v)),
+      removeItem:k=>storage.delete(k),
+    },
+    sessionStorage:{getItem:()=>null,setItem(){},removeItem(){}},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:''},
+    history:{replaceState(){}},
+    navigator:{clipboard:{writeText:async()=>{}}},
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    matchMedia:()=>({matches:false,addEventListener(){}}),addEventListener(){},
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},
+    WebSocket:FakeWebSocket,
+    EventSource:FakeEventSource,
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+
+  assert.equal(registeredIntervals.length,1,'only renderTypingIndicator interval may register before startup');
+  assert.equal(registeredIntervals[0][0].name,'renderTypingIndicator');
+  assert.equal(registeredIntervals[0][1],1000);
+
+  const S=vm.runInContext('S',ctx);
+  vm.runInContext("SESSION_TOKEN='test-token';sessionExpired=false;",ctx);
+
+  const origSignedPublicPoll=ctx.signedPublicPoll;
+  const origPollDiscovered=ctx.pollDiscovered;
+  const origHydrateDm=ctx.hydrateDm;
+  const origPollTransfers=ctx.pollTransfers;
+  const calls={
+    hydrateDm:[],pollBoard:0,pollTransfers:0,pollDash:0,pollNetworkView:0,
+    refreshUpgradeBanner:0,pollContacts:0,pollDiscovered:0,pollGroups:0,checkNewMachines:0,
+    nagFetchDiscover:0,pollPresence:0,signedPublicPoll:[],addChatMsg:[],toasts:[],
+  };
+  ctx.hydrateDm=async t=>{calls.hydrateDm.push(t);};
+  ctx.pollBoard=async()=>{calls.pollBoard++;};
+  ctx.pollTransfers=async()=>{calls.pollTransfers++;};
+  ctx.pollDash=async()=>{calls.pollDash++;};
+  ctx.pollNetworkView=async()=>{calls.pollNetworkView++;};
+  ctx.refreshUpgradeBanner=async()=>{calls.refreshUpgradeBanner++;};
+  ctx.pollContacts=async()=>{calls.pollContacts++;};
+  ctx.pollDiscovered=async()=>{calls.pollDiscovered++;};
+  ctx.pollGroups=async()=>{calls.pollGroups++;};
+  ctx.checkNewMachines=async()=>{calls.checkNewMachines++;};
+  ctx.nagFetchDiscover=async()=>{calls.nagFetchDiscover++;};
+  ctx.pollPresence=async()=>{calls.pollPresence++;};
+  ctx.signedPublicPoll=async(sid,force)=>{calls.signedPublicPoll.push([sid,force]);};
+  ctx.addChatMsg=(key,msg)=>{calls.addChatMsg.push([key,msg]);};
+  ctx.toast=(msg,kind)=>{calls.toasts.push([msg,kind]);};
+  const reset=()=>{
+    calls.hydrateDm=[];calls.pollBoard=0;calls.pollTransfers=0;calls.pollDash=0;
+    calls.pollNetworkView=0;calls.refreshUpgradeBanner=0;calls.pollContacts=0;
+    calls.pollDiscovered=0;calls.pollGroups=0;calls.checkNewMachines=0;calls.nagFetchDiscover=0;
+    calls.pollPresence=0;calls.signedPublicPoll=[];calls.addChatMsg=[];calls.toasts=[];
+    vm.runInContext('clearPushRefreshTimers(true);stopDmFollowUp();for(const o of [pushRefreshInFlight,pushRefreshLastAt])for(const k of Object.keys(o))delete o[k];signedPublicBackfillTimer=null;signedPublicBackfillLastAt=0;',ctx);
+    timers.clear();
+  };
+
+  const ME='00'.repeat(32);
+  const ALICE='aa'.repeat(32);
+  const BOB='bb'.repeat(32);
+  S.set('agentId',ME);
+
+  // 1. direct_send.* refreshes open DM view only for matching recipient (or unspecified recipient).
+  S.set('view','dm');S.set('dmTarget',ALICE);
+  ctx.handleWsMsg({type:'direct_send.delivered',data:{recipient:BOB}});
+  flushTimers();
+  assert.deepEqual(calls.hydrateDm,[],'mismatched recipient must not refresh active DM');
+  ctx.handleWsMsg({type:'direct_send.delivered',data:{recipient:ALICE}});
+  ctx.handleWsMsg({type:'direct_send.expired',data:{agent_id:ALICE}});
+  ctx.handleWsMsg({type:'direct_send.failed',data:{}});
+  assert.equal(timers.size,1,'burst direct_send.* events coalesce into one timer');
+  flushTimers();
+  assert.deepEqual(calls.hydrateDm,[ALICE],'direct_send.* refreshes active DM once');
+
+  // 2. task:changed / kv:changed refresh board only on space/board.
+  reset();
+  S.set('view','home');S.set('spaceApp','board');
+  ctx.handleWsMsg({type:'task:changed',data:{}});
+  ctx.handleWsMsg({type:'kv:changed',data:{}});
+  flushTimers();
+  assert.equal(calls.pollBoard,0,'board events ignored outside space/board');
+  S.set('view','space');S.set('spaceApp','board');
+  ctx.handleWsMsg({type:'task:changed',data:{}});
+  ctx.handleWsMsg({type:'kv:changed',data:{}});
+  flushTimers();
+  assert.equal(calls.pollBoard,1,'task:changed + kv:changed coalesce into one pollBoard');
+
+  // 3. Burst file:* events coalesce into one pollTransfers only on space/files.
+  reset();
+  S.set('view','space');S.set('spaceApp','chat');
+  ctx.handleWsMsg({type:'file:progress',data:{}});
+  flushTimers();
+  assert.equal(calls.pollTransfers,0,'file events ignored outside space/files');
+  S.set('spaceApp','files');
+  ctx.handleWsMsg({type:'file:progress',data:{}});
+  ctx.handleWsMsg({type:'file:progress',data:{}});
+  ctx.handleWsMsg({type:'file:complete',data:{}});
+  assert.equal(timers.size,1,'burst file:* events coalesce into one timer');
+  flushTimers();
+  assert.equal(calls.pollTransfers,1,'burst file:* triggers one pollTransfers');
+
+  // 4. system.* events refresh home/network/upgrade banner appropriately.
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'system.health_verdict',data:{}});
+  flushTimers();
+  assert.equal(calls.pollDash,1,'system.health_verdict refreshes home dashboard');
+  reset();
+  S.set('view','network');
+  ctx.handleWsMsg({type:'system.network_resume',data:{}});
+  flushTimers();
+  assert.equal(calls.pollNetworkView,1,'system.network_resume refreshes network view');
+  reset();
+  S.set('view','people');
+  ctx.handleWsMsg({type:'system.upgrade_state',data:{}});
+  flushTimers();
+  assert.equal(calls.refreshUpgradeBanner,1,'system.upgrade_state off-home refreshes upgrade banner');
+  assert.equal(calls.pollDash,0,'system.upgrade_state off-home skips pollDash');
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'system.upgrade_state',data:{}});
+  flushTimers();
+  assert.equal(calls.pollDash,1,'system.upgrade_state on home refreshes pollDash');
+
+  // 5. presence.* events refresh contacts, machines, and active home/network/presence views.
+  reset();
+  S.set('view','people');
+  ctx.handleWsMsg({type:'presence.machine_discovered',data:{}});
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.pollContacts,1,'presence.machine_discovered refreshes contacts');
+  assert.equal(calls.checkNewMachines,1,'presence.machine_discovered checks new machines');
+  assert.equal(calls.pollDiscovered,1,'presence.machine_discovered refreshes discovered off-home');
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'presence.online',data:{}});
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.pollContacts,1,'presence.online refreshes contacts');
+  assert.equal(calls.checkNewMachines,1,'presence.online checks new machines');
+  assert.equal(calls.pollDash,1,'presence.online refreshes home dashboard');
+
+  // 6. owner.synced refreshes contacts, groups, machines (when devices/agents changed), and home.
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'owner.synced',data:{changed:['devices']}});
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.pollContacts,1,'owner.synced refreshes contacts');
+  assert.equal(calls.pollGroups,1,'owner.synced refreshes groups');
+  assert.equal(calls.checkNewMachines,1,'owner.synced(devices) checks new machines');
+  assert.equal(calls.pollDash,1,'owner.synced refreshes home dashboard');
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'owner.synced',data:{changed:['names']}});
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.checkNewMachines,0,'owner.synced(names) skips checkNewMachines');
+
+  // 7. group.member_changed refreshes groups; group.discovered refreshes discover view only.
+  reset();
+  S.set('view','discover');
+  ctx.handleWsMsg({type:'group.discovered',data:{group_id:'g1'}});
+  flushTimers();
+  assert.equal(calls.nagFetchDiscover,1,'group.discovered refreshes discover view');
+  assert.equal(calls.pollGroups,0,'group.discovered does not refresh joined groups');
+  reset();
+  ctx.handleWsMsg({type:'group.member_changed',data:{group_id:'g1'}});
+  flushTimers();
+  assert.equal(calls.pollGroups,1,'group.member_changed refreshes groups');
+
+  // 8. SignedPublic message frames (remote + own-agent loopback) and mention backfill.
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicSeen.clear();signedPublicIdByKey.clear();",ctx);
+  const b64=obj=>Buffer.from(JSON.stringify(obj),'utf8').toString('base64');
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.g1',
+    origin:ALICE,
+    payload:b64({author_agent_id:ALICE,body:'hi remote',timestamp:1001,signature:'sig-remote-111111'}),
+  });
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.g1',
+    origin:ME,
+    payload:b64({author_agent_id:ME,body:'hi own cli',timestamp:1002,signature:'sig-own-222222'}),
+  });
+  await Promise.resolve();
+  assert.equal(calls.addChatMsg.length,2,'both remote and own-agent signed-public frames reach onGossipMessage');
+  assert.equal(calls.addChatMsg[0][1].text,'hi remote');
+  assert.equal(calls.addChatMsg[1][1].text,'hi own cli');
+  assert.equal(timers.size,1,'signed-public frames without canonical msg_id schedule one backfill');
+  flushTimers();
+  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'backfill timer invokes signedPublicPoll');
+
+  reset();
+  ctx.handleWsMsg({type:'mention',topic:'x0x.groups.public.g1',group_id:'g1',author_agent_id:ALICE,reason:'mention'});
+  flushTimers();
+  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'mention on open signed-public space schedules backfill');
+
+  // 9. wsConnect: the first open and every reconnect catch up once.
+  reset();
+  ctx.refreshAgentIdentity=async()=>({ok:true});
+  ctx.advertiseGuiVisibility=()=>{};
+  let catchUpCalls=0;
+  const origCatchUp=ctx.catchUpAfterWsOpen;
+  ctx.catchUpAfterWsOpen=()=>{catchUpCalls++;};
+  ctx.wsConnect();
+  assert.equal(sockets.length,1);
+  await sockets[0].onopen();
+  assert.equal(catchUpCalls,1,'the first ws.onopen catches up');
+  sockets[0].readyState=3;
+  sockets[0].onclose({code:1006});
+  flushTimers();
+  assert.equal(sockets.length,2,'ws reconnect opens a new socket');
+  await sockets[1].onopen();
+  assert.equal(catchUpCalls,2,'a reconnect catches up once more');
+
+  // Verify real catchUpAfterWsOpen refreshes visible views and chains checkNewMachines.
+  reset();
+  ctx.catchUpAfterWsOpen=origCatchUp;
+  S.set('view','discover');
+  await ctx.catchUpAfterWsOpen();
+  assert.equal(calls.pollContacts,1,'reconnect catch-up refreshes contacts');
+  assert.equal(calls.pollGroups,1,'reconnect catch-up refreshes groups');
+  assert.equal(calls.checkNewMachines,1,'reconnect catch-up runs checkNewMachines after pollContacts');
+  assert.equal(calls.nagFetchDiscover,1,'reconnect catch-up refreshes discover view when active');
+  assert.equal(calls.refreshUpgradeBanner,1,'reconnect catch-up refreshes upgrade banner off-home');
+  assert.equal(calls.pollDiscovered,1,'reconnect catch-up refreshes discovered agents off-home');
+
+  reset();
+  S.set('view','home');
+  await ctx.catchUpAfterWsOpen();
+  assert.equal(calls.pollDash,1,'reconnect catch-up on home calls pollDash');
+  assert.equal(calls.refreshUpgradeBanner,0,'reconnect catch-up on home relies on pollDash for upgrade banner');
+  assert.equal(calls.pollDiscovered,0,'reconnect catch-up on home relies on pollDash for discovered agents');
+
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';",ctx);
+  await ctx.catchUpAfterWsOpen();
+  assert.deepEqual(calls.signedPublicPoll,[['g1',false]],'reconnect catch-up refreshes signed-public chat');
+
+  // 10. closeActiveWs cancels pending push-refresh timers.
+  reset();
+  ctx.handleWsMsg({type:'group.member_changed',data:{group_id:'g1'}});
+  assert(timers.size>0,'pending timer exists before closeActiveWs');
+  ctx.closeActiveWs();
+  assert.equal(timers.size,0,'closeActiveWs clears pending push-refresh timers');
+  flushTimers();
+  assert.equal(calls.pollGroups,0,'cleared timer does not fire after closeActiveWs');
+
+  // 11. B1: steady 50 ms event stream for 2 s still refreshes via max-wait.
+  reset();
+  S.set('view','space');S.set('spaceApp','files');
+  const startNow=now;
+  for(let elapsed=0;elapsed<=2000;elapsed+=50){
+    advanceTo(startNow+elapsed);
+    ctx.handleWsMsg({type:'file:progress',data:{}});
+  }
+  assert(calls.pollTransfers>=1,'steady 50ms file:progress stream must still trigger pollTransfers within 2s, got '+calls.pollTransfers);
+  assert(calls.pollTransfers<=3,'max-wait must keep coalescing active under steady stream, got '+calls.pollTransfers);
+  flushTimers();
+
+  // Synchronous flood where clock passes max-wait before timers drain fires immediately.
+  reset();
+  S.set('view','space');S.set('spaceApp','files');
+  ctx.handleWsMsg({type:'file:progress',data:{}});
+  assert.equal(calls.pollTransfers,0,'initial debounced event waits before firing');
+  now+=1050;
+  ctx.handleWsMsg({type:'file:progress',data:{}});
+  assert.equal(calls.pollTransfers,1,'event past max-wait fires immediately without waiting for timer');
+  timers.clear();
+
+  // 12. B2/B3: signed-public global fallback topic x0x.groups.public.v1 (real GroupPublicMessage JSON shape) and guarded navigate unsubscribe.
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';signedPublicSeen.clear();signedPublicIdByKey.clear();",ctx);
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.v1',
+    origin:ALICE,
+    payload:b64({group_id:'g1',author_agent_id:ALICE,author_name:'Alice',kind:'chat',body:'via global',timestamp:1050,epoch:1,signature:'sig-glob-1111'}),
+  });
+  flushTimers();
+  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'matching x0x.groups.public.v1 GroupPublicMessage frame schedules backfill');
+  reset();
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.v1',
+    origin:ALICE,
+    payload:b64({group_id:'other-group',author_agent_id:ALICE,author_name:'Alice',kind:'chat',body:'wrong group',timestamp:1051,epoch:1,signature:'sig-glob-2222'}),
+  });
+  flushTimers();
+  assert.deepEqual(calls.signedPublicPoll,[],'non-matching x0x.groups.public.v1 frame must not backfill');
+
+  // Undecodable global-topic frames (e.g. binary X0XPM4) fail open with debounced backfill.
+  reset();
+  const binaryPayload=Buffer.from('X0XPM4\x00\x01\xff','binary').toString('base64');
+  ctx.handleWsMsg({type:'message',topic:'x0x.groups.public.v1',origin:ALICE,payload:binaryPayload});
+  ctx.handleWsMsg({type:'message',topic:'x0x.groups.public.v1',origin:ALICE,payload:binaryPayload});
+  assert.equal(timers.size,1,'burst undecodable global-topic frames coalesce into one backfill timer');
+  flushTimers();
+  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'undecodable global-topic frame schedules debounced backfill');
+
+  // Verify navigate('home') unsubscribes both per-group and global signed-public topics when subscribed.
+  const navSock=new FakeWebSocket('ws://127.0.0.1:12700/ws/direct');
+  vm.runInContext("ws=null;wsSubs.clear();wsSubs.add('x0x.groups.public.g1');wsSubs.add('x0x.groups.public.v1');",ctx);
+  ctx.ws=navSock;
+  const origRenderView=ctx.renderView,origUpdateSidebarActive=ctx.updateSidebarActive,origHideDetail=ctx.hideDetail,origSyncHash=ctx.syncHash;
+  ctx.renderView=()=>{};ctx.updateSidebarActive=()=>{};ctx.hideDetail=()=>{};ctx.syncHash=()=>{};
+  vm.runInContext("ws=globalThis.ws;navigate('home');",ctx);
+  const remainingSubs=vm.runInContext('[...wsSubs]',ctx);
+  assert(!remainingSubs.includes('x0x.groups.public.g1'),'navigate away must drop per-group topic');
+  assert(!remainingSubs.includes('x0x.groups.public.v1'),'navigate away must drop global fallback topic');
+  const unsubTopics=navSock.sent.map(s=>JSON.parse(s)).filter(f=>f.type==='unsubscribe').flatMap(f=>f.topics);
+  assert(unsubTopics.includes('x0x.groups.public.g1'),'must send unsubscribe for per-group topic');
+  assert(unsubTopics.includes('x0x.groups.public.v1'),'must send unsubscribe for global fallback topic');
+
+  // Guarded wsUnsub: navigating away without global topic in wsSubs sends zero unsubscribe frames.
+  navSock.sent.length=0;
+  vm.runInContext("wsSubs.clear();signedPublicTopic='';navigate('home');",ctx);
+  const extraUnsubs=navSock.sent.map(s=>JSON.parse(s)).filter(f=>f.type==='unsubscribe');
+  assert.equal(extraUnsubs.length,0,'must not send unsubscribe when SIGNED_PUBLIC_GLOBAL_TOPIC is not subscribed');
+  ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
+
+  // 13. Non-blocking #3: dispatch assertions for direct.request*, grant.*, identity.*, status, rider:*, resync, group.public_message.
+  reset();
+  S.set('view','dm');S.set('dmTarget',ALICE);
+  ctx.handleWsMsg({type:'direct.request',data:{}});
+  flushTimers();
+  assert.equal(calls.pollContacts,1,'direct.request refreshes contacts');
+  assert.deepEqual(calls.hydrateDm,[ALICE],'direct.request refreshes open DM');
+  reset();
+  ctx.handleWsMsg({type:'direct.request.approved',data:{}});
+  flushTimers();
+  assert.equal(calls.pollContacts,1,'direct.request.approved refreshes contacts');
+  assert.deepEqual(calls.hydrateDm,[ALICE],'direct.request.approved refreshes open DM');
+
+  reset();
+  ctx.handleWsMsg({type:'grant.created',data:{}});
+  flushTimers();
+  assert.equal(calls.pollContacts,1,'grant.created refreshes contacts');
+  assert.deepEqual(calls.hydrateDm,[ALICE],'grant.created refreshes open DM');
+  reset();
+  ctx.handleWsMsg({type:'grant.revoked',data:{}});
+  flushTimers();
+  assert.equal(calls.pollContacts,1,'grant.revoked refreshes contacts');
+  assert.deepEqual(calls.hydrateDm,[ALICE],'grant.revoked refreshes open DM');
+
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'identity.revoked',data:{}});
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.pollContacts,1,'identity.revoked refreshes contacts');
+  assert.equal(calls.checkNewMachines,1,'identity.revoked checks new machines');
+  assert.equal(calls.pollDash,1,'identity.revoked refreshes home dashboard');
+
+  reset();
+  ctx.handleWsMsg({type:'status',data:{}});
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.pollContacts,1,'status refreshes contacts');
+  assert.equal(calls.pollDash,1,'status refreshes home dashboard');
+
+  reset();
+  ctx.handleWsMsg({type:'rider:updated',data:{}});
+  flushTimers();
+  assert.equal(calls.pollDash,1,'rider:updated refreshes home dashboard');
+
+  for(const resyncFrame of [{type:'resync'},{type:'resync',stream:'group.join_request'}]){
+    reset();
+    S.set('view','home');
+    ctx.handleWsMsg(resyncFrame);
+    flushTimers();
+    await flushMicrotasks();
+    assert.equal(calls.pollDash,1,'resync triggers pollDash on home: '+JSON.stringify(resyncFrame));
+    assert.equal(calls.pollContacts,1,'resync triggers pollContacts: '+JSON.stringify(resyncFrame));
+    assert.equal(calls.pollGroups,1,'resync triggers pollGroups: '+JSON.stringify(resyncFrame));
+    reset();
+    S.set('view','space');S.set('spaceApp','board');
+    ctx.handleWsMsg(resyncFrame);
+    flushTimers();
+    await flushMicrotasks();
+    assert.equal(calls.pollBoard,1,'resync triggers pollBoard on space/board: '+JSON.stringify(resyncFrame));
+    reset();
+    S.set('view','space');S.set('spaceApp','files');
+    ctx.handleWsMsg(resyncFrame);
+    flushTimers();
+    await flushMicrotasks();
+    assert.equal(calls.pollTransfers,1,'resync triggers pollTransfers on space/files: '+JSON.stringify(resyncFrame));
+  }
+
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';",ctx);
+  ctx.handleWsMsg({type:'group.public_message',data:{group_id:'g1'}});
+  flushTimers();
+  assert.equal(calls.pollGroups,0,'group.public_message must not refetch /groups');
+  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'group.public_message for open group schedules backfill');
+  reset();
+  ctx.handleWsMsg({type:'group.public_message',data:{group_id:'other'}});
+  flushTimers();
+  assert.equal(calls.pollGroups,0,'group.public_message for other group must not refetch /groups');
+  assert.deepEqual(calls.signedPublicPoll,[],'group.public_message for other group skips backfill');
+
+  // 14. Non-blocking #4: GUI-sent signed-public message + own loopback frame renders exactly once.
+  const origApi=ctx.api,origResolveMentions=ctx.resolveSpaceMentions,origClearQuote=ctx.clearQuote,origIsMentioned=ctx.isMentioned,origUpdateLoadOlder=ctx.updateLoadOlderBar;
+  ctx.signedPublicPoll=origSignedPublicPoll;
+  ctx.resolveSpaceMentions=async()=>[];
+  ctx.clearQuote=()=>{};
+  ctx.isMentioned=()=>false;
+  ctx.updateLoadOlderBar=()=>{};
+  let apiResponses=[];
+  ctx.api=async()=>apiResponses.shift()||{ok:false};
+
+  // Ordering A: REST poll finishes first, then WS loopback arrives.
+  reset();
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';signedPublicSeen.clear();signedPublicIdByKey.clear();",ctx);
+  const canonA='a'.repeat(64);
+  apiResponses=[
+    {ok:true},
+    {ok:true,messages:[{author_agent_id:ME,body:'hello gui A',timestamp:2001,signature:'sig-gui-a-123456',msg_id:canonA}],has_more:false},
+  ];
+  await ctx.sendSpaceChatSignedPublic('g1','hello gui A',makeEl());
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.g1',
+    origin:ME,
+    payload:b64({author_agent_id:ME,body:'hello gui A',timestamp:2001,signature:'sig-gui-a-123456'}),
+  });
+  await Promise.resolve();
+  assert.equal(calls.addChatMsg.length,1,'GUI send followed by loopback must render once');
+
+  // Ordering B: WS loopback arrives first, then REST poll completes and upgrades canonical id.
+  reset();
+  vm.runInContext("signedPublicSeen.clear();signedPublicIdByKey.clear();",ctx);
+  const canonB='b'.repeat(64);
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.g1',
+    origin:ME,
+    payload:b64({author_agent_id:ME,body:'hello gui B',timestamp:2002,signature:'sig-gui-b-123456'}),
+  });
+  await Promise.resolve();
+  apiResponses=[
+    {ok:true,messages:[{author_agent_id:ME,body:'hello gui B',timestamp:2002,signature:'sig-gui-b-123456',msg_id:canonB}],has_more:false},
+  ];
+  await ctx.signedPublicPoll('g1',true);
+  assert.equal(calls.addChatMsg.length,1,'loopback followed by REST poll must render once');
+  const upgradedId=vm.runInContext("[...signedPublicIdByKey.values()][0]",ctx);
+  assert.equal(upgradedId,canonB,'REST poll upgrades loopback message to canonical msg_id');
+
+  ctx.signedPublicPoll=async(sid,force)=>{calls.signedPublicPoll.push([sid,force]);};
+  ctx.api=origApi;ctx.resolveSpaceMentions=origResolveMentions;ctx.clearQuote=origClearQuote;ctx.isMentioned=origIsMentioned;ctx.updateLoadOlderBar=origUpdateLoadOlder;
+
+  // 15. Non-blocking #2: renderPeopleList skips no-op writes and preserves scrollTop + expanded blocked section.
+  let peopleWrites=0;
+  let peopleHtmlVal='';
+  const peopleEl={
+    get innerHTML(){return peopleHtmlVal;},
+    set innerHTML(v){peopleWrites++;peopleHtmlVal=v;},
+    querySelectorAll:()=>[],
+  };
+  els.set('people-list',peopleEl);
+  const mainEl=getEl('main');
+  mainEl.scrollTop=240;
+  const blockedEl=getEl('blocked-list');
+  blockedEl.style.display='block';
+  S.set('contacts',[
+    {agent_id:ALICE,label:'Alice',trust_level:'trusted',machines:[]},
+    {agent_id:BOB,label:'Bob',trust_level:'blocked',machines:[]},
+  ]);
+  S.set('discovered',[]);
+  ctx.renderPeopleList();
+  assert.equal(peopleWrites,1,'initial renderPeopleList writes DOM once');
+  assert(peopleHtmlVal.includes('id="blocked-list" style="display:block"'),'expanded blocked section stays open');
+  assert.equal(mainEl.scrollTop,240,'renderPeopleList preserves #main.scrollTop');
+  ctx.renderPeopleList();
+  assert.equal(peopleWrites,1,'identical contacts renderPeopleList is a no-op');
+
+  // 16. Carbon 1: checkNewMachines waits for async pollContacts() to update S.get('contacts').
+  const runChainedMachineCheckTest=async(ev,label)=>{
+    reset();
+    S.set('view','people');
+    S.set('contacts',[]);
+    let resolveContacts=null;
+    const seenSnapshots=[];
+    const expectedContact={agent_id:ALICE,label:'Alice',trust_level:'trusted',machines:[{machine_id:'m1'}]};
+    ctx.pollContacts=()=>{
+      calls.pollContacts++;
+      return new Promise(r=>{resolveContacts=r;});
+    };
+    ctx.checkNewMachines=async()=>{
+      calls.checkNewMachines++;
+      seenSnapshots.push((S.get('contacts')||[]).map(c=>c.agent_id+':'+((c.machines||[]).length)));
+    };
+    ctx.handleWsMsg(ev);
+    flushTimers();
+    await flushMicrotasks();
+    assert.equal(calls.pollContacts,1,label+' starts pollContacts');
+    assert.equal(calls.checkNewMachines,0,label+' must NOT call checkNewMachines before pollContacts resolves');
+    S.set('contacts',[expectedContact]);
+    resolveContacts();
+    await flushMicrotasks();
+    assert.equal(calls.checkNewMachines,1,label+' runs checkNewMachines after pollContacts resolves');
+    assert.deepEqual(seenSnapshots,[[ALICE+':1']],label+' sees updated contacts inside checkNewMachines');
+  };
+  await runChainedMachineCheckTest({type:'presence.machine_discovered',data:{}},'presence.machine_discovered');
+  await runChainedMachineCheckTest({type:'owner.synced',data:{generation:1,registers:['devices']}},'owner.synced(devices)');
+  await runChainedMachineCheckTest({type:'identity.revoked',data:{}},'identity.revoked');
+
+  // Coalescing presence.machine_discovered + presence.offline preserves pendingMachineCheck.
+  reset();
+  let resolveCoalesced=null;
+  const coalescedSnapshots=[];
+  S.set('contacts',[]);
+  ctx.pollContacts=()=>{calls.pollContacts++;return new Promise(r=>{resolveCoalesced=r;});};
+  ctx.checkNewMachines=async()=>{calls.checkNewMachines++;coalescedSnapshots.push((S.get('contacts')||[]).length);};
+  ctx.handleWsMsg({type:'presence.machine_discovered',data:{}});
+  ctx.handleWsMsg({type:'presence.offline',data:{}});
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.checkNewMachines,0,'coalesced presence events wait for pollContacts');
+  S.set('contacts',[{agent_id:ALICE,label:'Alice',trust_level:'trusted',machines:[{machine_id:'m2'}]}]);
+  resolveCoalesced();
+  await flushMicrotasks();
+  assert.equal(calls.checkNewMachines,1,'presence.offline after machine_discovered must not drop machine check');
+  assert.deepEqual(coalescedSnapshots,[1],'coalesced machine check sees updated contact count');
+  ctx.pollContacts=async()=>{calls.pollContacts++;};
+  ctx.checkNewMachines=async()=>{calls.checkNewMachines++;};
+
+  // 17. Carbon 2: presence.online / presence.offline refresh S.get('discovered') and re-render People view.
+  reset();
+  const origApiDisc=ctx.api;
+  ctx.pollDiscovered=origPollDiscovered;
+  ctx.pollContacts=async()=>{calls.pollContacts++;};
+  let discoveredPayload=[];
+  ctx.api=async path=>{
+    if(path==='/agents/discovered')return {agents:discoveredPayload};
+    return {ok:false};
+  };
+  const USER_ONE='u1'.repeat(16);
+  S.set('view','people');
+  S.set('contacts',[{agent_id:ALICE,label:'',trust_level:'trusted',machines:[]}]);
+  S.set('discovered',[]);
+  peopleEl._lastPeopleHtml='';
+  ctx.renderPeopleList();
+  assert(!peopleHtmlVal.includes('AliceOnline'),'initial People render has no discovered self_name');
+
+  discoveredPayload=[{agent_id:ALICE,user_id:USER_ONE,self_name:'AliceOnline'}];
+  ctx.handleWsMsg({type:'presence.online',data:{agent_id:ALICE}});
+  flushTimers();
+  await flushMicrotasks();
+  assert(peopleHtmlVal.includes('AliceOnline'),'presence.online updates rendered People self_name');
+  assert(peopleHtmlVal.includes('data-user-id="'+USER_ONE+'"'),'presence.online groups People row by discovered user_id');
+
+  discoveredPayload=[];
+  ctx.handleWsMsg({type:'presence.offline',data:{agent_id:ALICE}});
+  flushTimers();
+  await flushMicrotasks();
+  assert(!peopleHtmlVal.includes('AliceOnline'),'presence.offline clears stale discovered self_name in People');
+  assert(!peopleHtmlVal.includes('data-user-id="'+USER_ONE+'"'),'presence.offline removes stale user grouping');
+  ctx.pollDiscovered=async()=>{calls.pollDiscovered++;};
+  ctx.api=origApiDisc;
+
+  // 18. Carbon 3: initial /ws connect failure (close before onopen, or throw) triggers catch-up on first open.
+  ctx.catchUpAfterWsOpen=()=>{catchUpCalls++;};
+  catchUpCalls=0;
+  sockets.length=0;
+  timers.clear();
+  vm.runInContext('ws=null;sessionExpired=false;',ctx);
+  ctx.wsConnect();
+  assert.equal(sockets.length,1);
+  sockets[0].readyState=3;
+  sockets[0].onclose({code:1006});
+  flushTimers();
+  assert.equal(sockets.length,2,'retry opens second socket after initial close');
+  await sockets[1].onopen();
+  assert.equal(catchUpCalls,1,'first open after pre-open close must run catchUpAfterWsOpen');
+
+  catchUpCalls=0;
+  sockets.length=0;
+  timers.clear();
+  vm.runInContext('ws=null;sessionExpired=false;',ctx);
+  throwNextWs=true;
+  ctx.wsConnect();
+  assert.equal(sockets.length,0,'throwing constructor fails before creating socket');
+  flushTimers();
+  assert.equal(sockets.length,1,'retry opens socket after constructor throw');
+  await sockets[0].onopen();
+  assert.equal(catchUpCalls,1,'first open after constructor throw must run catchUpAfterWsOpen');
+  ctx.catchUpAfterWsOpen=origCatchUp;
+
+  // 19. Carbon 4a + Opus B2: network view refreshes on status, rider:*, and peer-events SSE regardless of toggle.
+  reset();
+  S.set('view','network');
+  ctx.handleWsMsg({type:'status',data:{}});
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.pollNetworkView,1,'status refreshes network view');
+  reset();
+  S.set('view','network');
+  ctx.handleWsMsg({type:'rider:updated',data:{}});
+  flushTimers();
+  assert.equal(calls.pollNetworkView,1,'rider:* refreshes network view');
+
+  reset();
+  eventSources.length=0;
+  vm.runInContext("closePeerEventsStream();peerEventsLogEnabled=false;SESSION_TOKEN='tok-sse-1';sessionExpired=false;",ctx);
+  ctx.renderView=()=>{};ctx.updateSidebarActive=()=>{};ctx.hideDetail=()=>{};ctx.syncHash=()=>{};
+  vm.runInContext("navigate('network');",ctx);
+  assert.equal(eventSources.length,1,'entering network opens /peers/events SSE even with toggle OFF');
+  assert(eventSources[0].url.includes('/peers/events?token=tok-sse-1'),'SSE URL uses current token');
+  const peerLogEl=getEl('n-peer-events');
+  peerLogEl.children=[];
+  eventSources[0].emit('peer-lifecycle',{data:'connected p1'});
+  assert.equal(peerLogEl.children.length,0,'toggle OFF must not log peer lifecycle lines');
+  // Opus nit #7: closeActiveWs must NOT cancel peer-events-driven network refresh.
+  ctx.closeActiveWs();
+  flushTimers();
+  assert.equal(calls.pollNetworkView,1,'peer-lifecycle refreshes network view even after closeActiveWs');
+
+  // Toggle ON logs events and keeps stream alive off-network; toggle OFF off-network closes it.
+  ctx.togglePeerEvents(true);
+  assert.equal(eventSources.length,1,'toggle ON reuses existing network stream');
+  eventSources[0].emit('peer-lifecycle',{data:'connected p2'});
+  assert.equal(peerLogEl.children.length,1,'toggle ON appends peer-lifecycle line');
+  vm.runInContext("navigate('people');",ctx);
+  assert.equal(eventSources[0].closed,false,'toggle ON keeps stream alive off-network');
+  ctx.togglePeerEvents(false);
+  assert.equal(eventSources[0].closed,true,'toggle OFF off-network closes stream');
+
+  // Navigating to network and away with toggle OFF closes stream.
+  vm.runInContext("navigate('network');",ctx);
+  assert.equal(eventSources.length,2,'re-entering network reopens stream');
+  vm.runInContext("navigate('people');",ctx);
+  assert.equal(eventSources[1].closed,true,'leaving network with toggle OFF closes stream');
+
+  // #893 manual reopen with refreshed SESSION_TOKEN on error.
+  vm.runInContext("navigate('network');",ctx);
+  assert.equal(eventSources.length,3);
+  vm.runInContext("SESSION_TOKEN='tok-sse-2';",ctx);
+  eventSources[2].triggerError();
+  assert.equal(eventSources[2].closed,true,'onerror closes old EventSource');
+  flushTimers();
+  assert.equal(eventSources.length,4,'onerror manually reopens EventSource');
+  assert(eventSources[3].url.includes('token=tok-sse-2'),'reopened EventSource uses rotated token');
+
+  // endSession closes SSE stream and prevents reopening.
+  vm.runInContext("endSession('done',false);",ctx);
+  assert.equal(eventSources[3].closed,true,'endSession closes active peer-events stream');
+  vm.runInContext("SESSION_TOKEN='tok-sse-3';",ctx);
+  flushTimers();
+  assert.equal(eventSources.length,4,'ended session must not reopen peer-events stream');
+  vm.runInContext("sessionExpired=false;SESSION_TOKEN='test-token';",ctx);
+  ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
+
+  // 20. Carbon 4b: Home dashboard refreshes on group.*, direct.request*, grant.*.
+  for(const homeEv of [
+    {type:'group.member_changed',data:{group_id:'g1'}},
+    {type:'direct.request',data:{}},
+    {type:'direct.request.approved',data:{}},
+    {type:'grant.created',data:{}},
+  ]){
+    reset();
+    S.set('view','home');
+    ctx.handleWsMsg(homeEv);
+    flushTimers();
+    await flushMicrotasks();
+    assert.equal(calls.pollDash,1,'home dashboard refreshes on '+homeEv.type);
+  }
+
+  // 21. Carbon 4d: board events match task:* and kv:* prefixes.
+  reset();
+  S.set('view','home');S.set('spaceApp','board');
+  ctx.handleWsMsg({type:'task:created',data:{}});
+  ctx.handleWsMsg({type:'kv:deleted',data:{}});
+  flushTimers();
+  assert.equal(calls.pollBoard,0,'task:*/kv:* ignored outside space/board');
+  S.set('view','space');S.set('spaceApp','board');
+  for(const boardType of ['task:created','kv:deleted','kv:evicted']){
+    reset();
+    ctx.handleWsMsg({type:boardType,data:{}});
+    flushTimers();
+    assert.equal(calls.pollBoard,1,boardType+' refreshes board on space/board');
+  }
+
+  // 22. Nits: view re-check on timer fire + flattened event payloads.
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'status',data:{}});
+  S.set('view','people');
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.pollDash,0,'dash timer must re-check active view before firing');
+
+  reset();
+  S.set('view','network');
+  ctx.handleWsMsg({type:'status',data:{}});
+  S.set('view','people');
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.pollNetworkView,0,'network timer must re-check active view before firing');
+
+  // Flattened (non-nested data) event payloads.
+  reset();
+  S.set('view','dm');S.set('dmTarget',ALICE);
+  ctx.handleWsMsg({type:'direct_send.delivered',recipient:ALICE});
+  flushTimers();
+  assert.deepEqual(calls.hydrateDm,[ALICE],'flattened direct_send.delivered matches recipient');
+
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'owner.synced',generation:2,registers:['devices']});
+  flushTimers();
+  await flushMicrotasks();
+  assert.equal(calls.checkNewMachines,1,'flattened owner.synced(devices) triggers checkNewMachines');
+
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';",ctx);
+  ctx.handleWsMsg({type:'group.public_message',group_id:'g1'});
+  flushTimers();
+  assert.equal(calls.pollGroups,0,'flattened group.public_message skips pollGroups');
+  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'flattened group.public_message schedules backfill');
+
+  // 23. /peers/events has no replay: every open and reopen refreshes the view.
+  ctx.renderView=()=>{};ctx.updateSidebarActive=()=>{};ctx.hideDetail=()=>{};ctx.syncHash=()=>{};
+  for(const [view,counter] of [['network','pollNetworkView'],['home','pollDash']]){
+    reset();
+    eventSources.length=0;
+    vm.runInContext("closePeerEventsStream();peerEventsLogEnabled=false;navigate('"+view+"');",ctx);
+    assert.equal(eventSources.length,1,view+' opens /peers/events');
+    eventSources[0].triggerOpen();
+    assert.equal(calls[counter],0,view+' open refresh is debounced');
+    flushTimers();await flushMicrotasks();
+    assert.equal(calls[counter],1,view+' refreshes when the stream opens');
+    eventSources[0].triggerError();
+    flushTimers();await flushMicrotasks();
+    assert.equal(eventSources.length,2,view+' reopens the stream');
+    assert.equal(calls[counter],1,view+' does not refresh before the stream is back');
+    eventSources[0].triggerOpen();
+    assert.equal(timers.size,0,view+' ignores a stale stream');
+    eventSources[1].triggerOpen();
+    flushTimers();await flushMicrotasks();
+    assert.equal(calls[counter],2,view+' refreshes after the stream reopens');
+    eventSources[1].emit('peer-lifecycle',{data:'closed p1'});
+    flushTimers();await flushMicrotasks();
+    assert.equal(calls[counter],3,view+' refreshes on peer-lifecycle');
+  }
+
+  // A hidden tab releases its connection; reveal reopens it.
+  ctx.document.visibilityState='hidden';
+  ctx.syncPeerEventsStream();
+  assert.equal(eventSources[1].closed,true,'hidden tab closes the stream');
+  ctx.document.visibilityState='visible';
+  ctx.syncPeerEventsStream();
+  assert.equal(eventSources.length,3,'revealed tab reopens the stream');
+
+  // A peer event and a /ws event for the network view share one refresh.
+  reset();
+  vm.runInContext("navigate('network');",ctx);
+  eventSources[2].emit('peer-lifecycle',{data:'p'});
+  ctx.handleWsMsg({type:'status',data:{}});
+  flushTimers();await flushMicrotasks();
+  assert.equal(calls.pollNetworkView,1,'peer event and status share one network refresh');
+  vm.runInContext("navigate('people');",ctx);
+  ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
+
+  // 24. direct_send.*: agent_id names the recipient on `expired` only.
+  for(const [msg,want,why] of [
+    [{type:'direct_send.expired',data:{agent_id:BOB}},[],'expired for another recipient is ignored'],
+    [{type:'direct_send.expired',data:{agent_id:ALICE}},[ALICE],'expired for the open DM refreshes'],
+    [{type:'direct_send.delivered',data:{agent_id:ME}},[ALICE],'a sender agent_id must not suppress the refresh'],
+  ]){
+    reset();
+    S.set('view','dm');S.set('dmTarget',ALICE);
+    ctx.handleWsMsg(msg);
+    flushTimers();
+    assert.deepEqual(calls.hydrateDm,want,why);
+  }
+
+  // 25. Overlapping refreshes: one in flight, one trailing rerun.
+  reset();
+  S.set('view','people');
+  const pendingGroups=[];
+  ctx.pollGroups=()=>{calls.pollGroups++;return new Promise(r=>pendingGroups.push(r));};
+  ctx.handleWsMsg({type:'group.member_changed',data:{}});
+  flushTimers();
+  for(let i=0;i<3;i++){ctx.handleWsMsg({type:'group.member_changed',data:{}});flushTimers();}
+  await flushMicrotasks();
+  assert.equal(calls.pollGroups,1,'no second request while one is in flight');
+  pendingGroups[0]();
+  await flushMicrotasks();
+  assert.equal(calls.pollGroups,2,'exactly one trailing rerun');
+  pendingGroups[1]();
+  await flushMicrotasks();
+  assert.equal(calls.pollGroups,2,'the rerun does not repeat');
+  assert.equal(timers.size,0);
+
+  // 26. A failed refresh is retried once, whether it resolves false or rejects.
+  for(const fail of [async()=>false,async()=>{throw new Error('down');}]){
+    reset();
+    ctx.pollGroups=()=>{calls.pollGroups++;return fail();};
+    ctx.handleWsMsg({type:'group.member_changed',data:{}});
+    for(let i=0;i<5;i++){flushTimers();await flushMicrotasks();}
+    assert.equal(calls.pollGroups,2,'one refresh and one retry');
+    assert.equal(timers.size,0,'no further retry');
+  }
+  ctx.pollGroups=async()=>{calls.pollGroups++;};
+
+  // 27. Presence churn refreshes at once, then at most every 5 s; other events stay prompt.
+  reset();
+  S.set('view','home');
+  const churnStart=now;
+  for(let t=0;t<=20000;t+=300){
+    advanceTo(churnStart+t);
+    ctx.handleWsMsg({type:'presence.offline',data:{}});
+    await flushMicrotasks();
+  }
+  assert(calls.pollDash>=4&&calls.pollDash<=5,'20 s of churn gives 4-5 dash refreshes, got '+calls.pollDash);
+  assert(calls.pollContacts>=4&&calls.pollContacts<=5,'20 s of churn gives 4-5 contacts refreshes, got '+calls.pollContacts);
+  const beforeStatus=calls.pollDash;
+  ctx.handleWsMsg({type:'status',data:{}});
+  ctx.handleWsMsg({type:'presence.offline',data:{}});
+  advanceTo(now+1000);
+  await flushMicrotasks();
+  assert.equal(calls.pollDash,beforeStatus+1,'presence churn does not delay a status refresh');
+
+  // 28. Opaque signed-public frames: prompt once, then at most one backfill per 30 s.
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';",ctx);
+  const opaque={type:'message',topic:'x0x.groups.public.v1',origin:ALICE,payload:binaryPayload};
+  const opaqueStart=now;
+  for(let t=0;t<=60000;t+=200){advanceTo(opaqueStart+t);ctx.handleWsMsg(opaque);}
+  assert.equal(calls.signedPublicPoll.length,2,'60 s of opaque traffic gives 2 backfills');
+  ctx.handleWsMsg({type:'group.public_message',data:{group_id:'g1'}});
+  advanceTo(now+250);
+  assert.equal(calls.signedPublicPoll.length,3,'an identified frame is not held behind the opaque gap');
+
+  // 29. Catch-up subscribes when the state fetch failed at mount, unless the user left.
+  const origApiSub=ctx.api;
+  const unsubscribed="wsSubs.clear();signedPublicTopic='';signedPublicSpaceId='';signedPublicGroupId='';currentSpaceConfidentiality='signed_public';";
+  ctx.api=async()=>({ok:true,group_id:'stable-g1'});
+  reset();
+  vm.runInContext(unsubscribed,ctx);
+  await ctx.catchUpAfterWsOpen();await flushMicrotasks();
+  assert.deepEqual([...vm.runInContext('[...wsSubs]',ctx)],['x0x.groups.public.stable-g1','x0x.groups.public.v1'],'catch-up restores both subscriptions');
+  reset();
+  vm.runInContext(unsubscribed,ctx);
+  let resolveState=null;
+  ctx.api=()=>new Promise(r=>{resolveState=r;});
+  ctx.catchUpAfterWsOpen();
+  S.set('view','people');
+  resolveState({ok:true,group_id:'stable-g1'});
+  await flushMicrotasks();
+  assert.equal(vm.runInContext('wsSubs.size',ctx),0,'no subscription after the user left the space');
+  ctx.api=origApiSub;
+
+  // 30. Every event type the daemon broadcasts schedules a refresh in some view.
+  const NOT_REFRESHES=new Set(['message','gui.show','live','resync']);
+  const VIEWS=[['home',''],['network',''],['people',''],['dm',''],['discover',''],['presence',''],['space','board'],['space','files']];
+  const unhandled=DAEMON_EVENTS.filter(type=>{
+    if(NOT_REFRESHES.has(type)||type.startsWith('call.'))return false;
+    return !VIEWS.some(([view,app])=>{
+      reset();
+      S.set('view',view);S.set('spaceApp',app);S.set('dmTarget',ALICE);
+      ctx.handleWsMsg({type,data:{agent_id:ALICE,group_id:'g1'}});
+      return timers.size>0;
+    });
+  });
+  assert.deepEqual(unhandled,[],'daemon event types with no GUI refresh');
+  reset();
+
+  // 31. closeActiveWs keeps an in-flight refresh tracked: its queued rerun
+  // still happens and no second request overlaps it.
+  S.set('view','network');
+  const pendingNetwork=[];
+  let activeNetwork=0,maxActiveNetwork=0;
+  ctx.pollNetworkView=()=>{
+    calls.pollNetworkView++;
+    maxActiveNetwork=Math.max(maxActiveNetwork,++activeNetwork);
+    return new Promise(r=>pendingNetwork.push(()=>{activeNetwork--;r();}));
+  };
+  ctx.schedulePeerEventsRefresh();
+  flushTimers();
+  assert.equal(calls.pollNetworkView,1,'peer event starts a refresh');
+  ctx.schedulePeerEventsRefresh();
+  flushTimers();
+  ctx.closeActiveWs();
+  ctx.startPushRefresh('network',()=>ctx.pollNetworkView());
+  assert.equal(calls.pollNetworkView,1,'no overlapping request after closeActiveWs');
+  pendingNetwork[0]();
+  await flushMicrotasks();
+  assert.equal(calls.pollNetworkView,2,'the queued rerun survives closeActiveWs');
+  ctx.schedulePeerEventsRefresh();
+  flushTimers();
+  ctx.closeActiveWs();
+  pendingNetwork[1]();
+  await flushMicrotasks();
+  assert.equal(calls.pollNetworkView,3,'a rerun queued before closeActiveWs is not dropped');
+  ctx.schedulePeerEventsRefresh();
+  flushTimers();
+  vm.runInContext('sessionExpired=true;',ctx);
+  pendingNetwork[2]();
+  await flushMicrotasks();
+  assert.equal(calls.pollNetworkView,3,'no rerun after the session ended');
+  vm.runInContext('sessionExpired=false;',ctx);
+  assert.equal(maxActiveNetwork,1,'one network request at a time');
+  ctx.pollNetworkView=async()=>{calls.pollNetworkView++;};
+
+  // 32. Signed-public state does not leak from space A into encrypted space B.
+  const signedPublicA="wsSubs.clear();wsSubs.add('x0x.groups.public.gA');wsSubs.add('x0x.groups.public.v1');currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.gA';signedPublicSpaceId='gA';signedPublicGroupId='gA';";
+  const confidentiality=()=>vm.runInContext('currentSpaceConfidentiality',ctx);
+  const publicSubs=()=>[...vm.runInContext('[...wsSubs]',ctx)].filter(t=>t.startsWith('x0x.groups.public'));
+  const origApiNav=ctx.api,origLoadChannels=ctx.loadSpaceChannels;
+  ctx.renderView=()=>{};ctx.updateSidebarActive=()=>{};ctx.hideDetail=()=>{};ctx.syncHash=()=>{};
+  reset();
+  S.set('view','space');S.set('spaceId','gA');S.set('spaceApp','chat');
+  vm.runInContext(signedPublicA+"navigate('people');",ctx);
+  assert.equal(confidentiality(),'','leaving the space view resets the confidentiality');
+  for(const held of ['group','channels']){
+    reset();
+    let release=null;
+    const hold=()=>new Promise(r=>{release=r;});
+    const apiPaths=[];
+    ctx.api=path=>{
+      apiPaths.push(path);
+      if(path.endsWith('/state'))return Promise.resolve({ok:true,group_id:'gB'});
+      if(path==='/groups/gB'&&held==='group')return hold();
+      return Promise.resolve({ok:true,policy:{confidentiality:'mls_encrypted'},members:[]});
+    };
+    ctx.loadSpaceChannels=()=>held==='channels'?hold():Promise.resolve([]);
+    S.set('view','space');S.set('spaceId','gB');S.set('spaceApp','chat');
+    vm.runInContext(signedPublicA,ctx);
+    ctx.mountSpace();
+    await flushMicrotasks();
+    assert(release,'mount of B waits on '+held);
+    assert.notEqual(confidentiality(),'signed_public','B is not signed_public while it waits on '+held);
+    assert.deepEqual(publicSubs(),[],'A subscriptions are dropped before B waits on '+held);
+    ctx.handleWsMsg({type:'group.public_message',data:{}});
+    ctx.handleWsMsg({type:'mention',group_id:'gB',topic:'t',author_agent_id:ALICE});
+    ctx.handleWsMsg({type:'resync'});
+    flushTimers();
+    await flushMicrotasks();
+    flushTimers();
+    assert.deepEqual(calls.signedPublicPoll,[],'no signed-public poll of B while it waits on '+held);
+    assert(!apiPaths.includes('/groups/gB/state'),'no signed-public subscribe to B while it waits on '+held);
+    assert.deepEqual(publicSubs(),[]);
+    S.set('view','people');
+    release(null);
+    await flushMicrotasks();
+  }
+  ctx.api=origApiNav;ctx.loadSpaceChannels=origLoadChannels;
+  ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
+
+  // 33. Reconnect and resync hydrate the open DM with no own message pending.
+  const setDm=rows=>{ctx.dmRows=rows;vm.runInContext("dmHistory['"+ALICE+"']=dmRows;",ctx);};
+  reset();
+  S.set('view','dm');S.set('dmTarget',ALICE);
+  setDm([]);
+  await ctx.catchUpAfterWsOpen();
+  await flushMicrotasks();
+  assert.deepEqual(calls.hydrateDm,[ALICE],'reconnect hydrates the open DM');
+  reset();
+  setDm([{text:'x',own:true,state:'delivered',msg_id:'m1',timestamp:1}]);
+  ctx.handleWsMsg({type:'resync'});
+  flushTimers();
+  await flushMicrotasks();
+  assert.deepEqual(calls.hydrateDm,[ALICE],'resync hydrates the open DM');
+
+  // The catch-up moves a stale pending_approval row to delivered.
+  reset();
+  const origApiDm=ctx.api;
+  ctx.hydrateDm=origHydrateDm;
+  const held={text:'hold',own:true,state:'pending_approval',msg_id:'m-held',timestamp:1};
+  setDm([held]);
+  ctx.api=async path=>path.startsWith('/history?')?{records:[{msg_id:'m-held',direction:'Outbound',delivery_state:'delivered'}]}:{ok:false};
+  await ctx.catchUpAfterWsOpen();
+  await flushMicrotasks();
+  assert.equal(held.state,'delivered','catch-up settles pending_approval');
+  ctx.api=origApiDm;
+  ctx.hydrateDm=async t=>{calls.hydrateDm.push(t);};
+
+  // 34. The daemon has no "delivered" event, so frames that show the recipient
+  // is reachable refresh an open DM with an unsettled send.
+  const cues=[
+    {type:'direct_message',sender:ALICE,payload:b64({text:'ok',ts:5})},
+    {type:'presence.online',data:{agent_id:ALICE}},
+    {type:'owner.synced',data:{changed:['agents']}},
+    {type:'grant.created',data:{}},
+    {type:'direct.request',data:{}},
+    {type:'direct_send.expired',data:{agent_id:ALICE}},
+    {type:'system.network_resume',data:{}},
+    {type:'system.health_verdict',data:{}},
+  ];
+  for(const state of ['pending_approval','queued','ack_unknown']){
+    for(const cue of cues){
+      reset();
+      S.set('view','dm');S.set('dmTarget',ALICE);
+      setDm([{text:'w',own:true,state,msg_id:'m2',timestamp:1}]);
+      ctx.handleWsMsg(cue);
+      flushTimers();
+      await flushMicrotasks();
+      assert.deepEqual(calls.hydrateDm,[ALICE],cue.type+' refreshes an open DM in state '+state);
+    }
+  }
+  for(const [state,cue,why] of [
+    ['pending_approval',{type:'direct_message',sender:BOB,payload:b64({text:'ok',ts:5})},'a message from another agent'],
+    ['pending_approval',{type:'presence.online',data:{agent_id:BOB}},'presence of another agent'],
+    ['delivered',cues[0],'a message when every send is settled'],
+    ['delivered',cues[1],'presence when every send is settled'],
+  ]){
+    reset();
+    S.set('view','dm');S.set('dmTarget',ALICE);
+    setDm([{text:'w',own:true,state,msg_id:'m2',timestamp:1}]);
+    ctx.handleWsMsg(cue);
+    flushTimers();
+    await flushMicrotasks();
+    assert.deepEqual(calls.hydrateDm,[],why+' does not read /history');
+  }
+
+  // 35. The 30 s opaque gap applies to the shared topic, not the per-group one.
+  reset();
+  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
+  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';",ctx);
+  const perGroupOpaque={...opaque,topic:'x0x.groups.public.g1'};
+  for(let i=1;i<=3;i++){
+    ctx.handleWsMsg(perGroupOpaque);
+    advanceTo(now+250);
+    assert.equal(calls.signedPublicPoll.length,i,'per-group opaque frame backfills promptly');
+  }
+  ctx.handleWsMsg(opaque);
+  advanceTo(now+1000);
+  assert.equal(calls.signedPublicPoll.length,3,'global opaque frame keeps the gap');
+  ctx.handleWsMsg(perGroupOpaque);
+  advanceTo(now+250);
+  assert.equal(calls.signedPublicPoll.length,4,'per-group frame is not held behind a waiting global one');
+
+  // 36. The stream opening just after a mount does not fetch again at once.
+  // One refresh follows after the churn gap, for events lost before the open.
+  for(const [view,mount,counter] of [['home','mountHome','pollDash'],['network','mountNetwork','pollNetworkView']]){
+    vm.runInContext('closePeerEventsStream();',ctx);
+    reset();
+    eventSources.length=0;
+    S.set('view',view);
+    ctx[mount]();
+    assert.equal(calls[counter],1,mount+' fetches once');
+    assert.equal(eventSources.length,1,mount+' opens the stream');
+    await flushMicrotasks();
+    const mountedAt=now;
+    advanceTo(mountedAt+50);
+    eventSources[0].triggerOpen();
+    advanceTo(mountedAt+4900);
+    await flushMicrotasks();
+    assert.equal(calls[counter],1,mount+' + stream open must not fetch twice');
+    advanceTo(mountedAt+5000);
+    await flushMicrotasks();
+    assert.equal(calls[counter],2,mount+' refreshes once after the gap');
+    assert.equal(timers.size,0);
+  }
+  vm.runInContext('closePeerEventsStream();',ctx);
+
+  // 37. Startup: one retry for each fetch, and the machine check waits for contacts.
+  const startSource=m[1].match(/function startGuiActive\(\)\{[\s\S]*?\n\}/);
+  assert(startSource,'startGuiActive exists');
+  vm.runInContext(startSource[0],ctx);
+  const startStubs={wsConnect:ctx.wsConnect,fetchDaemonStatus:ctx.fetchDaemonStatus,applyHashRoute:ctx.applyHashRoute,renderView:ctx.renderView,renderSidebar:ctx.renderSidebar};
+  ctx.wsConnect=()=>{};ctx.fetchDaemonStatus=()=>{};ctx.applyHashRoute=()=>false;ctx.renderSidebar=()=>{};
+  ctx.renderView=()=>{if(S.get('view')==='home')ctx.mountHome();};
+  for(const view of ['people','home']){
+    vm.runInContext('closePeerEventsStream();',ctx);
+    reset();
+    S.set('view',view);
+    const failOnce=name=>async()=>++calls[name]>1?undefined:false;
+    ctx.pollDash=failOnce('pollDash');
+    ctx.pollContacts=failOnce('pollContacts');
+    ctx.pollGroups=failOnce('pollGroups');
+    ctx.startGuiActive();
+    await flushMicrotasks();
+    assert.deepEqual([calls.pollDash,calls.pollContacts,calls.pollGroups],[1,1,1],'startup fetches once on '+view);
+    assert.equal(calls.checkNewMachines,0,'no machine check after contacts failed');
+    for(let i=0;i<4;i++){flushTimers();await flushMicrotasks();}
+    assert.deepEqual([calls.pollDash,calls.pollContacts,calls.pollGroups],[2,2,2],'startup retries once on '+view);
+    assert.equal(calls.checkNewMachines,1,'machine check runs after contacts succeeded');
+  }
+  vm.runInContext('closePeerEventsStream();',ctx);
+  Object.assign(ctx,startStubs);
+  ctx.pollDash=async()=>{calls.pollDash++;};
+  ctx.pollContacts=async()=>{calls.pollContacts++;};
+  ctx.pollGroups=async()=>{calls.pollGroups++;};
+
+  // 38. A machine check that throws is run again by the retry.
+  reset();
+  S.set('view','people');
+  ctx.checkNewMachines=async()=>{if(++calls.checkNewMachines===1)throw new Error('down');};
+  ctx.handleWsMsg({type:'identity.revoked',data:{}});
+  for(let i=0;i<4;i++){flushTimers();await flushMicrotasks();}
+  assert.equal(calls.pollContacts,2,'contacts refresh is retried once');
+  assert.equal(calls.checkNewMachines,2,'the retry repeats the machine check');
+  ctx.checkNewMachines=async()=>{calls.checkNewMachines++;};
+  reset();
+
+  // 39. A DM still unsettled after a cue or catch-up is read again on a
+  // bounded backoff, so a later delivery shows without navigation.
+  const origApiChain=ctx.api;
+  ctx.hydrateDm=origHydrateDm;
+  let history=()=>'pending';
+  let reads=[];
+  ctx.api=async path=>{
+    if(!path.startsWith('/history?'))return {ok:false};
+    reads.push(now);
+    const state=history();
+    return state===null?{ok:false}:{records:[{msg_id:'m-chain',direction:'Outbound',delivery_state:state}]};
+  };
+  const runTo=async target=>{
+    await flushMicrotasks(20);
+    while(now<target){advanceTo(Math.min(now+250,target));await flushMicrotasks(20);}
+  };
+  const openDmWith=state=>{
+    reset();
+    reads=[];
+    S.set('view','dm');S.set('dmTarget',ALICE);
+    const row={text:'w',own:true,state,msg_id:'m-chain',timestamp:1};
+    setDm([row]);
+    return row;
+  };
+  const gaps=()=>reads.slice(1).map((t,i)=>t-reads[i]);
+  const triggers={
+    presence:()=>ctx.handleWsMsg({type:'presence.online',data:{agent_id:ALICE}}),
+    resync:()=>ctx.handleWsMsg({type:'resync'}),
+    'ws open':()=>ctx.catchUpAfterWsOpen(),
+    'opening the DM':()=>ctx.mountDm(),
+  };
+  for(const [name,trigger] of Object.entries(triggers)){
+    for(const [state,raw] of [['queued','pending'],['pending_approval','pending_approval'],['ack_unknown','ack_unknown']]){
+      const row=openDmWith(state);
+      const deliveredAt=now+5000;
+      history=()=>now>=deliveredAt?'delivered':raw;
+      trigger();
+      await runTo(now+1500);
+      assert.equal(row.state,state,name+': still '+state+' at the first read');
+      assert.equal(reads.length,1,name+': one read so far');
+      await runTo(now+10000);
+      assert.equal(row.state,'delivered',name+': '+state+' converges to delivered');
+      const settledReads=reads.length;
+      await runTo(now+120000);
+      assert.equal(reads.length,settledReads,name+': no read after the send settled');
+      assert.equal(timers.size,0,name+': no timer left');
+    }
+  }
+
+  // 40. The chain ends when the send never settles, also when every read fails.
+  for(const state of ['pending',null]){
+    openDmWith('queued');
+    history=()=>state;
+    ctx.mountDm();
+    await runTo(now+300000);
+    assert.deepEqual(gaps(),[2000,4000,8000,15000,30000],'backoff, then stop');
+    assert.equal(timers.size,0,'no timer after the last step');
+  }
+
+  const chainTimer=()=>vm.runInContext('dmFollowUpTimer',ctx);
+  // 41. The chain ends when the user leaves the DM or the session ends.
+  history=()=>'pending';
+  ctx.renderView=()=>{};ctx.updateSidebarActive=()=>{};ctx.hideDetail=()=>{};ctx.syncHash=()=>{};
+  for(const [why,leave] of [
+    ['navigation',"navigate('people');"],
+    ['another DM',"navigate('dm',{dmTarget:'"+BOB+"'});"],
+    ['session end',"endSession('done',false);"],
+  ]){
+    openDmWith('queued');
+    ctx.mountDm();
+    await runTo(now+2500);
+    assert.equal(reads.length,2,why+': the chain is running');
+    assert(timers.size>0,why+': the next step is armed');
+    vm.runInContext(leave,ctx);
+    assert.equal(chainTimer(),null,why+' cancels the next step');
+    await runTo(now+120000);
+    assert.equal(reads.length,2,why+': no further read');
+    vm.runInContext("sessionExpired=false;SESSION_TOKEN='test-token';",ctx);
+  }
+  // Leaving while a step is in flight must not arm the next one.
+  openDmWith('queued');
+  ctx.mountDm();
+  await runTo(now+1900);
+  let releaseHistory=null;
+  const chainApi=ctx.api;
+  ctx.api=()=>new Promise(res=>{releaseHistory=res;});
+  await runTo(now+200);
+  assert(releaseHistory,'a chain step is in flight');
+  vm.runInContext("navigate('people');",ctx);
+  releaseHistory({records:[]});
+  await flushMicrotasks(20);
+  assert.equal(timers.size,0,'a late result does not restart the chain');
+  ctx.api=chainApi;
+  ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
+
+  // 42. Sending starts the chain only when the send stays unsettled.
+  const dmIn=getEl('dm-in');
+  for(const [resp,state,settles] of [
+    [{ok:true,outcome:'queued'},'queued',true],
+    [{ok:false,reason:'queued_pending_approval',error:'held'},'pending_approval',true],
+    [{ok:false,outcome:'ack_unknown',error:'timeout'},'ack_unknown',true],
+    [{ok:true,outcome:'delivered'},'delivered',false],
+  ]){
+    reset();
+    reads=[];
+    S.set('view','dm');S.set('dmTarget',ALICE);
+    setDm([]);
+    let payload='';
+    const deliveredAt=now+5000;
+    ctx.api=async(path,opt)=>{
+      if(path==='/direct/send'){payload=JSON.parse(opt.body).payload;return resp;}
+      if(!path.startsWith('/history?'))return {ok:false};
+      reads.push(now);
+      const raw=state==='queued'?'pending':state;
+      return {records:[{msg_id:'m-sent',direction:'Outbound',author_agent:ME,sent_at_ms:now,payload,delivery_state:now>=deliveredAt?'delivered':raw}]};
+    };
+    dmIn.value='hello '+state;
+    await ctx.sendDm();
+    const sent=vm.runInContext("dmHistory['"+ALICE+"'][0]",ctx);
+    assert.equal(sent.state,state);
+    await runTo(now+120000);
+    assert.equal(sent.state,'delivered',state+' send ends as delivered');
+    assert.equal(reads.length,settles?2:0,state+' send: reads of /history');
+    assert.equal(timers.size,0);
+  }
+  ctx.api=origApiChain;
+  ctx.hydrateDm=async t=>{calls.hydrateDm.push(t);};
+  setDm([]);
+
+  // 43. Catch-up of the board and files views: one retry, one request at a time.
+  const catchUps={
+    'ws open':()=>ctx.catchUpAfterWsOpen(),
+    resync:()=>{ctx.handleWsMsg({type:'resync'});flushTimers();},
+  };
+  for(const [app,poll,event] of [['board','pollBoard','task:changed'],['files','pollTransfers','file:progress']]){
+    for(const [name,catchUp] of Object.entries(catchUps)){
+      reset();
+      S.set('view','space');S.set('spaceApp',app);
+      ctx[poll]=async()=>{calls[poll]++;return false;};
+      catchUp();
+      await flushMicrotasks();
+      assert.equal(calls[poll],1,name+' refreshes '+app);
+      for(let i=0;i<4;i++){flushTimers();await flushMicrotasks();}
+      assert.equal(calls[poll],2,name+' retries '+app+' once');
+      assert.equal(timers.size,0);
+
+      reset();
+      const pending=[];
+      ctx[poll]=()=>{calls[poll]++;return new Promise(res=>pending.push(res));};
+      ctx.handleWsMsg({type:event,data:{}});
+      flushTimers();
+      assert.equal(calls[poll],1);
+      catchUp();
+      await flushMicrotasks();
+      assert.equal(calls[poll],1,name+' does not overlap a running '+app+' refresh');
+      pending[0]();
+      await flushMicrotasks();
+      assert.equal(calls[poll],2,name+' refreshes '+app+' after the running one');
+
+      ctx.handleWsMsg({type:event,data:{}});
+      flushTimers();
+      S.set('view','people');
+      pending[1]();
+      await flushMicrotasks();
+      assert.equal(calls[poll],2,app+' is not fetched after the user left');
+    }
+    ctx[poll]=async()=>{calls[poll]++;};
+  }
+
+  // An older transfers response does not replace a newer one, whoever asked.
+  reset();
+  const transferReplies=[];
+  ctx.api=()=>new Promise(res=>transferReplies.push(res));
+  const older=origPollTransfers(),newer=origPollTransfers();
+  transferReplies[1]({transfers:[{filename:'new.bin'}]});
+  await newer;
+  transferReplies[0]({transfers:[{filename:'old.bin'}]});
+  await older;
+  assert(getEl('file-transfers').innerHTML.includes('new.bin'),'the newer transfers response stays');
+  ctx.api=origApiChain;
+
+  // 44. Churn does not delay a refresh that is already queued.
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'status',data:{}});
+  const queuedAt=now;
+  advanceTo(queuedAt+50);
+  ctx.handleWsMsg({type:'presence.offline',data:{}});
+  advanceTo(queuedAt+150);
+  assert.equal(calls.pollDash,1,'status keeps its 150 ms delay');
+  await flushMicrotasks();
+  ctx.handleWsMsg({type:'status',data:{}});
+  advanceTo(now+50);
+  ctx.handleWsMsg({type:'presence.offline',data:{}});
+  advanceTo(now+100);
+  assert.equal(calls.pollDash,2,'also when the churn gap is running');
+
+  // 45. Joined-group events refresh the network view, only while it is open.
+  reset();
+  S.set('view','network');
+  ctx.handleWsMsg({type:'group.member_changed',data:{group_id:'g1'}});
+  flushTimers();
+  assert.equal(calls.pollNetworkView,1,'group.* refreshes the network view');
+  reset();
+  S.set('view','people');
+  ctx.handleWsMsg({type:'group.member_changed',data:{group_id:'g1'}});
+  flushTimers();
+  assert.equal(calls.pollNetworkView,0,'group.* leaves a closed network view alone');
+
+  // 46. endSession clears timers that /peers/events asked for.
+  reset();
+  S.set('view','network');
+  ctx.schedulePeerEventsRefresh();
+  assert.equal(timers.size,1);
+  vm.runInContext("endSession('done',false);",ctx);
+  assert.equal(vm.runInContext('Object.keys(pushRefreshTimers).length',ctx),0,'no refresh timer after the session ended');
+  vm.runInContext("sessionExpired=false;SESSION_TOKEN='test-token';",ctx);
+
+  // 47. People joins the contacts request that startup has in flight.
+  reset();
+  S.set('view','people');
+  let releaseContacts=null;
+  ctx.pollContacts=()=>{calls.pollContacts++;return new Promise(res=>{releaseContacts=res;});};
+  ctx.startPushRefresh('contacts',ctx.refreshContactsAndMachines);
+  const mounted=ctx.mountPeople();
+  assert.equal(calls.pollContacts,1,'no second /contacts request');
+  releaseContacts();
+  await mounted;
+  await flushMicrotasks();
+  assert.equal(calls.pollContacts,1);
+  ctx.pollContacts=async()=>{calls.pollContacts++;};
+  await ctx.mountPeople();
+  assert.equal(calls.pollContacts,2,'a later mount fetches contacts itself');
+  reset();
+
+  console.log('PASS gui_push_events_replace_setinterval_polling');
+})();
+"#;
+    run_gui_node_behavior("gui_push_events_replace_setinterval_polling", &script);
 }
