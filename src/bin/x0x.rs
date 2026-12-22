@@ -2743,7 +2743,7 @@ enum DirectSub {
     Receipt {
         /// The `--logical-id` the send used.
         logical_id: String,
-        /// Recipient agent ID (hex).
+        /// Recipient agent ID (hex) or a local alias.
         agent_id: String,
     },
     /// Cancel a queued durable send (#1109) that is still held: the daemon
@@ -4848,7 +4848,11 @@ async fn run(
             DirectSub::Receipt {
                 logical_id,
                 agent_id,
-            } => commands::direct::receipt(&client, &logical_id, &agent_id).await,
+            } => {
+                let alias_dir = x0x_client::rider::resolve_data_dir(name).ok();
+                commands::direct::receipt(&client, &logical_id, &agent_id, alias_dir.as_deref())
+                    .await
+            }
             DirectSub::Cancel {
                 logical_id,
                 agent_id,

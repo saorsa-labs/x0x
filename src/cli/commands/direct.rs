@@ -334,20 +334,48 @@ pub(crate) fn format_receipt_for_text(
 /// `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or
 /// `unknown`. A logical id uses only `[a-z0-9-_.:]`, so it needs no escaping
 /// in the path.
-pub async fn receipt(client: &DaemonClient, logical_id: &str, agent_id: &str) -> Result<()> {
+///
+/// A non-64-hex `agent_id` resolves against `alias_dir/aliases.json`.
+pub async fn receipt(
+    client: &DaemonClient,
+    logical_id: &str,
+    agent_id: &str,
+    alias_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    let resp = fetch_receipt(client, logical_id, agent_id, alias_dir).await?;
+    print_value(client.format(), &resp);
+    Ok(())
+}
+
+/// The receipt as [`receipt`] prints it: in text output a held send reads
+/// "waiting for <contact> to approve"; JSON output is the daemon's answer.
+async fn fetch_receipt(
+    client: &DaemonClient,
+    logical_id: &str,
+    agent_id: &str,
+    alias_dir: Option<&std::path::Path>,
+) -> Result<serde_json::Value> {
+    let (resolved, from_alias) =
+        crate::cli::commands::alias::resolve_agent_target_in(alias_dir, agent_id)?;
     let path = format!("/direct/receipts/{logical_id}");
-    let resp = client.get_query(&path, &[("agent_id", agent_id)]).await?;
+    let resp = match client.get_query(&path, &[("agent_id", &resolved)]).await {
+        Ok(resp) => resp,
+        Err(err) if !from_alias && !crate::cli::commands::alias::is_hex64(agent_id) => {
+            anyhow::bail!(
+                "{err:#}\n{}",
+                crate::cli::commands::alias::unknown_target_alias_hint(agent_id)
+            );
+        }
+        Err(err) => return Err(err),
+    };
     if matches!(client.format(), OutputFormat::Text) && is_receipt_pending_approval(&resp) {
         let labels = super::history::load_contact_labels(client).await;
         let label = labels
-            .get(&agent_id.to_ascii_lowercase())
+            .get(&resolved.to_ascii_lowercase())
             .map(String::as_str);
-        let rendered = format_receipt_for_text(&resp, label);
-        print_value(OutputFormat::Text, &rendered);
-    } else {
-        print_value(client.format(), &resp);
+        return Ok(format_receipt_for_text(&resp, label));
     }
-    Ok(())
+    Ok(resp)
 }
 
 /// `x0x direct cancel` — DELETE /direct/receipts/{logical_id}?agent_id=...
@@ -1650,6 +1678,82 @@ mod tests {
         )
         .await
         .expect_err("unknown alias should fail with daemon error");
+        server.abort();
+        let msg = err.to_string();
+        assert!(msg.contains("invalid agent_id"), "{msg}");
+        assert!(msg.contains("x0x alias list"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn receipt_resolves_alias_and_names_the_contact_for_a_held_send() {
+        use crate::cli::commands::alias::AliasStore;
+        use axum::extract::Query;
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent_id = "11".repeat(32);
+        let mut store = AliasStore::default();
+        store.add("klaus@olga", &agent_id, None).unwrap();
+        store.save(dir.path()).unwrap();
+
+        let known = agent_id.clone();
+        let contact = agent_id.clone();
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"ok": true})) }),
+            )
+            .route(
+                "/contacts",
+                axum::routing::get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "contacts": [{"agent_id": contact, "label": "Klaus"}]
+                    }))
+                }),
+            )
+            .route(
+                "/direct/receipts/:id",
+                axum::routing::get(move |Query(q): Query<HashMap<String, String>>| async move {
+                    if q.get("agent_id") == Some(&known) {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "status": "failed",
+                                "error": "recipient_rejected",
+                                "reason": "queued_pending_approval"
+                            })),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::Json(
+                                serde_json::json!({"ok": false, "error": "invalid agent_id"}),
+                            ),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let text = DaemonClient::new(None, Some(&url), OutputFormat::Text).unwrap();
+        let json = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+
+        let shown = fetch_receipt(&text, "order-42", "klaus@olga", Some(dir.path()))
+            .await
+            .expect("text receipt via alias");
+        assert_eq!(shown["status"], "waiting for Klaus to approve");
+
+        let raw = fetch_receipt(&json, "order-42", "klaus@olga", Some(dir.path()))
+            .await
+            .expect("json receipt via alias");
+        assert_eq!(raw["status"], "failed", "JSON stays the daemon's answer");
+
+        let err = fetch_receipt(&text, "order-42", "unknown@peer", Some(dir.path()))
+            .await
+            .expect_err("unknown alias must fail");
         server.abort();
         let msg = err.to_string();
         assert!(msg.contains("invalid agent_id"), "{msg}");
