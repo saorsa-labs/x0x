@@ -7,11 +7,24 @@ use std::path::Path;
 
 /// `x0x send-file` — POST /files/send
 pub async fn send_file(client: &DaemonClient, agent_id: &str, path: &Path) -> Result<()> {
+    send_file_with_alias_dir(client, agent_id, path, client.instance_dir()).await
+}
+
+/// Variant of [`send_file`] that resolves non-64-hex targets against `alias_dir/aliases.json`.
+pub async fn send_file_with_alias_dir(
+    client: &DaemonClient,
+    agent_id: &str,
+    path: &Path,
+    alias_dir: Option<&Path>,
+) -> Result<()> {
     client.ensure_running().await?;
 
     if !path.exists() {
         anyhow::bail!("File not found: {}", path.display());
     }
+
+    let (resolved_agent_id, resolved_from_alias) =
+        crate::cli::commands::alias::resolve_agent_target_in(alias_dir, agent_id)?;
 
     let filename = path
         .file_name()
@@ -28,14 +41,25 @@ pub async fn send_file(client: &DaemonClient, agent_id: &str, path: &Path) -> Re
 
     let canonical = path.canonicalize()?;
     let body = serde_json::json!({
-        "agent_id": agent_id,
+        "agent_id": resolved_agent_id,
         "filename": filename,
         "size": size,
         "sha256": sha256,
         "path": canonical.to_string_lossy(),
     });
 
-    let resp = client.post("/files/send", &body).await?;
+    let resp = match client.post("/files/send", &body).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            if !resolved_from_alias && !crate::cli::commands::alias::is_hex64(agent_id) {
+                anyhow::bail!(
+                    "{err:#}\n{}",
+                    crate::cli::commands::alias::unknown_target_alias_hint(agent_id)
+                );
+            }
+            return Err(err);
+        }
+    };
     print_value(client.format(), &resp);
     Ok(())
 }
@@ -245,5 +269,66 @@ mod tests {
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
         let result = reject_file(&client, "transfer-123", Some("too-large")).await;
         assert!(result.is_ok(), "reject_file should succeed: {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn send_file_resolves_local_alias_and_hints_on_unknown_non_hex() {
+        use crate::cli::commands::alias::AliasStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("note.txt");
+        std::fs::write(&file_path, b"hello alias").unwrap();
+        let agent_id = "aa".repeat(32);
+        let mut store = AliasStore::default();
+        store.add("klaus@olga", &agent_id, None).unwrap();
+        store.save(dir.path()).unwrap();
+
+        let (url, _shutdown, captured) =
+            crate::cli::commands::test_support::start_capturing_mock_server(
+                serde_json::json!({"transfer_id": "tx-alias", "status": "queued"}),
+            )
+            .await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        send_file_with_alias_dir(&client, "klaus@olga", &file_path, Some(dir.path()))
+            .await
+            .expect("send_file via alias");
+        let bodies: Vec<serde_json::Value> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == "/files/send")
+            .map(|(_, b)| b.clone())
+            .collect();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["agent_id"], agent_id);
+
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"ok": true, "status": "ok"}))
+                }),
+            )
+            .route(
+                "/files/send",
+                axum::routing::post(|| async {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({"ok": false, "error": "invalid agent_id"})),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let err_client =
+            DaemonClient::new(None, Some(&err_url), crate::cli::OutputFormat::Text).unwrap();
+        let err = send_file_with_alias_dir(&err_client, "ghost", &file_path, Some(dir.path()))
+            .await
+            .expect_err("unknown alias should fail with daemon error");
+        server.abort();
+        let msg = err.to_string();
+        assert!(msg.contains("invalid agent_id"), "{msg}");
+        assert!(msg.contains("x0x alias list"), "{msg}");
     }
 }

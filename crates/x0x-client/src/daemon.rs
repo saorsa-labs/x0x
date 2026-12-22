@@ -968,25 +968,8 @@ impl DaemonClient {
         serde_json::from_value(value).context("failed to parse /status response")
     }
 
-    /// Resolve local harness labels to their enrolled `sub_agent_id` via
-    /// `GET /owner/harnesses`.
-    pub async fn resolve_harnesses(&self, labels: &[String]) -> Result<Vec<ResolvedHarness>> {
-        if labels.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut requested = Vec::new();
-        for raw in labels {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                anyhow::bail!("harness label cannot be empty");
-            }
-            if !requested
-                .iter()
-                .any(|existing: &String| existing == trimmed)
-            {
-                requested.push(trimmed.to_string());
-            }
-        }
+    /// Fetch all locally enrolled harnesses via `GET /owner/harnesses`.
+    pub async fn list_enrolled_harnesses(&self) -> Result<Vec<ResolvedHarness>> {
         let resp = self.get("/owner/harnesses").await?;
         let entries = resp
             .get("harnesses")
@@ -1019,8 +1002,39 @@ impl DaemonClient {
                 foreign_wake_profile,
             });
         }
+        Ok(available)
+    }
+
+    /// Resolve local harness labels (and optionally all currently enrolled
+    /// local harnesses) to their `sub_agent_id` via `GET /owner/harnesses`.
+    pub async fn resolve_harnesses_with_all(
+        &self,
+        labels: &[String],
+        include_all: bool,
+    ) -> Result<Vec<ResolvedHarness>> {
+        if !include_all && labels.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut requested = Vec::new();
+        for raw in labels {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("harness label cannot be empty");
+            }
+            if !requested
+                .iter()
+                .any(|existing: &String| existing == trimmed)
+            {
+                requested.push(trimmed.to_string());
+            }
+        }
+        let available = self.list_enrolled_harnesses().await?;
         let available_labels: Vec<&str> = available.iter().map(|h| h.label.as_str()).collect();
-        let mut resolved = Vec::with_capacity(requested.len());
+        let mut resolved = Vec::with_capacity(if include_all {
+            available.len()
+        } else {
+            requested.len()
+        });
         for label in requested {
             let Some(found) = available.iter().find(|h| h.label == label) else {
                 let registered = if available_labels.is_empty() {
@@ -1037,7 +1051,26 @@ impl DaemonClient {
             }
             resolved.push(found.clone());
         }
+        if include_all {
+            for found in available {
+                if found.sub_agent_id.trim().is_empty() {
+                    anyhow::bail!("local harness '{}' has no sub_agent_id", found.label);
+                }
+                if !resolved
+                    .iter()
+                    .any(|existing| existing.sub_agent_id == found.sub_agent_id)
+                {
+                    resolved.push(found);
+                }
+            }
+        }
         Ok(resolved)
+    }
+
+    /// Resolve local harness labels to their enrolled `sub_agent_id` via
+    /// `GET /owner/harnesses`.
+    pub async fn resolve_harnesses(&self, labels: &[String]) -> Result<Vec<ResolvedHarness>> {
+        self.resolve_harnesses_with_all(labels, false).await
     }
 
     /// Issue a `dm` ShareGrant via `POST /grants`.
@@ -3412,6 +3445,89 @@ mod tests {
             .resolve_harnesses(&["claude".to_string()])
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn daemon_client_resolve_harnesses_with_all_handles_include_all_and_explicit_labels() {
+        use tokio::io::AsyncWriteExt;
+
+        async fn serve_harnesses(body: serde_json::Value) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let payload = serde_json::to_vec(&body).expect("encode");
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let (req_line, _) = read_http_request(&mut socket).await;
+                assert!(req_line.starts_with("GET /owner/harnesses "), "{req_line}");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                socket.write_all(head.as_bytes()).await.expect("write head");
+                socket.write_all(&payload).await.expect("write body");
+                let _ = socket.shutdown().await;
+            });
+            format!("http://{addr}")
+        }
+
+        let two_harnesses = serde_json::json!({
+            "ok": true,
+            "harnesses": [
+                {
+                    "label": "claude",
+                    "sub_agent_id": "44".repeat(32),
+                    "allow_foreign_wake": true,
+                    "foreign_wake_profile": "text_only",
+                },
+                {
+                    "label": "codex",
+                    "sub_agent_id": "55".repeat(32),
+                    "allow_foreign_wake": false,
+                    "foreign_wake_profile": "off",
+                },
+            ]
+        });
+
+        let url = serve_harnesses(two_harnesses.clone()).await;
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+        let all = client
+            .resolve_harnesses_with_all(&[], true)
+            .await
+            .expect("include all");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].label, "claude");
+        assert_eq!(all[1].label, "codex");
+
+        // Combining explicit label with include_all puts the explicit one first and deduplicates.
+        let url_combo = serve_harnesses(two_harnesses.clone()).await;
+        let client_combo = DaemonClient::new(None, Some(&url_combo), OutputFormat::Json).unwrap();
+        let combo = client_combo
+            .resolve_harnesses_with_all(&["codex".to_string()], true)
+            .await
+            .expect("combine explicit + include all");
+        assert_eq!(combo.len(), 2);
+        assert_eq!(combo[0].label, "codex");
+        assert_eq!(combo[1].label, "claude");
+
+        // Unknown explicit label still errors even with include_all = true.
+        let url_bad = serve_harnesses(two_harnesses).await;
+        let client_bad = DaemonClient::new(None, Some(&url_bad), OutputFormat::Json).unwrap();
+        let err = client_bad
+            .resolve_harnesses_with_all(&["ghost".to_string()], true)
+            .await
+            .expect_err("unknown label must fail");
+        assert!(err.to_string().contains("ghost"), "{err}");
+
+        // Empty enrolled list succeeds with empty vec.
+        let url_empty = serve_harnesses(serde_json::json!({ "ok": true, "harnesses": [] })).await;
+        let client_empty = DaemonClient::new(None, Some(&url_empty), OutputFormat::Json).unwrap();
+        let empty = client_empty
+            .resolve_harnesses_with_all(&[], true)
+            .await
+            .expect("empty enrolled list");
+        assert!(empty.is_empty());
     }
 
     #[tokio::test]
