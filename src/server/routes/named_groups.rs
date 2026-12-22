@@ -10968,7 +10968,6 @@ async fn install_joined_treekem_group_after_crypto_recheck(
     reason: &str,
 ) -> anyhow::Result<()> {
     let stable_group_id = info.stable_group_id().to_string();
-    let had_keys_before = holds_treekem_keys(state, group_id, &info).await;
     let installed_epoch = group.epoch();
     ensure_named_group_key_material_install_allowed(
         state,
@@ -10977,6 +10976,12 @@ async fn install_joined_treekem_group_after_crypto_recheck(
         reason,
     )
     .await?;
+    let previous_epoch = {
+        let groups = state.named_groups.read().await;
+        crate::server::resolve_group_entry_locked(&groups, &stable_group_id)
+            .or_else(|| crate::server::resolve_group_entry_locked(&groups, group_id))
+            .map(|(_, previous)| previous.secret_epoch)
+    };
     lifecycle_events::with_deferred_join_status(persist_treekem_and_named_groups_atomic_with_info(
         state,
         group_id,
@@ -11016,13 +11021,16 @@ async fn install_joined_treekem_group_after_crypto_recheck(
     // observed above; a later withdrawal cannot acquire the named-groups write
     // lock until after this in-memory insert, then its teardown path removes the
     // key material.
+    let had_keys_before = treekem_map_holds_keys(&treekem_groups, group_id, &info);
     treekem_groups.insert(
         group_id.to_string(),
         Arc::new(tokio::sync::Mutex::new(group)),
     );
     drop(groups);
     drop(treekem_groups);
-    if !had_keys_before {
+    if had_keys_before {
+        lifecycle_events::emit_treekem_reinstalled(state, &info, previous_epoch);
+    } else {
         let local_hex = hex::encode(state.agent.agent_id().as_bytes());
         if info.has_active_member(&local_hex) {
             lifecycle_events::ensure_join_tracking_if_untracked(state, &stable_group_id, group_id);
@@ -26074,38 +26082,40 @@ async fn join_status_body_with_mode(
         // #1166 S5 ceiling: the join-status BODY field (`join_state`),
         // not route admission — the PublicRead row never refuses.
         #[allow(clippy::disallowed_methods)]
-        let (join_state, membership_state, keys_state, eff_js, eff_ks) = match resolved.as_ref() {
-            Some((map_key, _, info)) => {
-                let agent_hex = hex::encode(state.agent.agent_id().as_bytes());
-                let (eff_js, eff_ms, eff_ks) = lifecycle_events::effective_join_and_keys_state(
-                    state,
-                    map_key,
-                    info,
-                    &agent_hex,
-                    open_join_pending,
-                )
-                .await;
-                if effective_keys {
-                    (eff_js, eff_ms, Some(eff_ks), eff_js, Some(eff_ks))
-                } else {
-                    let (label, ks) =
-                        local_join_membership_and_keys_state(state, id, info, &agent_hex).await;
-                    let js = match label {
-                        "pending_authority_commit" | "awaiting_keys" => label,
-                        _ => "idle",
-                    };
-                    (js, label, Some(ks), eff_js, Some(eff_ks))
+        let (join_state, membership_state, keys_state, eff_js, eff_ms, eff_ks) =
+            match resolved.as_ref() {
+                Some((map_key, _, info)) => {
+                    let agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+                    let (eff_js, eff_ms, eff_ks) = lifecycle_events::effective_join_and_keys_state(
+                        state,
+                        map_key,
+                        info,
+                        &agent_hex,
+                        open_join_pending,
+                    )
+                    .await;
+                    if effective_keys {
+                        (eff_js, eff_ms, Some(eff_ks), eff_js, eff_ms, Some(eff_ks))
+                    } else {
+                        let (label, ks) =
+                            local_join_membership_and_keys_state(state, id, info, &agent_hex).await;
+                        let js = match label {
+                            "pending_authority_commit" | "awaiting_keys" => label,
+                            _ => "idle",
+                        };
+                        (js, label, Some(ks), eff_js, eff_ms, Some(eff_ks))
+                    }
                 }
-            }
-            None if effective_keys && open_join_pending => (
-                "pending_authority_commit",
-                "not_member",
-                None,
-                "pending_authority_commit",
-                None,
-            ),
-            None => ("idle", "not_member", None, "idle", None),
-        };
+                None if effective_keys && open_join_pending => (
+                    "pending_authority_commit",
+                    "not_member",
+                    None,
+                    "pending_authority_commit",
+                    "not_member",
+                    None,
+                ),
+                None => ("idle", "not_member", None, "idle", "not_member", None),
+            };
         let pending = join_state != "idle";
         let outcome = state
             .last_join_outcomes
@@ -26165,7 +26175,7 @@ async fn join_status_body_with_mode(
             } else {
                 info.mls_group_id
             };
-            (stable, mls_id, eff_js, eff_ks)
+            (stable, mls_id, eff_js, eff_ms, eff_ks)
         });
         (
             join_state,
@@ -26179,16 +26189,18 @@ async fn join_status_body_with_mode(
         )
     };
     let outcome_json = last_join_outcome_json(outcome.as_ref());
-    if let Some((stable_id, mls_id, eff_js, eff_ks)) = &resolved_ids {
-        let pc_val = pending_cause.clone().unwrap_or(serde_json::Value::Null);
+    if let Some((stable_id, mls_id, eff_js, eff_ms, eff_ks)) = &resolved_ids {
         lifecycle_events::observe_non_idle_join_status(
             state,
             stable_id,
             mls_id,
-            eff_js,
-            *eff_ks,
-            &pc_val,
-            &outcome_json,
+            lifecycle_events::ComparableJoinStatus {
+                join_state: eff_js.to_string(),
+                membership_state: eff_ms.to_string(),
+                keys_state: eff_ks.map(str::to_string),
+                pending_cause: pending_cause.clone().unwrap_or(serde_json::Value::Null),
+                last_join_outcome: outcome_json.clone(),
+            },
         );
     }
     let group_exists = if effective_keys {
@@ -26365,8 +26377,8 @@ pub(in crate::server) async fn get_named_group(
             // PR #370 review item 2: clients must be able to distinguish a
             // retained withdrawn tombstone from a live group.
             "withdrawn": info.withdrawn,
-            // #1840: this daemon's own pending join request and, when the
-            // authority refused it, the typed reason. `null` otherwise.
+            // #1840: this daemon's own pending or rejected join request and,
+            // when the authority refused it, the typed reason. `null` otherwise.
             "own_join_request": own_join_request,
             "metadata_topic": info.metadata_topic,
             "policy": info.policy,

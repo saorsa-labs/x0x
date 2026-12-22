@@ -2152,7 +2152,17 @@ pub(in crate::server) async fn rider_events_sse(
                             }
                             continue;
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let Ok(live_record) = resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await else {
+                                break;
+                            };
+                            if !live_record.groups.is_empty() {
+                                yield Ok::<Event, Infallible>(crate::server::sse::resync_sse_event(
+                                    crate::server::sse::GROUP_LIFECYCLE_STREAM,
+                                ));
+                            }
+                            continue;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             broadcast_rx_open = false;
                             continue;

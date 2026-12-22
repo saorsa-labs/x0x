@@ -15,11 +15,12 @@ use super::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ComparableJoinStatus {
-    join_state: String,
-    keys_state: Option<String>,
-    pending_cause: serde_json::Value,
-    last_join_outcome: serde_json::Value,
+pub(in crate::server) struct ComparableJoinStatus {
+    pub join_state: String,
+    pub membership_state: String,
+    pub keys_state: Option<String>,
+    pub pending_cause: serde_json::Value,
+    pub last_join_outcome: serde_json::Value,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +100,7 @@ pub(in crate::server) fn emit_mls_keys_ready(state: &AppState, group_id: &str, e
         GROUP_KEYS_READY_EVENT,
         serde_json::json!({
             "group_id": group_id,
+            "mls_group_id": group_id,
             "secure_plane": "mls",
             "secret_epoch": epoch,
             "keys_state": "ready",
@@ -132,6 +134,7 @@ pub(in crate::server) fn emit_treekem_keys_ready(
         GROUP_KEYS_READY_EVENT,
         serde_json::json!({
             "group_id": info.stable_group_id(),
+            "mls_group_id": info.mls_group_id,
             "secure_plane": "treekem",
             "secret_epoch": epoch,
             "keys_state": "ready",
@@ -139,7 +142,38 @@ pub(in crate::server) fn emit_treekem_keys_ready(
     );
 }
 
-pub(in crate::server) fn emit_join_request_refused(
+fn emit_treekem_epoch_changed(state: &AppState, info: &x0x::groups::GroupInfo) {
+    emit_broadcast(
+        state,
+        GROUP_EPOCH_CHANGED_EVENT,
+        serde_json::json!({
+            "group_id": info.stable_group_id(),
+            "secure_plane": "treekem",
+            "secret_epoch": info.secret_epoch,
+            "keys_state": keys_state_label(info, true),
+        }),
+    );
+}
+
+pub(in crate::server) fn emit_treekem_reinstalled(
+    state: &AppState,
+    info: &x0x::groups::GroupInfo,
+    previous_epoch: Option<u64>,
+) {
+    if events_suppressed()
+        || previous_epoch == Some(info.secret_epoch)
+        || info.policy.confidentiality != x0x::groups::GroupConfidentiality::MlsEncrypted
+    {
+        return;
+    }
+    if previous_epoch.is_none() {
+        emit_treekem_keys_ready(state, info, info.secret_epoch);
+    } else {
+        emit_treekem_epoch_changed(state, info);
+    }
+}
+
+pub(in crate::server) async fn emit_join_request_refused(
     state: &AppState,
     group_id: &str,
     request_id: &str,
@@ -149,11 +183,17 @@ pub(in crate::server) fn emit_join_request_refused(
     if events_suppressed() {
         return;
     }
+    let mls_group_id = {
+        let groups = state.named_groups.read().await;
+        crate::server::resolve_group_entry_locked(&groups, group_id)
+            .map(|(_, info)| info.mls_group_id.clone())
+    };
     emit_broadcast(
         state,
         GROUP_JOIN_REQUEST_OUTCOME_EVENT,
         serde_json::json!({
             "group_id": group_id,
+            "mls_group_id": mls_group_id,
             "request_id": request_id,
             "outcome": "refused",
             "reason": reason,
@@ -212,6 +252,7 @@ pub(in crate::server) fn emit_reseat_swapped(
                 GROUP_KEYS_READY_EVENT,
                 serde_json::json!({
                     "group_id": stable_id,
+                    "mls_group_id": info.mls_group_id,
                     "secure_plane": "gss",
                     "secret_epoch": info.secret_epoch,
                     "keys_state": "ready",
@@ -286,12 +327,9 @@ pub(in crate::server) fn observe_non_idle_join_status(
     state: &AppState,
     stable_group_id: &str,
     mls_group_id: &str,
-    join_state: &str,
-    keys_state: Option<&str>,
-    pending_cause: &serde_json::Value,
-    last_join_outcome: &serde_json::Value,
+    status: ComparableJoinStatus,
 ) {
-    if events_suppressed() || join_state == "idle" {
+    if events_suppressed() || status.join_state == "idle" {
         return;
     }
     let mut tracker = state
@@ -311,12 +349,7 @@ pub(in crate::server) fn observe_non_idle_join_status(
         entry.active_join = true;
     }
     if entry.last_emitted.is_none() {
-        entry.last_emitted = Some(ComparableJoinStatus {
-            join_state: join_state.to_string(),
-            keys_state: keys_state.map(str::to_string),
-            pending_cause: pending_cause.clone(),
-            last_join_outcome: last_join_outcome.clone(),
-        });
+        entry.last_emitted = Some(status);
     }
 }
 
@@ -340,7 +373,7 @@ pub(in crate::server) async fn seed_join_status_tracker(state: &AppState) {
             info.mls_group_id.clone()
         };
         let open_join_pending = has_pending_open_join_for_group(state, &stable_id);
-        let (js, _, ks) =
+        let (js, label, ks) =
             effective_join_and_keys_state(state, &map_key, &info, &local_hex, open_join_pending)
                 .await;
         if js != "idle" {
@@ -348,10 +381,13 @@ pub(in crate::server) async fn seed_join_status_tracker(state: &AppState) {
                 state,
                 &stable_id,
                 &mls_id,
-                js,
-                Some(ks),
-                &serde_json::Value::Null,
-                &serde_json::Value::Null,
+                ComparableJoinStatus {
+                    join_state: js.to_string(),
+                    membership_state: label.to_string(),
+                    keys_state: Some(ks.to_string()),
+                    pending_cause: serde_json::Value::Null,
+                    last_join_outcome: serde_json::Value::Null,
+                },
             );
         }
     }
@@ -555,6 +591,7 @@ pub(in crate::server) async fn refresh_join_status_for_group(state: &AppState, g
     let outcome_json = last_join_outcome_json(outcome.as_ref());
     let comparable = ComparableJoinStatus {
         join_state: join_state.to_string(),
+        membership_state: membership_state.to_string(),
         keys_state: keys_state.clone(),
         pending_cause: pending_cause.clone(),
         last_join_outcome: outcome_json.clone(),
@@ -655,7 +692,11 @@ pub(in crate::server) async fn emit_durable_group_transitions(
         return;
     }
 
-    let treekem_keys: BTreeSet<String> = {
+    // A deferring install may race a holder of the TreeKEM map lock and announces
+    // its own TreeKEM events after its map write, so this must not wait on that lock.
+    let treekem_keys: BTreeSet<String> = if apply_ctx.defer_join_status {
+        BTreeSet::new()
+    } else {
         let tk = state.treekem_groups.read().await;
         tk.keys().cloned().collect()
     };
@@ -701,6 +742,7 @@ pub(in crate::server) async fn emit_durable_group_transitions(
                             GROUP_KEYS_READY_EVENT,
                             serde_json::json!({
                                 "group_id": stable_id,
+                                "mls_group_id": curr.mls_group_id,
                                 "secure_plane": "gss",
                                 "secret_epoch": curr.secret_epoch,
                                 "keys_state": "ready",
@@ -751,21 +793,20 @@ pub(in crate::server) async fn emit_durable_group_transitions(
                             GROUP_JOIN_REQUEST_OUTCOME_EVENT,
                             serde_json::json!({
                                 "group_id": stable_id,
+                                "mls_group_id": curr.mls_group_id,
                                 "request_id": req.request_id,
                                 "outcome": "rejected",
                                 "reason": serde_json::Value::Null,
                                 "retryable": false,
                             }),
                         );
-                    } else if after_status == Some(x0x::groups::JoinRequestStatus::Approved)
-                        || (!prev.has_active_member(&local_hex)
-                            && curr.has_active_member(&local_hex))
-                    {
+                    } else if after_status == Some(x0x::groups::JoinRequestStatus::Approved) {
                         emit_broadcast(
                             state,
                             GROUP_JOIN_REQUEST_OUTCOME_EVENT,
                             serde_json::json!({
                                 "group_id": stable_id,
+                                "mls_group_id": curr.mls_group_id,
                                 "request_id": req.request_id,
                                 "outcome": "approved",
                                 "reason": serde_json::Value::Null,
@@ -792,16 +833,7 @@ pub(in crate::server) async fn emit_durable_group_transitions(
                     match curr.secure_plane {
                         x0x::mls::SecureGroupPlane::TreeKem => {
                             if holds_tk && prev.secret_epoch != curr.secret_epoch {
-                                emit_broadcast(
-                                    state,
-                                    GROUP_EPOCH_CHANGED_EVENT,
-                                    serde_json::json!({
-                                        "group_id": stable_id,
-                                        "secure_plane": "treekem",
-                                        "secret_epoch": curr.secret_epoch,
-                                        "keys_state": keys_state_label(curr, true),
-                                    }),
-                                );
+                                emit_treekem_epoch_changed(state, curr);
                             }
                         }
                         x0x::mls::SecureGroupPlane::Gss => {
@@ -818,6 +850,7 @@ pub(in crate::server) async fn emit_durable_group_transitions(
                                     GROUP_KEYS_READY_EVENT,
                                     serde_json::json!({
                                         "group_id": stable_id,
+                                        "mls_group_id": curr.mls_group_id,
                                         "secure_plane": "gss",
                                         "secret_epoch": curr.secret_epoch,
                                         "keys_state": "ready",

@@ -3304,4 +3304,110 @@ mod tests {
             .await
             .expect("GSS mls_encrypted request_access --wait must wait for group.keys_ready");
     }
+    #[tokio::test]
+    async fn request_access_wait_detects_rejection_after_resync() {
+        let (url, sse_tx, _shutdown, _captured) =
+            start_sse_and_rest_mock_server(|method, path, _body| match (method, path) {
+                ("POST", "/groups/g-lag/requests") => (
+                    201,
+                    json!({"ok": true, "request_id": "req-lag", "group_id": "g-lag"}),
+                ),
+                ("GET", "/groups/g-lag/join-status?effective_keys=true") => (
+                    200,
+                    json!({
+                        "join_state": "idle",
+                        "membership_state": "not_member",
+                        "keys_state": "not_applicable",
+                        "last_join_outcome": null,
+                    }),
+                ),
+                ("GET", "/groups/g-lag") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "own_join_request": {
+                            "request_id": "req-lag",
+                            "status": "rejected",
+                            "created_at": 1_000,
+                        },
+                    }),
+                ),
+                _ => (404, json!({"error": "unexpected"})),
+            })
+            .await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = sse_tx.send((
+                "resync".to_string(),
+                json!({"type": "resync", "stream": "group.join_request"}),
+            ));
+            std::future::pending::<()>().await;
+        });
+        let err = request_access(&client, "g-lag", None, true, Some(5))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "join request rejected");
+    }
+
+    #[tokio::test]
+    async fn wait_matches_events_when_only_the_mls_group_id_is_known() {
+        let (url, sse_tx, _shutdown, _captured) =
+            start_sse_and_rest_mock_server(|method, path, _body| match (method, path) {
+                ("POST", "/groups/g-mls/requests") => (
+                    201,
+                    json!({"ok": true, "request_id": "req-mls", "group_id": "g-mls"}),
+                ),
+                ("GET", "/groups/g-mls/join-status?effective_keys=true") => (
+                    200,
+                    json!({
+                        "join_state": "awaiting_keys",
+                        "membership_state": "awaiting_keys",
+                        "keys_state": "awaiting_keys",
+                        "last_join_outcome": null,
+                    }),
+                ),
+                _ => (404, json!({"error": "unexpected"})),
+            })
+            .await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+
+        let tx = sse_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = tx.send((
+                "group.keys_ready".to_string(),
+                json!({
+                    "group_id": "g-stable",
+                    "mls_group_id": "g-mls",
+                    "secure_plane": "treekem",
+                    "secret_epoch": 1,
+                    "keys_state": "ready",
+                }),
+            ));
+        });
+        join_status(&client, "g-mls", true, Some(5))
+            .await
+            .expect("group.keys_ready must match on mls_group_id");
+
+        let tx = sse_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = tx.send((
+                "group.join_request_outcome".to_string(),
+                json!({
+                    "group_id": "g-stable",
+                    "mls_group_id": "g-mls",
+                    "request_id": "req-mls",
+                    "outcome": "rejected",
+                    "reason": null,
+                    "retryable": false,
+                }),
+            ));
+        });
+        let err = request_access(&client, "g-mls", None, true, Some(5))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "join request rejected");
+    }
 }

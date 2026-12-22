@@ -1382,3 +1382,313 @@ async fn secure_group_chat_listener_subscribes_promptly_under_500ms_and_shuts_do
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn treekem_install_announces_keys_once_and_reinstall_announces_epoch_once() -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let app = events_app(&state);
+    let mut sse = SseClientStream::connect(&app, "/events", &state.api_token).await?;
+
+    let mls_id = "a1".repeat(32);
+    let stable_id = "a2".repeat(32);
+    let local_id = state.agent.agent_id();
+    let mls_bytes = hex::decode(&mls_id)?;
+    let seed = agent_treekem_seed(&state.agent, &mls_bytes);
+    let mut info = treekem_metadata_group_info(local_id, &mls_id, &stable_id);
+
+    let first = x0x::mls::TreeKemMlsGroup::create(mls_bytes.clone(), local_id, &seed)?;
+    let first_epoch = first.epoch();
+    info.secret_epoch = first_epoch;
+    info.recompute_state_hash();
+    install_joined_treekem_group_after_crypto_recheck(
+        &state,
+        &mls_id,
+        info.clone(),
+        first,
+        "test_first_install",
+    )
+    .await?;
+    let ready = sse
+        .expect_event("group.keys_ready", Duration::from_secs(1))
+        .await?;
+    assert_eq!(ready["group_id"], stable_id);
+    assert_eq!(ready["mls_group_id"], mls_id);
+    sse.expect_event("group.join_status", Duration::from_secs(1))
+        .await?;
+    sse.assert_quiet(Duration::from_millis(60)).await?;
+
+    let mut second = x0x::mls::TreeKemMlsGroup::create(mls_bytes, local_id, &seed)?;
+    let peer = x0x::identity::AgentId([0x45; 32]);
+    let peer_prep = x0x::mls::TreeKemMlsGroup::prepare_member(peer, &[0x46; 32])?;
+    let _ = second.add_member(peer, peer_prep.key_package_bytes())?;
+    assert_ne!(second.epoch(), first_epoch);
+    info.secret_epoch = second.epoch();
+    info.state_revision += 1;
+    info.recompute_state_hash();
+    install_joined_treekem_group_after_crypto_recheck(
+        &state,
+        &mls_id,
+        info.clone(),
+        second,
+        "test_reinstall",
+    )
+    .await?;
+    let Some((event, payload)) = sse.next_json_within(Duration::from_secs(1)).await? else {
+        anyhow::bail!("reinstall at a new epoch emitted nothing");
+    };
+    assert_eq!(event, "group.epoch_changed", "{payload}");
+    assert_eq!(payload["group_id"], stable_id);
+    assert_eq!(payload["secret_epoch"], info.secret_epoch);
+    sse.assert_quiet(Duration::from_millis(60)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_encrypted_approval_emits_active_join_status_after_idle_not_member() -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let app = events_app(&state);
+    let mut sse = SseClientStream::connect(&app, "/events", &state.api_token).await?;
+
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let authority = x0x::identity::AgentId([0x61; 32]);
+    let authority_hex = hex::encode(authority.as_bytes());
+    let gid = "a3".repeat(32);
+    let mut policy = x0x::groups::GroupPolicyPreset::PublicOpen.to_policy();
+    policy.admission = x0x::groups::GroupAdmission::RequestAccess;
+    let mut info = x0x::groups::GroupInfo::with_policy(
+        "Public Request Space".to_string(),
+        String::new(),
+        authority,
+        gid.clone(),
+        policy,
+    );
+    let request = x0x::groups::JoinRequest::new(gid.clone(), local_hex.clone(), None, 1_000);
+    let request_id = request.request_id.clone();
+    info.join_requests.insert(request_id.clone(), request);
+    info.recompute_state_hash();
+    lifecycle_events::begin_join_tracking(&state, &gid, &gid);
+    let seed = info.clone();
+    assert_eq!(
+        persist_named_groups_mutation(&state, |groups| {
+            groups.insert(gid.clone(), seed);
+            true
+        })
+        .await?,
+        AtomicWriteOutcome::Durable
+    );
+    let pending = sse
+        .expect_event("group.join_status", Duration::from_secs(1))
+        .await?;
+    assert_eq!(pending["join_state"], "idle");
+    assert_eq!(pending["membership_state"], "not_member");
+    assert_eq!(pending["keys_state"], "not_applicable");
+
+    let next_roster_revision = info.roster_revision + 1;
+    set_join_request_approved(
+        &mut info,
+        &request_id,
+        &authority_hex,
+        &local_hex,
+        next_roster_revision,
+        2_000,
+    );
+    info.state_revision += 1;
+    info.recompute_state_hash();
+    persist_named_group_info(&state, &gid, info.clone()).await?;
+    let active = sse
+        .expect_event("group.join_status", Duration::from_secs(1))
+        .await?;
+    assert_eq!(active["join_state"], "idle");
+    assert_eq!(active["membership_state"], "active");
+    assert_eq!(active["keys_state"], "not_applicable");
+
+    persist_named_group_info(&state, &gid, info).await?;
+    sse.assert_quiet(Duration::from_millis(60)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn seat_from_another_path_does_not_approve_a_pending_join_request() -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let app = events_app(&state);
+    let mut sse = SseClientStream::connect(&app, "/events", &state.api_token).await?;
+
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let authority = x0x::identity::AgentId([0x61; 32]);
+    let authority_hex = hex::encode(authority.as_bytes());
+    let mls_id = "a4".repeat(32);
+    let stable_id = "a5".repeat(32);
+    let mut info = treekem_metadata_group_info(authority, &mls_id, &stable_id);
+    let request = x0x::groups::JoinRequest::new(mls_id.clone(), local_hex.clone(), None, 1_000);
+    let request_id = request.request_id.clone();
+    info.join_requests.insert(request_id.clone(), request);
+    let seed = info.clone();
+    assert_eq!(
+        persist_named_groups_mutation(&state, |groups| {
+            groups.insert(mls_id.clone(), seed);
+            true
+        })
+        .await?,
+        AtomicWriteOutcome::Durable
+    );
+
+    lifecycle_events::emit_join_request_refused(&state, &stable_id, &request_id, "stale", true)
+        .await;
+    let refused = sse
+        .expect_event("group.join_request_outcome", Duration::from_secs(1))
+        .await?;
+    assert_eq!(refused["outcome"], "refused");
+    assert_eq!(refused["group_id"], stable_id);
+    assert_eq!(refused["mls_group_id"], mls_id);
+
+    info.add_member(
+        local_hex.clone(),
+        x0x::groups::GroupRole::Member,
+        Some(authority_hex.clone()),
+        None,
+    );
+    info.roster_revision += 1;
+    info.state_revision += 1;
+    info.recompute_state_hash();
+    persist_named_group_info(&state, &mls_id, info.clone()).await?;
+    let mut seat_added = false;
+    while let Some((event, payload)) = sse.next_json_within(Duration::from_millis(100)).await? {
+        assert_ne!(event, "group.join_request_outcome", "{payload}");
+        seat_added |= event == "group.member_changed" && payload["action"] == "added";
+    }
+    assert!(seat_added, "the seat transition must still be announced");
+
+    let next_roster_revision = info.roster_revision + 1;
+    set_join_request_approved(
+        &mut info,
+        &request_id,
+        &authority_hex,
+        &local_hex,
+        next_roster_revision,
+        2_000,
+    );
+    info.state_revision += 1;
+    info.recompute_state_hash();
+    persist_named_group_info(&state, &mls_id, info).await?;
+    let approved = sse
+        .expect_event("group.join_request_outcome", Duration::from_secs(1))
+        .await?;
+    assert_eq!(approved["outcome"], "approved");
+    assert_eq!(approved["group_id"], stable_id);
+    assert_eq!(approved["mls_group_id"], mls_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rider_events_emit_resync_when_group_events_are_lost_to_lag() -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let gid = "a6".repeat(32);
+    let mut tokens = Vec::new();
+    for (sub, groups) in [("b1", vec![gid.clone()]), ("b2", Vec::new())] {
+        let token = state
+            .rider_tokens
+            .lock()
+            .await
+            .issue(
+                sub.repeat(32),
+                groups,
+                None,
+                600,
+                "93".repeat(32),
+                None,
+                None,
+                crate::server::rider_auth::unix_now_secs(),
+                vec!["inbox:read".to_string()],
+            )
+            .await?
+            .0;
+        tokens.push(token);
+    }
+    let app = events_app(&state);
+    let mut granted = SseClientStream::connect(&app, "/rider/events", &tokens[0]).await?;
+    let mut ungranted = SseClientStream::connect(&app, "/rider/events", &tokens[1]).await?;
+
+    for epoch in 0..64u64 {
+        let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
+            event_type: "group.keys_ready".to_string(),
+            data: serde_json::json!({
+                "group_id": gid,
+                "secure_plane": "gss",
+                "secret_epoch": epoch,
+                "keys_state": "ready",
+            }),
+        });
+    }
+
+    let Some((event, payload)) = granted.next_json_within(Duration::from_secs(2)).await? else {
+        anyhow::bail!("lagged rider stream emitted nothing");
+    };
+    assert_eq!(event, "resync", "{payload}");
+    assert_eq!(payload["type"], "resync");
+    assert_eq!(payload["stream"], "group.lifecycle");
+    let resumed = granted
+        .expect_event("group.keys_ready", Duration::from_secs(2))
+        .await?;
+    assert_eq!(resumed["group_id"], gid);
+
+    ungranted.assert_quiet(Duration::from_millis(200)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_details_expose_the_newest_own_rejected_join_request() -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let gid = "a7".repeat(32);
+    let mut info = x0x::groups::GroupInfo::with_policy(
+        "Request Space".to_string(),
+        String::new(),
+        x0x::identity::AgentId([0x61; 32]),
+        gid.clone(),
+        x0x::groups::GroupPolicyPreset::PublicRequestSecure.to_policy(),
+    );
+    let mut rejected = x0x::groups::JoinRequest::new(gid.clone(), local_hex.clone(), None, 1_000);
+    rejected.status = x0x::groups::JoinRequestStatus::Rejected;
+    let rejected_id = rejected.request_id.clone();
+    info.join_requests.insert(rejected_id.clone(), rejected);
+    state
+        .named_groups
+        .write()
+        .await
+        .insert(gid.clone(), info.clone());
+
+    let (code, body) = response_json(
+        get_named_group(
+            State(Arc::clone(&state)),
+            Path(gid.clone()),
+            Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
+        )
+        .await
+        .into_response(),
+    )
+    .await?;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["own_join_request"]["request_id"], rejected_id);
+    assert_eq!(body["own_join_request"]["status"], "rejected");
+
+    let pending = x0x::groups::JoinRequest::new(gid.clone(), local_hex.clone(), None, 2_000);
+    let pending_id = pending.request_id.clone();
+    info.join_requests.insert(pending_id.clone(), pending);
+    let shown = join_request_outcome::own_join_request_json(&state, &info).await;
+    assert_eq!(shown["request_id"], pending_id);
+    assert_eq!(shown["status"], "pending");
+
+    if let Some(request) = info.join_requests.get_mut(&pending_id) {
+        request.status = x0x::groups::JoinRequestStatus::Cancelled;
+    }
+    assert!(join_request_outcome::own_join_request_json(&state, &info)
+        .await
+        .is_null());
+
+    info.join_requests.remove(&pending_id);
+    info.add_member(local_hex, x0x::groups::GroupRole::Member, None, None);
+    assert!(join_request_outcome::own_join_request_json(&state, &info)
+        .await
+        .is_null());
+    Ok(())
+}
