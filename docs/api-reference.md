@@ -5170,6 +5170,13 @@ upgrade helper auto-respawns the previous binary on a failed health check.
 | GET | `/ws/direct` | — | WebSocket session that auto-receives direct messages |
 | GET | `/ws/sessions` | `x0x ws sessions` | Inspect active WebSocket sessions |
 
+`/ws` and `/ws/direct` accept the durable API token or a session token. A
+rider bearer token gets `403` before the upgrade, with
+`{"error":"rider tokens are denied on this route (ADR-0039 deny-by-default)"}`.
+The auth middleware refuses it, and both handlers refuse it again. A rider
+token in `?token=` gets `401`, because that parameter accepts session tokens
+only.
+
 ### WebSocket protocol
 
 Client → server:
@@ -5208,13 +5215,25 @@ Server → client (complete outbound frame set):
 {"type":"mention","topic":"…","group_id":"…","msg_id":"…","author_agent_id":"hex64...","reason":"mention","mentions":["hex64..."],"timestamp":1788091402064}
 {"type":"system.health_verdict","data":{...}}
 {"type":"system.upgrade_state","data":{...}}
+{"type":"system.report_received","data":{...}}
+{"type":"system.network_resume","data":{...}}
+{"type":"direct_send.expired","data":{...}}
+{"type":"call.incoming","call":{...}}
+{"type":"call.state","call":{...}}
+{"type":"gui.show","view":"...","banner":"...","agent_id":"hex64...","machine_id":"hex64...","rider":false,"request_id":"..."}
 {"type":"direct.request","data":{...}}
 {"type":"group.join_request","data":{...}}
 {"type":"resync","stream":"direct.request"}
 {"type":"resync","stream":"group.join_request"}
+{"type":"resync","stream":"broadcast"}
+{"type":"kv:changed","data":{...}}
 {"type":"pong"}
 {"type":"error","message":"..."}
 ```
+
+`kv:changed` stands for every forwarded broadcast event. They all have the
+`{"type","data"}` shape; see
+[Forwarded broadcast events](#forwarded-broadcast-events).
 
 ### Outbound event reference
 
@@ -5225,7 +5244,7 @@ Server → client (complete outbound frame set):
 | `direct_message` | `sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?`, `direction?`, `request_id?`, `msg_id?` | DM arrives (`/ws/direct` only; protocol frames omitted by default unless `?include_protocol=true`; `?backfill=N` requests best-effort history rows first and includes `direction` (`"inbound"` \| `"outbound"`), omitted on live frames; `request_id` is 32 hex and `msg_id` is 64 hex when available, omitted otherwise) |
 | `direct.request` | `data` (`DmRequestSummary`) | Pending DM request stored in `dm_requests.db` (owner-only `/ws` and `/ws/direct`; `/ws/direct?backfill=N` also replays up to `N` pending requests before `live` and deduplicates live overlaps) |
 | `group.join_request` | `data` (`request_id`, `group_id`, `group_name`, `requester_agent_id`, `requester_user_id`, `requested_role`, `message`, `created_at`, `status`) | Pending join request for an administered group (`/ws` and `/ws/direct`; `subscribe` with `backfill` also replays pending join requests for that group's topic before `live`). Home and `OwnerCertified` group requests are visible only to the durable owner token |
-| `resync` | `stream` (`"direct.request"` \| `"group.join_request"`) | An upstream broadcast receiver lagged, or one or more `direct.request` / `group.join_request` frames were dropped from a full WS outbound queue (coalesced to one `resync` frame per stream once queue space exists). Reconcile via `GET /direct/requests`, `GET /groups/:id/requests`, or `?backfill=N` |
+| `resync` | `stream` (`"direct.request"` \| `"group.join_request"` \| `"broadcast"`) | Frames were lost: an upstream broadcast receiver lagged, or a `direct.request`, `group.join_request`, `group.join_request.*` or `file:request` frame was dropped under back-pressure. Coalesced to one pending `resync` per stream and sent once the writer has capacity. See [What to re-read on `resync`](#what-to-re-read-on-resync) |
 | `live` | `topic` (`"direct"` on `/ws/direct?backfill=N`) | A requested best-effort backfill attempt has transitioned to live frames (ADR-0023); this does not confirm that history existed, its query succeeded, or every replay row reached the client |
 | `subscribed` / `unsubscribed` | `topics[]` | After the corresponding client command |
 | `mention` | `topic`, `group_id`, `msg_id`, `author_agent_id`, `reason` (`"mention"` \| `"delegation"`), `mentions[]` (omitted when empty), `timestamp` | An ingested, validated group message names the local agent (ADR-0040). **Emitted only on the group's shared topic channel — the session must be subscribed to the group's topic; an unsubscribed `/ws` session gets nothing (routing still happens daemon-side).** A delegation carrier directed at the local agent produces the same frame with `reason: "delegation"` — there is no separate `delegation` event type |
@@ -5234,6 +5253,58 @@ Server → client (complete outbound frame set):
 | `system.health_verdict` / `system.upgrade_state` | `data` (same object as on `GET /events`) | (#1351) The M1 health verdict or its upgrade input changed; every `/ws` and `/ws/direct` session. See the SSE table |
 | `system.network_resume` | `data` (same object as on `GET /events`) | Host sleep/wake, local interface change, or confirmed external IP change triggered resume recovery; every `/ws` and `/ws/direct` session (`x0x_client::daemon::SystemNetworkResumeEvent` decodes `data`) |
 | `direct_send.expired` | `data` (same object as on `GET /events`) | (#2359) A queued durable direct send expired past `deliver_until_ms` and was committed to the outbox store; every `/ws` and `/ws/direct` session (`x0x_client::daemon::DirectSendExpiredEvent` decodes `data`) |
+
+#### Forwarded broadcast events
+
+`/ws` and `/ws/direct` forward these `GET /events` types as
+`{"type":"<event>","data":{...}}`, with the same `data` object. No `subscribe`
+command is needed.
+
+| `type` | Session token |
+|---|---|
+| `status` | Delivered |
+| `file:offer`, `file:request`, `file:complete`, `file:progress` | Delivered |
+| `kv:changed`, `kv:evicted`, `task:changed` | Delivered only when every identifier passes the check below |
+| `rider:refreshed`, `rider:refresh_vetoed`, `rider:token_reuse_revoked` | Withheld |
+
+The durable API token receives all of them. `file:progress` is reserved: this
+daemon version does not emit it. `kv:evicted` carries `store_id`, `key` and
+`evicted_keys`.
+
+The forwarder selects by prefix: `direct_send.`, `direct.request.`, `group.`,
+`grant.`, `file:`, `rider:`, `kv:`, `task:`, `owner.`, `presence.`,
+`identity.` and `system.`. A later event under one of these prefixes arrives
+without a new frame type, so ignore any `type` you do not know. `message`
+events for REST `/subscribe` subscriptions and unlisted types are not
+forwarded.
+
+A session token is refused by default:
+
+- `rider:`, `grant.`, `owner.`, `identity.` and forwarded `system.*` events are
+  withheld. The dedicated `system.health_verdict`, `system.upgrade_state`,
+  `system.report_received` and `system.network_resume` frames are still
+  delivered.
+- `group.*` events need a non-empty `group_id` of a group this daemon knows.
+  Events for Home and `OwnerCertified` groups are withheld.
+- `kv:*` and `task:*` events need at least one identifier among `store_id`,
+  `list_id`, `topic` and `group_id`. Each one present must be a non-empty
+  string. One that names a Home, `OwnerCertified` or unknown group withholds
+  the event. A `null` or empty identifier also withholds it, with one
+  exception: the lag notice (`"lagged": true` with a `null` `store_id` or
+  `list_id`, and no other identifier) is delivered.
+
+A withheld event produces no frame and no `resync`.
+
+#### What to re-read on `resync`
+
+| `stream` | Cause | Re-read |
+|---|---|---|
+| `direct.request` | The DM-request receiver lagged, or a `direct.request` frame was dropped | `GET /direct/requests`, or reconnect to `/ws/direct?backfill=N` |
+| `group.join_request` | The broadcast receiver lagged, or a `group.join_request` or `group.join_request.*` frame was dropped | `GET /groups/:id/requests` for each group you administer |
+| `broadcast` | The broadcast receiver lagged, or a `file:request` frame was dropped | Everything you show that is fed by broadcast events: `GET /files/requests`, `GET /files/transfers`, `GET /stores/:id/keys` for each open store, `GET /task-lists/:id/tasks` for each open list, `GET /groups/:id`, `GET /calls`, `GET /status` and `GET /health`. With the durable API token, also `GET /owner/riders` |
+
+A `resync` does not say which event was lost. Broadcast lag sends both
+`group.join_request` and `broadcast`. A lost `gui.show` is not replayed.
 
 **Live `message` delivery is best-effort.** After a subscriber restart,
 subscribe-time anti-entropy can re-serve messages from the sender's roughly
@@ -5304,14 +5375,33 @@ Each WebSocket session has one bounded outbound queue (1024 frames) between
 the daemon's feeders and the socket writer; it is the daemon's only memory
 bound against a local client that stops reading. When that queue is full:
 
-- **topic / control / error / request / resync frames are dropped** (`direct.request`, `group.join_request`, `resync` — best-effort; topic data is re-obtainable via gossip and history, and pending requests are durable and re-obtainable via `GET /direct/requests`, `GET /groups/:id/requests`, or `?backfill=N`), counted in `ws_outbound_dropped`. Dropping a `direct.request` or `group.join_request` frame (or lagging its upstream broadcast receiver) latches a per-connection flag and emits one coalesced `{"type":"resync","stream":"direct.request"|"group.join_request"}` frame per stream as soon as queue space / write capacity exists; a stranger-induced request flood cannot trigger slow-consumer close;
-- **granted direct-message and keepalive frames close the session** with close code
+- **topic, control and error frames are dropped** and counted in
+  `ws_outbound_dropped`. Topic data is re-obtainable via gossip and history;
+  control frames are best-effort. These frames may fill the whole queue;
+- **request frames are dropped and latch a `resync`**: `direct.request`,
+  `group.join_request`, `group.join_request.*` and `file:request`. They are
+  counted in `ws_outbound_dropped`. The session gets one coalesced `resync`
+  per stream when the writer has capacity (`file:request` uses the
+  `broadcast` stream);
+- **`file:progress` frames are dropped** and counted in `ws_outbound_dropped`,
+  with no `resync`. A later progress or `file:complete` frame replaces them;
+- **every other frame is critical and closes the session**: granted direct
+  messages, the keepalive, `call.*`, `gui.show`, `system.*`,
+  `direct_send.expired`, `status`, `file:offer`, `file:complete`, `kv:*`,
+  `task:*` and the remaining forwarded events. The session closes with close code
   `1013` ("Try Again Later"), counted in `ws_slow_consumer_closes`. A 30 s
   keepalive pinger feeds this path unconditionally, so a stalled reader is
   detected within roughly one interval of saturation regardless of topic
   flow — it never needs a DM to arrive.
 
-when the close fires, the session writer first tries to flush the Close(1013)
+Request and `file:progress` frames are dropped early, when only 64 of the 1024
+slots are free. Those slots stay available for critical frames, so a flood of
+stranger requests or progress updates cannot cause a `1013` close. Topic
+frames may use them, because the keepalive detects a stalled reader by finding
+the queue full. A reader that stalls under request or progress traffic alone
+is therefore closed only after other frames use the reserve.
+
+When the close fires, the session writer first tries to flush the Close(1013)
 frame within its flush budget (`[ws] slow_close_flush_ms`, default 2 s). If
 that budget expires against a still-stalled socket, the writer exits and the
 daemon's connection cleanup takes over: it holds the socket open for a 3 s
