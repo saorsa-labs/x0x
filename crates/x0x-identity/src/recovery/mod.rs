@@ -283,6 +283,13 @@ pub fn matches_word(entered: &str, expected_canonical: &str) -> bool {
     wordlist()[idx as usize] == expected_canonical
 }
 
+/// Return `true` if `word` (ASCII case-insensitive) is in the official English BIP-39 wordlist.
+#[must_use]
+pub fn is_bip39_word(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    wordlist().binary_search(&lower.as_str()).is_ok()
+}
+
 /// Derive the 32-byte FIPS 204 `xi` seed from 256-bit recovery [`Entropy`].
 #[must_use]
 pub fn derive_xi(entropy: &Entropy) -> Zeroizing<[u8; ENTROPY_BYTES]> {

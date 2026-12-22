@@ -226,13 +226,15 @@ Connect local AI harnesses via one `x0xd` daemon (`x0x setup` auto-enrols `claud
 ```bash
 x0x setup                                              # --new-owner / --recover (TTY); --yes creates phrase-less random key + stderr warning
 x0x harness enrol <label> [--adapter <name>]           # keypair, rider token, room, supervisor
-x0x harness setup all                                  # install hooks (--remove cleans up)
+x0x harness setup all # install hooks (--remove cleans up)
 x0x harness who                                        # local enrolled harnesses & peers.json (use GET /rider/directory for cross-machine)
 x0x harness send --as claude antigravity "Review PR"   # room post (unacked gossip, lost if away >~1 min)
 x0x harness dm --as claude <daemon_id> <sub_id> "Hi"   # acked waking DM (sync 502 if offline); --auto marks replies
-x0x harness inbox --as antigravity [--peek]            # durable cursor
-x0x grant dm --user <user_id> --harness <LABEL>        # allow another owner's agents to DM + wake <LABEL>
-x0x mcp --as claude                                    # stdio MCP server (rider token only)
+x0x harness inbox --as antigravity [--peek] # durable cursor
+x0x grant dm --user <uid> [--harness <L>] [--include-harnesses] # allow DM + wake
+x0x alias add <a@owner> <id> [--harness-id <sub_id>] # local alias
+x0x feedback draft # local debrief, never sends
+x0x mcp --as claude # stdio MCP server (rider token only)
 ```
 
 - **Adapters:** Built-in: `claude`, `gemini`, `grok`, `agy`, `pi`, `omp`, `codex`, `droid`, `legacy` (`cursor`), and `amp` (`--adapter amp --accept-unverified`); inferred from `--bin` unless `--adapter` is set. Custom profiles: `<data_dir>/harness-profiles/<name>.toml` (owner-only, argv-only, no shell; same-owner wakes only). See [Harness adapters](https://github.com/saorsa-labs/x0x/blob/main/docs/harness-adapters.md).
